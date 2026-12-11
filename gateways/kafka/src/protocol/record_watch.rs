@@ -72,11 +72,13 @@ pub trait RecordSource: Send + Sync + 'static {
     /// record-wait clients.
     fn place(&self) -> Option<WaitPlace>;
 
-    /// The partitions of `topic` in the groups that one wait can name.
+    /// The partitions of `topic` in the groups that one wait can name, by the routes of
+    /// record-wait client `client`.
     fn groups(
         &self,
         topic: &str,
         partitions: &[u32],
+        client: usize,
     ) -> impl Future<Output = Result<Vec<Vec<u32>>, BridgeError>> + Send;
 
     /// Waits up to `wait`, on record-wait client `client`, for a record of `topic` at or past the
@@ -98,8 +100,13 @@ impl RecordSource for Arc<IggyBridge> {
         self.record_wait_place()
     }
 
-    async fn groups(&self, topic: &str, partitions: &[u32]) -> Result<Vec<Vec<u32>>, BridgeError> {
-        self.record_wait_groups(topic, partitions).await
+    async fn groups(
+        &self,
+        topic: &str,
+        partitions: &[u32],
+        client: usize,
+    ) -> Result<Vec<Vec<u32>>, BridgeError> {
+        self.record_wait_groups(topic, partitions, client).await
     }
 
     async fn wait(
@@ -237,6 +244,10 @@ struct Watcher {
     answers: u64,
     /// The id of the last group or wait.
     last_id: u64,
+    /// The record-wait client whose wait saw each partition move. Each client keeps routes of its
+    /// own, and only that one looks the route of the partition up again, so the look-up of the
+    /// partition asks it.
+    moved_on: HashMap<u32, usize>,
 }
 
 /// Partitions with the same Iggy primary, which one wait names.
@@ -257,6 +268,10 @@ struct Group {
     /// The answer in which each partition last had a record. Iggy reads the first partition of a
     /// wait that holds a record, so a wait names the others first.
     served: HashMap<u32, u64>,
+    /// Covers the partitions of the last wait on the board, from its start until the next wait
+    /// starts or the group stops waiting, as after a failure. So the answer of a wait that the
+    /// group sends again at once leaves no gap. See [`TopicWatch::cover`].
+    cover: Option<Cover>,
 }
 
 /// The wait of a group in Iggy. Dropping it cancels the wait.
@@ -265,8 +280,6 @@ struct Waiting {
     /// The offset that the wait starts each partition at.
     starts: HashMap<u32, u64>,
     abort: AbortHandle,
-    /// Covers the partitions on the board while the wait runs.
-    _cover: Cover,
 }
 
 /// What the watch knows of one partition, besides the ends on the board.
@@ -291,6 +304,7 @@ impl Watcher {
             look_up_pause: RETRY_PAUSE,
             answers: 0,
             last_id: 0,
+            moved_on: HashMap::new(),
         }
     }
 
@@ -353,6 +367,9 @@ impl Watcher {
             if let Some(again) = group.arm(&mut arm, wanted.starts) {
                 next = next.min(again);
             }
+            if group.waiting.is_none() {
+                group.cover = None;
+            }
             true
         });
         if self.looking_up {
@@ -367,6 +384,13 @@ impl Watcher {
             .into_iter()
             .filter(|partition| !grouped.contains(partition))
             .collect();
+        // The partitions that moved go to the client that saw them move, one client at a time.
+        let moved_on = &self.moved_on;
+        let client = asked
+            .iter()
+            .find_map(|partition| moved_on.get(partition).copied())
+            .unwrap_or(0);
+        asked.retain(|partition| moved_on.get(partition).is_none_or(|&on| on == client));
         if !asked.is_empty() {
             // One partition of each group with room, so that a new partition with the same
             // primary joins that group.
@@ -377,7 +401,7 @@ impl Watcher {
                     .filter_map(|group| group.partitions.first().copied()),
             );
             self.looking_up = true;
-            tasks.push(Box::pin(look_up(source, topic, asked)));
+            tasks.push(Box::pin(look_up(source, topic, asked, client)));
         }
         next
     }
@@ -420,6 +444,8 @@ impl Watcher {
             }
         }
         let grouped = self.grouped();
+        self.moved_on
+            .retain(|partition, _| !grouped.contains(partition));
         if asked.iter().all(|partition| grouped.contains(partition)) {
             self.look_up_pause = RETRY_PAUSE;
         } else {
@@ -490,6 +516,9 @@ impl Watcher {
                 self.groups[at].served.extend(served);
                 self.groups[at].hold(&arrivals, now);
                 if !arrivals.moved.is_empty() {
+                    let client = self.groups[at].place.as_ref().map_or(0, Place::client);
+                    self.moved_on
+                        .extend(arrivals.moved.iter().map(|&partition| (partition, client)));
                     self.groups[at]
                         .partitions
                         .retain(|partition| !arrivals.moved.contains(partition));
@@ -576,6 +605,7 @@ impl Group {
             held: HashMap::new(),
             waited_at: now,
             served: HashMap::new(),
+            cover: None,
         }
     }
 
@@ -645,13 +675,13 @@ impl Group {
         arm.tasks.push(Box::pin(
             wait.map(|answered| answered.unwrap_or(Event::Cancelled)),
         ));
-        let cover = arm.watch.cover(&starts);
+        // The new cover before the old one drops, so a partition of both never looks uncovered.
+        self.cover = Some(arm.watch.cover(&starts));
         // Dropping the wait in flight cancels it.
         self.waiting = Some(Waiting {
             id,
             starts: starts.into_iter().collect(),
             abort,
-            _cover: cover,
         });
         held_until
     }
@@ -691,8 +721,14 @@ async fn wait_for<S: RecordSource>(
     }
 }
 
-async fn look_up<S: RecordSource>(source: &S, topic: &str, asked: Vec<u32>) -> Event {
-    let answer = source.groups(topic, &asked).await;
+/// The groups of `asked`, by the routes of record-wait client `client`.
+async fn look_up<S: RecordSource>(
+    source: &S,
+    topic: &str,
+    asked: Vec<u32>,
+    client: usize,
+) -> Event {
+    let answer = source.groups(topic, &asked, client).await;
     Event::Grouped { asked, answer }
 }
 

@@ -58,6 +58,14 @@ pub struct WaitFrom {
     pub incarnation: u64,
 }
 
+impl WaitFrom {
+    /// Whether `end`, which a record wait saw, lies past the offset of this wait, in its history.
+    const fn behind(&self, end: &SeenEnd) -> bool {
+        let offset = self.offset;
+        end.incarnation == self.incarnation && offset < end.end
+    }
+}
+
 /// Where the record watch can start on one partition at the earliest: past the records that
 /// retention removed, in one history of the partition. See [`TopicWatch::wanted`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,12 +80,172 @@ pub struct Floor {
 struct Waiter {
     incarnation: u64,
     wake: Arc<Notify>,
-    pages: Arc<Pages>,
+    inbox: Option<Inbox>,
 }
 
-/// The records that record waits read for one registration of a Fetch, by partition. See
-/// [`TopicWatch::deliver`].
-type Pages = Mutex<HashMap<u32, WaitPage>>;
+/// Where the records that record waits read for a waiting Fetch go: its mailbox, and the slot of
+/// the topic in it. See [`TopicWatch::deliver`].
+#[derive(Clone)]
+pub struct Inbox {
+    mailbox: Arc<Mailbox>,
+    slot: usize,
+}
+
+impl Inbox {
+    #[must_use]
+    pub const fn new(mailbox: Arc<Mailbox>, slot: usize) -> Self {
+        Self { mailbox, slot }
+    }
+}
+
+/// The records that record waits read for one waiting Fetch: a run of pages for each partition
+/// that it reads, by the slot of its topic and the partition. See [`TopicWatch::deliver`].
+///
+/// Its pages take at most `limit` bytes, the size of the response of the Fetch, besides the first
+/// page, which it keeps whatever its size. The pages of a partition stop once they hold what the
+/// Fetch may serve there. A page past those bounds stays out, and the Fetch polls for its records.
+/// The default mailbox reads no partition, so it keeps no page.
+#[derive(Default)]
+pub struct Mailbox {
+    limit: usize,
+    held: Mutex<Held>,
+}
+
+/// What a mailbox holds.
+#[derive(Default)]
+struct Held {
+    /// The stored bytes of its pages.
+    bytes: usize,
+    runs: HashMap<(usize, u32), Run>,
+}
+
+impl Mailbox {
+    /// The mailbox of a Fetch that reads each partition of `reads`, given by the slot of its topic
+    /// and its index, from an offset and with a budget of its own. Its pages take at most `limit`
+    /// bytes.
+    #[must_use]
+    pub fn new(limit: usize, reads: impl IntoIterator<Item = ((usize, u32), u64, usize)>) -> Self {
+        let runs = reads
+            .into_iter()
+            .map(|(read, offset, budget)| {
+                let run = Run {
+                    offset,
+                    budget,
+                    bytes: 0,
+                    pages: Vec::new(),
+                };
+                (read, run)
+            })
+            .collect();
+        Self {
+            limit,
+            held: Mutex::new(Held { bytes: 0, runs }),
+        }
+    }
+
+    /// Keeps `page` for its partition of the topic in `slot`, if it extends the run there and the
+    /// bounds of the mailbox leave room. See [`Run`].
+    pub fn offer(&self, slot: usize, page: &WaitPage) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let size = page.bytes();
+        let room = held.bytes == 0 || held.bytes.saturating_add(size) <= self.limit;
+        let kept = room
+            && held
+                .runs
+                .get_mut(&(slot, page.partition()))
+                .is_some_and(|run| run.keep(page));
+        if kept {
+            held.bytes = held.bytes.saturating_add(size);
+        }
+        drop(held);
+    }
+
+    /// Takes the runs that hold pages, by the slot of their topic and their partition.
+    #[must_use]
+    pub fn take(&self) -> HashMap<(usize, u32), Run> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.bytes = 0;
+        let runs = std::mem::take(&mut held.runs);
+        drop(held);
+        runs.into_iter()
+            .filter(|(_, run)| !run.pages.is_empty())
+            .collect()
+    }
+}
+
+/// The pages that record waits read for one partition of a waiting Fetch: the first one holds the
+/// offset that the Fetch reads from, and each next one the end of the one before, all in one
+/// history of the partition.
+#[derive(Debug)]
+pub struct Run {
+    /// The offset that the Fetch reads from.
+    offset: u64,
+    /// The bytes that the Fetch may serve from the partition.
+    budget: usize,
+    /// About how many stored bytes the records of the pages take from `offset` on.
+    bytes: usize,
+    pages: Vec<WaitPage>,
+}
+
+impl Run {
+    /// The offset that the Fetch reads the partition from.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The offset after the records of the run.
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.pages.last().map_or(self.offset, WaitPage::next)
+    }
+
+    /// Whether the run holds the records from `offset` on, up to its end.
+    #[must_use]
+    pub fn covers(&self, offset: u64) -> bool {
+        self.offset <= offset && offset < self.end()
+    }
+
+    /// The history of the partition that served the records. See [`SeenEnd::incarnation`].
+    #[must_use]
+    pub fn incarnation(&self) -> u64 {
+        self.pages.first().map_or(0, WaitPage::incarnation)
+    }
+
+    /// About how many stored bytes the records take from the offset of the Fetch on.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The stored bytes of the pages, which a decode of them all reads.
+    #[must_use]
+    pub fn stored(&self) -> usize {
+        self.pages.iter().map(WaitPage::bytes).sum()
+    }
+
+    /// The pages, in offset order.
+    #[must_use]
+    pub fn pages(&self) -> &[WaitPage] {
+        &self.pages
+    }
+
+    /// Keeps `page` if it extends the run, in its history, and the run holds less than the
+    /// partition may serve. Whether it kept it.
+    fn keep(&mut self, page: &WaitPage) -> bool {
+        let end = self.end();
+        let same_history = self
+            .pages
+            .first()
+            .is_none_or(|first| first.incarnation() == page.incarnation());
+        if !page.covers(end) || !same_history || self.bytes >= self.budget {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(page.bytes_from(end));
+        self.pages.push(page.clone());
+        true
+    }
+}
 
 /// A probe, and when its `get_topic` started.
 #[derive(Debug)]
@@ -322,8 +490,15 @@ impl ProbeBoard {
 
     /// Registers a Fetch that waits on `partitions` of `topic` until the guard drops. A record
     /// watch of the topic waits from their offsets, and notifies `wake` when it sees a record
-    /// past one, in the same history of the partition.
-    pub fn wait_on(&self, topic: &str, partitions: Vec<WaitFrom>, wake: &Arc<Notify>) -> WaitGuard {
+    /// past one, in the same history of the partition. The records that it reads for the Fetch go
+    /// to `inbox`, if any.
+    pub fn wait_on(
+        &self,
+        topic: &str,
+        partitions: Vec<WaitFrom>,
+        wake: &Arc<Notify>,
+        inbox: Option<&Inbox>,
+    ) -> WaitGuard {
         let topic = self.topic(topic);
         let now = Instant::now();
         // The end of each partition that keeps a Fetch out of the wait: a fresh one of its history.
@@ -340,7 +515,6 @@ impl ProbeBoard {
             drop(seen);
             ends
         };
-        let pages = Arc::new(Pages::default());
         let mut lower = false;
         {
             let mut waits = topic.waits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -356,7 +530,7 @@ impl ProbeBoard {
                 offsets.entry(from.offset).or_default().push(Waiter {
                     incarnation: from.incarnation,
                     wake: Arc::clone(wake),
-                    pages: Arc::clone(&pages),
+                    inbox: inbox.cloned(),
                 });
             }
             drop(waits);
@@ -368,7 +542,6 @@ impl ProbeBoard {
             topic,
             partitions,
             wake: Arc::clone(wake),
-            pages,
         }
     }
 
@@ -443,7 +616,6 @@ pub struct WaitGuard {
     topic: Arc<Topic>,
     partitions: Vec<WaitFrom>,
     wake: Arc<Notify>,
-    pages: Arc<Pages>,
 }
 
 impl WaitGuard {
@@ -453,46 +625,56 @@ impl WaitGuard {
         &self.partitions
     }
 
-    /// Whether a record wait in Iggy covers each partition of this wait: it waits there from the
-    /// offset of this wait or below, so it reads the next record there and wakes the Fetch with
-    /// it. See [`TopicWatch::cover`].
+    /// Whether the Fetch learns of the next record of each partition of this wait with no probe:
+    /// a record wait in Iggy waits there from the offset of this wait or below, so it reads that
+    /// record and wakes the Fetch with it, or a record wait saw records past the offset already,
+    /// in its history. See [`TopicWatch::cover`].
     #[must_use]
     pub fn covered(&self) -> bool {
+        let now = Instant::now();
         let covers = self
             .topic
             .covers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let seen = self
+            .topic
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let covered = self.partitions.iter().all(|from| {
-            covers
+            let waited = covers
                 .get(&from.partition)
-                .is_some_and(|&(start, _)| start <= from.offset)
+                .is_some_and(|&(start, _)| start <= from.offset);
+            waited
+                || fresh_end(&seen, from.partition, now).is_some_and(|(end, _)| from.behind(&end))
         });
+        drop(seen);
         drop(covers);
         covered
+    }
+
+    /// Whether a record wait saw records past the offset of a partition of this wait, in its
+    /// history, at `since` or later.
+    #[must_use]
+    pub fn records_since(&self, since: Instant) -> bool {
+        let seen = self
+            .topic
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = self.partitions.iter().any(|from| {
+            seen.get(&from.partition)
+                .is_some_and(|&(end, at)| at >= since && from.behind(&end))
+        });
+        drop(seen);
+        found
     }
 
     /// [`ProbeBoard::seen`] of the topic of this wait, with no look-up on the board.
     #[must_use]
     pub fn seen(&self, now: Instant) -> Vec<SeenEnd> {
         self.topic.seen_ends(now)
-    }
-
-    /// Whether a record wait handed this wait records that it did not take yet.
-    #[must_use]
-    pub fn has_pages(&self) -> bool {
-        !self
-            .pages
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    }
-
-    /// The records that record waits read for this wait so far, by partition, the newest of
-    /// each. Takes them, so the next call returns only newer ones.
-    #[must_use]
-    pub fn take_pages(&self) -> HashMap<u32, WaitPage> {
-        std::mem::take(&mut *self.pages.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -647,8 +829,8 @@ impl TopicWatch {
     }
 
     /// Marks each partition of `starts` as covered by a record wait in Iggy from its start, until
-    /// the returned cover drops. A write through this gateway then wakes no Fetch that the wait
-    /// covers, since the wait reads the records of the write. See [`WaitGuard::covered`].
+    /// the returned cover drops. A write through this gateway then needs no probe for a Fetch that
+    /// the wait covers, since the wait reads the records of the write. See [`WaitGuard::covered`].
     #[must_use]
     pub fn cover(&self, starts: &[(u32, u64)]) -> Cover {
         let id = self.topic.next_cover.fetch_add(1, Ordering::Relaxed);
@@ -668,9 +850,9 @@ impl TopicWatch {
         }
     }
 
-    /// Hands each page in `pages` to the Fetches that wait on its partition, in the same history,
-    /// from an offset in the page, so they serve its records with no poll. Call it before
-    /// [`Self::observe`] wakes them. A newer page of a partition replaces an older one.
+    /// Offers each page in `pages` to the inbox of each Fetch that waits on its partition, in the
+    /// same history, from an offset in the page, so it serves the records with no poll. See
+    /// [`Mailbox::offer`]. Call it before [`Self::observe`] wakes them.
     pub fn deliver(&self, pages: &[WaitPage]) {
         if pages.is_empty() {
             return;
@@ -680,19 +862,17 @@ impl TopicWatch {
             .waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for page in pages.iter().filter(|page| page.first < page.next) {
-            let Some(offsets) = waits.get(&page.partition) else {
+        for page in pages.iter().filter(|page| page.first < page.next()) {
+            let Some(offsets) = waits.get(&page.partition()) else {
                 continue;
             };
-            let waiters = offsets
-                .range(page.first..page.next)
-                .flat_map(|(_, waiters)| waiters);
-            for waiter in waiters.filter(|waiter| waiter.incarnation == page.incarnation) {
-                let _ = waiter
-                    .pages
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(page.partition, page.clone());
+            let inboxes = offsets
+                .range(page.first..page.next())
+                .flat_map(|(_, waiters)| waiters)
+                .filter(|waiter| waiter.incarnation == page.incarnation())
+                .filter_map(|waiter| waiter.inbox.as_ref());
+            for inbox in inboxes {
+                inbox.mailbox.offer(inbox.slot, page);
             }
         }
         drop(waits);
@@ -768,18 +948,42 @@ pub struct Cover {
 }
 
 impl Drop for Cover {
+    /// Wakes each Fetch that the wait covered on a partition that no newer wait covers, so it
+    /// probes for a write that it left to the wait. See [`WaitGuard::covered`].
     fn drop(&mut self) {
         let mut covers = self
             .topic
             .covers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for partition in &self.partitions {
-            // A newer wait of the partition covers it now.
-            if covers.get(partition).is_some_and(|&(_, id)| id == self.id) {
-                let _ = covers.remove(partition);
+        let mut ended = Vec::new();
+        for &partition in &self.partitions {
+            // Unless a newer wait of the partition covers it now.
+            if let Some(&(start, id)) = covers.get(&partition)
+                && id == self.id
+            {
+                let _ = covers.remove(&partition);
+                ended.push((partition, start));
             }
         }
+        drop(covers);
+        if ended.is_empty() {
+            return;
+        }
+        let waits = self
+            .topic
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (partition, start) in ended {
+            let Some(offsets) = waits.get(&partition) else {
+                continue;
+            };
+            for waiter in offsets.range(start..).flat_map(|(_, waiters)| waiters) {
+                waiter.wake.notify_one();
+            }
+        }
+        drop(waits);
     }
 }
 
@@ -1075,7 +1279,7 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         // A Fetch that waits now finds the watch running and starts none.
-        let wait = board.wait_on("a", vec![from(0, 5)], &wake());
+        let wait = board.wait_on("a", vec![from(0, 5)], &wake(), None);
         let started = AtomicUsize::new(0);
         let running = board.watch("a", |_| {
             started.fetch_add(1, Ordering::SeqCst);
@@ -1123,7 +1327,7 @@ mod tests {
 
         let (seen, _wait) = tokio::join!(watch.until_waiting(Duration::from_secs(60)), async {
             sleep(Duration::from_millis(10)).await;
-            board.wait_on("a", vec![from(0, 0)], &wake())
+            board.wait_on("a", vec![from(0, 0)], &wake(), None)
         });
         assert!(seen);
         assert!(watch.waiting());
@@ -1134,8 +1338,8 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let now = Instant::now();
-        let first = board.wait_on("a", vec![from(0, 7), from(1, 3)], &wake());
-        let second = board.wait_on("a", vec![from(0, 5)], &wake());
+        let first = board.wait_on("a", vec![from(0, 7), from(1, 3)], &wake(), None);
+        let second = board.wait_on("a", vec![from(0, 5)], &wake(), None);
         let wanted = watch.wanted(&[floor(0, 0), floor(1, 4), floor(2, 0)], now);
         assert_eq!(
             wanted.starts,
@@ -1159,7 +1363,7 @@ mod tests {
     async fn given_a_fetch_below_a_seen_end_should_leave_it_out_until_the_end_expires() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        let reading = board.wait_on("a", vec![from(0, 5)], &wake());
+        let reading = board.wait_on("a", vec![from(0, 5)], &wake(), None);
         watch.observe(&[seen(0, 9)]);
         let now = Instant::now();
         let wanted = watch.wanted(&[floor(0, 0)], now);
@@ -1167,7 +1371,7 @@ mod tests {
         assert!(wanted.waited_on);
         assert_eq!(wanted.recheck_at, Some(now + SEEN_TTL));
 
-        let waits_on = board.wait_on("a", vec![from(0, 9)], &wake());
+        let waits_on = board.wait_on("a", vec![from(0, 9)], &wake(), None);
         assert_eq!(watch.wanted(&[floor(0, 0)], now).starts, vec![(0, 9)]);
         drop(waits_on);
         let later = now + SEEN_TTL;
@@ -1182,7 +1386,7 @@ mod tests {
         let new_waits = |offset| {
             let mut new_waits = Box::pin(watch.new_waits());
             new_waits.as_mut().enable();
-            let wait = board.wait_on("a", vec![from(0, offset)], &wake());
+            let wait = board.wait_on("a", vec![from(0, offset)], &wake(), None);
             (futures::FutureExt::now_or_never(new_waits).is_some(), wait)
         };
         let (first, _first) = new_waits(5);
@@ -1203,9 +1407,9 @@ mod tests {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
         let (behind, caught_up, other) = (wake(), wake(), wake());
-        let _behind = board.wait_on("a", vec![from(0, 5)], &behind);
-        let _caught_up = board.wait_on("a", vec![from(0, 9)], &caught_up);
-        let _other = board.wait_on("a", vec![from(1, 0)], &other);
+        let _behind = board.wait_on("a", vec![from(0, 5)], &behind, None);
+        let _caught_up = board.wait_on("a", vec![from(0, 9)], &caught_up, None);
+        let _other = board.wait_on("a", vec![from(1, 0)], &other, None);
 
         watch.observe(&[seen(0, 9)]);
         assert!(woken(&behind));
@@ -1225,83 +1429,212 @@ mod tests {
         assert_eq!(board.seen("a", later + SEEN_TTL), Vec::new());
     }
 
-    /// The partitions and first offsets of the pages that `wait` got.
-    fn pages_of(wait: &WaitGuard) -> Vec<(u32, u64)> {
-        let mut pages: Vec<(u32, u64)> = wait
-            .take_pages()
-            .into_values()
-            .map(|page| (page.partition, page.first))
+    /// The mailbox of a Fetch that reads each of `reads`, a partition of the topic in slot 0 and
+    /// an offset, with no bound on bytes.
+    fn mailbox(reads: &[(u32, u64)]) -> Arc<Mailbox> {
+        let reads = reads
+            .iter()
+            .map(|&(partition, offset)| ((0, partition), offset, usize::MAX));
+        Arc::new(Mailbox::new(usize::MAX, reads))
+    }
+
+    /// The partition, offset and end of each run that `mailbox` holds.
+    fn runs_of(mailbox: &Mailbox) -> Vec<(u32, u64, u64)> {
+        let mut runs: Vec<(u32, u64, u64)> = mailbox
+            .take()
+            .into_iter()
+            .map(|((_, partition), run)| (partition, run.offset(), run.end()))
             .collect();
-        pages.sort_unstable();
-        pages
+        runs.sort_unstable();
+        runs
+    }
+
+    /// A Fetch that waits on `partitions` of `topic`, whose records go to `mailbox`.
+    fn wait_with(
+        board: &ProbeBoard,
+        topic: &str,
+        partitions: Vec<WaitFrom>,
+        mailbox: &Arc<Mailbox>,
+    ) -> WaitGuard {
+        let inbox = Inbox::new(Arc::clone(mailbox), 0);
+        board.wait_on(topic, partitions, &wake(), Some(&inbox))
     }
 
     #[tokio::test]
     async fn given_a_page_that_a_record_wait_read_should_hand_it_only_to_the_fetches_inside_it() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        let at_start = board.wait_on("a", vec![from(0, 5)], &wake());
-        let inside = board.wait_on("a", vec![from(0, 6), from(1, 0)], &wake());
-        let below = board.wait_on("a", vec![from(0, 4)], &wake());
-        let past = board.wait_on("a", vec![from(0, 7)], &wake());
+        let at_start = mailbox(&[(0, 5)]);
+        let inside = mailbox(&[(0, 6), (1, 0)]);
+        let below = mailbox(&[(0, 4)]);
+        let past = mailbox(&[(0, 7)]);
+        let recreated = mailbox(&[(0, 5)]);
         let other_history = WaitFrom {
             incarnation: 2,
             ..from(0, 5)
         };
-        let recreated = board.wait_on("a", vec![other_history], &wake());
+        let _waits = [
+            wait_with(&board, "a", vec![from(0, 5)], &at_start),
+            wait_with(&board, "a", vec![from(0, 6), from(1, 0)], &inside),
+            wait_with(&board, "a", vec![from(0, 4)], &below),
+            wait_with(&board, "a", vec![from(0, 7)], &past),
+            wait_with(&board, "a", vec![other_history], &recreated),
+        ];
 
         watch.deliver(&[test_pages::page(0, 1, 5, &[b"x", b"y"])]);
 
-        assert_eq!(pages_of(&at_start), vec![(0, 5)]);
+        assert_eq!(runs_of(&at_start), vec![(0, 5, 7)]);
         assert_eq!(
-            pages_of(&inside),
-            vec![(0, 5)],
+            runs_of(&inside),
+            vec![(0, 6, 7)],
             "only its partition 0 has a page"
         );
         assert_eq!(
-            pages_of(&below),
+            runs_of(&below),
             Vec::new(),
             "records below the page wait for a poll"
         );
         assert_eq!(
-            pages_of(&past),
+            runs_of(&past),
             Vec::new(),
             "no record of the page at its offset"
         );
         assert_eq!(
-            pages_of(&recreated),
+            runs_of(&recreated),
             Vec::new(),
             "the page is of another history"
-        );
-        assert_eq!(
-            pages_of(&at_start),
-            Vec::new(),
-            "a take leaves nothing behind"
         );
     }
 
     #[tokio::test]
-    async fn given_a_newer_page_of_a_partition_should_replace_the_older_one() {
+    async fn given_pages_that_follow_each_other_should_keep_them_as_one_run() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        let wait = board.wait_on("a", vec![from(0, 5)], &wake());
-
+        let records = mailbox(&[(0, 5)]);
+        let first = wait_with(&board, "a", vec![from(0, 5)], &records);
         watch.deliver(&[test_pages::page(0, 1, 5, &[b"x"])]);
-        watch.deliver(&[test_pages::page(0, 1, 4, &[b"w", b"x", b"y"])]);
+        // Short of min_bytes, the Fetch waits on past the record that it holds.
+        let _next = wait_with(&board, "a", vec![from(0, 6)], &records);
+        drop(first);
+        watch.deliver(&[test_pages::page(0, 1, 6, &[b"y", b"z"])]);
 
-        let pages = wait.take_pages();
-        let page = pages.get(&0).expect("a page of partition 0");
-        assert_eq!((page.first, page.next), (4, 7));
+        let runs = records.take();
+        let run = &runs[&(0, 0)];
+        assert_eq!((run.offset(), run.end(), run.pages().len()), (5, 8, 2));
+    }
+
+    #[test]
+    fn given_pages_of_a_partition_should_keep_only_those_that_extend_its_run() {
+        let records = mailbox(&[(0, 5)]);
+        records.offer(0, &test_pages::page(0, 1, 6, &[b"late"]));
+        records.offer(0, &test_pages::page(0, 1, 5, &[b"x"]));
+        records.offer(0, &test_pages::page(0, 2, 6, &[b"recreated"]));
+        records.offer(0, &test_pages::page(0, 1, 9, &[b"gap"]));
+        records.offer(1, &test_pages::page(0, 1, 6, &[b"other topic"]));
+        records.offer(0, &test_pages::page(0, 1, 6, &[b"y", b"z"]));
+
+        let runs = records.take();
+        assert_eq!(runs.len(), 1);
+        let run = &runs[&(0, 0)];
+        assert_eq!((run.offset(), run.end(), run.pages().len()), (5, 8, 2));
+        assert_eq!(run.incarnation(), 1);
+        assert_eq!(
+            run.stored(),
+            run.pages().iter().map(WaitPage::bytes).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn given_pages_past_what_the_fetch_may_serve_should_leave_them_to_its_polls() {
+        let large = vec![7; 1000];
+        let page =
+            |partition, offset, payload: &[u8]| test_pages::page(partition, 1, offset, &[payload]);
+        let one = page(0, 0, &large).bytes();
+        let reads = [
+            ((0, 0), 0, usize::MAX),
+            ((0, 1), 0, usize::MAX),
+            ((0, 2), 0, 1),
+        ];
+        let records = Mailbox::new(one + one / 2, reads);
+        records.offer(0, &page(0, 0, &large));
+        records.offer(0, &page(1, 0, &large));
+        records.offer(0, &page(2, 0, b"small"));
+        records.offer(0, &page(2, 1, b"next"));
+
+        let runs = records.take();
+        let mut kept: Vec<(u32, usize)> = runs
+            .iter()
+            .map(|(&(_, partition), run)| (partition, run.pages().len()))
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            vec![(0, 1), (2, 1)],
+            "partition 1 passes the size of the response, and partition 2 its own budget"
+        );
+
+        let tiny = Mailbox::new(10, [((0, 0), 0, usize::MAX)]);
+        tiny.offer(0, &page(0, 0, &large));
+        assert_eq!(tiny.take().len(), 1, "the first page, whatever its size");
+    }
+
+    #[tokio::test]
+    async fn given_records_seen_past_one_partition_should_not_cover_another_without_a_wait() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let both = board.wait_on("a", vec![from(0, 5), from(1, 5)], &wake(), None);
+        watch.observe(&[seen(0, 9)]);
+        assert!(
+            !both.covered(),
+            "a write to partition 1 still needs a probe"
+        );
+
+        let _cover = watch.cover(&[(1, 5)]);
+        assert!(both.covered(), "records past partition 0, and a wait on 1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_records_seen_at_some_time_should_tell_them_from_older_ones() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let wait = board.wait_on("a", vec![from(0, 5)], &wake(), None);
+        watch.observe(&[seen(0, 9)]);
+        let after = Instant::now() + Duration::from_millis(1);
+        assert!(wait.records_since(Instant::now()));
+        assert!(!wait.records_since(after), "they came before");
+
+        sleep(Duration::from_millis(1)).await;
+        watch.observe(&[seen(0, 10)]);
+        assert!(wait.records_since(after));
+        let past = board.wait_on("a", vec![from(0, 10)], &wake(), None);
+        assert!(!past.records_since(after), "none past its offset");
+    }
+
+    #[tokio::test]
+    async fn given_a_record_wait_that_ends_should_wake_the_fetches_that_it_alone_covered() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let (covered, below) = (wake(), wake());
+        let _covered = board.wait_on("a", vec![from(0, 5)], &covered, None);
+        let _below = board.wait_on("a", vec![from(0, 4)], &below, None);
+
+        let cover = watch.cover(&[(0, 5)]);
+        let newer = watch.cover(&[(0, 5)]);
+        drop(cover);
+        assert!(!woken(&covered), "a newer wait covers it still");
+        drop(newer);
+        assert!(woken(&covered), "it probes for a write left to the wait");
+        assert!(!woken(&below), "the wait never covered it");
     }
 
     #[tokio::test]
     async fn given_a_record_wait_in_flight_should_cover_only_the_fetches_at_or_past_its_start() {
         let board = ProbeBoard::default();
         let watch = watch_of(&board, "a").await;
-        let at_start = board.wait_on("a", vec![from(0, 5)], &wake());
-        let past = board.wait_on("a", vec![from(0, 9)], &wake());
-        let below = board.wait_on("a", vec![from(0, 4)], &wake());
-        let two = board.wait_on("a", vec![from(0, 6), from(1, 0)], &wake());
+        let at_start = board.wait_on("a", vec![from(0, 5)], &wake(), None);
+        let past = board.wait_on("a", vec![from(0, 9)], &wake(), None);
+        let below = board.wait_on("a", vec![from(0, 4)], &wake(), None);
+        let two = board.wait_on("a", vec![from(0, 6), from(1, 0)], &wake(), None);
         assert!(!at_start.covered(), "no wait in flight");
 
         let cover = watch.cover(&[(0, 5)]);
@@ -1326,7 +1659,7 @@ mod tests {
         let watch = watch_of(&board, "a").await;
         watch.observe(&[seen(0, 50)]);
         let (old, new) = (wake(), wake());
-        let _old = board.wait_on("a", vec![from(0, 10)], &old);
+        let _old = board.wait_on("a", vec![from(0, 10)], &old, None);
 
         let mut new_waits = Box::pin(watch.new_waits());
         new_waits.as_mut().enable();
@@ -1334,7 +1667,7 @@ mod tests {
             incarnation: 2,
             ..from(0, 0)
         };
-        let _new = board.wait_on("a", vec![recreated], &new);
+        let _new = board.wait_on("a", vec![recreated], &new, None);
         assert!(
             futures::FutureExt::now_or_never(new_waits).is_some(),
             "a new wait at once"

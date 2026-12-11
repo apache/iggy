@@ -24,6 +24,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::future::join_all;
 use iggy::prelude::{
     Client, Consumer, IggyClient, IggyError, MIN_DEFERRED_POLL_MAX_BYTES, MessageClient, Partition,
     PollOptions, PolledMessages, PollingStrategy, TopicClient,
@@ -252,17 +253,15 @@ impl LazyClient {
         sign_out_and_shut_down(&client).await
     }
 
-    /// Closes each client that connected, and returns the first error. A client that fails to
-    /// shut down stops none of the others.
+    /// Closes each client that connected, all at once, and returns the first error. A client that
+    /// is slow to sign out or fails to shut down holds up none of the others.
     pub(super) async fn close_all(
         clients: impl IntoIterator<Item = &Self>,
     ) -> Result<(), BridgeError> {
-        let mut closed = Ok(());
-        for client in clients {
-            let shutdown = client.close().await;
-            closed = closed.and(shutdown);
-        }
-        closed
+        join_all(clients.into_iter().map(Self::close))
+            .await
+            .into_iter()
+            .fold(Ok(()), Result::and)
     }
 }
 

@@ -843,8 +843,10 @@ Limits:
   After that, Fetch polls it and the log warns once. Counters that drift read the same way.
   `ListOffsets` answers 6 for it all along, and warns too.
 - A Produce through the gateway wakes a waiting Fetch of that topic at once. That includes a
-  Produce that ends during the Fetch's first read. Where a record wait covers the Fetch, the wait
-  reads the records of the Produce and hands them over, so the Fetch neither probes nor polls.
+  Produce that ends during the Fetch's first read. Where record waits cover each partition that the
+  Fetch waits on in that topic, a wait reads the records of the Produce and hands them over, so the
+  Fetch neither probes nor polls. If those waits end with no records of the topic after the
+  Produce, as when a wait fails, the Fetch probes the topic then.
 - Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
   soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
   that Fetches wait on, from the offsets that they read from: one wait for each group of those
@@ -853,12 +855,16 @@ Limits:
   Iggy clients of 32 waits each. The waits that the Fetches of one connection start take at most
   32 places, a quarter of that limit, so a consumer of many topics leaves room for the others. A
   group stays until no Fetch waits on its partitions for 2 s. A topic of one partition needs one
-  wait, so with consumers of more topics than that limit, the topics past it wait for probe
-  rounds, up to about 100 ms.
-- A record wait reads the records that end it, up to 1,000 records and 1 MiB, and hands them to
-  the Fetches that it wakes from an offset among them. Those Fetches serve them with no poll of
-  their own. A wait names only the partitions where a Fetch waits for a new record, not the ones
-  where the Fetches have records to read.
+  wait. With consumers of more topics than that limit, the topics past it see such writes at probe
+  rounds, as the last item of this list describes.
+- A record wait reads the records that end it, up to 1,000 records and 1 MiB. Iggy returns the
+  first record whatever its size, so a wait reads more when that record alone is larger. The wait
+  hands its records to the Fetches that it wakes from an offset among them. Those Fetches serve
+  them with no poll of their own, but in a read slot, as a poll. A Fetch that waits for
+  `min_bytes` keeps the records of one wait after the other, up to its `max_bytes` and the
+  `partition_max_bytes` of each partition, and polls for the rest. A wait names only the
+  partitions where a Fetch waits for a new record, not the ones where the Fetches have records to
+  read.
 - Record waits count against Iggy's quota of deferred polls, which the long polls of native
   clients share: `sharding.deferred_poll_max_pending_per_session` (64) for each record-wait
   client, which holds 32, and `sharding.deferred_poll_max_pending` (1024) for each shard. If native

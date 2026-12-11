@@ -28,7 +28,8 @@ use kafka_protocol::records::{
 };
 
 use super::*;
-use crate::protocol::probe_board::{Good, ProbeBoard};
+use crate::bridge::iggy_bridge::{WaitPage, test_pages};
+use crate::protocol::probe_board::{Good, ProbeBoard, TopicWatch};
 use crate::records::{MAPPING_VERSION, TimestampWindow, VERSION_HEADER, to_iggy};
 
 const CREATE_TIME: i64 = 1_700_000_000_123;
@@ -862,14 +863,14 @@ fn planned(
     found: &[(u32, PartitionProbe)],
     bytes_left: usize,
 ) -> Vec<Option<(u32, u32)>> {
-    planned_with(wanted, found, &vec![None; wanted.len()], bytes_left)
+    planned_with(wanted, found, &[], bytes_left)
 }
 
-/// [`planned`], with the bytes of the records that record waits read for each partition.
+/// [`planned`], with the run of records that record waits read for each partition.
 fn planned_with(
     wanted: &[Wanted<'_>],
     found: &[(u32, PartitionProbe)],
-    kept: &[Option<usize>],
+    kept: &[Option<&Run>],
     bytes_left: usize,
 ) -> Vec<Option<(u32, u32)>> {
     let probes = probes(found);
@@ -948,10 +949,19 @@ fn given_no_budget_left_when_planning_first_polls_should_still_poll_for_the_reco
 fn given_records_that_a_record_wait_read_when_planning_first_polls_should_poll_none_for_them() {
     let found = [(0, probe(1000, 100)), (1, probe(1000, 100))];
     let wanted = [want(0, 0), want(1, 0)];
+    let mailbox = Mailbox::new(usize::MAX, [((0, 0), 0, usize::MAX)]);
+    let payload = vec![7; 100_000];
+    mailbox.offer(0, &test_pages::page(0, 0, 0, &[&payload[..]]));
+    let runs = mailbox.take();
+    let run = &runs[&(0, 0)];
+    let left = 150_000 - run.bytes();
     assert_eq!(
-        planned_with(&wanted, &found, &[Some(100_000), None], 150_000),
-        vec![None, Some((500, MIB))],
-        "the kept records spend 100 kB, and the next partition polls for the rest"
+        planned_with(&wanted, &found, &[Some(run), None], 150_000),
+        vec![
+            None,
+            Some((u32::try_from(left / 100).expect("a count"), MIB))
+        ],
+        "the kept records spend their bytes, and the next partition polls for the rest"
     );
 }
 
@@ -1577,29 +1587,195 @@ fn given_max_wait_when_converted_should_stay_between_zero_and_the_cap() {
 
 #[test]
 fn given_a_page_of_another_partition_history_should_tell_it_from_the_probe() {
-    let page_of = |incarnation| {
-        let context = iggy::prelude::PartitionContext {
-            incarnation,
-            ..iggy::prelude::PartitionContext::default()
-        };
-        PolledMessages::new(context, 0, 5, 0, Vec::new())
-    };
     let probe = PartitionProbe {
         incarnation: 7,
         ..probe(5, 10)
     };
-    assert!(
-        other_history(&page_of(8), probe),
-        "the topic was made again"
-    );
-    assert!(!other_history(&page_of(7), probe));
-    assert!(!other_history(&page_of(0), probe), "a page with no history");
+    assert!(other_history(8, probe), "the topic was made again");
+    assert!(!other_history(7, probe));
+    assert!(!other_history(0, probe), "a page with no history");
     let unknown = PartitionProbe {
         incarnation: 0,
         ..probe
     };
-    assert!(
-        !other_history(&page_of(8), unknown),
-        "a probe with no history"
+    assert!(!other_history(8, unknown), "a probe with no history");
+}
+
+/// The runs of a mailbox that reads partition 0 of the first topic from `offset`, after each of
+/// `pages` was offered to it.
+fn runs_of(offset: u64, pages: &[WaitPage]) -> Runs {
+    let mailbox = Mailbox::new(usize::MAX, [((0, 0), offset, usize::MAX)]);
+    for page in pages {
+        mailbox.offer(0, page);
+    }
+    mailbox.take()
+}
+
+/// The records of the kept `run` with `budget` bytes and `probe`.
+fn kept_records(run: &Run, budget: usize, probe: PartitionProbe) -> PolledMessages {
+    let outcome = kept_outcome(run, budget, probe).map(|outcome| outcome.page);
+    let Some(Page::Polled(Ok(records))) = outcome else {
+        panic!("the run decodes");
+    };
+    records
+}
+
+/// The offsets of the messages of `records`.
+fn polled_offsets(records: &PolledMessages) -> Vec<u64> {
+    records
+        .messages
+        .iter()
+        .map(|message| message.header.offset)
+        .collect()
+}
+
+/// A probe of partition 0 in history 1, with records up to `high_watermark`.
+const fn probe_in_history(high_watermark: u64) -> PartitionProbe {
+    PartitionProbe {
+        incarnation: 1,
+        ..probe(high_watermark, 10)
+    }
+}
+
+#[test]
+fn given_a_run_of_two_pages_when_kept_should_serve_their_records_in_order_up_to_the_budget() {
+    let runs = runs_of(
+        5,
+        &[
+            test_pages::page(0, 1, 5, &[b"a", b"b"]),
+            test_pages::page(0, 1, 7, &[b"c"]),
+        ],
     );
+    let run = &runs[&(0, 0)];
+    let records = kept_records(run, usize::MAX, probe_in_history(8));
+    assert_eq!(polled_offsets(&records), vec![5, 6, 7]);
+    assert_eq!(records.count, 3);
+    assert_eq!(
+        polled_offsets(&kept_records(run, 1, probe_in_history(8))),
+        vec![5],
+        "at least one record, as a poll returns"
+    );
+}
+
+#[test]
+fn given_a_probe_past_a_kept_run_when_read_should_poll_on_for_the_records_past_it() {
+    let runs = runs_of(5, &[test_pages::page(0, 1, 5, &[b"a"])]);
+    let newer = probe_in_history(9);
+    let mut polled = Polled::new(5, newer.high_watermark);
+    polled.add(kept_records(&runs[&(0, 0)], usize::MAX, newer));
+    assert!(!polled.done, "records 6 to 8 wait past the run");
+    assert_eq!(next_page(&polled, 1024 * 1024, 10), Some(3));
+
+    let mut caught_up = Polled::new(5, 6);
+    caught_up.add(kept_records(
+        &runs[&(0, 0)],
+        usize::MAX,
+        probe_in_history(6),
+    ));
+    assert!(caught_up.done, "the probe shows no more");
+}
+
+#[test]
+fn given_a_run_of_another_history_than_the_probe_should_leave_the_partition_to_a_poll() {
+    let runs = runs_of(5, &[test_pages::page(0, 1, 5, &[b"a"])]);
+    let behind = |offset, incarnation| Position::Behind {
+        at: FIRST,
+        offset,
+        probe: PartitionProbe {
+            incarnation,
+            ..probe_in_history(9)
+        },
+    };
+    assert!(kept_run(&behind(5, 1), &runs).is_some());
+    assert!(
+        kept_run(&behind(5, 2), &runs).is_none(),
+        "the topic was made again"
+    );
+    assert!(
+        kept_run(&behind(6, 1), &runs).is_none(),
+        "no run from that offset"
+    );
+}
+
+/// Starts a record watch of `topic` that does nothing, and hands it to the test.
+async fn watch_of(board: &ProbeBoard, topic: &str) -> TopicWatch {
+    let (handed, watch) = tokio::sync::oneshot::channel();
+    let started = board.watch(topic, move |watch| {
+        Some(async move {
+            let _ = handed.send(watch);
+        })
+    });
+    assert!(started);
+    watch.await.expect("the watch starts")
+}
+
+/// A Fetch that waits on partition 0 of topic `a` from offset 5, as the first topic.
+fn waiting(board: &ProbeBoard) -> BTreeMap<usize, WaitGuard> {
+    let from = WaitFrom {
+        partition: 0,
+        offset: 5,
+        incarnation: 1,
+    };
+    let wait = board.wait_on("a", vec![from], &Arc::new(Notify::new()), None);
+    BTreeMap::from([(0, wait)])
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_write_left_to_a_record_wait_when_the_wait_ends_should_probe_for_it_once() {
+    let board = ProbeBoard::default();
+    let watch = watch_of(&board, "a").await;
+    let waits = waiting(&board);
+    let cover = watch.cover(&[(0, 5)]);
+    assert!(waits[&0].covered());
+
+    let mut left = LeftWrites::default();
+    let written = Instant::now();
+    let due = left.leave_covered(vec![(0, written), (1, written)], &waits);
+    assert_eq!(
+        due,
+        vec![(1, written)],
+        "the Fetch waits on no partition of topic 1"
+    );
+    assert_eq!(left.lapsed(&waits), Vec::new(), "the wait covers it");
+    drop(cover);
+    assert_eq!(
+        left.lapsed(&waits),
+        vec![(0, written)],
+        "the wait ended with no records"
+    );
+    assert_eq!(left.lapsed(&waits), Vec::new(), "once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_write_left_to_a_record_wait_should_settle_on_records_or_a_probe_after_it() {
+    let board = ProbeBoard::default();
+    let watch = watch_of(&board, "a").await;
+    let waits = waiting(&board);
+    let _cover = watch.cover(&[(0, 5)]);
+    let before = Instant::now();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let written = Instant::now();
+
+    let mut left = LeftWrites::default();
+    assert_eq!(left.leave_covered(vec![(0, written)], &waits), Vec::new());
+    left.probed(0, before);
+    left.settle(0, &waits[&0]);
+    assert_eq!(
+        left.0.len(),
+        1,
+        "a probe from before the write, and no records"
+    );
+    left.probed(0, written);
+    assert!(left.0.is_empty(), "a probe after the write");
+
+    assert_eq!(left.leave_covered(vec![(0, written)], &waits), Vec::new());
+    let seen = SeenEnd {
+        partition: 0,
+        end: 9,
+        incarnation: 1,
+        record_size: 10,
+    };
+    watch.observe(&[seen]);
+    left.settle(0, &waits[&0]);
+    assert!(left.0.is_empty(), "records after the write");
 }
