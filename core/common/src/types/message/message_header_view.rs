@@ -23,6 +23,8 @@ use crate::{
     IggyMessageHeader, types::message::message_header::IGGY_MESSAGE_RESERVED_OFFSET_RANGE,
 };
 
+use super::message_header::header_field_bytes;
+
 /// A read-only, typed view into a message header in a raw buffer.
 ///
 /// This wraps a `&[u8]` slice of at least `IGGY_MESSAGE_HEADER_SIZE` bytes.
@@ -34,6 +36,7 @@ pub struct IggyMessageHeaderView<'a> {
 
 impl<'a> IggyMessageHeaderView<'a> {
     /// Creates a new `IggyMessageHeaderView` over `data`.
+    #[must_use]
     pub fn new(data: &'a [u8]) -> Self {
         debug_assert!(
             data.len() >= IGGY_MESSAGE_HEADER_SIZE,
@@ -43,54 +46,80 @@ impl<'a> IggyMessageHeaderView<'a> {
     }
 
     /// The stored checksum at the start of the header
+    #[must_use]
     pub fn checksum(&self) -> u64 {
-        let bytes = &self.data[IGGY_MESSAGE_CHECKSUM_OFFSET_RANGE];
-        u64::from_le_bytes(bytes.try_into().unwrap())
+        u64::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_CHECKSUM_OFFSET_RANGE,
+        ))
     }
 
     /// The 128-bit ID (16 bytes)
+    #[must_use]
     pub fn id(&self) -> u128 {
-        let bytes = &self.data[IGGY_MESSAGE_ID_OFFSET_RANGE];
-        u128::from_le_bytes(bytes.try_into().unwrap())
+        u128::from_le_bytes(header_field_bytes(self.data, IGGY_MESSAGE_ID_OFFSET_RANGE))
     }
 
     /// The `offset` field (8 bytes)
+    #[must_use]
     pub fn offset(&self) -> u64 {
-        let bytes = &self.data[IGGY_MESSAGE_OFFSET_OFFSET_RANGE];
-        u64::from_le_bytes(bytes.try_into().unwrap())
+        u64::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_OFFSET_OFFSET_RANGE,
+        ))
     }
 
     /// The `timestamp` field (8 bytes)
+    #[must_use]
     pub fn timestamp(&self) -> u64 {
-        let bytes = &self.data[IGGY_MESSAGE_TIMESTAMP_OFFSET_RANGE];
-        u64::from_le_bytes(bytes.try_into().unwrap())
+        u64::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_TIMESTAMP_OFFSET_RANGE,
+        ))
     }
 
     /// The `origin_timestamp` field (8 bytes)
+    #[must_use]
     pub fn origin_timestamp(&self) -> u64 {
-        let bytes = &self.data[IGGY_MESSAGE_ORIGIN_TIMESTAMP_OFFSET_RANGE];
-        u64::from_le_bytes(bytes.try_into().unwrap())
+        u64::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_ORIGIN_TIMESTAMP_OFFSET_RANGE,
+        ))
     }
 
     /// The size in bytes of the user headers
+    #[must_use]
     pub fn user_headers_length(&self) -> usize {
-        let bytes = &self.data[IGGY_MESSAGE_HEADERS_LENGTH_OFFSET_RANGE];
-        u32::from_le_bytes(bytes.try_into().unwrap()) as usize
+        u32::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_HEADERS_LENGTH_OFFSET_RANGE,
+        )) as usize
     }
 
     /// The size in bytes of the message payload
+    #[must_use]
     pub fn payload_length(&self) -> usize {
-        let bytes = &self.data[IGGY_MESSAGE_PAYLOAD_LENGTH_OFFSET_RANGE];
-        u32::from_le_bytes(bytes.try_into().unwrap()) as usize
+        u32::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_PAYLOAD_LENGTH_OFFSET_RANGE,
+        )) as usize
     }
 
     /// The reserved field (8 bytes)
+    #[must_use]
     pub fn reserved(&self) -> u64 {
-        let bytes = &self.data[IGGY_MESSAGE_RESERVED_OFFSET_RANGE];
-        u64::from_le_bytes(bytes.try_into().unwrap())
+        u64::from_le_bytes(header_field_bytes(
+            self.data,
+            IGGY_MESSAGE_RESERVED_OFFSET_RANGE,
+        ))
     }
 
-    /// Convert this view to a full IggyMessageHeader struct
+    /// Convert this view to a full `IggyMessageHeader` struct
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "both lengths are u32 fields that their getters widen to usize"
+    )]
+    #[must_use]
     pub fn to_header(&self) -> IggyMessageHeader {
         IggyMessageHeader {
             checksum: self.checksum(),

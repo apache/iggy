@@ -18,6 +18,7 @@
 use std::num::NonZeroUsize;
 
 /// Client-wide limits for active and retained replicated mutations.
+///
 /// Queued writers keep their frame bytes charged after completion or abandonment.
 /// Committing fetches use a separate pool with these same limits for active
 /// reservations and local unknown-progress blocks. That pool survives sessions
@@ -33,7 +34,9 @@ pub struct PendingOperationsConfig {
 }
 
 impl PendingOperationsConfig {
+    /// Default of `max_operations`: 256 mutations.
     pub const DEFAULT_MAX_OPERATIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+    /// Default of `max_bytes`: 64 MiB.
     pub const DEFAULT_MAX_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024 * 1024).unwrap();
 }
 

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The longest join grant an admission may carry, in microseconds: one week
+/// past the time the admission is prepared. The metadata group refuses a
+/// later `expires_at`.
 pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
 
 mod identity;

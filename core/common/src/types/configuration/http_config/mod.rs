@@ -15,6 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod http_client_config;
-pub(crate) mod http_client_config_builder;
-pub(crate) mod http_connection_string_options;
+pub mod http_client_config;
+pub mod http_client_config_builder;
+pub mod http_connection_string_options;

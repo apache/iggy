@@ -23,10 +23,12 @@ use crate::segment::Segment;
 use iggy_common::IggyByteSize;
 use journal::Journal;
 use server_common::SegmentStorage;
+use std::array;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::rc::Rc;
+use std::vec::Splice;
 
 /// Max sealed segments per partition that keep a resident read handle (fd +
 /// sparse index). Without a cap every sealed segment a reader ever touched pins
@@ -269,7 +271,7 @@ where
             .iter()
             .position(|&offset| offset == start_offset)
         {
-            self.sealed_lru.remove(pos);
+            let _: Option<u64> = self.sealed_lru.remove(pos);
         }
         self.sealed_lru.push_front(start_offset);
         if self.sealed_lru.len() > SEALED_READ_STATE_CAP {
@@ -341,10 +343,10 @@ where
         self.debug_assert_lockstep();
         let segment = self.segments.remove(0);
         let storage = self.storage.remove(0);
-        self.indexes.remove(0);
-        self.messages_writers.remove(0);
-        self.index_writers.remove(0);
-        self.sealed_read_state.remove(0);
+        let _: Option<IggyIndexCache> = self.indexes.remove(0);
+        let _: Option<Rc<MessagesWriter>> = self.messages_writers.remove(0);
+        let _: Option<Rc<IggyIndexWriter>> = self.index_writers.remove(0);
+        let _: SealedSegmentHandle = self.sealed_read_state.remove(0);
         self.sealed_lru
             .retain(|&offset| offset != segment.start_offset);
         Some((segment, storage))
@@ -363,36 +365,41 @@ where
         self.debug_assert_lockstep();
         let segment = self.segments.pop()?;
         let storage = self.storage.pop()?;
-        self.indexes.pop();
-        self.messages_writers.pop();
-        self.index_writers.pop();
-        self.sealed_read_state.pop();
+        let _: Option<Option<IggyIndexCache>> = self.indexes.pop();
+        let _: Option<Option<Rc<MessagesWriter>>> = self.messages_writers.pop();
+        let _: Option<Option<Rc<IggyIndexWriter>>> = self.index_writers.pop();
+        let _: Option<SealedSegmentHandle> = self.sealed_read_state.pop();
         self.sealed_lru
             .retain(|&offset| offset != segment.start_offset);
         Some((segment, storage))
     }
 
-    /// Put `segment` in the place of the segments at `slots`, whose offsets
-    /// it holds, and return those. It starts with a read state of its own:
+    /// Put `replacement` in the place of the segments at `slots`, whose
+    /// offsets it holds, and return those. It starts with a read state of its own:
     /// what a poll cached for one of the replaced segments describes other
     /// files.
     pub fn replace_segments(
         &mut self,
         slots: Range<usize>,
-        segment: Segment,
+        replacement: Segment,
         storage: SegmentStorage,
     ) -> Vec<Segment> {
         self.debug_assert_lockstep();
-        self.note_placed(&segment);
-        let replaced: Vec<Segment> = self.segments.splice(slots.clone(), [segment]).collect();
-        self.storage.splice(slots.clone(), [storage]);
-        self.indexes.splice(slots.clone(), [None]);
-        self.messages_writers.splice(slots.clone(), [None]);
-        self.index_writers.splice(slots.clone(), [None]);
+        self.note_placed(&replacement);
+        let replaced: Vec<Segment> = self.segments.splice(slots.clone(), [replacement]).collect();
+        let _: Splice<'_, array::IntoIter<SegmentStorage, 1>> =
+            self.storage.splice(slots.clone(), [storage]);
+        let _: Splice<'_, array::IntoIter<Option<IggyIndexCache>, 1>> =
+            self.indexes.splice(slots.clone(), [None]);
+        let _: Splice<'_, array::IntoIter<Option<Rc<MessagesWriter>>, 1>> =
+            self.messages_writers.splice(slots.clone(), [None]);
+        let _: Splice<'_, array::IntoIter<Option<Rc<IggyIndexWriter>>, 1>> =
+            self.index_writers.splice(slots.clone(), [None]);
         for handle in &self.sealed_read_state[slots.clone()] {
             handle.tracked.set(false);
         }
-        self.sealed_read_state
+        let _: Splice<'_, array::IntoIter<SealedSegmentHandle, 1>> = self
+            .sealed_read_state
             .splice(slots, [SealedSegmentHandle::default()]);
         self.sealed_lru.retain(|offset| {
             replaced
@@ -448,28 +455,34 @@ where
         &mut self.index_writers
     }
 
+    /// The newest segment, the one appends go to.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn active_segment(&self) -> &Segment {
         self.segments
             .last()
             .expect("active segment called on empty log")
     }
 
+    /// [`Self::active_segment`], to change it.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn active_segment_mut(&mut self) -> &mut Segment {
         self.segments
             .last_mut()
             .expect("active segment called on empty log")
-    }
-
-    pub fn active_storage(&self) -> &SegmentStorage {
-        self.storage
-            .last()
-            .expect("active storage called on empty log")
-    }
-
-    pub fn active_storage_mut(&mut self) -> &mut SegmentStorage {
-        self.storage
-            .last_mut()
-            .expect("active storage called on empty log")
     }
 
     pub const fn indexes(&self) -> &Vec<Option<IggyIndexCache>> {
@@ -485,13 +498,15 @@ where
         self.indexes.get(index).and_then(Option::as_ref)
     }
 
-    pub fn active_indexes(&self) -> Option<&IggyIndexCache> {
-        self.indexes
-            .last()
-            .expect("active indexes called on empty log")
-            .as_ref()
-    }
-
+    /// The index cache of the active segment, if resident.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn active_indexes_mut(&mut self) -> Option<&mut IggyIndexCache> {
         self.indexes
             .last_mut()
@@ -499,14 +514,15 @@ where
             .as_mut()
     }
 
-    pub fn clear_active_indexes(&mut self) {
-        let indexes = self
-            .indexes
-            .last_mut()
-            .expect("active indexes called on empty log");
-        *indexes = None;
-    }
-
+    /// Give the active segment an empty index cache unless it has one.
+    ///
+    /// # Panics
+    /// Panics on a log that holds no segment.
+    #[expect(
+        clippy::expect_used,
+        reason = "an empty log has no active segment, and the `# Panics` section makes a \
+                  segment the caller's precondition"
+    )]
     pub fn ensure_indexes(&mut self) {
         let indexes = self
             .indexes
@@ -533,12 +549,6 @@ where
         self.sealed_read_state.push(SealedSegmentHandle::default());
         self.debug_assert_lockstep();
     }
-
-    pub fn set_segment_indexes(&mut self, segment_index: usize, indexes: IggyIndexCache) {
-        if let Some(segment_indexes) = self.indexes.get_mut(segment_index) {
-            *segment_indexes = Some(indexes);
-        }
-    }
 }
 
 impl<J> SegmentedLog<J>
@@ -555,6 +565,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::journal::{PartitionJournal, PartitionJournalMemStorage};

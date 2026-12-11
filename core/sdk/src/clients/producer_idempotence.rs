@@ -35,12 +35,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Sends of one chunk with the same producer after an unknown outcome,
 /// before the send fails.
-pub(crate) const RESENDS: usize = 3;
+pub const RESENDS: usize = 3;
 
 type PartitionSequences = HashMap<u32, Arc<tokio::sync::Mutex<Sequence>>>;
 
 #[derive(Debug, Default)]
-pub(crate) struct Idempotence {
+pub struct Idempotence {
     /// Set when a newer copy of this producer wrote to a partition.
     fenced: AtomicBool,
     topics: Mutex<HashMap<Identifier, HashMap<Identifier, Arc<TopicProducer>>>>,
@@ -48,7 +48,7 @@ pub(crate) struct Idempotence {
 
 /// The producer of one stream and topic, as the caller spells them.
 #[derive(Debug, Default)]
-pub(crate) struct TopicProducer {
+pub struct TopicProducer {
     identity: Mutex<Identity>,
     sequences: Mutex<PartitionSequences>,
 }
@@ -63,7 +63,7 @@ struct Identity {
 /// The next sequence of one partition, under the producer id and the epoch
 /// that it counts for.
 #[derive(Debug, Default)]
-pub(crate) struct Sequence {
+pub struct Sequence {
     producer_id: u64,
     epoch: u16,
     next: u32,
@@ -115,7 +115,7 @@ impl Idempotence {
     }
 
     /// Records the written chunk of `count` messages that `producer` started.
-    pub(crate) fn advance(sequence: &mut Sequence, producer: BatchProducer, count: u32) {
+    pub(crate) const fn advance(sequence: &mut Sequence, producer: BatchProducer, count: u32) {
         sequence.next = producer.next(count).base_sequence();
     }
 
@@ -177,7 +177,7 @@ impl TopicProducer {
 /// partition's sequence lock. Dropped unwritten, also by a cancelled send, it
 /// moves the producer to the next epoch before the lock goes: the chunk can
 /// still land, so the next chunk must not reuse its sequence.
-pub(crate) struct PendingChunk<'a> {
+pub struct PendingChunk<'a> {
     topic_producer: &'a TopicProducer,
     sequence: tokio::sync::MutexGuard<'a, Sequence>,
     producer: BatchProducer,
@@ -185,7 +185,7 @@ pub(crate) struct PendingChunk<'a> {
 }
 
 impl<'a> PendingChunk<'a> {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         topic_producer: &'a TopicProducer,
         sequence: tokio::sync::MutexGuard<'a, Sequence>,
         producer: BatchProducer,
@@ -225,6 +225,10 @@ impl Drop for PendingChunk<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test code holds guards until its last check"
+)]
 mod tests {
     use super::*;
 

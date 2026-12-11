@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks the deferred polling golden vectors: the live codecs rebuild the
+//! canonical file byte for byte, every SDK copy matches it, and each vector
+//! decodes or fails as it says.
+
+#![expect(
+    clippy::panic,
+    reason = "test code stops at the first broken assumption"
+)]
+
 #[path = "../examples/deferred_polling_fixtures/schema.rs"]
 mod schema;
 

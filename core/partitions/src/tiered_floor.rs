@@ -101,6 +101,7 @@ impl TryFrom<&[u8]> for AdvanceTieredFloor {
 /// A command payload that is not an [`AdvanceTieredFloor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdvanceDecodeError {
+    /// Bytes in the payload.
     pub length: usize,
 }
 
@@ -229,7 +230,7 @@ where
                 continue;
             };
             if command.kind == ADVANCE_TIERED_FLOOR {
-                floor.apply(op, command);
+                let _: Applied = floor.apply(op, command);
             }
         }
         floor.tiered_up_to_offset()

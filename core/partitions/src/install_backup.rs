@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The backup that makes a destructive state transfer install crash-safe.
+//!
+//! [`begin`] links the partition's files into a backup before the install
+//! changes them, and [`finish`] retires the backup once the install is
+//! published. At boot, [`recover`] restores the backup of an install that a
+//! crash cut short.
+
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,13 +143,13 @@ pub async fn finish_with_storage<S: DurableStorage>(
 }
 
 async fn link_tree<S: DurableStorage>(
-    source: &Path,
-    target: &Path,
+    source_root: &Path,
+    target_root: &Path,
     skip_scratch: bool,
     synced_files: &BTreeSet<PathBuf>,
     storage: &S,
 ) -> io::Result<()> {
-    let mut pending = vec![(source.to_path_buf(), target.to_path_buf())];
+    let mut pending = vec![(source_root.to_path_buf(), target_root.to_path_buf())];
     let mut directories = Vec::new();
     let mut files_to_sync = Vec::new();
     while let Some((source, target)) = pending.pop() {

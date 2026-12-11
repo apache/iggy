@@ -297,7 +297,7 @@ async fn given_a_read_in_flight_when_the_store_of_a_seek_is_refused_should_keep_
     cluster.script(
         &endpoint(PRIMARY),
         STORE_CONSUMER_OFFSET_CODE,
-        [server.store(PAST_THE_END - 1)],
+        [ServerOffset::store(PAST_THE_END - 1)],
     );
 
     let (sought, ()) = tokio::join!(
@@ -406,7 +406,7 @@ async fn given_an_empty_probe_reply_with_the_zero_context_when_seeking_to_a_time
     let resumed = next_batch(&mut reader).await;
 
     assert_eq!(sought, Err(IggyError::TransientNotAccepted));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
     assert_eq!(
         partition_and_offsets(&resumed),
         (PARTITION, (SECOND_BATCH_START..PARTITION_END).collect())

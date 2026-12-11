@@ -636,7 +636,12 @@ async fn given_old_offsets_when_install_replaces_them_should_keep_cleanup_keys_a
                 installed = true;
                 break;
             }
-            _ => panic!("unexpected install continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
     assert!(installed && cleaned);
@@ -732,7 +737,13 @@ async fn given_durable_and_stranded_offsets_when_install_cleans_old_offsets_shou
                 installed = true;
                 break;
             }
-            _ => panic!("unexpected install continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Pending
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
     assert!(installed);

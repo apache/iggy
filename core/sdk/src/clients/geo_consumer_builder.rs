@@ -44,12 +44,14 @@ impl IggyGeoConsumerBuilder {
 
     /// Sets the topics that the consumer reads: the topic in this cluster, its shadow topics, or
     /// both. [`GeoSources::Both`] by default.
+    #[must_use]
     pub fn sources(self, sources: GeoSources) -> Self {
         Self { sources, ..self }
     }
 
     /// Sets how often the consumer looks for shadow topics that appeared or went away. Five
     /// seconds by default. [`IggyGeoConsumer::init`] refuses an interval too long to schedule.
+    #[must_use]
     pub fn discovery_interval(self, interval: NonZeroIggyDuration) -> Self {
         Self {
             discovery_interval: interval.get_duration(),
@@ -58,6 +60,7 @@ impl IggyGeoConsumerBuilder {
     }
 
     /// Builds the consumer. Call [`IggyGeoConsumer::init`] before consuming.
+    #[must_use]
     pub fn build(self) -> IggyGeoConsumer {
         IggyGeoConsumer::new(
             self.consumer.consumer_name().to_owned(),

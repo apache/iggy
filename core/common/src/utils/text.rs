@@ -19,15 +19,19 @@ use crate::IggyError;
 use base64::Engine;
 use base64::engine::general_purpose;
 
+/// The bytes of standard base64 text.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidFormat`] when `value` is not valid standard base64.
 pub fn from_base64_as_bytes(value: &str) -> Result<Vec<u8>, IggyError> {
-    let result = general_purpose::STANDARD.decode(value);
-    if result.is_err() {
-        return Err(IggyError::InvalidFormat);
-    }
-
-    Ok(result.unwrap())
+    general_purpose::STANDARD
+        .decode(value)
+        .map_err(|_| IggyError::InvalidFormat)
 }
 
+/// `value` as standard base64 text.
+#[must_use]
 pub fn as_base64(value: &[u8]) -> String {
     general_purpose::STANDARD.encode(value)
 }

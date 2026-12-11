@@ -155,11 +155,11 @@ pub const DEFAULT_CHECKPOINT_IDLE_DELAY: Duration = Duration::from_secs(30);
 /// Shipped default for [`PartitionConfig::checkpoint_max_delay`].
 pub const DEFAULT_CHECKPOINT_MAX_DELAY: Duration = Duration::from_mins(5);
 
-fn default_checkpoint_idle_delay() -> IggyDuration {
+const fn default_checkpoint_idle_delay() -> IggyDuration {
     IggyDuration::new(DEFAULT_CHECKPOINT_IDLE_DELAY)
 }
 
-fn default_checkpoint_max_delay() -> IggyDuration {
+const fn default_checkpoint_max_delay() -> IggyDuration {
     IggyDuration::new(DEFAULT_CHECKPOINT_MAX_DELAY)
 }
 

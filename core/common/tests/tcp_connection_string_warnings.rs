@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks that the TCP connection string parser warns at each use of the
+//! deprecated retry option and names its replacement.
+
+#![expect(
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it does not assert on"
+)]
+
 // Warning capture has its own test binary so concurrent parser tests cannot
 // race tracing's process-wide callsite registration.
 
