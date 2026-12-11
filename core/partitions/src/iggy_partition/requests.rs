@@ -152,7 +152,6 @@ where
 
     /// [`Self::on_request`] for a linked request that
     /// [`Self::on_linked_request`] checked against the end of the log.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn admit_linked_request(
         &mut self,
         message: Message<RoutedRequestHeader>,

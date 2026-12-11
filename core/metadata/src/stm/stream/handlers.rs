@@ -56,9 +56,9 @@ use iggy_common::wire_conversions::{
     resource_options_from_wire, resource_options_to_wire, resource_options_to_wire_split,
 };
 use iggy_common::{
-    HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, OptionsProvenance,
-    OptionsScope, ResourceOptions, TopicCreateOptions, TopicStats, TopicType, WrapSet,
-    fix_options_by_mode, public_options, stream_wrap_set, validate_geo_mode_switch,
+    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue,
+    OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions, TopicStats, TopicType,
+    WrapSet, fix_options_by_mode, public_options, stream_wrap_set, validate_geo_mode_switch,
     validate_read_cache,
 };
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
@@ -406,7 +406,7 @@ pub fn create_topic(
     state.revision = new_revision;
     state.namespace_revision = state.revision;
     if let Some(retired_cluster_uid) = fixed.and_then(FixedTopic::recovered_from) {
-        state.predecessors.insert(retired_cluster_uid);
+        let _: bool = state.predecessors.insert(retired_cluster_uid);
     }
 
     let Some(topic_stats) = new_topic_stats(state, stream_id, topic_id) else {
@@ -805,14 +805,7 @@ impl StateHandler for UpdateTopicResolvedRequest {
         let was_tiered = patched_topic.resolved.tiered_storage;
         let mode_before = patched_topic.resolved.geo_mode;
         patched_topic.set_options(options);
-        let mode_switched =
-            patched_topic.resolved.geo_mode != mode_before && !patched_topic.partitions.is_empty();
-        // Only a build that knows the option admits its enable, and only once
-        // every member of the cluster runs one, so every replica that applies
-        // this takes the same branch and bumps the same revision.
-        let newly_tiered = !was_tiered
-            && patched_topic.resolved.tiered_storage
-            && !patched_topic.partitions.is_empty();
+        let partition_changes = updated_partition_changes(patched_topic, was_tiered, mode_before);
         // A patch of options that the body leaves out changes nothing public.
         let after = stream
             .topics
@@ -828,23 +821,9 @@ impl StateHandler for UpdateTopicResolvedRequest {
             })
             .into_iter()
             .collect();
-        if newly_tiered {
+        for kind in partition_changes.into_iter().flatten() {
             state.revision = state.revision.wrapping_add(1);
-            state.record_topic_partition_changes(
-                stream_id,
-                topic_id,
-                PartitionChangeKind::TieringEnabled,
-            );
-        }
-        // Each replica of a partition takes the mode from the reconciler of
-        // its node, which this change wakes for the partition.
-        if mode_switched {
-            state.revision = state.revision.wrapping_add(1);
-            state.record_topic_partition_changes(
-                stream_id,
-                topic_id,
-                PartitionChangeKind::GeoModeSwitched,
-            );
+            state.record_topic_partition_changes(stream_id, topic_id, kind);
         }
         ApplyReply {
             changes,
@@ -874,6 +853,28 @@ fn geo_patch_fault(
         return Some(UpdateTopicResult::InvalidOptionValue);
     }
     None
+}
+
+/// The partition changes that an update leaves on `topic`, whose tiering and
+/// mode before it were `was_tiered` and `mode_before`, in the order that
+/// every replica records them. A topic without partitions has none.
+fn updated_partition_changes(
+    topic: &Topic,
+    was_tiered: bool,
+    mode_before: Option<GeoMode>,
+) -> [Option<PartitionChangeKind>; 2] {
+    let has_partitions = !topic.partitions.is_empty();
+    [
+        // Only a build that knows the option admits its enable, and only once
+        // every member of the cluster runs one, so every replica that applies
+        // this takes the same branch and bumps the same revision.
+        (!was_tiered && topic.resolved.tiered_storage && has_partitions)
+            .then_some(PartitionChangeKind::TieringEnabled),
+        // Each replica of a partition takes the mode from the reconciler of
+        // its node, which this change wakes for the partition.
+        (topic.resolved.geo_mode != mode_before && has_partitions)
+            .then_some(PartitionChangeKind::GeoModeSwitched),
+    ]
 }
 
 /// Why the size limit or the read cache settings that the patch leaves on

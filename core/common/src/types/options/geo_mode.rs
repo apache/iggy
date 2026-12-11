@@ -21,9 +21,11 @@ use strum::{AsRefStr, Display, EnumString};
 use super::Durability;
 
 /// How a geo topic writes its messages and how they reach the other
-/// datacenters. Only a geo topic has a mode. An update can switch a live
-/// topic between `geo` and `geo_tiered`, see [`GeoMode::may_switch_to`], and
-/// a `geo_link` topic keeps its mode.
+/// datacenters.
+///
+/// Only a geo topic has a mode. An update can switch a live topic between
+/// `geo` and `geo_tiered`, see [`GeoMode::may_switch_to`], and a `geo_link`
+/// topic keeps its mode.
 #[derive(
     Debug,
     Clone,
@@ -119,24 +121,27 @@ impl GeoMode {
     pub const fn may_switch_to(self, target: Self) -> bool {
         matches!(
             (self, target),
-            (Self::Geo, Self::Geo | Self::GeoTiered)
-                | (Self::GeoTiered, Self::Geo | Self::GeoTiered)
+            (Self::Geo | Self::GeoTiered, Self::Geo | Self::GeoTiered)
                 | (Self::GeoLink, Self::GeoLink)
         )
     }
 }
 
-/// The prefix of the names of the consumer groups that a link between two
-/// clusters keeps on the `geo_link` topics of the cluster it pulls from, see
-/// [`link_group_name`]. Every group under the prefix holds that cluster's
+/// The prefix of the names of the consumer groups that a link keeps, see
+/// [`link_group_name`].
+///
+/// A link between two clusters keeps them on the `geo_link` topics of the
+/// cluster it pulls from. Every group under the prefix holds that cluster's
 /// retention for the link, and is no consumer's position, so it never travels
 /// to another datacenter.
 pub const LINK_GROUP_PREFIX: &str = "__link_";
 
 /// The consumer group of a `geo_link` topic under which the peer `origin`
-/// keeps the position of what it pulled, as an external group offset of each
-/// partition. The topic keeps every message above the lowest such position.
-/// Deleting the group releases what it holds.
+/// keeps the position of what it pulled.
+///
+/// The position is an external group offset of each partition. The topic
+/// keeps every message above the lowest such position. Deleting the group
+/// releases what it holds.
 ///
 /// A client that joins the group, or polls and commits through it, stores
 /// consumer group offsets, which are kept apart from the external group

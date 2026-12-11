@@ -406,14 +406,18 @@ pub enum ShadowTopicRequest {
     /// of the peer that came from `source.cluster_uid` comes from `successor`
     /// from now on. `source.stream_id` is not read.
     FollowSuccessor {
+        /// The peer and the retired cluster whose shadow streams move.
         source: ShadowStream,
+        /// The cluster that took back the retired cluster's store.
         successor: u128,
     },
     /// The peer switched its topic between `geo` and `geo_tiered`: the
     /// shadow topic reports `geo_mode` from now on. A switch to or from
     /// `geo_link` does not happen, as that mode is chosen at creation.
     SetGeoMode {
+        /// The shadow topic.
         target: ShadowTopicTarget,
+        /// The mode the peer's topic switched to.
         geo_mode: GeoMode,
     },
 }
@@ -1395,29 +1399,29 @@ fn set_geo_mode(
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
     // Read first: `make_mut` copies a stream that a checkpoint capture shares.
-    let stream = &state.items[stream_id];
-    let Some(topic) = stream.topics.get(topic_id) else {
+    let current_stream = &state.items[stream_id];
+    let Some(current_topic) = current_stream.topics.get(topic_id) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    let Some(shadow) = topic.shadow else {
+    let Some(shadow) = current_topic.shadow else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
     if shadow.geo_mode == geo_mode || shadow.is_linked() || geo_mode.is_link() {
         return ApplyReply::ok(Bytes::new());
     }
-    let before = topic_body(stream, topic);
-    let options = topic.options.clone();
+    let before = topic_body(current_stream, current_topic);
+    let options = current_topic.options.clone();
     let Some(stream) = state
         .items
         .make_mut(stream_id, state.apply_context.metadata_op)
     else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    let Some(topic) = stream.topics.get_mut(topic_id) else {
+    let Some(updated_topic) = stream.topics.get_mut(topic_id) else {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     };
-    topic.shadow = Some(ShadowTopic { geo_mode, ..shadow });
-    topic.set_options(options);
+    updated_topic.shadow = Some(ShadowTopic { geo_mode, ..shadow });
+    updated_topic.set_options(options);
     let changes = stream
         .topics
         .get(topic_id)

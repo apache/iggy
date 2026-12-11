@@ -1186,9 +1186,23 @@ async fn plan_local_segment(
         index_path,
     )
     .await?;
+    mark_local_segment(identity, &mut plan, placed, previous_end, scratch).await?;
+    Ok(plan)
+}
+
+/// Record on `plan` whether its segment holds placed batches, and where the
+/// gap before it starts. Only a segment that does not follow the one before
+/// it, which ends at `previous_end`, can start after a gap, so a contiguous
+/// chain reads no batch here.
+async fn mark_local_segment(
+    identity: PartitionIdentity<'_>,
+    plan: &mut PlannedSegment,
+    placed: bool,
+    previous_end: Option<u64>,
+    scratch: &mut ScanScratch,
+) -> Result<(), PartitionRecoveryError> {
+    let start_offset = plan.segment.start_offset;
     plan.segment.holds_placed = placed;
-    // Only a segment that does not follow the one before it can start
-    // after a gap, so a contiguous chain reads no batch here.
     let follows_previous = previous_end.is_some_and(|end| end.checked_add(1) == Some(start_offset));
     plan.gap_start = if placed || follows_previous {
         None
@@ -1203,7 +1217,7 @@ async fn plan_local_segment(
         .await?
     };
     plan.segment.starts_after_gap = plan.gap_start.is_some();
-    Ok(plan)
+    Ok(())
 }
 
 /// The plan of a local segment from the bounds its walk derived.
@@ -1857,8 +1871,9 @@ pub async fn read_gap_start(messages_path: &str, start_offset: u64) -> io::Resul
     if size < COMMAND_HEADER_SIZE as u64 {
         return Ok(None);
     }
-    let compio::BufResult(read, header) = file.read_exact_at(vec![0; COMMAND_HEADER_SIZE], 0).await;
-    read?;
+    let compio::BufResult(header_read, header) =
+        file.read_exact_at(vec![0; COMMAND_HEADER_SIZE], 0).await;
+    header_read?;
     let Some(header) = BatchHeader::decode(&header).ok().filter(|header| {
         header.base_offset == start_offset
             && header.total_size() as u64 <= size.min(MAX_RECOVERABLE_BATCH_BYTES)
@@ -1866,8 +1881,9 @@ pub async fn read_gap_start(messages_path: &str, start_offset: u64) -> io::Resul
     }) else {
         return Ok(None);
     };
-    let compio::BufResult(read, batch) = file.read_exact_at(vec![0; header.total_size()], 0).await;
-    read?;
+    let compio::BufResult(batch_read, batch) =
+        file.read_exact_at(vec![0; header.total_size()], 0).await;
+    batch_read?;
     Ok(decode_batch_slice(&batch)
         .ok()
         .and_then(|batch| batch.header.linked)

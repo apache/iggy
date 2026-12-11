@@ -108,6 +108,9 @@ impl Permissioner {
     /// offset holds the topic's retention for a peer that pulls it, so
     /// deleting it lets retention remove what the peer has not pulled, as
     /// deleting segments would.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the topic.
     pub fn manage_link_group(
         &self,
         user_id: u32,

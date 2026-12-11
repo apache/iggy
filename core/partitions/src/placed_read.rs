@@ -330,7 +330,7 @@ impl PlacedReadPlan {
                         .iter()
                         .filter_map(|batch| match batch {
                             LogBatch::Placed(placed) => Some(*placed),
-                            _ => None,
+                            LogBatch::Whole { .. } | LogBatch::Stored { .. } => None,
                         })
                         .collect();
                     self.read_placed_blobs(&placed, &mut take, share).await?;
@@ -780,8 +780,8 @@ impl PlacedReadPlan {
             };
             if !segment.holds_placed {
                 let from_start = Wanted::reading_from(start, up_to);
-                let start = local_index_entry(directory, segment, &from_start).await;
-                walk_segment_headers(directory, segment, start, |_, header| {
+                let first_entry = local_index_entry(directory, segment, &from_start).await;
+                walk_segment_headers(directory, segment, first_entry, |_, header| {
                     walked.pass(header);
                     Ok(header.base_offset <= up_to)
                 })
@@ -1529,7 +1529,7 @@ impl WalkedProofs {
 
     /// Pass the whole batch of `header`, which needs no proof row.
     fn pass(&mut self, header: &BatchHeader) {
-        self.follows(header);
+        let _: bool = self.follows(header);
     }
 
     /// Take `batch`, whose placed record carries `checksum`, when it is in

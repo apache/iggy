@@ -414,13 +414,14 @@ where
             if segment.size.as_bytes_u64() != 0 {
                 return Err(IggyError::CannotWriteToFile);
             }
-            self.log.retire_back();
+            let _: Option<(Segment, SegmentStorage)> = self.log.retire_back();
             self.accept_empty_segment(installed);
-            self.segment_checksum_cache
+            let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+                .segment_checksum_cache
                 .borrow_mut()
                 .remove(&target.segment_start);
             if let Some(chain) = self.segment_chain.as_mut() {
-                chain.sealed(target.chain_record.as_ref(), start_offset);
+                let _: Vec<u64> = chain.sealed(target.chain_record.as_ref(), start_offset);
             }
             debug!(
                 target: "partitions::iggy_partition",

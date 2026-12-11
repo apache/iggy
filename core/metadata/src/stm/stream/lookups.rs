@@ -54,6 +54,7 @@ pub struct LinkedShadowSource {
 /// its position, see [`Streams::geo_link_holders`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeoLinkHolder {
+    /// The id of the group in the topic.
     pub group_id: u32,
     /// The `geo.origin` of the peer, from the group's name.
     pub origin: String,
@@ -412,7 +413,7 @@ impl Streams {
             let shadow = topic
                 .shadow
                 .filter(|shadow| shadow.is_linked() && !shadow.is_detached())?;
-            find_partition(&topic.partitions, namespace.partition_id())?;
+            let _: &Partition = find_partition(&topic.partitions, namespace.partition_id())?;
             Some(LinkedShadowSource {
                 origin: source.origin.clone(),
                 cluster_uid: source.cluster_uid,
@@ -488,7 +489,7 @@ impl Streams {
                 WireIdentifier::Numeric(id) => topic
                     .consumer_groups
                     .get(&u64::from(*id))
-                    .is_some_and(|group| is_link_group_name(&group.name)),
+                    .is_some_and(|consumer_group| is_link_group_name(&consumer_group.name)),
             }
         })
     }

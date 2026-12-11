@@ -61,7 +61,9 @@ pub const TIERED_STORAGE: &str = "tiered_storage";
 /// long-term segments hold. At most a finite `message_expiry`.
 pub const LOCAL_RETENTION_AGE: &str = "local_retention_age";
 /// Topic-wide cap on the uploaded segments a tiered topic keeps on local
-/// disk, and on the segments a geo topic in `geo` or `geo_tiered` keeps
+/// disk.
+///
+/// It also caps the segments that a geo topic in `geo` or `geo_tiered` keeps
 /// there once its long-term segments hold them. At most a finite
 /// `max_topic_size`.
 pub const LOCAL_RETENTION_SIZE: &str = "local_retention_size";

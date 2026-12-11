@@ -1301,7 +1301,7 @@ mod tests {
     /// Copy an object of `bytes` that the log committed as `source`.
     async fn copied(bytes: &[u8], source: &ManifestSegment) -> Result<Vec<u8>, MergeError> {
         let store = iggy_object_store::MemoryStore::new();
-        store
+        let _: iggy_object_store::PutOutcome = store
             .put(
                 "source",
                 iggy_object_store::PutBody::from_bytes(bytes.to_vec()),

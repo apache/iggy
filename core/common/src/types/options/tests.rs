@@ -539,7 +539,7 @@ fn explicit_options(entries: &[(OptionKey, &str)]) -> ResourceOptions {
 }
 
 #[test]
-fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot_have() {
+fn given_a_create_when_validating_geo_options_should_accept_what_its_type_can_have() {
     for admitted in [
         explicit_options(&[]),
         explicit_options(&[(OptionKey::TopicType, "normal")]),
@@ -577,6 +577,10 @@ fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot
     ] {
         assert_eq!(validate_geo_topic(&admitted), Ok(()));
     }
+}
+
+#[test]
+fn given_a_create_when_validating_geo_options_should_refuse_what_its_type_cannot_have() {
     let refusals = [
         (
             explicit_options(&[(OptionKey::GeoMode, "geo")]),
@@ -1431,7 +1435,7 @@ fn flush_threshold_ceilings_are_derived_from_the_segment_maximum() {
     // segment rotates. The message ceiling follows from the byte one: a
     // message costs at least its header on disk.
     assert_eq!(
-        MAX_MESSAGES_REQUIRED_TO_SAVE as u64,
+        u64::from(MAX_MESSAGES_REQUIRED_TO_SAVE),
         MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE
             / crate::IGGY_MESSAGE_HEADER_SIZE
                 .try_into()

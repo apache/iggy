@@ -987,7 +987,7 @@ const fn default_positions_resume_timeout() -> IggyDuration {
 
 /// Five seconds: an idle link reads each origin node about once in this
 /// time, and a read stays far inside the link's `request_timeout`.
-fn default_link_read_wait() -> IggyDuration {
+const fn default_link_read_wait() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
@@ -1016,11 +1016,11 @@ const fn default_link_reads_in_flight() -> u32 {
 
 /// A second, as `positions_publish_interval`: the origin holds about a
 /// second more than the shadow lacks.
-fn default_link_position_interval() -> IggyDuration {
+const fn default_link_position_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
-fn default_link_hold_max_age() -> IggyDuration {
+const fn default_link_hold_max_age() -> IggyDuration {
     IggyDuration::new_from_secs(7 * 24 * 60 * 60)
 }
 

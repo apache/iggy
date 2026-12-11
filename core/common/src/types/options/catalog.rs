@@ -1020,7 +1020,9 @@ pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
 }
 
 /// Resolve a topic's stored options, after storing what its mode fixes as
-/// derived entries, which its partitions and every read of it take:
+/// derived entries.
+///
+/// Its partitions and every read of it take those entries:
 /// [`GeoMode::DURABILITY`] for each of [`Durability::KEYS`] on a geo topic
 /// and on a shadow topic, and `tiered_storage` for a mode that always tiers.
 ///

@@ -130,12 +130,18 @@ pub enum ManifestBase {
 /// What a publish that the store answered did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestPublished {
-    /// The manifest is stored. `etag` is the stored object's, `None` when
-    /// the store named none and the next publish reads it first.
-    Stored { etag: Option<String> },
-    /// The store holds a manifest of `by`, a later view of this cluster
-    /// lifetime, so this primary is deposed and stored nothing.
-    Deposed { by: ManifestWriter },
+    /// The manifest is stored.
+    Stored {
+        /// The stored object's etag, `None` when the store named none and the
+        /// next publish reads it first.
+        etag: Option<String>,
+    },
+    /// The store holds a manifest of a later view of this cluster lifetime,
+    /// so this primary is deposed and stored nothing.
+    Deposed {
+        /// The writer of the stored manifest.
+        by: ManifestWriter,
+    },
 }
 
 /// Stores the manifests of a shard's partitions, behind a pointer, so the
@@ -910,6 +916,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::ops::Range;
@@ -1010,7 +1020,7 @@ mod tests {
             self.puts.set(self.puts.get() + 1);
             let gate = self.gate.borrow_mut().take();
             if let Some(gate) = gate {
-                let _ = gate.await;
+                let _: Option<()> = gate.await.ok();
             }
             let stored = self.store.put(key, body, options).await;
             if stored.is_ok() && self.lost_answers.get() > 0 {

@@ -591,7 +591,6 @@ impl RetiredSegmentFiles {
     /// Unlink the files and make that durable. Boot refuses an empty segment
     /// with another one after it, so the names must be gone before the
     /// planted segment can be read as part of the log.
-    #[allow(clippy::future_not_send)]
     async fn remove(&self) -> Result<(), IggyError> {
         for path in self.paths.iter().flatten() {
             match compio::fs::remove_file(path).await {

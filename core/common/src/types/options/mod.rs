@@ -474,8 +474,10 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
 }
 
 /// What the metadata primary knows of its cluster when it admits the create
-/// of a geo topic. Every node of a cluster runs the same `[tiered_storage]`
-/// and `[geo]` sections, so the primary's own answer stands for all of them.
+/// of a geo topic.
+///
+/// Every node of a cluster runs the same `[tiered_storage]` and `[geo]`
+/// sections, so the primary's own answer stands for all of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeoTopicAdmission {
     /// Whether every member of the cluster can tier topics: each passed the
@@ -524,9 +526,11 @@ pub fn admit_geo_topic(
 }
 
 /// Refuse an update that changes the mode of a topic other than as
-/// [`GeoMode::may_switch_to`] allows, given the topic's `stored` options and
-/// the `patched` ones the update would leave. A switch leaves the durability
-/// alone: every geo mode runs [`GeoMode::DURABILITY`].
+/// [`GeoMode::may_switch_to`] allows.
+///
+/// `stored` holds the topic's options and `patched` the ones the update would
+/// leave. A switch leaves the durability alone: every geo mode runs
+/// [`GeoMode::DURABILITY`].
 ///
 /// The rule reads the two maps alone, so the edge and the apply of the
 /// update give the same verdict.
@@ -1658,6 +1662,10 @@ fn option_input_map(
 /// their shard defaults. Topics without an options block (simulator, unit
 /// tests) have no resolved values to carry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one independent runtime knob"
+)]
 pub struct TopicRuntimeOptions {
     /// Size at which a segment is sealed. `None` is [`DEFAULT_SEGMENT_SIZE`].
     pub segment_size: Option<IggyByteSize>,

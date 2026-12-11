@@ -510,7 +510,11 @@ where
         })
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk over the committed journal entries, whose stop rules share the \
+                  running chunk state"
+    )]
     fn plan_materialization_chunk(
         &self,
         first_entry: usize,
