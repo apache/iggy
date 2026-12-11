@@ -88,17 +88,33 @@ runs:
       env:
         IGGY_PATH: ${{ runner.temp }}/iggy-java-data
 
+    - name: Start Iggy server (no quorum)
+      if: inputs.task == 'test'
+      id: iggy-no-quorum
+      uses: ./.github/actions/utils/server-start-no-quorum
+      with:
+        name: java
+
     - name: Test
       if: inputs.task == 'test'
       shell: bash
       working-directory: foreign/java
       env:
         USE_EXTERNAL_SERVER: true
+        EXTERNAL_NO_QUORUM_TCP_ADDRESS: ${{ steps.iggy-no-quorum.outputs.tcp_address }}
       run: |
         TIMEFORMAT='Java test compilation: %3R seconds'
         time ./gradlew testClasses
         TIMEFORMAT='Java tests: %3R seconds'
         time ./gradlew test
+
+    # Cluster node 1 below listens on 8093, the TCP port of this node, for WebSocket.
+    - name: Stop Iggy server (no quorum)
+      if: always() && inputs.task == 'test'
+      uses: ./.github/actions/utils/server-stop
+      with:
+        pid-file: ${{ steps.iggy-no-quorum.outputs.pid_file }}
+        log-file: ${{ steps.iggy-no-quorum.outputs.log_file }}
 
     - name: Check for ByteBuf leaks
       if: ${{ !cancelled() && inputs.task == 'test' }}

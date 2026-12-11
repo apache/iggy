@@ -33,10 +33,6 @@ enum Environment {
         try required("IGGY_TCP_ADDRESS")
     }
 
-    static func noQuorumAddress() throws -> String {
-        try required("IGGY_TCP_ADDRESS_NO_QUORUM")
-    }
-
     static func rootCredentials() throws -> (username: String, password: String) {
         (try required("IGGY_ROOT_USERNAME"), try required("IGGY_ROOT_PASSWORD"))
     }

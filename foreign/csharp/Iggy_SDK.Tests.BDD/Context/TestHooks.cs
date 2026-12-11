@@ -36,7 +36,6 @@ public class TestHooks
         _context.LastStreamKey = null;
         _context.LastRawResponse = null;
         _context.LastRawError = null;
-        _context.LastCallError = null;
     }
 
     [AfterScenario]
