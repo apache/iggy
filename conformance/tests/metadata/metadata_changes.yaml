@@ -124,7 +124,9 @@ tests:
               stream_id: {$$ref: stream_id}
               stream_created_op: {$$ref: created_op}
               op: {$$capture: deleted_op}
-              requested_op: {$$not: {$$any: [null, {$$gte: {$$ref: deleted_op}}]}}
+              # Only an integer below deleted_op matches. The matcher has no strict bound and no conjunction,
+              # so the expectation rejects a value that is not an integer or is at or above deleted_op.
+              requested_op: {$$not: {$$any: [{$$not: {$$type: integer}}, {$$gte: {$$ref: deleted_op}}]}}
 
   - description: Keyed stream changes carry fingerprints and no key.
     create_entities:
