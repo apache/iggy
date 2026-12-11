@@ -22,6 +22,7 @@ use crate::{
     BinaryClient, ConsumerGroup, ConsumerGroupAssignment, ConsumerGroupClient,
     ConsumerGroupDetails, Identifier, IggyError, NamedPageQuery, Page,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -133,16 +134,17 @@ impl<B: BinaryClient> ConsumerGroupClient for B {
         let wire_stream_id = identifier_to_wire(stream_id)?;
         let wire_topic_id = identifier_to_wire(topic_id)?;
         let wire_group_id = identifier_to_wire(group_id)?;
-        self.send_raw_with_response(
-            DELETE_CONSUMER_GROUP_CODE,
-            DeleteConsumerGroupRequest {
-                stream_id: wire_stream_id,
-                topic_id: wire_topic_id,
-                group_id: wire_group_id,
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                DELETE_CONSUMER_GROUP_CODE,
+                DeleteConsumerGroupRequest {
+                    stream_id: wire_stream_id,
+                    topic_id: wire_topic_id,
+                    group_id: wire_group_id,
+                }
+                .to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -156,16 +158,17 @@ impl<B: BinaryClient> ConsumerGroupClient for B {
         let wire_stream_id = identifier_to_wire(stream_id)?;
         let wire_topic_id = identifier_to_wire(topic_id)?;
         let wire_group_id = identifier_to_wire(group_id)?;
-        self.send_raw_with_response(
-            JOIN_CONSUMER_GROUP_CODE,
-            JoinConsumerGroupRequest {
-                stream_id: wire_stream_id,
-                topic_id: wire_topic_id,
-                group_id: wire_group_id,
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                JOIN_CONSUMER_GROUP_CODE,
+                JoinConsumerGroupRequest {
+                    stream_id: wire_stream_id,
+                    topic_id: wire_topic_id,
+                    group_id: wire_group_id,
+                }
+                .to_bytes(),
+            )
+            .await?;
         // Joining changes this member's assignment (and the group generation);
         // drop any cached assignment so the next group poll re-syncs. Key
         // format matches `binary_impls::messages::group_cache_key`.
@@ -184,16 +187,17 @@ impl<B: BinaryClient> ConsumerGroupClient for B {
         let wire_stream_id = identifier_to_wire(stream_id)?;
         let wire_topic_id = identifier_to_wire(topic_id)?;
         let wire_group_id = identifier_to_wire(group_id)?;
-        self.send_raw_with_response(
-            LEAVE_CONSUMER_GROUP_CODE,
-            LeaveConsumerGroupRequest {
-                stream_id: wire_stream_id,
-                topic_id: wire_topic_id,
-                group_id: wire_group_id,
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                LEAVE_CONSUMER_GROUP_CODE,
+                LeaveConsumerGroupRequest {
+                    stream_id: wire_stream_id,
+                    topic_id: wire_topic_id,
+                    group_id: wire_group_id,
+                }
+                .to_bytes(),
+            )
+            .await?;
         {
             let key = format!("{stream_id}|{topic_id}|{group_id}");
             self.consumer_group_state().invalidate_assignment(&key);

@@ -399,7 +399,7 @@ impl KafkaTopicSettings {
 }
 
 /// A topic's Kafka-visible settings, from one Iggy topic read.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopicConfigSnapshot {
     pub partitions_count: u32,
     pub message_expiry: IggyExpiry,
@@ -499,7 +499,7 @@ pub enum SettingChange<T> {
 }
 
 /// What one alter writes to an Iggy topic. A `None` field keeps the stored value.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TopicConfigUpdate {
     pub message_expiry: Option<SettingChange<IggyExpiry>>,
     pub max_topic_size: Option<SettingChange<MaxTopicSize>>,

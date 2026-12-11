@@ -18,16 +18,23 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 
+/// The client ports of a cluster node, one per transport.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct TransportEndpoints {
+    /// TCP port.
     pub tcp: u16,
+    /// QUIC port.
     pub quic: u16,
+    /// HTTP port.
     pub http: u16,
+    /// WebSocket port.
     pub websocket: u16,
 }
 
 impl TransportEndpoints {
-    pub fn new(tcp: u16, quic: u16, http: u16, websocket: u16) -> Self {
+    /// The ports in this order: TCP, QUIC, HTTP, WebSocket.
+    #[must_use]
+    pub const fn new(tcp: u16, quic: u16, http: u16, websocket: u16) -> Self {
         Self {
             tcp,
             quic,

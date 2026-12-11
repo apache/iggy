@@ -142,6 +142,7 @@ const REVISION_CHECKSUM_LEN: usize = 4;
 /// What a revision record holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevisionRecord {
+    /// The revision, from the record's first 8 little-endian bytes.
     pub revision: u64,
     /// `false` for the 8 bytes alone that a server before the checksum wrote.
     pub checked: bool,
@@ -174,7 +175,9 @@ pub async fn write_revision_record(
     file.write_all_at(record, 0).await.0?;
     file.sync_all().await?;
     if let Err(error) = compio::fs::rename(&temporary, path).await {
-        let _ = compio::fs::remove_file(&temporary).await;
+        // The rename error is the one to return. The next write of the record
+        // truncates a temporary left behind.
+        let _: Option<()> = compio::fs::remove_file(&temporary).await.ok();
         return Err(error);
     }
     DiskStorage.sync_directory(Path::new(directory)).await
@@ -272,7 +275,6 @@ pub async fn configure_consumer_offsets_with_storage<S: DurableStorage, B: Messa
 /// The errors of [`configure_consumer_offsets_with_storage`], except the clamp one. Consumer
 /// recovery may already have seeded the partition when group recovery fails, so callers must
 /// discard a failed recovery.
-#[allow(clippy::too_many_lines)]
 pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
     storage: &S,
     partition: &mut IggyPartition<B>,
@@ -300,7 +302,8 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     let mut consumer_offsets = ConsumerOffsets::new();
     for offset in recovered_consumers.entries {
         seed_recovered_offset(partition, ConsumerKind::Consumer, &offset);
-        consumer_offsets.insert(offset.consumer_id as usize, offset);
+        let _: Option<ConsumerOffset> =
+            consumer_offsets.insert(offset.consumer_id as usize, offset);
     }
 
     let recovered_groups = load_partition_group_offsets(
@@ -315,7 +318,7 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     let mut consumer_group_offsets = ConsumerGroupOffsets::new();
     for (group_id, offset) in recovered_groups.entries {
         seed_recovered_offset(partition, ConsumerKind::ConsumerGroup, &offset);
-        consumer_group_offsets.insert(group_id, offset);
+        let _: Option<ConsumerOffset> = consumer_group_offsets.insert(group_id, offset);
     }
 
     // A partition made before this kind existed has no directory for it. The checkpoint syncs
@@ -382,6 +385,16 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
         }
     }
     restore_emptied_marker(storage, partition).await?;
+    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
+    Ok(())
+}
+
+fn warn_offsets_over_limit<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    stream_id: usize,
+    topic_id: usize,
+    partition_id: usize,
+) {
     for kind in ConsumerKind::ALL {
         let count = partition.occupied_consumer_offset_count(kind);
         let limit = partition.consumer_offset_capacity_for(kind).limit();
@@ -397,7 +410,6 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
             );
         }
     }
-    Ok(())
 }
 
 /// Load the emptied-table marker, or remove it when the recovered table is not
@@ -579,7 +591,7 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
     // A descriptor cached by a replayed store would keep writing the replaced inode.
     partition.retire_consumer_offset_file(&offset.path);
     let Some(last_offset) = last_offset else {
-        delete_persisted_offset_with_storage(storage, &offset.path).await?;
+        let _: bool = delete_persisted_offset_with_storage(storage, &offset.path).await?;
         partition.forget_recovered_consumer_offset(offset.kind, offset.consumer_id);
         return Ok(());
     };
@@ -969,7 +981,10 @@ fn add_recovered_log<B: MessageBus>(
                 partition_id,
                 reason: PartitionRecoveryRefusal::ForeignChain { recorded },
             },
-            other => {
+            other @ (ChainError::Io(_)
+            | ChainError::Header
+            | ChainError::Record { .. }
+            | ChainError::NoDirectory) => {
                 error!(stream_id, topic_id, partition_id, error = %other, "failed to keep the recovered segment chain");
                 IggyError::CannotReadPartitions.into()
             }
@@ -1063,6 +1078,11 @@ async fn load_partition_group_offsets<S: DurableStorage>(
 /// sync) is transient I/O and stays node-fatal: a retried boot can still
 /// serve the partition, while fencing would quarantine healthy data (and at
 /// `replica_count = 1` tombstone the partition outright).
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only `SegmentSizeMismatchAtOpen` of `IggyError` refuses the partition, and every \
+              other error passes on as it is"
+)]
 fn hydrate_reopen_error(
     source: IggyError,
     partition_dir: &str,

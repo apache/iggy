@@ -33,7 +33,7 @@ impl Display for ClusterMetadata {
         let nodes = self
             .nodes
             .iter()
-            .map(|node| node.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>();
 
         write!(

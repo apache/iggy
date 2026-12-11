@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 /// The arguments used by the `ClientProviderConfig` to create a client.
+///
 /// We are not using default values here because we want to be able to
 /// distinguish between the default value and the value that was not
 /// provided by the user. This allows us to fallback to values provided
@@ -46,6 +47,10 @@ pub struct ArgsOptional {
     /// Optional username for initial login
     ///
     /// [default: DEFAULT_ROOT_USERNAME]
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints these doc comments as the CLI help text"
+    )]
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credentials_username: Option<String>,
@@ -53,6 +58,10 @@ pub struct ArgsOptional {
     /// Optional password for initial login
     ///
     /// [default: DEFAULT_ROOT_PASSWORD]
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints these doc comments as the CLI help text"
+    )]
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credentials_password: Option<String>,
@@ -60,6 +69,10 @@ pub struct ArgsOptional {
     /// The optional API URL for the HTTP transport
     ///
     /// [default: http://localhost:3000]
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints these doc comments as the CLI help text"
+    )]
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_api_url: Option<String>,
@@ -224,6 +237,10 @@ pub struct ArgsOptional {
 
 /// The arguments used by the `ClientProviderConfig` to create a client.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one transport flag"
+)]
 pub struct Args {
     /// The transport to use. Valid values are `quic`, `http`, `tcp` and `ws`
     pub transport: String,
@@ -237,10 +254,10 @@ pub struct Args {
     /// The optional number of retries for the HTTP transport
     pub http_retries: u32,
 
-    // The optional username for initial login
+    /// Username for the initial login, `DEFAULT_ROOT_USERNAME` by default.
     pub username: String,
 
-    // The optional password for initial login
+    /// Password for the initial login, `DEFAULT_ROOT_PASSWORD` by default.
     pub password: String,
 
     /// The optional client address for the TCP transport
@@ -360,6 +377,7 @@ impl Args {
     ///
     /// Transport names are case-sensitive. Returns `None` for an unsupported name.
     /// For HTTP, removes `http://` from the API URL.
+    #[must_use]
     pub fn get_server_address(&self) -> Option<String> {
         match TransportProtocol::from_str(&self.transport).ok()? {
             TransportProtocol::Quic => Some(self.quic_server_address.clone()),
@@ -374,7 +392,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             transport: "tcp".to_string(),
-            encryption_key: "".to_string(),
+            encryption_key: String::new(),
             http_api_url: "http://localhost:3000".to_string(),
             http_retries: 3,
             username: DEFAULT_ROOT_USERNAME.to_string(),
@@ -397,13 +415,13 @@ impl Default for Args {
             quic_reconnection_interval: "1s".to_string(),
             quic_reconnection_reestablish_after: "5s".to_string(),
             quic_max_concurrent_bidi_streams: 10000,
-            quic_datagram_send_buffer_size: 100000,
+            quic_datagram_send_buffer_size: 100_000,
             quic_initial_mtu: 1200,
-            quic_send_window: 1000000,
-            quic_receive_window: 1000000,
-            quic_response_buffer_size: 1048576,
+            quic_send_window: 1_000_000,
+            quic_receive_window: 1_000_000,
+            quic_response_buffer_size: 1_048_576,
             quic_keep_alive_interval: 5000,
-            quic_max_idle_timeout: 100000,
+            quic_max_idle_timeout: 100_000,
             quic_validate_certificate: false,
             quic_heartbeat_interval: "5s".to_string(),
             websocket_server_address: "127.0.0.1:8092".to_string(),
@@ -422,7 +440,7 @@ impl Default for Args {
 
 impl From<Vec<ArgsOptional>> for Args {
     fn from(args_set: Vec<ArgsOptional>) -> Self {
-        let mut args = Args::default();
+        let mut args = Self::default();
 
         for optional_args in args_set {
             if let Some(transport) = optional_args.transport {

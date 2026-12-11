@@ -45,7 +45,6 @@ fn unlisted_segment_files(root: &Path, listed: &[StreamSegmentRef]) -> BTreeSet<
 /// Returns the state that the boot restored and the segment files that it
 /// removed. Fails unless it removed exactly the files that the root on
 /// disk does not list.
-#[allow(clippy::future_not_send)]
 async fn recover_crash_image(data_dir: &Path) -> (Vec<u8>, BTreeSet<String>) {
     let image = crash_image(data_dir);
     let root = image
@@ -98,7 +97,10 @@ impl ParkingBus {
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the bus parks only in its sleeps and accepts every send at once"
+)]
 impl MessageBus for ParkingBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -539,7 +541,6 @@ async fn given_a_merge_that_left_no_entry_when_a_checkpoint_adopts_it_should_lis
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_running_merge_when_checkpoints_end_should_remove_only_their_own_files_and_the_next_one_should_adopt_it()
  {
     const CHANGED_OP: u64 = THREE_RUNS_OP + 2;
@@ -969,7 +970,6 @@ async fn given_a_damaged_input_that_leaves_the_list_at_a_yield_of_its_merge_when
 /// Breaks the only file of a stream with `fault`. A checkpoint then lists
 /// the file again, a merge reads it, and the checkpoint after the merge
 /// must write a root that loads to the state in memory.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_after_a_merge_read(fault: ListedFileFault) {
     const UNAWARE_OP: u64 = THREE_RUNS_OP + 1;
     const REPAIR_OP: u64 = UNAWARE_OP + 1;
@@ -1301,7 +1301,6 @@ const LISTED_TO_LIVE_MAX: u64 = 3;
 /// and its outputs are no larger than its inputs. So each run but the two
 /// newest is more than twice the next one, and the oldest run is more than
 /// `2^(runs - 2)` times the smallest one.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_and_merge(metadata: &SegmentedMetadata, op: u64) {
     let coordinator = metadata.coordinator.as_ref().unwrap();
     let root = coordinator.snapshot_path();
@@ -1374,7 +1373,6 @@ async fn given_streams_created_then_removed_and_created_again_when_a_merge_follo
 /// the removal of the first `removed` of them, and a second checkpoint.
 /// Returns the op of that checkpoint and its list. The run of the
 /// removals is so small that the size rule leaves the first run out.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_streams_then_their_removal<C, J, S>(
     metadata: &IggyMetadata<C, J, S, TestMux>,
     streams: u32,
@@ -1668,7 +1666,6 @@ const COMMITS_AFTER_THE_MERGE: u64 = JOB_TRIGGER_OP / 2;
 /// ran, some commits followed, and the journal then filled ahead of the
 /// commits. Returns the op of the next append, which checkpoints inline,
 /// and the inputs of the merge.
-#[allow(clippy::future_not_send)]
 async fn fill_backup_to_the_margin_after_a_merge(
     md: &JobMetadata,
     jobs: &JobHandles,

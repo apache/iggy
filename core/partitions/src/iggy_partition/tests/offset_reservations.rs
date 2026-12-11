@@ -64,7 +64,19 @@ fn given_held_commits_when_more_are_deferred_should_keep_the_latest_per_target()
                 timestamp_monotonic,
                 ..
             } => (*target, *timestamp_monotonic),
-            other => panic!("held a non-commit action: {other:?}"),
+            other @ (consensus::VsrAction::SendStartViewChange { .. }
+            | consensus::VsrAction::SendDoViewChange { .. }
+            | consensus::VsrAction::SendRequestStartView { .. }
+            | consensus::VsrAction::SendStartView { .. }
+            | consensus::VsrAction::SendPrepareOk { .. }
+            | consensus::VsrAction::RetransmitPrepares { .. }
+            | consensus::VsrAction::RetryLocalWrite { .. }
+            | consensus::VsrAction::RebuildPipeline { .. }
+            | consensus::VsrAction::CommitJournal
+            | consensus::VsrAction::SendCommitReply { .. }
+            | consensus::VsrAction::SendRecoveryChallenge { .. }) => {
+                panic!("held a non-commit action: {other:?}")
+            }
         })
         .collect();
     assert_eq!(
@@ -793,7 +805,12 @@ async fn given_failed_install_frontier_write_when_install_aborts_should_never_wr
                 break;
             }
             crate::PartitionIoStep::Progress | crate::PartitionIoStep::Pending => {}
-            _ => panic!("unexpected install continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
     assert!(aborted);

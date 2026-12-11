@@ -53,6 +53,11 @@ use secrecy::{ExposeSecret, SecretString};
 /// Placeholder written in place of a redacted secret.
 pub const REDACTED: &str = "[REDACTED]";
 
+/// Writes the plaintext of the secret.
+///
+/// # Errors
+///
+/// The error of `serializer`.
 pub fn serialize_secret<S: serde::Serializer>(
     secret: &SecretString,
     serializer: S,
@@ -60,6 +65,11 @@ pub fn serialize_secret<S: serde::Serializer>(
     serializer.serialize_str(secret.expose_secret())
 }
 
+/// Writes the plaintext of the secret, or `None`.
+///
+/// # Errors
+///
+/// The error of `serializer`.
 pub fn serialize_optional_secret<S: serde::Serializer>(
     secret: &Option<SecretString>,
     serializer: S,
@@ -71,6 +81,10 @@ pub fn serialize_optional_secret<S: serde::Serializer>(
 }
 
 /// Writes [`REDACTED`] instead of the secret.
+///
+/// # Errors
+///
+/// The error of `serializer`.
 pub fn serialize_redacted<S: serde::Serializer>(
     _secret: &SecretString,
     serializer: S,
@@ -82,6 +96,10 @@ pub fn serialize_redacted<S: serde::Serializer>(
 ///
 /// Whether a credential is configured at all is not itself a secret, and
 /// collapsing `Some` to `null` would tell a reader the field is unset.
+///
+/// # Errors
+///
+/// The error of `serializer`.
 pub fn serialize_optional_redacted<S: serde::Serializer>(
     secret: &Option<SecretString>,
     serializer: S,

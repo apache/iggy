@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "trait_variant::make emits a blanket impl of LocalMessageConsumer, which has no Send \
+              bound on purpose, and its forwarding future holds a reference to a type that need \
+              not be Sync"
+)]
+
 mod consumer_message_ext;
 mod consumer_message_trait;
 
@@ -22,7 +29,6 @@ use crate::{clients::consumer::ReceivedMessage, prelude::IggyError};
 pub use consumer_message_trait::IggyConsumerMessageExt;
 
 /// Trait for message consumer
-#[allow(dead_code)] // Clippy can't see that the trait is used
 #[trait_variant::make(MessageConsumer: Send)]
 pub trait LocalMessageConsumer {
     /// Consume a message from the message bus.

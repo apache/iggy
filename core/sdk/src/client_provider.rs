@@ -19,8 +19,9 @@ use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::client::IggyClient;
 use crate::http::http_client::HttpClient;
 use crate::prelude::{
-    ClientError, HttpClientConfig, IggyDuration, IggyError, NonZeroIggyDuration, QuicClientConfig,
-    QuicClientReconnectionConfig, TcpClientConfig, TcpClientReconnectionConfig, WebSocketClient,
+    Args, ClientError, HttpClientConfig, IggyDuration, IggyError, NonZeroIggyDuration,
+    PendingOperationsConfig, QuicClientConfig, QuicClientReconnectionConfig, TcpClientConfig,
+    TcpClientReconnectionConfig, WebSocketClient,
 };
 use crate::quic::quic_client::QuicClient;
 use crate::tcp::tcp_client::TcpClient;
@@ -54,8 +55,8 @@ pub struct ClientProviderConfig {
 }
 
 impl Default for ClientProviderConfig {
-    fn default() -> ClientProviderConfig {
-        ClientProviderConfig {
+    fn default() -> Self {
+        Self {
             transport: TransportProtocol::Tcp,
             http: Some(Arc::new(HttpClientConfig::default())),
             quic: Some(Arc::new(QuicClientConfig::default())),
@@ -67,12 +68,21 @@ impl Default for ClientProviderConfig {
 
 impl ClientProviderConfig {
     /// Create a new `ClientProviderConfig` from the provided `Args`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::from_args_set_autologin`].
     pub fn from_args(args: crate::prelude::Args) -> Result<Self, ClientError> {
         Self::from_args_set_autologin(args, true)
     }
 
     /// Create a new `ClientProviderConfig` from the provided `Args` with possibility to enable or disable
     /// auto login option for TCP or QUIC protocols.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InvalidTransport`] for an unknown transport, and
+    /// [`IggyError::InvalidConfiguration`] when a heartbeat or reconnection duration does not parse.
     pub fn from_args_set_autologin(
         args: crate::prelude::Args,
         auto_login: bool,
@@ -87,45 +97,7 @@ impl ClientProviderConfig {
             websocket: None,
         };
         match config.transport {
-            TransportProtocol::Quic => {
-                config.quic = Some(Arc::new(QuicClientConfig {
-                    pending_operations: Default::default(),
-                    client_address: args.quic_client_address,
-                    server_address: args.quic_server_address,
-                    server_name: args.quic_server_name,
-                    heartbeat_interval: NonZeroIggyDuration::from_str(
-                        &args.quic_heartbeat_interval,
-                    )
-                    .map_err(|_| IggyError::InvalidConfiguration)?,
-                    reconnection: QuicClientReconnectionConfig {
-                        enabled: args.quic_reconnection_enabled,
-                        max_retries: args.quic_reconnection_max_retries,
-                        interval: NonZeroIggyDuration::from_str(&args.quic_reconnection_interval)
-                            .map_err(|_| IggyError::InvalidConfiguration)?,
-                        reestablish_after: IggyDuration::from_str(
-                            &args.quic_reconnection_reestablish_after,
-                        )
-                        .map_err(|_| IggyError::InvalidConfiguration)?,
-                    },
-                    auto_login: if auto_login {
-                        AutoLogin::Enabled(Credentials::UsernamePassword(
-                            args.username,
-                            SecretString::from(args.password),
-                        ))
-                    } else {
-                        AutoLogin::Disabled
-                    },
-                    response_buffer_size: args.quic_response_buffer_size,
-                    max_concurrent_bidi_streams: args.quic_max_concurrent_bidi_streams,
-                    datagram_send_buffer_size: args.quic_datagram_send_buffer_size,
-                    initial_mtu: args.quic_initial_mtu,
-                    send_window: args.quic_send_window,
-                    receive_window: args.quic_receive_window,
-                    keep_alive_interval: args.quic_keep_alive_interval,
-                    max_idle_timeout: args.quic_max_idle_timeout,
-                    validate_certificate: args.quic_validate_certificate,
-                }));
-            }
+            TransportProtocol::Quic => config.quic = Some(Arc::new(quic_config(args, auto_login)?)),
             TransportProtocol::Http => {
                 config.http = Some(Arc::new(HttpClientConfig {
                     api_url: args.http_api_url,
@@ -133,71 +105,9 @@ impl ClientProviderConfig {
                     ..Default::default()
                 }));
             }
-            TransportProtocol::Tcp => {
-                config.tcp = Some(Arc::new(TcpClientConfig {
-                    pending_operations: Default::default(),
-                    server_address: args.tcp_server_address,
-                    tls_enabled: args.tcp_tls_enabled,
-                    tls_domain: args.tcp_tls_domain,
-                    tls_ca_file: args.tcp_tls_ca_file,
-                    tls_validate_certificate: true,
-                    nodelay: args.tcp_nodelay,
-                    heartbeat_interval: NonZeroIggyDuration::from_str(&args.tcp_heartbeat_interval)
-                        .map_err(|_| IggyError::InvalidConfiguration)?,
-                    reconnection: TcpClientReconnectionConfig {
-                        enabled: args.tcp_reconnection_enabled,
-                        max_retries: args.tcp_reconnection_max_retries,
-                        interval: NonZeroIggyDuration::from_str(&args.tcp_reconnection_interval)
-                            .map_err(|_| IggyError::InvalidConfiguration)?,
-                        reestablish_after: IggyDuration::from_str(
-                            &args.tcp_reconnection_reestablish_after,
-                        )
-                        .map_err(|_| IggyError::InvalidConfiguration)?,
-                    },
-                    auto_login: if auto_login {
-                        AutoLogin::Enabled(Credentials::UsernamePassword(
-                            args.username,
-                            SecretString::from(args.password),
-                        ))
-                    } else {
-                        AutoLogin::Disabled
-                    },
-                }));
-            }
+            TransportProtocol::Tcp => config.tcp = Some(Arc::new(tcp_config(args, auto_login)?)),
             TransportProtocol::WebSocket => {
-                config.websocket = Some(Arc::new(WebSocketClientConfig {
-                    pending_operations: Default::default(),
-                    server_address: args.websocket_server_address,
-                    heartbeat_interval: NonZeroIggyDuration::from_str(
-                        &args.websocket_heartbeat_interval,
-                    )
-                    .map_err(|_| IggyError::InvalidConfiguration)?,
-                    reconnection: WebSocketClientReconnectionConfig {
-                        enabled: args.websocket_reconnection_enabled,
-                        max_retries: args.websocket_reconnection_max_retries,
-                        interval: NonZeroIggyDuration::from_str(
-                            &args.websocket_reconnection_interval,
-                        )
-                        .map_err(|_| IggyError::InvalidConfiguration)?,
-                        reestablish_after: IggyDuration::from_str(
-                            &args.websocket_reconnection_reestablish_after,
-                        )
-                        .map_err(|_| IggyError::InvalidConfiguration)?,
-                    },
-                    auto_login: if auto_login {
-                        AutoLogin::Enabled(Credentials::UsernamePassword(
-                            args.username,
-                            SecretString::from(args.password),
-                        ))
-                    } else {
-                        AutoLogin::Disabled
-                    },
-                    ws_config: WebSocketConfig::default(),
-                    tls_enabled: args.websocket_tls_enabled,
-                    tls_domain: args.websocket_tls_domain,
-                    tls_ca_file: args.websocket_tls_ca_file,
-                    tls_validate_certificate: args.websocket_tls_validate_certificate,
-                }));
+                config.websocket = Some(Arc::new(websocket_config(args, auto_login)?));
             }
         }
 
@@ -206,17 +116,29 @@ impl ClientProviderConfig {
 }
 
 /// Create a default `IggyClient` with the default configuration.
+///
+/// # Errors
+///
+/// The errors of [`get_client`].
 pub async fn get_default_client_() -> Result<IggyClient, ClientError> {
     get_client(Arc::new(ClientProviderConfig::default())).await
 }
 
 /// Create a `IggyClient` for the specific transport based on the provided configuration.
+///
+/// # Errors
+///
+/// The errors of [`get_raw_client`], and the error of building the `IggyClient`.
 pub async fn get_client(config: Arc<ClientProviderConfig>) -> Result<IggyClient, ClientError> {
     let client = get_raw_connected_client(config).await?;
     Ok(IggyClient::builder().with_client(client).build()?)
 }
 
 /// Create a `Client` for the specific transport based on the provided configuration.
+///
+/// # Errors
+///
+/// The errors of [`get_raw_client`].
 pub async fn get_raw_connected_client(
     config: Arc<ClientProviderConfig>,
 ) -> Result<ClientWrapper, ClientError> {
@@ -224,39 +146,141 @@ pub async fn get_raw_connected_client(
 }
 
 /// Create a `Client` for the specific transport based on the provided configuration.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidConfiguration`] when `config` has no configuration for its transport,
+/// the error of creating the client, and with `establish_connection` the error of connecting.
 pub async fn get_raw_client(
     config: Arc<ClientProviderConfig>,
     establish_connection: bool,
 ) -> Result<ClientWrapper, ClientError> {
     match config.transport {
         TransportProtocol::Quic => {
-            let quic_config = config.quic.as_ref().unwrap();
-            let client = QuicClient::create(quic_config.clone())?;
+            let quic_config = config
+                .quic
+                .as_ref()
+                .ok_or(IggyError::InvalidConfiguration)?;
+            let client = QuicClient::create(Arc::clone(quic_config))?;
             if establish_connection {
-                Client::connect(&client).await?
-            };
+                Client::connect(&client).await?;
+            }
             Ok(ClientWrapper::Quic(client))
         }
         TransportProtocol::Http => {
-            let http_config = config.http.as_ref().unwrap();
-            let client = HttpClient::create(http_config.clone())?;
+            let http_config = config
+                .http
+                .as_ref()
+                .ok_or(IggyError::InvalidConfiguration)?;
+            let client = HttpClient::create(Arc::clone(http_config))?;
             Ok(ClientWrapper::Http(client))
         }
         TransportProtocol::Tcp => {
-            let tcp_config = config.tcp.as_ref().unwrap();
-            let client = TcpClient::create(tcp_config.clone())?;
+            let tcp_config = config.tcp.as_ref().ok_or(IggyError::InvalidConfiguration)?;
+            let client = TcpClient::create(Arc::clone(tcp_config))?;
             if establish_connection {
-                Client::connect(&client).await?
-            };
+                Client::connect(&client).await?;
+            }
             Ok(ClientWrapper::Tcp(client))
         }
         TransportProtocol::WebSocket => {
-            let websocket_config = config.websocket.as_ref().unwrap();
-            let client = WebSocketClient::create(websocket_config.clone())?;
+            let websocket_config = config
+                .websocket
+                .as_ref()
+                .ok_or(IggyError::InvalidConfiguration)?;
+            let client = WebSocketClient::create(Arc::clone(websocket_config))?;
             if establish_connection {
-                Client::connect(&client).await?
-            };
+                Client::connect(&client).await?;
+            }
             Ok(ClientWrapper::WebSocket(client))
         }
+    }
+}
+
+fn quic_config(args: Args, auto_login: bool) -> Result<QuicClientConfig, IggyError> {
+    Ok(QuicClientConfig {
+        pending_operations: PendingOperationsConfig::default(),
+        client_address: args.quic_client_address,
+        server_address: args.quic_server_address,
+        server_name: args.quic_server_name,
+        heartbeat_interval: NonZeroIggyDuration::from_str(&args.quic_heartbeat_interval)
+            .map_err(|_| IggyError::InvalidConfiguration)?,
+        reconnection: QuicClientReconnectionConfig {
+            enabled: args.quic_reconnection_enabled,
+            max_retries: args.quic_reconnection_max_retries,
+            interval: NonZeroIggyDuration::from_str(&args.quic_reconnection_interval)
+                .map_err(|_| IggyError::InvalidConfiguration)?,
+            reestablish_after: IggyDuration::from_str(&args.quic_reconnection_reestablish_after)
+                .map_err(|_| IggyError::InvalidConfiguration)?,
+        },
+        auto_login: auto_login_of(auto_login, args.username, args.password),
+        response_buffer_size: args.quic_response_buffer_size,
+        max_concurrent_bidi_streams: args.quic_max_concurrent_bidi_streams,
+        datagram_send_buffer_size: args.quic_datagram_send_buffer_size,
+        initial_mtu: args.quic_initial_mtu,
+        send_window: args.quic_send_window,
+        receive_window: args.quic_receive_window,
+        keep_alive_interval: args.quic_keep_alive_interval,
+        max_idle_timeout: args.quic_max_idle_timeout,
+        validate_certificate: args.quic_validate_certificate,
+    })
+}
+
+fn tcp_config(args: Args, auto_login: bool) -> Result<TcpClientConfig, IggyError> {
+    Ok(TcpClientConfig {
+        pending_operations: PendingOperationsConfig::default(),
+        server_address: args.tcp_server_address,
+        tls_enabled: args.tcp_tls_enabled,
+        tls_domain: args.tcp_tls_domain,
+        tls_ca_file: args.tcp_tls_ca_file,
+        tls_validate_certificate: true,
+        nodelay: args.tcp_nodelay,
+        heartbeat_interval: NonZeroIggyDuration::from_str(&args.tcp_heartbeat_interval)
+            .map_err(|_| IggyError::InvalidConfiguration)?,
+        reconnection: TcpClientReconnectionConfig {
+            enabled: args.tcp_reconnection_enabled,
+            max_retries: args.tcp_reconnection_max_retries,
+            interval: NonZeroIggyDuration::from_str(&args.tcp_reconnection_interval)
+                .map_err(|_| IggyError::InvalidConfiguration)?,
+            reestablish_after: IggyDuration::from_str(&args.tcp_reconnection_reestablish_after)
+                .map_err(|_| IggyError::InvalidConfiguration)?,
+        },
+        auto_login: auto_login_of(auto_login, args.username, args.password),
+    })
+}
+
+fn websocket_config(args: Args, auto_login: bool) -> Result<WebSocketClientConfig, IggyError> {
+    Ok(WebSocketClientConfig {
+        pending_operations: PendingOperationsConfig::default(),
+        server_address: args.websocket_server_address,
+        heartbeat_interval: NonZeroIggyDuration::from_str(&args.websocket_heartbeat_interval)
+            .map_err(|_| IggyError::InvalidConfiguration)?,
+        reconnection: WebSocketClientReconnectionConfig {
+            enabled: args.websocket_reconnection_enabled,
+            max_retries: args.websocket_reconnection_max_retries,
+            interval: NonZeroIggyDuration::from_str(&args.websocket_reconnection_interval)
+                .map_err(|_| IggyError::InvalidConfiguration)?,
+            reestablish_after: IggyDuration::from_str(
+                &args.websocket_reconnection_reestablish_after,
+            )
+            .map_err(|_| IggyError::InvalidConfiguration)?,
+        },
+        auto_login: auto_login_of(auto_login, args.username, args.password),
+        ws_config: WebSocketConfig::default(),
+        tls_enabled: args.websocket_tls_enabled,
+        tls_domain: args.websocket_tls_domain,
+        tls_ca_file: args.websocket_tls_ca_file,
+        tls_validate_certificate: args.websocket_tls_validate_certificate,
+    })
+}
+
+fn auto_login_of(enabled: bool, username: String, password: String) -> AutoLogin {
+    if enabled {
+        AutoLogin::Enabled(Credentials::UsernamePassword(
+            username,
+            SecretString::from(password),
+        ))
+    } else {
+        AutoLogin::Disabled
     }
 }

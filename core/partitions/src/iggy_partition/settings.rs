@@ -42,6 +42,7 @@ where
         self.repair.as_deref()
     }
 
+    /// The open repair session, mutable. `None` while no repair runs.
     // A match, because the const `note_repair_floor` calls this and
     // `Option::as_deref_mut` is not a const fn yet.
     pub const fn repair_mut(&mut self) -> Option<&mut RepairSession> {
@@ -117,6 +118,7 @@ where
         self.transfer.as_deref()
     }
 
+    /// The open transfer session, mutable. See [`Self::transfer`].
     pub fn transfer_mut(&mut self) -> Option<&mut PartitionTransferSession> {
         self.transfer.as_deref_mut()
     }
@@ -317,15 +319,18 @@ where
         self.durability().is_persisted() && self.consumer_offset_durability().is_persisted()
     }
 
+    /// The topic options this partition runs with.
     #[must_use]
     pub const fn runtime_options(&self) -> TopicRuntimeOptions {
         self.runtime_options
     }
 
+    /// Set the at-rest encryptor of the stream, `None` for a plaintext one.
     pub fn set_encryptor(&mut self, encryptor: Option<Arc<EncryptorKind>>) {
         self.encryptor = encryptor;
     }
 
+    /// The at-rest encryptor of the stream, `None` for a plaintext one.
     #[must_use]
     pub const fn encryptor(&self) -> Option<&Arc<EncryptorKind>> {
         self.encryptor.as_ref()
@@ -340,7 +345,7 @@ where
     /// Microseconds past a segment's first batch at which a batch starts the
     /// next one, shared by materialization and the WAL. `None` rolls by size.
     #[must_use]
-    pub fn effective_segment_max_age(&self) -> Option<u64> {
+    pub const fn effective_segment_max_age(&self) -> Option<u64> {
         self.runtime_options.effective_segment_max_age()
     }
 
@@ -350,6 +355,8 @@ where
         self.runtime_options.durability
     }
 
+    /// The stable-storage requirement for an explicit consumer offset store
+    /// or delete.
     #[must_use]
     pub const fn consumer_offset_durability(&self) -> iggy_common::Durability {
         self.runtime_options.consumer_offset_durability
