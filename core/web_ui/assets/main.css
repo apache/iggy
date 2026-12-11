@@ -688,19 +688,44 @@ input.search {
   background: var(--bg);
 }
 
-.segmented button {
-  background: transparent;
-  color: var(--text-muted);
+.segmented label {
+  position: relative;
 }
 
-.segmented button:hover:not(:disabled) {
+/* The radio stays in the page for the keyboard and screen readers, and the
+   label text draws the segment. */
+.segmented input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.segmented span {
+  display: block;
+  padding: 0.55rem 1rem;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.segmented label:hover span {
   background: var(--surface-raised);
   color: var(--text);
 }
 
-.segmented button.selected {
+.segmented input:checked + span {
   background: var(--accent);
   color: var(--on-accent);
+}
+
+.segmented input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .inline-form {

@@ -33,19 +33,28 @@ pub fn use_session() -> Signal<Option<Session>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshTick(pub Signal<u64>);
 
-/// Cancels a reload of `page` that is still running when a dialog opens.
-/// The refresh tick does not start one under a dialog, but one can start just
-/// before it opens. Pages render their dialogs from the loaded data, so that
-/// reload, if it failed or no longer listed the item, would unmount the
-/// dialog. A cancelled resource keeps its last value, and the next tick after
-/// the dialog closes reloads it.
+/// Cancels a load of `page` that is still running when a dialog opens, and
+/// starts it again when the dialog closes. The refresh tick does not start a
+/// load under a dialog, but one can start just before it opens, and the first
+/// load of a page can still be running. Pages render their dialogs from the
+/// loaded data, so that load, if it failed or no longer listed the item, would
+/// unmount the dialog. A cancelled resource keeps its last value.
 pub fn use_hold_under_dialog<D: 'static, T: 'static>(
     dialog: Signal<Option<D>>,
     mut page: Resource<T>,
 ) {
+    let mut held = use_signal(|| false);
     let _: Effect = use_effect(move || {
-        if dialog.read().is_some() && page.pending() {
+        let open = dialog.read().is_some();
+        if open && page.pending() {
             page.cancel();
+            held.set(true);
+        } else if !open && *held.peek() {
+            held.set(false);
+            // A save that closed the dialog can already have restarted it.
+            if !page.pending() {
+                page.restart();
+            }
         }
     });
 }

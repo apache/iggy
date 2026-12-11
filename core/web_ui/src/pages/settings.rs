@@ -27,8 +27,11 @@ use crate::settings::{MAX_REFRESH_INTERVAL_MS, MIN_REFRESH_INTERVAL_MS, RefreshI
 pub fn WebUiSettings() -> Element {
     let mut settings = use_settings();
     let saved_interval = settings.read().refresh_interval;
-    let mut interval = use_signal(move || saved_interval.ms().to_string());
-    let parsed = interval().parse::<RefreshInterval>();
+    // `None` until the user types, so the field shows the saved interval and
+    // follows a save from another tab.
+    let mut draft = use_signal(|| None::<String>);
+    let interval = draft().unwrap_or_else(|| saved_interval.ms().to_string());
+    let parsed = interval.parse::<RefreshInterval>();
     let unchanged = parsed == Ok(saved_interval);
     let invalid = parsed.is_err();
 
@@ -38,19 +41,18 @@ pub fn WebUiSettings() -> Element {
             h2 { "Theme" }
             div { class: "segmented", role: "radiogroup", aria_label: "Theme",
                 for theme in Theme::ALL {
-                    button {
-                        key: "{theme.as_str()}",
-                        role: "radio",
-                        aria_checked: settings.read().theme == theme,
-                        class: if settings.read().theme == theme { "selected" },
-                        onclick: move |_| {
-                            settings
-                                .with_mut(|next| {
-                                    next.theme = theme;
-                                    next.persist();
-                                });
-                        },
-                        "{theme.label()}"
+                    label { key: "{theme.as_str()}",
+                        input {
+                            r#type: "radio",
+                            name: "theme",
+                            value: "{theme.as_str()}",
+                            checked: settings.read().theme == theme,
+                            onchange: move |_| {
+                                settings.write().theme = theme;
+                                theme.persist();
+                            },
+                        }
+                        span { "{theme.label()}" }
                     }
                 }
             }
@@ -64,12 +66,10 @@ pub fn WebUiSettings() -> Element {
                 class: "inline-form",
                 onsubmit: move |event: FormEvent| {
                     event.prevent_default();
-                    if let Ok(refresh_interval) = interval().parse() {
-                        settings
-                            .with_mut(|next| {
-                                next.refresh_interval = refresh_interval;
-                                next.persist();
-                            });
+                    if let Ok(refresh_interval) = parsed {
+                        settings.write().refresh_interval = refresh_interval;
+                        refresh_interval.persist();
+                        draft.set(None);
                     }
                 },
                 input {
@@ -77,8 +77,8 @@ pub fn WebUiSettings() -> Element {
                     min: "{MIN_REFRESH_INTERVAL_MS}",
                     max: "{MAX_REFRESH_INTERVAL_MS}",
                     aria_label: "Refresh interval in milliseconds",
-                    value: interval,
-                    oninput: move |event| interval.set(event.value()),
+                    value: "{interval}",
+                    oninput: move |event| draft.set(Some(event.value())),
                 }
                 span { class: "muted", "ms" }
                 if let Ok(parsed) = parsed {

@@ -37,27 +37,43 @@ pub fn DashboardLayout() -> Element {
     let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
     let settings = use_settings();
     let RefreshTick(mut refresh) = use_context();
-    // A memo, so a theme change does not restart the wait below.
+    // A memo, so a theme change does not restart the countdown below.
     let interval = use_memo(move || settings.read().refresh_interval);
+    // Set by the countdown and the Refresh button, and cleared when the
+    // reload starts, so clicks during a slow load start one reload after it.
+    let mut refresh_due = use_signal(|| false);
 
-    // A resource rather than a future because reading the interval subscribes
-    // it: saving a new interval cancels the current wait instead of letting
-    // an hour-long one run out first.
-    let _ticker = use_resource(move || async move {
-        let interval_ms = interval().ms();
-        loop {
-            TimeoutFuture::new(interval_ms).await;
-            // A tick restarts every page resource, so it waits for the last
-            // reload to finish instead of cancelling it and piling up fetches.
-            // It also waits while a dialog is open: pages render their dialogs
-            // from the loaded data, so a reload that fails or no longer lists
-            // the item would unmount the dialog. That loses typed input, and
-            // the notice of a change that can still apply.
-            while api::requests_in_flight() > 0 || *open_modals.peek() > 0 {
-                TimeoutFuture::new(WAIT_POLL_MS).await;
-            }
-            refresh += 1;
+    // Reading the tick restarts the countdown after every reload. Reading the
+    // interval means a new one cancels the current wait instead of letting an
+    // hour-long one run out first.
+    let _countdown = use_resource(move || async move {
+        let _tick = refresh();
+        TimeoutFuture::new(interval().ms()).await;
+        refresh_due.set(true);
+    });
+
+    // A tick restarts every page resource. Under a dialog it waits for the
+    // dialog to close: pages render their dialogs from the loaded data, so a
+    // reload that fails or no longer lists the item would unmount the dialog.
+    // That loses typed input, and the notice of a change that can still
+    // apply. It also waits for the last reload to finish instead of
+    // cancelling it and piling up fetches. Request counts are not reactive,
+    // so that wait polls, but only while a reload is due and runs. A form
+    // that swaps one dialog for another leaves no dialog open for a moment,
+    // so the first poll comes before the first check, and the next dialog
+    // cancels this run when it opens.
+    let _start_refresh = use_resource(move || async move {
+        if !refresh_due() || open_modals() > 0 {
+            return;
         }
+        loop {
+            TimeoutFuture::new(WAIT_POLL_MS).await;
+            if api::requests_in_flight() == 0 {
+                break;
+            }
+        }
+        refresh_due.set(false);
+        refresh += 1;
     });
 
     let _: Effect = use_effect(move || {
@@ -112,7 +128,7 @@ pub fn DashboardLayout() -> Element {
                     button {
                         class: "secondary",
                         title: "Reload this page's data now",
-                        onclick: move |_| refresh += 1,
+                        onclick: move |_| refresh_due.set(true),
                         "Refresh"
                     }
                     span { class: "muted", "{username}" }
