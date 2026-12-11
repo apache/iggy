@@ -32,20 +32,46 @@ pub enum SegmentLocation {
     Remote,
 }
 
+/// The bookkeeping of one segment of a partition log: its offset range, its
+/// timestamps and its size. Timestamps are microseconds since the Unix epoch,
+/// and `0` means that no batch set one yet.
 #[derive(Default, Debug, Clone)]
 pub struct Segment {
+    /// The segment takes no more appends.
     pub sealed: bool,
     /// A tiered segment stays in the segment list wherever its bytes live, so
     /// resolving an offset or a timestamp never depends on the location.
     pub location: SegmentLocation,
+    /// The timestamp of the first batch written to the `.log`.
     pub start_timestamp: u64,
+    /// The timestamp of the last batch written to the `.log`.
     pub end_timestamp: u64,
+    /// The largest batch timestamp in the segment. Retention by age compares
+    /// it with the expiry.
     pub max_timestamp: u64,
+    /// The bytes appended to the segment, journaled ones included. It runs
+    /// ahead of `size` until the journal persists them.
     pub current_position: u64,
+    /// The offset of the first message.
     pub start_offset: u64,
+    /// The offset of the last message, inclusive. It equals `start_offset`
+    /// while the segment holds no message.
     pub end_offset: u64,
+    /// The bytes written to the `.log`.
     pub size: IggyByteSize,
+    /// The byte limit. A segment that reaches it is full and rolls over to a
+    /// new segment.
     pub max_size: IggyByteSize,
+    /// The segment's first batch is marked to continue the log above a gap,
+    /// so the log holds no offset between the segment before this one and
+    /// `start_offset`. The chain record and the stored object repeat it for
+    /// a reader that no longer has the batch.
+    pub starts_after_gap: bool,
+    /// The segment holds placed batches: each a batch header and where its
+    /// messages sit in a fresh object. A segment holds one shape, set by its
+    /// first batch, and only a partition that keeps the long-term log holds
+    /// placed ones.
+    pub holds_placed: bool,
 }
 
 impl Display for Segment {
@@ -67,6 +93,8 @@ impl Display for Segment {
 }
 
 impl Segment {
+    /// An open, empty, local segment that starts at `start_offset` and rolls
+    /// over at `max_size_bytes`.
     #[must_use]
     pub fn new(start_offset: u64, max_size_bytes: IggyByteSize) -> Self {
         Self {
@@ -80,14 +108,19 @@ impl Segment {
             end_offset: start_offset,
             size: IggyByteSize::default(),
             current_position: 0,
+            starts_after_gap: false,
+            holds_placed: false,
         }
     }
 
+    /// Whether the appended bytes or the written bytes reached `max_size`.
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.current_position >= self.max_size.as_bytes_u64() || self.size >= self.max_size
     }
 
+    /// Whether retention with the resolved `expiry` deletes this segment at
+    /// `now`. Only a sealed segment with a known `max_timestamp` expires.
     #[must_use]
     pub fn is_expired(&self, now: IggyTimestamp, expiry: IggyExpiry) -> bool {
         // A sealed segment whose newest-message timestamp is unknown (0, e.g.

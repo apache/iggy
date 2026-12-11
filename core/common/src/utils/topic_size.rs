@@ -24,7 +24,8 @@ use std::str::FromStr;
 
 use super::byte_size::IggyByteSize;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+/// The size cap of a topic.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MaxTopicSize {
     #[default]
     /// Use the default size set by the server
@@ -41,22 +42,28 @@ pub enum MaxTopicSize {
 }
 
 impl MaxTopicSize {
-    pub fn new(value: Option<IggyByteSize>) -> Self {
+    /// The cap for `value`: a size of 0 is [`Self::ServerDefault`], and
+    /// `u64::MAX` or `None` is [`Self::Unlimited`].
+    #[must_use]
+    pub const fn new(value: Option<IggyByteSize>) -> Self {
         match value {
             Some(value) => match value.as_bytes_u64() {
-                0 => MaxTopicSize::ServerDefault,
-                u64::MAX => MaxTopicSize::Unlimited,
-                _ => MaxTopicSize::Custom(value),
+                0 => Self::ServerDefault,
+                u64::MAX => Self::Unlimited,
+                _ => Self::Custom(value),
             },
-            None => MaxTopicSize::Unlimited,
+            None => Self::Unlimited,
         }
     }
 
-    pub fn as_bytes_u64(&self) -> u64 {
+    /// The cap in bytes: 0 for [`Self::ServerDefault`], and `u64::MAX` for
+    /// [`Self::Unlimited`].
+    #[must_use]
+    pub const fn as_bytes_u64(&self) -> u64 {
         match self {
-            MaxTopicSize::ServerDefault => 0,
-            MaxTopicSize::Unlimited => u64::MAX,
-            MaxTopicSize::Custom(iggy_byte_size) => iggy_byte_size.as_bytes_u64(),
+            Self::ServerDefault => 0,
+            Self::Unlimited => u64::MAX,
+            Self::Custom(iggy_byte_size) => iggy_byte_size.as_bytes_u64(),
         }
     }
 
@@ -67,14 +74,15 @@ impl MaxTopicSize {
     /// means "no cap", never a budget that trims everything. `ServerDefault`
     /// therefore never comes back as `Some(0)`, so a caller can size against
     /// any returned value directly.
+    #[must_use]
     pub fn resolve(self, default: u64) -> Option<u64> {
         let resolved = match self {
-            MaxTopicSize::ServerDefault => MaxTopicSize::from(default),
-            sized => sized,
+            Self::ServerDefault => Self::from(default),
+            Self::Custom(_) | Self::Unlimited => self,
         };
         match resolved {
-            MaxTopicSize::Custom(size) => Some(size.as_bytes_u64()),
-            MaxTopicSize::Unlimited | MaxTopicSize::ServerDefault => None,
+            Self::Custom(size) => Some(size.as_bytes_u64()),
+            Self::Unlimited | Self::ServerDefault => None,
         }
     }
 }
@@ -82,9 +90,9 @@ impl MaxTopicSize {
 impl From<IggyByteSize> for MaxTopicSize {
     fn from(value: IggyByteSize) -> Self {
         match value.as_bytes_u64() {
-            0 => MaxTopicSize::ServerDefault,
-            u64::MAX => MaxTopicSize::Unlimited,
-            _ => MaxTopicSize::Custom(value),
+            0 => Self::ServerDefault,
+            u64::MAX => Self::Unlimited,
+            _ => Self::Custom(value),
         }
     }
 }
@@ -92,18 +100,18 @@ impl From<IggyByteSize> for MaxTopicSize {
 impl From<u64> for MaxTopicSize {
     fn from(value: u64) -> Self {
         match value {
-            0 => MaxTopicSize::ServerDefault,
-            u64::MAX => MaxTopicSize::Unlimited,
-            _ => MaxTopicSize::Custom(IggyByteSize::from(value)),
+            0 => Self::ServerDefault,
+            u64::MAX => Self::Unlimited,
+            _ => Self::Custom(IggyByteSize::from(value)),
         }
     }
 }
 
 impl From<MaxTopicSize> for u64 {
-    fn from(value: MaxTopicSize) -> u64 {
+    fn from(value: MaxTopicSize) -> Self {
         match value {
             MaxTopicSize::ServerDefault => 0,
-            MaxTopicSize::Unlimited => u64::MAX,
+            MaxTopicSize::Unlimited => Self::MAX,
             MaxTopicSize::Custom(iggy_byte_size) => iggy_byte_size.as_bytes_u64(),
         }
     }
@@ -111,14 +119,7 @@ impl From<MaxTopicSize> for u64 {
 
 impl From<Option<IggyByteSize>> for MaxTopicSize {
     fn from(value: Option<IggyByteSize>) -> Self {
-        match value {
-            Some(value) => match value.as_bytes_u64() {
-                0 => MaxTopicSize::ServerDefault,
-                u64::MAX => MaxTopicSize::Unlimited,
-                _ => MaxTopicSize::Custom(value),
-            },
-            None => MaxTopicSize::ServerDefault,
-        }
+        value.map_or(Self::ServerDefault, Self::from)
     }
 }
 
@@ -127,14 +128,14 @@ impl FromStr for MaxTopicSize {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let result = match s {
-            "unlimited" => MaxTopicSize::Unlimited,
-            "0" | "server_default" => MaxTopicSize::ServerDefault,
+            "unlimited" => Self::Unlimited,
+            "0" | "server_default" => Self::ServerDefault,
             value => {
                 let size = value.parse::<IggyByteSize>().map_err(|e| format!("{e}"))?;
                 match size.as_bytes_u64() {
-                    0 => MaxTopicSize::ServerDefault,
-                    u64::MAX => MaxTopicSize::Unlimited,
-                    _ => MaxTopicSize::Custom(size),
+                    0 => Self::ServerDefault,
+                    u64::MAX => Self::Unlimited,
+                    _ => Self::Custom(size),
                 }
             }
         };
@@ -149,9 +150,9 @@ impl Serialize for MaxTopicSize {
         S: Serializer,
     {
         let value = match *self {
-            MaxTopicSize::ServerDefault => 0,
-            MaxTopicSize::Unlimited => u64::MAX,
-            MaxTopicSize::Custom(ref iggy_byte_size) => iggy_byte_size.as_bytes_u64(),
+            Self::ServerDefault => 0,
+            Self::Unlimited => u64::MAX,
+            Self::Custom(ref iggy_byte_size) => iggy_byte_size.as_bytes_u64(),
         };
         serializer.serialize_u64(value)
     }
@@ -199,9 +200,9 @@ impl<'de> Deserialize<'de> for MaxTopicSize {
 impl fmt::Display for MaxTopicSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MaxTopicSize::Custom(value) => write!(f, "{value}"),
-            MaxTopicSize::Unlimited => write!(f, "unlimited"),
-            MaxTopicSize::ServerDefault => write!(f, "server_default"),
+            Self::Custom(value) => write!(f, "{value}"),
+            Self::Unlimited => write!(f, "unlimited"),
+            Self::ServerDefault => write!(f, "server_default"),
         }
     }
 }

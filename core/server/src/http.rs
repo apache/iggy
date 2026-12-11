@@ -62,7 +62,7 @@ use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
 use configs::server::ServerConfig;
 use iggy_common::{
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
+    ActivateRelease, EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
@@ -76,13 +76,14 @@ use crate::http::handlers::{
     create_pat, create_stream, create_topic, create_user, delete_cg, delete_consumer_offset,
     delete_partitions, delete_pat, delete_pat_named_login, delete_segments, delete_stream,
     delete_topic, delete_user, describe_options, get_active_cluster_operation, get_cg, get_cgs,
-    get_client, get_clients, get_cluster_members, get_cluster_metadata, get_cluster_operation,
-    get_cluster_operation_of_request, get_consumer_offset, get_metadata_changes, get_partitions,
-    get_pats, get_snapshot, get_stats, get_stream, get_streams, get_topic, get_topics, get_user,
-    get_users, login_user, login_with_personal_access_token, logout_user, manage_cluster_with,
-    ping, poll_messages, poll_messages_committing, poll_messages_deferred, refresh_token,
-    retire_geo_origin, send_messages, store_consumer_offset, update_permissions, update_stream,
-    update_topic, update_user,
+    get_client, get_clients, get_cluster_identity, get_cluster_members, get_cluster_metadata,
+    get_cluster_operation, get_cluster_operation_of_request, get_consumer_offset,
+    get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats, get_stream,
+    get_streams, get_topic, get_topics, get_user, get_users, login_user,
+    login_with_personal_access_token, logout_user, manage_cluster_with, ping, poll_messages,
+    poll_messages_committing, poll_messages_deferred, refresh_token, retire_geo_origin,
+    send_messages, store_consumer_offset, update_permissions, update_stream, update_topic,
+    update_user,
 };
 use crate::http::jwt::JwtManager;
 use crate::http::session::RegistrationBarrier;
@@ -420,6 +421,7 @@ fn router(
         .route("/snapshot", post(get_snapshot))
         .route("/metadata/changes", get(get_metadata_changes))
         .route("/cluster/metadata", get(get_cluster_metadata))
+        .route("/cluster/identity", get(get_cluster_identity))
         .route(
             forward::METADATA_FLOOR_PATH,
             get(forward::answer_metadata_floor),
@@ -603,6 +605,10 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         .route(
             "/cluster/metadata/voters",
             post(manage_cluster_with::<PromoteMetadataVoters>),
+        )
+        .route(
+            "/cluster/activations",
+            post(manage_cluster_with::<ActivateRelease>),
         )
         .route(
             "/cluster/metadata/voters/remove",

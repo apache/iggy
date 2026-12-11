@@ -379,6 +379,12 @@ TEST_P(E2E_ResourceOptionsTransport, GivenStreamRenameWhenUpdatingShouldPreserve
     ExpectProjection(fetched, iggy::StreamEncryptionSource::Stream, stream_key.at("fingerprint").get<std::string>());
     ExpectSameProjection(created, fetched);
     EXPECT_EQ(PollPayloads(created.Id(), topic.Id()), std::vector<std::string>{"before-rename"});
+    EXPECT_TRUE(ThrowsIggyError(
+        [&] {
+            client.UpdateStream(iggy::Identifier::Numeric(created.Id()),
+                                iggy::StreamUpdateOptions().Reset(iggy::StreamOptionKey::EncryptionKey));
+        },
+        nlohmann::json{{"code", 4103}, {"name", "option_not_updatable"}}));
 }
 
 TEST_P(E2E_ResourceOptionsTransport, GivenFixedResizePolicyWhenCreatingTopicShouldStoreItAndRefuseResize) {

@@ -74,7 +74,7 @@ use tracing::{debug, error, info, warn};
 /// Preserved for callers (tests, simulator-facing glue) that want to install
 /// a connection locally without going through the coordinator. The shard-0
 /// production path uses [`AcceptedReplicaFn`] instead.
-pub type MessageHandler = Rc<dyn Fn(u8, Message<GenericHeader>)>;
+pub type MessageHandler = Rc<dyn Fn(ReplicaLinkId, Message<GenericHeader>)>;
 
 /// Bind the replica listener and return the bound address.
 ///

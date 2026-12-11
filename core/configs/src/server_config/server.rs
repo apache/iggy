@@ -1013,6 +1013,104 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn given_a_link_in_the_env_when_loading_should_dial_that_peer() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b"),
+            (
+                "IGGY_GEO_PEERS_0_LINK_ADDRESSES",
+                r#"["dc-b-1.example.com:8090","dc-b-2.example.com:8090"]"#,
+            ),
+            ("IGGY_GEO_PEERS_0_LINK_USERNAME", "link"),
+            ("IGGY_GEO_PEERS_0_LINK_PASSWORD", "linkPasswordExample"),
+            ("IGGY_GEO_PEERS_0_LINK_TOKEN", "linkTokenExample"),
+            ("IGGY_GEO_PEERS_0_LINK_CONNECT_TIMEOUT", "2 s"),
+            ("IGGY_GEO_PEERS_0_LINK_REQUEST_TIMEOUT", "20 s"),
+            ("IGGY_GEO_PEERS_0_LINK_TLS_ENABLED", "true"),
+            ("IGGY_GEO_PEERS_0_LINK_TLS_CA_FILE", "/etc/iggy/dc-b-ca.pem"),
+            ("IGGY_GEO_PEERS_0_LINK_TLS_DOMAIN", "dc-b.example.com"),
+            (
+                "IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID",
+                "0123456789abcdef0011223344556677",
+            ),
+            ("IGGY_GEO_LINK_READ_WAIT", "2 s"),
+            ("IGGY_GEO_LINK_READ_BYTES", "8 MiB"),
+            ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
+            ("IGGY_GEO_LINK_PARTITIONS_PER_READ", "64"),
+            ("IGGY_GEO_LINK_READS_IN_FLIGHT", "8"),
+            ("IGGY_GEO_LINK_POSITION_INTERVAL", "500 ms"),
+            ("IGGY_GEO_LINK_HOLD_MAX_AGE", "3 days"),
+            ("IGGY_GEO_LINK_HOLD_MAX_SIZE", "50 GiB"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+        let secrets = ServerConfig::secret_env_names();
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [peer] = cfg.geo.peers.as_slice() else {
+            panic!("one peer: {}", cfg.geo);
+        };
+        assert!(peer.has_link() && !peer.has_store());
+        let link = &peer.link;
+        assert_eq!(
+            link.addresses,
+            ["dc-b-1.example.com:8090", "dc-b-2.example.com:8090"]
+        );
+        assert_eq!(link.username, "link");
+        assert_eq!(link.password, "linkPasswordExample");
+        assert_eq!(link.token, "linkTokenExample");
+        assert_eq!(link.connect_timeout.get_duration(), Duration::from_secs(2));
+        assert_eq!(link.request_timeout.get_duration(), Duration::from_secs(20));
+        assert!(link.tls.enabled);
+        assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
+        assert_eq!(link.tls.domain, "dc-b.example.com");
+        assert_eq!(
+            link.accepted_successor_uid(),
+            Some(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+        );
+        assert_eq!(
+            cfg.geo.link_read_wait.get_duration(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(cfg.geo.link_read_bytes.as_bytes_u64(), 8 << 20);
+        assert_eq!(cfg.geo.link_partition_read_bytes.as_bytes_u64(), 512 << 10);
+        assert_eq!(cfg.geo.link_partitions_per_read, 64);
+        assert_eq!(cfg.geo.link_reads_in_flight, 8);
+        assert_eq!(
+            cfg.geo.link_position_interval.get_duration(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            cfg.geo.link_hold_max_age.get_duration(),
+            Duration::from_hours(3 * 24)
+        );
+        assert_eq!(cfg.geo.link_hold_max_size.as_bytes_u64(), 50 << 30);
+        for secret in [
+            "IGGY_GEO_PEERS_0_LINK_PASSWORD",
+            "IGGY_GEO_PEERS_0_LINK_TOKEN",
+        ] {
+            assert!(secrets.contains(&secret), "{secret} is a secret");
+        }
+        assert!(!secrets.contains(&"IGGY_GEO_PEERS_0_LINK_USERNAME"));
+        cfg.validate()
+            .expect("a peer with only a link validates, with no tiered storage tuning to check");
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn given_keep_copy_topics_in_the_env_when_loading_should_copy_only_those() {
         let vars = [
             ("IGGY_GEO_ORIGIN", "dc-a"),

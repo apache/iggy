@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `WebSocketClient`, the client of the binary protocol over WebSocket.
 pub mod websocket_client;

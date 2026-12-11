@@ -465,6 +465,8 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
         producers: Vec::new(),
@@ -690,6 +692,8 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
         producers: Vec::new(),

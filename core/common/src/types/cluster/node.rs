@@ -21,16 +21,23 @@ use crate::types::cluster::{
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 
+/// One node of [`crate::ClusterMetadata`]: its identity, the address and
+/// ports that clients connect to, and its role and health.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ClusterNode {
     /// The node's configured VSR replica id. Key nodes by it: the position in
     /// [`crate::ClusterMetadata::nodes`] is not an id. Required on
     /// deserialization, since a defaulted 0 would name the wrong replica.
     pub replica_id: u8,
+    /// Node name.
     pub name: String,
+    /// The host that clients connect to.
     pub ip: String,
+    /// The client ports of each transport.
     pub endpoints: TransportEndpoints,
+    /// Leader or follower.
     pub role: ClusterNodeRole,
+    /// Health of the node.
     pub status: ClusterNodeStatus,
 }
 

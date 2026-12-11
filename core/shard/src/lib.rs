@@ -32,6 +32,7 @@ pub use fresh_writes::{
 };
 mod fresh_sweeps;
 pub mod geo_commits;
+pub mod geo_link_positions;
 pub mod geo_positions;
 
 mod handover;
@@ -52,12 +53,16 @@ pub use peer_copies::{
     PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
     SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
 };
+pub mod link_holds;
+pub mod link_pulls;
+pub mod peer_links;
 mod peer_manifest_follows;
 pub mod peers;
 
 mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
+mod release_activation;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
@@ -149,11 +154,14 @@ mod metadata_ticks;
 mod metadata_transfer;
 mod parked_frames;
 mod partition_reads;
+mod partition_release_activation;
+pub use partition_release_activation::enforce_published_partition_release;
 mod partition_targets;
 mod partition_transfer_install;
 mod partition_transfer_serve;
 mod prepare_repair;
 mod reconcile;
+mod send_routes;
 mod ticks;
 mod view_changes;
 mod view_fences;
@@ -1570,6 +1578,12 @@ pub enum LifecycleFrame {
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// The pull of a linked shadow partition parked batches for the pump
+    /// under `ticket`, see [`link_pulls::LinkHandovers`]. The pump proposes
+    /// them while this replica leads the partition's log.
+    LinkedHandover {
+        ticket: u64,
+    },
     /// Shard 0 hands the shard the shadow partitions it owns whose primary
     /// this node is, of the geo peers that keep a copy. The shard runs a
     /// copy pass on each whose primary this replica is.
@@ -1649,6 +1663,9 @@ pub enum LifecycleFrame {
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
+        /// What the partition keeps of its segments at or below the
+        /// long-term floor. `None` keeps them until the trim point passes.
+        local: Option<partitions::LocalEnvelope>,
     },
 }
 
@@ -2605,6 +2622,14 @@ where
     /// Late-bound stores of the geo peers, empty on a node without peers.
     /// See [`Self::set_peer_stores`].
     peer_stores: RefCell<Rc<peers::PeerStores<B>>>,
+    /// Late-bound links to the geo peers that this cluster dials, empty on
+    /// a node without peers. See [`Self::set_peer_links`].
+    peer_links: RefCell<Rc<peer_links::PeerLinks>>,
+    /// The batches that the link pulled for the linked shadow partitions
+    /// here, until the pump proposes them.
+    link_handovers: link_pulls::LinkHandovers,
+    /// The holds that the peers keep on the `geo_link` partitions led here.
+    link_holds: link_holds::LinkHolds,
     /// The merges of small long-term segments of the placing partitions
     /// here: the merger, the results the inbox refused, and when the shard
     /// looks for the next merge.
@@ -2733,6 +2758,7 @@ where
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
+    release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.

@@ -54,14 +54,14 @@ use iggy_binary_protocol::primitives::metadata_changes::{
 use iggy_common::{
     CacheMetrics as RustCacheMetrics, CacheMetricsKey as RustCacheMetricsKey,
     ClientInfo as RustClientInfo, ClientInfoDetails as RustClientInfoDetails,
-    ClusterMetadata as RustClusterMetadata, ClusterNode as RustClusterNode,
-    ConsumerGroup as RustConsumerGroup, ConsumerGroupInfo as RustConsumerGroupInfo,
-    ConsumerGroupMember as RustConsumerGroupMember, ConsumerOffsetInfo as RustConsumerOffsetInfo,
-    GlobalPermissions as RustGlobalPermissions, HeaderEntry as RustHeaderEntry,
-    HeaderField as RustHeaderField, HeaderFieldMarker, HeaderKind as RustHeaderKind,
-    IdentityInfo as RustIdentityInfo, IggyError, IggyTimestamp, MetadataChange,
-    MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord, MetadataChangeStart,
-    MetadataChanges, MetadataChangesQuery, MetadataConsumerGroupCreated,
+    ClusterIdentity as RustClusterIdentity, ClusterMetadata as RustClusterMetadata,
+    ClusterNode as RustClusterNode, ConsumerGroup as RustConsumerGroup,
+    ConsumerGroupInfo as RustConsumerGroupInfo, ConsumerGroupMember as RustConsumerGroupMember,
+    ConsumerOffsetInfo as RustConsumerOffsetInfo, GlobalPermissions as RustGlobalPermissions,
+    HeaderEntry as RustHeaderEntry, HeaderField as RustHeaderField, HeaderFieldMarker,
+    HeaderKind as RustHeaderKind, IdentityInfo as RustIdentityInfo, IggyError, IggyTimestamp,
+    MetadataChange, MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord,
+    MetadataChangeStart, MetadataChanges, MetadataChangesQuery, MetadataConsumerGroupCreated,
     MetadataConsumerGroupDeleted, MetadataConsumerGroupItem, MetadataCurrentItem,
     MetadataCurrentPageToken, MetadataMemberItem, MetadataMemberJoined, MetadataMemberLeft,
     MetadataOptions, MetadataPartitionHandedOver, MetadataPartitionsChanged,
@@ -362,6 +362,20 @@ impl From<RustClusterMetadata> for ffi::ClusterMetadata {
     }
 }
 
+impl From<RustClusterIdentity> for ffi::ClusterIdentity {
+    fn from(identity: RustClusterIdentity) -> Self {
+        let cluster_uid = identity.cluster_uid.map(u128::from);
+        ffi::ClusterIdentity {
+            name: identity.name,
+            has_geo_origin: identity.geo_origin.is_some(),
+            geo_origin: identity.geo_origin.unwrap_or_default(),
+            has_cluster_uid: cluster_uid.is_some(),
+            cluster_uid_lo: cluster_uid.unwrap_or_default() as u64,
+            cluster_uid_hi: (cluster_uid.unwrap_or_default() >> 64) as u64,
+        }
+    }
+}
+
 impl From<RustConnectionInfo> for ffi::ConnectionInfo {
     fn from(info: RustConnectionInfo) -> Self {
         ffi::ConnectionInfo {
@@ -627,6 +641,16 @@ impl ffi::StreamCreateOptions {
     }
 }
 
+/// A geo topic's mode by its catalog name, the same on create and update.
+fn parse_geo_mode(has_geo_mode: bool, geo_mode: &str) -> Result<Option<RustGeoMode>, String> {
+    has_geo_mode
+        .then(|| {
+            RustGeoMode::from_str(geo_mode)
+                .map_err(|error| format!("invalid geo mode '{geo_mode}': {error}"))
+        })
+        .transpose()
+}
+
 pub(crate) fn parse_message_expiry(kind: &str, value: u64) -> Result<RustIggyExpiry, String> {
     parse_expiry("message expiry", kind, value)
 }
@@ -769,14 +793,7 @@ impl TryFrom<ffi::TopicCreateOptions> for RustTopicCreateOptions {
         } else {
             None
         };
-        let geo_mode = if options.has_geo_mode {
-            Some(
-                RustGeoMode::from_str(&options.geo_mode)
-                    .map_err(|error| format!("invalid geo mode '{}': {error}", options.geo_mode))?,
-            )
-        } else {
-            None
-        };
+        let geo_mode = parse_geo_mode(options.has_geo_mode, &options.geo_mode)?;
         let mut raw = ffi_options_to_raw(options.raw_options)?;
         if options.has_durability {
             raw.remove("durability");
@@ -878,6 +895,7 @@ impl TryFrom<ffi::TopicUpdateOptions> for RustTopicUpdateOptions {
             local_retention_age,
             local_retention_size,
             geo_durations: options.geo_durations.into(),
+            geo_mode: parse_geo_mode(options.has_geo_mode, &options.geo_mode)?,
             read_cache: options.read_cache.into(),
             reset: ffi_reset_keys(options.reset)?,
             raw_reset: options.raw_reset.into_iter().collect(),
@@ -947,6 +965,7 @@ impl From<RustGeoMode> for ffi::GeoMode {
         match geo_mode {
             RustGeoMode::Geo => ffi::GeoMode::Geo,
             RustGeoMode::GeoTiered => ffi::GeoMode::GeoTiered,
+            RustGeoMode::GeoLink => ffi::GeoMode::GeoLink,
         }
     }
 }

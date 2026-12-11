@@ -59,11 +59,14 @@ pub const MEMORY_PIECE_LEN: usize = 64 << 10;
 /// A sealed segment to upload, as the partition's owner captured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentUpload {
+    /// The partition incarnation that the object keys name.
     pub prefix: ObjectPrefix,
     /// The segment's chain record: its bounds, its size and the hashes its
     /// bytes must have.
     pub record: SegmentRecord,
+    /// The path of the segment's local `.log` file.
     pub log_path: String,
+    /// The path of the segment's local `.index` file.
     pub index_path: String,
 }
 
@@ -77,19 +80,27 @@ pub struct SegmentUploadAttempt(pub(crate) u64);
 /// and the attempt its result is handed back with.
 pub type StartedSegmentUpload = (SegmentUpload, TierScopeToken, SegmentUploadAttempt);
 
+/// Why the upload of a segment failed.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
+    /// A read of the local segment files failed.
     #[error("cannot read the segment: {0}")]
     Io(#[from] io::Error),
     /// The primary's own copy is not what was committed, so nothing was sent.
     #[error("the segment at offset {start_offset} does not match its record: {reason}")]
     MediaFault {
+        /// The offset of the segment's first message.
         start_offset: u64,
+        /// What does not match the record.
         reason: &'static str,
     },
     /// The store holds another object under the segment's key.
     #[error("the store holds a different object under {key:?}")]
-    Diverged { key: String },
+    Diverged {
+        /// The object key.
+        key: String,
+    },
+    /// A request to the object store failed.
     #[error(transparent)]
     Store(ObjectStoreError),
 }
@@ -130,6 +141,8 @@ pub struct ExecutorUploader<E> {
 }
 
 impl<E> ExecutorUploader<E> {
+    /// An uploader that runs its uploads on `executor`, under the object keys
+    /// of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -278,6 +291,7 @@ pub async fn store_segment<S: ObjectStore>(
         max_timestamp: record.max_timestamp,
         size: record.size,
         hash: record.hash,
+        starts_after_gap: record.starts_after_gap,
     });
     let log_options = PutOptions {
         mode: PutMode::IfAbsent,
@@ -285,8 +299,8 @@ pub async fn store_segment<S: ObjectStore>(
         crc32c: Some(record.crc32c),
         parts: log_parts,
     };
-    let stored = put_if_absent(store, &log_key, log, &log_options).await;
-    match stored {
+    let log_stored = put_if_absent(store, &log_key, log, &log_options).await;
+    match log_stored {
         Ok(()) => {}
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
             let held = store.head(&log_key).await.map_err(UploadError::Store)?;
@@ -353,7 +367,7 @@ async fn put_if_absent<S: ObjectStore>(
     body: impl Future<Output = Result<PutBody, ObjectStoreError>>,
     options: &PutOptions,
 ) -> Result<(), ObjectStoreError> {
-    store.put(key, body.await?, options).await
+    store.put(key, body.await?, options).await.map(drop)
 }
 
 /// The first `len` bytes of the file at `path` as a put body.
@@ -377,7 +391,11 @@ fn pieces(file: compio::fs::File, len: u64) -> impl Stream<Item = io::Result<Byt
         if position >= len {
             return Ok(None);
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a 64-bit `usize` holds every `u64`, so the remainder is not cut before \
+                      the `min`; the server builds for 64-bit targets only"
+        )]
         let want = UPLOAD_PIECE_LEN.min((len - position) as usize);
         let compio::BufResult(read, piece) =
             file.read_exact_at(Vec::with_capacity(want), position).await;
@@ -450,7 +468,7 @@ impl ChunkHasher for LogCheck {
             at += header.total_size();
             self.unchecked -= header.batch_length;
         }
-        self.partial.drain(..at);
+        let _: std::vec::Drain<'_, u8> = self.partial.drain(..at);
     }
 }
 
@@ -484,6 +502,6 @@ impl ChunkHasher for IndexFileCheck {
         self.partial.extend_from_slice(bytes);
         let whole = self.partial.len() - self.partial.len() % IGGY_INDEX_SIZE;
         self.valid &= self.check.accept(&self.partial[..whole]);
-        self.partial.drain(..whole);
+        let _: std::vec::Drain<'_, u8> = self.partial.drain(..whole);
     }
 }

@@ -49,6 +49,8 @@ std::optional<GeoMode> GeoModeFromFfi(bool has_geo_mode, ffi::GeoMode geo_mode) 
             return GeoMode::Geo;
         case ffi::GeoMode::GeoTiered:
             return GeoMode::GeoTiered;
+        case ffi::GeoMode::GeoLink:
+            return GeoMode::GeoLink;
     }
     throw IggyException("Unknown geo mode");
 }

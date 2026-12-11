@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.blocking;
 
+import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
@@ -35,6 +36,12 @@ public interface SystemClient {
     Stats getStats();
 
     ClusterMetadata getClusterMetadata();
+
+    /**
+     * Gets what tells this cluster apart from every other one: its name, its geo origin and its cluster uid, as
+     * the answering node reports them.
+     */
+    ClusterIdentity getClusterIdentity();
 
     /**
      * Describes the option catalog for a resource scope: every key its create command accepts, with

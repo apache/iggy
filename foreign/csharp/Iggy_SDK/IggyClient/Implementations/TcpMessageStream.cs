@@ -742,6 +742,16 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     }
 
     /// <inheritdoc />
+    public async Task<ClusterIdentity> GetClusterIdentityAsync(CancellationToken token = default)
+    {
+        var message = Array.Empty<byte>();
+        using IMemoryOwner<byte> responseBuffer
+            = await SendWithResponseAsync(CommandCodes.GET_CLUSTER_IDENTITY_CODE, message, token: token);
+
+        return BinaryMapper.MapClusterIdentity(responseBuffer.Memory.Span);
+    }
+
+    /// <inheritdoc />
     public async Task RetireGeoOriginAsync(string origin, CancellationToken token = default)
     {
         var message = TcpContracts.RetireGeoOrigin(origin);

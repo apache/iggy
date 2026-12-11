@@ -18,6 +18,10 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap flags retain their established presence syntax"
+)]
 #[command(
     author = "Apache Iggy",
     version,
@@ -112,6 +116,13 @@ Example:
   iggy-server --list-config-env-vars"#
     )]
     pub list_config_env_vars: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["fresh", "lost_voters", "list_config_env_vars"],
+        help = "Check the stopped replica's local metadata and exit without starting the server"
+    )]
+    pub storage_preflight: bool,
 
     /// Remove the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
     ///

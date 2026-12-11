@@ -49,6 +49,7 @@ const CURSOR_TEXT_LENGTH: usize = METADATA_CHANGE_CURSOR_PREFIX.len() + 59;
 pub struct MetadataChangeCursor {
     /// Prepare checksum of op 1, the root bootstrap of this history.
     pub log_id: u128,
+    /// Metadata op of the record. 0 names the beginning of the history.
     pub op: u64,
     /// Prepare checksum of `op`.
     pub checksum: u128,
@@ -75,6 +76,7 @@ impl MetadataChangeCursor {
         }
     }
 
+    /// Whether the cursor names the beginning of the history (op 0).
     #[must_use]
     pub const fn is_zero(&self) -> bool {
         self.op == 0
@@ -177,7 +179,7 @@ impl FromStr for MetadataCurrentPageToken {
 }
 
 /// Strip `prefix` and decode canonical unpadded Base64url.
-pub(crate) fn decode_canonical(text: &str, prefix: &str) -> Result<Vec<u8>, IggyError> {
+pub fn decode_canonical(text: &str, prefix: &str) -> Result<Vec<u8>, IggyError> {
     let encoded = text.strip_prefix(prefix).ok_or(IggyError::InvalidCommand)?;
     let bytes = URL_SAFE_NO_PAD
         .decode(encoded)

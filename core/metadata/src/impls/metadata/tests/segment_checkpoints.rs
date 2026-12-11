@@ -470,7 +470,6 @@ fn booted_with_two_changes(checkpoint: &SegmentedCheckpoint) -> SegmentedMetadat
 /// Writes the checkpoint of `metadata` at [`NEXT_CHECKPOINT_OP`] up to the
 /// stop that the test set. Nothing runs after the stop, as after a crash:
 /// the directory stays as the stop left it.
-#[allow(clippy::future_not_send)]
 async fn write_until_the_stop(metadata: &SegmentedMetadata) {
     let capture = capture_at(metadata, NEXT_CHECKPOINT_OP);
     let coordinator = metadata.coordinator.as_ref().unwrap();

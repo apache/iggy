@@ -230,6 +230,7 @@ func TestEmptySystemCommandBodies(t *testing.T) {
 	}{
 		{"GetClients", &GetClients{}},
 		{"GetClusterMetadata", &GetClusterMetadata{}},
+		{"GetClusterIdentity", &GetClusterIdentity{}},
 		{"GetStats", &GetStats{}},
 		{"GetMe", &GetMe{}},
 		{"Ping", &Ping{}},

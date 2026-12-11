@@ -233,7 +233,7 @@ impl PlacementState {
                     self.track(namespace, previous, -1);
                 }
                 self.track(namespace, observed, 1);
-                self.observations.insert(namespace, observed);
+                let _: Option<ObservedView> = self.observations.insert(namespace, observed);
                 self.observed_generation += 1;
             }
         });
@@ -383,7 +383,7 @@ impl PlacementState {
                     (!ready(node), shares_rack, replicas, primaries, node)
                 })
                 .ok_or(IggyError::InvalidReplicationFactor)?;
-            candidates.swap_remove(index);
+            let _: u8 = candidates.swap_remove(index);
             used_racks.extend(rack(follower));
             members.push(follower);
         }
@@ -429,6 +429,11 @@ impl PlacementState {
         Ok(())
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the three `Operation`s named here add partitions, and every other \
+                  operation of the protocol reserves nothing"
+    )]
     pub(super) fn remember(
         &mut self,
         prepare: &Message<PrepareHeader>,
@@ -456,7 +461,15 @@ impl PlacementState {
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
                     ShadowTopicRequest::AddPartitions { create, .. }
                     | ShadowTopicRequest::RestorePartitions { create, .. } => create.partitions,
-                    _ => Vec::new(),
+                    ShadowTopicRequest::CreateStream { .. }
+                    | ShadowTopicRequest::RenameStream { .. }
+                    | ShadowTopicRequest::RemoveStream { .. }
+                    | ShadowTopicRequest::DetachTopic { .. }
+                    | ShadowTopicRequest::RemoveTopic { .. }
+                    | ShadowTopicRequest::RestoreStream { .. }
+                    | ShadowTopicRequest::SetReadCache { .. }
+                    | ShadowTopicRequest::FollowSuccessor { .. }
+                    | ShadowTopicRequest::SetGeoMode { .. } => Vec::new(),
                 }
             }
             _ => return Ok(None),
@@ -482,7 +495,8 @@ impl PlacementState {
             counts.record(members, initial_view);
             highest_group_id = highest_group_id.max(consensus_group_id);
         }
-        self.reservations
+        let _: Option<PlacementCounts> = self
+            .reservations
             .insert((prepare.header().op, prepare.header().checksum), counts);
         Ok(Some(highest_group_id))
     }
@@ -790,11 +804,11 @@ impl PlacementState {
             && let Some(class) = observed.class(*replicas)
         {
             if by > 0 {
-                classes.entry(class).or_default().insert(namespace);
+                let _: bool = classes.entry(class).or_default().insert(namespace);
             } else if let Some(namespaces) = classes.get_mut(&class) {
-                namespaces.remove(&namespace);
+                let _: bool = namespaces.remove(&namespace);
                 if namespaces.is_empty() {
-                    classes.remove(&class);
+                    let _: Option<BTreeSet<IggyNamespace>> = classes.remove(&class);
                 }
             }
         }
@@ -855,9 +869,9 @@ fn committed_partition(inner: &StreamsInner, namespace: IggyNamespace) -> Option
 /// instead of a walk of every topic.
 fn hidden_topics(inner: &StreamsInner) -> BTreeSet<(usize, usize)> {
     let mut hidden = BTreeSet::new();
-    for &(stream_id, topic_id, _) in &inner.lifecycle_scopes {
-        if let Some(topic_id) = topic_id {
-            hidden.insert((stream_id, topic_id));
+    for &(stream_id, scope_topic_id, _) in &inner.lifecycle_scopes {
+        if let Some(topic_id) = scope_topic_id {
+            let _: bool = hidden.insert((stream_id, topic_id));
         } else if let Some(stream) = inner.items.get(stream_id) {
             hidden.extend(
                 stream
@@ -874,4 +888,10 @@ fn hidden_topics(inner: &StreamsInner) -> BTreeSet<(usize, usize)> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests;

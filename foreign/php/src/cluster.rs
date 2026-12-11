@@ -20,6 +20,7 @@ use iggy::prelude::{
     ClusterMetadata as RustClusterMetadata, ClusterNode as RustClusterNode,
     ConnectionInfo as RustConnectionInfo, TransportEndpoints as RustTransportEndpoints,
 };
+use iggy_common::ClusterIdentity as RustClusterIdentity;
 
 /// The transport of a client and the server that it talks to, when the call was made.
 #[php_class]
@@ -47,6 +48,45 @@ impl ConnectionInfo {
     #[php(getter, change_case = "snake_case")]
     pub fn server_address(&self) -> String {
         self.inner.server_address.clone()
+    }
+}
+
+/// What tells one cluster apart from every other one, as the node that the client asked
+/// reports it.
+#[php_class]
+#[php(name = "Iggy\\ClusterIdentity")]
+pub struct ClusterIdentity {
+    inner: RustClusterIdentity,
+}
+
+impl From<RustClusterIdentity> for ClusterIdentity {
+    fn from(inner: RustClusterIdentity) -> Self {
+        Self { inner }
+    }
+}
+
+#[php_impl]
+impl ClusterIdentity {
+    /// The `cluster.name` of the node.
+    #[php(getter)]
+    pub fn name(&self) -> String {
+        self.inner.name.clone()
+    }
+
+    /// The `geo.origin` of the node, such as `dc-a`. Null when the node sets none.
+    #[php(getter, change_case = "snake_case")]
+    pub fn geo_origin(&self) -> Option<String> {
+        self.inner.geo_origin.clone()
+    }
+
+    /// The id of the cluster as 32 lowercase hex characters, the one value that two clusters
+    /// with the same names cannot share. Null until the first metadata operation of the cluster
+    /// committed.
+    #[php(getter, change_case = "snake_case")]
+    pub fn cluster_uid(&self) -> Option<String> {
+        self.inner
+            .cluster_uid
+            .map(|cluster_uid| cluster_uid.to_string())
     }
 }
 
