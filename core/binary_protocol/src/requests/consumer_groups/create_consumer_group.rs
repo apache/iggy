@@ -26,8 +26,11 @@ use bytes::BytesMut;
 /// Wire format: `[stream_id][topic_id][name_len:1][name:N]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateConsumerGroupRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Consumer group name, 1 to 255 bytes.
     pub name: WireName,
 }
 
@@ -46,12 +49,12 @@ impl WireEncode for CreateConsumerGroupRequest {
 impl WireDecode for CreateConsumerGroupRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let mut pos = 0;
-        let (stream_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
-        let (topic_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
-        let (name, n) = WireName::decode(&buf[pos..])?;
-        pos += n;
+        let (stream_id, stream_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += stream_id_size;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += topic_id_size;
+        let (name, name_size) = WireName::decode(&buf[pos..])?;
+        pos += name_size;
         Ok((
             Self {
                 stream_id,

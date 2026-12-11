@@ -196,7 +196,7 @@ impl PolledMessages {
     ///
     /// # Errors
     /// [`IggyError::InvalidNumberEncoding`] on a short prefix;
-    /// [`IggyError::InvalidMessagePayloadLength`] on a malformed record;
+    /// [`IggyError::CannotReadMessagePayload`] on a malformed record;
     /// [`IggyError::InvalidMessagesCount`] when the records hold another count than the prefix.
     pub fn from_bytes(bytes: Bytes, strategy: &PollingStrategy) -> Result<Self, IggyError> {
         Self::decode(bytes, strategy).map_err(|error| error.error)
@@ -226,6 +226,13 @@ impl PolledMessages {
             stamp: None,
             records: Some(records),
         })
+    }
+
+    #[cfg(feature = "reader-diagnostics")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn encoded_records_len(&self) -> Option<usize> {
+        self.records.as_ref().map(Bytes::len)
     }
 
     /// The record of the message at `index` as the reply carried it, for a message that does
@@ -355,7 +362,7 @@ impl<'a> Records<'a> {
         self.position = self.buffer.len();
         self.batch = None;
         DecodeError {
-            error: IggyError::InvalidMessagePayloadLength,
+            error: IggyError::CannotReadMessagePayload,
             record: Some(Box::new(UndecodedRecord {
                 offset,
                 bytes: self.buffer.slice(from..),

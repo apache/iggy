@@ -22,10 +22,13 @@ use iggy_binary_protocol::{Operation, PrepareHeader};
 use journal::partition_journal::SegmentReference;
 use journal::{Journal, Storage};
 use server_common::{
+    Message,
     iobuf::{Frozen, IOV_MAX, Owned},
     send_messages::{
-        self, BatchRef, COMMAND_HEADER_SIZE, decode_prepare_slice, decode_prepare_slice_trusted,
+        self, BatchRef, COMMAND_HEADER_SIZE, decode_prepare_batch, decode_prepare_batch_trusted,
+        decode_prepare_slice_trusted,
     },
+    sharding::IggyNamespace,
 };
 use std::io;
 use std::{
@@ -38,7 +41,9 @@ use std::{
 use tracing::warn;
 
 use crate::log::SegmentedLog;
-use crate::repair_memory::RepairMemoryReservation;
+use crate::repair_memory::{
+    JournalBytes, RepairMemoryReservation, RepairRingBudget, RingCharge, RingTicket,
+};
 use crate::state_machine::{COMMANDS_RETAINED_BYTES_MAX, COMMANDS_RETAINED_MAX, StateMachineLog};
 use crate::{Fragment, PollFragments, PollQueryResult};
 
@@ -71,12 +76,12 @@ impl RetainedBatchMeta {
         if header.operation != Operation::SendMessages {
             return None;
         }
-        let batch = decode_prepare_slice_trusted(entry.as_slice()).ok()?;
-        let message_count = batch.message_count();
-        (message_count != 0).then(|| Self {
+        let batch = decode_prepare_batch_trusted(entry.as_slice()).ok()?;
+        let message_count = batch.header.message_count;
+        (message_count != 0).then_some(Self {
             base_offset: batch.header.base_offset,
             base_timestamp: batch.header.base_timestamp,
-            total_size: batch.header.total_size() as u64,
+            total_size: batch.body_length,
             message_count,
         })
     }
@@ -125,7 +130,7 @@ pub struct EvictedHeader {
 
 /// What one released entry costs the evicted ring: 288 bytes, so
 /// [`EVICTED_HEADERS_MAX`] of them take 4.5 MiB per partition.
-const EVICTED_HEADER_BYTES: u64 = size_of::<EvictedHeader>() as u64;
+pub const EVICTED_HEADER_BYTES: u64 = size_of::<EvictedHeader>() as u64;
 const _: () = assert!(EVICTED_HEADER_BYTES == 288);
 
 impl EvictedHeader {
@@ -144,19 +149,36 @@ impl EvictedHeader {
 
     /// `prepare`, read back for this entry, if its body is the released one.
     fn verified(&self, prepare: Owned<4096>) -> io::Result<JournalBuffer> {
-        let batch = decode_prepare_slice(prepare.as_slice()).map_err(|error| {
+        let batch = decode_prepare_batch(prepare.as_slice()).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the body read back fails its checks: {error}"),
             )
         })?;
-        if batch.header.batch_checksum != self.batch_checksum {
+        if batch.body_checksum != self.batch_checksum {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "another batch sits at the evicted body position",
             ));
         }
         Ok(prepare.into())
+    }
+
+    /// Whether `retransmit` is the prepare this entry keeps the header of.
+    /// Only the view may differ. No bytes are left in memory to compare the
+    /// body with, so it must pass its own checksums and carry the checksum
+    /// of the released batch.
+    #[must_use]
+    pub(crate) fn matches_retransmit(&self, retransmit: &Message<PrepareHeader>) -> bool {
+        let header = retransmit.header();
+        let frame = retransmit.as_slice();
+        PrepareHeader {
+            view: header.view,
+            ..self.header
+        } == *header
+            && frame.len() == header.size as usize
+            && decode_prepare_batch(frame)
+                .is_ok_and(|batch| batch.body_checksum == self.batch_checksum)
     }
 
     /// Start offset of the segment whose log file holds the body.
@@ -341,7 +363,7 @@ impl RepairTailLease {
             .from_op
             .set(self.state.from_op.get().max(from_op));
         if let Some(retained) = self.retained.upgrade() {
-            retained.borrow_mut().prune();
+            retained.borrow_mut().release_below_leases();
         }
     }
 }
@@ -350,7 +372,7 @@ impl Drop for RepairTailLease {
     fn drop(&mut self) {
         self.state.valid.set(false);
         if let Some(retained) = self.retained.upgrade() {
-            retained.borrow_mut().prune();
+            retained.borrow_mut().release_below_leases();
         }
     }
 }
@@ -361,9 +383,20 @@ struct RepairTail {
     bodies: BTreeMap<u64, JournalBuffer>,
     headers: BTreeMap<u64, EvictedHeader>,
     memory: Option<RepairMemoryReservation>,
+    /// The ring's charge. The shard's shed stops at the lowest lease, so a
+    /// lease that moves or ends queues the ring for the shed again.
+    ring_charge: Option<Rc<RingCharge>>,
 }
 
 impl RepairTail {
+    /// [`Self::prune`] after a lease moved or ended.
+    fn release_below_leases(&mut self) {
+        self.prune();
+        if let Some(charge) = &self.ring_charge {
+            charge.queue_grown();
+        }
+    }
+
     fn prune(&mut self) -> Option<u64> {
         let mut from_op = None;
         self.leases.retain(|lease| {
@@ -413,6 +446,9 @@ impl RepairTail {
         self.bodies.clear();
         self.headers.clear();
         self.memory = None;
+        if let Some(charge) = &self.ring_charge {
+            charge.queue_grown();
+        }
     }
 
     fn reserve(&mut self, bytes: usize) -> bool {
@@ -464,6 +500,15 @@ impl RepairTail {
 }
 
 impl RingEntry {
+    /// Heap this entry pins while the ring holds its body: the padded backing
+    /// allocation, which a slice keeps whole, and the map entry. A lower
+    /// bound, because the map allocates more than its entries.
+    fn memory_bytes(&self) -> usize {
+        let capacity = self.prepare.backing_capacity();
+        // A live allocation always has a layout.
+        JournalBuffer::allocation_size(capacity).unwrap_or(capacity) + size_of::<(u64, Self)>()
+    }
+
     /// What the ring keeps of this entry once its body leaves memory. `None`
     /// when no segment holds the body.
     fn evicted_header(&self) -> Option<EvictedHeader> {
@@ -475,37 +520,114 @@ impl RingEntry {
         if header.operation != Operation::SendMessages {
             return None;
         }
-        let batch = decode_prepare_slice_trusted(self.prepare.as_slice()).ok()?;
+        let batch = decode_prepare_batch_trusted(self.prepare.as_slice()).ok()?;
         Some(EvictedHeader {
             header,
             body,
-            batch_checksum: batch.header.batch_checksum,
+            batch_checksum: batch.body_checksum,
         })
     }
 }
 
+/// Running totals of the bodies the evicted ring holds in memory.
+#[derive(Clone, Copy, Default)]
+struct RingBytes {
+    /// Prepare lengths, the unit of the per-partition byte cap.
+    logical: u64,
+    /// Heap the prepares pin, the unit of the shard's ring budget.
+    allocated: usize,
+}
+
+impl RingBytes {
+    fn add(&mut self, entry: &RingEntry) {
+        self.logical += entry.prepare.len() as u64;
+        self.allocated += entry.memory_bytes();
+    }
+
+    fn remove(&mut self, entry: &RingEntry) {
+        self.logical -= entry.prepare.len() as u64;
+        self.allocated -= entry.memory_bytes();
+    }
+}
+
+/// What a ring charges to the shard's repair ring budget: the heap of its
+/// bodies in memory plus `header_slots` [`EvictedHeader`] slots. A lower
+/// bound of the heap the ring holds, as [`RingEntry::memory_bytes`] is.
+const fn charged_bytes(bytes: RingBytes, header_slots: usize) -> usize {
+    bytes.allocated + header_slots * size_of::<EvictedHeader>()
+}
+
+/// Returns the unused slots of a header deque that lost three quarters of
+/// its entries. A deque keeps its capacity when entries leave, so without
+/// this a ring that shed its headers still holds their heap. Keeps room to
+/// double, so a ring that takes and loses headers in turn does not
+/// reallocate on every change.
+fn shrink_headers(headers: &mut VecDeque<EvictedHeader>) {
+    if headers.len() <= headers.capacity() / 4 {
+        headers.shrink_to(headers.len() * 2);
+    }
+}
+
+/// Where the shard's shed stops in a ring: the lowest op that a snapshot
+/// lease or a pinned transfer plan still needs in memory.
+fn pinned_floor(lease_from: Option<u64>, plan_from: Option<u64>) -> Option<u64> {
+    lease_from.into_iter().chain(plan_from).min()
+}
+
 /// Drops the oldest entry of either tier of the evicted ring, so the ops it
-/// keeps stay one run. Returns the body bytes it frees.
+/// keeps stay one run.
 fn drop_oldest_evicted(
     ring: &mut BTreeMap<u64, RingEntry>,
     headers: &mut VecDeque<EvictedHeader>,
+    bytes: &mut RingBytes,
     retained: &mut RepairTail,
     from_op: Option<u64>,
-) -> u64 {
+) {
     let oldest_held = ring.first_key_value().map(|(op, _)| *op);
     match headers.front() {
         Some(evicted) if oldest_held.is_none_or(|held| evicted.header.op < held) => {
             if let Some(entry) = headers.pop_front() {
                 retained.keep_header(&entry, from_op);
             }
-            0
         }
-        _ => ring.pop_first().map_or(0, |(op, dropped)| {
-            let bytes = dropped.prepare.len() as u64;
-            retained.keep_body(op, dropped, from_op);
-            bytes
-        }),
+        _ => {
+            if let Some((op, dropped)) = ring.pop_first() {
+                bytes.remove(&dropped);
+                retained.keep_body(op, dropped, from_op);
+            }
+        }
     }
+}
+
+/// Whether the shard's shed can drop the oldest entry of the evicted ring:
+/// the ring holds more than its newest entry, and the oldest one is below
+/// `pinned_from`.
+fn is_droppable(
+    ring: &BTreeMap<u64, RingEntry>,
+    headers: &VecDeque<EvictedHeader>,
+    pinned_from: Option<u64>,
+) -> bool {
+    let oldest = ring
+        .first_key_value()
+        .map(|(op, _)| *op)
+        .into_iter()
+        .chain(headers.front().map(|evicted| evicted.header.op))
+        .min();
+    ring.len() + headers.len() > 1
+        && oldest.is_some_and(|op| pinned_from.is_none_or(|from| op < from))
+}
+
+/// What one visit of the shard's shed took from a ring.
+#[derive(Debug, Clone, Copy)]
+pub struct RingShed {
+    /// Entries whose body went back to its segment.
+    pub released: usize,
+    /// Entries the ring no longer holds. A release drops the oldest entries
+    /// too, once the ring holds [`EVICTED_HEADERS_MAX`] headers.
+    pub dropped: usize,
+    /// Whether the ring holds more for the same kind of visit. When it does,
+    /// the visit took the bytes it was asked for.
+    pub left: bool,
 }
 
 /// Lookup key for querying messages from the journal.
@@ -581,6 +703,36 @@ pub struct PartitionJournalMemStorage {
     /// Offset of `entries[0]`. An offset counts the entries written since the
     /// last drain, so popping the front leaves every other offset valid.
     front_offset: Cell<usize>,
+    /// What the entries charge to the shard's journal budget, the sum of
+    /// [`resident_memory_bytes`].
+    charged: Cell<usize>,
+}
+
+/// Heap one resident entry takes besides its buffer: its slot in the storage
+/// deque, its header, and its keys in the op, offset, timestamp and
+/// first-header indexes.
+const RESIDENT_ENTRY_INDEX_BYTES: usize = size_of::<JournalBuffer>()
+    + size_of::<PrepareHeader>()
+    + size_of::<(u64, usize)>()
+    + size_of::<(u64, u64)>()
+    + size_of::<((u64, u64), u64)>()
+    + size_of::<(u64, usize)>();
+
+/// What a resident entry adds to the relief: its charge for a message
+/// batch, nothing for a control op, which no flush frees.
+fn message_charge(entry: &JournalBuffer) -> usize {
+    if operation_of(entry) == Some(Operation::SendMessages) {
+        resident_memory_bytes(entry)
+    } else {
+        0
+    }
+}
+
+/// What one resident entry charges to the shard's journal budget.
+fn resident_memory_bytes(entry: &JournalBuffer) -> usize {
+    let capacity = entry.backing_capacity();
+    // A live allocation always has a layout.
+    JournalBuffer::allocation_size(capacity).unwrap_or(capacity) + RESIDENT_ENTRY_INDEX_BYTES
 }
 
 impl Storage for PartitionJournalMemStorage {
@@ -628,8 +780,8 @@ where
     /// [`EVICTED_RING_CAPACITY`]; requests older than the ring answer
     /// `RangeEvicted` honestly.
     evicted_ring: UnsafeCell<BTreeMap<u64, RingEntry>>,
-    /// Running byte total of the prepares held by `evicted_ring`.
-    evicted_ring_bytes: Cell<u64>,
+    /// Running byte totals of the prepares held by `evicted_ring`.
+    evicted_ring_bytes: Cell<RingBytes>,
     /// The ring's entries whose bodies the byte cap released to their
     /// segments, in op order. At most [`EVICTED_HEADERS_MAX`].
     evicted_headers: UnsafeCell<VecDeque<EvictedHeader>>,
@@ -649,6 +801,9 @@ where
     /// Single-replica groups have nobody to repair; retaining evicted
     /// entries for them is pure memory waste.
     repair_retention: Cell<bool>,
+    /// This ring's share of the shard's repair ring budget, once the shard
+    /// holds the partition. `repair_tail` holds it too.
+    ring_charge: RefCell<Option<Rc<RingCharge>>>,
     /// Resident entries that are not `SendMessages` (consumer offset stores
     /// and deletes). They carry no segment bytes, so the message-count and
     /// byte flush thresholds never see them, yet the flush is the only
@@ -659,6 +814,13 @@ where
     /// Highest op an eviction removed. With the commit point it bounds where
     /// the next flush prefix may start.
     evicted_through: Cell<u64>,
+    /// Highest op the partition applied, as [`Self::mark_committed`] heard.
+    relief_through: Cell<u64>,
+    /// The resident charge of the `SendMessages` entries at or below
+    /// `relief_through` that the op index names. A flush through the commit
+    /// point frees it. A copy that a later append of its op replaced counts
+    /// no more, and only a rebuild drops such a copy.
+    relief: Cell<usize>,
     /// A resident op follows a higher one, so the next op to flush can sit
     /// behind the front. Flushes wait for `sort_by_op`.
     out_of_order: Cell<bool>,
@@ -743,7 +905,13 @@ impl PartitionJournalMemStorage {
 
     fn drain(&self) -> Vec<JournalBuffer> {
         let entries = unsafe { &mut *self.entries.get() };
+        debug_assert_eq!(
+            entries.iter().map(resident_memory_bytes).sum::<usize>(),
+            self.charged.get(),
+            "the resident charge drifted from the resident entries"
+        );
         self.front_offset.set(0);
+        self.charged.set(0);
         std::mem::take(entries).into()
     }
 
@@ -752,6 +920,8 @@ impl PartitionJournalMemStorage {
         let entries = unsafe { &mut *self.entries.get() };
         let entry = entries.pop_front()?;
         self.front_offset.set(self.front_offset.get() + 1);
+        self.charged
+            .set(self.charged.get() - resident_memory_bytes(&entry));
         Some(entry)
     }
 
@@ -767,6 +937,8 @@ impl PartitionJournalMemStorage {
 
     fn write_at_sync(&self, buf: JournalBuffer) -> usize {
         let len = buf.len();
+        self.charged
+            .set(self.charged.get() + resident_memory_bytes(&buf));
         let entries = unsafe { &mut *self.entries.get() };
         entries.push_back(buf);
         len
@@ -793,7 +965,9 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.clear_resident_indexes();
         self.clear_evicted();
         self.evicted_through.set(0);
+        self.relief_through.set(0);
         self.commands.borrow_mut().clear();
+        self.sync_ring_charge(false);
     }
 
     /// Disable repair retention (single-replica groups: nobody to repair).
@@ -807,9 +981,11 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     fn clear_evicted(&self) {
         self.repair_tail.borrow_mut().invalidate();
         unsafe { &mut *self.evicted_ring.get() }.clear();
-        unsafe { &mut *self.evicted_headers.get() }.clear();
-        self.evicted_ring_bytes.set(0);
+        // `clear` keeps the capacity.
+        *unsafe { &mut *self.evicted_headers.get() } = VecDeque::new();
+        self.evicted_ring_bytes.set(RingBytes::default());
         self.released_through.set(0);
+        self.sync_ring_charge(false);
     }
 
     pub(crate) fn retain_repair_from(
@@ -842,6 +1018,80 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.evicted_ring_bytes_max.set(bytes_max);
     }
 
+    /// Charges this ring to the shard's `budget` from now on, so the shard
+    /// can shed it. Replaces an earlier charge, which returns its bytes.
+    pub(crate) fn attach_ring_budget(
+        &self,
+        budget: Rc<RepairRingBudget>,
+        namespace: IggyNamespace,
+    ) {
+        let charge = Rc::new(RingCharge::new(budget, namespace));
+        self.repair_tail.borrow_mut().ring_charge = Some(Rc::clone(&charge));
+        *self.ring_charge.borrow_mut() = Some(charge);
+        self.sync_ring_charge(self.ring_entries() > 1);
+    }
+
+    /// Queues the ring for the shard's shed after a pin on its entries ended.
+    pub(crate) fn queue_ring_shed(&self) {
+        if let Some(charge) = self.ring_charge.borrow().as_ref() {
+            charge.queue_grown();
+        }
+    }
+
+    /// Whether this ring still carries the charge that `ticket` names.
+    pub(crate) fn charged_by(&self, ticket: RingTicket) -> bool {
+        self.ring_charge
+            .borrow()
+            .as_ref()
+            .is_some_and(|charge| charge.ticket() == ticket)
+    }
+
+    /// Brings the charge in line with the ring after a change. `grew` queues
+    /// a ring that holds more than its newest entry for the shard.
+    fn sync_ring_charge(&self, grew: bool) {
+        if let Some(charge) = self.ring_charge.borrow().as_ref() {
+            charge.update(self.journal_bytes(), self.ring_floor_bytes(), grew);
+        }
+    }
+
+    fn journal_bytes(&self) -> JournalBytes {
+        let inner = unsafe { &*self.inner.get() };
+        JournalBytes {
+            ring: self.ring_charged_bytes(),
+            resident: inner.storage.charged.get(),
+            commands: usize::try_from(self.commands.borrow().bytes()).unwrap_or(usize::MAX),
+            relief: self.relief.get(),
+        }
+    }
+
+    fn ring_charged_bytes(&self) -> usize {
+        let headers = unsafe { &*self.evicted_headers.get() };
+        charged_bytes(self.evicted_ring_bytes.get(), headers.capacity())
+    }
+
+    /// The part of the charge that no shed takes: the newest ring entry, and
+    /// the command at the commit point.
+    fn ring_floor_bytes(&self) -> usize {
+        let ring = unsafe { &*self.evicted_ring.get() };
+        let newest = ring
+            .last_key_value()
+            .map_or(0, |(_, entry)| entry.memory_bytes());
+        let command = self.commands.borrow().bytes_at(self.relief_through.get());
+        newest.saturating_add(usize::try_from(command).unwrap_or(usize::MAX))
+    }
+
+    /// A change to the journal that skips [`Self::sync_ring_charge`] leaves
+    /// the budget charged for bytes no journal holds, and the shard then sheds
+    /// other journals for them on every tick.
+    fn debug_assert_ring_charge(&self) {
+        debug_assert!(
+            self.ring_charge.borrow().as_ref().is_none_or(|charge| {
+                charge.charged() == (self.journal_bytes(), self.ring_floor_bytes())
+            }),
+            "the journal changed without a charge sync"
+        );
+    }
+
     /// Entries the repair ring retains and the bytes they pin, for the shard
     /// sweep: the prepare of each entry held in memory, and an
     /// [`EvictedHeader`] for each entry whose body went back to its segment.
@@ -854,7 +1104,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         let retained = self.repair_tail.borrow();
         (
             ring.len() + headers.len() + retained.bodies.len() + retained.headers.len(),
-            self.evicted_ring_bytes.get()
+            self.evicted_ring_bytes.get().logical
                 + headers.len() as u64 * EVICTED_HEADER_BYTES
                 + retained
                     .memory
@@ -895,22 +1145,120 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     }
 
     /// Restore the materialized commit point for elections and body repair.
-    pub fn restore_checkpoint_prepare(&self, op: u64, prepare: JournalBuffer) {
+    /// `body` names the segment record of a message prepare that the WAL
+    /// wrote there. With it, the entry can release its body once it is no
+    /// longer the newest.
+    pub fn restore_checkpoint_prepare(
+        &self,
+        op: u64,
+        prepare: JournalBuffer,
+        body: Option<BodyPosition>,
+    ) {
+        self.mark_committed(op);
         if is_command(&prepare) {
-            let mut commands = self.commands.borrow_mut();
-            commands.set_retained_from(op);
-            commands.insert(op, prepare);
+            {
+                let mut commands = self.commands.borrow_mut();
+                commands.set_retained_from(op);
+                commands.insert(op, prepare);
+            }
+            self.sync_ring_charge(false);
             return;
         }
         let ring = unsafe { &mut *self.evicted_ring.get() };
         debug_assert!(ring.is_empty() && unsafe { &*self.evicted_headers.get() }.is_empty());
-        self.evicted_ring_bytes.set(prepare.len() as u64);
-        ring.insert(
-            op,
-            RingEntry {
-                prepare,
-                body: None,
-            },
+        let entry = RingEntry { prepare, body };
+        let mut bytes = RingBytes::default();
+        bytes.add(&entry);
+        self.evicted_ring_bytes.set(bytes);
+        ring.insert(op, entry);
+        self.sync_ring_charge(false);
+    }
+
+    /// Release the oldest commands at or below `checkpoint_op` past the
+    /// retention caps. Released only once checkpointed, they lift the repair
+    /// floor no higher than ops both WALs already dropped.
+    ///
+    /// Returns whether the held commands are still past a cap, so the caller
+    /// asks for the checkpoint that lets more go.
+    pub fn release_checkpointed_commands(&self, checkpoint_op: u64) -> bool {
+        let mut commands = self.commands.borrow_mut();
+        let before = commands.len();
+        // Without repair retention nothing serves a released command, so every
+        // checkpointed one goes, as the evicted data entries do.
+        if !self.repair_retention.get() {
+            commands.release_checkpointed(checkpoint_op, 0, 0);
+        }
+        let over = commands.release_checkpointed(
+            checkpoint_op,
+            COMMANDS_RETAINED_MAX,
+            COMMANDS_RETAINED_BYTES_MAX,
+        );
+        if commands.len() != before {
+            self.held_run.set((0, 0));
+        }
+        drop(commands);
+        self.sync_ring_charge(false);
+        over
+    }
+
+    /// The partition applied every op through `op`. Its resident messages
+    /// from the last mark on join the relief, one index lookup for each, and
+    /// a command at `op` takes the floor from one at the last mark.
+    pub(crate) fn mark_committed(&self, op: u64) {
+        let from = self.relief_through.get();
+        if op <= from {
+            return;
+        }
+        self.relief_through.set(op);
+        let added = self.relief_in(from + 1..=op);
+        self.relief.set(self.relief.get() + added);
+        if added > 0 || self.commands_in(from..=op) > 0 {
+            self.sync_ring_charge(false);
+        }
+    }
+
+    /// Releases the oldest commands at or below `checkpoint_op` until the
+    /// held ones charge `excess` less, whatever the retention caps. Returns
+    /// how many went.
+    pub(crate) fn release_commands_for(&self, checkpoint_op: u64, excess: usize) -> usize {
+        let mut commands = self.commands.borrow_mut();
+        let before = commands.len();
+        let bytes_max = commands
+            .bytes()
+            .saturating_sub(u64::try_from(excess).unwrap_or(u64::MAX));
+        commands.release_checkpointed(checkpoint_op, usize::MAX, bytes_max);
+        let released = before - commands.len();
+        drop(commands);
+        if released > 0 {
+            self.held_run.set((0, 0));
+            self.sync_ring_charge(false);
+        }
+        released
+    }
+
+    /// This journal's share of the shard budget, once the shard holds it.
+    pub(crate) fn ring_charge(&self) -> Option<Rc<RingCharge>> {
+        self.ring_charge.borrow().clone()
+    }
+
+    /// What the resident messages in `ops` that the op index names charge.
+    fn relief_in(&self, ops: impl RangeBounds<u64>) -> usize {
+        let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
+        let inner = unsafe { &*self.inner.get() };
+        op_to_storage_offset
+            .range(ops)
+            .filter_map(|(_, offset)| inner.storage.read_at_sync(*offset))
+            .map(|entry| message_charge(&entry))
+            .sum()
+    }
+
+    /// Recomputes the relief that the counter tracks. Every append, pop and
+    /// mark keeps the counter, so a path that skips it shows here.
+    fn debug_assert_relief(&self) {
+        debug_assert_eq!(
+            self.relief_in(..=self.relief_through.get()),
+            self.relief.get(),
+            "the relief drifted from the committed resident messages"
         );
     }
 
@@ -1049,6 +1397,19 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.with_command_floor(self.data_repair_retained_from())
     }
 
+    pub(crate) fn last_repairable_op(&self) -> Option<u64> {
+        let ring = unsafe { &*self.evicted_ring.get() };
+        self.last_op()
+            .max(ring.last_key_value().map(|(op, _)| *op))
+            .max(
+                self.repair_tail
+                    .borrow()
+                    .bodies
+                    .last_key_value()
+                    .map(|(op, _)| *op),
+            )
+    }
+
     fn data_repair_retained_from(&self) -> Option<u64> {
         let headers = unsafe { &*self.evicted_headers.get() };
         self.oldest_in_memory()
@@ -1177,7 +1538,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         let headers = unsafe { &mut *self.evicted_headers.get() };
         let mut bytes = self.evicted_ring_bytes.get();
         while let Some(entry) = ring.first_entry().filter(|entry| *entry.key() <= op) {
-            bytes -= entry.remove().prepare.len() as u64;
+            bytes.remove(&entry.remove());
         }
         while headers
             .front()
@@ -1185,7 +1546,9 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         {
             headers.pop_front();
         }
+        shrink_headers(headers);
         self.evicted_ring_bytes.set(bytes);
+        self.sync_ring_charge(false);
     }
 
     /// Synchronous resident-range poll read. Never awaits (mem storage reads
@@ -1250,6 +1613,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             inner.storage.drain()
         };
         self.clear_resident_indexes();
+        self.sync_ring_charge(false);
         entries
     }
 
@@ -1355,27 +1719,40 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         } else {
             self.pop_prefix(count)
         };
+        let landed = !evicted.is_empty();
         if let Some(highest) = evicted.iter().map(|(op, _)| *op).max() {
             self.evicted_through
                 .set(self.evicted_through.get().max(highest));
         }
         if !self.repair_retention.get() {
+            self.sync_ring_charge(false);
+            self.relief_landed(landed);
             return;
         }
         let ring = unsafe { &mut *self.evicted_ring.get() };
         let mut ring_bytes = self.evicted_ring_bytes.get();
         for (op, prepare) in evicted {
-            ring_bytes += prepare.len() as u64;
             let entry = RingEntry {
                 prepare,
                 body: locate(op),
             };
+            ring_bytes.add(&entry);
             if let Some(previous) = ring.insert(op, entry) {
-                ring_bytes -= previous.prepare.len() as u64;
+                ring_bytes.remove(&previous);
             }
         }
         self.evicted_ring_bytes.set(ring_bytes);
         self.trim_evicted_ring();
+        self.sync_ring_charge(self.ring_entries() > 1);
+        self.relief_landed(landed);
+    }
+
+    /// An eviction is where a flush lands, so it ends what the shed waited
+    /// for.
+    fn relief_landed(&self, landed: bool) {
+        if landed && let Some(charge) = self.ring_charge.borrow().as_ref() {
+            charge.relief_landed();
+        }
     }
 
     /// Whether an op in the `count` front entries has a copy behind them. The
@@ -1412,6 +1789,10 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             self.front_position.set(self.front_position.get() + 1);
             let op = header.op;
             op_to_storage_offset.remove(&op);
+            if op <= self.relief_through.get() && header.operation == Operation::SendMessages {
+                self.relief
+                    .set(self.relief.get() - resident_memory_bytes(&entry));
+            }
             first_header_by_op.remove(&op);
             if header.operation != Operation::SendMessages {
                 self.resident_control_ops
@@ -1473,35 +1854,175 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// [`EVICTED_HEADERS_MAX`] headers are kept.
     fn trim_evicted_ring(&self) {
         let mut retained = self.repair_tail.borrow_mut();
-        let retained_from = retained.prune();
+        let lease_from = retained.prune();
         let ring = unsafe { &mut *self.evicted_ring.get() };
         let headers = unsafe { &mut *self.evicted_headers.get() };
         let mut bytes = self.evicted_ring_bytes.get();
         let bytes_max = self.evicted_ring_bytes_max.get();
-        let newest = ring.last_key_value().map(|(op, _)| *op);
-        while bytes > bytes_max {
-            let Some((&op, entry)) = ring
-                .range(self.released_through.get().saturating_add(1)..)
-                .next()
-                .filter(|(op, _)| Some(**op) != newest)
-            else {
-                break;
+        while bytes.logical > bytes_max
+            && self.release_next_body(ring, headers, &mut bytes, &mut retained, lease_from, None)
+        {
+        }
+        while ring.len() > self.evicted_ring_capacity.get()
+            || (bytes.logical > bytes_max && ring.len() > 1)
+        {
+            drop_oldest_evicted(ring, headers, &mut bytes, &mut retained, lease_from);
+        }
+        shrink_headers(headers);
+        self.evicted_ring_bytes.set(bytes);
+    }
+
+    /// Releases the oldest bodies that a segment holds, for the shard's
+    /// repair ring budget, until this ring's charge falls by `excess`. Keeps
+    /// the newest entry.
+    ///
+    /// Keeps every body from the lowest snapshot lease or from `plan_from`
+    /// on, whichever is lower. A transfer offer needs those bodies in memory
+    /// and plans again without them, so a shed that took them on every tick
+    /// would keep a written partition from ever sending its offer.
+    pub(crate) fn release_ring_bodies(&self, excess: usize, plan_from: Option<u64>) -> RingShed {
+        self.debug_assert_ring_charge();
+        self.debug_assert_relief();
+        let (released, dropped, left, pinned_from) = {
+            let mut retained = self.repair_tail.borrow_mut();
+            let lease_from = retained.prune();
+            let pinned_from = pinned_floor(lease_from, plan_from);
+            let ring = unsafe { &mut *self.evicted_ring.get() };
+            let headers = unsafe { &mut *self.evicted_headers.get() };
+            let mut bytes = self.evicted_ring_bytes.get();
+            let target = charged_bytes(bytes, headers.capacity()).saturating_sub(excess);
+            let entries = ring.len() + headers.len();
+            let mut released = 0;
+            let mut left = true;
+            while left && charged_bytes(bytes, headers.capacity()) > target {
+                left = self.release_next_body(
+                    ring,
+                    headers,
+                    &mut bytes,
+                    &mut retained,
+                    lease_from,
+                    pinned_from,
+                );
+                released += usize::from(left);
+            }
+            self.evicted_ring_bytes.set(bytes);
+            (
+                released,
+                // A release keeps its entry, so every entry that left was dropped.
+                entries - (ring.len() + headers.len()),
+                left && self.next_releasable(ring, pinned_from).is_some(),
+                pinned_from,
+            )
+        };
+        self.sync_ring_charge(false);
+        if !left && let Some(charge) = self.ring_charge.borrow().as_ref() {
+            charge.bodies_released(self.has_droppable(pinned_from));
+        }
+        RingShed {
+            released,
+            dropped,
+            left,
+        }
+    }
+
+    /// Drops the oldest entries, for the shard's repair ring budget, until
+    /// this ring's charge falls by `excess`. Keeps the newest entry.
+    ///
+    /// Keeps every entry from the lowest snapshot lease or from `plan_from`
+    /// on, as [`Self::release_ring_bodies`] does. A dropped entry that a
+    /// lease covers only moves to the repair tail, which frees nothing.
+    pub(crate) fn drop_ring_entries(&self, excess: usize, plan_from: Option<u64>) -> RingShed {
+        self.debug_assert_ring_charge();
+        self.debug_assert_relief();
+        let (dropped, pinned_from) = {
+            let mut retained = self.repair_tail.borrow_mut();
+            let lease_from = retained.prune();
+            let pinned_from = pinned_floor(lease_from, plan_from);
+            let ring = unsafe { &mut *self.evicted_ring.get() };
+            let headers = unsafe { &mut *self.evicted_headers.get() };
+            let mut bytes = self.evicted_ring_bytes.get();
+            let target = charged_bytes(bytes, headers.capacity()).saturating_sub(excess);
+            let mut dropped = 0;
+            // The deque returns its unused slots below, so only the headers
+            // it holds count against the target.
+            while charged_bytes(bytes, headers.len()) > target
+                && is_droppable(ring, headers, pinned_from)
+            {
+                drop_oldest_evicted(ring, headers, &mut bytes, &mut retained, lease_from);
+                dropped += 1;
+            }
+            headers.shrink_to_fit();
+            self.evicted_ring_bytes.set(bytes);
+            (dropped, pinned_from)
+        };
+        self.sync_ring_charge(false);
+        let left = self.has_droppable(pinned_from);
+        if !left && let Some(charge) = self.ring_charge.borrow().as_ref() {
+            charge.entries_dropped();
+        }
+        RingShed {
+            released: 0,
+            dropped,
+            left,
+        }
+    }
+
+    /// Releases the body of the oldest entry above `released_through` that a
+    /// segment holds, and passes over the ones no segment holds. Never takes
+    /// the newest entry or an entry from `pinned_from` on. Returns whether it
+    /// released a body.
+    fn release_next_body(
+        &self,
+        ring: &mut BTreeMap<u64, RingEntry>,
+        headers: &mut VecDeque<EvictedHeader>,
+        bytes: &mut RingBytes,
+        retained: &mut RepairTail,
+        lease_from: Option<u64>,
+        pinned_from: Option<u64>,
+    ) -> bool {
+        loop {
+            let Some(op) = self.next_releasable(ring, pinned_from) else {
+                return false;
             };
             self.released_through.set(op);
-            if let Some(evicted) = entry.evicted_header() {
-                bytes -= entry.prepare.len() as u64;
-                ring.remove(&op);
-                while headers.len() >= EVICTED_HEADERS_MAX {
-                    bytes -= drop_oldest_evicted(ring, headers, &mut retained, retained_from);
-                }
-                headers.push_back(evicted);
+            let Some(evicted) = ring.get(&op).and_then(RingEntry::evicted_header) else {
+                continue;
+            };
+            if let Some(entry) = ring.remove(&op) {
+                bytes.remove(&entry);
             }
+            while headers.len() >= EVICTED_HEADERS_MAX {
+                drop_oldest_evicted(ring, headers, bytes, retained, lease_from);
+            }
+            headers.push_back(evicted);
+            return true;
         }
-        while ring.len() > self.evicted_ring_capacity.get() || (bytes > bytes_max && ring.len() > 1)
-        {
-            bytes -= drop_oldest_evicted(ring, headers, &mut retained, retained_from);
-        }
-        self.evicted_ring_bytes.set(bytes);
+    }
+
+    /// The oldest entry above `released_through` and below `pinned_from`
+    /// other than the newest one.
+    fn next_releasable(
+        &self,
+        ring: &BTreeMap<u64, RingEntry>,
+        pinned_from: Option<u64>,
+    ) -> Option<u64> {
+        let newest = ring.last_key_value().map(|(op, _)| *op);
+        ring.range(self.released_through.get().saturating_add(1)..)
+            .map(|(op, _)| *op)
+            .find(|op| Some(*op) != newest)
+            .filter(|op| pinned_from.is_none_or(|from| *op < from))
+    }
+
+    fn has_droppable(&self, pinned_from: Option<u64>) -> bool {
+        let ring = unsafe { &*self.evicted_ring.get() };
+        let headers = unsafe { &*self.evicted_headers.get() };
+        is_droppable(ring, headers, pinned_from)
+    }
+
+    fn ring_entries(&self) -> usize {
+        let ring = unsafe { &*self.evicted_ring.get() };
+        let headers = unsafe { &*self.evicted_headers.get() };
+        ring.len() + headers.len()
     }
 
     /// INVARIANT (length-lock): the header is pushed before `storage.write_at`,
@@ -1516,6 +2037,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             .expect("partition journal append expects a valid prepare header");
         if header.operation == Operation::StateMachineCommand {
             self.commands.borrow_mut().insert(header.op, entry);
+            self.sync_ring_charge(false);
             return;
         }
         let op = header.op;
@@ -1545,7 +2067,18 @@ impl PartitionJournal<PartitionJournalMemStorage> {
 
         {
             let op_to_storage_offset = unsafe { &mut *self.op_to_storage_offset.get() };
-            op_to_storage_offset.insert(op, storage_offset);
+            let replaced = op_to_storage_offset.insert(op, storage_offset);
+            if op <= self.relief_through.get() {
+                let inner = unsafe { &*self.inner.get() };
+                let relief = |offset| {
+                    inner
+                        .storage
+                        .read_at_sync(offset)
+                        .map_or(0, |entry| message_charge(&entry))
+                };
+                self.relief
+                    .set(self.relief.get() - replaced.map_or(0, relief) + relief(storage_offset));
+            }
         }
         if header.operation != Operation::SendMessages {
             self.resident_control_ops
@@ -1568,6 +2101,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             self.resident_message_size
                 .set(self.resident_message_size.get() + meta.total_size);
         }
+        self.sync_ring_charge(false);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1632,15 +2166,18 @@ where
             resident_messages: Cell::new(0),
             resident_message_size: Cell::new(0),
             evicted_ring: UnsafeCell::new(BTreeMap::new()),
-            evicted_ring_bytes: Cell::new(0),
+            evicted_ring_bytes: Cell::new(RingBytes::default()),
             evicted_headers: UnsafeCell::new(VecDeque::new()),
             repair_tail: Rc::default(),
             released_through: Cell::new(0),
             evicted_ring_capacity: Cell::new(EVICTED_RING_CAPACITY),
             evicted_ring_bytes_max: Cell::new(EVICTED_RING_BYTES_MAX),
             repair_retention: Cell::new(true),
+            ring_charge: RefCell::new(None),
             resident_control_ops: Cell::new(0),
             evicted_through: Cell::new(0),
+            relief_through: Cell::new(0),
+            relief: Cell::new(0),
             out_of_order: Cell::new(false),
             held_run: Cell::new((0, 0)),
             commands: RefCell::new(StateMachineLog::default()),
@@ -1659,6 +2196,7 @@ where
         self.resident_control_ops.set(0);
         self.resident_messages.set(0);
         self.resident_message_size.set(0);
+        self.relief.set(0);
         self.out_of_order.set(false);
     }
 
@@ -1695,6 +2233,11 @@ where
         self.commands.borrow().ops(ops).count()
     }
 
+    /// The ops of the commands this journal holds in `ops`, ascending.
+    pub(crate) fn command_ops_in(&self, ops: impl RangeBounds<u64>) -> Vec<u64> {
+        self.commands.borrow().ops(ops).collect()
+    }
+
     /// The ops of the commands this journal holds, ascending.
     #[cfg(test)]
     pub fn command_ops(&self) -> Vec<u64> {
@@ -1706,31 +2249,6 @@ where
     pub fn retain_commands_from(&self, op: u64) {
         self.commands.borrow_mut().set_retained_from(op);
         self.held_run.set((0, 0));
-    }
-
-    /// Release the oldest commands at or below `checkpoint_op` past the
-    /// retention caps. Released only once checkpointed, they lift the repair
-    /// floor no higher than ops both WALs already dropped.
-    ///
-    /// Returns whether the held commands are still past a cap, so the caller
-    /// asks for the checkpoint that lets more go.
-    pub fn release_checkpointed_commands(&self, checkpoint_op: u64) -> bool {
-        let mut commands = self.commands.borrow_mut();
-        let before = commands.len();
-        // Without repair retention nothing serves a released command, so every
-        // checkpointed one goes, as the evicted data entries do.
-        if !self.repair_retention.get() {
-            commands.release_checkpointed(checkpoint_op, 0, 0);
-        }
-        let over = commands.release_checkpointed(
-            checkpoint_op,
-            COMMANDS_RETAINED_MAX,
-            COMMANDS_RETAINED_BYTES_MAX,
-        );
-        if commands.len() != before {
-            self.held_run.set((0, 0));
-        }
-        over
     }
 
     pub(crate) fn headers_for_commit(
@@ -2023,6 +2541,7 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
     }
 
     async fn append(&self, entry: Self::Entry) -> io::Result<()> {
+        self.debug_assert_ring_charge();
         self.append_sync(entry);
         Ok(())
     }
@@ -2070,16 +2589,21 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
             // Replays bytes this journal already accepted once, so it cannot fail.
             self.append_sync(entry);
         }
+        self.sync_ring_charge(false);
         Ok(removed)
     }
 }
 
 fn is_command(prepare: &JournalBuffer) -> bool {
+    operation_of(prepare) == Some(Operation::StateMachineCommand)
+}
+
+fn operation_of(prepare: &JournalBuffer) -> Option<Operation> {
     prepare
         .as_slice()
         .get(..PREPARE_HEADER_SIZE)
         .and_then(|bytes| bytemuck::checked::try_from_bytes::<PrepareHeader>(bytes).ok())
-        .is_some_and(|header| header.operation == Operation::StateMachineCommand)
+        .map(|header| header.operation)
 }
 
 pub fn select_batch_slice(
@@ -2360,1462 +2884,4 @@ pub fn select_resident(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::RepairMemoryBudget;
-    use bytes::Bytes;
-    use iggy_binary_protocol::{Command, HEADER_SIZE};
-    use journal::Journal;
-    use server_common::Message;
-    use server_common::send_messages::{
-        BatchHeader, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
-        decode_batch_slice,
-    };
-    use server_common::sharding::IggyNamespace;
-    use std::sync::Arc;
-
-    #[compio::test]
-    async fn given_a_small_snapshot_tail_with_a_large_backing_buffer_when_retained_should_charge_and_release_the_allocation()
-     {
-        const BACKING_CAPACITY: usize = 64 * 1024;
-        let mut backing = Owned::<4096>::with_capacity(BACKING_CAPACITY);
-        backing.extend_from_slice(build_prepare(1, HEADER_SIZE).as_slice());
-        let prepare = Frozen::from(backing);
-        let charge = Frozen::<4096>::allocation_size(prepare.backing_capacity()).unwrap()
-            + size_of::<(u64, JournalBuffer)>();
-        let budget = Arc::new(RepairMemoryBudget::new(charge));
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal.set_ring_caps(1, u64::MAX);
-        let lease = journal.retain_repair_from(1, budget.reservation());
-        journal.append(prepare).await.unwrap();
-        journal.evict_prefix(1);
-        journal
-            .append(build_prepare(2, HEADER_SIZE).into_frozen())
-            .await
-            .unwrap();
-        journal.evict_prefix(1);
-
-        assert!(lease.is_valid());
-        assert!(journal.repair_entry(1).is_some());
-        assert!(
-            !budget.reservation().try_add(1),
-            "the retained frame must charge its complete backing allocation"
-        );
-        lease.advance(2);
-        assert!(journal.repair_entry(1).is_none());
-        assert!(
-            budget.reservation().try_add(charge),
-            "advancing the lease must refund the complete allocation charge"
-        );
-    }
-
-    #[compio::test]
-    async fn given_snapshot_leases_when_the_ring_evicts_should_retain_until_every_receiver_advances()
-     {
-        const OPS: u64 = 8;
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal.set_ring_caps(1, u64::MAX);
-        let budget = Arc::new(RepairMemoryBudget::new(64 * 1024));
-        let first = journal.retain_repair_from(2, budget.reservation());
-        let second = journal.retain_repair_from(4, budget.reservation());
-        for op in 1..=OPS {
-            journal
-                .append(build_prepare(op, HEADER_SIZE).into_frozen())
-                .await
-                .unwrap();
-            journal.evict_prefix(1);
-        }
-        assert!(journal.repair_entry(1).is_none());
-        for op in 2..=OPS {
-            assert_eq!(
-                journal.repair_entry(op).unwrap().as_slice(),
-                build_prepare(op, HEADER_SIZE).as_slice()
-            );
-        }
-        assert_eq!(journal.repair_retained_from(), Some(2));
-        assert_eq!(journal.repair_headers_in(2..=OPS).len(), 7);
-        first.advance(6);
-        assert_eq!(journal.repair_retained_from(), Some(4));
-        drop(second);
-        assert_eq!(journal.repair_retained_from(), Some(6));
-        drop(first);
-        assert_eq!(journal.repair_retained_from(), Some(OPS));
-        assert!(
-            budget.reservation().try_add(64 * 1024),
-            "all extra retention must release its budget"
-        );
-    }
-
-    #[compio::test]
-    async fn given_disk_backed_snapshot_tail_when_headers_leave_the_ring_should_keep_locations_without_bodies()
-     {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal.set_ring_caps(1, 1);
-        let budget = Arc::new(RepairMemoryBudget::new(64 * 1024));
-        let lease = journal.retain_repair_from(1, budget.reservation());
-        let ops = u64::try_from(EVICTED_HEADERS_MAX + 2).unwrap();
-        for op in 1..=ops {
-            journal
-                .append(build_message_prepare(op, op - 1, 1, 1))
-                .await
-                .unwrap();
-        }
-        journal.evict_prefix_located(usize::try_from(ops).unwrap(), |op| {
-            Some(BodyPosition {
-                segment_start: 0,
-                position: op,
-            })
-        });
-        assert!(lease.is_valid());
-        assert!(journal.repair_entry(1).is_none());
-        assert_eq!(journal.evicted_header(1).unwrap().body.position, 1);
-        assert_eq!(journal.repair_retained_from(), Some(1));
-        assert_eq!(journal.memory_retained_from(), Some(ops));
-        journal.forget_segment(0);
-        assert!(
-            !lease.is_valid(),
-            "GC must invalidate the promise before its disk bodies disappear"
-        );
-        assert!(journal.evicted_header(1).is_none());
-        assert!(budget.reservation().try_add(64 * 1024));
-    }
-
-    #[compio::test]
-    async fn given_snapshot_tail_and_unproven_walk_when_the_shared_cap_is_full_should_invalidate_without_blocking_writes()
-     {
-        let charge = build_prepare(1, HEADER_SIZE)
-            .retained_allocation_size()
-            .unwrap()
-            + size_of::<(u64, JournalBuffer)>();
-        let budget = Arc::new(RepairMemoryBudget::new(2 * charge));
-        let mut walk = budget.reservation();
-        assert!(walk.try_add(charge));
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal.set_ring_caps(1, u64::MAX);
-        let lease = journal.retain_repair_from(1, budget.reservation());
-        for op in 1..=2 {
-            journal
-                .append(build_prepare(op, HEADER_SIZE).into_frozen())
-                .await
-                .unwrap();
-            journal.evict_prefix(1);
-        }
-        assert!(lease.is_valid());
-        journal
-            .append(build_prepare(3, HEADER_SIZE).into_frozen())
-            .await
-            .unwrap();
-        journal.evict_prefix(1);
-        assert!(!lease.is_valid());
-        assert_eq!(journal.repair_retained_from(), Some(3));
-        assert_eq!(journal.evicted_ring_occupancy(), (1, HEADER_SIZE as u64));
-        assert!(budget.reservation().try_add(charge));
-        drop(walk);
-        let replacement = journal.retain_repair_from(3, budget.reservation());
-        journal.clear_all();
-        assert!(!replacement.is_valid());
-        assert_eq!(journal.evicted_ring_occupancy(), (0, 0));
-        assert!(budget.reservation().try_add(2 * charge));
-    }
-
-    fn build_prepare(op: u64, size: usize) -> Message<PrepareHeader> {
-        Message::<PrepareHeader>::new(size).transmute_header(|_, h: &mut PrepareHeader| {
-            h.command = Command::Prepare;
-            h.op = op;
-            h.size = u32::try_from(size).expect("size fits in u32");
-        })
-    }
-
-    #[compio::test]
-    async fn entry_round_trips_bytes_for_retransmit() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-
-        let payload_size = HEADER_SIZE + 64;
-        let prepare = build_prepare(3, payload_size);
-        let expected_bytes = prepare.as_slice().to_vec();
-        let frozen = prepare.into_frozen();
-
-        journal.append(frozen).await.expect("append");
-
-        let header = journal.header_by_op(3).expect("header for op 3");
-        let entry = journal
-            .entry(&header)
-            .await
-            .expect("entry for op 3 must exist");
-
-        assert_eq!(
-            entry.as_slice(),
-            expected_bytes.as_slice(),
-            "retransmit path must read back the exact bytes that were appended; \
-             cloning the returned Frozen is the sole payload copy"
-        );
-
-        let cloned = entry.clone();
-        assert_eq!(
-            cloned.as_slice(),
-            entry.as_slice(),
-            "cloning a journal entry must yield identical bytes (refcount bump, not deep copy)"
-        );
-    }
-
-    #[compio::test]
-    async fn truncate_from_drops_the_suffix_and_keeps_the_prefix_readable() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in 1..=5 {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-
-        let removed = journal.truncate_from(4).await.expect("truncate");
-        assert_eq!(removed, 2, "ops 4 and 5 must go");
-        assert_eq!(journal.last_op(), Some(3));
-        for op in 1..=3u64 {
-            let header = journal
-                .header_by_op(op)
-                .expect("a retained op must survive");
-            assert!(
-                journal.entry(&header).await.is_some(),
-                "a retained entry must still read back after the rewrite"
-            );
-        }
-        for op in 4..=5u64 {
-            assert!(journal.header_by_op(op).is_none(), "op {op} must be gone");
-        }
-
-        // The point of dropping them: the primary's retransmission refills the range.
-        journal
-            .append(build_prepare(4, HEADER_SIZE + 16).into_frozen())
-            .await
-            .expect("a truncated op must be appendable again");
-        assert_eq!(journal.last_op(), Some(4));
-    }
-
-    #[compio::test]
-    async fn given_reordered_duplicates_when_truncating_should_index_retained_headers() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for (op, checksum) in [(3, 30), (1, 10), (4, 40), (2, 20), (1, 11), (2, 21)] {
-            let entry = build_prepare(op, HEADER_SIZE).transmute_header(
-                |mut old, header: &mut PrepareHeader| {
-                    old.checksum = checksum;
-                    *header = old;
-                },
-            );
-            journal.append(entry.into_frozen()).await.unwrap();
-        }
-
-        assert_eq!(journal.truncate_from(3).await.unwrap(), 2);
-        for (op, checksum) in [(1, 10), (2, 20)] {
-            let header = journal.header_by_op(op).expect("retained header");
-            assert_eq!(header.op, op);
-            assert_eq!(header.checksum, checksum, "the first duplicate must win");
-            assert!(journal.entry(&header).await.is_some());
-        }
-        for op in [3, 4] {
-            assert!(journal.header_by_op(op).is_none(), "op {op} was removed");
-        }
-    }
-
-    #[compio::test]
-    async fn given_truncated_journal_when_repairing_out_of_order_should_keep_frontier_checksum() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1, 2, 3] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE).into_frozen())
-                .await
-                .unwrap();
-        }
-        journal.truncate_from(2).await.unwrap();
-        for op in [3, 2] {
-            let entry = build_prepare(op, HEADER_SIZE).transmute_header(
-                |mut old, header: &mut PrepareHeader| {
-                    old.checksum = u128::from(op);
-                    *header = old;
-                },
-            );
-            journal.append(entry.into_frozen()).await.unwrap();
-        }
-
-        assert_eq!(
-            consensus::repaired_frontier_update(3, |op| journal.header_by_op(op)),
-            Some((3, 3)),
-            "repair must pair the frontier op with its own checksum"
-        );
-    }
-
-    #[compio::test]
-    async fn given_backfill_below_the_tail_when_reading_last_op_should_report_the_highest_op() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1, 3, 2] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE).into_frozen())
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(journal.last_op(), Some(3));
-    }
-
-    #[compio::test]
-    async fn given_a_run_past_the_top_when_capping_held_through_should_stop_at_the_top() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1, 2, 3, 4, 6] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-
-        assert_eq!(journal.held_through(0), 4);
-        assert_eq!(journal.held_through_until(0, 2), 2);
-        assert_eq!(journal.held_through_until(0, 6), 4);
-        assert_eq!(journal.held_through_until(3, 3), 3);
-        assert_eq!(journal.held_through_until(5, 3), 5);
-    }
-
-    #[compio::test]
-    async fn repaired_window_shape_rejects_unbounded_sparse_window_before_allocation() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal
-            .append(build_prepare(7, HEADER_SIZE + 16).into_frozen())
-            .await
-            .expect("append");
-
-        let shape = journal.repaired_window_shape(0, u64::MAX);
-
-        assert!(!shape.complete);
-    }
-
-    #[compio::test]
-    async fn repair_retention_keeps_the_newest_ops_after_out_of_order_backfill() {
-        const CAPACITY: usize = 4;
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal.set_ring_caps(CAPACITY, u64::MAX);
-        for op in [4, 2, 8, 6, 3, 1, 7, 5] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .unwrap();
-        }
-        journal.evict_prefix(8);
-        assert_eq!(journal.evicted_ring_occupancy().0, CAPACITY);
-        assert_eq!(journal.repair_retained_from(), Some(5));
-        for op in 1..=4 {
-            assert!(journal.repair_entry(op).is_none());
-            assert!(journal.repair_header(op).is_none());
-        }
-        for op in 5..=8 {
-            assert_eq!(journal.repair_header(op).unwrap().op, op);
-            assert_eq!(
-                journal.repair_entry(op).unwrap().as_slice(),
-                build_prepare(op, HEADER_SIZE + 16).as_slice()
-            );
-        }
-        assert_eq!(
-            journal
-                .repair_headers_in(6..=7)
-                .into_keys()
-                .collect::<Vec<_>>(),
-            vec![6, 7]
-        );
-        let empty_start = 7;
-        assert!(journal.repair_headers_in(empty_start..=6).is_empty());
-        for op in [3, 1] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .unwrap();
-        }
-        assert_eq!(journal.repair_retained_from(), Some(1));
-        journal.evict_prefix(8);
-        assert_eq!(journal.repair_retained_from(), Some(5));
-        assert_eq!(journal.evicted_ring_occupancy().0, CAPACITY);
-        journal.clear_all();
-        assert_eq!(journal.evicted_ring_occupancy(), (0, 0));
-        assert!(journal.repair_entry(8).is_none());
-    }
-
-    /// A body that no segment holds stays in memory while a newer body leaves
-    /// it, so the window that memory holds up to the head starts above the
-    /// newest released op.
-    #[compio::test]
-    async fn given_an_unlocated_body_below_a_released_one_when_asked_for_the_memory_window_should_start_above_the_release()
-     {
-        const PAYLOAD_LEN: usize = 64;
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        let body_len = build_message_prepare(1, 0, 1, PAYLOAD_LEN).len() as u64;
-        journal.set_ring_caps(EVICTED_RING_CAPACITY, 2 * body_len);
-        for op in 1..=3 {
-            journal
-                .append(build_message_prepare(op, op - 1, 1, PAYLOAD_LEN))
-                .await
-                .unwrap();
-        }
-        journal.evict_prefix_located(3, |op| {
-            (op == 2).then_some(BodyPosition {
-                segment_start: 0,
-                position: 0,
-            })
-        });
-        assert!(journal.repair_entry(1).is_some());
-        assert!(journal.evicted_header(2).is_some());
-        assert_eq!(journal.repair_retained_from(), Some(1));
-        assert_eq!(journal.memory_retained_from(), Some(3));
-    }
-
-    /// Released headers take no room from the bodies the byte cap keeps in
-    /// memory, and a newest body past the cap takes no header away.
-    #[compio::test]
-    async fn given_released_headers_when_bodies_pass_the_byte_cap_should_keep_both_windows() {
-        const OPS: u64 = 20;
-        const BODIES_KEPT: u64 = 3;
-        const PAYLOAD_LEN: usize = 64;
-        let located = |op| {
-            Some(BodyPosition {
-                segment_start: 0,
-                position: op,
-            })
-        };
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        let body_len = build_message_prepare(1, 0, 1, PAYLOAD_LEN).len() as u64;
-        journal.set_ring_caps(EVICTED_RING_CAPACITY, BODIES_KEPT * body_len);
-        for op in 1..=OPS {
-            journal
-                .append(build_message_prepare(op, op - 1, 1, PAYLOAD_LEN))
-                .await
-                .unwrap();
-        }
-        journal.evict_prefix_located(usize::try_from(OPS).unwrap(), located);
-        for op in 1..=OPS - BODIES_KEPT {
-            assert!(
-                journal.evicted_header(op).is_some(),
-                "op {op} lost its header"
-            );
-        }
-        for op in OPS - BODIES_KEPT + 1..=OPS {
-            assert!(journal.repair_entry(op).is_some(), "op {op} lost its body");
-        }
-
-        let large = build_message_prepare(OPS + 1, OPS, 1, PAYLOAD_LEN * 64);
-        assert!(large.len() as u64 > BODIES_KEPT * body_len);
-        journal.append(large).await.unwrap();
-        journal.evict_prefix_located(1, located);
-        assert_eq!(journal.repair_retained_from(), Some(1));
-        for op in 1..=OPS {
-            assert!(
-                journal.evicted_header(op).is_some(),
-                "op {op} lost its header"
-            );
-        }
-        assert!(journal.repair_entry(OPS + 1).is_some());
-    }
-
-    /// Each release makes room in the header window first, so a full window
-    /// never grows its allocation past its cap.
-    #[compio::test]
-    async fn given_more_releases_than_the_header_cap_when_trimming_should_keep_the_deque_within_it()
-    {
-        const BATCH: u64 = 1024;
-        let headers_max = EVICTED_HEADERS_MAX;
-        let ops = u64::try_from(headers_max).unwrap() + 2;
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        journal.set_ring_caps(EVICTED_RING_CAPACITY, 1);
-        let template = build_message_prepare(1, 0, 1, 1);
-        for first in (1..=ops).step_by(usize::try_from(BATCH).unwrap()) {
-            let last = (first + BATCH - 1).min(ops);
-            for op in first..=last {
-                let mut prepare = Message::<PrepareHeader>::new(template.len());
-                prepare.as_mut_slice().copy_from_slice(template.as_slice());
-                let prepare = prepare.transmute_header(|header, stamped: &mut PrepareHeader| {
-                    *stamped = header;
-                    stamped.op = op;
-                });
-                journal.append(prepare.into_frozen()).await.unwrap();
-            }
-            journal.evict_prefix_located(usize::try_from(last - first + 1).unwrap(), |op| {
-                Some(BodyPosition {
-                    segment_start: 0,
-                    position: op,
-                })
-            });
-        }
-        let headers = unsafe { &*journal.evicted_headers.get() };
-        assert!(
-            headers.capacity() <= headers_max,
-            "the header deque grew to {} slots",
-            headers.capacity()
-        );
-        assert_eq!(headers.len(), headers_max);
-        assert_eq!(
-            journal.repair_retained_from(),
-            Some(ops - u64::try_from(headers_max).unwrap())
-        );
-    }
-
-    #[compio::test]
-    async fn repair_headers_in_serves_the_commit_point_from_the_evicted_ring() {
-        // Blank AT the commit point is the one slot a merge can neither adopt nor
-        // discard, so a quorum that all flushed there deadlocks. A flushed replica has
-        // no resident header there, so the ring must answer.
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in 1..=4 {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-        // `commit_messages` evicts the committed prefix inclusively, so the commit
-        // point's own resident header goes with it.
-        journal.evict_prefix(2);
-        assert!(
-            journal.header_by_op(2).is_none(),
-            "the resident header at the commit point is gone after the flush"
-        );
-
-        let window = journal.repair_headers_in(2..=4);
-        assert!(
-            window.contains_key(&2),
-            "the commit point must still be describable, or the view change deadlocks"
-        );
-        for op in 3..=4u64 {
-            assert!(window.contains_key(&op), "op {op} is resident and in range");
-        }
-        assert!(
-            !window.contains_key(&1),
-            "ops outside the window must not be reported"
-        );
-    }
-
-    #[compio::test]
-    async fn commit_header_snapshot_handles_repair_order_gaps_and_replacements() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [3, 1, 4] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .unwrap();
-        }
-        let selected = journal.headers_for_commit(1, 4);
-        assert_eq!(
-            selected
-                .iter()
-                .map(|header| header.map(|header| header.op))
-                .collect::<Vec<_>>(),
-            vec![Some(1), None, Some(3), Some(4)]
-        );
-        assert!(journal.commit_headers_match(1, &selected));
-        journal
-            .append(build_prepare(2, HEADER_SIZE + 16).into_frozen())
-            .await
-            .unwrap();
-        assert!(
-            !journal.commit_headers_match(1, &selected),
-            "repair filled a previously missing header"
-        );
-        let selected = journal.headers_for_commit(1, 4);
-        assert!(journal.commit_headers_match(1, &selected));
-        let duplicate = build_prepare(1, HEADER_SIZE + 16).transmute_header(
-            |mut old, header: &mut PrepareHeader| {
-                old.checksum ^= 1;
-                *header = old;
-            },
-        );
-        journal.append(duplicate.into_frozen()).await.unwrap();
-        assert_eq!(
-            journal.headers_for_commit(1, 4),
-            selected,
-            "the snapshot must agree with header_by_op's first resident match"
-        );
-        assert!(journal.commit_headers_match(1, &selected));
-        journal.truncate_from(3).await.unwrap();
-        assert!(
-            !journal.commit_headers_match(1, &selected),
-            "a truncated selection must not publish"
-        );
-    }
-
-    #[compio::test]
-    async fn committed_prefix_reads_then_evict_retains_uncommitted_tail() {
-        // A backup journals ops ahead of the commit frontier. Reading the
-        // committed prefix (op <= commit_max) must return only those without
-        // evicting; evicting it must keep the uncommitted tail resident +
-        // readable, with its headers intact, so a later commit of that tail
-        // still finds it (no commit_min wedge).
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in 1..=4 {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-
-        let committed = journal.committed_prefix(2);
-        assert_eq!(
-            committed.len(),
-            2,
-            "ops 1 and 2 are the committed prefix and must be returned"
-        );
-        // Reading does not evict: the prefix stays resident until persisted.
-        assert!(
-            journal.header_by_op(1).is_some(),
-            "read must not evict op 1"
-        );
-
-        journal.evict_prefix(committed.len());
-        assert_eq!(
-            journal.resident_entries().len(),
-            2,
-            "ops 3 and 4 stay resident after eviction"
-        );
-
-        // Committed ops are evicted from the index; uncommitted ops remain.
-        assert!(journal.header_by_op(1).is_none(), "op 1 must be evicted");
-        assert!(journal.header_by_op(2).is_none(), "op 2 must be evicted");
-        let header3 = journal.header_by_op(3).expect("op 3 must be retained");
-        let header4 = journal.header_by_op(4).expect("op 4 must be retained");
-
-        // Retained entries are still byte-readable after the eviction.
-        for header in [header3, header4] {
-            let entry = journal
-                .entry(&header)
-                .await
-                .expect("retained entry must read back");
-            let stored = bytemuck::checked::try_from_bytes::<PrepareHeader>(
-                &entry[..std::mem::size_of::<PrepareHeader>()],
-            )
-            .expect("retained entry must hold a valid prepare header");
-            assert_eq!(stored.op, header.op);
-        }
-
-        // Advancing the frontier flushes the rest with no gap.
-        let committed = journal.committed_prefix(4);
-        journal.evict_prefix(committed.len());
-        assert!(journal.is_empty(), "journal is empty once all ops flushed");
-    }
-
-    #[compio::test]
-    async fn committed_prefix_stops_at_gap() {
-        // Ops {1,2,4} resident, commit_max = 4. The contiguous committed prefix
-        // is {1,2}; op 4 must stay retained because op 3 is missing - flushing
-        // it would put op-4 bytes on the segment ahead of the op-3 hole and
-        // skew the durable offset past a gap advance_commit_min cannot cross.
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1u64, 2, 4] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-
-        let committed = journal.committed_prefix(4);
-        let ops: Vec<u64> = committed
-            .iter()
-            .map(|entry| {
-                bytemuck::checked::try_from_bytes::<PrepareHeader>(
-                    &entry[..std::mem::size_of::<PrepareHeader>()],
-                )
-                .expect("entry holds a valid prepare header")
-                .op
-            })
-            .collect();
-        assert_eq!(ops, vec![1, 2], "prefix stops before the op 3 gap");
-
-        journal.evict_prefix(committed.len());
-        assert_eq!(
-            journal.resident_entries().len(),
-            1,
-            "op 4 stays retained past the gap"
-        );
-        assert!(journal.header_by_op(4).is_some(), "op 4 still resident");
-    }
-
-    #[compio::test]
-    async fn given_backfill_below_the_front_when_reading_the_prefix_should_wait_for_op_order() {
-        // Once ops 1 and 2 leave, op 4 sits above the op 3 hole and must not
-        // start a prefix. Op 3 then lands behind op 4, where only a sort can
-        // bring it to the front.
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1u64, 2, 4] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-        journal.evict_prefix(journal.committed_prefix_len(0, 4));
-        assert_eq!(journal.committed_prefix_len(0, 4), 0, "op 3 is missing");
-
-        journal
-            .append(build_prepare(3, HEADER_SIZE + 16).into_frozen())
-            .await
-            .expect("append");
-        // Applying op 3 puts the bound at op 4, so only the order check stops
-        // op 4 from going first.
-        assert_eq!(
-            journal.committed_prefix_len(3, 4),
-            0,
-            "op 3 is resident but behind op 4"
-        );
-        assert!(journal.sort_by_op());
-        assert!(!journal.sort_by_op(), "a sorted journal stays put");
-        assert_eq!(journal.committed_prefix_len(3, 4), 2);
-
-        // An install supersedes evicted ops, so only its commit point bounds
-        // the start afterwards.
-        journal.evict_prefix(2);
-        journal.clear_all();
-        journal
-            .append(build_prepare(4, HEADER_SIZE + 16).into_frozen())
-            .await
-            .expect("append");
-        assert_eq!(journal.committed_prefix_len(2, 4), 0, "op 3 is missing");
-        assert_eq!(journal.committed_prefix_len(3, 4), 1);
-    }
-
-    #[compio::test]
-    async fn given_duplicated_op_when_sorting_should_keep_the_first_copy_first() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for (op, checksum) in [(2, 20), (1, 10), (2, 21)] {
-            let entry = build_prepare(op, HEADER_SIZE).transmute_header(
-                |mut old, header: &mut PrepareHeader| {
-                    old.checksum = checksum;
-                    *header = old;
-                },
-            );
-            journal.append(entry.into_frozen()).await.unwrap();
-        }
-        assert!(journal.sort_by_op());
-        assert_eq!(journal.header_by_op(2).unwrap().checksum, 20);
-    }
-
-    #[compio::test]
-    async fn committed_headers_from_stops_at_gap() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1u64, 2, 4] {
-            journal
-                .append(build_prepare(op, HEADER_SIZE + 16).into_frozen())
-                .await
-                .expect("append");
-        }
-
-        // Contiguous run from op 1 stops before the missing op 3 even though
-        // op 4 is resident and within commit_max.
-        let run = journal.committed_headers_from(1, 4, usize::MAX);
-        let ops: Vec<u64> = run.iter().map(|header| header.op).collect();
-        assert_eq!(
-            ops,
-            vec![1, 2],
-            "must stop at the op 3 gap, not skip to op 4"
-        );
-
-        assert!(
-            journal.committed_headers_from(5, 4, usize::MAX).is_empty(),
-            "from_op past commit_max yields nothing"
-        );
-
-        // The limit truncates the run rather than skipping ahead in it, so the
-        // caller resumes at the op it stopped on.
-        let bounded = journal.committed_headers_from(1, 4, 1);
-        let ops: Vec<u64> = bounded.iter().map(|header| header.op).collect();
-        assert_eq!(ops, vec![1], "the limit must cut the run at its front");
-        assert!(
-            journal.committed_headers_from(1, 4, 0).is_empty(),
-            "a zero limit commits nothing"
-        );
-    }
-
-    #[compio::test]
-    async fn given_reordered_duplicates_when_walking_should_follow_op_order_and_first_copy() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for (op, checksum) in [(3, 30), (1, 10), (4, 40), (2, 20), (1, 11), (2, 21)] {
-            let entry = build_prepare(op, HEADER_SIZE).transmute_header(
-                |mut old, header: &mut PrepareHeader| {
-                    old.checksum = checksum;
-                    *header = old;
-                },
-            );
-            journal.append(entry.into_frozen()).await.unwrap();
-        }
-
-        let run: Vec<_> = journal
-            .committed_headers_from(1, u64::MAX, usize::MAX)
-            .iter()
-            .map(|header| (header.op, header.checksum))
-            .collect();
-        assert_eq!(run, vec![(1, 10), (2, 20), (3, 30), (4, 40)]);
-    }
-
-    /// Three-message batch with the broker append time (`base_timestamp`)
-    /// deliberately AFTER every producer stamp (`origin_timestamp` + deltas),
-    /// the layout every real batch has (the broker stamps later than the
-    /// producer). Timestamp polls filter on the broker time because that is
-    /// the timestamp replies surface per message.
-    fn build_timestamped_batch(base_timestamp: u64, origin_timestamp: u64) -> Vec<u8> {
-        let mut messages = IggyMessages::with_capacity(3);
-        for index in 0..3u64 {
-            messages.push(IggyMessage {
-                header: IggyMessageHeader {
-                    origin_timestamp: origin_timestamp + index,
-                    payload_length: 8,
-                    ..Default::default()
-                },
-                payload: Bytes::from_static(b"abcdefgh"),
-                user_headers: None,
-            });
-        }
-        let mut owned = SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages)
-            .expect("build send_messages batch");
-        owned.header.base_timestamp = base_timestamp;
-        stamped_batch_record(owned)
-    }
-
-    /// Stamp `owned`'s checksum and lay it out as the `[256B batch header][blob]`
-    /// record a batch occupies in storage.
-    fn stamped_batch_record(mut owned: SendMessagesOwned) -> Vec<u8> {
-        owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
-        let mut record = vec![0u8; COMMAND_HEADER_SIZE + owned.blob.len()];
-        owned.header.encode_into(&mut record[..COMMAND_HEADER_SIZE]);
-        record[COMMAND_HEADER_SIZE..].copy_from_slice(&owned.blob);
-        record
-    }
-
-    /// A resident `SendMessages` prepare entry holding one batch of
-    /// `message_count` records with distinct `payload_len`-byte payloads, in
-    /// the `[PrepareHeader][256B batch header][blob]` layout
-    /// `try_push_resident_entry` decodes.
-    fn build_resident_prepare(message_count: usize, payload_len: usize) -> Frozen<4096> {
-        build_message_prepare(1, 0, message_count, payload_len)
-    }
-
-    /// [`build_resident_prepare`] at a chosen op and stamped base offset, so a
-    /// journal can hold several batches in offset order.
-    fn build_message_prepare(
-        op: u64,
-        base_offset: u64,
-        message_count: usize,
-        payload_len: usize,
-    ) -> Frozen<4096> {
-        let mut messages = IggyMessages::with_capacity(message_count);
-        for index in 0..message_count {
-            let fill = u8::try_from(index % usize::from(u8::MAX)).expect("bounded by u8::MAX");
-            messages.push(IggyMessage {
-                header: IggyMessageHeader {
-                    payload_length: u32::try_from(payload_len).expect("payload_len fits u32"),
-                    ..Default::default()
-                },
-                payload: Bytes::from(vec![fill; payload_len]),
-                user_headers: None,
-            });
-        }
-        let mut owned = SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages)
-            .expect("build send_messages batch");
-        owned.header.base_offset = base_offset;
-        let record = stamped_batch_record(owned);
-
-        let mut prepare = build_prepare(op, PREPARE_HEADER_SIZE + record.len()).transmute_header(
-            |header: PrepareHeader, send_messages: &mut PrepareHeader| {
-                *send_messages = header;
-                send_messages.operation = Operation::SendMessages;
-            },
-        );
-        prepare.as_mut_slice()[PREPARE_HEADER_SIZE..].copy_from_slice(&record);
-        prepare.into_frozen()
-    }
-
-    /// A header-only consumer offset prepare: the shape every auto-commit
-    /// journals, carrying no batch.
-    fn build_control_prepare(op: u64) -> Frozen<4096> {
-        build_prepare(op, HEADER_SIZE + 16)
-            .transmute_header(|header: PrepareHeader, control: &mut PrepareHeader| {
-                *control = header;
-                control.operation = Operation::StoreConsumerOffset;
-            })
-            .into_frozen()
-    }
-
-    fn build_command_prepare(op: u64) -> Frozen<4096> {
-        build_prepare(op, HEADER_SIZE + 16)
-            .transmute_header(|header: PrepareHeader, command: &mut PrepareHeader| {
-                *command = header;
-                command.operation = Operation::StateMachineCommand;
-                command.commit = op - 1;
-            })
-            .into_frozen()
-    }
-
-    /// Ops 1 and 4 carry messages, 2 and 5 are commands, 3 is a consumer
-    /// offset op.
-    async fn interleaved_journal() -> PartitionJournal<PartitionJournalMemStorage> {
-        journal_with(&[
-            build_message_prepare(1, 0, 1, 8),
-            build_command_prepare(2),
-            build_control_prepare(3),
-            build_message_prepare(4, 1, 1, 8),
-            build_command_prepare(5),
-        ])
-        .await
-    }
-
-    #[compio::test]
-    async fn given_commands_between_entries_when_looking_up_by_op_should_answer_from_both_logs() {
-        let journal = interleaved_journal().await;
-
-        assert_eq!(journal.held_through(0), 5);
-        assert_eq!(journal.last_op(), Some(5));
-        assert_eq!(journal.held_below(5), Some(4));
-        assert_eq!(journal.held_below(4), Some(3));
-        for op in 1..=5 {
-            assert!(journal.holds_op(op), "op {op}");
-            assert_eq!(journal.header_by_op(op).map(|header| header.op), Some(op));
-            assert!(journal.repair_entry(op).is_some(), "op {op}");
-        }
-        assert_eq!(
-            journal
-                .repair_headers_in(1..=5)
-                .keys()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
-        );
-        assert!(journal.repaired_window_shape(0, 5).complete);
-        assert_eq!(
-            journal
-                .committed_headers_from(1, 5, usize::MAX)
-                .iter()
-                .map(|header| header.op)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
-        );
-        // Polls, flushes and the control-op bound see the data log only.
-        assert_eq!(entry_ops(&journal.resident_entries()), vec![1, 3, 4]);
-        assert_eq!(journal.resident_control_ops(), 1);
-        assert_eq!(journal.resident_messages(), 2);
-        assert_eq!(journal.command_ops(), vec![2, 5]);
-    }
-
-    #[compio::test]
-    async fn given_commands_between_entries_when_flushing_should_step_over_them() {
-        let journal = interleaved_journal().await;
-        // Ops 1 to 4 are contiguous once the command at 2 fills its gap.
-        assert_eq!(journal.committed_prefix_len(0, 4), 3);
-        assert_eq!(journal.committed_prefix_len(0, 1), 1);
-        // A command at the front starts the prefix right above the flushed ops.
-        let leading =
-            journal_with(&[build_command_prepare(1), build_message_prepare(2, 0, 1, 8)]).await;
-        assert_eq!(leading.committed_prefix_len(0, 2), 1);
-        // A missing op is a hole either way.
-        let holed = journal_with(&[
-            build_message_prepare(1, 0, 1, 8),
-            build_message_prepare(4, 1, 1, 8),
-            build_command_prepare(2),
-        ])
-        .await;
-        assert_eq!(holed.held_through(0), 2);
-    }
-
-    #[compio::test]
-    async fn given_commands_when_removing_a_suffix_should_drop_both_logs_and_refill() {
-        let journal = interleaved_journal().await;
-        assert_eq!(journal.remove_range(4..=u64::MAX).await.unwrap(), 2);
-        assert_eq!(journal.last_op(), Some(3));
-        assert_eq!(journal.held_through(0), 3);
-        journal.append(build_command_prepare(4)).await.unwrap();
-        assert_eq!(journal.held_through(0), 4);
-        assert_eq!(journal.commands_in(4..=4), 1);
-        journal.clear_all();
-        assert!(journal.holds_no_ops());
-    }
-
-    #[compio::test]
-    async fn given_committed_commands_when_releasing_should_raise_the_repair_floor() {
-        let journal = journal_with(&[build_command_prepare(1), build_command_prepare(2)]).await;
-        assert_eq!(journal.repair_retained_from(), Some(1));
-        journal.retain_commands_from(2);
-        assert_eq!(journal.repair_retained_from(), Some(2));
-        journal.restore_checkpoint_prepare(3, build_command_prepare(3));
-        assert_eq!(journal.commands_in(3..=3), 1);
-        assert_eq!(journal.repair_retained_from(), Some(3));
-    }
-
-    /// Nothing serves a released command without repair retention, so every
-    /// checkpointed command goes and only the ones above the checkpoint stay.
-    #[compio::test]
-    async fn given_no_repair_retention_when_releasing_should_drop_every_checkpointed_command() {
-        let commands: Vec<_> = (1..=4).map(build_command_prepare).collect();
-        let retained = journal_with(&commands).await;
-        assert!(!retained.release_checkpointed_commands(3));
-        assert_eq!(
-            retained.commands_in(..),
-            4,
-            "within the caps, repair keeps them"
-        );
-
-        let unretained = journal_with(&commands).await;
-        unretained.set_repair_retention(false);
-        assert!(!unretained.release_checkpointed_commands(3));
-        assert_eq!(unretained.commands_in(..), 1);
-        assert_eq!(unretained.commands_in(4..=4), 1);
-        assert_eq!(unretained.repair_retained_from(), Some(4));
-    }
-
-    /// A completed suffix repair asks about the window above its target,
-    /// which is empty, while commands are still held.
-    #[compio::test]
-    #[allow(clippy::reversed_empty_ranges)]
-    async fn given_held_commands_when_the_repair_window_is_empty_should_report_it_complete() {
-        let journal =
-            journal_with(&[build_message_prepare(1, 0, 1, 8), build_command_prepare(2)]).await;
-        assert!(journal.repaired_window_shape(2, 2).complete);
-        assert!(journal.repaired_window_shape(5, 2).complete);
-        assert!(journal.repaired_window_shape(0, 2).complete);
-        assert!(!journal.repaired_window_shape(0, 3).complete);
-        assert!(!journal.holds_op_in(3..=2));
-    }
-
-    fn entry_ops(entries: &[Frozen<4096>]) -> Vec<u64> {
-        entries
-            .iter()
-            .map(|entry| {
-                bytemuck::checked::try_from_bytes::<PrepareHeader>(&entry[..PREPARE_HEADER_SIZE])
-                    .expect("entry holds a valid prepare header")
-                    .op
-            })
-            .collect()
-    }
-
-    #[compio::test]
-    async fn resident_message_entries_skip_control_ops() {
-        // Batches at ops 1, 3, 5 (three offsets each) interleaved with the
-        // offset ops a polling group journals between them.
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in 1..=6u64 {
-            let entry = if op % 2 == 1 {
-                build_message_prepare(op, (op - 1) / 2 * 3, 3, 8)
-            } else {
-                build_control_prepare(op)
-            };
-            journal.append(entry).await.expect("append");
-        }
-        assert_eq!(
-            entry_ops(&journal.resident_message_entries()),
-            vec![1, 3, 5]
-        );
-        assert_eq!(journal.resident_control_ops(), 3);
-
-        // Eviction drops the evicted batches from the poll view.
-        journal.evict_prefix(2);
-        assert_eq!(entry_ops(&journal.resident_message_entries()), vec![3, 5]);
-        assert_eq!(journal.resident_control_ops(), 2);
-    }
-
-    #[compio::test]
-    async fn resident_control_ops_follow_every_rebuild() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in 1..=4u64 {
-            journal
-                .append(build_control_prepare(op))
-                .await
-                .expect("append");
-        }
-        journal
-            .append(build_message_prepare(5, 0, 3, 8))
-            .await
-            .expect("append");
-        assert_eq!(journal.resident_control_ops(), 4);
-
-        journal.evict_prefix(2);
-        assert_eq!(journal.resident_control_ops(), 2, "ops 3 and 4 stay");
-
-        journal.truncate_from(4).await.expect("truncate");
-        assert_eq!(journal.resident_control_ops(), 1, "only op 3 survives");
-
-        journal.commit();
-        assert_eq!(journal.resident_control_ops(), 0);
-
-        journal
-            .append(build_control_prepare(6))
-            .await
-            .expect("append");
-        journal.clear_all();
-        assert_eq!(journal.resident_control_ops(), 0);
-    }
-
-    /// What readers see of the resident journal. The storage offsets of an
-    /// eviction and of a rebuild differ, so entries are read back through them
-    /// instead of compared. Probing `held_through` also seeds its cached run.
-    #[derive(Debug, PartialEq)]
-    struct ResidentView {
-        entry_ops: Vec<u64>,
-        headers: Vec<Option<PrepareHeader>>,
-        reads: Vec<(u64, Option<u64>)>,
-        offsets: BTreeMap<u64, u64>,
-        timestamps: BTreeMap<(u64, u64), u64>,
-        held_through: Vec<u64>,
-        control_ops: usize,
-        totals: (u64, u64),
-        out_of_order: bool,
-    }
-
-    fn resident_view(
-        journal: &PartitionJournal<PartitionJournalMemStorage>,
-        top_op: u64,
-    ) -> ResidentView {
-        let inner = unsafe { &*journal.inner.get() };
-        let entries = journal.resident_entries();
-        let folded = entries.iter().fold((0, 0), |(messages, size), entry| {
-            let header =
-                bytemuck::checked::try_from_bytes::<PrepareHeader>(&entry[..PREPARE_HEADER_SIZE])
-                    .expect("entry holds a valid prepare header");
-            RetainedBatchMeta::of(header, entry).map_or((messages, size), |meta| {
-                (
-                    messages + u64::from(meta.message_count),
-                    size + meta.total_size,
-                )
-            })
-        });
-        let totals = (journal.resident_messages(), journal.resident_message_size());
-        assert_eq!(totals, folded, "the totals must count the resident batches");
-        ResidentView {
-            entry_ops: entry_ops(&entries),
-            headers: (0..=top_op).map(|op| journal.header_by_op(op)).collect(),
-            reads: unsafe { &*journal.op_to_storage_offset.get() }
-                .iter()
-                .map(|(&op, &storage_offset)| {
-                    let entry = inner.storage.read_at_sync(storage_offset);
-                    (op, entry.map(|entry| entry_ops(&[entry])[0]))
-                })
-                .collect(),
-            offsets: unsafe { &*journal.offset_to_op.get() }.clone(),
-            timestamps: unsafe { &*journal.timestamp_to_op.get() }.clone(),
-            held_through: (0..=top_op)
-                .map(|floor| journal.held_through(floor))
-                .collect(),
-            control_ops: journal.resident_control_ops(),
-            totals,
-            out_of_order: journal.out_of_order.get(),
-        }
-    }
-
-    async fn journal_with(
-        entries: &[Frozen<4096>],
-    ) -> PartitionJournal<PartitionJournalMemStorage> {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for entry in entries {
-            journal.append(entry.clone()).await.expect("append");
-        }
-        journal
-    }
-
-    #[compio::test]
-    async fn given_journal_shapes_when_evicting_a_prefix_should_leave_what_a_rebuild_leaves() {
-        // `(op, base offset)` per entry, `None` for an offset op. The shapes:
-        // batches between offset ops, two batches at one base offset, and a
-        // duplicated op that a prefix either takes whole or splits.
-        let shapes: [&[(u64, Option<u64>)]; 3] = [
-            &[
-                (1, Some(0)),
-                (2, None),
-                (3, Some(3)),
-                (4, None),
-                (5, Some(6)),
-                (6, Some(9)),
-                (7, None),
-            ],
-            &[(1, Some(0)), (2, Some(3)), (3, Some(3)), (4, Some(6))],
-            &[(1, Some(0)), (2, None), (2, None), (3, Some(3)), (4, None)],
-        ];
-        for shape in shapes {
-            let entries: Vec<_> = shape
-                .iter()
-                .zip(0u128..)
-                .map(|(&(op, base_offset), checksum)| {
-                    base_offset.map_or_else(
-                        || {
-                            build_prepare(op, HEADER_SIZE + 16)
-                                .transmute_header(|mut old, header: &mut PrepareHeader| {
-                                    old.checksum = checksum;
-                                    *header = old;
-                                })
-                                .into_frozen()
-                        },
-                        |base_offset| build_message_prepare(op, base_offset, 3, 8),
-                    )
-                })
-                .collect();
-            let next_op = shape.iter().map(|(op, _)| op).max().unwrap() + 1;
-            let next = build_message_prepare(next_op, 100, 3, 8);
-            for count in 0..=entries.len() + 1 {
-                let popped = journal_with(&entries).await;
-                let rebuilt = journal_with(&entries).await;
-                resident_view(&popped, next_op);
-                resident_view(&rebuilt, next_op);
-
-                popped.evict_prefix(count);
-                rebuilt.rebuild_without_prefix(count);
-                assert_eq!(
-                    resident_view(&popped, next_op),
-                    resident_view(&rebuilt, next_op),
-                    "shape {shape:?}, evicting {count}"
-                );
-
-                // Positions taken after the eviction must stay right too.
-                for journal in [&popped, &rebuilt] {
-                    journal.append(next.clone()).await.expect("append");
-                }
-                popped.evict_prefix(1);
-                rebuilt.rebuild_without_prefix(1);
-                assert_eq!(
-                    resident_view(&popped, next_op),
-                    resident_view(&rebuilt, next_op),
-                    "shape {shape:?}, evicting {count} and then 1"
-                );
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_backfill_inside_the_prefix_when_evicting_should_flush_the_tail_in_order() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for op in [1u64, 2, 5, 3, 4] {
-            journal
-                .append(build_control_prepare(op))
-                .await
-                .expect("append");
-        }
-        assert_eq!(journal.committed_prefix_len(0, u64::MAX), 0);
-
-        journal.evict_prefix(3);
-
-        assert_eq!(entry_ops(&journal.resident_entries()), vec![3, 4]);
-        assert_eq!(
-            journal.committed_prefix_len(0, u64::MAX),
-            2,
-            "the out-of-order pair left with the prefix"
-        );
-    }
-
-    #[compio::test]
-    async fn given_every_rebuild_when_counting_resident_messages_should_count_the_batches() {
-        let journal = PartitionJournal::<PartitionJournalMemStorage>::default();
-        for (op, base_offset) in [(1u64, 0u64), (3, 6), (4, 9), (2, 3)] {
-            journal
-                .append(build_message_prepare(op, base_offset, 3, 8))
-                .await
-                .expect("append");
-        }
-        let batch_size = journal.resident_message_size() / 4;
-        assert_eq!(journal.resident_messages(), 12);
-
-        assert!(journal.sort_by_op());
-        assert_eq!(journal.resident_messages(), 12, "sorting keeps every batch");
-
-        journal.evict_prefix(1);
-        assert_eq!(journal.resident_messages(), 9);
-        assert_eq!(journal.resident_message_size(), 3 * batch_size);
-
-        journal.truncate_from(4).await.expect("truncate");
-        assert_eq!(journal.resident_messages(), 6, "ops 2 and 3 stay");
-
-        journal.commit();
-        assert_eq!(journal.resident_messages(), 0);
-
-        journal
-            .append(build_message_prepare(5, 12, 3, 8))
-            .await
-            .expect("append");
-        journal.clear_all();
-        assert_eq!(
-            (journal.resident_messages(), journal.resident_message_size()),
-            (0, 0)
-        );
-    }
-
-    fn offset_lookup(offset: u64, count: u32) -> MessageLookup {
-        MessageLookup::Offset {
-            offset,
-            count,
-            ceiling: u64::MAX,
-        }
-    }
-
-    #[test]
-    fn timestamp_poll_at_exact_broker_timestamp_includes_the_batch() {
-        // A client polls with a timestamp read from a previous reply, which is
-        // the batch `base_timestamp`. Filtering on the producer origin clock
-        // (always a little earlier) made `origin >= base` false and silently
-        // skipped the message stamped exactly at the queried time.
-        let record = build_timestamped_batch(1_000, 900);
-        let batch = decode_batch_slice(&record).expect("batch decodes");
-
-        let at_exact = select_batch_slice(
-            &batch,
-            MessageLookup::Timestamp {
-                timestamp: 1_000,
-                count: 10,
-                ceiling: u64::MAX,
-            },
-            0,
-        )
-        .expect("selection at the exact broker timestamp");
-        assert_eq!(
-            at_exact.matched_messages, 3,
-            "poll at the reported timestamp must include the whole batch"
-        );
-
-        assert!(
-            select_batch_slice(
-                &batch,
-                MessageLookup::Timestamp {
-                    timestamp: 1_001,
-                    count: 10,
-                    ceiling: u64::MAX,
-                },
-                0,
-            )
-            .is_none(),
-            "poll past the broker timestamp must match nothing"
-        );
-    }
-
-    /// A short poll into a large resident batch ships a rewritten header plus
-    /// a body slice. Left as a slice of the prepare, that body would keep the
-    /// whole entry alive after `evict_prefix` drained it from the journal.
-    #[test]
-    fn resident_partial_selection_copies_out_of_a_large_prepare() {
-        let prepare = build_resident_prepare(1_000, 300);
-        let query = offset_lookup(500, 1);
-        let batch = decode_prepare_slice_trusted(prepare.as_slice()).expect("prepare decodes");
-        let selection = select_batch_slice(&batch, query, 0).expect("record 500 is selected");
-        let expected_body = &batch.blob()[selection.start..selection.end];
-        assert!(
-            expected_body.len() < prepare.len() / SPARSE_CHUNK_PIN_DIVISOR,
-            "fixture must select a sparse fraction of the prepare"
-        );
-
-        let (fragments, last_matching_offset, matched) =
-            select_resident(std::slice::from_ref(&prepare), query).expect("one record matches");
-        assert_eq!(matched, 1);
-        assert_eq!(last_matching_offset, Some(500));
-        assert_eq!(fragments.len(), 2, "rewritten header plus body slice");
-        let (header, body) = (&fragments[0], &fragments[1]);
-        assert!(
-            !body.borrows_from(&prepare),
-            "sparse body must be copied out of the prepare"
-        );
-        assert_eq!(body.as_slice(), expected_body);
-        assert_eq!(header.len(), COMMAND_HEADER_SIZE);
-        assert!(
-            !header.borrows_from(&body.clone().into_frozen()),
-            "the owned header must stay out of the compact copy"
-        );
-        let rewritten = BatchHeader::decode(header.as_slice()).expect("rewritten header decodes");
-        assert_eq!(rewritten.message_count, 1);
-    }
-
-    #[test]
-    fn resident_whole_batch_selection_keeps_the_zero_copy_slice() {
-        let prepare = build_resident_prepare(1_000, 300);
-
-        let (fragments, last_matching_offset, matched) =
-            select_resident(std::slice::from_ref(&prepare), offset_lookup(0, 1_000))
-                .expect("whole batch matches");
-        assert_eq!(matched, 1_000);
-        assert_eq!(last_matching_offset, Some(999));
-        assert_eq!(fragments.len(), 1, "a whole batch ships its original bytes");
-        assert!(
-            fragments[0].borrows_from(&prepare),
-            "dense selection keeps the zero-copy path"
-        );
-        assert_eq!(fragments[0].len(), prepare.len() - PREPARE_HEADER_SIZE);
-    }
-
-    /// The resident copy runs inline on the shard pump, so past the byte cap
-    /// a sparse selection stays a zero-copy slice even though it pins the
-    /// prepare.
-    #[test]
-    fn resident_sparse_copy_stops_at_the_byte_cap() {
-        let prepare = build_resident_prepare(2_000, 300);
-        let query = offset_lookup(0, 200);
-        let batch = decode_prepare_slice_trusted(prepare.as_slice()).expect("prepare decodes");
-        let selection = select_batch_slice(&batch, query, 0).expect("200 records are selected");
-        let selected = selection.end - selection.start;
-        assert!(
-            selected > RESIDENT_SPARSE_COPY_MAX_BYTES
-                && selected < prepare.len() / SPARSE_CHUNK_PIN_DIVISOR,
-            "fixture must select a sparse fraction that is over the copy cap"
-        );
-
-        let (fragments, _, _) =
-            select_resident(std::slice::from_ref(&prepare), query).expect("records match");
-        assert_eq!(fragments.len(), 2, "rewritten header plus body slice");
-        assert!(
-            fragments[1].borrows_from(&prepare),
-            "over the cap the body must stay a slice of the prepare"
-        );
-    }
-
-    /// A sparse match must not pin the whole disk chunk: the matched bytes
-    /// are copied out byte-for-byte and the fragments stop borrowing the
-    /// chunk allocation. A dense match keeps the zero-copy slices, and
-    /// fragments that already own their bytes (rewritten batch headers) are
-    /// never touched.
-    #[test]
-    fn unpin_sparse_source_bounds_chunk_retention() {
-        let chunk_len = 1 << 20;
-        let mut backing = Owned::<4096>::zeroed(chunk_len);
-        for (position, byte) in backing.as_mut_slice().iter_mut().enumerate() {
-            *byte = u8::try_from(position % 251).unwrap();
-        }
-        let chunk = Frozen::from(backing);
-
-        let mut fragments = PollFragments::<4096>::new();
-        fragments.push(Fragment::whole(Owned::<4096>::zeroed(256).into()));
-        fragments.push(Fragment::slice(chunk.clone(), 512, 512 + 600));
-        fragments.push(Fragment::slice(chunk.clone(), 4096, 4096 + 300));
-        let first = fragments[1].as_slice().to_vec();
-        let second = fragments[2].as_slice().to_vec();
-        unpin_sparse_source(&mut fragments, 0, &chunk, usize::MAX);
-        assert!(
-            !fragments[1].borrows_from(&chunk) && !fragments[2].borrows_from(&chunk),
-            "sparse slices must be copied out of the chunk"
-        );
-        assert_eq!(fragments[1].as_slice(), &first[..]);
-        assert_eq!(fragments[2].as_slice(), &second[..]);
-        assert!(
-            fragments[1].borrows_from(&fragments[2].clone().into_frozen()),
-            "copies pack into one compact allocation"
-        );
-        assert_eq!(fragments[0].len(), 256);
-
-        let mut fragments = PollFragments::<4096>::new();
-        fragments.push(Fragment::slice(
-            chunk.clone(),
-            0,
-            chunk_len / SPARSE_CHUNK_PIN_DIVISOR,
-        ));
-        unpin_sparse_source(&mut fragments, 0, &chunk, usize::MAX);
-        assert!(
-            fragments[0].borrows_from(&chunk),
-            "dense slice keeps the zero-copy path"
-        );
-    }
-    #[test]
-    fn selected_message_count_does_not_include_offset_holes() {
-        let entries = vec![
-            build_message_prepare(1, 0, 1, 8),
-            build_message_prepare(2, 100, 1, 8),
-        ];
-        let (fragments, last, count) = select_resident(
-            &entries,
-            MessageLookup::Offset {
-                offset: 0,
-                count: 3,
-                ceiling: 100,
-            },
-        )
-        .unwrap();
-        assert!(!fragments.is_empty());
-        assert_eq!(last, Some(100));
-        assert_eq!(count, 2);
-    }
-}
+mod tests;

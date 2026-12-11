@@ -22,14 +22,20 @@ use async_trait::async_trait;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// Ends the login session: deletes its token on the server and in the OS
+/// keyring.
 pub struct LogoutCmd {
     server_session: ServerSession,
+    deleted_session_token: bool,
 }
 
 impl LogoutCmd {
-    pub fn new(server_address: String) -> Self {
+    /// Creates the command for the server at `server_address`.
+    #[must_use]
+    pub const fn new(server_address: String) -> Self {
         Self {
             server_session: ServerSession::new(server_address),
+            deleted_session_token: false,
         }
     }
 }
@@ -38,6 +44,11 @@ impl LogoutCmd {
 impl CliCommand for LogoutCmd {
     fn explain(&self) -> String {
         "logout command".to_owned()
+    }
+
+    fn deleted_token(&self) -> Option<String> {
+        self.deleted_session_token
+            .then(|| self.server_session.get_token_name())
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
@@ -52,6 +63,7 @@ impl CliCommand for LogoutCmd {
                     )
                 })?;
 
+            self.deleted_session_token = true;
             self.server_session.delete()?;
         }
         event!(target: PRINT_TARGET, Level::INFO, "Successfully logged out from Iggy server {}", self.server_session.get_server_address());

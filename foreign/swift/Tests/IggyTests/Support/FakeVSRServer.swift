@@ -78,12 +78,15 @@ final class FakeVSRServer: @unchecked Sendable {
     let state = FakeServerState()
     private let group = MultiThreadedEventLoopGroup.singleton
     private var channel: Channel?
+    private(set) var host = "127.0.0.1"
     private(set) var port = 0
 
-    var address: String { "127.0.0.1:\(port)" }
+    var address: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
 
+    /// The requests so far, those of one connection in the order it carried
+    /// them.
     var requests: [Request] {
-        get async { await state.requests }
+        get async { state.requests }
     }
 
     var connectionCount: Int {
@@ -104,8 +107,13 @@ final class FakeVSRServer: @unchecked Sendable {
         try await startOn(port: 0)
     }
 
-    /// Binds a specific port, for a server that comes back after a stop.
-    func startOn(port: Int) async throws {
+    /// Binds a specific port, for a server that comes back after a stop, or
+    /// for one that shares the port of a server on the other loopback.
+    /// `host` is a literal address. It is bound without a name lookup, which
+    /// fails for ::1 on a host that has no other IPv6 address.
+    func startOn(host: String = "127.0.0.1", port: Int) async throws {
+        let socketAddress = try SocketAddress(ipAddress: host, port: port)
+        self.host = host
         let state = state
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
@@ -115,7 +123,7 @@ final class FakeVSRServer: @unchecked Sendable {
                     try channel.pipeline.syncOperations.addHandler(FakeServerHandler(state: state, channel: channel))
                 }
             }
-        let channel = try await bootstrap.bind(host: "127.0.0.1", port: port).get()
+        let channel = try await bootstrap.bind(to: socketAddress).get()
         self.channel = channel
         self.port = channel.localAddress!.port!
         await state.setAddress(address)
@@ -300,6 +308,19 @@ final class FakeVSRServer: @unchecked Sendable {
         return writer.bytes
     }
 
+    /// A list reply, `[next_len:u8][next][count:u32][item]*`. A next of no
+    /// bytes marks the last page.
+    static func pageBody(next: [UInt8] = [], items: [[UInt8]] = []) -> [UInt8] {
+        var writer = ByteWriter()
+        writer.write(UInt8(next.count))
+        writer.write(next)
+        writer.write(UInt32(items.count))
+        for item in items {
+            writer.write(item)
+        }
+        return writer.bytes
+    }
+
     /// A topic with three partitions, 0 to 2, under `contexts`.
     static func topicBody(contexts: [PartitionContext]) -> [UInt8] {
         precondition(contexts.count == 3, "the golden topic header names three partitions")
@@ -420,6 +441,8 @@ final class FakeVSRServer: @unchecked Sendable {
             return .ok(polledBody(partitionID: 0, context: routeContext))
         case .fetchMessages:
             return .ok(fetchedBody([]))
+        case .getStreams, .getTopics, .getPartitions, .getConsumerGroups, .getUsers:
+            return .ok(pageBody())
         case .cancelDeferredRequest:
             return .stall
         default:
@@ -495,7 +518,9 @@ extension FakeVSRServer.Request {
 }
 
 actor FakeServerState {
-    private(set) var requests: [FakeVSRServer.Request] = []
+    /// Written on the event loop of a connection as a frame arrives, not from
+    /// the task that answers it, which another one can overtake.
+    private nonisolated let received = Locked<[FakeVSRServer.Request]>([])
     private var responder: FakeVSRServer.Responder?
     var address = ""
     /// Written on the event loop as a connection comes up and goes down, not
@@ -515,6 +540,12 @@ actor FakeServerState {
 
     func setAddress(_ address: String) {
         self.address = address
+    }
+
+    nonisolated var requests: [FakeVSRServer.Request] { received.withLock { $0 } }
+
+    nonisolated func record(_ request: FakeVSRServer.Request) {
+        received.withLock { $0.append(request) }
     }
 
     nonisolated var opened: Int { connections.withLock { $0.opened } }
@@ -562,7 +593,6 @@ actor FakeServerState {
     }
 
     func handle(_ request: FakeVSRServer.Request) async -> FakeVSRServer.Reply {
-        requests.append(request)
         if let responder {
             return await responder(request)
         }
@@ -588,10 +618,10 @@ final class FakeServerHandler: ChannelInboundHandler {
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let frame = unwrapInboundIn(data)
+        let request = FakeVSRServer.decodeRequest(connection: connection, frame: unwrapInboundIn(data))
+        state.record(request)
         let channel = context.channel
-        Task { [state, connection] in
-            let request = FakeVSRServer.decodeRequest(connection: connection, frame: frame)
+        Task { [state] in
             let reply = await state.handle(request)
             let operation = request.operation
             func write(_ bytes: [UInt8]) {

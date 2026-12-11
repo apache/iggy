@@ -24,6 +24,12 @@ use crate::primitives::partition_assignment::{
 use crate::requests::topics::CreateTopicRequest;
 use bytes::{BufMut, BytesMut};
 
+#[expect(
+    clippy::panic,
+    reason = "callers pass the size of a `CreateTopicRequest` or of a derived options block, both \
+              bounded by `MAX_OPTIONS_BYTES` plus fixed fields, and one assignment per partition \
+              of the `u32` `partitions_count`, and `encode` has no error path"
+)]
 fn usize_to_u32(value: usize, context: &str) -> u32 {
     u32::try_from(value).unwrap_or_else(|_| panic!("{context} exceeds u32"))
 }
@@ -37,8 +43,11 @@ fn usize_to_u32(value: usize, context: &str) -> u32 {
 /// defaults filled at creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTopicWithAssignmentsRequest {
+    /// The client request as it was sent, with the options that the client set.
     pub request: CreateTopicRequest,
+    /// Defaults that the primary resolved for the keys that the client did not send.
     pub derived_options: WireOptions,
+    /// One assignment per partition, as many as `request.partitions_count`.
     pub partitions: Vec<CreatedPartitionAssignment>,
 }
 
@@ -135,8 +144,8 @@ impl WireDecode for CreateTopicWithAssignmentsRequest {
             CreatedPartitionAssignment::ENCODED_SIZE,
         ));
         for _ in 0..partitions_count {
-            let (partition, consumed) = CreatedPartitionAssignment::decode(&buf[offset..])?;
-            offset += consumed;
+            let (partition, partition_size) = CreatedPartitionAssignment::decode(&buf[offset..])?;
+            offset += partition_size;
             partitions.push(partition);
         }
         offset += decode_members(buf, offset, &mut partitions)?;
@@ -236,6 +245,15 @@ mod tests {
                 .to_le_bytes(),
         );
         assert!(CreateTopicWithAssignmentsRequest::decode_from(&embedded_trailing).is_err());
+        assert_eq!(
+            CreateTopicWithAssignmentsRequest::decode_from(&bytes[..request_end]),
+            Err(WireError::UnexpectedEof {
+                offset: request_end,
+                need: 4,
+                have: 0
+            }),
+            "a body cut after the request lacks the derived options length"
+        );
         assert!(matches!(
             CreateTopicWithAssignmentsRequest::decode_from(&u32::MAX.to_le_bytes()),
             Err(WireError::UnexpectedEof { .. })

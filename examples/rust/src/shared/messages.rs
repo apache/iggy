@@ -15,51 +15,76 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sample order messages, their type names and the envelope that carries
+//! the type name next to the JSON payload.
+
 use iggy::prelude::IggyTimestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Debug};
 
+/// Message type name of [`OrderCreated`].
 pub const ORDER_CREATED_TYPE: &str = "order_created";
+/// Message type name of [`OrderConfirmed`].
 pub const ORDER_CONFIRMED_TYPE: &str = "order_confirmed";
+/// Message type name of [`OrderRejected`].
 pub const ORDER_REJECTED_TYPE: &str = "order_rejected";
 
-pub trait SerializableMessage: Debug {
+/// An order message that a producer can send as plain JSON or in an
+/// [`Envelope`]. A consumer tells the types apart by the message type name.
+pub trait SerializableMessage: Debug + Send {
+    /// Returns the message type name, one of the `ORDER_*_TYPE` constants.
     fn get_message_type(&self) -> &str;
-    fn to_json(&self) -> String;
-    fn to_json_envelope(&self) -> String;
+
+    /// Serializes the message to JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `serde_json` cannot serialize the message.
+    fn to_json(&self) -> serde_json::Result<String>;
+
+    /// Serializes the message to JSON and wraps it in an [`Envelope`], which
+    /// is serialized to JSON too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `serde_json` cannot serialize the message.
+    fn to_json_envelope(&self) -> serde_json::Result<String>;
 }
 
-// The message envelope can be used to send the different types of messages to the same topic.
+/// The message envelope can be used to send the different types of messages to the same topic.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Envelope {
+    /// Message type name, one of the `ORDER_*_TYPE` constants.
     pub message_type: String,
+    /// The message as JSON.
     pub payload: String,
 }
 
 impl Envelope {
-    pub fn new<T>(message_type: &str, payload: &T) -> Envelope
+    fn new<T>(message_type: &str, payload: &T) -> serde_json::Result<Self>
     where
         T: Serialize,
     {
-        Envelope {
+        Ok(Self {
             message_type: message_type.to_string(),
-            payload: serde_json::to_string(payload).unwrap(),
-        }
+            payload: serde_json::to_string(payload)?,
+        })
     }
 
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(&self).unwrap()
+    fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&self)
     }
 }
 
+/// A new order for a currency pair.
 #[derive(Deserialize, Serialize)]
 pub struct OrderCreated {
-    pub order_id: u64,
-    pub currency_pair: String,
-    pub price: f64,
-    pub quantity: f64,
-    pub side: String,
-    pub timestamp: IggyTimestamp,
+    pub(crate) order_id: u64,
+    pub(crate) currency_pair: String,
+    pub(crate) price: f64,
+    pub(crate) quantity: f64,
+    pub(crate) side: String,
+    pub(crate) timestamp: IggyTimestamp,
 }
 
 impl Debug for OrderCreated {
@@ -75,11 +100,12 @@ impl Debug for OrderCreated {
     }
 }
 
+/// The confirmation of an order, with the price of the trade.
 #[derive(Deserialize, Serialize)]
 pub struct OrderConfirmed {
-    pub order_id: u64,
-    pub price: f64,
-    pub timestamp: IggyTimestamp,
+    pub(crate) order_id: u64,
+    pub(crate) price: f64,
+    pub(crate) timestamp: IggyTimestamp,
 }
 
 impl Debug for OrderConfirmed {
@@ -92,11 +118,12 @@ impl Debug for OrderConfirmed {
     }
 }
 
+/// The rejection of an order, with the reason.
 #[derive(Deserialize, Serialize)]
 pub struct OrderRejected {
-    pub order_id: u64,
-    pub timestamp: IggyTimestamp,
-    pub reason: String,
+    pub(crate) order_id: u64,
+    pub(crate) timestamp: IggyTimestamp,
+    pub(crate) reason: String,
 }
 
 impl Debug for OrderRejected {
@@ -114,12 +141,12 @@ impl SerializableMessage for OrderCreated {
         ORDER_CREATED_TYPE
     }
 
-    fn to_json(&self) -> String {
-        serde_json::to_string(&self).unwrap()
+    fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&self)
     }
 
-    fn to_json_envelope(&self) -> String {
-        Envelope::new(ORDER_CREATED_TYPE, self).to_json()
+    fn to_json_envelope(&self) -> serde_json::Result<String> {
+        Envelope::new(ORDER_CREATED_TYPE, self)?.to_json()
     }
 }
 
@@ -128,12 +155,12 @@ impl SerializableMessage for OrderConfirmed {
         ORDER_CONFIRMED_TYPE
     }
 
-    fn to_json(&self) -> String {
-        serde_json::to_string(&self).unwrap()
+    fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&self)
     }
 
-    fn to_json_envelope(&self) -> String {
-        Envelope::new(ORDER_CONFIRMED_TYPE, self).to_json()
+    fn to_json_envelope(&self) -> serde_json::Result<String> {
+        Envelope::new(ORDER_CONFIRMED_TYPE, self)?.to_json()
     }
 }
 
@@ -142,11 +169,11 @@ impl SerializableMessage for OrderRejected {
         ORDER_REJECTED_TYPE
     }
 
-    fn to_json(&self) -> String {
-        serde_json::to_string(&self).unwrap()
+    fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&self)
     }
 
-    fn to_json_envelope(&self) -> String {
-        Envelope::new(ORDER_REJECTED_TYPE, self).to_json()
+    fn to_json_envelope(&self) -> serde_json::Result<String> {
+        Envelope::new(ORDER_REJECTED_TYPE, self)?.to_json()
     }
 }

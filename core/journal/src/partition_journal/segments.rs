@@ -21,15 +21,18 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::MAX_TOPIC_SEGMENT_SIZE;
-use server_common::iobuf::{Frozen, IOV_MAX};
+use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use server_common::{DISK_USAGE, DiskCharge, unreserved_bytes};
 
 use super::{
-    JournalState, PartitionPrepareJournal, SegmentReference, StoredPrepare, invalid, segment_path,
+    JournalState, PartitionPrepareJournal, SegmentReference, StoredPrepare, encode_record_into,
+    invalid, segment_path,
 };
 use crate::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use crate::write_back::WriteBackCursor;
 
 pub(super) const SEGMENT_STATE_FLAG: usize = 99;
 pub(super) const SEGMENT_STATE_OFFSET: usize = 128;
@@ -42,14 +45,23 @@ pub(super) const SEGMENT_AGE_BYTES: usize = 3 * size_of::<u64>();
 pub(super) const SEGMENTS_ABSENT: u8 = 0;
 pub(super) const SEGMENTS_BY_SIZE: u8 = 1;
 pub(super) const SEGMENTS_BY_SIZE_AND_AGE: u8 = 2;
+/// The two layouts whose segments hold placed batches: a batch header and a
+/// placement, with the messages in the object store. A build that only knows
+/// batches refuses both values, so it cannot open such a WAL and walk a
+/// placement as messages.
+pub(super) const PLACED_SEGMENTS_BY_SIZE: u8 = 3;
+pub(super) const PLACED_SEGMENTS_BY_SIZE_AND_AGE: u8 = 4;
 
 const SEGMENT_RECOVERY_EXTENSION: &str = "log.tmp";
 
 /// A whole-batch boundary. `next_offset` is the first offset after this prefix.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentPosition {
+    /// First message offset of the segment.
     pub start_offset: u64,
+    /// Bytes of the segment up to this boundary.
     pub length: u64,
+    /// First message offset after this boundary.
     pub next_offset: u64,
     /// Base timestamp of the segment's first batch. Kept only by a layout that
     /// rolls by age, zero otherwise, and meaningless while `length` is zero.
@@ -66,6 +78,9 @@ pub(super) struct SegmentCursor {
 /// committed segment size, which can advance beyond it within the durable tail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SegmentState {
+    /// Whether the segments hold placed batches. Fixed when segment storage
+    /// is enabled: a segment never mixes placed batches with whole ones.
+    pub placed: bool,
     pub max_size: u64,
     /// Microseconds a batch's base timestamp may run past the active segment's
     /// first one before that batch starts the next segment.
@@ -80,6 +95,17 @@ pub(super) struct SegmentState {
 pub(super) struct SegmentFile<F> {
     file: F,
     reserved_end: u64,
+    write_back: WriteBackCursor,
+}
+
+impl<F> SegmentFile<F> {
+    fn new(file: F, reserved_end: u64) -> Self {
+        Self {
+            file,
+            reserved_end,
+            write_back: WriteBackCursor::default(),
+        }
+    }
 }
 
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
@@ -98,8 +124,53 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_size: u64,
         max_age: Option<u64>,
     ) -> io::Result<()> {
+        self.enable_segment_storage_of(initial, max_size, max_age, false)
+            .await
+    }
+
+    /// [`Self::enable_segment_storage`] for a partition that places its
+    /// batches: every message prepare carries a batch header and a placement,
+    /// and that is what its segments hold.
+    ///
+    /// # Errors
+    /// As [`Self::enable_segment_storage`], and for a layout that already
+    /// holds whole batches.
+    pub async fn enable_placed_segment_storage(
+        &mut self,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+    ) -> io::Result<()> {
+        self.enable_segment_storage_of(initial, max_size, max_age, true)
+            .await
+    }
+
+    /// Whether the segments hold placed batches, `None` without segment
+    /// storage.
+    #[must_use]
+    pub fn segments_placed(&self) -> Option<bool> {
+        self.state.segment_storage.map(|segments| segments.placed)
+    }
+
+    /// [`Self::enable_segment_storage`] or
+    /// [`Self::enable_placed_segment_storage`], by what `placed` says the
+    /// segments hold.
+    ///
+    /// # Errors
+    /// As [`Self::enable_segment_storage`], and for a layout that already
+    /// holds the other kind of batch.
+    pub async fn enable_segment_storage_of(
+        &mut self,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+        placed: bool,
+    ) -> io::Result<()> {
         self.ensure_healthy()?;
         if let Some(segments) = self.state.segment_storage {
+            if segments.placed != placed {
+                return Err(invalid("segment bodies differ from the durable WAL layout"));
+            }
             if segments.max_size != max_size {
                 return Err(invalid("segment size differs from the durable WAL layout"));
             }
@@ -127,6 +198,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             position: initial,
         };
         let segments = SegmentState {
+            placed,
             max_size,
             max_age,
             next_generation: generation
@@ -170,6 +242,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
+    /// The segment boundary at the checkpoint, or `None` when the WAL does not
+    /// own segment storage.
     pub const fn segment_checkpoint(&self) -> Option<SegmentPosition> {
         match self.state.segment_storage {
             Some(segments) => Some(segments.checkpoint.position),
@@ -224,6 +298,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
+    /// Where the body of the prepare `header` names lives, when the WAL holds
+    /// that prepare durably (see [`Self::contains`]) and its body is in a segment.
     pub fn segment_reference(&self, header: &PrepareHeader) -> Option<SegmentReference> {
         if !self.contains(header) {
             return None;
@@ -249,7 +325,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ///
     /// # Errors
     /// Returns an error if the checkpoint contradicts the installed bytes or a barrier fails.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the checkpoint (op, checksum, prepare) and the installed segment layout \
+                  (boundary, size, age, placement) are independent inputs of one install"
+    )]
     pub async fn reset_with_segment_checkpoint(
         &mut self,
         op: u64,
@@ -258,10 +338,19 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
+        placed: bool,
     ) -> io::Result<()> {
         self.ensure_healthy()?;
         if !initial.valid() || !valid_segment_size(max_size) || !valid_segment_age(max_age) {
             return Err(invalid("invalid installed segment boundary"));
+        }
+        // What a partition's segments hold never changes, an install included.
+        if self
+            .state
+            .segment_storage
+            .is_some_and(|segments| segments.placed != placed)
+        {
+            return Err(invalid("segment bodies differ from the durable WAL layout"));
         }
         let initial = initial.aged_by(max_age);
         if let Some(prepare) = &prepare {
@@ -279,6 +368,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             position: initial,
         };
         let mut segments = SegmentState {
+            placed,
             max_size,
             max_age,
             next_generation: generation
@@ -321,68 +411,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let checkpoint_prepare = if let Some(prepare) = prepare {
             let header = self.validate_checkpoint_prepare(&prepare)?;
             let reference = if header.operation == Operation::SendMessages {
-                let batch = decode_batch(prepare.as_slice())?;
-                if initial.length >= batch.batch_length
-                    && batch_next_offset(prepare.as_slice())? == initial.next_offset
-                {
-                    let reference = SegmentReference {
-                        generation,
-                        start_offset: initial.start_offset,
-                        position: initial.length - batch.batch_length,
-                        length: batch.batch_length,
-                    };
-                    let file = &self
-                        .segment_files
-                        .get(&(generation, initial.start_offset))
-                        .ok_or_else(|| invalid("installed segment handle is absent"))?
-                        .file;
-                    if file
-                        .read(
-                            reference.position,
-                            prepare.len() - size_of::<PrepareHeader>(),
-                        )
-                        .await?
-                        != prepare.as_slice()[size_of::<PrepareHeader>()..]
-                    {
-                        return Err(invalid(
-                            "checkpoint prepare differs from installed segment bytes",
-                        ));
-                    }
-                    Some(reference)
-                } else if let Some(reference) = self
-                    .entries
-                    .get(&op)
-                    .filter(|entry| entry.checksum == header.checksum)
-                    .and_then(|entry| entry.reference)
-                {
-                    Some(reference)
-                } else {
-                    let retained = segments.allocate(SegmentPosition {
-                        start_offset: batch.base_offset,
-                        length: batch.batch_length,
-                        next_offset: batch_next_offset(prepare.as_slice())?,
-                        first_timestamp: 0,
-                    })?;
-                    let reference = SegmentReference {
-                        generation: retained.generation,
-                        start_offset: batch.base_offset,
-                        position: 0,
-                        length: batch.batch_length,
-                    };
-                    let mut file = self
-                        .storage
-                        .open(&reference.path(&self.directory), OpenMode::Create)
-                        .await?;
-                    let charge =
-                        DISK_USAGE.charge((prepare.len() - size_of::<PrepareHeader>()) as u64);
-                    file.write_frozen(0, prepare.slice(size_of::<PrepareHeader>()..))
-                        .await?;
-                    // Settled before the fsync, so a sample taken during it
-                    // does not count the bytes twice.
-                    drop(charge);
-                    file.sync().await?;
-                    Some(reference)
-                }
+                self.installed_checkpoint_reference(
+                    &mut segments,
+                    &prepare,
+                    &header,
+                    op,
+                    generation,
+                    initial,
+                )
+                .await?
             } else {
                 None
             };
@@ -399,6 +436,82 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.state.certified_log_view = None;
         self.rewrite(op, checksum.unwrap_or(0), Some(0), checkpoint_prepare)
             .await
+    }
+
+    /// Where the body of a message prepare installed as the checkpoint lives:
+    /// at the end of the installed segment, in the reference the WAL already
+    /// holds for it, or in a new retained segment file this writes and syncs.
+    async fn installed_checkpoint_reference(
+        &self,
+        segments: &mut SegmentState,
+        prepare: &Frozen<4096>,
+        header: &PrepareHeader,
+        op: u64,
+        generation: u64,
+        initial: SegmentPosition,
+    ) -> io::Result<Option<SegmentReference>> {
+        let batch = decode_batch(prepare.as_slice())?;
+        let body_length = body_length(prepare.as_slice());
+        if initial.length >= body_length
+            && batch_next_offset(prepare.as_slice())? == initial.next_offset
+        {
+            let reference = SegmentReference {
+                generation,
+                start_offset: initial.start_offset,
+                position: initial.length - body_length,
+                length: body_length,
+            };
+            let file = &self
+                .segment_files
+                .get(&(generation, initial.start_offset))
+                .ok_or_else(|| invalid("installed segment handle is absent"))?
+                .file;
+            if file
+                .read(
+                    reference.position,
+                    prepare.len() - size_of::<PrepareHeader>(),
+                )
+                .await?
+                != prepare.as_slice()[size_of::<PrepareHeader>()..]
+            {
+                return Err(invalid(
+                    "checkpoint prepare differs from installed segment bytes",
+                ));
+            }
+            Ok(Some(reference))
+        } else if let Some(reference) = self
+            .entries
+            .get(&op)
+            .filter(|entry| entry.checksum == header.checksum)
+            .and_then(|entry| entry.reference)
+        {
+            Ok(Some(reference))
+        } else {
+            let retained = segments.allocate(SegmentPosition {
+                start_offset: batch.base_offset,
+                length: body_length,
+                next_offset: batch_next_offset(prepare.as_slice())?,
+                first_timestamp: 0,
+            })?;
+            let reference = SegmentReference {
+                generation: retained.generation,
+                start_offset: batch.base_offset,
+                position: 0,
+                length: body_length,
+            };
+            let mut file = self
+                .storage
+                .open(&reference.path(&self.directory), OpenMode::Create)
+                .await?;
+            let charge = DISK_USAGE.charge((prepare.len() - size_of::<PrepareHeader>()) as u64);
+            file.write_frozen(0, prepare.slice(size_of::<PrepareHeader>()..))
+                .await?;
+            // Settled before the fsync, so a sample taken during it
+            // does not count the bytes twice.
+            drop(charge);
+            file.sync().await?;
+            Ok(Some(reference))
+        }
     }
 
     pub(super) async fn migrate_segment_prepares(&mut self) -> io::Result<()> {
@@ -429,7 +542,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     >= segments.tail.position.next_offset
             {
                 // Validate the complete migration before rewrite can modify files.
-                segments.reserve(&header, prepare.as_slice())?;
+                let _: (Option<SegmentReference>, Option<u64>) =
+                    segments.reserve(&header, prepare.as_slice())?;
                 convertible = true;
             }
         }
@@ -456,7 +570,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             buffers.push(prepares[index].slice(size_of::<PrepareHeader>()..));
             let mut end = first.position + first.length;
             while buffers.len() < IOV_MAX {
-                let Some(&(reference, index)) = bodies.peek() else {
+                let Some(&(reference, next_index)) = bodies.peek() else {
                     break;
                 };
                 if reference.generation != first.generation
@@ -466,8 +580,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     break;
                 }
                 end += reference.length;
-                buffers.push(prepares[index].slice(size_of::<PrepareHeader>()..));
-                bodies.next();
+                buffers.push(prepares[next_index].slice(size_of::<PrepareHeader>()..));
+                let _: Option<(SegmentReference, usize)> = bodies.next();
             }
             let (_charge, file) = self.charged_segment_writing_file(first, end).await?;
             file.write_frozen_vectored(first.position, buffers).await?;
@@ -523,6 +637,30 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok((charge, &mut segment.file))
     }
 
+    /// Returns whether a write-back started.
+    pub(super) fn start_segment_write_back(&mut self) -> bool {
+        let Some(tail) = self.state.segment_storage.map(|segments| segments.tail) else {
+            return false;
+        };
+        self.segment_files
+            .get_mut(&tail.key())
+            .is_some_and(|segment| {
+                segment
+                    .write_back
+                    .advance(&segment.file, tail.position.length)
+                    .is_some()
+            })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn segment_write_back(&self) -> u64 {
+        self.state.segment_storage.map_or(0, |segments| {
+            self.segment_files[&segments.tail.key()]
+                .write_back
+                .started_through()
+        })
+    }
+
     /// Barrier over every body and link this journal wrote, leaving the dirty
     /// flags alone. Split out of [`Self::sync_segment_files`] so that
     /// `PartitionPrepareJournal::sync` can overlap it with the WAL file's own
@@ -551,6 +689,57 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
+    /// Make the records an open kept past an intact frontier durable, then
+    /// publish them.
+    ///
+    /// The process that wrote them is gone, and a sync through a new handle is
+    /// no barrier for its writes. After a failed writeback the pages can stay
+    /// in the cache, clean and unwritten, and that sync succeeds over them. So
+    /// every kept record and body is written again, the bytes this open
+    /// verified at the positions it found them, and the sync covers writes of
+    /// its own. A crash on the way leaves every file as it was.
+    pub(super) async fn sync_kept_tail(&mut self, published_length: u64) -> io::Result<()> {
+        for index in 0..self.recovered_prepares.len() {
+            let prepare = &self.recovered_prepares[index];
+            let Some(entry) = self
+                .entries
+                .get(&prepare.header().op)
+                .copied()
+                .filter(|entry| entry.position >= published_length)
+            else {
+                continue;
+            };
+            let mut record = Owned::zeroed(entry.length);
+            encode_record_into(
+                prepare.as_slice(),
+                entry.reference,
+                self.state.generation,
+                record.as_mut_slice(),
+            )?;
+            if let Some(reference) = entry.reference {
+                let body = prepare.as_slice()[size_of::<PrepareHeader>()..].to_vec();
+                self.open_segment_file(
+                    reference.generation,
+                    reference.start_offset,
+                    reference.position + reference.length,
+                    None,
+                )
+                .await?;
+                self.segment_files
+                    .get_mut(&(reference.generation, reference.start_offset))
+                    .ok_or_else(|| invalid("kept segment handle is absent"))?
+                    .file
+                    .write(reference.position, body)
+                    .await?;
+                self.segment_files_dirty = true;
+                // The names of a segment the kept records rolled into.
+                self.segment_links_dirty = true;
+            }
+            self.file.write_aligned(entry.position, record).await?;
+        }
+        self.sync().await
+    }
+
     pub(super) fn retain_active_segment_file(&mut self) {
         // Buffered rotations must retain their original writers until publication.
         if let Some(segments) = self.state.segment_storage {
@@ -569,8 +758,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ) -> BTreeSet<PathBuf> {
         let mut paths = super::referenced_segments(entries, &self.directory);
         if let Some(segments) = segments {
-            paths.insert(segments.tail.path(&self.directory));
-            paths.insert(segments.checkpoint.path(&self.directory));
+            let _: bool = paths.insert(segments.tail.path(&self.directory));
+            let _: bool = paths.insert(segments.checkpoint.path(&self.directory));
         }
         paths
     }
@@ -581,11 +770,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .range(..=through_op)
             .rev()
             .find_map(|(&op, entry)| {
-                let reference = entry.reference?;
-                let next_offset = entry.next_offset?;
-                (op > self.state.checkpoint
-                    && next_offset >= segments.checkpoint.position.next_offset)
-                    .then_some(SegmentCursor {
+                if op <= self.state.checkpoint {
+                    return None;
+                }
+                if let (Some(reference), Some(next_offset)) = (entry.reference, entry.next_offset)
+                    && next_offset >= segments.checkpoint.position.next_offset
+                {
+                    return Some(SegmentCursor {
                         generation: reference.generation,
                         position: SegmentPosition {
                             start_offset: reference.start_offset,
@@ -593,7 +784,43 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                             next_offset,
                             first_timestamp: entry.segment_first_timestamp,
                         },
-                    })
+                    });
+                }
+                if entry.reference.is_none()
+                    && let Some(next_offset) = entry.next_offset
+                    && next_offset >= segments.checkpoint.position.next_offset
+                {
+                    let next_segment =
+                        self.entries
+                            .range(op.saturating_add(1)..)
+                            .find_map(|(_, next)| {
+                                next.reference
+                                    .filter(|reference| reference.start_offset == next_offset)
+                            });
+                    if let Some(reference) = next_segment {
+                        return Some(SegmentCursor {
+                            generation: reference.generation,
+                            position: SegmentPosition {
+                                start_offset: next_offset,
+                                length: 0,
+                                next_offset,
+                                first_timestamp: 0,
+                            },
+                        });
+                    }
+                    if segments.tail.position.start_offset == next_offset {
+                        return Some(SegmentCursor {
+                            generation: segments.tail.generation,
+                            position: SegmentPosition {
+                                start_offset: next_offset,
+                                length: 0,
+                                next_offset,
+                                first_timestamp: 0,
+                            },
+                        });
+                    }
+                }
+                None
             })
             .or(Some(segments.checkpoint))
     }
@@ -725,13 +952,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             let path = cursor.path(&self.directory);
             match self.storage.open(&path, OpenMode::ReadWrite).await {
                 Ok(file) => {
-                    self.segment_files.insert(
-                        key,
-                        SegmentFile {
-                            file,
-                            reserved_end: 0,
-                        },
-                    );
+                    let _: Option<SegmentFile<S::File>> =
+                        self.segment_files.insert(key, SegmentFile::new(file, 0));
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && cursor.position.length == 0 =>
@@ -750,6 +972,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("segment lost durably published bytes"));
         }
         segment.file.truncate(cursor.position.length).await?;
+        segment.write_back.truncate(cursor.position.length);
         // Truncating frees the reservation past the new length, reserved
         // blocks included, so what it covered no longer holds.
         if self.preallocate_segments {
@@ -782,8 +1005,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 Some(size) => file.preallocate(&retained, size).await,
                 None => 0,
             };
-            self.segment_files
-                .insert(key, SegmentFile { file, reserved_end });
+            let _: Option<SegmentFile<S::File>> = self
+                .segment_files
+                .insert(key, SegmentFile::new(file, reserved_end));
             return Ok(());
         }
         let parent = self.segment_directory()?.to_path_buf();
@@ -819,8 +1043,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         };
         self.segment_files_dirty = true;
         self.segment_links_dirty = true;
-        self.segment_files
-            .insert(key, SegmentFile { file, reserved_end });
+        let _: Option<SegmentFile<S::File>> = self
+            .segment_files
+            .insert(key, SegmentFile::new(file, reserved_end));
         // Establish the inode and links before buffered appends can be acknowledged.
         // A later shutdown barrier must not need a new directory descriptor.
         self.sync_segment_files().await?;
@@ -872,6 +1097,16 @@ impl SegmentCursor {
 }
 
 impl SegmentState {
+    /// The value of [`SEGMENT_STATE_FLAG`] that names this layout.
+    pub(super) const fn flag(&self) -> u8 {
+        match (self.placed, self.max_age.is_some()) {
+            (false, false) => SEGMENTS_BY_SIZE,
+            (false, true) => SEGMENTS_BY_SIZE_AND_AGE,
+            (true, false) => PLACED_SEGMENTS_BY_SIZE,
+            (true, true) => PLACED_SEGMENTS_BY_SIZE_AND_AGE,
+        }
+    }
+
     pub(super) fn valid(self) -> bool {
         valid_segment_size(self.max_size)
             && valid_segment_age(self.max_age)
@@ -953,10 +1188,20 @@ impl SegmentState {
         header: &PrepareHeader,
         prepare: &[u8],
     ) -> io::Result<(Option<SegmentReference>, Option<u64>)> {
+        if header.operation == Operation::RollSegment {
+            let next_offset = self.tail.position.next_offset;
+            self.reserve_roll_at(next_offset)?;
+            return Ok((None, Some(next_offset)));
+        }
         if header.operation != Operation::SendMessages {
             return Ok((None, None));
         }
         let batch = decode_batch(prepare)?;
+        if is_placed(prepare) != self.placed {
+            return Err(invalid(
+                "message prepare does not match what the segments hold",
+            ));
+        }
         if batch.base_offset != self.tail.position.next_offset {
             return Err(invalid(
                 "message offsets do not extend the physical segment tail",
@@ -977,7 +1222,7 @@ impl SegmentState {
             generation: self.tail.generation,
             start_offset: self.tail.position.start_offset,
             position: self.tail.position.length,
-            length: batch.batch_length,
+            length: body_length(prepare),
         };
         self.tail.position.length = reference
             .position
@@ -985,6 +1230,76 @@ impl SegmentState {
             .ok_or_else(|| invalid("segment position exhausted"))?;
         self.tail.position.next_offset = batch_next_offset(prepare)?;
         Ok((Some(reference), Some(self.tail.position.next_offset)))
+    }
+
+    /// Replay a committed roll at the boundary it recorded the first time.
+    ///
+    /// Recovery and WAL rewrites start from an older segment cursor, then walk
+    /// the retained prepares again. A roll that was already applied before the
+    /// rewrite may therefore be encountered while the cursor is further ahead.
+    /// Treat that exact segment start as an idempotent replay, and reject any
+    /// other rewind rather than allocating a second segment for the same roll.
+    pub(super) fn reserve_roll_at(&mut self, next_offset: u64) -> io::Result<()> {
+        if next_offset < self.tail.position.next_offset {
+            if self.tail.position.start_offset == next_offset {
+                return Ok(());
+            }
+            return Err(invalid("segment roll rewinds the physical tail"));
+        }
+        if next_offset != self.tail.position.next_offset {
+            return Err(invalid("segment roll does not extend the physical tail"));
+        }
+        if self.tail.position.length > 0 {
+            self.tail = self.allocate(SegmentPosition {
+                start_offset: next_offset,
+                length: 0,
+                next_offset,
+                first_timestamp: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the logical tail from a prepare whose body already lives in a
+    /// segment file. Rewritten WAL records carry only the prepare header, so
+    /// they cannot go through [`Self::reserve`], which decodes an inline batch.
+    pub(super) fn replay_reference(
+        &mut self,
+        reference: SegmentReference,
+        next_offset: u64,
+        first_timestamp: u64,
+    ) -> io::Result<()> {
+        let expected_position = reference.position;
+        if reference.start_offset == self.tail.position.start_offset {
+            if expected_position != self.tail.position.length {
+                return Err(invalid(
+                    "segment reference does not extend the physical tail",
+                ));
+            }
+        } else {
+            if reference.start_offset != self.tail.position.next_offset || reference.position != 0 {
+                return Err(invalid("segment reference skips the physical tail"));
+            }
+            self.tail = SegmentCursor {
+                generation: reference.generation,
+                position: SegmentPosition {
+                    start_offset: reference.start_offset,
+                    length: 0,
+                    next_offset: reference.start_offset,
+                    first_timestamp,
+                },
+            };
+        }
+        self.tail.generation = reference.generation;
+        self.tail.position.length = reference
+            .position
+            .checked_add(reference.length)
+            .ok_or_else(|| invalid("segment position exhausted"))?;
+        self.tail.position.next_offset = next_offset;
+        if self.tail.position.length == reference.length {
+            self.tail.position.first_timestamp = first_timestamp;
+        }
+        Ok(())
     }
 
     pub(super) fn reset_position(&mut self, position: SegmentPosition) -> io::Result<()> {
@@ -1048,8 +1363,8 @@ impl SegmentState {
     }
 
     /// Decode a layout, with `age` holding the age roll's state when the
-    /// layout rolls by age.
-    pub(super) fn decode(bytes: &[u8], age: Option<&[u8]>) -> io::Result<Self> {
+    /// layout rolls by age, and `placed` saying what its segments hold.
+    pub(super) fn decode(bytes: &[u8], age: Option<&[u8]>, placed: bool) -> io::Result<Self> {
         let mut values = [0; SEGMENT_STATE_BYTES / size_of::<u64>()];
         for (value, field) in values
             .iter_mut()
@@ -1069,18 +1384,19 @@ impl SegmentState {
             checkpoint_length,
             checkpoint_next,
         ] = values;
-        let (max_age, tail_first, checkpoint_first) = age.map_or((None, 0, 0), |bytes| {
-            let mut values = [0; SEGMENT_AGE_BYTES / size_of::<u64>()];
-            for (value, field) in values
+        let (max_age, tail_first, checkpoint_first) = age.map_or((None, 0, 0), |age_bytes| {
+            let mut age_values = [0; SEGMENT_AGE_BYTES / size_of::<u64>()];
+            for (value, field) in age_values
                 .iter_mut()
-                .zip(bytes.as_chunks::<{ size_of::<u64>() }>().0)
+                .zip(age_bytes.as_chunks::<{ size_of::<u64>() }>().0)
             {
                 *value = u64::from_le_bytes(*field);
             }
-            let [max_age, tail_first, checkpoint_first] = values;
+            let [max_age, tail_first, checkpoint_first] = age_values;
             (Some(max_age), tail_first, checkpoint_first)
         });
         let state = Self {
+            placed,
             max_size,
             max_age,
             next_generation,
@@ -1130,10 +1446,20 @@ pub(super) fn batch_next_offset(prepare: &[u8]) -> io::Result<u64> {
         .ok_or_else(|| invalid("message offset exhausted"))
 }
 
+/// The batch header of a message prepare, which carries either the whole
+/// batch or a placed one.
 pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
     let body = prepare
         .get(size_of::<PrepareHeader>()..)
         .ok_or_else(|| invalid("short message prepare"))?;
+    if placement::is_placed(body) {
+        let placed =
+            PlacedBatch::decode(body).map_err(|_| invalid("invalid placed segment batch"))?;
+        if body.len() != PLACED_BATCH_SIZE || placed.header.message_count == 0 {
+            return Err(invalid("invalid placed segment batch bounds"));
+        }
+        return Ok(placed.header);
+    }
     let batch = BatchHeader::decode(body).map_err(|_| invalid("invalid segment batch header"))?;
     if batch.batch_length != body.len() as u64 || batch.message_count == 0 {
         return Err(invalid("invalid segment batch bounds"));
@@ -1141,8 +1467,25 @@ pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
     Ok(batch)
 }
 
+/// Whether a message prepare carries a placed batch.
+pub(super) fn is_placed(prepare: &[u8]) -> bool {
+    prepare
+        .get(size_of::<PrepareHeader>()..)
+        .is_some_and(placement::is_placed)
+}
+
+/// Bytes of a message prepare that go into its segment: the whole batch, or
+/// the placed one. Less than the batch's own length for a placed batch.
+const fn body_length(prepare: &[u8]) -> u64 {
+    prepare.len().saturating_sub(size_of::<PrepareHeader>()) as u64
+}
+
 // Off Linux `preallocate_file` reserves nothing, so there is nothing to check.
 #[cfg(all(test, target_os = "linux"))]
+#[expect(
+    clippy::unwrap_used,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::durable_storage::DiskStorage;

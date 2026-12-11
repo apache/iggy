@@ -303,5 +303,98 @@ async fn given_failing_superblock_when_persist_gate_runs_should_withhold_and_bac
             partition.consensus().needs_superblock_persist(),
             "{case}: the view stays undurable until a write lands"
         );
+        assert!(
+            partition.view_persist_pending(),
+            "{case}: the view waits for the retry of its write"
+        );
     }
+}
+
+#[compio::test]
+async fn given_an_undurable_view_when_its_superblock_write_passes_the_lane_should_wait_until_it_lands()
+ {
+    let mut partition = partition_at_view(1, 1);
+    partition.set_superblock(Rc::new(RecordingSuperblock::default()), None);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    assert!(partition.consensus().needs_superblock_persist());
+    assert!(
+        !partition.view_persist_pending(),
+        "a view that no write was asked for does not wait for local I/O"
+    );
+
+    assert!(!partition.persist_superblock_if_needed().await);
+    assert!(partition.view_persist_pending(), "the write is queued");
+    let config = repair_config();
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("view persistence must be ready");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    assert!(partition.view_persist_pending(), "the write runs");
+
+    let result = captured.job.execute().await;
+    partition.accept_io(captured.identity, result).unwrap();
+    captured.gate.unwrap().release();
+    assert!(!partition.view_persist_pending(), "the write landed");
+    assert!(partition.persist_superblock_if_needed().await);
+}
+
+#[compio::test]
+async fn given_a_source_superblock_write_when_entering_a_late_view_should_persist_the_target_epoch()
+{
+    let mut group = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        3,
+        IggyNamespace::new(1, 1, 0).inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+    );
+    group.set_view(8);
+    group.set_log_view(8);
+    group.init_as_backup();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        group,
+        IggyByteSize::from(1024 * 1024),
+    );
+    let store = Rc::new(RecordingSuperblock::default());
+    partition.set_superblock(Rc::clone(&store), None);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    assert!(!partition.persist_superblock_if_needed().await);
+    let config = repair_config();
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("expected source superblock write");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    let target = consensus::GroupConfiguration::new(
+        1.into(),
+        consensus::ReplicaSet::new(&[0, 1, 3]).unwrap(),
+        &[1_u128.into(), 2_u128.into(), 4_u128.into()],
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(target, 5)
+        .unwrap();
+    let result = captured.job.execute().await;
+    partition.accept_io(captured.identity, result).unwrap();
+    captured.gate.unwrap().release();
+    assert!(partition.consensus().needs_superblock_persist());
+    assert!(!partition.persist_superblock_if_needed().await);
+    let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("expected target superblock write");
+    };
+    execute_partition_io_plan(&mut partition, &config, plan).await;
+    assert!(partition.persist_superblock_if_needed().await);
+    let writes = store.writes.borrow();
+    assert_eq!(writes.len(), 2);
+    let written = consensus::VsrState::try_from(writes[1].as_slice()).unwrap();
+    assert_eq!(written.configuration.unwrap().configuration, target);
+    assert_eq!((written.view, written.log_view), (8, 5));
 }

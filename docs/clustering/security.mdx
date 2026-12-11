@@ -1,0 +1,87 @@
+---
+title: Cluster Security
+description: Replica authentication, shared-secret rotation, and TLS for replica traffic
+---
+
+Replica-to-replica security has two layers, both in the `[cluster]` configuration: a pre-shared-key handshake that authenticates peers (`[cluster.auth]`) and optional TLS that encrypts the replica connection (`[cluster.tls]`).
+
+## Replica authentication
+
+Replica authentication uses a cluster-wide pre-shared key (PSK) and a BLAKE3 keyed-MAC handshake. With `cluster.auth.enabled = true`, every replica peer must complete the authenticated handshake or be rejected:
+
+```toml
+[cluster.auth]
+enabled = true
+shared_secret = ""
+```
+
+- The secret must be **at least 32 bytes** of CSPRNG output and **byte-identical on every node**.
+- Prefer the `IGGY_CLUSTER_AUTH_SHARED_SECRET` environment variable over storing the secret in TOML. The value is masked in logs and never written into the runtime configuration snapshot.
+- Authentication is **off by default**, which leaves replica traffic unauthenticated. Enabling it is a **coordinated-restart change**: flip every node in one restart.
+- The 32-byte minimum is enforced whenever the cluster is enabled, even with `auth.enabled = false`: a configured non-empty secret shorter than 32 bytes fails boot.
+
+### Joining nodes
+
+A node outside the roster joins over the replica port with the authenticated handshake, so joining requires `cluster.auth.enabled = true` on the joiner and on the seed. A joiner without it refuses to boot, and a seed without it refuses the join.
+
+With the default PSK handshake, an admitted node holds the cluster shared secret and the cluster trusts it like any other member. The admission secret only decides which disk takes the reserved slot. Admit only a host you would run a voter on.
+
+To bind voter IDs to individual certificates, enable CA-backed replica TLS and configure `cluster.tls.voter_certificate_sha256` on every voter and learner. It is empty by default. Give each node a separate leaf certificate and private key, valid for TLS client and server authentication. List the 64 hexadecimal digits of each voter certificate's SHA-256 fingerprint at its replica ID, with an empty string for each unused slot. Both sides of every replica link then present `cert_file`. The dialer checks the acceptor's certificate against the replica ID it dialed, and the acceptor checks the dialer's against the replica ID the dialer announces. A voter ID needs the certificate pinned for it, and any other ID needs a certificate pinned for no voter. Coordinate configuration and certificate changes across the cluster.
+
+With voter pins enabled, the seed records the authenticated leaf certificate digest when it binds an admitted disk. After promotion, peers use that digest on each connection. A new disk using a released slot receives its own admission and certificate binding.
+
+The joiner sends its admission secret only after the seed's MAC verified, so a listener without the cluster secret learns nothing. The cluster stores only a verifier of the admission secret. Without `[cluster.tls]` the admission secret crosses the network in clear text. It is bound to one disk once the admission commits. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster).
+
+The joiner stops only on a refusal that the seed's MAC covers. A handshake reject carries no MAC, so a forged reject or an altered challenge costs one attempt at one seed and the joiner asks the next. A joiner with a wrong `shared_secret` therefore keeps retrying and logs each failed seed. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for what to check.
+
+The admission identifies a logical disk using its persisted storage incarnation. A complete copy of the data directory preserves that identity. Keep each admitted data directory under exclusive ownership and fence the old process before moving or restoring its disk.
+
+## Rotating the shared secret
+
+`previous_shared_secret` enables a rolling key rotation without an authentication outage. The retiring key is accepted *for verification only*. Every MAC a node produces uses `shared_secret`. Rotate in three rolls, restarting every node after each step:
+
+1. `shared_secret = old`, `previous_shared_secret = new` on every node
+2. `shared_secret = new`, `previous_shared_secret = old` on every node
+3. `shared_secret = new` alone, closing the window
+
+Leave `previous_shared_secret` **empty outside a rotation**. It has the same 32-byte floor and the same environment-variable preference as the primary key (`IGGY_CLUSTER_AUTH_PREVIOUS_SHARED_SECRET`), and it must differ from `shared_secret`. An identical value is refused at boot because the rotation would be a no-op.
+
+## Replica TLS
+
+`[cluster.tls]` wraps every replica connection on the `tcp_replica` port in TLS 1.3 (ALPN `iggy-replica`) before the replica handshake runs:
+
+```toml
+[cluster.auth]
+enabled = true
+
+[cluster.tls]
+enabled = true
+self_signed = false
+cert_file = "/etc/iggy/tls/node.crt"
+key_file = "/etc/iggy/tls/node.key"
+ca_file = "/etc/iggy/tls/ca.crt"
+```
+
+TLS requires `cluster.auth.enabled = true`, and the server **refuses to start** otherwise. The reason: without `voter_certificate_sha256` the dialer presents no certificate, so replica TLS authenticates the acceptor only. With it, both sides present and check certificates. The PSK handshake authenticates the peer either way. TLS supplies confidentiality. Without the PSK requirement, any TLS-capable host could register as a replica.
+
+Enabling TLS is also a coordinated-restart change: a TLS dialer can't talk to a plaintext acceptor or vice versa.
+
+Two certificate modes exist:
+
+- **CA mode** (`self_signed = false`, the default): `cert_file`, `key_file`, and `ca_file` are all required. Each node presents `cert_file` as the acceptor, and dialers verify it against the `ca_file` trust anchors. With `voter_certificate_sha256` set, each node also presents `cert_file` as the dialer, and the acceptor verifies it against `ca_file`. The dialer verifies each peer against the `ip` string from that peer's `cluster.nodes` entry, so certificates need matching IP SANs.
+- **Self-signed mode** (`self_signed = true`): the node auto-generates a certificate at boot and the dialer accepts ANY peer certificate. This gives you encrypted replica traffic without certificate management, but **no acceptor authentication at all**: peer authenticity rests entirely on the PSK handshake. Use CA mode when the replica network is not trusted.
+
+## HTTP tokens across the cluster
+
+Follower nodes forward control-plane HTTP requests (stream, topic, user, and similar metadata operations) to the current metadata primary, so **any node can answer any control-plane request**. This requires JWT key material that every node can verify, from either of two sources:
+
+- explicitly configured `http.jwt` signing secrets, identical on every node, or
+- the cluster PSK: when HTTP is enabled, cluster auth is enabled, and no `http.jwt` secrets are configured, the signing key is derived from `shared_secret`.
+
+Either way, matching JWT key material lets a bearer token minted on one node verify on another. If JWT keys are derived from the PSK, rotating the PSK also changes the JWT key: `previous_shared_secret` applies only to replica authentication. Use independently configured, shared JWT keys when HTTP tokens must remain valid across PSK rotation.
+
+Forwarded requests dial the primary at its roster `ip` and `ports.http`. The follower verifies the caller's bearer locally before forwarding, and the primary re-authenticates the request through its normal stack.
+
+Partition requests use the current partition route and can be forwarded in one hop to its primary. The contacted node signs the route and request with a relay proof. The destination rejects invalid or stale proofs and authenticates the caller separately. Proofs live for ten seconds, so synchronize node clocks. An uncertain result is returned without treating it as proof that a fresh replay is safe. `ack=none` confirms dispatch only.
+
+When HTTP TLS is enabled, forwarding uses HTTPS and pins the destination certificate to the forwarding node's own HTTP leaf certificate. All nodes therefore need the same HTTP certificate for forwarding. Distinct per-node HTTP certificates fail verification. Replica TLS is configured separately and does not encrypt the HTTP forwarding hop.

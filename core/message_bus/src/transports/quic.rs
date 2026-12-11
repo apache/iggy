@@ -95,12 +95,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
 
-/// QUIC application close codes. Sized so the table fits a single cache
-/// line.
-pub const QUIC_HANDSHAKE_FAILED: u32 = 0x1001;
-pub const QUIC_AUTH_FAILED: u32 = 0x1002;
-pub const QUIC_SHUTDOWN: u32 = 0x1003;
-pub const QUIC_PROTOCOL_VIOLATION: u32 = 0x1004;
+// QUIC application close codes. 0x1001 (handshake failed) and 0x1002
+// (authentication failed) are reserved: no path sends them yet, and a new
+// code must not reuse them.
+/// QUIC application close code of a bus shutdown.
+pub(crate) const QUIC_SHUTDOWN: u32 = 0x1003;
+/// QUIC application close code of a peer that broke the stream protocol.
+pub(crate) const QUIC_PROTOCOL_VIOLATION: u32 = 0x1004;
 
 /// Default wall-clock bound on `accept_handshake`. Mirrors
 /// [`crate::MessageBusConfig::handshake_grace`]; consumed by the
@@ -135,9 +136,14 @@ const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 /// duration in milliseconds and rejects anything above `VarInt::MAX`
 /// (`2^62 - 1`). `QuicConfig::validate` rejects those values at boot.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "`QuicConfig::validate` refuses an idle timeout above the quinn limit at boot"
+)]
 pub fn transport_config_from(tuning: &QuicTuning) -> compio_quic::TransportConfig {
     let mut cfg = compio_quic::TransportConfig::default();
-    cfg.max_concurrent_bidi_streams(VarInt::from_u32(tuning.max_concurrent_bidi_streams))
+    let _: &mut compio_quic::TransportConfig = cfg
+        .max_concurrent_bidi_streams(VarInt::from_u32(tuning.max_concurrent_bidi_streams))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .stream_receive_window(VarInt::from_u32(tuning.stream_receive_window))
         .receive_window(VarInt::from_u32(tuning.receive_window))
@@ -148,10 +154,11 @@ pub fn transport_config_from(tuning: &QuicTuning) -> compio_quic::TransportConfi
     if !tuning.max_idle_timeout.is_zero() {
         let idle = IdleTimeout::try_from(tuning.max_idle_timeout)
             .expect("quic.max_idle_timeout fits in quinn IdleTimeout (validated by schema)");
-        cfg.max_idle_timeout(Some(idle));
+        let _: &mut compio_quic::TransportConfig = cfg.max_idle_timeout(Some(idle));
     }
     if !tuning.keep_alive_interval.is_zero() {
-        cfg.keep_alive_interval(Some(tuning.keep_alive_interval));
+        let _: &mut compio_quic::TransportConfig =
+            cfg.keep_alive_interval(Some(tuning.keep_alive_interval));
     }
     cfg
 }
@@ -201,7 +208,6 @@ impl QuicTransportListener {
     ///
     /// Returns [`io::ErrorKind::ConnectionAborted`] when the underlying
     /// endpoint has been closed.
-    #[allow(clippy::future_not_send)]
     pub async fn next_incoming(&self) -> io::Result<Incoming> {
         self.endpoint
             .wait_incoming()
@@ -213,7 +219,6 @@ impl QuicTransportListener {
 impl TransportListener for QuicTransportListener {
     type Conn = QuicTransportConn;
 
-    #[allow(clippy::future_not_send)]
     async fn accept(&self) -> io::Result<(Self::Conn, SocketAddr)> {
         loop {
             let incoming = self.next_incoming().await?;
@@ -238,7 +243,6 @@ impl TransportListener for QuicTransportListener {
 /// [`QuicTransportConn::run`]). Returns [`None`] for any peer-induced
 /// failure (`incoming.accept` rejection, handshake error,
 /// handshake-grace exceeded); each non-success path logs.
-#[allow(clippy::future_not_send)]
 pub async fn accept_handshake(
     incoming: Incoming,
     handshake_grace: Duration,
@@ -255,7 +259,6 @@ pub async fn accept_handshake(
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn accept_handshake_inner(incoming: Incoming) -> Option<(QuicTransportConn, SocketAddr)> {
     let connecting = match incoming.accept() {
         Ok(c) => c,
@@ -395,7 +398,7 @@ impl ReplyRouter {
         while let Some(frame) = self.unclaimed.pop_front() {
             if matches!(reply_route(&frame), ReplyRoute::Keyed(id) if id == request_id) {
                 // `reply` is alive, so the send cannot fail.
-                let _ = waiter.send(frame);
+                let _: Option<()> = waiter.send(frame).ok();
                 return reply;
             }
         }
@@ -418,11 +421,11 @@ impl ReplyRouter {
                 None
             }
         };
-        if let Some(frame) = unclaimed {
+        if let Some(unclaimed_frame) = unclaimed {
             if self.unclaimed.len() == self.unclaimed_max {
-                self.unclaimed.pop_front();
+                let _: Option<_> = self.unclaimed.pop_front();
             }
-            self.unclaimed.push_back(frame);
+            self.unclaimed.push_back(unclaimed_frame);
         }
     }
 
@@ -431,7 +434,7 @@ impl ReplyRouter {
         if let Some(waiters) = self.waiters.get_mut(&request_id) {
             waiters.retain(|waiter| !waiter.is_canceled());
             if waiters.is_empty() {
-                self.waiters.remove(&request_id);
+                let _: Option<_> = self.waiters.remove(&request_id);
             }
         }
     }
@@ -451,14 +454,15 @@ impl ReplyRouter {
             }
         };
         if waiters.is_empty() {
-            self.waiters.remove(&request_id);
+            let _: Option<_> = self.waiters.remove(&request_id);
         }
         unclaimed
     }
 
     fn broadcast(&mut self, frame: &BusMessage) {
         for waiter in self.waiters.drain().flat_map(|(_, waiters)| waiters) {
-            let _ = waiter.send(frame.clone());
+            // A waiter whose stream already ended has dropped its receiver.
+            let _: Option<()> = waiter.send(frame.clone()).ok();
         }
     }
 }
@@ -476,7 +480,6 @@ struct StreamContext<'a> {
 impl StreamContext<'_> {
     /// Serve one request stream. Breaks when the inbound queue is gone,
     /// because the connection then has no dispatch.
-    #[allow(clippy::future_not_send)]
     async fn serve(&self, mut send: SendStream, mut recv: RecvStream) -> ControlFlow<()> {
         let Self {
             in_tx,
@@ -550,11 +553,11 @@ impl StreamContext<'_> {
         let Some(mut frame) = replied else {
             drop(reply);
             router.borrow_mut().release(request_id);
-            if let Some(header) = cancellation {
+            if let Some(cancellation_header) = cancellation {
                 let mut cancel = server_common::Message::<RequestHeader>::new(HEADER_SIZE);
                 cancel
                     .as_mut_slice()
-                    .copy_from_slice(bytemuck::bytes_of(&header));
+                    .copy_from_slice(bytemuck::bytes_of(&cancellation_header));
                 // Both frames enter the same connection drain in order, including
                 // a stream stopped before its original request reaches dispatch.
                 if in_tx.send(cancel.into_generic()).await.is_err() {
@@ -585,7 +588,7 @@ impl StreamContext<'_> {
         }
         // Keep the reply alive through graceful shutdown until the peer has
         // acknowledged it. Closing the connection after FIN alone can discard it.
-        let _ = send.stopped().await;
+        let _: Option<_> = send.stopped().await.ok();
         ControlFlow::Continue(())
     }
 }
@@ -634,7 +637,6 @@ impl QuicTransportConn {
 }
 
 impl TransportConn for QuicTransportConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let Self {
             connection,
@@ -749,11 +751,19 @@ pub fn server_config_with_cert(
     let crypto = QuicServerConfig::try_from(rustls_cfg)
         .map_err(|e| rustls::Error::General(format!("QUIC crypto: {e}")))?;
     let mut server_cfg = compio_quic::ServerConfig::with_crypto(Arc::new(crypto));
-    server_cfg.transport_config(Arc::new(transport_config_from(tuning)));
+    let _: &mut compio_quic::ServerConfig =
+        server_cfg.transport_config(Arc::new(transport_config_from(tuning)));
     Ok(server_cfg)
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
@@ -763,7 +773,7 @@ mod tests {
     use compio_quic::ClientBuilder;
     use iggy_binary_protocol::requests::messages::{
         FetchMessagesTarget, MAX_DEFERRED_POLL_TIMEOUT_US, MAX_DEFERRED_POLL_WAIT_US,
-        MIN_DEFERRED_POLL_MAX_BYTES, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
+        MIN_DEFERRED_POLL_MAX_BYTES, MIN_DEFERRED_POLL_REPLY_MARGIN_US, PollMessagesRequest,
     };
     use iggy_binary_protocol::{
         Command, GenericHeader, HEADER_SIZE, Operation, SIZE_FIELD_OFFSET, WireConsumer,
@@ -810,7 +820,7 @@ mod tests {
     }
 
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
         Message::<GenericHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut GenericHeader| {
                 h.command = command;
@@ -827,7 +837,6 @@ mod tests {
         (cert_der, key_der)
     }
 
-    #[allow(clippy::future_not_send)]
     async fn server_endpoint(
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
@@ -839,7 +848,6 @@ mod tests {
             .expect("bind")
     }
 
-    #[allow(clippy::future_not_send)]
     async fn client_endpoint(server_cert: CertificateDer<'static>) -> Endpoint {
         let builder = ClientBuilder::new_with_empty_roots()
             .with_custom_certificate(server_cert)
@@ -850,7 +858,6 @@ mod tests {
 
     /// Spawn `conn.run(ctx)` with fresh channels; return the test-side
     /// handles.
-    #[allow(clippy::future_not_send)]
     fn drive(
         conn: QuicTransportConn,
     ) -> (
@@ -886,7 +893,6 @@ mod tests {
     /// A served connection whose client can open `max_concurrent_bidi_streams`
     /// streams at once, the client side of it, and the two endpoints, which
     /// must outlive both.
-    #[allow(clippy::future_not_send)]
     async fn connect(
         max_concurrent_bidi_streams: u32,
     ) -> (
@@ -894,9 +900,20 @@ mod tests {
         Connection,
         (QuicTransportListener, Endpoint),
     ) {
+        connect_tuned(&tuning(max_concurrent_bidi_streams)).await
+    }
+
+    /// [`connect`] to a server that runs `tuning`.
+    async fn connect_tuned(
+        tuning: &QuicTuning,
+    ) -> (
+        QuicTransportConn,
+        Connection,
+        (QuicTransportListener, Endpoint),
+    ) {
         install_crypto_provider();
         let (cert, key) = self_signed();
-        let server = server_endpoint(cert.clone(), key, &tuning(max_concurrent_bidi_streams)).await;
+        let server = server_endpoint(cert.clone(), key, tuning).await;
         let server_addr = server.local_addr().unwrap();
         let listener = QuicTransportListener::new(server);
         let client = client_endpoint(cert).await;
@@ -912,7 +929,7 @@ mod tests {
         )
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn request(request_id: u64) -> Frozen<MESSAGE_ALIGN> {
         Message::<RequestHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut RequestHeader| {
@@ -969,7 +986,7 @@ mod tests {
     }
 
     /// A reply to `request_id`. `commit` tells two replies to one id apart.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn reply_message(request_id: u64, commit: u64) -> Message<GenericHeader> {
         Message::<ReplyHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut ReplyHeader| {
@@ -991,12 +1008,10 @@ mod tests {
 
     /// Open a stream and send one request on it. The returned half reads the
     /// answer.
-    #[allow(clippy::future_not_send)]
     async fn send_request(client: &Connection, request_id: u64) -> RecvStream {
         send_frame(client, request(request_id)).await
     }
 
-    #[allow(clippy::future_not_send)]
     async fn send_frame(client: &Connection, frame: Frozen<MESSAGE_ALIGN>) -> RecvStream {
         let (mut send, recv) = client.open_bi_wait().await.expect("open_bi");
         let BufResult(result, _) = send.write_all(frame).await;
@@ -1005,7 +1020,6 @@ mod tests {
         recv
     }
 
-    #[allow(clippy::future_not_send)]
     async fn read_answer(recv: &mut RecvStream) -> Message<GenericHeader> {
         compio::time::timeout(
             TEST_WAIT,
@@ -1017,7 +1031,6 @@ mod tests {
     }
 
     /// The request id of the next frame the server forwards.
-    #[allow(clippy::future_not_send)]
     async fn forwarded(inbound: &async_channel::Receiver<Message<GenericHeader>>) -> u64 {
         let frame = compio::time::timeout(TEST_WAIT, inbound.recv())
             .await
@@ -1038,7 +1051,6 @@ mod tests {
     /// `finish()`-es the bidi. Verifies inbound ordering matches what the
     /// client sent.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn loopback_round_trip_three_frames() {
         install_crypto_provider();
         let (cert, key) = self_signed();
@@ -1101,7 +1113,6 @@ mod tests {
     /// inbound frame surfaces within a small grace, then triggers
     /// shutdown.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn read_message_reports_oversize_via_run() {
         install_crypto_provider();
         let (cert, key) = self_signed();
@@ -1154,7 +1165,6 @@ mod tests {
     /// Streams of one connection run at once, and each reply reaches the
     /// stream that sent its request id.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_two_streams_when_the_second_reply_is_ready_first_should_answer_it_first() {
         let (conn, client, _endpoints) = connect(TWO_STREAMS).await;
         let (outbound, inbound, shutdown, server) = drive(conn);
@@ -1184,7 +1194,6 @@ mod tests {
     /// An eviction ends every request of the connection, so it reaches
     /// every waiting stream.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_two_pending_streams_when_an_eviction_arrives_should_deliver_it_to_both() {
         let (conn, client, _endpoints) = connect(TWO_STREAMS).await;
         let (outbound, inbound, shutdown, server) = drive(conn);
@@ -1211,7 +1220,6 @@ mod tests {
     /// A stream that its client stops gives back its stream credit, so the
     /// next stream does not wait for a reply that never comes.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_a_stopped_stream_when_its_reply_never_comes_should_still_serve_the_next_stream()
     {
         let (conn, client, _endpoints) = connect(ONE_STREAM).await;
@@ -1241,7 +1249,6 @@ mod tests {
     /// keeps the stream of the request open for the one reply that tells
     /// whether the request stored anything.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_a_cancellation_on_its_own_stream_when_the_request_replies_should_answer_only_the_request_stream()
      {
         let (conn, client, _endpoints) = connect(TWO_STREAMS).await;
@@ -1286,7 +1293,6 @@ mod tests {
     /// The backstop resets the one stream that has no reply, and the
     /// connection serves the next stream.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_a_stream_without_a_reply_when_the_backstop_passes_should_reset_only_that_stream()
     {
         let (mut conn, client, _endpoints) = connect(ONE_STREAM).await;
@@ -1318,7 +1324,6 @@ mod tests {
     /// A fetch keeps its stream past the backstop up to its own request
     /// timeout, so a long wait gets its reply instead of a reset and a cancel.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_a_fetch_within_its_request_timeout_when_the_backstop_passes_should_keep_its_stream()
      {
         let (mut conn, client, _endpoints) = connect(ONE_STREAM).await;
@@ -1539,6 +1544,71 @@ mod tests {
     }
 
     #[test]
+    fn given_a_deferred_poll_body_when_its_deferred_timeout_is_read_should_give_its_request_timeout()
+     {
+        let max_bytes = u32::try_from(MIN_DEFERRED_POLL_MAX_BYTES).expect("a u32 byte limit");
+        let poll = DeferredPollMessagesRequest {
+            poll: PollMessagesRequest {
+                consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(1),
+                partition_id: Some(1),
+                strategy: WirePollingStrategy::next(),
+                count: 1,
+                auto_commit: false,
+            },
+            wait_us: NO_WAIT_US,
+            min_count: 1,
+            max_bytes,
+            request_timeout_us: FETCH_REQUEST_TIMEOUT_US,
+        };
+        assert_eq!(
+            deferred_timeout(POLL_MESSAGES_DEFERRED_CODE, &poll.to_bytes()),
+            Some(Duration::from_micros(FETCH_REQUEST_TIMEOUT_US))
+        );
+    }
+
+    #[test]
+    fn given_streams_that_ended_without_a_reply_when_released_should_forget_only_their_waiters() {
+        let mut router = ReplyRouter::new(UNCLAIMED_MAX);
+        drop(router.register(FIRST_REQUEST));
+        router.release(FIRST_REQUEST);
+        assert!(
+            !router.waiters.contains_key(&FIRST_REQUEST),
+            "a request whose streams all ended keeps no waiter"
+        );
+
+        let mut live = router.register(SECOND_REQUEST);
+        drop(router.register(SECOND_REQUEST));
+        router.release(SECOND_REQUEST);
+        assert_eq!(
+            router.waiters.get(&SECOND_REQUEST).map(VecDeque::len),
+            Some(1)
+        );
+        router.route(reply(SECOND_REQUEST, SECOND_COMMIT));
+        assert_eq!(routed_commit(&mut live), Some(SECOND_COMMIT));
+    }
+
+    /// A connection that carries nothing closes after the idle timeout of the
+    /// server, unless the server keeps it alive with shorter pings.
+    #[compio::test]
+    async fn given_an_idle_connection_when_the_idle_timeout_passes_should_close_it_unless_kept_alive()
+     {
+        const IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+        const KEEP_ALIVE: Duration = Duration::from_millis(50);
+        for (keep_alive_interval, closes) in [(Duration::ZERO, true), (KEEP_ALIVE, false)] {
+            let tuning = QuicTuning {
+                max_idle_timeout: IDLE_TIMEOUT,
+                keep_alive_interval,
+                ..QuicTuning::default()
+            };
+            let (_server, client, _endpoints) = connect_tuned(&tuning).await;
+            let closed = compio::time::timeout(5 * IDLE_TIMEOUT, client.closed()).await;
+            assert_eq!(closed.is_ok(), closes, "keep alive {keep_alive_interval:?}");
+        }
+    }
+
+    #[test]
     fn transport_config_from_default_builds() {
         // Lightweight smoke: confirm the helper builds without panicking
         // when handed the built-in default tuning.
@@ -1560,7 +1630,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_pending_reply_when_shutdown_starts_should_deliver_it_before_closing() {
         let (conn, client, _endpoints) = connect(ONE_STREAM).await;
         let (outbound, inbound, shutdown, mut server) = drive(conn.with_close_grace(TEST_WAIT));
@@ -1588,7 +1657,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::too_many_lines)]
     async fn given_reply_fin_before_shutdown_when_ack_arrives_late_should_drain_before_closing() {
         const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
         install_crypto_provider();
@@ -1711,7 +1779,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_missing_reply_when_shutdown_grace_expires_should_close_within_the_bound() {
         let (conn, client, _endpoints) = connect(ONE_STREAM).await;
         let (_outbound, inbound, shutdown, server) = drive(conn.with_close_grace(SHORT_BACKSTOP));

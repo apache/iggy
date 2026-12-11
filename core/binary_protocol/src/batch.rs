@@ -82,7 +82,9 @@ pub struct BatchProducer {
 }
 
 impl BatchProducer {
+    /// Largest producer id: `i64::MAX`, the range of a Kafka producer id.
     pub const PRODUCER_ID_MAX: u64 = i64::MAX as u64;
+    /// Largest epoch: `i16::MAX`, the range of a Kafka producer epoch.
     pub const EPOCH_MAX: u16 = i16::MAX as u16;
     /// Sequences wrap to 0 after this value.
     pub const SEQUENCE_MAX: u32 = i32::MAX as u32;
@@ -103,16 +105,19 @@ impl BatchProducer {
         })
     }
 
+    /// Producer id, at most [`Self::PRODUCER_ID_MAX`].
     #[must_use]
     pub const fn producer_id(&self) -> u64 {
         self.producer_id
     }
 
+    /// Producer epoch, at most [`Self::EPOCH_MAX`].
     #[must_use]
     pub const fn epoch(&self) -> u16 {
         self.epoch
     }
 
+    /// Sequence number of the first message of the batch, at most [`Self::SEQUENCE_MAX`].
     #[must_use]
     pub const fn base_sequence(&self) -> u32 {
         self.base_sequence
@@ -137,7 +142,11 @@ impl BatchProducer {
 
     /// `sequence` moved forward by `by`, with the wrap.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the remainder of a division by `SEQUENCE_MAX + 1` is at most `SEQUENCE_MAX`, \
+                  which fits in u32"
+    )]
     pub const fn advance(sequence: u32, by: u32) -> u32 {
         ((sequence as u64 + by as u64) % (Self::SEQUENCE_MAX as u64 + 1)) as u32
     }
@@ -151,13 +160,24 @@ impl BatchProducer {
 /// `base_timestamp`, plus the `batch_checksum` recompute).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchHeader {
+    /// Partition of the batch. Producers send zero, the server stamps it at admission.
     pub partition_id: u64,
+    /// Offset that the `offset_delta` of each frame counts from. Producers send zero, the server
+    /// stamps it when it appends the batch to the partition journal.
     pub base_offset: u64,
+    /// Server append time in microseconds, the same for every message of the batch. Producers
+    /// send zero, the server stamps it at the journal append.
     pub base_timestamp: u64,
+    /// Producer time in microseconds that the `timestamp_delta` of each frame counts from: the
+    /// earliest origin timestamp of the batch's messages.
     pub origin_timestamp: u64,
     /// Total batch size: `BATCH_HEADER_SIZE` + blob length.
     pub batch_length: u64,
+    /// `XxHash3_64` of the header fields and the frame checksums, see
+    /// [`calculate_batch_checksum`]. The producer computes it, and the server computes it again
+    /// when it stamps the header.
     pub batch_checksum: u64,
+    /// Number of message frames in the blob.
     pub message_count: u32,
     /// Set only for a batch of an idempotent producer. The partition writes
     /// a batch of one producer once, also when it is sent again.
@@ -165,6 +185,8 @@ pub struct BatchHeader {
 }
 
 impl BatchHeader {
+    /// A header with the given fields. `base_offset`, `base_timestamp` and `batch_checksum` are
+    /// zero, and the batch has no producer.
     #[must_use]
     pub const fn new(
         partition_id: u64,
@@ -257,6 +279,11 @@ impl BatchHeader {
     /// # Panics
     /// Panics if `batch_length` exceeds `usize::MAX`.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the signature returns `usize` and `# Panics` states the failure. A length above \
+                  `usize::MAX` exists only on a 32-bit target"
+    )]
     pub fn total_size(&self) -> usize {
         usize::try_from(self.batch_length).expect("batch length exceeds usize::MAX")
     }
@@ -273,6 +300,7 @@ impl BatchHeader {
             )))
     }
 
+    /// The checksum of this header over `blob`, see [`calculate_batch_checksum`].
     #[must_use]
     pub fn checksum_for_blob(&self, blob: &[u8]) -> u64 {
         calculate_batch_checksum(self, blob)
@@ -282,16 +310,20 @@ impl BatchHeader {
 /// A decoded batch borrowing its blob.
 #[derive(Debug, Clone, Copy)]
 pub struct BatchRef<'a> {
+    /// The decoded batch header.
     pub header: BatchHeader,
     blob: &'a [u8],
 }
 
 impl<'a> BatchRef<'a> {
+    /// A batch of `header` over `blob`. It checks nothing: [`decode_batch_slice`] is the checked
+    /// way to get one.
     #[must_use]
     pub const fn new(header: BatchHeader, blob: &'a [u8]) -> Self {
         Self { header, blob }
     }
 
+    /// Walks the message frames of the blob, see [`BatchIterator`].
     #[must_use]
     pub const fn iter(&self) -> BatchIterator<'a> {
         BatchIterator {
@@ -300,6 +332,7 @@ impl<'a> BatchRef<'a> {
         }
     }
 
+    /// Walks the message frames of the blob with the byte range of each.
     #[must_use]
     pub const fn iter_with_offsets(&self) -> BatchIteratorWithOffsets<'a> {
         BatchIteratorWithOffsets {
@@ -308,11 +341,13 @@ impl<'a> BatchRef<'a> {
         }
     }
 
+    /// The message frames after the batch header.
     #[must_use]
     pub const fn blob(&self) -> &'a [u8] {
         self.blob
     }
 
+    /// Number of message frames, as the header states it.
     #[must_use]
     pub const fn message_count(&self) -> u32 {
         self.header.message_count
@@ -333,11 +368,16 @@ impl<'a> IntoIterator for &BatchRef<'a> {
 pub struct BatchMessageHeader {
     /// `XxHash3_64` over `frame[8..48] || payload || user_headers`.
     pub checksum: u64,
+    /// Message id, for example a UUID.
     pub id: u128,
+    /// Offset of the message minus [`BatchHeader::base_offset`]. A producer sends the index of
+    /// the frame in the batch.
     pub offset_delta: u32,
     /// Microsecond delta from [`BatchHeader::origin_timestamp`].
     pub timestamp_delta: u32,
+    /// Byte length of the user headers, which follow the payload.
     pub user_headers_length: u32,
+    /// Byte length of the payload. Zero is valid.
     pub payload_length: u32,
 }
 
@@ -380,8 +420,12 @@ impl BatchMessageHeader {
 /// A message frame view borrowing payload and user headers from the blob.
 #[derive(Debug, Clone, Copy)]
 pub struct BatchMessageView<'a> {
+    /// The frame header.
     pub header: BatchMessageHeader,
+    /// The user headers block, `user_headers_length` bytes, see
+    /// [`WireUserHeaders`](crate::WireUserHeaders).
     pub user_headers: &'a [u8],
+    /// The payload, `payload_length` bytes.
     pub payload: &'a [u8],
 }
 
@@ -419,11 +463,15 @@ impl<'a> Iterator for BatchIterator<'a> {
 /// A frame view plus its byte range inside the blob.
 #[derive(Debug, Clone, Copy)]
 pub struct BatchMessageViewWithOffsets<'a> {
+    /// The frame.
     pub message: BatchMessageView<'a>,
+    /// Byte offset of the frame header in the blob.
     pub start: usize,
+    /// Byte offset just past the user headers of the frame in the blob.
     pub end: usize,
 }
 
+/// [`BatchIterator`] that also yields the byte range of each frame in the blob.
 pub struct BatchIteratorWithOffsets<'a> {
     blob: &'a [u8],
     position: usize,
@@ -475,7 +523,8 @@ pub enum BatchIntegrity {
 /// is meant to BE the batch must reject the surplus themselves.
 ///
 /// # Errors
-/// [`WireError`] on a short or self-inconsistent record, and
+/// [`WireError`] on a short or self-inconsistent record or a `batch_length` above
+/// `usize::MAX`, and
 /// [`WireError::InvalidBatchChecksum`] / [`WireError::InvalidMessageChecksum`]
 /// on an integrity mismatch.
 pub fn decode_batch_slice(body: &[u8]) -> Result<BatchRef<'_>, WireError> {
@@ -497,10 +546,17 @@ pub fn decode_batch_slice_with(
 ) -> Result<BatchRef<'_>, WireError> {
     let header = BatchHeader::decode(body)?;
     let blob_len = header.blob_len()?;
-    if body.len() < header.total_size() {
+    // `blob_len` can fit a `usize` while `batch_length` does not (32-bit targets), and
+    // `total_size` panics there, so the untrusted length is converted here.
+    let total_size = usize::try_from(header.batch_length).map_err(|_| {
+        WireError::Validation(std::borrow::Cow::Borrowed(
+            "batch length exceeds the address space",
+        ))
+    })?;
+    if body.len() < total_size {
         return Err(WireError::UnexpectedEof {
             offset: 0,
-            need: header.total_size(),
+            need: total_size,
             have: body.len(),
         });
     }
@@ -540,16 +596,49 @@ pub fn decode_batch_slice_with(
 /// builds the blob and satisfies this.
 #[must_use]
 pub fn calculate_batch_checksum(header: &BatchHeader, blob: &[u8]) -> u64 {
-    let mut hasher = XxHash3_64::new();
-    write_batch_header_fields(&mut hasher, header);
-    let batch = BatchRef {
-        header: *header,
-        blob,
-    };
-    for framed in batch.iter_with_offsets() {
-        hasher.write(&blob[framed.start..framed.start + 8]);
+    let mut checksum = BatchChecksum::new(header, blob);
+    checksum.take_until(blob.len());
+    checksum.finish()
+}
+
+/// [`calculate_batch_checksum`] taken a stretch of the blob at a time, for a
+/// caller that lets other work run in between. Any split of the blob gives
+/// the one-shot checksum.
+pub struct BatchChecksum<'a> {
+    hasher: XxHash3_64,
+    frames: BatchIteratorWithOffsets<'a>,
+}
+
+impl<'a> BatchChecksum<'a> {
+    /// The header fields hashed, and no message taken yet.
+    #[must_use]
+    pub fn new(header: &BatchHeader, blob: &'a [u8]) -> Self {
+        let mut hasher = XxHash3_64::new();
+        write_batch_header_fields(&mut hasher, header);
+        Self {
+            hasher,
+            frames: BatchIteratorWithOffsets { blob, position: 0 },
+        }
     }
-    hasher.finish()
+
+    /// Take the messages that start before `end` of the blob.
+    pub fn take_until(&mut self, end: usize) {
+        while self.frames.position < end {
+            let Some(framed) = self.frames.next() else {
+                // The frame walk of the one-shot checksum ends here too.
+                self.frames.position = self.frames.blob.len();
+                return;
+            };
+            self.hasher
+                .write(&self.frames.blob[framed.start..framed.start + 8]);
+        }
+    }
+
+    /// The checksum of the messages taken so far.
+    #[must_use]
+    pub fn finish(&self) -> u64 {
+        self.hasher.finish()
+    }
 }
 
 fn write_batch_header_fields(hasher: &mut XxHash3_64, header: &BatchHeader) {
@@ -585,14 +674,9 @@ fn decode_producer(bytes: &[u8]) -> Result<Option<BatchProducer>, WireError> {
                 .chain(&bytes[PRODUCER_EPOCH_OFFSET + 2..PRODUCER_SEQUENCE_OFFSET])
                 .all(|&byte| byte == 0) =>
         {
-            let epoch = u16::from_le_bytes(
-                bytes[PRODUCER_EPOCH_OFFSET..PRODUCER_EPOCH_OFFSET + 2]
-                    .try_into()
-                    .expect("2-byte slice"),
-            );
             BatchProducer::new(
                 read_u64(bytes, PRODUCER_ID_OFFSET),
-                epoch,
+                read_u16(bytes, PRODUCER_EPOCH_OFFSET),
                 read_u32(bytes, PRODUCER_SEQUENCE_OFFSET),
             )
             .map(Some)
@@ -670,53 +754,81 @@ fn validate_batch_layout(batch: &BatchRef<'_>) -> Result<(), WireError> {
     Ok(())
 }
 
+fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(read_array(bytes, offset))
+}
+
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("4-byte slice"))
+    u32::from_le_bytes(read_array(bytes, offset))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8-byte slice"))
+    u64::from_le_bytes(read_array(bytes, offset))
 }
 
 fn read_u128(bytes: &[u8], offset: usize) -> u128 {
-    u128::from_le_bytes(
-        bytes[offset..offset + 16]
-            .try_into()
-            .expect("16-byte slice"),
-    )
+    u128::from_le_bytes(read_array(bytes, offset))
+}
+
+/// Panics as indexing does when `offset + N` is past the end. Every caller checked the length of
+/// `bytes` first.
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+    let mut array = [0; N];
+    array.copy_from_slice(&bytes[offset..offset + N]);
+    array
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[allow(clippy::cast_possible_truncation)]
     fn frame(id: u128, offset_delta: u32, timestamp_delta: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; BATCH_MESSAGE_HEADER_SIZE];
         bytes[8..24].copy_from_slice(&id.to_le_bytes());
         bytes[24..28].copy_from_slice(&offset_delta.to_le_bytes());
         bytes[28..32].copy_from_slice(&timestamp_delta.to_le_bytes());
-        bytes[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(payload);
         let checksum = XxHash3_64::oneshot(&bytes[8..]);
         bytes[0..8].copy_from_slice(&checksum.to_le_bytes());
         bytes
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn batch_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
-        let blob: Vec<u8> = frames.concat();
+        stamped_batch(&frames.concat(), u32::try_from(frames.len()).unwrap())
+    }
+
+    /// A batch of `blob` whose stored checksum matches its header, so that a
+    /// decode can refuse it only for the rule a test breaks.
+    fn stamped_batch(blob: &[u8], message_count: u32) -> Vec<u8> {
         let mut header = BatchHeader::new(
             7,
             1_000,
-            (BATCH_HEADER_SIZE + blob.len()) as u64,
-            frames.len() as u32,
+            u64::try_from(BATCH_HEADER_SIZE + blob.len()).unwrap(),
+            message_count,
         );
-        header.batch_checksum = calculate_batch_checksum(&header, &blob);
+        header.batch_checksum = header.checksum_for_blob(blob);
         let mut bytes = vec![0u8; BATCH_HEADER_SIZE];
         header.encode_into(&mut bytes);
-        bytes.extend_from_slice(&blob);
+        bytes.extend_from_slice(blob);
         bytes
+    }
+
+    /// The hasher after the header fields of a batch without a producer,
+    /// hashed as every earlier build hashed them.
+    fn header_fields_hasher(header: &BatchHeader) -> XxHash3_64 {
+        let mut hasher = XxHash3_64::new();
+        for field in [
+            header.partition_id,
+            header.base_offset,
+            header.base_timestamp,
+            header.origin_timestamp,
+            header.batch_length,
+        ] {
+            hasher.write(&field.to_le_bytes());
+        }
+        hasher.write(&header.message_count.to_le_bytes());
+        hasher
     }
 
     #[test]
@@ -779,6 +891,63 @@ mod tests {
         assert!(decode_batch_slice_with(&bytes, BatchIntegrity::LayoutOnly).is_err());
     }
 
+    /// Each row breaks one tiling rule and keeps a matching batch checksum,
+    /// so only the tiling check can refuse it.
+    #[test]
+    fn given_frames_that_do_not_tile_the_message_count_when_verifying_should_refuse() {
+        let single = frame(1, 0, 0, b"payload");
+        let mut trailing = single.clone();
+        trailing.extend_from_slice(&[0; 10]);
+        for (blob, message_count, broken) in [
+            (&single, 2, "one frame short of the count"),
+            (&trailing, 1, "bytes past the last frame"),
+        ] {
+            assert!(
+                matches!(
+                    decode_batch_slice(&stamped_batch(blob, message_count)),
+                    Err(WireError::Validation(_))
+                ),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_header_only_batch_length_when_decoding_should_accept_it_and_refuse_one_byte_less() {
+        let mut bytes = vec![0u8; BATCH_HEADER_SIZE];
+        BatchHeader::new(7, 1_000, 256, 0).encode_into(&mut bytes);
+        assert_eq!(
+            BatchHeader::decode(&bytes).map(|header| header.batch_length),
+            Ok(256)
+        );
+
+        BatchHeader::new(7, 1_000, 255, 0).encode_into(&mut bytes);
+        assert!(matches!(
+            BatchHeader::decode(&bytes),
+            Err(WireError::Validation(_))
+        ));
+    }
+
+    // On a 64-bit target the length fits a `usize` and the body is too short. On a 32-bit
+    // target the blob length fits while the batch length does not, the case where
+    // `total_size` panics. Run it there with `cargo miri test --target i686-unknown-linux-gnu`.
+    #[test]
+    fn decode_rejects_batch_length_beyond_32_bit_address_space() {
+        let mut bytes = batch_bytes(&[frame(1, 0, 0, b"payload")]);
+        let batch_length = u64::from(u32::MAX) + 1;
+        let mut header = BatchHeader::decode(&bytes).unwrap();
+        header.batch_length = batch_length;
+        header.encode_into(&mut bytes[..BATCH_HEADER_SIZE]);
+
+        let result = decode_batch_slice_with(&bytes, BatchIntegrity::LayoutOnly);
+
+        if usize::try_from(batch_length).is_ok() {
+            assert!(matches!(result, Err(WireError::UnexpectedEof { .. })));
+        } else {
+            assert!(matches!(result, Err(WireError::Validation(_))));
+        }
+    }
+
     #[test]
     fn decode_rejects_truncated_batch() {
         let bytes = batch_bytes(&[frame(1, 0, 0, b"payload")]);
@@ -832,17 +1001,7 @@ mod tests {
     fn given_no_producer_when_checksumming_should_match_the_earlier_format() {
         let bytes = batch_bytes(&[frame(1, 0, 0, b"payload")]);
         let header = BatchHeader::decode(&bytes).unwrap();
-        let mut hasher = XxHash3_64::new();
-        for field in [
-            header.partition_id,
-            header.base_offset,
-            header.base_timestamp,
-            header.origin_timestamp,
-            header.batch_length,
-        ] {
-            hasher.write(&field.to_le_bytes());
-        }
-        hasher.write(&header.message_count.to_le_bytes());
+        let mut hasher = header_fields_hasher(&header);
         hasher.write(&bytes[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + 8]);
 
         assert_eq!(header.batch_checksum, hasher.finish());
@@ -857,10 +1016,10 @@ mod tests {
             Err(WireError::InvalidBatchChecksum { .. })
         ));
 
-        let mut bytes = producer_batch_bytes(&[frame(1, 0, 0, b"payload")]);
-        bytes[BATCH_PRODUCER_OFFSET..BATCH_RESERVED_OFFSET].fill(0);
+        let mut cleared = producer_batch_bytes(&[frame(1, 0, 0, b"payload")]);
+        cleared[BATCH_PRODUCER_OFFSET..BATCH_RESERVED_OFFSET].fill(0);
         assert!(matches!(
-            decode_batch_slice(&bytes),
+            decode_batch_slice(&cleared),
             Err(WireError::InvalidBatchChecksum { .. })
         ));
     }
@@ -905,11 +1064,92 @@ mod tests {
         );
     }
 
+    /// Stretches that end inside a frame, and a last frame cut short, give
+    /// the checksum of one pass, which the verifying decode recomputes by a
+    /// walk of its own.
+    #[test]
+    fn given_a_blob_taken_in_stretches_when_checksumming_should_give_the_one_pass_checksum() {
+        let frames: Vec<_> = (0..40_u8)
+            .map(|index| {
+                let payload = vec![index; 3 * usize::from(index)];
+                frame(u128::from(index), u32::from(index), 0, &payload)
+            })
+            .collect();
+        let bytes = batch_bytes(&frames);
+        let batch = decode_batch_slice(&bytes).unwrap();
+        let (header, blob) = (batch.header, batch.blob());
+        let cut = &blob[..blob.len() - 5];
+        let blobs = [
+            (blob, verify_and_recompute_batch_checksum(&batch).unwrap()),
+            (cut, calculate_batch_checksum(&header, cut)),
+        ];
+        for stretch in [1, 7, BATCH_MESSAGE_HEADER_SIZE, 100, blob.len()] {
+            for (stretched, one_pass) in blobs {
+                let mut checksum = BatchChecksum::new(&header, stretched);
+                let mut end = 0;
+                while end < stretched.len() {
+                    end = (end + stretch).min(stretched.len());
+                    checksum.take_until(end);
+                }
+
+                assert_eq!(checksum.finish(), one_pass, "stretches of {stretch}");
+            }
+        }
+    }
+
+    /// A stretch takes the frames that start before its end, so a frame that
+    /// starts at the end waits for the next stretch.
+    #[test]
+    fn given_a_stretch_ending_where_a_frame_starts_when_checksumming_should_leave_that_frame_out() {
+        let frames = [frame(1, 0, 0, b"first"), frame(2, 1, 0, b"second")];
+        let bytes = batch_bytes(&frames);
+        let header = BatchHeader::decode(&bytes).unwrap();
+        let mut checksum = BatchChecksum::new(&header, &bytes[BATCH_HEADER_SIZE..]);
+        let mut expected = header_fields_hasher(&header);
+
+        checksum.take_until(0);
+        assert_eq!(checksum.finish(), expected.finish(), "no frame before 0");
+
+        checksum.take_until(frames[0].len());
+        expected.write(&frames[0][..8]);
+        assert_eq!(checksum.finish(), expected.finish(), "only the first frame");
+
+        checksum.take_until(frames[0].len() + 1);
+        expected.write(&frames[1][..8]);
+        assert_eq!(checksum.finish(), expected.finish(), "both frames");
+    }
+
     #[test]
     fn given_a_batch_across_the_sequence_limit_when_computing_its_last_sequence_should_wrap() {
         let producer = BatchProducer::new(1, 0, BatchProducer::SEQUENCE_MAX - 1).unwrap();
         assert_eq!(producer.last_sequence(2), BatchProducer::SEQUENCE_MAX);
         assert_eq!(producer.last_sequence(4), 1);
         assert_eq!(producer.last_sequence(1), BatchProducer::SEQUENCE_MAX - 1);
+    }
+
+    #[test]
+    fn given_a_producer_when_reading_its_fields_should_return_the_ones_it_was_built_with() {
+        let producer = producer();
+
+        assert_eq!(
+            (
+                producer.producer_id(),
+                producer.epoch(),
+                producer.base_sequence()
+            ),
+            (4_000, 3, 17)
+        );
+    }
+
+    #[test]
+    fn given_a_producer_when_moving_to_the_next_batch_should_advance_only_its_sequence() {
+        let next = producer().next(5);
+        assert_eq!(
+            (next.producer_id(), next.epoch(), next.base_sequence()),
+            (4_000, 3, 22)
+        );
+
+        let last = BatchProducer::new(1, 0, BatchProducer::SEQUENCE_MAX).unwrap();
+        assert_eq!(last.next(1).base_sequence(), 0);
     }
 }

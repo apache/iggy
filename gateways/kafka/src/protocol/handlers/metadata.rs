@@ -583,9 +583,18 @@ fn encode_real_response(
             } else {
                 Vec::new()
             };
+            // Set by name, for each Kafka internal topic answered 0. Of those, the gateway answers
+            // only `__consumer_offsets`, and only while it serves it. kminion's end offsets come
+            // from kadm's `ListTopics`, which leaves internal topics out, as on Kafka. Burrow and
+            // kminion's `offsetsTopic` mode read the topic whatever the flag. The field starts at
+            // v1.
+            let internal = response_version >= 1
+                && result.error_code == ERROR_NONE
+                && is_internal_topic_name(result.name.as_str());
             MetadataResponseTopic::default()
                 .with_error_code(result.error_code)
                 .with_name(Some(TopicName(result.name.clone())))
+                .with_is_internal(internal)
                 .with_partitions(partitions)
         })
         .collect();
@@ -835,11 +844,7 @@ mod tests {
             0,
             GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
         )
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: 1,
-        })
-        .expect("a valid partition count");
+        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true });
         let body = Bytes::from_static(&[
             0x00, 0x00, 0x00, 0x01, // one topic
             0x00, 0x06, b'o', b'r', b'd', b'e', b'r', b's',

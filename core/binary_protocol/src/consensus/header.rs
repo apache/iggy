@@ -57,10 +57,13 @@
 
 use super::{Command, ConsensusError, Operation};
 use crate::WireIdentifier;
+use crate::requests::cluster::ReportClusterTransitionRequest;
 use crate::requests::partitions::InstallConsumerGroupOwnerRequest;
 use bytemuck::{CheckedBitPattern, NoUninit};
 use std::mem::offset_of;
 
+/// Size in bytes of every consensus header. A frame is one header followed by `size - HEADER_SIZE`
+/// body bytes.
 pub const HEADER_SIZE: usize = 256;
 
 /// Length of [`GenericHeader::reserved_command`], the per-command scratch area
@@ -76,6 +79,10 @@ pub const RESERVED_COMMAND_LEN: usize = 128;
 /// offset matches this constant, so layout drift trips the build
 /// before any caller reads the wrong bytes.
 pub const SIZE_FIELD_OFFSET: usize = 48;
+
+/// Byte offset of `configuration_epoch` in every replica header that carries
+/// one. Client headers keep these bytes reserved and zero.
+pub const CONFIGURATION_EPOCH_OFFSET: usize = 120;
 
 /// Read the four-byte little-endian size field at
 /// [`SIZE_FIELD_OFFSET`] from a wire header buffer.
@@ -116,6 +123,7 @@ pub fn frame_checksum_bytes(header: &[u8; HEADER_SIZE]) -> u128 {
 /// strict allocators (Miri, jemalloc, arenas). Use
 /// `aligned_vec::AVec<u8, ConstAlign<16>>` for explicit alignment.
 pub trait ConsensusHeader: Sized + CheckedBitPattern + NoUninit {
+    /// The command a frame of this header type carries. [`Self::accepts`] matches it by default.
     const COMMAND: Command;
     /// Whether `checksum` carries the prepare identity, which covers the
     /// operation byte: an unknown operation on such a frame can be
@@ -164,8 +172,12 @@ pub trait ConsensusHeader: Sized + CheckedBitPattern + NoUninit {
     /// # Errors
     /// Returns `ConsensusError` if the header fields are inconsistent.
     fn validate(&self) -> Result<(), ConsensusError>;
+    /// The operation this frame carries, or [`Operation::Reserved`] for a header without an
+    /// `operation` field.
     fn operation(&self) -> Operation;
+    /// The `command` byte of this frame.
     fn command(&self) -> Command;
+    /// Total frame length in bytes, header included, from the `size` field.
     fn size(&self) -> u32;
 
     /// The `checksum` field, whatever this header spends it on.
@@ -179,6 +191,11 @@ pub trait ConsensusHeader: Sized + CheckedBitPattern + NoUninit {
     /// `checksum_body` sits inside that range, so sealing the header also
     /// pins the body seal, and the two together cover the whole frame.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "a consensus header is HEADER_SIZE bytes by the trait contract, and every \
+                  header of this crate asserts its size at compile time"
+    )]
     fn frame_checksum(&self) -> u128 {
         let bytes: &[u8; HEADER_SIZE] = bytemuck::bytes_of(self)
             .try_into()
@@ -229,15 +246,31 @@ pub trait ConsensusHeader: Sized + CheckedBitPattern + NoUninit {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct GenericHeader {
+    /// Bytes 0..16. A frame seal, a prepare identity or zero, depending on the command. The typed
+    /// header decides which, and checks it.
     pub checksum: u128,
+    /// Bytes 16..32. Checksum of the body where the command seals one, zero otherwise.
     pub checksum_body: u128,
+    /// Bytes 32..48. Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Bytes 48..52, at [`SIZE_FIELD_OFFSET`]. Total frame length in bytes: [`HEADER_SIZE`] plus
+    /// the body.
     pub size: u32,
+    /// Bytes 52..56. Consensus view, as each command defines it.
     pub view: u32,
+    /// Bytes 56..60. Zero on every header: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// Byte 60. Selects the typed header that the frame is cast to.
     pub command: Command,
+    /// Byte 61. The command determines whether this holds a group member index, node id or zero.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero. Some commands refuse a frame with
+    /// a nonzero byte here.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
+    /// Bytes 128..256, the command-specific part, which the typed header defines. The replica
+    /// handshake writes its nonce, MAC and reject reason here.
     pub reserved_command: [u8; RESERVED_COMMAND_LEN],
 }
 const _: () = {
@@ -246,9 +279,10 @@ const _: () = {
         offset_of!(GenericHeader, size) == SIZE_FIELD_OFFSET,
         "GenericHeader.size offset drifted; transports decode wrong bytes",
     );
+    assert!(offset_of!(GenericHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
     assert!(
         offset_of!(GenericHeader, reserved_command)
-            == offset_of!(GenericHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(GenericHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(GenericHeader, reserved_command) + size_of::<[u8; RESERVED_COMMAND_LEN]>()
@@ -287,25 +321,44 @@ impl ConsensusHeader for GenericHeader {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct RequestHeader {
+    /// Unused on the client wire: clients send zero, and nothing verifies it.
     pub checksum: u128,
+    /// Unused on the client wire: clients send zero. The server seals the body when it builds the
+    /// prepare.
     pub checksum_body: u128,
+    /// Cluster id. Clients send zero.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the body.
     pub size: u32,
+    /// Consensus view. Clients send zero.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::Request`]. `validate` refuses any other command.
     pub command: Command,
+    /// Clients send zero.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Clients send zero.
     pub reserved_frame: [u8; 66],
 
+    /// Client identity, nonzero: `validate` refuses zero. A new logical client mints a fresh id and
+    /// keeps it when it resumes.
     pub client: u128,
     /// Random identifier for a logical metadata or session request. The client
     /// keeps it across retries and reconnect resends. Partition and
     /// non-replicated operations leave it zero. The server seals the prepared
     /// body separately with `checksum_body`.
     pub request_checksum: u128,
+    /// Client timestamp, may be zero. A direct reply can echo it, while a committed prepare carries
+    /// a timestamp that the server assigns.
     pub timestamp: u64,
+    /// Request number, per client. `validate` requires zero on `Register` and a nonzero value on
+    /// every other operation except `NonReplicated`. A retry keeps the number.
     pub request: u64,
+    /// The state machine operation, never `Reserved`. `NonReplicated` carries reads and ping, with
+    /// the command code in `reserved`.
     pub operation: Operation,
+    /// Zero padding up to `session` at byte 184.
     pub operation_padding: [u8; 7],
     /// Session fence epoch: the commit op of the `Register` that created this
     /// client's logical session, returned by its reply and echoed on subsequent
@@ -342,6 +395,8 @@ pub struct RequestHeader {
     pub owner_generation: u64,
     /// Minimum committed metadata operation needed to interpret this request.
     pub minimum_metadata_op: u64,
+    /// Bytes 224..256. Zero on client requests. [`RoutedRequestHeader`] claims the last 16 bytes
+    /// for its routing fields.
     pub reserved_tail: [u8; 32],
 }
 const _: () = {
@@ -373,31 +428,54 @@ const _: () = {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct RoutedRequestHeader {
+    /// As [`RequestHeader::checksum`]. Promotion keeps the client's value at the same offset.
     pub checksum: u128,
+    /// As [`RequestHeader::checksum_body`]. Promotion keeps the client's value at the same offset.
     pub checksum_body: u128,
+    /// As [`RequestHeader::cluster`]. Promotion keeps the client's value at the same offset.
     pub cluster: u128,
+    /// As [`RequestHeader::size`]. Promotion keeps the client's value at the same offset.
     pub size: u32,
+    /// As [`RequestHeader::view`]. Promotion keeps the client's value at the same offset.
     pub view: u32,
+    /// As [`RequestHeader::release`]. Promotion keeps the client's value at the same offset.
     pub release: u32,
+    /// As [`RequestHeader::command`]. Promotion keeps the client's value at the same offset.
     pub command: Command,
+    /// As [`RequestHeader::replica`]. Promotion keeps the client's value at the same offset.
     pub replica: u8,
+    /// As [`RequestHeader::reserved_frame`]. Promotion keeps the client's value at the same offset.
     pub reserved_frame: [u8; 66],
 
+    /// As [`RequestHeader::client`]. Promotion keeps the client's value at the same offset.
     pub client: u128,
+    /// As [`RequestHeader::request_checksum`]. Promotion keeps the client's value at the same
+    /// offset.
     pub request_checksum: u128,
+    /// As [`RequestHeader::timestamp`]. Promotion keeps the client's value at the same offset.
     pub timestamp: u64,
+    /// As [`RequestHeader::request`]. Promotion keeps the client's value at the same offset.
     pub request: u64,
+    /// As [`RequestHeader::operation`]. Promotion keeps the client's value at the same offset.
     pub operation: Operation,
+    /// As [`RequestHeader::operation_padding`]. Promotion keeps the client's value at the same
+    /// offset.
     pub operation_padding: [u8; 7],
+    /// As [`RequestHeader::session`]. Promotion keeps the client's value at the same offset.
     pub session: u64,
+    /// Acting user id that the server stamps, as in [`RequestHeader::user_id`].
     pub user_id: u32,
     /// Little-endian command code in `reserved[0..4]` for `NonReplicated`.
     pub reserved: [u8; 4],
     /// Captured with the request and retained across retries and route refreshes.
     pub partition_incarnation: u64,
+    /// As [`RequestHeader::owner_generation`]. Promotion keeps the client's value at the same
+    /// offset.
     pub owner_generation: u64,
     /// Minimum committed metadata operation needed to interpret this request.
     pub minimum_metadata_op: u64,
+    /// Bytes 224..240. Zero. The routed form takes the last 16 bytes of the client's
+    /// `reserved_tail` for `metadata_watermark` and `group`.
     pub reserved_tail: [u8; 16],
     /// Server-observed metadata frontier at partition admission.
     pub metadata_watermark: u64,
@@ -623,27 +701,51 @@ impl ConsensusHeader for RequestHeader {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct ReplyHeader {
+    /// Zero: frames to clients are not sealed.
     pub checksum: u128,
+    /// Zero: frames to clients are not sealed.
     pub checksum_body: u128,
+    /// Cluster id, copied from the prepare or the request that the reply answers.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the body.
     pub size: u32,
+    /// View of the reply. A committed reply carries the view of its prepare, which a cached reply
+    /// keeps. A direct reply echoes the request.
     pub view: u32,
+    /// Zero: the wire has no release channel.
     pub release: u32,
+    /// [`Command::Reply`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the primary that built the reply. A cached committed reply keeps the original
+    /// primary's id.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
 
     /// The original request's integrity stamp, preserved with its receipt.
     /// A replay retains this value even if a retry supplies a different stamp.
     /// See [`RequestHeader::request_checksum`].
     pub request_checksum: u128,
+    /// Reserved for a server context. [`Self::from_prepare`] and [`Self::echoing`] leave it zero.
     pub context: u128,
+    /// Client id that the reply answers. [`Self::echoing`] leaves it to the caller, which stamps
+    /// the transport or the consensus client id.
     pub client: u128,
+    /// Log position of the committed prepare. A direct reply can carry the session epoch or zero
+    /// instead, so this field alone does not prove a commit.
     pub op: u64,
+    /// Commit position of the reply. A committed reply carries the prepare's own `op`, so every
+    /// replica builds the same bytes.
     pub commit: u64,
+    /// Timestamp of the committed prepare, or the request's timestamp on a direct reply.
     pub timestamp: u64,
+    /// Request number, echoed from the request. Non-replicated requests can reuse a number, so it
+    /// does not identify concurrent reads.
     pub request: u64,
+    /// Operation of the reply. Preparation can rewrite the client's operation, and
+    /// [`Operation::request_operation`] maps it back.
     pub operation: Operation,
+    /// Zero padding up to `status` at byte 216.
     pub operation_padding: [u8; 7],
     /// Request-level status: 0 = ok; nonzero = the `IggyError` code for a
     /// failure decided before commit (e.g. a dispatch-time authorization
@@ -665,6 +767,7 @@ pub struct ReplyHeader {
     /// served incarnation. Clients read the served context from the poll
     /// reply body (`PollMessagesResponseHeader::context`).
     pub partition_incarnation: u64,
+    /// Bytes 232..256. Zero.
     pub reserved_tail: [u8; 24],
 }
 const _: () = {
@@ -859,9 +962,13 @@ pub enum EvictionReason {
     SessionReleaseMismatch = 8,
 
     // iggy-specific (9..).
+    /// Login refused: bad username or password.
     InvalidCredentials = 9,
+    /// Login refused: bad personal access token.
     InvalidToken = 10,
+    /// Login refused: the user is inactive.
     UserInactive = 11,
+    /// A session-level failure that no other reason names.
     SessionError = 12,
     /// Client missed heartbeats past the configured threshold; the server
     /// evicted the session (and dropped it from any consumer groups).
@@ -882,21 +989,37 @@ pub enum EvictionReason {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct EvictionHeader {
+    /// Zero: frames to clients are not sealed.
     pub checksum: u128,
+    /// Zero: an eviction has no body.
     pub checksum_body: u128,
+    /// Cluster id of the evicting node.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: an eviction has no body, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the evicting node.
     pub view: u32,
+    /// Zero: the wire has no release channel.
     pub release: u32,
+    /// [`Command::Eviction`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the evicting node.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero: `validate` refuses a nonzero byte, so
+    /// a later field here cannot pass older peers unseen.
     pub reserved_frame: [u8; 66],
 
+    /// The evicted client id, nonzero (`validate` refuses zero), so the SDK can route the eviction
+    /// to its handler.
     pub client: u128,
     /// Accepted protocol window on `IncompatibleProtocol`; zero otherwise.
     pub server_protocol_version: u32,
+    /// Lowest client protocol version the server accepts, packed like `server_protocol_version`.
+    /// Set only on `IncompatibleProtocol`, zero otherwise.
     pub server_protocol_version_min: u32,
+    /// Bytes 152..255. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 103],
+    /// Byte 255. Why the session ended, never `Reserved`.
     pub reason: EvictionReason,
 }
 const _: () = {
@@ -926,7 +1049,10 @@ impl EvictionHeader {
     /// `client` must be non-zero , `validate` rejects zero so SDKs can
     /// route the frame back to the originating handler.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`HEADER_SIZE` is 256 bytes, which fits in u32"
+    )]
     pub const fn new(
         cluster: u128,
         view: u32,
@@ -1008,7 +1134,10 @@ impl ConsensusHeader for EvictionHeader {
         self.size
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`HEADER_SIZE` is 256 bytes, which fits in u32"
+    )]
     fn validate(&self) -> Result<(), ConsensusError> {
         if self.command != Command::Eviction {
             return Err(ConsensusError::InvalidCommand {
@@ -1074,25 +1203,51 @@ impl ConsensusHeader for EvictionHeader {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 pub struct PrepareHeader {
+    /// Prepare identity, [`Self::identity_checksum`], or [`CHECKSUM_UNSEALED`] from a producer that
+    /// does not seal. The next prepare names it as its `parent`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`. The identity covers it.
+    /// Zero for `SendMessages`, whose batches carry their own checksums.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the operation body.
     pub size: u32,
+    /// View in which the primary sent the prepare. The identity leaves it out, so a re-sent prepare
+    /// keeps its identity.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::Prepare`]. `validate` refuses any other command. A repaired copy travels as
+    /// [`RepairPrepareHeader`].
     pub command: Command,
+    /// Group member index of the primary.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero: the identity covers it, and `validate`
+    /// refuses a nonzero byte.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Client id, copied from the admitted request.
     pub client: u128,
+    /// Identity of the prepare at `op - 1` in this group, zero before op 1. It links the log into a
+    /// hash chain.
     pub parent: u128,
     /// Copied verbatim from the admitted `RequestHeader`; see that field.
     pub request_checksum: u128,
+    /// Log position of the prepare in its group, from 1.
     pub op: u64,
+    /// The primary's commit point (`commit_max`) when it built the prepare.
     pub commit: u64,
+    /// Microseconds since the Unix epoch, stamped by the primary. Each value is greater than every
+    /// timestamp that primary stamped or observed before.
     pub timestamp: u64,
+    /// Request number of the client, copied from the admitted request.
     pub request: u64,
+    /// The state machine operation that the body carries.
     pub operation: Operation,
+    /// Zero padding up to `group` at byte 216.
     pub operation_padding: [u8; 7],
     /// Consensus group id: which of the node's multiplexed VSR groups this
     /// frame belongs to. `METADATA_GROUP` (top bit) for the metadata plane,
@@ -1105,7 +1260,10 @@ pub struct PrepareHeader {
     pub user_id: u32,
     /// Immutable capacity nominated by the first committed prepare in this group.
     pub retry_capacity: u32,
+    /// Partition incarnation of the group when the primary built the prepare. It names the
+    /// partition history that the prepare belongs to.
     pub partition_incarnation: u64,
+    /// Bytes 240..248. Zero: the identity covers it, and `validate` refuses a nonzero byte.
     pub reserved: [u8; 8],
     /// Metadata Register commit identifying the authenticated session.
     /// Zero is reserved for registration and server-originated operations.
@@ -1115,7 +1273,7 @@ const _: () = {
     assert!(size_of::<PrepareHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(PrepareHeader, client)
-            == offset_of!(PrepareHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(PrepareHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(PrepareHeader, user_id) == offset_of!(PrepareHeader, group) + size_of::<u64>()
@@ -1138,7 +1296,8 @@ impl Default for PrepareHeader {
             release: 0,
             command: Command::Reserved,
             replica: 0,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             client: 0,
             parent: 0,
             request_checksum: 0,
@@ -1241,6 +1400,8 @@ pub fn prepare_identity_checksum_bytes(header: &[u8; HEADER_SIZE]) -> u128 {
     covered[checksum_at..checksum_at + size_of::<u128>()].fill(0);
     let view_at = core::mem::offset_of!(PrepareHeader, view);
     covered[view_at..view_at + size_of::<u32>()].fill(0);
+    let epoch_at = core::mem::offset_of!(PrepareHeader, configuration_epoch);
+    covered[epoch_at..epoch_at + size_of::<u64>()].fill(0);
     u128::from(twox_hash::XxHash3_64::oneshot(&covered))
 }
 
@@ -1248,7 +1409,8 @@ impl PrepareHeader {
     /// Which prepare this is, independent of which view re-sent it.
     ///
     /// Covers the whole 256-byte header except `checksum` (a field cannot hash
-    /// itself) and `view`, so a retransmission that re-stamps `view` stays valid.
+    /// itself), `view` and `configuration_epoch`, so a retransmission that
+    /// re-stamps either, including after the group moves, stays valid.
     /// The body reaches the value through the covered `checksum_body`.
     ///
     /// Lives here, not in the consensus crate, because the WAL scan verifies it too
@@ -1258,6 +1420,7 @@ impl PrepareHeader {
         let mut covered = *self;
         covered.checksum = 0;
         covered.view = 0;
+        covered.configuration_epoch = 0;
         u128::from(twox_hash::XxHash3_64::oneshot(bytemuck::bytes_of(&covered)))
     }
 
@@ -1342,32 +1505,55 @@ impl ConsensusHeader for RepairPrepareHeader {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct PrepareOkHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes. The frame is header-only, so [`HEADER_SIZE`].
     pub size: u32,
+    /// View of the acknowledging backup.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::PrepareOk`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the backup.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// `parent` of the acknowledged prepare.
     pub parent: u128,
+    /// Identity of the acknowledged prepare: its `checksum` field.
     pub prepare_checksum: u128,
+    /// Log position of the acknowledged prepare.
     pub op: u64,
+    /// The backup's commit point (`commit_max`) when it acknowledged.
     pub commit: u64,
+    /// Timestamp of the acknowledged prepare.
     pub timestamp: u64,
+    /// Request number of the acknowledged prepare.
     pub request: u64,
+    /// Operation of the acknowledged prepare.
     pub operation: Operation,
+    /// Zero padding up to `group` at byte 200.
     pub operation_padding: [u8; 7],
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Bytes 208..256. Zero.
     pub reserved: [u8; 48],
 }
 const _: () = {
     assert!(size_of::<PrepareOkHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(PrepareOkHeader, parent)
-            == offset_of!(PrepareOkHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(PrepareOkHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(PrepareOkHeader, reserved) + size_of::<[u8; 48]>() == HEADER_SIZE);
 };
@@ -1383,7 +1569,8 @@ impl Default for PrepareOkHeader {
             release: 0,
             command: Command::Reserved,
             replica: 0,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             parent: 0,
             prepare_checksum: 0,
             op: 0,
@@ -1432,38 +1619,46 @@ impl ConsensusHeader for PrepareOkHeader {
     }
 }
 
-// CommitHeader - primary -> replicas (commit, header-only)
+// CommitHeader - primary -> peer node (batch of Commit entries)
 
-/// Primary -> replicas: commit up to this op. Header-only (no body).
+/// Primary -> peer node: a batch of [`super::CommitEntry`], one per group.
+///
+/// `replica` is the id of the sending node. The body holds `entry_count`
+/// entries and `checksum_body` covers it. A lone `Commit` is a batch of one.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct CommitHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus `entry_count` entries of 40 bytes.
+    /// `validate` checks that the two agree.
     pub size: u32,
+    /// Not used: each entry carries the view of its own group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::Commit`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the sending node.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
 
-    pub commit_checksum: u128,
-    pub timestamp_monotonic: u64,
-    pub commit: u64,
-    pub checkpoint_op: u64,
-    pub group: u64,
-    pub partition_incarnation: u64,
-    pub reserved: [u8; 72],
+    /// Number of [`super::CommitEntry`] entries in the body, at least 1.
+    pub entry_count: u32,
+    /// Bytes 132..256. Zero.
+    pub reserved: [u8; 124],
 }
 const _: () = {
     assert!(size_of::<CommitHeader>() == HEADER_SIZE);
-    assert!(
-        offset_of!(CommitHeader, commit_checksum)
-            == offset_of!(CommitHeader, reserved_frame) + size_of::<[u8; 66]>()
-    );
-    assert!(offset_of!(CommitHeader, reserved) + size_of::<[u8; 72]>() == HEADER_SIZE);
-    assert!(offset_of!(CommitHeader, partition_incarnation) == 176);
+    assert!(offset_of!(CommitHeader, entry_count) == 128);
+    assert!(offset_of!(CommitHeader, reserved) + size_of::<[u8; 124]>() == HEADER_SIZE);
 };
 
 impl ConsensusHeader for CommitHeader {
@@ -1492,40 +1687,50 @@ impl ConsensusHeader for CommitHeader {
         if self.command != Command::Commit {
             return Err(ConsensusError::CommitInvalidCommand);
         }
-        if self.size != 256 {
-            return Err(ConsensusError::CommitInvalidSize(self.size));
-        }
-        Ok(())
+        validate_batch_size::<super::CommitEntry>(self.size, self.entry_count)
     }
 }
 
-/// Backup -> primary: echo a heartbeat counter for quorum liveness.
+/// Backup -> primary node: a batch of [`super::CommitReplyEntry`], each
+/// echoing a heartbeat counter for quorum liveness.
 ///
 /// This acknowledges connectivity, not journal or state-machine durability.
-/// Nodes using this message require a coordinated cluster upgrade.
+/// `replica` is the id of the sending node. The body holds `entry_count`
+/// entries and `checksum_body` covers it.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct CommitReplyHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus `entry_count` entries of 32 bytes.
+    /// `validate` checks that the two agree.
     pub size: u32,
+    /// Not used: each entry carries the view of its own group.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::CommitReply`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the sending node.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
-    pub timestamp_monotonic: u64,
-    pub group: u64,
-    pub partition_incarnation: u64,
-    pub reserved: [u8; 104],
+    /// Number of [`super::CommitReplyEntry`] entries in the body, at least 1.
+    pub entry_count: u32,
+    /// Bytes 132..256. Zero.
+    pub reserved: [u8; 124],
 }
 
 const _: () = {
     assert!(size_of::<CommitReplyHeader>() == HEADER_SIZE);
-    assert!(offset_of!(CommitReplyHeader, timestamp_monotonic) == 128);
-    assert!(offset_of!(CommitReplyHeader, partition_incarnation) == 144);
-    assert!(offset_of!(CommitReplyHeader, reserved) + size_of::<[u8; 104]>() == HEADER_SIZE);
+    assert!(offset_of!(CommitReplyHeader, entry_count) == 128);
+    assert!(offset_of!(CommitReplyHeader, reserved) + size_of::<[u8; 124]>() == HEADER_SIZE);
 };
 
 impl ConsensusHeader for CommitReplyHeader {
@@ -1555,16 +1760,27 @@ impl ConsensusHeader for CommitReplyHeader {
                 found: self.command,
             });
         }
-        if usize::try_from(self.size) != Ok(HEADER_SIZE) {
-            return Err(ConsensusError::InvalidField(
-                "commit_reply: invalid size".to_string(),
-            ));
-        }
         if self.release != 0 {
             return Err(ConsensusError::InvalidField("release != 0".to_string()));
         }
-        Ok(())
+        validate_batch_size::<super::CommitReplyEntry>(self.size, self.entry_count)
     }
+}
+
+/// A batch holds at least one entry, and its size matches its entry count.
+/// A revision 1 frame fails here: its bytes at the count either read zero or
+/// name a count that does not match its 256-byte size.
+fn validate_batch_size<E>(size: u32, entry_count: u32) -> Result<(), ConsensusError> {
+    let expected = usize::try_from(entry_count)
+        .ok()
+        .filter(|count| *count > 0)
+        .and_then(super::batch_frame_size::<E>);
+    if expected != Some(size) {
+        return Err(ConsensusError::InvalidField(format!(
+            "batch of {entry_count} entries cannot be {size} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// Correlates a replication checkpoint with the backup's contiguous prefixes.
@@ -1578,36 +1794,87 @@ impl ConsensusHeader for CommitReplyHeader {
 /// replication gaps from it. `received_op <= held_op` is the part of that
 /// prefix that meets the prepare acknowledgment rules, and `ready` certifies it. Probes advertise the primary's applied frontier for retention
 /// fallback.
+///
+/// Recovery probes (kind 2) and replies (kind 3) carry a 128-bit challenge
+/// in `nonce` and `observed_op`. A reply echoes the challenge from the probe.
+/// `retired_nodes` carries the nodes a metadata probe asks to retire, or the
+/// nodes a reply's sender has retired.
+///
 /// Nodes using this message require a coordinated cluster upgrade.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
 pub struct PrepareProgressHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender in this group. A recovery reply carries its durable view.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::PrepareProgress`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the sender.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
+    /// Probe id, echoed by the reply. The recovery kinds carry the low 64 bits of the 128-bit
+    /// challenge here.
     pub nonce: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group, echoed by the reply.
     pub partition_incarnation: u64,
+    /// Replication kinds: the op through which the primary sent prepares before this probe, echoed
+    /// by the reply. Recovery kinds: the high 64 bits of the challenge.
     pub observed_op: u64,
+    /// Set by a reply: the end of the prefix that meets the prepare acknowledgment rules, at most
+    /// `held_op`. Zero in the recovery kinds.
     pub received_op: u64,
+    /// Set by a reply: the end of the prefix that the backup holds with proof in the current view.
+    /// The primary finds replication gaps from it. Zero in the recovery kinds.
     pub held_op: u64,
+    /// Probe: the primary's applied frontier (`commit_min`), for retention fallback. The reply
+    /// echoes it. Zero in the recovery kinds.
     pub commit_op: u64,
+    /// [`Self::PROBE`], [`Self::REPLY`], [`Self::RECOVERY_PROBE`] or [`Self::RECOVERY_REPLY`].
+    /// `validate` refuses any other value.
     pub kind: u8,
+    /// 0 or 1. A reply sets 1 when it certifies `received_op`, and a recovery reply when the
+    /// sender's storage is trusted. A recovery probe sends 0.
     pub ready: u8,
-    pub reserved: [u8; 70],
+    /// Recovery replies only, see [`Self::NO_HISTORY_RECORD`],
+    /// [`Self::HISTORY_MISSING`] and [`Self::COPY_GONE`].
+    pub recovery_flags: u8,
+    /// Zero padding that aligns `incarnation` to 16 bytes.
+    pub reserved_gap: [u8; 5],
+    /// Recovery kinds only: the sender's per-boot incarnation. A probe whose
+    /// challenge differs from it asks which incarnation the receiver runs.
+    pub incarnation: u128,
+    /// Recovery kinds only, a bitmask of node ids: in a metadata probe the nodes
+    /// it asks the receiver to retire as lost, in a reply the nodes its sender retired.
+    pub retired_nodes: u32,
+    /// Bytes 212..256. Zero.
+    pub reserved: [u8; 44],
 }
 
 const _: () = {
     assert!(size_of::<PrepareProgressHeader>() == HEADER_SIZE);
     assert!(offset_of!(PrepareProgressHeader, nonce) == 128);
     assert!(offset_of!(PrepareProgressHeader, partition_incarnation) == 144);
-    assert!(offset_of!(PrepareProgressHeader, reserved) + size_of::<[u8; 70]>() == HEADER_SIZE);
+    assert!(offset_of!(PrepareProgressHeader, kind) == 184);
+    assert!(offset_of!(PrepareProgressHeader, recovery_flags) == 186);
+    assert!(offset_of!(PrepareProgressHeader, incarnation) == 192);
+    assert!(offset_of!(PrepareProgressHeader, retired_nodes) == 208);
+    assert!(offset_of!(PrepareProgressHeader, reserved) + size_of::<[u8; 44]>() == HEADER_SIZE);
 };
 
 impl ConsensusHeader for PrepareProgressHeader {
@@ -1645,7 +1912,28 @@ impl ConsensusHeader for PrepareProgressHeader {
         if self.release != 0 {
             return Err(ConsensusError::InvalidField("release != 0".to_string()));
         }
-        if self.kind > Self::REPLY || self.ready > 1 {
+        let recovery = self.kind >= Self::RECOVERY_PROBE;
+        if self.kind > Self::RECOVERY_REPLY
+            || self.ready > 1
+            || (recovery
+                && ((self.nonce == 0 && self.observed_op == 0)
+                    || self.received_op != 0
+                    || self.held_op != 0
+                    || self.commit_op != 0
+                    || self.incarnation == 0
+                    || (self.kind == Self::RECOVERY_PROBE
+                        && (self.ready != 0 || self.recovery_flags & !Self::STORAGE_EMPTY != 0))
+                    || (self.kind == Self::RECOVERY_REPLY
+                        && self.recovery_flags & Self::STORAGE_EMPTY != 0)))
+            || (!recovery
+                && (self.incarnation != 0 || self.recovery_flags != 0 || self.retired_nodes != 0))
+            || self.recovery_flags
+                & !(Self::NO_HISTORY_RECORD
+                    | Self::HISTORY_MISSING
+                    | Self::COPY_GONE
+                    | Self::STORAGE_EMPTY)
+                != 0
+        {
             return Err(ConsensusError::InvalidField(
                 "prepare_progress: invalid fields".to_string(),
             ));
@@ -1655,8 +1943,39 @@ impl ConsensusHeader for PrepareProgressHeader {
 }
 
 impl PrepareProgressHeader {
+    /// [`Self::kind`] of a replication progress probe, from the primary.
     pub const PROBE: u8 = 0;
+    /// [`Self::kind`] of the backup's answer to a [`Self::PROBE`].
     pub const REPLY: u8 = 1;
+    /// [`Self::kind`] of a storage recovery probe, which carries a 128-bit challenge.
+    pub const RECOVERY_PROBE: u8 = 2;
+    /// [`Self::kind`] of the answer to a [`Self::RECOVERY_PROBE`], which echoes its challenge.
+    pub const RECOVERY_REPLY: u8 = 3;
+    /// [`Self::recovery_flags`] bit: the sender's copy can have acknowledged nothing.
+    pub const NO_HISTORY_RECORD: u8 = 1;
+    /// [`Self::recovery_flags`] bit: the sender's copy cannot serve its history yet.
+    pub const HISTORY_MISSING: u8 = 1 << 1;
+    /// [`Self::recovery_flags`] bit: the sender's disk began after the partition
+    /// was created and holds no record of it.
+    pub const COPY_GONE: u8 = 1 << 2;
+    /// [`Self::recovery_flags`] bit of a metadata probe: the sender's metadata
+    /// store held nothing when it booted.
+    pub const STORAGE_EMPTY: u8 = 1 << 3;
+
+    /// Store a 128-bit recovery challenge: the low 64 bits in `nonce`, the high 64 bits in
+    /// `observed_op`. The inverse of [`Self::recovery_challenge`].
+    pub const fn set_recovery_challenge(&mut self, challenge: u128) {
+        let bytes = challenge.to_le_bytes();
+        let (words, _) = bytes.as_chunks::<8>();
+        self.nonce = u64::from_le_bytes(words[0]);
+        self.observed_op = u64::from_le_bytes(words[1]);
+    }
+
+    /// The 128-bit challenge a recovery frame carries in `nonce` and `observed_op`.
+    #[must_use]
+    pub fn recovery_challenge(&self) -> u128 {
+        (u128::from(self.observed_op) << 64) | u128::from(self.nonce)
+    }
 }
 
 // StartViewChangeHeader - failure detection (header-only)
@@ -1665,25 +1984,41 @@ impl PrepareProgressHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct StartViewChangeHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes. The frame is header-only, so [`HEADER_SIZE`].
     pub size: u32,
+    /// The view that the sender proposes to move to.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::StartViewChange`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the sender.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 144..256. Zero.
     pub reserved: [u8; 112],
 }
 const _: () = {
     assert!(size_of::<StartViewChangeHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(StartViewChangeHeader, group)
-            == offset_of!(StartViewChangeHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StartViewChangeHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(StartViewChangeHeader, reserved) + size_of::<[u8; 112]>() == HEADER_SIZE);
     assert!(offset_of!(StartViewChangeHeader, partition_incarnation) == 136);
@@ -1731,20 +2066,36 @@ impl ConsensusHeader for StartViewChangeHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct DoViewChangeHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus a suffix of whole [`PrepareHeader`]s, at
+    /// most [`DVC_HEADERS_MAX`].
     pub size: u32,
+    /// The view that the vote is for. `validate` refuses a `log_view` above it.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::DoViewChange`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the sender.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     /// Highest op-number in this replica's log.
     pub op: u64,
     /// Highest committed op.
     pub commit: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
     /// View when status was last normal (key for log selection).
     pub log_view: u32,
@@ -1752,6 +2103,21 @@ pub struct DoViewChangeHeader {
     /// log after a restart and has not adopted a settled view since, so ops past
     /// its head may be ones it acknowledged and lost. Such a log can neither be
     /// canonical nor nack anything while a quorum of trusted senders reports.
+    ///
+    /// Bit 1, [`Self::FLAG_LOG_SCANNED`]: the sender built this vote from its
+    /// own journal. Only this bit tells the log-less vote of a replica barred
+    /// from electing from a vote over an empty journal.
+    ///
+    /// Bit 2, [`Self::FLAG_NO_HISTORY_RECORD`]: the sender's copy held no record
+    /// that it could have acknowledged anything. It then acknowledges nothing in
+    /// a lower view, and a receiver drops the vote once it registers another
+    /// life of the sender, so the claim holds at merge time.
+    ///
+    /// Bit 3, [`Self::FLAG_COPY_GONE`]: the sender's disk began after the
+    /// partition was created and holds no record of it, so the copy was either
+    /// lost with an earlier disk or never built. Unlike a copy that holds its
+    /// record and is barred, it hides an acknowledgement only behind a storage
+    /// fault.
     ///
     /// Carved from the head of the former `reserved` region. Zero reads as
     /// "trusted", which is what a build predating the flag sends, so the
@@ -1762,7 +2128,15 @@ pub struct DoViewChangeHeader {
     /// from it must be safe for an older receiver to ignore, or its release must
     /// forbid mixed versions (see `core/server/README.md`, Upgrading).
     pub flags: u8,
-    pub reserved: [u8; 59],
+    /// Bytes 157..160. Zero. `validate` does not check it, so a field taken from it later must be
+    /// safe for an older receiver to ignore.
+    pub reserved: [u8; 3],
+    /// The sender's per-boot incarnation. A receiver counts the vote only from
+    /// the incarnation it registered for the sender.
+    pub incarnation: u128,
+    /// Bytes 176..216. Zero.
+    pub reserved_tail: [u8; 40],
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
     /// Bit `i` set means the sender proves it never prepared suffix entry `i`, so
     /// that entry never reached a replication quorum through this replica. A new
@@ -1790,7 +2164,7 @@ const _: () = {
     assert!(size_of::<DoViewChangeHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(DoViewChangeHeader, op)
-            == offset_of!(DoViewChangeHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(DoViewChangeHeader, configuration_epoch) + size_of::<u64>()
     );
     // op/commit/group/log_view keep their pre-bitset offsets.
     assert!(offset_of!(DoViewChangeHeader, op) == 128);
@@ -1799,6 +2173,8 @@ const _: () = {
     assert!(offset_of!(DoViewChangeHeader, log_view) == 152);
     assert!(offset_of!(DoViewChangeHeader, flags) == 156);
     assert!(offset_of!(DoViewChangeHeader, reserved) == 157);
+    assert!(offset_of!(DoViewChangeHeader, incarnation) == 160);
+    assert!(offset_of!(DoViewChangeHeader, reserved_tail) == 176);
     // Both bitsets are last and 16-aligned, so the struct has no padding
     // (`NoUninit` would reject any).
     assert!(offset_of!(DoViewChangeHeader, nack_bitset) % 16 == 0);
@@ -1809,7 +2185,7 @@ const _: () = {
     );
     assert!(offset_of!(DoViewChangeHeader, present_bitset) + size_of::<u128>() == HEADER_SIZE);
     assert!(offset_of!(DoViewChangeHeader, partition_incarnation) == 216);
-    assert!(offset_of!(DoViewChangeHeader, reserved) + size_of::<[u8; 59]>() == 216);
+    assert!(offset_of!(DoViewChangeHeader, reserved_tail) + size_of::<[u8; 40]>() == 216);
 };
 
 /// Suffix headers a `DoViewChange` may carry: one bit per entry in each of the two
@@ -1890,13 +2266,40 @@ impl ConsensusHeader for DoViewChangeHeader {
 impl DoViewChangeHeader {
     /// See [`Self::flags`].
     pub const FLAG_UNTRUSTED_LOG: u8 = 1;
+    /// See [`Self::flags`].
+    pub const FLAG_LOG_SCANNED: u8 = 1 << 1;
+    /// See [`Self::flags`].
+    pub const FLAG_NO_HISTORY_RECORD: u8 = 1 << 2;
+    /// See [`Self::flags`].
+    pub const FLAG_COPY_GONE: u8 = 1 << 3;
     /// Every flag bit this build understands.
-    pub const FLAGS_KNOWN: u8 = Self::FLAG_UNTRUSTED_LOG;
+    pub const FLAGS_KNOWN: u8 = Self::FLAG_UNTRUSTED_LOG
+        | Self::FLAG_LOG_SCANNED
+        | Self::FLAG_NO_HISTORY_RECORD
+        | Self::FLAG_COPY_GONE;
 
     /// Whether the sender marked its log untrusted. See [`Self::flags`].
     #[must_use]
     pub const fn untrusted_log(&self) -> bool {
         self.flags & Self::FLAG_UNTRUSTED_LOG != 0
+    }
+
+    /// Whether the sender built the vote from its own journal. See [`Self::flags`].
+    #[must_use]
+    pub const fn log_scanned(&self) -> bool {
+        self.flags & Self::FLAG_LOG_SCANNED != 0
+    }
+
+    /// Whether the sender holds no history record. See [`Self::flags`].
+    #[must_use]
+    pub const fn no_history_record(&self) -> bool {
+        self.flags & Self::FLAG_NO_HISTORY_RECORD != 0
+    }
+
+    /// Whether the sender's copy is gone from its disk. See [`Self::flags`].
+    #[must_use]
+    pub const fn copy_gone(&self) -> bool {
+        self.flags & Self::FLAG_COPY_GONE != 0
     }
 
     /// Number of `PrepareHeader`s in the body.
@@ -1947,22 +2350,40 @@ fn suffix_len_of(frame: &str, size: u32) -> Result<usize, ConsensusError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct StartViewHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus a suffix of whole [`PrepareHeader`]s, at
+    /// most [`DVC_HEADERS_MAX`].
     pub size: u32,
+    /// The new view.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::StartView`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the new primary.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
     /// Highest op in the new primary's log.
     pub op: u64,
     /// max(commit) from all DVCs.
     pub commit: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 160..240. Zero.
     pub reserved: [u8; 80],
     /// Sender's incarnation, echoed from the `RequestStartView` this answers so a
     /// recovering replica can prove the reply post-dates its restart (see
@@ -1981,7 +2402,7 @@ const _: () = {
     // op/commit/group keep their pre-incarnation offsets.
     assert!(
         offset_of!(StartViewHeader, op)
-            == offset_of!(StartViewHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StartViewHeader, configuration_epoch) + size_of::<u64>()
     );
     // `incarnation` is last and 16-aligned, so the struct has no padding.
     assert!(offset_of!(StartViewHeader, incarnation) + size_of::<u128>() == HEADER_SIZE);
@@ -2032,7 +2453,7 @@ impl ConsensusHeader for StartViewHeader {
                 "commit cannot exceed op".to_string(),
             ));
         }
-        self.suffix_len()?;
+        let _: usize = self.suffix_len()?;
         Ok(())
     }
 }
@@ -2065,18 +2486,34 @@ impl StartViewHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct RequestStartViewHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes. The frame is header-only, so [`HEADER_SIZE`].
     pub size: u32,
+    /// The requester's view. Peers use it to fence stale duplicates.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::RequestStartView`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the requester.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 144..240. Zero.
     pub reserved: [u8; 96],
     /// The requester's per-boot incarnation, echoed back in the answering
     /// `StartView` so a reply from a previous incarnation is detectable.
@@ -2092,7 +2529,7 @@ const _: () = {
     // group keeps its pre-incarnation offset.
     assert!(
         offset_of!(RequestStartViewHeader, group)
-            == offset_of!(RequestStartViewHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestStartViewHeader, configuration_epoch) + size_of::<u64>()
     );
     // `incarnation` is last and 16-aligned, so the struct has no padding.
     assert!(offset_of!(RequestStartViewHeader, incarnation) + size_of::<u128>() == HEADER_SIZE);
@@ -2153,28 +2590,47 @@ impl ConsensusHeader for RequestStartViewHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct RequestPreparesHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes. The frame is header-only, so [`HEADER_SIZE`].
     pub size: u32,
+    /// View of the sender in this group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::RequestPrepares`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the requester.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Repair request id. The `RepairDone` or `RangeEvicted` frame that ends the stream echoes it.
     pub nonce: u128,
+    /// First op of the requested range, from 1. `validate` refuses 0 and a `from_op` above `to_op`.
     pub from_op: u64,
+    /// Last op of the requested range, inclusive.
     pub to_op: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 176..256. Zero.
     pub reserved: [u8; 80],
 }
 const _: () = {
     assert!(size_of::<RequestPreparesHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RequestPreparesHeader, nonce)
-            == offset_of!(RequestPreparesHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestPreparesHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(RequestPreparesHeader, reserved) + size_of::<[u8; 80]>() == HEADER_SIZE);
     assert!(offset_of!(RequestPreparesHeader, partition_incarnation) == 168);
@@ -2228,28 +2684,47 @@ impl ConsensusHeader for RequestPreparesHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct RepairRangeReplyHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the body.
     pub size: u32,
+    /// View of the sender in this group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::RepairDone`] or [`Command::RangeEvicted`]: one layout serves both. `validate`
+    /// refuses any other command.
     pub command: Command,
+    /// Group member index of the sender.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Echo of the [`RequestPreparesHeader::nonce`] that this frame answers.
     pub nonce: u128,
     /// `RepairDone`: last op served. `RangeEvicted`: oldest retained op.
     pub op: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 168..256. Zero.
     pub reserved: [u8; 88],
 }
 const _: () = {
     assert!(size_of::<RepairRangeReplyHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RepairRangeReplyHeader, nonce)
-            == offset_of!(RepairRangeReplyHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RepairRangeReplyHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(RepairRangeReplyHeader, reserved) + size_of::<[u8; 88]>() == HEADER_SIZE);
     assert!(offset_of!(RepairRangeReplyHeader, partition_incarnation) == 160);
@@ -2312,26 +2787,43 @@ impl ConsensusHeader for RepairRangeReplyHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct RequestStateTransferHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender in this group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::RequestStateTransfer`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the requester.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Transfer session id, minted by the requester. Every frame of the transfer carries it.
     pub nonce: u128,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 160..256. Zero.
     pub reserved: [u8; 96],
 }
 const _: () = {
     assert!(size_of::<RequestStateTransferHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RequestStateTransferHeader, nonce)
-            == offset_of!(RequestStateTransferHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestStateTransferHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(RequestStateTransferHeader, reserved) + size_of::<[u8; 96]>() == HEADER_SIZE
@@ -2361,7 +2853,10 @@ impl ConsensusHeader for RequestStateTransferHeader {
         self.size
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`HEADER_SIZE` is 256 bytes, which fits in u32"
+    )]
     fn validate(&self) -> Result<(), ConsensusError> {
         if self.command != Command::RequestStateTransfer {
             return Err(ConsensusError::InvalidCommand {
@@ -2396,21 +2891,40 @@ impl ConsensusHeader for RequestStateTransferHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct StateTransferTargetHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the state manifest. Exactly
+    /// [`HEADER_SIZE`] on a refusal (`available == 0`).
     pub size: u32,
+    /// View of the sender in this group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::StateTransferTarget`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the sender.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Echo of the [`RequestStateTransferHeader::nonce`] that this descriptor answers.
     pub nonce: u128,
     /// Serving primary's applied frontier (`commit_min`) when the descriptor
     /// was built. The receiver's tail repair targets past this.
     pub commit_op: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// 1 when the body carries the state manifest, 0 for a header-only refusal. `validate` refuses
+    /// any other value.
     pub available: u8,
     /// Set on an `available == 0` refusal that means "not right now" rather than
     /// "this node is broken".
@@ -2442,14 +2956,16 @@ pub struct StateTransferTargetHeader {
     /// and an empty log is trivially caught up) could hand a data-holding
     /// rejoiner an empty offer that unlinks its chain.
     pub commit_max: u64,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 184..256. Zero.
     pub reserved: [u8; 72],
 }
 const _: () = {
     assert!(size_of::<StateTransferTargetHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(StateTransferTargetHeader, nonce)
-            == offset_of!(StateTransferTargetHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StateTransferTargetHeader, configuration_epoch) + size_of::<u64>()
     );
     // The pre-existing published offsets. New fields grow into the reserved
     // tail only; a change that moves one of these is a wire break.
@@ -2535,31 +3051,51 @@ impl ConsensusHeader for StateTransferTargetHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct RequestStateChunkHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender in this group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::RequestStateChunk`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the requester.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Transfer session id, see [`RequestStateTransferHeader::nonce`].
     pub nonce: u128,
+    /// Byte offset of the requested chunk in the artifact.
     pub offset: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
+    /// Requested chunk length in bytes, nonzero. The serving node clamps it to its own chunk size
+    /// and the bus limit.
     pub len: u32,
     /// Index into the offered state manifest. Range-checked by the serving
     /// handler against the cached offer (the header cannot know the count).
     pub artifact: u32,
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
+    /// Bytes 176..256. Zero.
     pub reserved: [u8; 80],
 }
 const _: () = {
     assert!(size_of::<RequestStateChunkHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(RequestStateChunkHeader, nonce)
-            == offset_of!(RequestStateChunkHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(RequestStateChunkHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(offset_of!(RequestStateChunkHeader, reserved) + size_of::<[u8; 80]>() == HEADER_SIZE);
     assert!(offset_of!(RequestStateChunkHeader, partition_incarnation) == 168);
@@ -2587,7 +3123,10 @@ impl ConsensusHeader for RequestStateChunkHeader {
         self.size
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`HEADER_SIZE` is 256 bytes, which fits in u32"
+    )]
     fn validate(&self) -> Result<(), ConsensusError> {
         if self.command != Command::RequestStateChunk {
             return Err(ConsensusError::InvalidCommand {
@@ -2622,30 +3161,50 @@ impl ConsensusHeader for RequestStateChunkHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct StateChunkHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the chunk payload. `validate` refuses a
+    /// size below [`HEADER_SIZE`].
     pub size: u32,
+    /// View of the sender in this group.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::StateChunk`]. `validate` refuses any other command.
     pub command: Command,
+    /// Group member index of the sender.
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    /// Reserved bytes 62..120 of the shared frame prefix. Zero.
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 
+    /// Transfer session id, see [`RequestStateTransferHeader::nonce`].
     pub nonce: u128,
+    /// Byte offset of this chunk in the artifact. The body is the chunk.
     pub offset: u64,
+    /// Consensus group id: [`METADATA_GROUP`](crate::namespace::METADATA_GROUP) for the metadata
+    /// plane, otherwise the packed stream, topic and partition key of [`crate::namespace`].
     pub group: u64,
     /// Index into the offered state manifest. Range-checked by the receiving
     /// handler against its accepted manifest.
     pub artifact: u32,
+    /// Bytes 164..248. Zero.
     pub reserved: [u8; 84],
+    /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
 }
 const _: () = {
     assert!(size_of::<StateChunkHeader>() == HEADER_SIZE);
     assert!(
         offset_of!(StateChunkHeader, nonce)
-            == offset_of!(StateChunkHeader, reserved_frame) + size_of::<[u8; 66]>()
+            == offset_of!(StateChunkHeader, configuration_epoch) + size_of::<u64>()
     );
     assert!(
         offset_of!(StateChunkHeader, reserved) + size_of::<[u8; 84]>()
@@ -2714,14 +3273,26 @@ impl ConsensusHeader for StateChunkHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct ForwardRegisterHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// [`HEADER_SIZE`] plus the fixed-size register request body. `validate` refuses any other
+    /// size.
     pub size: u32,
+    /// View of the sender.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::ForwardRegister`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the backup that forwards the login.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
 
     /// The login frame's consensus client id, proposed verbatim by the primary.
@@ -2734,6 +3305,7 @@ pub struct ForwardRegisterHeader {
     /// The acting user the backup authenticated. The trust payload: the primary
     /// proposes the register under this id without re-verifying credentials.
     pub user_id: u32,
+    /// Bytes 164..256. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 92],
 }
 const _: () = {
@@ -2771,6 +3343,11 @@ impl ConsensusHeader for ForwardRegisterHeader {
         self.size
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the header plus the fixed register body is a few hundred bytes, far below \
+                  u32::MAX"
+    )]
     fn validate(&self) -> Result<(), ConsensusError> {
         if self.command != Command::ForwardRegister {
             return Err(ConsensusError::InvalidCommand {
@@ -2804,14 +3381,24 @@ impl ConsensusHeader for ForwardRegisterHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct ForwardRegisterResultHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::ForwardRegisterResult`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the metadata primary.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
 
     /// Echo of [`ForwardRegisterHeader::nonce`]; with `client`, the backup's
@@ -2828,7 +3415,9 @@ pub struct ForwardRegisterResultHeader {
     /// that must resume numbering. Zero unless `outcome` is
     /// [`ForwardRegisterOutcome::Ok`].
     pub watermark: u64,
+    /// Bytes 176..255. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 79],
+    /// Byte 255. The primary's verdict.
     pub outcome: ForwardRegisterOutcome,
 }
 const _: () = {
@@ -2859,13 +3448,18 @@ const _: () = {
 pub enum ForwardRegisterOutcome {
     /// Committed; `epoch` and `watermark` carry the bind.
     Ok = 0,
+    /// Transient: the receiver is not the metadata primary in a normal view.
     NotPrimary = 1,
     /// Reserved: the register submit parks instead of bouncing when the
     /// primary is not caught up, so nothing produces this today. Wire-pinned,
     /// so it must keep its discriminant either way.
     NotCaughtUp = 2,
+    /// Transient: the primary's prepare queue is full.
     PipelineFull = 3,
+    /// Transient: a prepare of this client is already in flight.
     InProgress = 4,
+    /// Transient: the prepare was canceled before commit, for example when a view change reset the
+    /// pipeline. Any other transient submit error maps here too.
     Canceled = 5,
     /// Terminal: the presented client id belongs to another user.
     ClientIdOwnedByAnotherUser = 6,
@@ -2937,14 +3531,24 @@ fn validate_forward_register_frame(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct ForwardLogoutHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::ForwardLogout`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the backup that owns the session.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
 
     /// The consensus client id whose table entry should be removed.
@@ -2955,6 +3559,7 @@ pub struct ForwardLogoutHeader {
     pub session: u64,
     /// The client's request number, or the server's synthetic disconnect id.
     pub request: u64,
+    /// Bytes 176..256. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 80],
 }
 const _: () = {
@@ -3017,14 +3622,24 @@ impl ConsensusHeader for ForwardLogoutHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct ForwardLogoutResultHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Unused: the frame is header-only.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Always [`HEADER_SIZE`]: the frame is header-only, and `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender.
     pub view: u32,
+    /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,
+    /// [`Command::ForwardLogoutResult`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the metadata primary.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero.
     pub reserved_frame: [u8; 66],
 
     /// Echo of [`ForwardLogoutHeader::nonce`].
@@ -3034,7 +3649,9 @@ pub struct ForwardLogoutResultHeader {
     /// Committed Logout op, or the current commit for an idempotent no-op.
     /// Zero unless `outcome` is [`ForwardLogoutOutcome::Ok`].
     pub commit: u64,
+    /// Bytes 168..255. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 87],
+    /// Byte 255. The primary's verdict.
     pub outcome: ForwardLogoutOutcome,
 }
 const _: () = {
@@ -3055,12 +3672,21 @@ const _: () = {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, NoUninit, CheckedBitPattern)]
 #[repr(u8)]
 pub enum ForwardLogoutOutcome {
+    /// Committed: `commit` carries the Logout op, or the current commit when the session was
+    /// already gone.
     Ok = 0,
+    /// Transient: the receiver is not the metadata primary in a normal view.
     NotPrimary = 1,
+    /// Transient: the primary's prepare queue is full.
     PipelineFull = 2,
+    /// Transient: a prepare of this client is already in flight.
     InProgress = 3,
+    /// Transient: the prepare was canceled before commit, for example when a view change reset the
+    /// pipeline.
     Canceled = 4,
+    /// The request is at or below the client's watermark, and its receipt is gone.
     RequestTooOld = 5,
+    /// The request identity belongs to another operation.
     OperationMismatch = 6,
 }
 
@@ -3127,7 +3753,10 @@ fn validate_forward_logout_frame(
     Ok(())
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`HEADER_SIZE` is 256 bytes, which fits in u32"
+)]
 fn validate_forward_frame(
     size: u32,
     client: u128,
@@ -3183,19 +3812,34 @@ pub const LIFECYCLE_COMPLETION_SIZE: usize = 2 * size_of::<u32>() + size_of::<u6
 #[derive(Debug, Clone, Copy, PartialEq, Eq, CheckedBitPattern, NoUninit)]
 #[repr(C)]
 pub struct ForwardCompletionHeader {
+    /// Frame seal: [`ConsensusHeader::frame_checksum`] over bytes 16..256, stamped last by
+    /// [`ConsensusHeader::seal`]. Typed parses check it with `verify_frame` before `validate`.
     pub checksum: u128,
+    /// Checksum of the body, the bytes from [`HEADER_SIZE`] up to `size`, where the sender seals
+    /// it, and zero where it does not. The frame seal covers this field.
     pub checksum_body: u128,
+    /// Cluster id, equal on every node of one cluster.
     pub cluster: u128,
+    /// Total frame length in bytes: [`HEADER_SIZE`] plus the body, whose size `operation` fixes.
+    /// `validate` refuses any other size.
     pub size: u32,
+    /// View of the sender.
     pub view: u32,
+    /// Zero: the wire has no release channel. `validate` refuses any other value.
     pub release: u32,
+    /// [`Command::ForwardCompletion`]. `validate` refuses any other command.
     pub command: Command,
+    /// Id of the backup that relays the completion.
     pub replica: u8,
+    /// Rest of the shared frame prefix, bytes 62..128. Zero: `validate` refuses a nonzero byte.
     pub reserved_frame: [u8; 66],
 
     /// The shard that built a lifecycle batch. Zero for a revocation.
     pub reporter: u16,
+    /// The operation the primary proposes: `CompleteLifecycle`, `CompleteConsumerGroupRevocation`
+    /// or `TruncatePartition`. `validate` refuses any other.
     pub operation: Operation,
+    /// Bytes 131..256. Zero: `validate` refuses a nonzero byte.
     pub reserved: [u8; 125],
 }
 const _: () = {
@@ -3267,10 +3911,56 @@ impl ConsensusHeader for ForwardCompletionHeader {
                 }),
             Operation::CompleteConsumerGroupRevocation => body_size == Self::REVOCATION_BODY_SIZE,
             Operation::TruncatePartition => body_size == Self::RETENTION_TRUNCATION_BODY_SIZE,
-            _ => {
+            Operation::ReportClusterTransition => {
+                ReportClusterTransitionRequest::is_encoded_size(body_size)
+            }
+            Operation::Reserved
+            | Operation::Register
+            | Operation::NonReplicated
+            | Operation::Logout
+            | Operation::CreateTopicWithAssignments
+            | Operation::CreatePartitionsWithAssignments
+            | Operation::RemoveConsumerGroupMember
+            | Operation::FinalizeSession
+            | Operation::UpdateStreamResolved
+            | Operation::UpdateTopicResolved
+            | Operation::UpdateUserResolved
+            | Operation::RewrapStreamKeys
+            | Operation::ShadowTopic
+            | Operation::ManageClusterResolved
+            | Operation::BindClusterNode
+            | Operation::CreateStream
+            | Operation::DeleteStream
+            | Operation::CreateTopic
+            | Operation::DeleteTopic
+            | Operation::CreatePartitions
+            | Operation::DeletePartitions
+            | Operation::DeleteSegments
+            | Operation::CreateConsumerGroup
+            | Operation::DeleteConsumerGroup
+            | Operation::CreateUser
+            | Operation::DeleteUser
+            | Operation::ChangePassword
+            | Operation::UpdatePermissions
+            | Operation::CreatePersonalAccessToken
+            | Operation::DeletePersonalAccessToken
+            | Operation::JoinConsumerGroup
+            | Operation::LeaveConsumerGroup
+            | Operation::UpdateResource
+            | Operation::RetireGeoOrigin
+            | Operation::ManageCluster
+            | Operation::SendMessages
+            | Operation::StoreConsumerOffset
+            | Operation::DeleteConsumerOffset
+            | Operation::RetireSession
+            | Operation::InstallConsumerGroupOwner
+            | Operation::TransitionPartitionHistory
+            | Operation::RetireConsumerGroupOwners
+            | Operation::StateMachineCommand
+            | Operation::RollSegment => {
                 return Err(ConsensusError::InvalidField(
-                    "forward completion operation must be a partition completion or a \
-                     retention truncation"
+                    "forward completion operation must be a partition completion, a \
+                     retention truncation or a cluster transition report"
                         .to_string(),
                 ));
             }
@@ -3302,1259 +3992,4 @@ impl ConsensusHeader for ForwardCompletionHeader {
 // Tests
 
 #[cfg(test)]
-mod tests {
-    use std::mem::offset_of;
-
-    // The byte-level twin exists for frames whose operation byte does not
-    // cast; if it ever disagrees with the typed method, a genuine
-    // newer-release prepare would be reported as corruption.
-    #[test]
-    fn byte_level_identity_checksum_matches_the_typed_method() {
-        let mut header = PrepareHeader {
-            command: Command::Prepare,
-            view: 42,
-            op: 7,
-            client: 0xCAFE,
-            operation: Operation::CreateStream,
-            size: u32::try_from(HEADER_SIZE).expect("header size fits in u32"),
-            ..Default::default()
-        };
-        header.checksum = header.identity_checksum();
-
-        let bytes: &[u8; HEADER_SIZE] = bytemuck::bytes_of(&header)
-            .try_into()
-            .expect("a consensus header is HEADER_SIZE bytes");
-        assert_eq!(
-            prepare_identity_checksum_bytes(bytes),
-            header.identity_checksum()
-        );
-    }
-    use super::prepare_identity_checksum_bytes;
-    use super::{
-        Command, CommitHeader, CommitReplyHeader, ConsensusError, ConsensusHeader,
-        DoViewChangeHeader, EvictionHeader, EvictionReason, ForwardCompletionHeader,
-        ForwardLogoutHeader, ForwardLogoutOutcome, ForwardLogoutResultHeader,
-        ForwardRegisterHeader, ForwardRegisterOutcome, ForwardRegisterResultHeader, GenericHeader,
-        HEADER_SIZE, LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE,
-        LIFECYCLE_COMPLETIONS_MAX, Operation, PrepareHeader, PrepareOkHeader,
-        PrepareProgressHeader, RepairPrepareHeader, RepairRangeReplyHeader, ReplyHeader,
-        RequestHeader, RequestPreparesHeader, RequestStartViewHeader, RequestStateChunkHeader,
-        RequestStateTransferHeader, RoutedRequestHeader, StartViewChangeHeader, StartViewHeader,
-        StateChunkHeader, StateTransferTargetHeader,
-    };
-    use aligned_vec::{AVec, ConstAlign};
-
-    // bytemuck requires 16-byte alignment (see `ConsensusHeader` trait doc).
-    // `BytesMut::zeroed` works on glibc by accident, fails under Miri.
-    fn aligned_zeroed(size: usize) -> AVec<u8, ConstAlign<16>> {
-        let mut v: AVec<u8, ConstAlign<16>> = AVec::new(16);
-        v.resize(size, 0);
-        v
-    }
-
-    /// A header-sized frame that satisfies `bytemuck`'s 16-byte alignment.
-    #[repr(C, align(16))]
-    struct AlignedFrame([u8; HEADER_SIZE]);
-
-    /// A minimal well-formed header of type `H`: own command and size, everything
-    /// else zero. Enough for the seal, which reads bytes rather than fields.
-    fn control_header<H: ConsensusHeader>() -> H {
-        const COMMAND_OFF: usize = std::mem::offset_of!(GenericHeader, command);
-        const SIZE_OFF: usize = std::mem::offset_of!(GenericHeader, size);
-
-        let frame_len = u32::try_from(HEADER_SIZE).expect("HEADER_SIZE fits u32");
-        let mut frame = AlignedFrame([0u8; HEADER_SIZE]);
-        frame.0[COMMAND_OFF] = H::COMMAND as u8;
-        frame.0[SIZE_OFF..SIZE_OFF + 4].copy_from_slice(&frame_len.to_le_bytes());
-        *bytemuck::checked::try_from_bytes::<H>(&frame.0).expect("a zeroed frame is a valid header")
-    }
-
-    /// Seal a header, flip one bit at `offset`, and report `verify_frame`'s verdict.
-    fn tamper<H: ConsensusHeader>(mut header: H, offset: usize) -> Result<(), ConsensusError> {
-        header.seal();
-        let mut frame = AlignedFrame([0u8; HEADER_SIZE]);
-        frame.0.copy_from_slice(bytemuck::bytes_of(&header));
-        frame.0[offset] ^= 0x01;
-        let tampered = bytemuck::checked::try_from_bytes::<H>(&frame.0)
-            .expect("a single flipped bit stays a valid bit pattern here");
-        tampered.verify_frame()
-    }
-
-    #[test]
-    fn given_a_sealed_control_header_when_verifying_should_accept() {
-        macro_rules! seals {
-            ($($header:ty),+ $(,)?) => {$({
-                assert!(
-                    <$header>::FRAME_SEALED,
-                    "{} is a replica-to-replica control header and must seal",
-                    stringify!($header),
-                );
-                let mut header = control_header::<$header>();
-                header.seal();
-                assert_eq!(
-                    header.verify_frame(),
-                    Ok(()),
-                    "{} must accept its own seal",
-                    stringify!($header),
-                );
-            })+};
-        }
-        seals!(
-            PrepareOkHeader,
-            CommitHeader,
-            CommitReplyHeader,
-            PrepareProgressHeader,
-            StartViewChangeHeader,
-            DoViewChangeHeader,
-            StartViewHeader,
-            RequestStartViewHeader,
-            RequestPreparesHeader,
-            RepairRangeReplyHeader,
-            RequestStateTransferHeader,
-            StateTransferTargetHeader,
-            RequestStateChunkHeader,
-            StateChunkHeader,
-            ForwardRegisterHeader,
-            ForwardRegisterResultHeader,
-            ForwardLogoutHeader,
-            ForwardLogoutResultHeader,
-            ForwardCompletionHeader,
-        );
-    }
-
-    #[test]
-    fn given_any_covered_byte_when_flipped_should_reject() {
-        // Why this seal exists. A `DoViewChange` nack bitset is a new primary's
-        // authority to truncate: two nacks on three replicas reach
-        // `quorum_nack_prepare` and discard a committed, client-acked op. The bitsets
-        // ride the header, and TCP's checksum will not reliably catch one bit.
-        // Every byte past `checksum` is covered, `checksum_body` included.
-        for offset in size_of::<u128>()..HEADER_SIZE {
-            let header = control_header::<DoViewChangeHeader>();
-            // Skip offsets where the flipped bit is an invalid bit pattern, which
-            // `try_from_bytes` rejects one layer earlier.
-            if offset == std::mem::offset_of!(DoViewChangeHeader, command) {
-                continue;
-            }
-            assert!(
-                matches!(
-                    tamper(header, offset),
-                    Err(ConsensusError::FrameChecksumMismatch { .. })
-                ),
-                "byte {offset} is inside the seal and must be covered"
-            );
-        }
-    }
-
-    #[test]
-    fn given_a_sealed_partition_control_frame_when_its_incarnation_changes_should_reject() {
-        const INCARNATION: u64 = 0x0123_4567_89AB_CDEF;
-        macro_rules! check_incarnation {
-            ($($header:ty),+ $(,)?) => {$({
-                let mut header = control_header::<$header>();
-                assert_eq!(header.partition_incarnation, 0);
-                header.partition_incarnation = INCARNATION;
-                let offset = offset_of!($header, partition_incarnation);
-                assert_eq!(
-                    &bytemuck::bytes_of(&header)[offset..offset + size_of::<u64>()],
-                    &INCARNATION.to_le_bytes(),
-                );
-                for byte in offset..offset + size_of::<u64>() {
-                    assert!(
-                        matches!(tamper(header, byte), Err(ConsensusError::FrameChecksumMismatch { .. })),
-                        "{} incarnation byte {byte} must be sealed",
-                        stringify!($header),
-                    );
-                }
-            })+};
-        }
-        check_incarnation!(
-            CommitHeader,
-            CommitReplyHeader,
-            PrepareProgressHeader,
-            StartViewChangeHeader,
-            DoViewChangeHeader,
-            StartViewHeader,
-            RequestStartViewHeader,
-            RequestPreparesHeader,
-            RepairRangeReplyHeader,
-            RequestStateTransferHeader,
-            StateTransferTargetHeader,
-            RequestStateChunkHeader,
-            StateChunkHeader,
-        );
-    }
-
-    #[test]
-    fn given_an_unsealed_control_header_when_verifying_should_reject() {
-        // No presence-keying: a zero checksum is a corrupt frame, not an old one.
-        // Keying on "does this look sealed" leaves the layer bypassable by zeroing
-        // the one field that decides whether anything is checked.
-        let header = control_header::<DoViewChangeHeader>();
-        assert_eq!(header.checksum, 0);
-        assert!(matches!(
-            header.verify_frame(),
-            Err(ConsensusError::FrameChecksumMismatch { found: 0, .. })
-        ));
-    }
-
-    #[test]
-    fn given_an_identity_or_client_header_when_verifying_should_abstain() {
-        // `PrepareHeader` spends `checksum` on `identity_checksum`, which excludes
-        // `view` so a re-stamped prepare keeps one identity; the client-facing three
-        // are sealed on neither side yet. All must parse unchanged.
-        const {
-            assert!(!PrepareHeader::FRAME_SEALED);
-            assert!(!RepairPrepareHeader::FRAME_SEALED);
-            assert!(!RequestHeader::FRAME_SEALED);
-            assert!(!ReplyHeader::FRAME_SEALED);
-            assert!(!EvictionHeader::FRAME_SEALED);
-            assert!(!GenericHeader::FRAME_SEALED);
-        }
-
-        let prepare = PrepareHeader {
-            command: Command::Prepare,
-            checksum: 0xdead_beef,
-            ..Default::default()
-        };
-        assert_eq!(prepare.verify_frame(), Ok(()));
-    }
-
-    const DVC_PARTITION_INCARNATION: u64 = 0x0123_4567_89ab_cdef;
-
-    /// A `DoViewChange` as a sender stamps it, with an empty suffix.
-    fn do_view_change(flags: u8) -> DoViewChangeHeader {
-        let mut header = control_header::<DoViewChangeHeader>();
-        header.view = 7;
-        header.log_view = 5;
-        header.op = 42;
-        header.commit = 40;
-        header.group = 9;
-        header.flags = flags;
-        header.partition_incarnation = DVC_PARTITION_INCARNATION;
-        header.seal();
-        header
-    }
-
-    #[test]
-    fn given_untrusted_flag_when_round_tripped_should_keep_flag_and_field_offsets() {
-        let header = do_view_change(DoViewChangeHeader::FLAG_UNTRUSTED_LOG);
-        let mut frame = AlignedFrame([0u8; HEADER_SIZE]);
-        frame.0.copy_from_slice(bytemuck::bytes_of(&header));
-
-        assert_eq!(frame.0[156], DoViewChangeHeader::FLAG_UNTRUSTED_LOG);
-        assert_eq!(frame.0[128..136], 42u64.to_le_bytes());
-        assert_eq!(frame.0[136..144], 40u64.to_le_bytes());
-        assert_eq!(frame.0[144..152], 9u64.to_le_bytes());
-        assert_eq!(frame.0[152..156], 5u32.to_le_bytes());
-        assert!(frame.0[157..216].iter().all(|&byte| byte == 0));
-        assert_eq!(frame.0[216..224], DVC_PARTITION_INCARNATION.to_le_bytes());
-
-        let decoded = bytemuck::checked::try_from_bytes::<DoViewChangeHeader>(&frame.0)
-            .expect("a stamped header is a valid bit pattern");
-        assert_eq!(*decoded, header);
-        assert!(decoded.untrusted_log());
-        assert_eq!(decoded.verify_frame(), Ok(()));
-        assert_eq!(decoded.validate(), Ok(()));
-    }
-
-    #[test]
-    fn given_zero_flags_when_decoded_should_read_as_trusted() {
-        // What a build predating the flag sends in the same bytes.
-        let header = do_view_change(0);
-        assert!(!header.untrusted_log());
-        assert_eq!(header.validate(), Ok(()));
-    }
-
-    #[test]
-    fn given_unknown_flag_bit_when_validating_should_reject() {
-        for bit in 1..u8::BITS {
-            let header = do_view_change(DoViewChangeHeader::FLAG_UNTRUSTED_LOG | (1 << bit));
-            assert!(
-                matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
-                "flag bit {bit} has no meaning yet and must not be read past"
-            );
-        }
-    }
-
-    #[test]
-    fn all_headers_are_256_bytes() {
-        assert_eq!(size_of::<GenericHeader>(), 256);
-        assert_eq!(size_of::<RequestHeader>(), 256);
-        assert_eq!(size_of::<ReplyHeader>(), 256);
-        assert_eq!(size_of::<PrepareHeader>(), 256);
-        assert_eq!(size_of::<PrepareOkHeader>(), 256);
-        assert_eq!(size_of::<CommitHeader>(), 256);
-        assert_eq!(size_of::<StartViewChangeHeader>(), 256);
-        assert_eq!(size_of::<DoViewChangeHeader>(), 256);
-        assert_eq!(size_of::<StartViewHeader>(), 256);
-    }
-
-    #[test]
-    fn generic_header_zero_copy() {
-        let buf = aligned_zeroed(256);
-        let header: &GenericHeader = bytemuck::checked::try_from_bytes(&buf).unwrap();
-        assert_eq!(header.command, Command::Reserved);
-        assert_eq!(header.size, 0);
-    }
-
-    #[test]
-    fn request_header_zero_copy() {
-        let mut buf = aligned_zeroed(256);
-        buf[60] = Command::Request as u8;
-        // client offset = 60 + 1 (replica) + 66 (reserved_frame) = 128.
-        // validate rejects client == 0.
-        buf[128] = 1;
-        // Register (session 0, request 0 are its required values); a zeroed
-        // operation is `Reserved`, which validate rejects.
-        buf[std::mem::offset_of!(RequestHeader, operation)] = Operation::Register as u8;
-        let header: &RequestHeader = bytemuck::checked::try_from_bytes(&buf).unwrap();
-        assert_eq!(header.command, Command::Request);
-        assert!(header.validate().is_ok());
-    }
-
-    #[test]
-    fn request_header_wrong_command_fails_validation() {
-        let buf = aligned_zeroed(256);
-        let header: &RequestHeader = bytemuck::checked::try_from_bytes(&buf).unwrap();
-        assert!(header.validate().is_err());
-    }
-
-    // `Reserved` is the zero discriminant and never a real client op. Ingress
-    // must reject it, since the operation gate that would otherwise catch it
-    // runs after the dedup preflight.
-    #[test]
-    fn request_reserved_operation_rejected() {
-        let header = RequestHeader {
-            command: Command::Request,
-            client: 1,
-            operation: Operation::Reserved,
-            session: 1,
-            request: 1,
-            ..RequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn request_register_nonzero_session_rejected() {
-        let header = RequestHeader {
-            command: Command::Request,
-            operation: Operation::Register,
-            session: 5,
-            request: 0,
-            ..RequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn request_register_nonzero_request_rejected() {
-        let header = RequestHeader {
-            command: Command::Request,
-            operation: Operation::Register,
-            session: 0,
-            request: 1,
-            ..RequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn request_non_register_valid() {
-        let header = RequestHeader {
-            command: Command::Request,
-            operation: Operation::SendMessages,
-            client: 0xCAFE,
-            session: 10,
-            request: 1,
-            ..RequestHeader::default()
-        };
-        assert!(header.validate().is_ok());
-    }
-
-    #[test]
-    fn request_non_register_zero_session_rejected() {
-        let header = RequestHeader {
-            command: Command::Request,
-            operation: Operation::SendMessages,
-            session: 0,
-            request: 1,
-            ..RequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn request_non_register_zero_request_rejected() {
-        let header = RequestHeader {
-            command: Command::Request,
-            operation: Operation::SendMessages,
-            session: 10,
-            request: 0,
-            ..RequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn reply_header_zero_copy() {
-        let mut buf = aligned_zeroed(256);
-        buf[60] = Command::Reply as u8;
-        let header: &ReplyHeader = bytemuck::checked::try_from_bytes(&buf).unwrap();
-        assert_eq!(header.command, Command::Reply);
-        assert!(header.validate().is_ok());
-    }
-
-    // `status` is carved from the reserved tail; the SDK reply funnel peeks it
-    // at this offset before any body decode, and four foreign SDKs hardcode
-    // it, so a layout drift must trip here.
-    #[test]
-    fn reply_header_status_offset_and_size_pinned() {
-        use std::mem::offset_of;
-        assert_eq!(size_of::<ReplyHeader>(), HEADER_SIZE);
-        assert_eq!(offset_of!(ReplyHeader, status), 216);
-        assert_eq!(offset_of!(ReplyHeader, reserved), 220);
-        assert_eq!(
-            offset_of!(ReplyHeader, reserved) + size_of::<[u8; 36]>(),
-            HEADER_SIZE
-        );
-    }
-
-    // Routing must preserve the client prefix, including the command code
-    // in `reserved[0..4]` and the captured partition context.
-    #[test]
-    fn routed_request_group_claims_reserved_tail() {
-        use std::mem::offset_of;
-        assert_eq!(
-            offset_of!(RoutedRequestHeader, reserved),
-            offset_of!(RequestHeader, reserved)
-        );
-        assert_eq!(
-            offset_of!(RoutedRequestHeader, group),
-            offset_of!(RequestHeader, reserved) + 52
-        );
-        assert_eq!(offset_of!(RoutedRequestHeader, group), 248);
-        assert_eq!(
-            offset_of!(RoutedRequestHeader, group) + size_of::<u64>(),
-            HEADER_SIZE
-        );
-    }
-
-    // The routed shape is decoded straight off the peer wire, so it must
-    // enforce the same field rules as the client boundary; a command-only
-    // validate lets a forged `client = 0` frame reach the client table's
-    // hard assert.
-    #[test]
-    fn routed_request_zero_client_rejected() {
-        let header = RoutedRequestHeader {
-            command: Command::Request,
-            operation: Operation::SendMessages,
-            session: 10,
-            request: 1,
-            ..RoutedRequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn routed_request_reserved_operation_rejected() {
-        let header = RoutedRequestHeader {
-            command: Command::Request,
-            client: 0xCAFE,
-            session: 10,
-            request: 1,
-            ..RoutedRequestHeader::default()
-        };
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn routed_request_default_fails_validate() {
-        assert!(RoutedRequestHeader::default().validate().is_err());
-    }
-
-    #[test]
-    fn routed_request_valid_fields_accepted() {
-        let header = RoutedRequestHeader {
-            command: Command::Request,
-            operation: Operation::SendMessages,
-            client: 0xCAFE,
-            session: 10,
-            request: 1,
-            group: 7,
-            ..RoutedRequestHeader::default()
-        };
-        assert!(header.validate().is_ok());
-    }
-
-    // A nonzero status rides the reserved region, which reply `validate` does
-    // not inspect: a status-bearing reply stays valid so the SDK can peek it.
-    #[test]
-    fn reply_header_nonzero_status_still_validates() {
-        let header = ReplyHeader {
-            command: Command::Reply,
-            status: 41,
-            ..ReplyHeader::default()
-        };
-        assert!(header.validate().is_ok());
-    }
-
-    #[test]
-    fn reply_from_prepare_echoes_the_prepare_and_positions_at_its_op() {
-        let prepare = PrepareHeader {
-            checksum: 1,
-            checksum_body: 2,
-            cluster: 3,
-            size: 4,
-            view: 5,
-            release: 6,
-            command: Command::Prepare,
-            replica: 7,
-            reserved_frame: [8; 66],
-            client: 9,
-            parent: 10,
-            request_checksum: 11,
-            op: 12,
-            commit: 13,
-            timestamp: 14,
-            request: 15,
-            operation: Operation::CreateStream,
-            operation_padding: [16; 7],
-            group: 17,
-            user_id: 18,
-            retry_capacity: 31,
-            partition_incarnation: 19,
-            reserved: [23; 8],
-            session: 37,
-        };
-        let reply = ReplyHeader::from_prepare(&prepare, 20);
-        assert_eq!(reply.cluster, 3);
-        assert_eq!(reply.size, 20);
-        assert_eq!(reply.view, 5);
-        assert_eq!(reply.release, 6);
-        assert_eq!(reply.command, Command::Reply);
-        assert_eq!(reply.replica, 7);
-        assert_eq!(reply.request_checksum, 11);
-        assert_eq!(reply.client, 9);
-        assert_eq!(reply.op, 12);
-        assert_eq!(reply.commit, 12, "the prepare's op, not its commit");
-        assert_eq!(reply.timestamp, 14);
-        assert_eq!(reply.request, 15);
-        assert_eq!(reply.operation, Operation::CreateStream);
-        assert_eq!(reply.checksum, 0);
-        assert_eq!(reply.checksum_body, 0);
-        assert_eq!(reply.reserved_frame, [0; 66]);
-        assert_eq!(reply.context, 0);
-        assert_eq!(reply.operation_padding, [0; 7]);
-        assert_eq!(reply.status, 0);
-        assert_eq!(reply.reserved, [ReplyHeader::COMMITTED_RESULT, 0, 0, 0]);
-        assert!(reply.has_committed_result());
-        assert_eq!(reply.reserved_tail, [0; 24]);
-        assert_eq!(reply.partition_incarnation, 19);
-    }
-
-    #[test]
-    fn given_unknown_marker_or_denial_when_reading_reply_should_not_prove_commit() {
-        let mut reply = ReplyHeader::from_prepare(
-            &PrepareHeader::default(),
-            u32::try_from(HEADER_SIZE).unwrap(),
-        );
-        for marker in [0, 2, u8::MAX] {
-            reply.reserved[0] = marker;
-            assert!(!reply.has_committed_result());
-        }
-        reply.reserved[0] = ReplyHeader::COMMITTED_RESULT;
-        reply.status = 1;
-        assert!(!reply.has_committed_result());
-        reply.status = 0;
-        reply.command = Command::Eviction;
-        assert!(!reply.has_committed_result());
-    }
-
-    #[test]
-    fn given_committed_result_when_cleared_should_change_only_the_marker_byte() {
-        let committed = ReplyHeader::from_prepare(
-            &PrepareHeader {
-                cluster: 3,
-                view: 5,
-                release: 6,
-                replica: 7,
-                client: 9,
-                request_checksum: 11,
-                op: 12,
-                timestamp: 14,
-                request: 15,
-                operation: Operation::CreateStream,
-                partition_incarnation: 19,
-                ..PrepareHeader::default()
-            },
-            u32::try_from(HEADER_SIZE).unwrap(),
-        );
-        assert!(committed.has_committed_result());
-        let mut cleared = committed;
-        cleared.clear_committed_result();
-        assert!(!cleared.has_committed_result());
-        let changed: Vec<usize> = bytemuck::bytes_of(&committed)
-            .iter()
-            .zip(bytemuck::bytes_of(&cleared))
-            .enumerate()
-            .filter(|(_, (before, after))| before != after)
-            .map(|(offset, _)| offset)
-            .collect();
-        assert_eq!(changed, [offset_of!(ReplyHeader, reserved)]);
-    }
-
-    #[test]
-    fn reply_echoing_copies_the_frame_and_request_identity_only() {
-        let request = RoutedRequestHeader {
-            checksum: 1,
-            checksum_body: 2,
-            cluster: 3,
-            size: 4,
-            view: 5,
-            release: 6,
-            command: Command::Request,
-            replica: 7,
-            reserved_frame: [8; 66],
-            client: 9,
-            request_checksum: 10,
-            timestamp: 11,
-            request: 12,
-            operation: Operation::CreateTopic,
-            operation_padding: [13; 7],
-            session: 14,
-            user_id: 15,
-            reserved: [16; 4],
-            partition_incarnation: 19,
-            owner_generation: 29,
-            minimum_metadata_op: 31,
-            reserved_tail: [0; 16],
-            metadata_watermark: 17,
-            group: 17,
-        };
-        let reply = ReplyHeader::echoing(&request, 18);
-        assert_eq!(reply.cluster, 3);
-        assert_eq!(reply.size, 18);
-        assert_eq!(reply.view, 5);
-        assert_eq!(reply.release, 6);
-        assert_eq!(reply.command, Command::Reply);
-        assert_eq!(reply.replica, 7);
-        assert_eq!(reply.request_checksum, 10);
-        assert_eq!(reply.timestamp, 11);
-        assert_eq!(reply.request, 12);
-        assert_eq!(reply.operation, Operation::CreateTopic);
-        // Left to the caller: the client identity and the position fields.
-        assert_eq!(reply.client, 0);
-        assert_eq!(reply.op, 0);
-        assert_eq!(reply.commit, 0);
-        assert_eq!(reply.status, 0);
-        assert_eq!(reply.checksum, 0);
-        assert_eq!(reply.checksum_body, 0);
-        assert_eq!(reply.reserved_frame, [0; 66]);
-        assert_eq!(reply.context, 0);
-        assert_eq!(reply.operation_padding, [0; 7]);
-        assert_eq!(reply.reserved, [0; 4]);
-        assert!(!reply.has_committed_result());
-        assert_eq!(reply.reserved_tail, [0; 24]);
-        assert_eq!(reply.partition_incarnation, 19);
-    }
-
-    // Wire-discriminant pin: any change breaks SDK decoders.
-    #[test]
-    fn eviction_reason_discriminants_pinned() {
-        assert_eq!(EvictionReason::Reserved as u8, 0);
-        assert_eq!(EvictionReason::NoSession as u8, 1);
-        assert_eq!(EvictionReason::ClientReleaseTooLow as u8, 2);
-        assert_eq!(EvictionReason::ClientReleaseTooHigh as u8, 3);
-        assert_eq!(EvictionReason::InvalidRequestOperation as u8, 4);
-        assert_eq!(EvictionReason::InvalidRequestBody as u8, 5);
-        assert_eq!(EvictionReason::InvalidRequestBodySize as u8, 6);
-        assert_eq!(EvictionReason::SessionTooLow as u8, 7);
-        assert_eq!(EvictionReason::SessionReleaseMismatch as u8, 8);
-        assert_eq!(EvictionReason::InvalidCredentials as u8, 9);
-        assert_eq!(EvictionReason::InvalidToken as u8, 10);
-        assert_eq!(EvictionReason::UserInactive as u8, 11);
-        assert_eq!(EvictionReason::SessionError as u8, 12);
-        assert_eq!(EvictionReason::StaleClient as u8, 13);
-        assert_eq!(EvictionReason::IncompatibleProtocol as u8, 14);
-        assert_eq!(EvictionReason::MalformedLogin as u8, 15);
-    }
-
-    #[test]
-    fn eviction_incompatible_protocol_accepts_valid_window() {
-        let header = EvictionHeader::incompatible_protocol(0, 0, 0, 0xCAFE, 2, 1);
-        assert!(header.validate().is_ok());
-        assert_eq!(header.reason, EvictionReason::IncompatibleProtocol);
-        assert_eq!(header.server_protocol_version, 2);
-        assert_eq!(header.server_protocol_version_min, 1);
-    }
-
-    #[test]
-    fn eviction_incompatible_protocol_rejects_inverted_window() {
-        let header = EvictionHeader::incompatible_protocol(0, 0, 0, 0xCAFE, 1, 2);
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn eviction_incompatible_protocol_rejects_zero_min() {
-        let header = EvictionHeader::incompatible_protocol(0, 0, 0, 0xCAFE, 1, 0);
-        assert!(header.validate().is_err());
-    }
-
-    // Protocol window is IncompatibleProtocol-only; nonzero elsewhere is
-    // smuggling, same rule as the reserved-byte guards.
-    #[test]
-    fn eviction_validate_rejects_window_on_other_reason() {
-        let mut header = EvictionHeader::new(0, 0, 0, 0xCAFE, EvictionReason::NoSession);
-        header.server_protocol_version = 1;
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn eviction_validate_rejects_zero_client() {
-        let header = EvictionHeader::new(0, 0, 0, 0, EvictionReason::NoSession);
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn eviction_validate_rejects_reserved_reason() {
-        let header = EvictionHeader::new(0, 0, 0, 1, EvictionReason::Reserved);
-        assert!(header.validate().is_err());
-    }
-
-    // Reserved bytes guard: blocks forward-incompat smuggling.
-    #[test]
-    fn eviction_validate_rejects_nonzero_reserved() {
-        let mut header = EvictionHeader::new(0, 0, 0, 1, EvictionReason::NoSession);
-        header.reserved[0] = 1;
-        assert!(header.validate().is_err());
-    }
-
-    #[test]
-    fn eviction_validate_accepts_well_formed_frame() {
-        let header = EvictionHeader::new(0, 0, 0, 0xCAFE, EvictionReason::NoSession);
-        assert!(header.validate().is_ok());
-    }
-
-    #[test]
-    fn eviction_header_is_256_bytes() {
-        assert_eq!(size_of::<EvictionHeader>(), 256);
-    }
-
-    /// A sealed, well-formed `ForwardRegister` ready to be mutated per test.
-    fn forward_register() -> ForwardRegisterHeader {
-        let mut header = ForwardRegisterHeader {
-            checksum: 0,
-            checksum_body: 0,
-            cluster: 7,
-            size: u32::try_from(
-                HEADER_SIZE + crate::requests::users::login_register::REGISTER_REQUEST_BYTES,
-            )
-            .expect("Register size fits u32"),
-            view: 3,
-            release: 0,
-            command: Command::ForwardRegister,
-            replica: 2,
-            reserved_frame: [0; 66],
-            client: 0xCAFE,
-            nonce: 0xF00D,
-            user_id: 41,
-            reserved: [0; 92],
-        };
-        header.seal();
-        header
-    }
-
-    /// A sealed, well-formed `ForwardRegisterResult` ready to be mutated.
-    fn forward_register_result(outcome: ForwardRegisterOutcome) -> ForwardRegisterResultHeader {
-        let mut header = ForwardRegisterResultHeader {
-            checksum: 0,
-            checksum_body: 0,
-            cluster: 7,
-            size: u32::try_from(HEADER_SIZE).expect("HEADER_SIZE fits u32"),
-            view: 3,
-            release: 0,
-            command: Command::ForwardRegisterResult,
-            replica: 0,
-            reserved_frame: [0; 66],
-            nonce: 0xF00D,
-            client: 0xCAFE,
-            epoch: u64::from(outcome == ForwardRegisterOutcome::Ok) * 91,
-            watermark: u64::from(outcome == ForwardRegisterOutcome::Ok) * 12,
-            reserved: [0; 79],
-            outcome,
-        };
-        header.seal();
-        header
-    }
-
-    #[test]
-    fn forward_register_round_trips_through_generic_bytes() {
-        for (command, bytes) in [
-            (
-                Command::ForwardRegister,
-                bytemuck::bytes_of(&forward_register()).to_vec(),
-            ),
-            (
-                Command::ForwardRegisterResult,
-                bytemuck::bytes_of(&forward_register_result(ForwardRegisterOutcome::Ok)).to_vec(),
-            ),
-            (
-                Command::ForwardRegisterResult,
-                bytemuck::bytes_of(&forward_register_result(
-                    ForwardRegisterOutcome::Unauthenticated,
-                ))
-                .to_vec(),
-            ),
-        ] {
-            // 16-byte alignment: `Vec<u8>` requests align=1 and fails Miri.
-            let mut buf = aligned_zeroed(HEADER_SIZE);
-            buf.copy_from_slice(&bytes);
-            let generic = bytemuck::checked::try_from_bytes::<GenericHeader>(&buf)
-                .expect("a forward-register frame is a valid generic header");
-            assert_eq!(generic.command, command);
-            assert_eq!(
-                generic.size as usize,
-                HEADER_SIZE
-                    + if command == Command::ForwardRegister {
-                        crate::requests::users::login_register::REGISTER_REQUEST_BYTES
-                    } else {
-                        0
-                    }
-            );
-        }
-
-        let buf = {
-            let mut buf = aligned_zeroed(HEADER_SIZE);
-            buf.copy_from_slice(bytemuck::bytes_of(&forward_register()));
-            buf
-        };
-        let typed = bytemuck::checked::try_from_bytes::<ForwardRegisterHeader>(&buf)
-            .expect("round-trips into its own type");
-        assert_eq!(typed.verify_frame(), Ok(()));
-        assert_eq!(typed.validate(), Ok(()));
-        assert_eq!(typed.user_id, 41);
-        assert_eq!(typed.nonce, 0xF00D);
-
-        let buf = {
-            let mut buf = aligned_zeroed(HEADER_SIZE);
-            buf.copy_from_slice(bytemuck::bytes_of(&forward_register_result(
-                ForwardRegisterOutcome::ClientIdOwnedByAnotherUser,
-            )));
-            buf
-        };
-        let typed = bytemuck::checked::try_from_bytes::<ForwardRegisterResultHeader>(&buf)
-            .expect("round-trips into its own type");
-        assert_eq!(typed.verify_frame(), Ok(()));
-        assert_eq!(typed.validate(), Ok(()));
-        assert_eq!(
-            typed.outcome,
-            ForwardRegisterOutcome::ClientIdOwnedByAnotherUser
-        );
-    }
-
-    // The seal is the whole trust story for `user_id`: the primary proposes a
-    // register under it without re-verifying credentials, so a flipped bit
-    // must not reach the proposal.
-    #[test]
-    fn forward_register_tampered_user_id_fails_the_seal() {
-        const USER_ID_OFFSET: usize = std::mem::offset_of!(ForwardRegisterHeader, user_id);
-
-        assert!(matches!(
-            tamper(forward_register(), USER_ID_OFFSET),
-            Err(ConsensusError::FrameChecksumMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn forward_register_validate_rejects_malformed_frames() {
-        let mut zero_client = forward_register();
-        zero_client.client = 0;
-        assert!(matches!(
-            zero_client.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-
-        let mut zero_nonce = forward_register();
-        zero_nonce.nonce = 0;
-        assert!(matches!(
-            zero_nonce.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-
-        let mut dirty_reserved = forward_register();
-        dirty_reserved.reserved[0] = 1;
-        assert!(matches!(
-            dirty_reserved.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-
-        let mut wrong_size = forward_register();
-        wrong_size.size = 512;
-        assert!(matches!(
-            wrong_size.validate(),
-            Err(ConsensusError::InvalidSize { .. })
-        ));
-
-        let mut result_zero_nonce = forward_register_result(ForwardRegisterOutcome::Ok);
-        result_zero_nonce.nonce = 0;
-        assert!(matches!(
-            result_zero_nonce.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-
-        let mut failed_with_bind = forward_register_result(ForwardRegisterOutcome::NotPrimary);
-        failed_with_bind.epoch = 91;
-        failed_with_bind.watermark = 12;
-        assert!(matches!(
-            failed_with_bind.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        failed_with_bind.epoch = 0;
-        failed_with_bind.watermark = 0;
-        assert_eq!(failed_with_bind.validate(), Ok(()));
-    }
-
-    // An unknown outcome is rejected by the bit-pattern check, one layer
-    // before `validate` ever runs.
-    #[test]
-    fn forward_register_result_rejects_unknown_outcome() {
-        const OUTCOME_OFFSET: usize = std::mem::offset_of!(ForwardRegisterResultHeader, outcome);
-
-        let mut buf = aligned_zeroed(HEADER_SIZE);
-        buf.copy_from_slice(bytemuck::bytes_of(&forward_register_result(
-            ForwardRegisterOutcome::Ok,
-        )));
-        buf[OUTCOME_OFFSET] = u8::MAX;
-        assert!(bytemuck::checked::try_from_bytes::<ForwardRegisterResultHeader>(&buf).is_err());
-    }
-
-    // Wire-discriminant pin: reordering reinterprets a live cluster's frames.
-    #[test]
-    fn forward_register_outcome_discriminants_pinned() {
-        assert_eq!(ForwardRegisterOutcome::Ok as u8, 0);
-        assert_eq!(ForwardRegisterOutcome::NotPrimary as u8, 1);
-        assert_eq!(ForwardRegisterOutcome::NotCaughtUp as u8, 2);
-        assert_eq!(ForwardRegisterOutcome::PipelineFull as u8, 3);
-        assert_eq!(ForwardRegisterOutcome::InProgress as u8, 4);
-        assert_eq!(ForwardRegisterOutcome::Canceled as u8, 5);
-        assert_eq!(ForwardRegisterOutcome::ClientIdOwnedByAnotherUser as u8, 6);
-        assert_eq!(ForwardRegisterOutcome::Unauthenticated as u8, 7);
-    }
-
-    fn forward_logout() -> ForwardLogoutHeader {
-        let mut header = ForwardLogoutHeader {
-            checksum: 0,
-            checksum_body: 0,
-            cluster: 7,
-            size: u32::try_from(HEADER_SIZE).expect("HEADER_SIZE fits u32"),
-            view: 3,
-            release: 0,
-            command: Command::ForwardLogout,
-            replica: 2,
-            reserved_frame: [0; 66],
-            client: 0xCAFE,
-            nonce: 0xF00D,
-            session: 91,
-            request: 12,
-            reserved: [0; 80],
-        };
-        header.seal();
-        header
-    }
-
-    fn forward_logout_result(outcome: ForwardLogoutOutcome) -> ForwardLogoutResultHeader {
-        let mut header = ForwardLogoutResultHeader {
-            checksum: 0,
-            checksum_body: 0,
-            cluster: 7,
-            size: u32::try_from(HEADER_SIZE).expect("HEADER_SIZE fits u32"),
-            view: 3,
-            release: 0,
-            command: Command::ForwardLogoutResult,
-            replica: 0,
-            reserved_frame: [0; 66],
-            nonce: 0xF00D,
-            client: 0xCAFE,
-            commit: if outcome == ForwardLogoutOutcome::Ok {
-                92
-            } else {
-                0
-            },
-            reserved: [0; 87],
-            outcome,
-        };
-        header.seal();
-        header
-    }
-
-    #[test]
-    fn forward_logout_headers_round_trip_and_validate() {
-        let forward = forward_logout();
-        assert_eq!(forward.verify_frame(), Ok(()));
-        assert_eq!(forward.validate(), Ok(()));
-
-        for outcome in [
-            ForwardLogoutOutcome::Ok,
-            ForwardLogoutOutcome::NotPrimary,
-            ForwardLogoutOutcome::PipelineFull,
-            ForwardLogoutOutcome::InProgress,
-            ForwardLogoutOutcome::Canceled,
-        ] {
-            let result = forward_logout_result(outcome);
-            assert_eq!(result.verify_frame(), Ok(()));
-            assert_eq!(result.validate(), Ok(()));
-            let mut bytes = aligned_zeroed(HEADER_SIZE);
-            bytes.copy_from_slice(bytemuck::bytes_of(&result));
-            let generic = bytemuck::checked::try_from_bytes::<GenericHeader>(&bytes)
-                .expect("forward logout result is a valid generic header");
-            assert_eq!(generic.command, Command::ForwardLogoutResult);
-        }
-    }
-
-    #[test]
-    fn forward_logout_validate_rejects_malformed_frames() {
-        let mut header = forward_logout();
-        header.client = 0;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        header = forward_logout();
-        header.nonce = 0;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        header = forward_logout();
-        header.session = 0;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        header = forward_logout();
-        header.request = 0;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        header = forward_logout();
-        header.reserved[0] = 1;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-
-        let mut result = forward_logout_result(ForwardLogoutOutcome::NotPrimary);
-        result.commit = 92;
-        assert!(matches!(
-            result.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-    }
-
-    #[test]
-    fn forward_logout_result_rejects_unknown_outcome() {
-        const OUTCOME_OFFSET: usize = std::mem::offset_of!(ForwardLogoutResultHeader, outcome);
-
-        let mut bytes = aligned_zeroed(HEADER_SIZE);
-        bytes.copy_from_slice(bytemuck::bytes_of(&forward_logout_result(
-            ForwardLogoutOutcome::Ok,
-        )));
-        bytes[OUTCOME_OFFSET] = u8::MAX;
-        assert!(bytemuck::checked::try_from_bytes::<ForwardLogoutResultHeader>(&bytes).is_err());
-    }
-
-    #[test]
-    fn forward_logout_outcome_discriminants_pinned() {
-        assert_eq!(ForwardLogoutOutcome::Ok as u8, 0);
-        assert_eq!(ForwardLogoutOutcome::NotPrimary as u8, 1);
-        assert_eq!(ForwardLogoutOutcome::PipelineFull as u8, 2);
-        assert_eq!(ForwardLogoutOutcome::InProgress as u8, 3);
-        assert_eq!(ForwardLogoutOutcome::Canceled as u8, 4);
-        assert_eq!(ForwardLogoutOutcome::RequestTooOld as u8, 5);
-        assert_eq!(ForwardLogoutOutcome::OperationMismatch as u8, 6);
-    }
-
-    /// A revocation, a retention truncation, or else a lifecycle batch of one
-    /// completion.
-    fn forward_completion(operation: Operation) -> ForwardCompletionHeader {
-        let (body_size, reporter) = match operation {
-            Operation::CompleteConsumerGroupRevocation => {
-                (ForwardCompletionHeader::REVOCATION_BODY_SIZE, 0)
-            }
-            Operation::TruncatePartition => {
-                (ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE, 0)
-            }
-            _ => (LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE, 5),
-        };
-        let mut header = ForwardCompletionHeader {
-            checksum: 0,
-            checksum_body: 0xB0D7,
-            cluster: 7,
-            size: u32::try_from(HEADER_SIZE + body_size).expect("the frame size fits u32"),
-            view: 3,
-            release: 0,
-            command: Command::ForwardCompletion,
-            replica: 2,
-            reserved_frame: [0; 66],
-            reporter,
-            operation,
-            reserved: [0; 125],
-        };
-        header.seal();
-        header
-    }
-
-    #[test]
-    fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
-        for operation in [
-            Operation::CompleteLifecycle,
-            Operation::CompleteConsumerGroupRevocation,
-            Operation::TruncatePartition,
-        ] {
-            let header = forward_completion(operation);
-            let mut bytes = aligned_zeroed(HEADER_SIZE);
-            bytes.copy_from_slice(bytemuck::bytes_of(&header));
-            let generic = bytemuck::checked::try_from_bytes::<GenericHeader>(&bytes)
-                .expect("a forward completion is a valid generic header");
-            assert_eq!(generic.command, Command::ForwardCompletion);
-            let parsed = bytemuck::checked::try_from_bytes::<ForwardCompletionHeader>(&bytes)
-                .expect("a forward completion parses as its own header");
-            assert_eq!(parsed, &header);
-            assert_eq!(parsed.verify_frame(), Ok(()));
-            assert_eq!(parsed.validate(), Ok(()));
-            assert_eq!(parsed.operation(), operation);
-        }
-    }
-
-    #[test]
-    fn given_forward_completion_when_malformed_should_fail_validation() {
-        let mut header = forward_completion(Operation::CompleteLifecycle);
-        header.command = Command::ForwardLogout;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidCommand { .. })
-        ));
-        for operation in [
-            Operation::Reserved,
-            Operation::RemoveConsumerGroupMember,
-            Operation::DeleteSegments,
-            Operation::DeleteTopic,
-            Operation::InstallConsumerGroupOwner,
-        ] {
-            assert!(
-                matches!(
-                    forward_completion(operation).validate(),
-                    Err(ConsensusError::InvalidField(_))
-                ),
-                "{operation:?} is not a partition completion"
-            );
-        }
-        header = forward_completion(Operation::CompleteLifecycle);
-        header.size = u32::try_from(HEADER_SIZE).expect("HEADER_SIZE fits u32");
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        header = forward_completion(Operation::CompleteLifecycle);
-        header.reserved[0] = 1;
-        assert!(matches!(
-            header.validate(),
-            Err(ConsensusError::InvalidField(_))
-        ));
-        let lifecycle_body =
-            |completions| LIFECYCLE_BATCH_HEADER_SIZE + completions * LIFECYCLE_COMPLETION_SIZE;
-        let revocation_body = ForwardCompletionHeader::REVOCATION_BODY_SIZE;
-        for (operation, body_size, fits) in [
-            (Operation::CompleteLifecycle, lifecycle_body(1), true),
-            (
-                Operation::CompleteLifecycle,
-                lifecycle_body(LIFECYCLE_COMPLETIONS_MAX),
-                true,
-            ),
-            (Operation::CompleteLifecycle, lifecycle_body(0), false),
-            (Operation::CompleteLifecycle, lifecycle_body(1) + 1, false),
-            (
-                Operation::CompleteLifecycle,
-                lifecycle_body(LIFECYCLE_COMPLETIONS_MAX + 1),
-                false,
-            ),
-            (
-                Operation::CompleteConsumerGroupRevocation,
-                revocation_body,
-                true,
-            ),
-            (
-                Operation::CompleteConsumerGroupRevocation,
-                revocation_body - 1,
-                false,
-            ),
-            (
-                Operation::CompleteConsumerGroupRevocation,
-                revocation_body + 1,
-                false,
-            ),
-        ] {
-            header = forward_completion(operation);
-            header.size = u32::try_from(HEADER_SIZE + body_size).expect("the frame size fits u32");
-            assert_eq!(
-                header.validate().is_ok(),
-                fits,
-                "{operation:?} with a body of {body_size} bytes"
-            );
-        }
-        header = forward_completion(Operation::CompleteConsumerGroupRevocation);
-        header.reporter = 5;
-        assert!(
-            matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
-            "a forward revocation names no reporter"
-        );
-        header = forward_completion(Operation::CompleteLifecycle);
-        header.release = 1;
-        assert!(
-            matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
-            "a forward completion carries no release"
-        );
-        header = forward_completion(Operation::CompleteLifecycle);
-        header.reserved_frame[0] = 1;
-        assert!(
-            matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
-            "the frame prefix reserved bytes must be zero"
-        );
-    }
-    #[test]
-    fn given_forward_retention_truncation_when_malformed_should_fail_validation() {
-        let truncation_body = ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE;
-        assert_eq!(truncation_body, 32, "the relayed truncation body is pinned");
-        for (body_size, fits) in [
-            (truncation_body, true),
-            // The body of a truncation that names no incarnation.
-            (truncation_body - size_of::<u64>(), false),
-            (truncation_body - 1, false),
-            (truncation_body + 1, false),
-            (0, false),
-        ] {
-            let mut header = forward_completion(Operation::TruncatePartition);
-            header.size = u32::try_from(HEADER_SIZE + body_size).expect("the frame size fits u32");
-            assert_eq!(
-                header.validate().is_ok(),
-                fits,
-                "a truncation with a body of {body_size} bytes"
-            );
-        }
-        let mut header = forward_completion(Operation::TruncatePartition);
-        header.reporter = 5;
-        assert!(
-            matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
-            "a forward truncation names no reporter"
-        );
-        header = forward_completion(Operation::TruncatePartition);
-        header.reserved[0] = 1;
-        assert!(
-            matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
-            "a forward truncation carries nothing in the reserved bytes"
-        );
-    }
-}
+mod tests;

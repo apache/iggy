@@ -30,6 +30,7 @@ use crate::dispatch::authz::{
     authorize_attached, authorize_default_read, authorize_partition_read,
     authorize_served_partition_read, authorize_uid,
 };
+use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
@@ -38,9 +39,10 @@ use crate::dispatch::failure::{
 use crate::dispatch::fetch::fetch_messages;
 use crate::dispatch::metadata_changes::metadata_changes_reply;
 use crate::dispatch::partition::{
-    handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, resolve_deferred_poll,
+    handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
+    resolve_deferred_poll,
 };
-use crate::namespace::resolve_partition_namespace;
+use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
 use crate::responses::{
     build_get_me_response, build_get_personal_access_tokens_response,
@@ -58,9 +60,10 @@ use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, PING_CODE,
+    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE,
     POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
@@ -76,11 +79,13 @@ use iggy_binary_protocol::responses::clients::client_response::ConsumerGroupInfo
 use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
-use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
+use iggy_binary_protocol::responses::messages::{
+    PartitionEpochRouteResponse, PartitionRouteResponse,
+};
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
-use iggy_common::{IggyError, SnapshotCompression, SystemSnapshotType};
+use iggy_common::{BINARY_OPERATION_TIMEOUT, IggyError, SnapshotCompression, SystemSnapshotType};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::BusMessage;
@@ -89,7 +94,7 @@ use metadata::AppliedFrontier;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use server_common::Message;
-use shard::{CommitGate, PartitionReadReply};
+use shard::{CommitGate, PARTITION_SUBMIT_TIMEOUT, PartitionReadReply};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::IpAddr;
@@ -160,14 +165,31 @@ async fn handle_get_me<B, MJ, S, SB>(
 /// Commit broadcasts a held read waits out before it fails retryable.
 ///
 /// Sized for a node merely behind on its commit walk, NOT for a view change --
-/// detecting one costs `heartbeat_timeout` and escalating it another
+/// detecting one costs `commit_busy_heartbeat_timeout` and escalating it another
 /// `view_change_status_timeout`, and `recovery_barrier_deadline` budgets at
 /// least 15s for the same event, so a read that waits out an election is a read
 /// the caller should retry elsewhere.
 const READ_FRONTIER_BROADCASTS: u32 = 6;
 
+/// Commit broadcasts a partition request ahead of the applied frontier waits
+/// out before it fails retryable. Fewer than a held read gets: the wait runs
+/// on the drain of its connection, and the frames behind it wait with it.
+const PARTITION_FRONTIER_BROADCASTS: u32 = 2;
+
+/// Longest wait of a partition request for the applied frontier. The
+/// heartbeat interval has no configured ceiling, and after the wait a write
+/// still gets [`PARTITION_SUBMIT_TIMEOUT`] for its committed reply. Both must
+/// end inside the operation deadline of the client. A refusal that comes
+/// later finds a client that reported an unknown outcome for a write that
+/// this node never submitted.
+const PARTITION_FRONTIER_WAIT_MAX: Duration = Duration::from_secs(5);
+const _: () = assert!(
+    PARTITION_FRONTIER_WAIT_MAX.as_nanos() + PARTITION_SUBMIT_TIMEOUT.as_nanos()
+        < BINARY_OPERATION_TIMEOUT.as_nanos()
+);
+
 /// How long a held metadata read may wait for this node's applied frontier,
-/// sized from `[cluster] commit_broadcast_interval`: the thing the read is
+/// sized from `[cluster] commit_busy_heartbeat_interval`: the thing the read is
 /// short of is a commit broadcast, so the budget has to move with the
 /// configured cadence rather than with the compile-time default that
 /// `TimeoutManager::COMMIT_MESSAGE_TICKS` names (the runtime overrides it
@@ -177,12 +199,24 @@ const READ_FRONTIER_BROADCASTS: u32 = 6;
 /// shard's read gate has neither consensus nor the cluster config.
 #[must_use]
 pub fn read_frontier_budget(config: &ServerConfig) -> Duration {
+    commit_broadcasts(config, READ_FRONTIER_BROADCASTS)
+}
+
+/// How long a partition request ahead of this node's applied frontier may
+/// wait for it. Sized and minted as [`read_frontier_budget`] is, up to
+/// [`PARTITION_FRONTIER_WAIT_MAX`].
+#[must_use]
+pub fn partition_frontier_budget(config: &ServerConfig) -> Duration {
+    commit_broadcasts(config, PARTITION_FRONTIER_BROADCASTS).min(PARTITION_FRONTIER_WAIT_MAX)
+}
+
+fn commit_broadcasts(config: &ServerConfig, count: u32) -> Duration {
     config
         .cluster
-        .commit_broadcast_interval
+        .commit_busy_heartbeat_interval
         .get_duration()
         // No config ceiling on the interval, so plain `*` can overflow.
-        .saturating_mul(READ_FRONTIER_BROADCASTS)
+        .saturating_mul(count)
 }
 
 /// Whether `code`'s answer comes from the metadata state machine, and so must
@@ -245,6 +279,21 @@ pub enum FrontierWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrontierUnreached;
 
+/// The reads a node answers while its storage proof is pending: probes and the
+/// diagnostics an operator needs on a node stuck in recovery, none of which
+/// answers from metadata. Every other read may come from metadata older than
+/// what this node acknowledged before a restart.
+#[must_use]
+const fn served_during_storage_recovery(code: u32) -> bool {
+    matches!(
+        code,
+        PING_CODE
+            | DESCRIBE_OPTIONS_CODE
+            | CANCEL_DEFERRED_REQUEST_CODE
+            | GET_CLUSTER_METADATA_CODE
+    )
+}
+
 /// Hold a read until `frontier` covers `watermark`, or until `budget` expires.
 ///
 /// Event-driven: the wait is woken by the commit that advances the frontier
@@ -267,6 +316,9 @@ pub async fn hold_for_frontier(
     watermark: u64,
     budget: impl Future<Output = ()>,
 ) -> Result<FrontierWait, FrontierUnreached> {
+    if !frontier.storage_verified() {
+        return Err(FrontierUnreached);
+    }
     if frontier.get() >= watermark {
         return Ok(FrontierWait::Ready);
     }
@@ -358,16 +410,19 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    authorize_attached(attachment, &authorize)?;
+    authorize_attached(attachment, shard.bus.realtime_micros(), &authorize)?;
     if !read_needs_metadata_frontier(code) {
         return Ok(());
     }
     if await_metadata_read_frontier(shard, watermark).await? == FrontierWait::CaughtUp {
-        authorize_attached(attachment, &authorize)?;
+        authorize_attached(attachment, shard.bus.realtime_micros(), &authorize)?;
     }
     Ok(())
 }
 
+/// `reply_cap` is the largest reply frame a client accepts, see
+/// [`deny_oversized_reply`]. Outside tests it is
+/// [`MAX_RECORD_REPLY_SIZE`](iggy_binary_protocol::MAX_RECORD_REPLY_SIZE).
 #[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -387,7 +442,9 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         user_id,
         address: client_address,
         metadata_watermark: watermark,
+        protocol_version,
     }: ConnectionContext,
+    reply_cap: usize,
 ) where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -403,6 +460,18 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     // floor alone would let the read miss it.
     let watermark = watermark.max(request.header().minimum_metadata_op);
     let code = u32::from_le_bytes(request.header().reserved[CODE_RANGE].try_into().unwrap());
+    if !served_during_storage_recovery(code)
+        && !shard.plane.metadata().applied_frontier().storage_verified()
+    {
+        send_non_replicated_deny(
+            shard,
+            &request,
+            origin,
+            IggyError::TransientNotAccepted.as_code(),
+        )
+        .await;
+        return;
+    }
     match code {
         CANCEL_DEFERRED_REQUEST_CODE => {}
         PING_CODE => {
@@ -456,21 +525,27 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             // Shared-nothing: each shard knows only its own connections, so
             // gather across all shards (scatter-gather over the mesh).
             let infos = shard.list_all_clients().await;
-            if let Err(error) = authorize_attached(attachment, authorize) {
+            if let Err(error) =
+                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+            {
                 send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
                 return;
             }
-            let response = GetClientsResponse {
+            let body = GetClientsResponse {
                 clients: infos
                     .iter()
                     .map(|info| connected_client_to_response(shard, info))
                     .collect(),
-            };
+            }
+            .to_bytes();
+            if deny_oversized_reply(shard, &request, origin, code, body.len(), reply_cap).await {
+                return;
+            }
             send_non_replicated_bytes(
                 shard,
                 &request,
                 origin,
-                response.to_bytes(),
+                body,
                 FrameChannel::Reply,
                 "get_clients",
             )
@@ -491,7 +566,9 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 .ok()
                 .map(|req| req.client_id);
             let infos = shard.list_all_clients().await;
-            if let Err(error) = authorize_attached(attachment, authorize) {
+            if let Err(error) =
+                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+            {
                 send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
                 return;
             }
@@ -547,7 +624,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             // during the hop.
             let reply = metadata_changes_reply(shard, request_body(&request), user_id)
                 .await
-                .and_then(|bytes| authorize_attached(attachment, authorize).map(|()| bytes));
+                .and_then(|bytes| {
+                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+                        .map(|()| bytes)
+                });
             match reply {
                 Ok(bytes) => {
                     send_non_replicated_bytes(
@@ -565,11 +645,11 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 }
             }
         }
-        BIND_SESSION_CODE | GET_PARTITION_ROUTE_CODE => {
+        BIND_SESSION_CODE | GET_PARTITION_ROUTE_CODE | GET_PARTITION_EPOCH_ROUTE_CODE => {
             let result = if code == BIND_SESSION_CODE {
                 bind_session(shard, sessions, origin, &request).await
             } else {
-                partition_route(shard, &request, user_id, attachment, watermark).await
+                partition_route(shard, code, &request, user_id, attachment, watermark).await
             };
             match result {
                 Ok(bytes) => {
@@ -639,6 +719,58 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             }
             handle_sync_consumer_group(shard, origin, &request).await;
         }
+        GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
+            let rule: ClusterReadRule = if code == GET_CLUSTER_MEMBERS_CODE {
+                Permissioner::get_cluster_members
+            } else {
+                Permissioner::get_cluster_operation
+            };
+            let authorize = || authorize_uid(shard, user_id, rule);
+            if let Err(error) =
+                authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+            {
+                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
+                return;
+            }
+            // The evidence hops to shard 0, and the session can end during the
+            // hop.
+            let roster = sessions.borrow().cluster_roster();
+            let reply = cluster_read_reply(
+                shard,
+                &roster,
+                code,
+                rule,
+                request_body(&request),
+                user_id,
+                protocol_version,
+            )
+            .await
+            .and_then(|bytes| {
+                authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+                    .map(|()| bytes)
+            });
+            match reply {
+                Ok(bytes) => {
+                    if deny_oversized_reply(shard, &request, origin, code, bytes.len(), reply_cap)
+                        .await
+                    {
+                        return;
+                    }
+                    send_non_replicated_bytes(
+                        shard,
+                        &request,
+                        origin,
+                        bytes,
+                        FrameChannel::Reply,
+                        "cluster_read",
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
+                }
+            }
+        }
         _ => {
             let roster = sessions.borrow().cluster_roster();
             let client_ip = client_address.map(|address| address.ip());
@@ -651,6 +783,7 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             }
             handle_default_non_replicated(
                 shard, origin, code, &request, user_id, attachment, watermark, &roster, client_ip,
+                reply_cap,
             )
             .await;
         }
@@ -731,7 +864,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
         (Duration::from_micros(timeout_us), commit_gate.clone()),
         async {
             let user_id = user_id.ok_or(IggyError::Unauthenticated)?;
-            if !attachment.is_valid() {
+            if !attachment.is_valid_at(shard.bus.realtime_micros()) {
                 return Err(IggyError::StaleClient);
             }
             if !shard
@@ -751,6 +884,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
                         request.header(),
                         (consumer_client_id, attachment.clone(), user_id),
                     )?;
+                    refuse_view_routes(shard, origin, namespace)?;
                     resolved.commit_gate = commit_gate;
                     read_deferred_poll(
                         shard,
@@ -765,7 +899,7 @@ async fn handle_deferred_request<B, MJ, S, SB>(
                     Box::pin(fetch_messages(
                         shard,
                         sessions,
-                        request,
+                        (origin, request),
                         (&fetch, commit_gate),
                         (consumer_client_id, attachment, user_id),
                     ))
@@ -897,6 +1031,9 @@ where
         wire.bind_secret,
     )
     .await?;
+    sessions
+        .borrow_mut()
+        .record_protocol_version(transport_client_id, version_info.protocol_version);
     Ok(LoginRegisterResponse {
         user_id,
         session,
@@ -908,8 +1045,10 @@ where
 }
 
 /// One replica's route to a partition: the incarnation and partition count
-/// from metadata at or above `watermark`, and this replica's view of the
-/// partition group with the primary of that view.
+/// from metadata at or above `watermark`, and this replica's epoch and view of
+/// the partition group with the primary of that view. `GetPartitionRoute`
+/// carries no epoch, so it refuses a partition whose voter set moved or is
+/// moving: its view could name the primary of the sealed source.
 ///
 /// Any bound replica answers, so a client finds the primary without knowing
 /// one. Send or poll permission on the topic is enough, because every
@@ -919,6 +1058,7 @@ where
 #[allow(clippy::future_not_send)]
 async fn partition_route<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    code: u32,
     request: &Message<RoutedRequestHeader>,
     user_id: Option<u32>,
     attachment: Option<&SessionAttachment>,
@@ -947,14 +1087,7 @@ where
         )
         .map_or(Ok(()), |code| Err(IggyError::from_code(code)))
     };
-    authorize_and_hold_read(
-        shard,
-        attachment,
-        GET_PARTITION_ROUTE_CODE,
-        watermark,
-        &authorize,
-    )
-    .await?;
+    authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await?;
     let metadata_op = shard.plane.metadata().applied_frontier().get();
     let namespace = resolve_partition_namespace(
         shard,
@@ -962,17 +1095,24 @@ where
         &wire.topic_id,
         Some(wire.partition_id),
     )?;
-    let (incarnation, partitions_count) = shard
+    let committed = shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .partition_route(namespace)
         .ok_or(IggyError::TransientNotAccepted)?;
+    if code == GET_PARTITION_ROUTE_CODE && committed.requires_epoch_routes {
+        return Err(IggyError::EpochRoutesRequired);
+    }
+    let incarnation = committed.incarnation;
     let partitions_count =
-        u32::try_from(partitions_count).map_err(|_| IggyError::TransientNotAccepted)?;
-    let Some(PartitionReadReply::Primary { view, primary }) =
-        crate::namespace::partition_primary(shard, namespace).await
+        u32::try_from(committed.partitions_count).map_err(|_| IggyError::TransientNotAccepted)?;
+    let Some(PartitionReadReply::Primary {
+        configuration_epoch,
+        view,
+        primary,
+    }) = crate::namespace::partition_primary(shard, namespace, PrimaryLookup::Hold).await
     else {
         return Err(IggyError::TransientNotAccepted);
     };
@@ -987,18 +1127,30 @@ where
                 .or_else(|_| permissioner.poll_messages(user_id, stream_id, topic_id))
         },
     )?;
-    if shard
+    let current = shard
         .plane
         .metadata()
         .mux_stm
         .streams()
         .partition_route(namespace)
-        .is_none_or(|(current, _)| current != incarnation)
-    {
-        return Err(IggyError::TransientNotAccepted);
+        .filter(|current| current.incarnation == incarnation)
+        .ok_or(IggyError::TransientNotAccepted)?;
+    if code == GET_PARTITION_ROUTE_CODE && current.requires_epoch_routes {
+        return Err(IggyError::EpochRoutesRequired);
     }
-    Ok(PartitionRouteResponse {
+    if code == GET_PARTITION_ROUTE_CODE {
+        return Ok(PartitionRouteResponse {
+            incarnation,
+            metadata_op,
+            view,
+            partitions_count,
+            primary_replica: primary,
+        }
+        .to_bytes());
+    }
+    Ok(PartitionEpochRouteResponse {
         incarnation,
+        configuration_epoch,
         metadata_op,
         view,
         partitions_count,
@@ -1018,6 +1170,7 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
     watermark: u64,
     roster: &ClusterRoster,
     client_ip: Option<IpAddr>,
+    reply_cap: usize,
 ) where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -1026,9 +1179,10 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
     SB: SuperblockStore + 'static,
 {
     let transport_client_id = origin.id;
-    // Gate by command code before the shared builder runs. The builder stays
-    // authz-free (it is byte-shared with the HTTP read path, which gates
-    // separately); a denial replies status!=0 with an empty body. The
+    // Gate by command code before the shared builder runs. The builder checks
+    // no grant itself, except that the stream and topic lists return only what
+    // the caller may read (it is byte-shared with the HTTP read path, which
+    // gates separately); a denial replies status!=0 with an empty body. The
     // read-your-writes hold sits INSIDE the same call, behind that denial: an
     // unauthorized read must fail now, not after the whole poll budget.
     let authorize = || authorize_default_read(shard, code, request_body(request), user_id);
@@ -1066,13 +1220,13 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
         let clients_count = shard.count_all_clients().await;
         (
             u32::try_from(clients_count).unwrap_or(u32::MAX),
-            authorize_attached(attachment, authorize),
+            authorize_attached(attachment, shard.bus.realtime_micros(), authorize),
         )
     } else {
         (0, Ok(()))
     };
     match gate.and_then(|()| {
-        build_non_replicated_response(
+        let response = build_non_replicated_response(
             shard,
             code,
             request_body(request),
@@ -1080,9 +1234,20 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
             roster,
             client_ip,
             clients_count,
-        )
+        )?;
+        // A list is projected with the grants of whoever holds the caller's id
+        // now, and shard 0 can delete the caller and reuse its id meanwhile.
+        if matches!(code, GET_STREAMS_CODE | GET_TOPICS_CODE) {
+            authorize_attached(attachment, shard.bus.realtime_micros(), || Ok(()))?;
+        }
+        Ok(response)
     }) {
         Ok(response) => {
+            if deny_oversized_reply(shard, request, origin, code, response.body_len(), reply_cap)
+                .await
+            {
+                return;
+            }
             let commit = current_metadata_commit(shard);
             let reply = response.into_reply(
                 request.header(),
@@ -1115,6 +1280,50 @@ async fn handle_default_non_replicated<B, MJ, S, SB>(
     }
 }
 
+/// Sends `ReplyTooLarge` in place of a reply whose frame passes `reply_cap`
+/// and returns `true`. The QUIC and WebSocket links of the Rust SDK refuse a
+/// frame above [`MAX_RECORD_REPLY_SIZE`](iggy_binary_protocol::MAX_RECORD_REPLY_SIZE)
+/// by default and drop the connection, so the typed error keeps the link of
+/// every client.
+///
+/// Only `GetClients` and the reads of `build_non_replicated_response` pass
+/// this check. `GetSnapshot` checks a cap of its own, and `GetMetadataChanges`
+/// pages under a budget of its own. HTTP replies do not pass this check,
+/// because HTTP has no such cap.
+#[allow(clippy::future_not_send)]
+async fn deny_oversized_reply<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    request: &Message<RoutedRequestHeader>,
+    origin: ClientOrigin,
+    code: u32,
+    body_len: usize,
+    reply_cap: usize,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if reply_frame_fits(body_len, reply_cap) {
+        return false;
+    }
+    warn!(
+        transport_client_id = origin.id,
+        code,
+        frame_size = HEADER_SIZE.saturating_add(body_len),
+        max = reply_cap,
+        "reply exceeds the client reply limit; refusing to send"
+    );
+    send_non_replicated_deny(shard, request, origin, IggyError::ReplyTooLarge.as_code()).await;
+    true
+}
+
+const fn reply_frame_fits(body_len: usize, cap: usize) -> bool {
+    HEADER_SIZE.saturating_add(body_len) <= cap
+}
+
 /// Serve `GET_SNAPSHOT_FILE`: gate on the snapshot rule (`manage_servers`,
 /// since the archive dumps server logs and host diagnostics), then await the
 /// off-thread collection (see `snapshot::collect`), gate again, and reply
@@ -1136,7 +1345,7 @@ async fn handle_get_snapshot<B, MJ, S, SB>(
 {
     let transport_client_id = origin.id;
     let authorize = || {
-        authorize_attached(attachment, || {
+        authorize_attached(attachment, shard.bus.realtime_micros(), || {
             authorize_uid(shard, user_id, Permissioner::get_snapshot)
         })
     };
@@ -1267,10 +1476,12 @@ async fn handle_sync_consumer_group<B, MJ, S, SB>(
 #[cfg(test)]
 mod tests {
     use super::{
-        FrontierUnreached, FrontierWait, MIN_DEFERRED_POLL_REPLY_MARGIN_US, hold_for_frontier,
-        read_frontier_budget, read_needs_metadata_frontier, remaining_timers,
+        FrontierUnreached, FrontierWait, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
+        PARTITION_FRONTIER_WAIT_MAX, hold_for_frontier, partition_frontier_budget,
+        read_frontier_budget, read_needs_metadata_frontier, remaining_timers, reply_frame_fits,
     };
     use configs::server::ServerConfig;
+    use iggy_binary_protocol::HEADER_SIZE;
     use iggy_binary_protocol::codes::{
         CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
         GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_SNAPSHOT_FILE_CODE,
@@ -1284,7 +1495,7 @@ mod tests {
     use std::time::Duration;
 
     /// The budget has to move with the CONFIGURED commit cadence, not with the
-    /// compile-time default: `[cluster] commit_broadcast_interval` is what
+    /// compile-time default: `[cluster] commit_busy_heartbeat_interval` is what
     /// sizes the timer the read is waiting on, and a cluster that widens it to
     /// 2s would otherwise get a budget of one and a half broadcasts and refuse
     /// reads on a backup that is merely a commit behind.
@@ -1299,13 +1510,51 @@ mod tests {
             AppliedFrontier::DEFAULT_READ_BUDGET,
             "the config default must agree with the frontier's built-in fallback"
         );
+        assert_eq!(
+            partition_frontier_budget(&config),
+            AppliedFrontier::DEFAULT_PARTITION_REQUEST_BUDGET,
+            "the config default must agree with the frontier's built-in fallback"
+        );
 
-        config.cluster.commit_broadcast_interval = IggyDuration::from(Duration::from_secs(2));
+        config.cluster.commit_busy_heartbeat_interval = IggyDuration::from(Duration::from_secs(2));
         assert_eq!(
             read_frontier_budget(&config),
             Duration::from_secs(12),
             "six broadcasts of the configured interval"
         );
+        assert_eq!(
+            partition_frontier_budget(&config),
+            Duration::from_secs(4),
+            "two broadcasts of the configured interval"
+        );
+
+        config.cluster.commit_busy_heartbeat_interval = IggyDuration::from(Duration::from_secs(20));
+        assert_eq!(
+            partition_frontier_budget(&config),
+            PARTITION_FRONTIER_WAIT_MAX,
+            "a write must get its refusal while its client still waits for it"
+        );
+    }
+
+    #[compio::test]
+    async fn given_unverified_storage_when_reading_a_covered_watermark_should_refuse_until_verified()
+     {
+        let frontier = AppliedFrontier::default();
+        frontier.begin_storage_verification();
+        frontier.advance(9);
+        for watermark in [0, 7, 9] {
+            assert_eq!(
+                hold_for_frontier(&frontier, watermark, pending()).await,
+                Err(FrontierUnreached)
+            );
+        }
+        assert!(!frontier.partition_requests_allowed(std::time::Instant::now()));
+        frontier.finish_storage_verification();
+        assert_eq!(
+            hold_for_frontier(&frontier, 9, pending()).await,
+            Ok(FrontierWait::Ready)
+        );
+        assert!(frontier.partition_requests_allowed(std::time::Instant::now()));
     }
 
     /// A caller with nothing to read back (`watermark == 0`) and one whose
@@ -1450,5 +1699,14 @@ mod tests {
             None,
             "a frame that outlived its timeout is not served"
         );
+    }
+
+    #[test]
+    fn given_a_reply_frame_at_the_cap_when_sized_should_fit_and_one_byte_more_should_not() {
+        let cap = HEADER_SIZE + 10;
+        assert!(reply_frame_fits(10, cap));
+        assert!(!reply_frame_fits(11, cap));
+        assert!(reply_frame_fits(0, HEADER_SIZE));
+        assert!(!reply_frame_fits(0, HEADER_SIZE - 1));
     }
 }

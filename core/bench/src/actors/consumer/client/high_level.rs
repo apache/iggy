@@ -24,6 +24,7 @@ use crate::actors::{
 };
 
 use crate::utils::ClientFactory;
+use crate::utils::readiness::is_probe;
 use futures_util::StreamExt;
 use iggy::prelude::*;
 use std::sync::Arc;
@@ -96,6 +97,10 @@ impl ConsumerClient for HighLevelConsumerClient {
         clippy::significant_drop_tightening,
         reason = "The borrowed consumer retains reservations until its buffered messages are drained."
     )]
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the consumer before the first poll"
+    )]
     async fn consume_batch(&mut self) -> Result<Option<BatchMetrics>, IggyError> {
         let consumer = self.consumer.as_mut().expect("Consumer not initialized");
 
@@ -112,6 +117,7 @@ impl ConsumerClient for HighLevelConsumerClient {
 
             match timeout_result {
                 Ok(Some(message_result)) => match message_result {
+                    Ok(received_message) if is_probe(&received_message.message) => {}
                     Ok(received_message) => {
                         batch_messages += 1;
                         batch_user_bytes += received_message.message.payload.len() as u64;
@@ -154,6 +160,10 @@ impl ConsumerClient for HighLevelConsumerClient {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client and the consumer before the warmup ends"
+    )]
     async fn reset_offsets(&mut self) -> Result<(), IggyError> {
         let client = self.client.as_deref().expect("Client not initialized");
         let consumer = self.consumer.as_mut().expect("Consumer not initialized");

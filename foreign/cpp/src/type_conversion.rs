@@ -26,20 +26,22 @@ use bytes::Bytes;
 use iggy::prelude::{
     AutoCommit as RustAutoCommit, CommitAfter as RustCommitAfter, CommitEvery as RustCommitEvery,
     CommitPolicy as RustCommitPolicy, CompressionAlgorithm as RustCompressionAlgorithm,
-    ConsumerGroupDetails as RustConsumerGroupDetails, Durability as RustDurability, IdKind,
-    Identifier as RustIdentifier, IggyByteSize as RustIggyByteSize,
-    IggyDuration as RustIggyDuration, IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage,
-    MaxTopicSize as RustMaxTopicSize, NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey,
-    OptionSpec as RustOptionSpec, Partition as RustPartition,
-    PartitionContext as RustPartitionContext, PartitionResizePolicy as RustPartitionResizePolicy,
-    PollOptions as RustPollOptions, PolledMessages as RustPolledMessages,
-    PollingStrategy as RustPollingStrategy,
+    ConnectionInfo as RustConnectionInfo, ConsumerGroupDetails as RustConsumerGroupDetails,
+    Durability as RustDurability, GeoMode as RustGeoMode,
+    GeoTopicDurations as RustGeoTopicDurations, IdKind, Identifier as RustIdentifier,
+    IggyByteSize as RustIggyByteSize, IggyDuration as RustIggyDuration,
+    IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage, MaxTopicSize as RustMaxTopicSize,
+    NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey, OptionSpec as RustOptionSpec,
+    Partition as RustPartition, PartitionContext as RustPartitionContext,
+    PartitionResizePolicy as RustPartitionResizePolicy, PollOptions as RustPollOptions,
+    PolledMessages as RustPolledMessages, PollingStrategy as RustPollingStrategy,
     SendMessagesConfirmationResponse as RustSendMessagesConfirmationResponse,
     SendMessagesResponse as RustSendMessagesResponse, Stream as RustStream,
     StreamDetails as RustStreamDetails, StreamEncryptionKey,
     StreamEncryptionSource as RustStreamEncryptionSource,
     StreamUpdateOptions as RustStreamUpdateOptions, Topic as RustTopic,
     TopicCreateOptions as RustTopicCreateOptions, TopicDetails as RustTopicDetails,
+    TopicReadCache as RustTopicReadCache, TopicType as RustTopicType,
     TopicUpdateOptions as RustTopicUpdateOptions, UserCreateOptions as RustUserCreateOptions,
     UserUpdateOptions as RustUserUpdateOptions, Validatable,
 };
@@ -66,11 +68,11 @@ use iggy_common::{
     MetadataPartitionsItem, MetadataSession, MetadataSessionClosed, MetadataStreamChange,
     MetadataStreamDeleted, MetadataTokenChange, MetadataTokenDeleted, MetadataTopicChange,
     MetadataTopicDeleted, MetadataTopicItem, MetadataUserChange, MetadataUserIdentity,
-    MetadataUserPermissionsUpdated, Permissions as RustPermissions,
-    PersonalAccessTokenInfo as RustPersonalAccessTokenInfo, Stats as RustStats,
-    StreamPermissions as RustStreamPermissions, TopicPermissions as RustTopicPermissions,
-    TransportEndpoints as RustTransportEndpoints, UserInfo as RustUserInfo,
-    UserInfoDetails as RustUserInfoDetails, UserStatus as RustUserStatus,
+    MetadataUserPermissionsUpdated, NamedPageQuery, Page, PageCursor, PageOrder, PageQuery,
+    Permissions as RustPermissions, PersonalAccessTokenInfo as RustPersonalAccessTokenInfo,
+    Stats as RustStats, StreamPermissions as RustStreamPermissions,
+    TopicPermissions as RustTopicPermissions, TransportEndpoints as RustTransportEndpoints,
+    UserInfo as RustUserInfo, UserInfoDetails as RustUserInfoDetails, UserStatus as RustUserStatus,
 };
 
 use crate::{ffi, messages::BatchPositions};
@@ -356,6 +358,15 @@ impl From<RustClusterMetadata> for ffi::ClusterMetadata {
                 .into_iter()
                 .map(ffi::ClusterNode::from)
                 .collect(),
+        }
+    }
+}
+
+impl From<RustConnectionInfo> for ffi::ConnectionInfo {
+    fn from(info: RustConnectionInfo) -> Self {
+        ffi::ConnectionInfo {
+            protocol: info.protocol.as_str().to_owned(),
+            server_address: info.server_address,
         }
     }
 }
@@ -749,6 +760,23 @@ impl TryFrom<ffi::TopicCreateOptions> for RustTopicCreateOptions {
         } else {
             None
         };
+        let topic_type = if options.has_topic_type {
+            Some(
+                RustTopicType::from_str(&options.topic_type).map_err(|error| {
+                    format!("invalid topic type '{}': {error}", options.topic_type)
+                })?,
+            )
+        } else {
+            None
+        };
+        let geo_mode = if options.has_geo_mode {
+            Some(
+                RustGeoMode::from_str(&options.geo_mode)
+                    .map_err(|error| format!("invalid geo mode '{}': {error}", options.geo_mode))?,
+            )
+        } else {
+            None
+        };
         let mut raw = ffi_options_to_raw(options.raw_options)?;
         if options.has_durability {
             raw.remove("durability");
@@ -799,6 +827,10 @@ impl TryFrom<ffi::TopicCreateOptions> for RustTopicCreateOptions {
             tiered_storage: options.has_tiered_storage.then_some(options.tiered_storage),
             local_retention_age,
             local_retention_size,
+            topic_type,
+            geo_mode,
+            geo_durations: options.geo_durations.into(),
+            read_cache: options.read_cache.into(),
             raw,
         })
     }
@@ -845,6 +877,8 @@ impl TryFrom<ffi::TopicUpdateOptions> for RustTopicUpdateOptions {
             tiered_storage: options.has_tiered_storage.then_some(options.tiered_storage),
             local_retention_age,
             local_retention_size,
+            geo_durations: options.geo_durations.into(),
+            read_cache: options.read_cache.into(),
             reset: ffi_reset_keys(options.reset)?,
             raw_reset: options.raw_reset.into_iter().collect(),
             raw: ffi_options_to_raw(options.raw_options)?,
@@ -899,6 +933,105 @@ impl From<RustStreamEncryptionSource> for ffi::StreamEncryptionSource {
     }
 }
 
+impl From<RustTopicType> for ffi::TopicType {
+    fn from(topic_type: RustTopicType) -> Self {
+        match topic_type {
+            RustTopicType::Normal => ffi::TopicType::Normal,
+            RustTopicType::Geo => ffi::TopicType::Geo,
+        }
+    }
+}
+
+impl From<RustGeoMode> for ffi::GeoMode {
+    fn from(geo_mode: RustGeoMode) -> Self {
+        match geo_mode {
+            RustGeoMode::Geo => ffi::GeoMode::Geo,
+            RustGeoMode::GeoTiered => ffi::GeoMode::GeoTiered,
+        }
+    }
+}
+
+impl From<ffi::GeoTopicDurations> for RustGeoTopicDurations {
+    fn from(durations: ffi::GeoTopicDurations) -> Self {
+        let duration =
+            |has_value: bool, micros: u64| has_value.then(|| RustIggyDuration::from(micros));
+        RustGeoTopicDurations {
+            fresh_upload_interval: duration(
+                durations.has_fresh_upload_interval,
+                durations.fresh_upload_interval_micros,
+            ),
+            consumer_offset_upload_interval: duration(
+                durations.has_consumer_offset_upload_interval,
+                durations.consumer_offset_upload_interval_micros,
+            ),
+            positions_publish_interval: duration(
+                durations.has_positions_publish_interval,
+                durations.positions_publish_interval_micros,
+            ),
+            tombstone_grace: duration(
+                durations.has_tombstone_grace,
+                durations.tombstone_grace_micros,
+            ),
+            positions_resume_timeout: duration(
+                durations.has_positions_resume_timeout,
+                durations.positions_resume_timeout_micros,
+            ),
+            long_term_rewrite_max_interval: duration(
+                durations.has_long_term_rewrite_max_interval,
+                durations.long_term_rewrite_max_interval_micros,
+            ),
+        }
+    }
+}
+
+impl From<RustGeoTopicDurations> for ffi::GeoTopicDurations {
+    fn from(durations: RustGeoTopicDurations) -> Self {
+        let micros = |duration: Option<RustIggyDuration>| {
+            duration.map_or(0, |duration| duration.as_micros())
+        };
+        ffi::GeoTopicDurations {
+            has_fresh_upload_interval: durations.fresh_upload_interval.is_some(),
+            fresh_upload_interval_micros: micros(durations.fresh_upload_interval),
+            has_consumer_offset_upload_interval: durations
+                .consumer_offset_upload_interval
+                .is_some(),
+            consumer_offset_upload_interval_micros: micros(
+                durations.consumer_offset_upload_interval,
+            ),
+            has_positions_publish_interval: durations.positions_publish_interval.is_some(),
+            positions_publish_interval_micros: micros(durations.positions_publish_interval),
+            has_tombstone_grace: durations.tombstone_grace.is_some(),
+            tombstone_grace_micros: micros(durations.tombstone_grace),
+            has_positions_resume_timeout: durations.positions_resume_timeout.is_some(),
+            positions_resume_timeout_micros: micros(durations.positions_resume_timeout),
+            has_long_term_rewrite_max_interval: durations.long_term_rewrite_max_interval.is_some(),
+            long_term_rewrite_max_interval_micros: micros(durations.long_term_rewrite_max_interval),
+        }
+    }
+}
+
+impl From<ffi::TopicReadCache> for RustTopicReadCache {
+    fn from(read_cache: ffi::TopicReadCache) -> Self {
+        let size = |has_value: bool, bytes: u64| has_value.then(|| RustIggyByteSize::from(bytes));
+        RustTopicReadCache {
+            size: size(read_cache.has_read_cache_size, read_cache.read_cache_size),
+            read_ahead: size(read_cache.has_read_ahead, read_cache.read_ahead),
+        }
+    }
+}
+
+impl From<RustTopicReadCache> for ffi::TopicReadCache {
+    fn from(read_cache: RustTopicReadCache) -> Self {
+        let bytes = |size: Option<RustIggyByteSize>| size.map_or(0, |size| size.as_bytes_u64());
+        ffi::TopicReadCache {
+            has_read_cache_size: read_cache.size.is_some(),
+            read_cache_size: bytes(read_cache.size),
+            has_read_ahead: read_cache.read_ahead.is_some(),
+            read_ahead: bytes(read_cache.read_ahead),
+        }
+    }
+}
+
 impl From<RustTopic> for ffi::Topic {
     fn from(topic: RustTopic) -> Self {
         let resolved = topic.resolved_options();
@@ -910,6 +1043,11 @@ impl From<RustTopic> for ffi::Topic {
             message_expiry: u64::from(resolved.message_expiry),
             compression_algorithm: resolved.compression_algorithm.to_string(),
             max_topic_size: u64::from(resolved.max_topic_size),
+            topic_type: resolved.topic_type.into(),
+            has_geo_mode: resolved.geo_mode.is_some(),
+            geo_mode: resolved.geo_mode.unwrap_or_default().into(),
+            geo_durations: resolved.geo_durations.into(),
+            read_cache: resolved.read_cache.into(),
             messages_count: topic.messages_count,
             partitions_count: topic.partitions_count,
             options: resource_options_to_ffi(&topic.options, true),
@@ -929,6 +1067,11 @@ impl From<RustTopicDetails> for ffi::TopicDetails {
             message_expiry: u64::from(resolved.message_expiry),
             compression_algorithm: resolved.compression_algorithm.to_string(),
             max_topic_size: u64::from(resolved.max_topic_size),
+            topic_type: resolved.topic_type.into(),
+            has_geo_mode: resolved.geo_mode.is_some(),
+            geo_mode: resolved.geo_mode.unwrap_or_default().into(),
+            geo_durations: resolved.geo_durations.into(),
+            read_cache: resolved.read_cache.into(),
             messages_count: topic.messages_count,
             partitions_count: topic.partitions_count,
             partitions: topic
@@ -947,6 +1090,7 @@ impl From<RustStream> for ffi::Stream {
         let source = stream.encryption_key_source();
         let fingerprint = stream.encryption_key_fingerprint();
         let kek_fingerprints = stream.encryption_kek_fingerprints();
+        let shadow_origin = stream.shadow_origin();
         ffi::Stream {
             id: stream.id,
             created_at: stream.created_at.as_micros(),
@@ -961,6 +1105,8 @@ impl From<RustStream> for ffi::Stream {
             has_encryption_key_fingerprint: fingerprint.is_some(),
             encryption_key_fingerprint: fingerprint.unwrap_or_default(),
             encryption_kek_fingerprints: kek_fingerprints,
+            has_shadow_origin: shadow_origin.is_some(),
+            shadow_origin: shadow_origin.unwrap_or_default(),
         }
     }
 }
@@ -970,6 +1116,7 @@ impl From<RustStreamDetails> for ffi::StreamDetails {
         let source = stream.encryption_key_source();
         let fingerprint = stream.encryption_key_fingerprint();
         let kek_fingerprints = stream.encryption_kek_fingerprints();
+        let shadow_origin = stream.shadow_origin();
         ffi::StreamDetails {
             id: stream.id,
             created_at: stream.created_at.as_micros(),
@@ -985,6 +1132,8 @@ impl From<RustStreamDetails> for ffi::StreamDetails {
             has_encryption_key_fingerprint: fingerprint.is_some(),
             encryption_key_fingerprint: fingerprint.unwrap_or_default(),
             encryption_kek_fingerprints: kek_fingerprints,
+            has_shadow_origin: shadow_origin.is_some(),
+            shadow_origin: shadow_origin.unwrap_or_default(),
         }
     }
 }
@@ -1380,6 +1529,72 @@ impl From<RustSendMessagesResponse> for ffi::SendMessagesResponse {
                 .collect(),
         }
     }
+}
+
+impl TryFrom<ffi::PageQuery> for PageQuery {
+    type Error = IggyError;
+
+    fn try_from(query: ffi::PageQuery) -> Result<Self, Self::Error> {
+        let order = match query.order {
+            ffi::PageOrder::Id => PageOrder::Id,
+            ffi::PageOrder::Created => PageOrder::Created,
+            _ => return Err(IggyError::InvalidCommand),
+        };
+        let query = Self {
+            order,
+            descending: query.descending,
+            limit: query.limit,
+            cursor: page_query_text(query.has_cursor, query.cursor)?
+                .map(|cursor| PageCursor::from_str(&cursor))
+                .transpose()?,
+        };
+        // The binary transports check the session first, so without this a bad
+        // query on a client that is not signed in fails with the session error.
+        query.validate()?;
+        Ok(query)
+    }
+}
+
+impl TryFrom<ffi::NamedPageQuery> for NamedPageQuery {
+    type Error = IggyError;
+
+    fn try_from(query: ffi::NamedPageQuery) -> Result<Self, Self::Error> {
+        let query = Self {
+            page: PageQuery::try_from(query.page)?,
+            name: page_query_text(query.has_name, query.name)?,
+        };
+        query.validate()?;
+        Ok(query)
+    }
+}
+
+fn page_query_text(present: bool, bytes: Vec<u8>) -> Result<Option<String>, IggyError> {
+    present
+        .then(|| String::from_utf8(bytes).map_err(|_| IggyError::InvalidCommand))
+        .transpose()
+}
+
+// cxx has no generic shared structs, so each list has its own page struct.
+macro_rules! page_into_ffi {
+    ($($item:ty => $ffi_page:ident),* $(,)?) => {$(
+        impl From<Page<$item>> for ffi::$ffi_page {
+            fn from(page: Page<$item>) -> Self {
+                ffi::$ffi_page {
+                    items: page.items.into_iter().map(From::from).collect(),
+                    has_next: page.next.is_some(),
+                    next: page.next.map(|cursor| cursor.to_string()).unwrap_or_default(),
+                }
+            }
+        }
+    )*};
+}
+
+page_into_ffi! {
+    RustStream => StreamsPage,
+    RustTopic => TopicsPage,
+    RustPartition => PartitionsPage,
+    RustConsumerGroup => ConsumerGroupsPage,
+    RustUserInfo => UsersPage,
 }
 
 impl TryFrom<ffi::MetadataChangesQuery> for MetadataChangesQuery {
@@ -1958,643 +2173,4 @@ impl From<MetadataSessionClosed> for ffi::MetadataChangeBody {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use iggy::prelude::{
-        Checkpoint as RustCheckpoint, HeaderKey, HeaderValue, IggyTimestamp, OptionValue,
-        ResourceOptions,
-    };
-    use iggy_common::ReaderStamp as RustReaderStamp;
-
-    // Distinct values so a swapped field fails the comparison.
-    const CONTEXT: RustPartitionContext = RustPartitionContext {
-        incarnation: 3,
-        owner_generation: 5,
-        metadata_op: 7,
-    };
-    const PARTITION: u32 = 2;
-    const STAMP: RustReaderStamp = RustReaderStamp {
-        reader: 11,
-        generation: 13,
-    };
-
-    fn message_at(offset: u64) -> RustIggyMessage {
-        let mut message = RustIggyMessage::builder()
-            .payload(Bytes::from_static(b"payload"))
-            .build()
-            .expect("message builds");
-        message.header.offset = offset;
-        message
-    }
-
-    fn fields(context: &ffi::PartitionContext) -> (u64, u64, u64) {
-        (
-            context.incarnation,
-            context.owner_generation,
-            context.metadata_op,
-        )
-    }
-
-    fn topic_partition(members: Vec<u8>, in_sync_members: Vec<u8>) -> RustPartition {
-        RustPartition {
-            id: 1,
-            created_at: IggyTimestamp::from(11),
-            segments_count: 1,
-            current_offset: 2,
-            size: RustIggyByteSize::from(13),
-            messages_count: 3,
-            context: CONTEXT,
-            members,
-            in_sync_members,
-        }
-    }
-
-    #[test]
-    fn given_optional_bridge_fields_when_converting_should_preserve_presence() {
-        let unnamed = RustStreamUpdateOptions::try_from(ffi::StreamUpdateOptions {
-            has_name: false,
-            name: "ignored".to_owned(),
-            reset: vec!["name".to_owned()],
-            raw_reset: Vec::new(),
-            raw_options: Vec::new(),
-        })
-        .expect("stream update");
-        assert_eq!(
-            unnamed,
-            RustStreamUpdateOptions {
-                reset: BTreeSet::from([OptionKey::Name]),
-                ..RustStreamUpdateOptions::default()
-            }
-        );
-        let empty_name = RustStreamUpdateOptions::try_from(ffi::StreamUpdateOptions {
-            has_name: true,
-            name: String::new(),
-            reset: Vec::new(),
-            raw_reset: Vec::new(),
-            raw_options: Vec::new(),
-        })
-        .expect("stream update");
-        assert_eq!(empty_name.name, Some(String::new()));
-
-        let topic = RustTopicUpdateOptions::try_from(ffi::TopicUpdateOptions {
-            has_name: false,
-            name: "ignored".to_owned(),
-            has_message_expiry: false,
-            message_expiry_kind: "duration".to_owned(),
-            message_expiry_value: 5,
-            has_max_topic_size: false,
-            max_topic_size: "unlimited".to_owned(),
-            has_tiered_storage: false,
-            tiered_storage: true,
-            has_local_retention_age: false,
-            local_retention_age_kind: "duration".to_owned(),
-            local_retention_age_value: 5,
-            has_local_retention_size: false,
-            local_retention_size: "unlimited".to_owned(),
-            reset: vec!["max_topic_size".to_owned()],
-            raw_reset: Vec::new(),
-            raw_options: Vec::new(),
-        })
-        .expect("topic update");
-        assert_eq!(
-            topic,
-            RustTopicUpdateOptions {
-                reset: BTreeSet::from([OptionKey::MaxTopicSize]),
-                ..RustTopicUpdateOptions::default()
-            }
-        );
-
-        let user = RustUserUpdateOptions::try_from(ffi::UserUpdateOptions {
-            has_username: false,
-            username: "ignored".to_owned(),
-            has_status: true,
-            status: ffi::UserStatus::Inactive,
-            reset: Vec::new(),
-            raw_reset: Vec::new(),
-            raw_options: Vec::new(),
-        })
-        .expect("user update");
-        assert_eq!(
-            user,
-            RustUserUpdateOptions {
-                status: Some(RustUserStatus::Inactive),
-                ..RustUserUpdateOptions::default()
-            }
-        );
-        assert!(
-            RustUserUpdateOptions::try_from(ffi::UserUpdateOptions {
-                has_username: false,
-                username: String::new(),
-                has_status: false,
-                status: ffi::UserStatus { repr: 0 },
-                reset: vec!["not_a_catalog_key".to_owned()],
-                raw_reset: Vec::new(),
-                raw_options: Vec::new(),
-            })
-            .is_err()
-        );
-
-        let key: Vec<u8> = (0..32).collect();
-        let keyless = ffi::StreamCreateOptions {
-            has_encryption_key: false,
-            encryption_key: key.clone(),
-            has_encryption_key_base64: false,
-            encryption_key_base64: String::new(),
-            raw_options: Vec::new(),
-        };
-        assert_eq!(keyless.encryption_key(), Ok(None));
-        let keyed = ffi::StreamCreateOptions {
-            has_encryption_key: true,
-            ..keyless
-        };
-        assert_eq!(
-            keyed
-                .encryption_key()
-                .map(|key| key.map(|key| key.fingerprint())),
-            Ok(Some("8441e38538cbfa57".to_owned()))
-        );
-        let short = ffi::StreamCreateOptions {
-            encryption_key: key[..31].to_vec(),
-            ..keyed
-        };
-        assert_eq!(short.encryption_key(), Err(IggyError::InvalidEncryptionKey));
-    }
-
-    #[test]
-    fn given_raw_reset_names_when_converting_should_leave_them_to_the_server() {
-        let topic = RustTopicUpdateOptions::try_from(ffi::TopicUpdateOptions {
-            has_name: false,
-            name: String::new(),
-            has_message_expiry: false,
-            message_expiry_kind: String::new(),
-            message_expiry_value: 0,
-            has_max_topic_size: false,
-            max_topic_size: String::new(),
-            has_tiered_storage: false,
-            tiered_storage: false,
-            has_local_retention_age: false,
-            local_retention_age_kind: String::new(),
-            local_retention_age_value: 0,
-            has_local_retention_size: false,
-            local_retention_size: String::new(),
-            reset: vec!["max_topic_size".to_owned()],
-            raw_reset: vec!["future_key".to_owned()],
-            raw_options: Vec::new(),
-        })
-        .expect("topic update");
-        assert_eq!(
-            topic,
-            RustTopicUpdateOptions {
-                reset: BTreeSet::from([OptionKey::MaxTopicSize]),
-                raw_reset: BTreeSet::from(["future_key".to_owned()]),
-                ..RustTopicUpdateOptions::default()
-            }
-        );
-    }
-
-    #[test]
-    fn given_tiering_fields_when_converting_topic_update_should_carry_them() {
-        let update = |age_kind: &str, size: &str| ffi::TopicUpdateOptions {
-            has_name: false,
-            name: String::new(),
-            has_message_expiry: false,
-            message_expiry_kind: String::new(),
-            message_expiry_value: 0,
-            has_max_topic_size: false,
-            max_topic_size: String::new(),
-            has_tiered_storage: true,
-            tiered_storage: true,
-            has_local_retention_age: true,
-            local_retention_age_kind: age_kind.to_owned(),
-            local_retention_age_value: 1_800_000_000,
-            has_local_retention_size: true,
-            local_retention_size: size.to_owned(),
-            reset: Vec::new(),
-            raw_reset: Vec::new(),
-            raw_options: Vec::new(),
-        };
-
-        assert_eq!(
-            RustTopicUpdateOptions::try_from(update("duration", "unlimited")),
-            Ok(RustTopicUpdateOptions {
-                tiered_storage: Some(true),
-                local_retention_age: Some(RustIggyExpiry::from(1_800_000_000u64)),
-                local_retention_size: Some(RustMaxTopicSize::Unlimited),
-                ..RustTopicUpdateOptions::default()
-            })
-        );
-        assert_eq!(
-            RustTopicUpdateOptions::try_from(update("sometimes", "unlimited")),
-            Err("invalid local retention age kind 'sometimes'".to_owned())
-        );
-        assert!(
-            RustTopicUpdateOptions::try_from(update("duration", "plenty"))
-                .is_err_and(|error| error.starts_with("invalid local retention size 'plenty'"))
-        );
-    }
-
-    #[test]
-    fn given_raw_entry_outside_codec_bounds_when_converting_should_keep_the_sdk_error_category() {
-        let entry = |key: &str, value: &str| ffi::HeaderEntry {
-            key: ffi::HeaderField {
-                kind: RustHeaderKind::String.as_code(),
-                value: key.as_bytes().to_vec(),
-            },
-            value: ffi::HeaderField {
-                kind: RustHeaderKind::String.as_code(),
-                value: value.as_bytes().to_vec(),
-            },
-        };
-        let patch = |raw_options: Vec<ffi::HeaderEntry>| {
-            RustStreamUpdateOptions::try_from(ffi::StreamUpdateOptions {
-                has_name: false,
-                name: String::new(),
-                reset: Vec::new(),
-                raw_reset: Vec::new(),
-                raw_options,
-            })
-            .map(|options| options.to_patch().map(|_| ()))
-        };
-        let long_key = "k".repeat(256);
-
-        assert!(matches!(
-            patch(vec![entry("future_key", "")]),
-            Ok(Err(IggyError::InvalidOptionValue(_)))
-        ));
-        assert!(matches!(
-            patch(vec![entry(&long_key, "value")]),
-            Ok(Err(IggyError::UnsupportedOptionKey(_)))
-        ));
-    }
-
-    #[test]
-    fn given_stream_projection_when_converting_should_split_provenance() {
-        let mut options = ResourceOptions::new();
-        options.insert(
-            HeaderKey::from(OptionKey::EncryptionKeySource),
-            OptionValue::derived(HeaderValue::from_str("none").expect("source")),
-        );
-        let stream = ffi::StreamDetails::from(RustStreamDetails {
-            id: 1,
-            created_at: IggyTimestamp::from(2),
-            name: "plain".to_owned(),
-            size: RustIggyByteSize::from(0),
-            messages_count: 0,
-            topics_count: 0,
-            topics: Vec::new(),
-            options,
-        });
-
-        assert!(stream.options.is_empty());
-        assert_eq!(stream.derived_options.len(), 1);
-        assert!(stream.has_encryption_key_source);
-        assert!(stream.encryption_key_source == ffi::StreamEncryptionSource::None);
-        assert!(!stream.has_encryption_key_fingerprint);
-        assert!(stream.encryption_kek_fingerprints.is_empty());
-    }
-
-    #[test]
-    fn should_reject_zero_message_expiry_duration() {
-        assert_eq!(
-            parse_message_expiry("duration", 0).err().as_deref(),
-            Some("message expiry duration must be greater than zero")
-        );
-    }
-
-    #[test]
-    fn should_keep_every_partition_context_field_across_the_bridge() {
-        let bridged = ffi::PartitionContext::from(CONTEXT);
-
-        assert_eq!(fields(&bridged), (3, 5, 7));
-    }
-
-    #[test]
-    fn should_keep_the_partition_context_of_a_topic_partition() {
-        let partition = topic_partition(Vec::new(), Vec::new());
-
-        assert_eq!(fields(&ffi::Partition::from(partition).context), (3, 5, 7));
-    }
-
-    #[test]
-    fn given_topic_partition_with_members_when_bridged_should_keep_members_and_in_sync_members() {
-        let partition = topic_partition(vec![1, 3, 4], vec![1, 4]);
-
-        let bridged = ffi::Partition::from(partition);
-
-        assert_eq!(bridged.members, [1, 3, 4]);
-        assert_eq!(bridged.in_sync_members, [1, 4]);
-    }
-
-    #[test]
-    fn should_keep_the_partition_context_of_polled_messages() {
-        let polled = RustPolledMessages::new(CONTEXT, PARTITION, 8, 1, vec![message_at(7)]);
-
-        let bridged = ffi::PolledMessages::from(polled);
-
-        assert_eq!(
-            bridged.checkpoint().map(|checkpoint| checkpoint.0),
-            Ok(RustCheckpoint::new(PARTITION, 7, CONTEXT)),
-            "A batch of poll_messages belongs to no reader"
-        );
-        assert_eq!(bridged.continuation().0.context(), Some(CONTEXT));
-    }
-
-    #[test]
-    fn given_reader_batch_when_bridged_should_keep_its_checkpoints_and_continuation() {
-        let mut polled =
-            RustPolledMessages::new(CONTEXT, PARTITION, 9, 2, vec![message_at(7), message_at(8)]);
-        polled.set_stamp(STAMP);
-        let last = polled.checkpoint();
-        let first = polled.checkpoint_at(0);
-        let continuation = polled.continuation();
-        assert_eq!(last.and_then(|checkpoint| checkpoint.stamp()), Some(STAMP));
-
-        let bridged = ffi::PolledMessages::from(polled);
-
-        assert_eq!(
-            bridged.checkpoint().map(|checkpoint| checkpoint.0).ok(),
-            last
-        );
-        assert_eq!(
-            bridged.checkpoint_at(0).map(|checkpoint| checkpoint.0).ok(),
-            first
-        );
-        assert!(bridged.checkpoint_at(2).is_err());
-        assert_eq!(bridged.continuation().0, continuation);
-    }
-
-    #[test]
-    fn given_bridged_batch_edited_by_the_caller_when_taking_checkpoints_should_keep_delivered_positions()
-     {
-        let mut polled =
-            RustPolledMessages::new(CONTEXT, PARTITION, 9, 2, vec![message_at(7), message_at(8)]);
-        polled.set_stamp(STAMP);
-        let last = polled.checkpoint();
-        let first = polled.checkpoint_at(0);
-        let mut bridged = ffi::PolledMessages::from(polled);
-
-        bridged.partition_id = PARTITION + 1;
-        bridged.messages.reverse();
-        bridged.messages[0].offset = 100;
-        bridged.messages.pop();
-
-        assert_eq!(
-            bridged.checkpoint().map(|checkpoint| checkpoint.0).ok(),
-            last
-        );
-        assert_eq!(
-            bridged.checkpoint_at(0).map(|checkpoint| checkpoint.0).ok(),
-            first
-        );
-        assert_eq!(
-            bridged.checkpoint_at(1).map(|checkpoint| checkpoint.0).ok(),
-            last
-        );
-        assert!(bridged.checkpoint_at(2).is_err());
-    }
-
-    #[test]
-    fn given_empty_batch_when_bridged_should_continue_from_the_start_of_its_request() {
-        for start in [
-            RustPollingStrategy::offset(4),
-            RustPollingStrategy::timestamp(IggyTimestamp::from(5)),
-            RustPollingStrategy::first(),
-            RustPollingStrategy::last(),
-            RustPollingStrategy::next(),
-        ] {
-            let mut polled = RustPolledMessages::new(CONTEXT, PARTITION, 0, 0, Vec::new());
-            polled.set_request_start(&start);
-            let continuation = polled.continuation();
-
-            let bridged = ffi::PolledMessages::from(polled);
-
-            assert!(bridged.checkpoint().is_err(), "{start}");
-            assert_eq!(bridged.continuation().0, continuation, "{start}");
-        }
-    }
-
-    #[test]
-    fn should_convert_each_kind_to_a_strategy_without_partition_or_context() {
-        for (kind, expected) in [
-            ("offset", RustPollingStrategy::offset(9)),
-            (
-                "timestamp",
-                RustPollingStrategy::timestamp(IggyTimestamp::from(9)),
-            ),
-            ("first", RustPollingStrategy::first()),
-            ("last", RustPollingStrategy::last()),
-            ("next", RustPollingStrategy::next()),
-        ] {
-            let strategy = RustPollingStrategy::try_from(ffi::PollingStrategy {
-                kind: kind.to_owned(),
-                value: 9,
-            });
-
-            assert_eq!(strategy, Ok(expected), "{kind}");
-        }
-    }
-
-    #[test]
-    fn should_reject_an_unknown_polling_strategy() {
-        let strategy = ffi::PollingStrategy {
-            kind: "latest".to_owned(),
-            value: 0,
-        };
-
-        assert_eq!(
-            RustPollingStrategy::try_from(strategy).err().as_deref(),
-            Some("invalid polling strategy: latest")
-        );
-    }
-
-    #[test]
-    fn given_each_commit_policy_when_bridged_should_keep_every_poll_option() {
-        let auto = RustAutoCommit {
-            interval: RustNonZeroIggyDuration::new(Duration::from_micros(9)).ok(),
-            every: NonZeroU32::new(11).map(RustCommitEvery::Messages),
-            after: RustCommitAfter::Marked,
-        };
-        for commit in [
-            RustCommitPolicy::Manual,
-            RustCommitPolicy::OnRead,
-            RustCommitPolicy::Auto(auto),
-            RustCommitPolicy::Auto(RustAutoCommit {
-                interval: None,
-                every: Some(RustCommitEvery::Batch),
-                after: RustCommitAfter::Delivery,
-            }),
-            RustCommitPolicy::Auto(RustAutoCommit {
-                every: None,
-                ..RustAutoCommit::default()
-            }),
-        ] {
-            let options = RustPollOptions {
-                count: 3,
-                max_wait: RustIggyDuration::from(5),
-                min_count: 2,
-                max_bytes: 7,
-                commit,
-            };
-
-            assert_eq!(
-                RustPollOptions::try_from(ffi::PollOptions::from(options)),
-                Ok(options),
-                "{commit:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn given_default_options_when_switched_to_auto_should_take_the_auto_commit_defaults() {
-        let mut options = ffi::PollOptions::from(RustPollOptions::default());
-
-        options.commit = ffi::CommitPolicy::Auto;
-
-        assert_eq!(
-            RustPollOptions::try_from(options).map(|options| options.commit),
-            Ok(RustCommitPolicy::Auto(RustAutoCommit::default()))
-        );
-    }
-
-    #[test]
-    fn given_invalid_commit_settings_when_bridged_should_refuse_them() {
-        let auto = ffi::PollOptions {
-            commit: ffi::CommitPolicy::Auto,
-            ..ffi::PollOptions::from(RustPollOptions::default())
-        };
-        let cases = [
-            (
-                ffi::PollOptions {
-                    commit: ffi::CommitPolicy { repr: 3 },
-                    ..ffi::PollOptions::from(RustPollOptions::default())
-                },
-                "invalid commit policy",
-            ),
-            (
-                ffi::PollOptions {
-                    auto_interval_micros: 0,
-                    ..auto
-                },
-                "the auto commit interval must not be zero",
-            ),
-            (
-                ffi::PollOptions {
-                    auto_every: ffi::CommitEvery::Messages,
-                    auto_every_messages: 0,
-                    ..auto
-                },
-                "the auto commit message count must not be zero",
-            ),
-            (
-                ffi::PollOptions {
-                    auto_every: ffi::CommitEvery { repr: 3 },
-                    ..auto
-                },
-                "invalid auto commit event",
-            ),
-            (
-                ffi::PollOptions {
-                    auto_after: ffi::CommitAfter { repr: 3 },
-                    ..auto
-                },
-                "invalid auto commit point",
-            ),
-        ];
-
-        for (options, expected) in cases {
-            assert_eq!(
-                RustPollOptions::try_from(options).err().as_deref(),
-                Some(expected)
-            );
-        }
-    }
-
-    #[test]
-    fn given_json_record_of_unknown_kind_when_converting_should_keep_names_and_the_whole_object() {
-        let json = r#"{"op":5,"ordinal":1,"checksum":"0000000000000000000000000000002a","timestamp":7,"group":"future_group","kind":"future_kind","extra":true}"#;
-        let record: MetadataChangeRecord = serde_json::from_str(json).expect("record parses");
-
-        let converted = ffi::MetadataChangeRecord::from(record);
-
-        assert!(converted.form == ffi::MetadataChangeForm::UnknownJson);
-        assert_eq!(
-            (converted.group_name.as_str(), converted.kind_name.as_str()),
-            ("future_group", "future_kind")
-        );
-        assert_eq!((converted.op, converted.ordinal), (5, 1));
-        assert_eq!((converted.checksum_lo, converted.checksum_hi), (42, 0));
-        assert!(!converted.has_actor_user_id);
-        assert_eq!(converted.body.unknown_body, json.as_bytes());
-    }
-
-    #[test]
-    fn given_json_item_of_unknown_group_when_converting_should_keep_the_whole_object() {
-        let json = r#"{"group":"future_group","count":3}"#;
-        let item: MetadataCurrentItem = serde_json::from_str(json).expect("item parses");
-
-        let converted = ffi::MetadataCurrentItem::from(item);
-
-        assert!(converted.form == ffi::MetadataChangeForm::UnknownJson);
-        assert_eq!(converted.group_name, "future_group");
-        assert_eq!(converted.body.unknown_body, json.as_bytes());
-    }
-
-    #[test]
-    fn given_bridge_query_when_converting_should_map_every_start_mode_and_refuse_unknown_codes() {
-        let query = |start: ffi::MetadataChangeStart, groups: Vec<u8>| ffi::MetadataChangesQuery {
-            start,
-            cursor: String::new(),
-            page_token: String::new(),
-            groups,
-            has_since: false,
-            since: 9,
-            has_until: true,
-            until: 11,
-            limit: 7,
-        };
-
-        let current =
-            MetadataChangesQuery::try_from(query(ffi::MetadataChangeStart::Current, vec![1]))
-                .expect("current query");
-        assert_eq!(
-            current,
-            MetadataChangesQuery {
-                start: MetadataChangeStart::Current(None),
-                groups: vec![MetadataChangeGroup::Streams],
-                since: None,
-                until: Some(IggyTimestamp::from(11)),
-                limit: 7,
-            }
-        );
-        assert_eq!(
-            MetadataChangesQuery::try_from(query(ffi::MetadataChangeStart { repr: 4 }, Vec::new())),
-            Err(IggyError::InvalidCommand)
-        );
-        assert_eq!(
-            MetadataChangesQuery::try_from(query(ffi::MetadataChangeStart::Earliest, vec![9])),
-            Err(IggyError::InvalidCommand)
-        );
-        assert_eq!(
-            MetadataChangesQuery::try_from(query(ffi::MetadataChangeStart::After, Vec::new())),
-            Err(IggyError::InvalidCommand)
-        );
-    }
-
-    #[test]
-    fn given_token_with_and_without_expiry_when_converting_should_preserve_presence() {
-        let expiring = ffi::PersonalAccessTokenInfo::from(RustPersonalAccessTokenInfo {
-            name: "ci-bot".to_owned(),
-            expiry_at: Some(IggyTimestamp::from(1_700_000_000_000_000)),
-        });
-        assert_eq!(expiring.name, "ci-bot");
-        assert!(expiring.has_expiry);
-        assert_eq!(expiring.expiry, 1_700_000_000_000_000);
-
-        let permanent = ffi::PersonalAccessTokenInfo::from(RustPersonalAccessTokenInfo {
-            name: "laptop".to_owned(),
-            expiry_at: None,
-        });
-        assert!(!permanent.has_expiry);
-        assert_eq!(permanent.expiry, 0);
-    }
-}
+mod tests;

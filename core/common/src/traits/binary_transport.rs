@@ -400,7 +400,7 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         let fence = self.session_fence();
         let identity = self.session_identity().await?;
         let request = BindSessionRequest {
-            version_info: crate::rust_sdk_version_info(self.sdk_version())?,
+            version_info: self.sdk_version_info()?,
             identity,
             bind_secret: self.session_bind_secret().await?,
         };
@@ -446,6 +446,12 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
     /// Implemented by the transports so the value is the SDK crate's own
     /// `CARGO_PKG_VERSION` (`iggy` for Rust), not `iggy_common`'s.
     fn sdk_version(&self) -> &'static str;
+
+    #[doc(hidden)]
+    fn sdk_version_info(&self) -> Result<iggy_binary_protocol::ClientVersionInfo, IggyError> {
+        crate::rust_sdk_version_info(self.sdk_version())
+    }
+
     /// The next producer id of this client's session. See
     /// [`crate::MessageClient::next_producer_id`].
     #[doc(hidden)]

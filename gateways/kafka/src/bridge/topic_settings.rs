@@ -30,15 +30,19 @@
 //!   `persisted` durability.
 //! - The Kafka replication factor is Iggy's `replication_factor` (#4692). -1 takes the server
 //!   default.
+//! - `iggy.topic.type`, which Kafka does not have, is Iggy's `topic_type`: `geo` makes a geo
+//!   topic. Iggy sets it only when it creates a topic.
 
 use std::fmt;
 use std::str::FromStr;
 
 use iggy::prelude::{
     Durability, HeaderKey, IggyByteSize, IggyDuration, IggyExpiry, MaxTopicSize, OptionKey,
-    ResourceOptions, TopicCreateOptions, TopicResolvedOptions, TopicUpdateOptions,
+    ResourceOptions, TopicCreateOptions, TopicResolvedOptions, TopicType, TopicUpdateOptions,
 };
 use iggy_common::{DEFAULT_SEGMENT_SIZE, MAX_TOPIC_SEGMENT_SIZE};
+
+use crate::bridge::iggy_bridge::{DEFAULT_TOPIC_PARTITIONS, MAX_TOPIC_PARTITIONS};
 
 /// The microseconds Iggy stores for `retention.ms=0`. Iggy reads an expiry of 0 as "use the
 /// default", so the shortest expiry it can store stands for 0, and reads back as 0.
@@ -133,7 +137,8 @@ impl RetentionBytes {
 }
 
 /// Settings of the topics the gateway creates, for each one a request leaves out: Kafka's broker
-/// defaults `log.retention.ms` and `log.retention.bytes`, and the Iggy durability.
+/// defaults `log.retention.ms`, `log.retention.bytes` and `num.partitions`, and the Iggy
+/// durability.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TopicDefaults {
     /// `IGGY_KAFKA_TOPIC_RETENTION_MS`, a positive count. `None` never expires.
@@ -142,6 +147,9 @@ pub struct TopicDefaults {
     pub retention_bytes: Option<u64>,
     /// `IGGY_KAFKA_TOPIC_DURABILITY`, for the messages and the consumer offsets of a topic.
     pub durability: Durability,
+    /// `IGGY_KAFKA_TOPIC_PARTITIONS`, from 1 to [`MAX_TOPIC_PARTITIONS`]. `None` is Kafka's own
+    /// default, [`DEFAULT_TOPIC_PARTITIONS`].
+    pub partitions: Option<u32>,
 }
 
 impl TopicDefaults {
@@ -150,10 +158,12 @@ impl TopicDefaults {
         "IGGY_KAFKA_TOPIC_RETENTION_MS",
         "IGGY_KAFKA_TOPIC_RETENTION_BYTES",
         "IGGY_KAFKA_TOPIC_DURABILITY",
+        "IGGY_KAFKA_TOPIC_PARTITIONS",
+        "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
     ];
 
     /// Reads the defaults from the environment. An unset variable keeps the Iggy default: no
-    /// expiry, no size cap, and replicated durability.
+    /// expiry, no size cap, and replicated durability. Unset, the partition count is Kafka's 1.
     ///
     /// # Errors
     ///
@@ -164,6 +174,8 @@ impl TopicDefaults {
             read("IGGY_KAFKA_TOPIC_RETENTION_MS").as_deref(),
             read("IGGY_KAFKA_TOPIC_RETENTION_BYTES").as_deref(),
             read("IGGY_KAFKA_TOPIC_DURABILITY").as_deref(),
+            read("IGGY_KAFKA_TOPIC_PARTITIONS").as_deref(),
+            read("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS").as_deref(),
         )
     }
 
@@ -173,6 +185,10 @@ impl TopicDefaults {
     /// not hold for a topic with larger segments, since Iggy keeps one segment of each partition,
     /// so it is refused here.
     ///
+    /// `former_partitions` is `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS`, the name of
+    /// `IGGY_KAFKA_TOPIC_PARTITIONS` from when only auto topic creation read the count. Either
+    /// one sets it. Two different counts are refused, since neither can be the one meant.
+    ///
     /// # Errors
     ///
     /// Returns a message naming the variable that does not parse.
@@ -180,6 +196,8 @@ impl TopicDefaults {
         retention_ms: Option<&str>,
         retention_bytes: Option<&str>,
         durability: Option<&str>,
+        partitions: Option<&str>,
+        former_partitions: Option<&str>,
     ) -> Result<Self, String> {
         let retention_ms = match retention_ms {
             None => None,
@@ -215,10 +233,41 @@ impl TopicDefaults {
                 format!("IGGY_KAFKA_TOPIC_DURABILITY '{raw}' is not replicated or persisted")
             })?,
         };
+        let partition_count = |name: &str, raw: Option<&str>| {
+            raw.map(|raw| {
+                raw.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|count| (1..=MAX_TOPIC_PARTITIONS).contains(count))
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} '{raw}' is not a partition count from 1 to \
+                             {MAX_TOPIC_PARTITIONS}, the most that Iggy gives one topic"
+                        )
+                    })
+            })
+            .transpose()
+        };
+        let partitions = match (
+            partition_count("IGGY_KAFKA_TOPIC_PARTITIONS", partitions)?,
+            partition_count(
+                "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS",
+                former_partitions,
+            )?,
+        ) {
+            (Some(current), Some(former)) if current != former => {
+                return Err(format!(
+                    "IGGY_KAFKA_TOPIC_PARTITIONS is {current} but its former name \
+                     IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS is {former}: set one of them"
+                ));
+            }
+            (current, former) => current.or(former),
+        };
         Ok(Self {
             retention_ms,
             retention_bytes,
             durability,
+            partitions,
         })
     }
 
@@ -233,6 +282,14 @@ impl TopicDefaults {
     #[must_use]
     pub fn retention(&self) -> Option<RetentionBytes> {
         self.retention_bytes.map(RetentionBytes::PerPartition)
+    }
+
+    /// The partitions a topic gets when its creator names no count: auto topic creation, or a
+    /// `CreateTopics` that sends -1. The broker `DescribeConfigs` reports it as `num.partitions`,
+    /// so all three agree, as in Kafka.
+    #[must_use]
+    pub fn partition_count(&self) -> u32 {
+        self.partitions.unwrap_or(DEFAULT_TOPIC_PARTITIONS)
     }
 }
 
@@ -286,6 +343,8 @@ pub struct KafkaTopicSettings {
     /// The durability of the messages: `Persisted` when `flush.messages=1` or `flush.ms=0` asks
     /// for a flush of every write.
     pub durability: Option<Durability>,
+    /// The type that `iggy.topic.type` names. `None` makes a normal topic.
+    pub topic_type: Option<TopicType>,
 }
 
 impl KafkaTopicSettings {
@@ -316,6 +375,7 @@ impl KafkaTopicSettings {
             durability: self.durability.unwrap_or(defaults.durability),
             consumer_offset_durability: defaults.durability,
             replication_factor: self.replication_factor,
+            topic_type: self.topic_type,
             ..TopicCreateOptions::default()
         }
     }
@@ -353,6 +413,8 @@ pub struct TopicConfigSnapshot {
     pub replication_factor: Option<u32>,
     /// The durability of the messages.
     pub durability: Durability,
+    /// Whether the topic is geo. A shadow of another datacenter's geo topic reads as geo too.
+    pub topic_type: TopicType,
 }
 
 impl TopicConfigSnapshot {
@@ -370,6 +432,7 @@ impl TopicConfigSnapshot {
             segment_size_explicit: is_explicit(options, OptionKey::SegmentSize),
             replication_factor: replication_factor_of(options),
             durability: resolved.runtime.durability,
+            topic_type: resolved.topic_type,
         }
     }
 
@@ -388,7 +451,8 @@ impl TopicConfigSnapshot {
                 .map_or(DEFAULT_SEGMENT_SIZE, |size| size.as_bytes_u64()),
             segment_size_explicit: options.segment_size.is_some(),
             replication_factor: options.replication_factor,
-            durability: options.durability,
+            durability: options.fixed_durability().unwrap_or(options.durability),
+            topic_type: options.topic_type.unwrap_or_default(),
         }
     }
 
@@ -571,14 +635,19 @@ mod tests {
 
     #[test]
     fn given_topic_default_variables_should_parse_or_name_the_variable() {
-        let defaults =
-            TopicDefaults::parse(Some("604800000"), Some(&GIB.to_string()), Some("Persisted"))
-                .expect("valid");
+        let defaults = TopicDefaults::parse(
+            Some("604800000"),
+            Some(&GIB.to_string()),
+            Some("Persisted"),
+            None,
+            None,
+        )
+        .expect("valid");
         assert_eq!(defaults.retention_ms, Some(604_800_000));
         assert_eq!(defaults.retention_bytes, Some(GIB));
         assert_eq!(defaults.durability, Durability::Persisted);
 
-        let none = TopicDefaults::parse(Some("-1"), Some("-1"), None).expect("valid");
+        let none = TopicDefaults::parse(Some("-1"), Some("-1"), None, None, None).expect("valid");
         assert_eq!(none, TopicDefaults::default());
 
         for (ms, bytes, durability, variable) in [
@@ -592,9 +661,48 @@ mod tests {
             ),
             (None, None, Some("fsync"), "IGGY_KAFKA_TOPIC_DURABILITY"),
         ] {
-            let error = TopicDefaults::parse(ms, bytes, durability).expect_err("invalid");
+            let error =
+                TopicDefaults::parse(ms, bytes, durability, None, None).expect_err("invalid");
             assert!(error.starts_with(variable), "{error}");
         }
+    }
+
+    #[test]
+    fn given_topic_partitions_should_read_the_count_under_either_name_or_name_the_variable() {
+        const CURRENT: &str = "IGGY_KAFKA_TOPIC_PARTITIONS";
+        const FORMER: &str = "IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS";
+        let parse = |current, former| TopicDefaults::parse(None, None, None, current, former);
+
+        for (current, former, expected) in [
+            (None, None, None),
+            (Some("48"), None, Some(48)),
+            (None, Some("3"), Some(3)),
+            (Some("6"), Some("6"), Some(6)),
+            (Some("1000"), None, Some(1000)),
+        ] {
+            let defaults = parse(current, former).expect("valid");
+            assert_eq!(defaults.partitions, expected, "{current:?} {former:?}");
+            assert_eq!(defaults.partition_count(), expected.unwrap_or(1));
+        }
+
+        for (current, former, variable) in [
+            (Some("0"), None, CURRENT),
+            (Some("1001"), None, CURRENT),
+            (Some("-1"), None, CURRENT),
+            (Some("many"), None, CURRENT),
+            (None, Some("0"), FORMER),
+            (None, Some("1001"), FORMER),
+        ] {
+            let error = parse(current, former).expect_err("invalid");
+            assert!(error.starts_with(variable), "{error}");
+        }
+
+        let error = parse(Some("48"), Some("6")).expect_err("two counts");
+        assert!(
+            error.contains("IGGY_KAFKA_TOPIC_PARTITIONS is 48")
+                && error.contains("IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS is 6"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -603,6 +711,7 @@ mod tests {
             retention_ms: Some(60_000),
             retention_bytes: Some(2 * GIB),
             durability: Durability::Persisted,
+            partitions: None,
         };
         let options = KafkaTopicSettings::default().create_options(2, &defaults);
         assert_eq!(options.partitions_count, Some(2));
@@ -720,6 +829,7 @@ mod tests {
             retention_ms: Some(60_000),
             retention_bytes: Some(2 * GIB),
             durability: Durability::Replicated,
+            partitions: None,
         };
         for policy in [
             CleanupPolicy {

@@ -25,8 +25,8 @@ use bench_report::{
     group_metrics_kind::GroupMetricsKind,
     numeric_parameter::BenchmarkNumericParameter,
     options::{
-        BenchmarkClientOptions, BenchmarkConsumerOptions, BenchmarkDurability, BenchmarkOptions,
-        BenchmarkTcpOptions, BenchmarkTopicOptions,
+        BenchmarkClientOptions, BenchmarkConsumerOptions, BenchmarkOptions, BenchmarkTcpOptions,
+        BenchmarkTopicOptions,
     },
     params::{BenchmarkDataVolume, BenchmarkParams},
     transport::BenchmarkTransport,
@@ -43,95 +43,131 @@ const SHORT_COMMIT_LENGTH: usize = 9;
 const SINGLE_NODE: usize = 1;
 
 /// Every value that changes what a run measures, so two runs with the same key ran the same
-/// workload. A report written before a value was recorded falls back to the bench defaults of
+/// workload.
+///
+/// A report written before a value was recorded falls back to the bench defaults of
 /// that day ([`BenchmarkOptions::legacy`]) and to its completed batches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkloadKey {
+    /// Scenario of the run, the bench subcommand, for example `pinned-producer`.
     pub kind: BenchmarkKind,
+    /// Client transport, for example TCP or QUIC.
     pub transport: BenchmarkTransport,
+    /// `--message-size` in bytes, one value or a range.
     pub message_size: BenchmarkNumericParameter,
+    /// `--messages-per-batch`, one value or a range.
     pub messages_per_batch: BenchmarkNumericParameter,
+    /// Producers. In the pinned end-to-end kind, the producing consumers, so `consumers` holds the
+    /// same count.
     pub producers: u32,
+    /// Consumer actors, `0` for the producer-only kinds.
     pub consumers: u32,
+    /// Streams that the run uses, one topic each.
     pub streams: u32,
+    /// Partitions per topic.
     pub partitions: u32,
+    /// Consumer groups that the consumers join, `0` for the kinds without groups.
     pub consumer_groups: u32,
     /// As the bench writes it, for example `800.00 MB`.
     pub rate_limit: Option<String>,
+    /// When the run stops: its configured volume, else the batches it completed.
     pub data_volume: DataVolumeKey,
+    /// Options of the topics that the run creates.
     pub topic: BenchmarkTopicOptions,
-    pub consumer: Option<ConsumerOptionsKey>,
+    /// Poll options. `None` for the producer-only kinds, which never poll.
+    pub consumer: Option<BenchmarkConsumerOptions>,
+    /// Client flags of all transports.
     pub client: BenchmarkClientOptions,
+    /// TCP client flags.
     pub tcp: BenchmarkTcpOptions,
     /// `--workload` label.
     pub workload: Option<String>,
 }
 
+/// The amount of data that a workload moves, which sets when its runs stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataVolumeKey {
+    /// Reports with a configured volume: `--message-batches` per actor or `--total-data` for all
+    /// actors together.
     Configured(BenchmarkDataVolume),
     /// Reports without a configured volume: the batches that all actors completed. A consumer group
     /// completes a slightly different number in each run, so those runs rarely share a key.
     CompletedBatches(u64),
 }
 
-/// [`BenchmarkConsumerOptions`] with the `f32` as text, so the key implements `Eq` and `Hash`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ConsumerOptionsKey {
-    pub consumer_offset_durability: BenchmarkDurability,
-    pub max_wait_us: u64,
-    pub min_count: u32,
-    pub max_bytes: Option<u32>,
-    /// The shortest text that parses back to the recorded `f32`, so equal text means an equal
-    /// value.
-    pub read_amplification: Option<String>,
-}
-
 /// One field of a [`WorkloadKey`], with the options broken down to single flags, so two keys can
 /// name what differs between them. The variants follow the key's field order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorkloadField {
+    /// `kind`: the scenario, chosen by the bench subcommand.
     Kind,
+    /// `transport`: TCP, QUIC, HTTP or WebSocket.
     Transport,
+    /// `message_size`: `--message-size`.
     MessageSize,
+    /// `messages_per_batch`: `--messages-per-batch`.
     MessagesPerBatch,
+    /// `producers`: the producers, or the producing consumers of the pinned end-to-end kind.
     Producers,
+    /// `consumers`, `0` for the producer-only kinds.
     Consumers,
+    /// `streams`: the stream count, one topic each.
     Streams,
+    /// `partitions`: the partition count of each topic.
     Partitions,
+    /// `consumer_groups`, `0` for the kinds without groups.
     ConsumerGroups,
+    /// `rate_limit`: `--rate-limit`.
     RateLimit,
+    /// `data_volume`: the configured volume, else the completed batches.
     DataVolume,
+    /// `topic.durability`: `--durability`.
     Durability,
+    /// `topic.messages_required_to_save`: `--messages-required-to-save`.
     MessagesRequiredToSave,
+    /// `topic.max_topic_size`: `--max-topic-size`.
     MaxTopicSize,
+    /// `topic.message_expiry`: `--message-expiry`.
     MessageExpiry,
+    /// `topic.storage`: `--topic-type` and `--tiered-storage`.
+    TopicStorage,
+    /// `consumer.consumer_offset_durability`: `--consumer-offset-durability`.
     ConsumerOffsetDurability,
+    /// `consumer.max_wait_us`: `--max-wait`.
     MaxWait,
+    /// `consumer.min_count`: `--min-count`.
     MinCount,
+    /// `consumer.max_bytes`: `--max-bytes`.
     MaxBytes,
-    ReadAmplification,
+    /// `client.warmup_time_us`: `--warmup-time`.
     WarmupTime,
+    /// `client.high_level_api`: `--high-level-api`.
     HighLevelApi,
+    /// `client.reuse_streams`: `--reuse-streams`.
     ReuseStreams,
+    /// `tcp.nodelay`: `--nodelay`.
     NoDelay,
+    /// `tcp.tls`: `--tls`.
     Tls,
+    /// `workload`: the `--workload` label.
     Workload,
 }
 
 /// The runs of one workload on one machine and topology. They line up across versions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HistoryKey {
-    pub workload: WorkloadKey,
-    pub machine: String,
-    pub nodes: usize,
+    pub(crate) workload: WorkloadKey,
+    pub(crate) machine: String,
+    pub(crate) nodes: usize,
 }
 
 /// Version order of runs: the semantic version, so a pre-release comes before its release, then the
 /// commit date, then the start of the run. A value that doesn't parse sorts first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VersionOrder {
+    /// Version of the build: a `server-` tag or a bare version in `gitref`, else the server
+    /// version. `None` when it is unknown or doesn't parse.
     pub version: Option<Version>,
     /// `gitref_date` in microseconds since the Unix epoch.
     pub gitref_date_us: Option<i64>,
@@ -144,9 +180,13 @@ pub struct VersionOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KindFamily {
+    /// Pinned and balanced producers, which only send.
     Producer,
+    /// Pinned consumers and balanced consumer groups, which only poll.
     Consumer,
+    /// Pinned and balanced kinds with separate producers and consumers.
     ProducerAndConsumer,
+    /// End-to-end kinds, whose actors both send and poll.
     EndToEnd,
 }
 
@@ -187,7 +227,7 @@ impl From<&BenchmarkParams> for WorkloadKey {
                 DataVolumeKey::Configured,
             ),
             topic,
-            consumer: consumer.map(ConsumerOptionsKey::from),
+            consumer,
             client,
             tcp,
             workload: params.workload.clone(),
@@ -199,6 +239,7 @@ impl WorkloadKey {
     /// The fields where `other` differs from this key, in key order. Poll options that only one key
     /// has differ in every poll field. The destructuring makes a new key field a compile error
     /// here, so it can't be left out of the comparison.
+    #[must_use]
     pub fn differences(&self, other: &Self) -> Vec<WorkloadField> {
         let Self {
             kind,
@@ -218,19 +259,6 @@ impl WorkloadKey {
             tcp,
             workload,
         } = self;
-        let BenchmarkTopicOptions {
-            durability,
-            messages_required_to_save,
-            max_topic_size,
-            message_expiry,
-        } = topic;
-        let BenchmarkClientOptions {
-            warmup_time_us,
-            high_level_api,
-            reuse_streams,
-        } = client;
-        let BenchmarkTcpOptions { nodelay, tls } = tcp;
-        let (consumer, poll) = (consumer.as_ref(), other.consumer.as_ref());
         [
             (WorkloadField::Kind, *kind == other.kind),
             (WorkloadField::Transport, *transport == other.transport),
@@ -252,75 +280,15 @@ impl WorkloadKey {
             ),
             (WorkloadField::RateLimit, *rate_limit == other.rate_limit),
             (WorkloadField::DataVolume, *data_volume == other.data_volume),
-            (
-                WorkloadField::Durability,
-                *durability == other.topic.durability,
-            ),
-            (
-                WorkloadField::MessagesRequiredToSave,
-                *messages_required_to_save == other.topic.messages_required_to_save,
-            ),
-            (
-                WorkloadField::MaxTopicSize,
-                *max_topic_size == other.topic.max_topic_size,
-            ),
-            (
-                WorkloadField::MessageExpiry,
-                *message_expiry == other.topic.message_expiry,
-            ),
-            (
-                WorkloadField::ConsumerOffsetDurability,
-                same_poll_option(consumer, poll, |options| {
-                    &options.consumer_offset_durability
-                }),
-            ),
-            (
-                WorkloadField::MaxWait,
-                same_poll_option(consumer, poll, |options| &options.max_wait_us),
-            ),
-            (
-                WorkloadField::MinCount,
-                same_poll_option(consumer, poll, |options| &options.min_count),
-            ),
-            (
-                WorkloadField::MaxBytes,
-                same_poll_option(consumer, poll, |options| &options.max_bytes),
-            ),
-            (
-                WorkloadField::ReadAmplification,
-                same_poll_option(consumer, poll, |options| &options.read_amplification),
-            ),
-            (
-                WorkloadField::WarmupTime,
-                *warmup_time_us == other.client.warmup_time_us,
-            ),
-            (
-                WorkloadField::HighLevelApi,
-                *high_level_api == other.client.high_level_api,
-            ),
-            (
-                WorkloadField::ReuseStreams,
-                *reuse_streams == other.client.reuse_streams,
-            ),
-            (WorkloadField::NoDelay, *nodelay == other.tcp.nodelay),
-            (WorkloadField::Tls, *tls == other.tcp.tls),
-            (WorkloadField::Workload, *workload == other.workload),
         ]
         .into_iter()
+        .chain(topic_differences(topic, &other.topic))
+        .chain(poll_differences(consumer.as_ref(), other.consumer.as_ref()))
+        .chain(client_differences(client, &other.client))
+        .chain(tcp_differences(*tcp, other.tcp))
+        .chain([(WorkloadField::Workload, *workload == other.workload)])
         .filter_map(|(field, same)| (!same).then_some(field))
         .collect()
-    }
-}
-
-impl From<BenchmarkConsumerOptions> for ConsumerOptionsKey {
-    fn from(options: BenchmarkConsumerOptions) -> Self {
-        Self {
-            consumer_offset_durability: options.consumer_offset_durability,
-            max_wait_us: options.max_wait_us,
-            min_count: options.min_count,
-            max_bytes: options.max_bytes,
-            read_amplification: options.read_amplification.map(|value| value.to_string()),
-        }
     }
 }
 
@@ -355,6 +323,7 @@ impl KindFamily {
     /// The actor group whose numbers stand for a run on every page: the producers, the
     /// consumers of a consumer-only kind, or the producing consumers of an end-to-end kind. The
     /// "below target rate" badge compares this group with its share of the rate limit.
+    #[must_use]
     pub const fn primary_group(self) -> GroupMetricsKind {
         match self {
             Self::Producer | Self::ProducerAndConsumer => GroupMetricsKind::Producers,
@@ -382,11 +351,11 @@ impl WorkloadField {
         Self::MessagesRequiredToSave,
         Self::MaxTopicSize,
         Self::MessageExpiry,
+        Self::TopicStorage,
         Self::ConsumerOffsetDurability,
         Self::MaxWait,
         Self::MinCount,
         Self::MaxBytes,
-        Self::ReadAmplification,
         Self::WarmupTime,
         Self::HighLevelApi,
         Self::ReuseStreams,
@@ -425,11 +394,11 @@ impl fmt::Display for WorkloadField {
             Self::MessagesRequiredToSave => "Messages required to save",
             Self::MaxTopicSize => "Max topic size",
             Self::MessageExpiry => "Message expiry",
+            Self::TopicStorage => "Topic storage",
             Self::ConsumerOffsetDurability => "Consumer offset durability",
             Self::MaxWait => "Consumer max wait",
             Self::MinCount => "Consumer min count",
             Self::MaxBytes => "Consumer max bytes",
-            Self::ReadAmplification => "Read amplification",
             Self::WarmupTime => "Warm-up time",
             Self::HighLevelApi => "High-level API",
             Self::ReuseStreams => "Reuse streams",
@@ -488,6 +457,7 @@ impl RunVersion {
 
 impl BenchmarkReportLight {
     /// The test environment label: `hardware.identifier`, else the server hostname.
+    #[must_use]
     pub fn machine(&self) -> &str {
         self.hardware
             .identifier
@@ -496,6 +466,7 @@ impl BenchmarkReportLight {
     }
 
     /// Number of server nodes.
+    #[must_use]
     pub fn nodes(&self) -> usize {
         self.cluster
             .as_ref()
@@ -507,10 +478,101 @@ fn is_commit(gitref: &str) -> bool {
     COMMIT_LENGTHS.contains(&gitref.len()) && gitref.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn topic_differences(
+    topic: &BenchmarkTopicOptions,
+    other: &BenchmarkTopicOptions,
+) -> [(WorkloadField, bool); 5] {
+    let BenchmarkTopicOptions {
+        durability,
+        messages_required_to_save,
+        max_topic_size,
+        message_expiry,
+        storage,
+    } = topic;
+    [
+        (WorkloadField::Durability, *durability == other.durability),
+        (
+            WorkloadField::MessagesRequiredToSave,
+            *messages_required_to_save == other.messages_required_to_save,
+        ),
+        (
+            WorkloadField::MaxTopicSize,
+            *max_topic_size == other.max_topic_size,
+        ),
+        (
+            WorkloadField::MessageExpiry,
+            *message_expiry == other.message_expiry,
+        ),
+        (WorkloadField::TopicStorage, *storage == other.storage),
+    ]
+}
+
+fn poll_differences(
+    consumer: Option<&BenchmarkConsumerOptions>,
+    poll: Option<&BenchmarkConsumerOptions>,
+) -> [(WorkloadField, bool); 4] {
+    [
+        (
+            WorkloadField::ConsumerOffsetDurability,
+            same_poll_option(consumer, poll, |options| {
+                &options.consumer_offset_durability
+            }),
+        ),
+        (
+            WorkloadField::MaxWait,
+            same_poll_option(consumer, poll, |options| &options.max_wait_us),
+        ),
+        (
+            WorkloadField::MinCount,
+            same_poll_option(consumer, poll, |options| &options.min_count),
+        ),
+        (
+            WorkloadField::MaxBytes,
+            same_poll_option(consumer, poll, |options| &options.max_bytes),
+        ),
+    ]
+}
+
+const fn client_differences(
+    client: &BenchmarkClientOptions,
+    other: &BenchmarkClientOptions,
+) -> [(WorkloadField, bool); 3] {
+    let BenchmarkClientOptions {
+        warmup_time_us,
+        high_level_api,
+        reuse_streams,
+    } = client;
+    [
+        (
+            WorkloadField::WarmupTime,
+            *warmup_time_us == other.warmup_time_us,
+        ),
+        (
+            WorkloadField::HighLevelApi,
+            *high_level_api == other.high_level_api,
+        ),
+        (
+            WorkloadField::ReuseStreams,
+            *reuse_streams == other.reuse_streams,
+        ),
+    ]
+}
+
+const fn tcp_differences(
+    tcp: BenchmarkTcpOptions,
+    other: BenchmarkTcpOptions,
+) -> [(WorkloadField, bool); 2] {
+    let BenchmarkTcpOptions { nodelay, tls } = tcp;
+    [
+        (WorkloadField::NoDelay, nodelay == other.nodelay),
+        (WorkloadField::Tls, tls == other.tls),
+    ]
+}
+
 fn same_poll_option<T: PartialEq + ?Sized>(
-    left: Option<&ConsumerOptionsKey>,
-    right: Option<&ConsumerOptionsKey>,
-    option: fn(&ConsumerOptionsKey) -> &T,
+    left: Option<&BenchmarkConsumerOptions>,
+    right: Option<&BenchmarkConsumerOptions>,
+    option: fn(&BenchmarkConsumerOptions) -> &T,
 ) -> bool {
     left.map(option) == right.map(option)
 }
@@ -525,7 +587,9 @@ fn unix_micros(rfc3339: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::test_fixtures::{CLUSTER_RUN, PHASE_1A_RUN, report};
-    use bench_report::options::{BenchmarkMaxTopicSize, BenchmarkMessageExpiry};
+    use bench_report::options::{
+        BenchmarkDurability, BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkTopicStorage,
+    };
 
     const COMMIT: &str = "71f29618b";
     const FULL_COMMIT: &str = "91e020636a1b2c3d4e5f60718293a4b5c6d7e8f9";
@@ -698,11 +762,11 @@ mod tests {
     #[test]
     fn given_change_of_option_rate_limit_or_label_when_keyed_should_change_key() {
         let original = params(PHASE_1A_RUN);
-        let changes: [Change<BenchmarkParams>; 15] = [
+        let changes: [Change<BenchmarkParams>; 16] = [
             ("rate limit", |p| p.rate_limit = Some("40.00 MB".to_owned())),
             ("no rate limit", |p| p.rate_limit = None),
             ("workload label", |p| {
-                p.workload = Some("producer-2p-cold@20MB".to_owned())
+                p.workload = Some("producer-2p-cold@20MB".to_owned());
             }),
             ("data volume", |p| {
                 p.data_volume = Some(BenchmarkDataVolume::TotalDataBytes(40_000_000));
@@ -719,13 +783,16 @@ mod tests {
             ("message expiry", |p| {
                 options(p).topic.message_expiry = BenchmarkMessageExpiry::AfterUs(1_000_000);
             }),
+            ("topic storage", |p| {
+                options(p).topic.storage = BenchmarkTopicStorage::Geo;
+            }),
             ("consumer options", |p| {
                 options(p).consumer =
                     BenchmarkOptions::legacy(BenchmarkKind::PinnedConsumer).consumer;
             }),
             ("warmup time", |p| options(p).client.warmup_time_us += 1),
             ("high level api", |p| {
-                options(p).client.high_level_api ^= true
+                options(p).client.high_level_api ^= true;
             }),
             ("reuse streams", |p| options(p).client.reuse_streams ^= true),
             ("nodelay", |p| options(p).tcp.nodelay ^= true),
@@ -739,10 +806,10 @@ mod tests {
         ];
 
         for (name, change) in changes {
-            let mut changed = original.clone();
-            change(&mut changed);
+            let mut modified = original.clone();
+            change(&mut modified);
             assert_ne!(
-                WorkloadKey::from(&changed),
+                WorkloadKey::from(&modified),
                 WorkloadKey::from(&original),
                 "{name}"
             );
@@ -754,26 +821,25 @@ mod tests {
         let mut original = params(PHASE_1A_RUN);
         original.benchmark_kind = BenchmarkKind::PinnedProducerAndConsumer;
         original.options = Some(BenchmarkOptions::legacy(original.benchmark_kind));
-        let changes: [Change<BenchmarkConsumerOptions>; 5] = [
+        let changes: [Change<BenchmarkConsumerOptions>; 4] = [
             ("offset durability", |c| {
                 c.consumer_offset_durability = BenchmarkDurability::Persisted;
             }),
             ("max wait", |c| c.max_wait_us = 250_000),
             ("min count", |c| c.min_count = 10),
             ("max bytes", |c| c.max_bytes = Some(2_097_152)),
-            ("read amplification", |c| c.read_amplification = Some(1.5)),
         ];
 
         for (name, change) in changes {
-            let mut changed = original.clone();
+            let mut modified = original.clone();
             change(
-                options(&mut changed)
+                options(&mut modified)
                     .consumer
                     .as_mut()
                     .expect("producer and consumer kinds poll"),
             );
             assert_ne!(
-                WorkloadKey::from(&changed),
+                WorkloadKey::from(&modified),
                 WorkloadKey::from(&original),
                 "{name}"
             );
@@ -788,17 +854,6 @@ mod tests {
 
         assert_eq!(without.options, None);
         assert_eq!(WorkloadKey::from(&without), WorkloadKey::from(&with_legacy));
-    }
-
-    #[test]
-    fn given_legacy_read_amplification_when_keyed_should_keep_exact_decimal_text() {
-        let key = ConsumerOptionsKey::from(
-            BenchmarkOptions::legacy(BenchmarkKind::PinnedProducerAndConsumer)
-                .consumer
-                .expect("producer and consumer kinds poll"),
-        );
-
-        assert_eq!(key.read_amplification.as_deref(), Some("1.05"));
     }
 
     #[test]
@@ -817,7 +872,7 @@ mod tests {
     #[test]
     fn given_one_changed_field_when_diffed_should_name_it_down_to_single_option() {
         let original = params(PHASE_1A_RUN);
-        let changes: [FieldChange<BenchmarkParams>; 21] = [
+        let changes: [FieldChange<BenchmarkParams>; 22] = [
             (WorkloadField::Kind, |p| {
                 p.benchmark_kind = BenchmarkKind::BalancedProducer;
             }),
@@ -851,6 +906,9 @@ mod tests {
             (WorkloadField::MessageExpiry, |p| {
                 options(p).topic.message_expiry = BenchmarkMessageExpiry::ServerDefault;
             }),
+            (WorkloadField::TopicStorage, |p| {
+                options(p).topic.storage = BenchmarkTopicStorage::Tiered;
+            }),
             (WorkloadField::WarmupTime, |p| {
                 options(p).client.warmup_time_us = 5_000_000;
             }),
@@ -866,11 +924,11 @@ mod tests {
         ];
 
         for (field, change) in changes {
-            let mut changed = original.clone();
-            change(&mut changed);
+            let mut modified = original.clone();
+            change(&mut modified);
 
             assert_eq!(
-                WorkloadKey::from(&original).differences(&WorkloadKey::from(&changed)),
+                WorkloadKey::from(&original).differences(&WorkloadKey::from(&modified)),
                 [field],
                 "{field}"
             );
@@ -882,29 +940,26 @@ mod tests {
         let mut original = params(PHASE_1A_RUN);
         original.benchmark_kind = BenchmarkKind::PinnedProducerAndConsumer;
         original.options = Some(BenchmarkOptions::legacy(original.benchmark_kind));
-        let changes: [FieldChange<BenchmarkConsumerOptions>; 5] = [
+        let changes: [FieldChange<BenchmarkConsumerOptions>; 4] = [
             (WorkloadField::ConsumerOffsetDurability, |c| {
                 c.consumer_offset_durability = BenchmarkDurability::Persisted;
             }),
             (WorkloadField::MaxWait, |c| c.max_wait_us = 250_000),
             (WorkloadField::MinCount, |c| c.min_count = 10),
             (WorkloadField::MaxBytes, |c| c.max_bytes = Some(2_097_152)),
-            (WorkloadField::ReadAmplification, |c| {
-                c.read_amplification = Some(1.5);
-            }),
         ];
 
         for (field, change) in changes {
-            let mut changed = original.clone();
+            let mut modified = original.clone();
             change(
-                options(&mut changed)
+                options(&mut modified)
                     .consumer
                     .as_mut()
                     .expect("producer and consumer kinds poll"),
             );
 
             assert_eq!(
-                WorkloadKey::from(&original).differences(&WorkloadKey::from(&changed)),
+                WorkloadKey::from(&original).differences(&WorkloadKey::from(&modified)),
                 [field],
                 "{field}"
             );
@@ -956,7 +1011,6 @@ mod tests {
                 WorkloadField::MaxWait,
                 WorkloadField::MinCount,
                 WorkloadField::MaxBytes,
-                WorkloadField::ReadAmplification,
             ]
         );
     }

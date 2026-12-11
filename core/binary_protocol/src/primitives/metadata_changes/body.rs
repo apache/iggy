@@ -35,39 +35,68 @@ use std::borrow::Cow;
 /// A change record body, typed by its kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMetadataChange {
+    /// A [`WireMetadataChangeKind::StreamCreated`] record.
     StreamCreated(WireStreamBody),
+    /// A [`WireMetadataChangeKind::StreamUpdated`] record.
     StreamUpdated(WireStreamBody),
+    /// A [`WireMetadataChangeKind::StreamDeleted`] record.
     StreamDeleted(WireStreamDeletedBody),
+    /// A [`WireMetadataChangeKind::TopicCreated`] record.
     TopicCreated(WireTopicBody),
+    /// A [`WireMetadataChangeKind::TopicUpdated`] record.
     TopicUpdated(WireTopicBody),
+    /// A [`WireMetadataChangeKind::TopicDeleted`] record.
     TopicDeleted(WireTopicDeletedBody),
+    /// A [`WireMetadataChangeKind::PartitionsChanged`] record.
     PartitionsChanged(WirePartitionsChangedBody),
+    /// A [`WireMetadataChangeKind::ConsumerGroupCreated`] record.
     ConsumerGroupCreated(WireConsumerGroupCreatedBody),
+    /// A [`WireMetadataChangeKind::ConsumerGroupDeleted`] record.
     ConsumerGroupDeleted(WireConsumerGroupDeletedBody),
+    /// A [`WireMetadataChangeKind::ConsumerGroupMemberJoined`] record.
     ConsumerGroupMemberJoined(WireMemberJoinedBody),
+    /// A [`WireMetadataChangeKind::ConsumerGroupMemberLeft`] record.
     ConsumerGroupMemberLeft(WireMemberLeftBody),
+    /// A [`WireMetadataChangeKind::ConsumerGroupPartitionHandedOver`] record.
     ConsumerGroupPartitionHandedOver(WirePartitionHandedOverBody),
+    /// A [`WireMetadataChangeKind::UserCreated`] record.
     UserCreated(WireUserBody),
+    /// A [`WireMetadataChangeKind::UserUpdated`] record.
     UserUpdated(WireUserBody),
+    /// A [`WireMetadataChangeKind::UserDeleted`] record.
     UserDeleted(WireUserIdentityBody),
+    /// A [`WireMetadataChangeKind::UserPasswordChanged`] record.
     UserPasswordChanged(WireUserIdentityBody),
+    /// A [`WireMetadataChangeKind::UserPermissionsUpdated`] record.
     UserPermissionsUpdated(WireUserPermissionsBody),
+    /// A [`WireMetadataChangeKind::PersonalAccessTokenCreated`] record.
     PersonalAccessTokenCreated(WireTokenBody),
+    /// A [`WireMetadataChangeKind::PersonalAccessTokenDeleted`] record.
     PersonalAccessTokenDeleted(WireTokenDeletedBody),
+    /// A [`WireMetadataChangeKind::SessionRegistered`] record.
     SessionRegistered(WireSessionBody),
+    /// A [`WireMetadataChangeKind::SessionClosed`] record.
     SessionClosed(WireSessionClosedBody),
 }
 
 /// A current state item body, typed by its group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMetadataCurrentItem {
+    /// An item of [`WireMetadataChangeGroup::Streams`].
     Stream(WireStreamBody),
+    /// An item of [`WireMetadataChangeGroup::Topics`].
     Topic(WireTopicItemBody),
+    /// An item of [`WireMetadataChangeGroup::Partitions`].
     Partitions(WirePartitionsItemBody),
+    /// An item of [`WireMetadataChangeGroup::ConsumerGroups`].
     ConsumerGroup(WireConsumerGroupItemBody),
+    /// An item of [`WireMetadataChangeGroup::ConsumerGroupMembers`].
     ConsumerGroupMember(WireMemberItemBody),
+    /// An item of [`WireMetadataChangeGroup::Users`].
     User(WireUserBody),
+    /// An item of [`WireMetadataChangeGroup::PersonalAccessTokens`].
     PersonalAccessToken(WireTokenBody),
+    /// An item of [`WireMetadataChangeGroup::Sessions`].
     Session(WireSessionBody),
 }
 
@@ -76,7 +105,9 @@ pub enum WireMetadataCurrentItem {
 /// Wire format: `[stream_id:u32][stream_created_op:u64]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WireStreamKey {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
 }
 
@@ -85,8 +116,11 @@ pub struct WireStreamKey {
 /// Wire format: `[stream key:12][topic_id:u32][topic_created_op:u64]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WireTopicKey {
+    /// Key of the parent stream.
     pub stream: WireStreamKey,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
 }
 
@@ -95,7 +129,9 @@ pub struct WireTopicKey {
 /// Wire format: `[user_id:u32][user_created_at:u64]`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WireUserKey {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
 }
 
@@ -106,10 +142,14 @@ pub struct WireUserKey {
 /// as the read responses encode them, nothing for state 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireChangeOptions {
+    /// State 0: the options are readable.
     Readable {
+        /// The options that the client set.
         explicit: WireOptions,
+        /// Defaults and computed values. Together with the explicit values they form the effective options.
         derived: WireOptions,
     },
+    /// State 1: the stored options hold critical state that this build cannot read.
     Unreadable,
 }
 
@@ -118,9 +158,13 @@ pub enum WireChangeOptions {
 /// Wire format: `[stream key][created_at:u64][name][options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireStreamBody {
+    /// Identity of the stream.
     pub key: WireStreamKey,
+    /// Creation time of the stream in microseconds.
     pub created_at: u64,
+    /// Stream name.
     pub name: WireName,
+    /// Public options of the stream.
     pub options: WireChangeOptions,
 }
 
@@ -130,9 +174,14 @@ pub struct WireStreamBody {
 /// Wire format: `[stream key][created_at:u64][name][has:u8][requested_op:u64]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireStreamDeletedBody {
+    /// Identity of the stream.
     pub key: WireStreamKey,
+    /// Creation time of the stream in microseconds.
     pub created_at: u64,
+    /// Stream name.
     pub name: WireName,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     pub requested_op: Option<u64>,
 }
 
@@ -141,10 +190,15 @@ pub struct WireStreamDeletedBody {
 /// Wire format: `[topic key][created_at:u64][name][partitions_count:u32][options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireTopicBody {
+    /// Identity of the topic.
     pub key: WireTopicKey,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Topic name.
     pub name: WireName,
+    /// Partitions of the topic after the change.
     pub partitions_count: u32,
+    /// Public options of the topic.
     pub options: WireChangeOptions,
 }
 
@@ -153,9 +207,13 @@ pub struct WireTopicBody {
 /// Wire format: `[topic key][created_at:u64][name][options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireTopicItemBody {
+    /// Identity of the topic.
     pub key: WireTopicKey,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Topic name.
     pub name: WireName,
+    /// Public options of the topic.
     pub options: WireChangeOptions,
 }
 
@@ -164,9 +222,14 @@ pub struct WireTopicItemBody {
 /// Wire format: `[topic key][created_at:u64][name][has:u8][requested_op:u64]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireTopicDeletedBody {
+    /// Identity of the topic.
     pub key: WireTopicKey,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Topic name.
     pub name: WireName,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     pub requested_op: Option<u64>,
 }
 
@@ -176,9 +239,14 @@ pub struct WireTopicDeletedBody {
 /// Wire format: `[topic key][partitions_count:u32][ids][has:u8][requested_op:u64]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePartitionsChangedBody {
+    /// Identity of the topic.
     pub topic: WireTopicKey,
+    /// Partitions of the topic after the change.
     pub partitions_count: u32,
+    /// Ids of the removed partitions, strictly ascending. Empty when partitions were added.
     pub removed_partition_ids: Vec<u32>,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     pub requested_op: Option<u64>,
 }
 
@@ -187,7 +255,9 @@ pub struct WirePartitionsChangedBody {
 /// Wire format: `[topic key][partitions_count:u32]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePartitionsItemBody {
+    /// Identity of the topic.
     pub topic: WireTopicKey,
+    /// Partitions of the topic.
     pub partitions_count: u32,
 }
 
@@ -196,9 +266,13 @@ pub struct WirePartitionsItemBody {
 /// Wire format: `[topic key][group_id:u32][name][consumer_groups_count:u32]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireConsumerGroupCreatedBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Consumer group name.
     pub name: WireName,
+    /// Consumer groups of the topic after the change.
     pub consumer_groups_count: u32,
 }
 
@@ -207,10 +281,16 @@ pub struct WireConsumerGroupCreatedBody {
 /// Wire format: `[topic key][group_id:u32][name][consumer_groups_count:u32][has:u8][requested_op:u64]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireConsumerGroupDeletedBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Consumer group name.
     pub name: WireName,
+    /// Consumer groups of the topic after the change.
     pub consumer_groups_count: u32,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     pub requested_op: Option<u64>,
 }
 
@@ -219,8 +299,11 @@ pub struct WireConsumerGroupDeletedBody {
 /// Wire format: `[topic key][group_id:u32][name]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireConsumerGroupItemBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Consumer group name.
     pub name: WireName,
 }
 
@@ -229,11 +312,17 @@ pub struct WireConsumerGroupItemBody {
 /// Wire format: `[topic key][group_id:u32][member_id:u32][client_id:u128][members_count:u32][ids]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMemberJoinedBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Member id within the group.
     pub member_id: u32,
+    /// Consensus client id of the member.
     pub client_id: u128,
+    /// Members of the group after the change.
     pub members_count: u32,
+    /// Partitions assigned to the member, strictly ascending.
     pub partition_ids: Vec<u32>,
 }
 
@@ -242,11 +331,17 @@ pub struct WireMemberJoinedBody {
 /// Wire format: `[topic key][group_id:u32][member_id:u32][client_id:u128][members_count:u32][reason:u8]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMemberLeftBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Member id within the group.
     pub member_id: u32,
+    /// Consensus client id of the member.
     pub client_id: u128,
+    /// Members of the group after the change.
     pub members_count: u32,
+    /// Why the member was removed.
     pub reason: WireMemberLeftReason,
 }
 
@@ -256,9 +351,13 @@ pub struct WireMemberLeftBody {
 /// Wire format: `[topic key][group_id:u32][partition_id:u32][has:u8][member_id:u32]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePartitionHandedOverBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Partition that changed owner.
     pub partition_id: u32,
+    /// Member that owns the partition now, `None` when the last member left.
     pub member_id: Option<u32>,
 }
 
@@ -267,10 +366,15 @@ pub struct WirePartitionHandedOverBody {
 /// Wire format: `[topic key][group_id:u32][member_id:u32][client_id:u128][ids]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireMemberItemBody {
+    /// Identity of the topic of the group.
     pub topic: WireTopicKey,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Member id within the group.
     pub member_id: u32,
+    /// Consensus client id of the member.
     pub client_id: u128,
+    /// Partitions assigned to the member, strictly ascending.
     pub partition_ids: Vec<u32>,
 }
 
@@ -279,10 +383,15 @@ pub struct WireMemberItemBody {
 /// Wire format: `[user key][username][status:u8][has:u8][permissions][options]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireUserBody {
+    /// Identity of the user.
     pub key: WireUserKey,
+    /// User name.
     pub username: WireName,
+    /// User status code: 1 active, 2 inactive. Not checked by the decoder.
     pub status: u8,
+    /// Permission set, `None` when the user has none.
     pub permissions: Option<WirePermissions>,
+    /// Public options of the user.
     pub options: WireChangeOptions,
 }
 
@@ -291,7 +400,9 @@ pub struct WireUserBody {
 /// Wire format: `[user key][username]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireUserIdentityBody {
+    /// Identity of the user.
     pub key: WireUserKey,
+    /// User name.
     pub username: WireName,
 }
 
@@ -300,9 +411,13 @@ pub struct WireUserIdentityBody {
 /// Wire format: `[user key][username][has:u8][permissions][reason:u8]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireUserPermissionsBody {
+    /// Identity of the user.
     pub key: WireUserKey,
+    /// User name.
     pub username: WireName,
+    /// The new permission set, `None` when the user has none.
     pub permissions: Option<WirePermissions>,
+    /// Why the set changed.
     pub reason: WirePermissionsUpdatedReason,
 }
 
@@ -312,8 +427,11 @@ pub struct WireUserPermissionsBody {
 /// Wire format: `[user key][name][expiry:u64]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireTokenBody {
+    /// Identity of the user who owns the token.
     pub user: WireUserKey,
+    /// Token name.
     pub name: WireName,
+    /// Expiry timestamp in microseconds, 0 for a token that never expires.
     pub expiry: u64,
 }
 
@@ -322,8 +440,11 @@ pub struct WireTokenBody {
 /// Wire format: `[user key][name][reason:u8]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireTokenDeletedBody {
+    /// Identity of the user who owned the token.
     pub user: WireUserKey,
+    /// Token name.
     pub name: WireName,
+    /// Why the token was removed.
     pub reason: WireTokenDeletedReason,
 }
 
@@ -332,8 +453,11 @@ pub struct WireTokenDeletedBody {
 /// Wire format: `[user key][client_id:u128][session:u64]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireSessionBody {
+    /// Identity of the user of the session.
     pub user: WireUserKey,
+    /// Consensus client id of the session.
     pub client_id: u128,
+    /// Session epoch, the commit op of the `Register` that created the session.
     pub session: u64,
 }
 
@@ -342,13 +466,18 @@ pub struct WireSessionBody {
 /// Wire format: `[user key][client_id:u128][session:u64][reason:u8]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireSessionClosedBody {
+    /// Identity of the user of the session.
     pub user: WireUserKey,
+    /// Consensus client id of the session.
     pub client_id: u128,
+    /// Session epoch, the commit op of the `Register` that created the session.
     pub session: u64,
+    /// Why the session was closed.
     pub reason: WireSessionClosedReason,
 }
 
 impl WireMetadataChange {
+    /// Kind of the record, given by its variant.
     #[must_use]
     pub const fn kind(&self) -> WireMetadataChangeKind {
         match self {
@@ -382,6 +511,7 @@ impl WireMetadataChange {
         }
     }
 
+    /// Group of the record, given by its kind.
     #[must_use]
     pub const fn group(&self) -> WireMetadataChangeGroup {
         self.kind().group()
@@ -483,6 +613,7 @@ impl WireMetadataChange {
 }
 
 impl WireMetadataCurrentItem {
+    /// Group of the item, given by its variant.
     #[must_use]
     pub const fn group(&self) -> WireMetadataChangeGroup {
         match self {
@@ -666,15 +797,15 @@ impl<'a> BodyReader<'a> {
     fn reason<T>(&mut self, from_code: fn(u8) -> Result<T, WireError>) -> Result<T, WireError> {
         let offset = self.position;
         let code = self.u8()?;
-        from_code(code).map_err(|error| match error {
-            WireError::UnknownDiscriminant {
-                type_name, value, ..
-            } => WireError::UnknownDiscriminant {
-                type_name,
-                value,
-                offset,
-            },
-            other => other,
+        from_code(code).map_err(|mut error| {
+            if let WireError::UnknownDiscriminant {
+                offset: error_offset,
+                ..
+            } = &mut error
+            {
+                *error_offset = offset;
+            }
+            error
         })
     }
 }
@@ -1527,6 +1658,21 @@ mod tests {
         assert_eq!(decoded, change);
     }
 
+    /// A key is an id and an 8-byte op or timestamp; a topic key nests its
+    /// stream key.
+    #[test]
+    fn given_each_key_when_encoding_should_take_its_fixed_width() {
+        let encoded = [
+            (stream_key().encoded_size(), stream_key().to_bytes()),
+            (topic_key().encoded_size(), topic_key().to_bytes()),
+            (user_key().encoded_size(), user_key().to_bytes()),
+        ];
+
+        assert_eq!(WireTopicKey::decode(&encoded[1].1), Ok((topic_key(), 24)));
+        let widths = encoded.map(|(size, bytes)| (size, bytes.len()));
+        assert_eq!(widths, [(12, 12), (24, 24), (12, 12)]);
+    }
+
     fn stream_key() -> WireStreamKey {
         WireStreamKey {
             stream_id: 7,
@@ -1628,6 +1774,17 @@ mod tests {
     }
 
     fn sample_changes() -> Vec<WireMetadataChange> {
+        [
+            stream_and_topic_changes(),
+            consumer_group_changes(),
+            user_and_session_changes(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn stream_and_topic_changes() -> Vec<WireMetadataChange> {
         let name = || WireName::new("audit").unwrap();
         vec![
             WireMetadataChange::StreamCreated(stream_body()),
@@ -1655,6 +1812,12 @@ mod tests {
                 removed_partition_ids: vec![5, 6, 7],
                 requested_op: Some(4200),
             }),
+        ]
+    }
+
+    fn consumer_group_changes() -> Vec<WireMetadataChange> {
+        let name = || WireName::new("audit").unwrap();
+        vec![
             WireMetadataChange::ConsumerGroupCreated(WireConsumerGroupCreatedBody {
                 topic: topic_key(),
                 group_id: 0,
@@ -1690,6 +1853,17 @@ mod tests {
                 partition_id: 4,
                 member_id: None,
             }),
+            WireMetadataChange::ConsumerGroupPartitionHandedOver(WirePartitionHandedOverBody {
+                topic: topic_key(),
+                group_id: 1,
+                partition_id: 5,
+                member_id: Some(2),
+            }),
+        ]
+    }
+
+    fn user_and_session_changes() -> Vec<WireMetadataChange> {
+        vec![
             WireMetadataChange::UserCreated(user_body(Some(permissions()))),
             WireMetadataChange::UserUpdated(user_body(None)),
             WireMetadataChange::UserDeleted(WireUserIdentityBody {

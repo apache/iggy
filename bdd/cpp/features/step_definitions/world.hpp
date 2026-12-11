@@ -40,6 +40,7 @@ struct PolledData {
     std::vector<std::uint64_t> offsets;
     std::vector<std::uint64_t> id_los;
     std::vector<std::string> payloads;
+    std::vector<std::uint32_t> payload_lengths;
 };
 
 // Scenario-scoped state shared across cucumber-cpp steps. cucumber::ScenarioScope creates
@@ -62,6 +63,7 @@ struct GlobalContext {
     bool last_update_rejected = false;
     std::vector<iggy::OptionSpec> last_option_specs;
     std::string call_error;
+    std::optional<std::uint32_t> call_error_code;
     std::vector<iggy::MetadataChangeGroup> last_change_groups;
     std::optional<iggy::MetadataChangeCursor> last_change_cursor;
     std::vector<iggy::MetadataChangeRecord> last_changes;
@@ -132,6 +134,15 @@ inline iggy::ffi::Identifier make_numeric_identifier(const std::uint32_t value) 
     iggy::ffi::Identifier identifier;
     identifier.set_numeric(value);
     return identifier;
+}
+
+// The bridge answers a lookup of a resource that does not exist with an empty vector.
+template <typename Value>
+Value require_found(rust::Vec<Value> found) {
+    if (found.empty()) {
+        throw std::runtime_error("The resource does not exist");
+    }
+    return std::move(found[0]);
 }
 
 inline iggy::ffi::PollingStrategy make_offset_strategy(const std::uint64_t offset) {

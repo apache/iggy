@@ -1,0 +1,599 @@
+---
+title: Commands
+description: "The catalog of command codes, their operation bytes, and which commands are replicated."
+---
+
+## Catalog
+
+The u32 command codes. Replicated commands are identified on the wire by their `operation` byte (see [Operation discriminants](/docs/binary-protocol/framing#operation-discriminants)). The code column below is the protocol-level registry and, for non-replicated commands, the value carried in header bytes 196..200.
+
+```text
+# System
+PING = 1                                  # non-replicated; works without login
+GET_STATS = 10                            # non-replicated
+GET_SNAPSHOT_FILE = 11                    # non-replicated
+GET_CLUSTER_METADATA = 12                 # non-replicated
+DESCRIBE_OPTIONS = 13                     # non-replicated
+BIND_SESSION = 15                         # non-replicated
+UPDATE_RESOURCE = 16                      # operation 150
+GET_METADATA_CHANGES = 17                 # non-replicated
+RETIRE_GEO_ORIGIN = 18                    # operation 151
+GET_ME = 20                               # non-replicated
+GET_CLIENT = 21                           # non-replicated
+GET_CLIENTS = 22                          # non-replicated
+
+# Users
+GET_USER = 31                             # non-replicated
+GET_USERS = 32                            # non-replicated
+CREATE_USER = 33                          # operation 141
+DELETE_USER = 34                          # operation 143
+UPDATE_PERMISSIONS = 36                   # operation 145
+CHANGE_PASSWORD = 37                      # operation 144
+LOGIN_USER = 38                           # legacy; server rejects with MalformedLogin eviction
+LOGOUT_USER = 39                          # operation 3 (Logout)
+LOGIN_REGISTER = 40                       # operation 1 (Register)
+LOGIN_REGISTER_WITH_PAT = 45              # operation 1 (Register)
+
+# Personal access tokens
+GET_PERSONAL_ACCESS_TOKENS = 41           # non-replicated
+CREATE_PERSONAL_ACCESS_TOKEN = 42         # operation 146
+DELETE_PERSONAL_ACCESS_TOKEN = 43         # operation 147
+LOGIN_WITH_PERSONAL_ACCESS_TOKEN = 44     # legacy; server rejects with MalformedLogin eviction
+
+# Messages
+POLL_MESSAGES = 100                       # non-replicated
+SEND_MESSAGES = 101                       # operation 160
+GET_PARTITION_ROUTE = 105                 # non-replicated
+POLL_MESSAGES_DEFERRED = 106              # non-replicated
+CANCEL_DEFERRED_REQUEST = 108             # non-replicated
+FETCH_MESSAGES = 109                     # non-replicated
+GET_PARTITION_EPOCH_ROUTE = 110          # non-replicated
+
+# Consumer offsets
+GET_CONSUMER_OFFSET = 120                 # non-replicated
+STORE_CONSUMER_OFFSET = 121               # operation 161
+DELETE_CONSUMER_OFFSET = 122              # operation 162
+
+# Streams
+GET_STREAM = 200                          # non-replicated
+GET_STREAMS = 201                         # non-replicated
+CREATE_STREAM = 202                       # operation 128
+DELETE_STREAM = 203                       # operation 130
+
+# Topics
+GET_TOPIC = 300                           # non-replicated
+GET_TOPICS = 301                          # non-replicated
+CREATE_TOPIC = 302                        # operation 132
+DELETE_TOPIC = 303                        # operation 134
+
+# Partitions
+CREATE_PARTITIONS = 402                   # operation 136
+DELETE_PARTITIONS = 403                   # operation 137
+
+# Segments
+DELETE_SEGMENTS = 503                     # operation 138
+
+# Consumer groups
+GET_CONSUMER_GROUP = 600                  # non-replicated
+GET_CONSUMER_GROUPS = 601                 # non-replicated
+CREATE_CONSUMER_GROUP = 602               # operation 139
+DELETE_CONSUMER_GROUP = 603               # operation 140
+JOIN_CONSUMER_GROUP = 604                 # operation 148
+LEAVE_CONSUMER_GROUP = 605                # operation 149
+SYNC_CONSUMER_GROUP = 606                 # non-replicated
+
+# Cluster membership
+GET_CLUSTER_MEMBERS = 700                 # non-replicated
+GET_CLUSTER_OPERATION = 701               # non-replicated
+MANAGE_CLUSTER = 702                      # operation 152
+```
+
+With protocol 0.12.3, command 701 returns admission status. Its observation is followed directly by the page of 37-byte group records. Any other operation, or an admission state or blocker that layout cannot carry, is refused with `ReplyNeedsNewerProtocol` (99), so the client must read it with protocol 0.12.4. With protocol 0.12.4, the response includes placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset.
+
+An absent blocker uses node 255, reason 0 and offset 0. Reason 1 identifies an unverified root and uses offset 0. Reason 2 identifies an unreadable retained segment. Replica operation 79 kind 6 reports the move ID and its expected revision, followed by the reporter's node, reason and offset. A healthy report uses reason 0 and offset 0.
+
+Codes 14, 35, 102, 103, 104, 107, 123, 124, 204, 205, 304 and 305 are retired. They are not alternate names for current commands. Use UpdateResource for resource patches and topic durability for persistence requirements.
+
+## Payloads
+
+Payloads below are the request **body** (the bytes after the 256-byte header). Types reference the [shared encodings](/docs/binary-protocol/encodings). Empty payload means the body has zero bytes.
+
+### System
+
+**Ping. Code: 1.** Empty payload. The only command accepted before login.
+
+**Get stats. Code: 10.** Empty payload.
+
+**Get snapshot. Code: 11.**
+
+```text
+[compression: u8][types_count: u8][snapshot_type: u8] x types_count
+```
+
+Compression codes: 1 = Stored, 2 = Deflated, 3 = Bzip2, 4 = Zstd, 5 = Lzma, 6 = Xz. Snapshot type codes: 1 = FilesystemOverview, 2 = ProcessList, 3 = ResourceUsage, 4 = Test, 5 = ServerLogs, 6 = ServerConfig, 100 = All.
+
+**Get cluster metadata. Code: 12.** Empty payload.
+
+**Describe options. Code: 13.**
+
+```text
+[scope: u8]
+```
+
+Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope: keys, value kinds, defaults, and descriptions. See [Options block](/docs/binary-protocol/encodings#options-block).
+
+**Get me. Code: 20.** Empty payload.
+
+**Get client. Code: 21.**
+
+```text
+[client_id: u32]
+```
+
+**Get clients. Code: 22.** Empty payload.
+
+### Streams
+
+**Get stream. Code: 200.**
+
+```text
+[stream_id: Identifier]
+```
+
+**Get streams. Code: 201.** The request contains the [page block](/docs/binary-protocol/encodings#page-block).
+
+**Create stream. Code: 202.**
+
+```text
+[name_len: u8][name: N][options block to end]
+```
+
+The stream catalog accepts a create-only, write-only `encryption_key`. An omitted key uses the server creation default. See [Stream options](/docs/server/stream-options).
+
+**Delete stream. Code: 203.**
+
+```text
+[stream_id: Identifier]
+```
+
+### Topics
+
+**Get topic. Code: 300.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier]
+```
+
+**Get topics. Code: 301.**
+
+```text
+[stream_id: Identifier]
+```
+
+**Create topic. Code: 302.**
+
+```text
+[stream_id: Identifier][partitions_count: u32][name_len: u8][name: N][options block to end]
+```
+
+The fixed fields are the shape of the operation: which stream, how many partitions, what name. Every topic setting (`compression_algorithm`, `message_expiry`, `max_topic_size`, `segment_size`, `durability`, `consumer_offset_durability`, `messages_required_to_save`, `size_of_messages_required_to_save`, `preallocate_segments`, `partition_resize_policy`, `replication_factor`) rides the options block.
+
+See [Topic options](/docs/server/topic-options). `partitions_count` is an argument, not a setting: it is consumed at admission and never persisted as an option.
+
+**Delete topic. Code: 303.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier]
+```
+
+### Partitions
+
+**Create partitions. Code: 402.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][partitions_count: u32]
+```
+
+The server answers Create topic and Create partitions after the commit. The node that answers then waits until it can serve the new partitions that it stores. That wait takes 3 seconds at most in normal operation and never more than 10 seconds. The reply does not wait for the other nodes. If a client stops its wait before the reply, the create can be committed. A retry with the same request number returns the stored reply, see [Request numbering](/docs/binary-protocol/framing#request-numbering).
+
+**Delete partitions. Code: 403.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][partitions_count: u32]
+```
+
+### Segments
+
+**Delete segments. Code: 503.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][partition_id: u32][segments_count: u32]
+```
+
+Deletes up to `segments_count` oldest sealed segments of the partition. The active segment is retained.
+
+### Messages
+
+**Poll messages. Code: 100.**
+
+```text
+[consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
+[partition_flag: u8][partition_id: u32]
+[strategy: 9 bytes][count: u32][auto_commit: u8]
+```
+
+`strategy` is a [polling strategy](/docs/binary-protocol/encodings#polling-strategy). `count` is the requested number of messages. `auto_commit = 1` asks the server to advance the consumer offset. A primary submits a quorum offset write before replying, but the poll does not wait for that write to commit. Partition reads route to their current primary. See [Client failover](/docs/clustering/client-failover#where-requests-are-served).
+
+The response body:
+
+```text
+[partition_id: u32][current_offset: u64][messages_count: u32]
+[incarnation: u64][owner_generation: u64][metadata_op: u64]
+[batch records to end]
+```
+
+The 40-byte prefix is followed by a stream of [batch records](/docs/binary-protocol/messages): each record's header carries the stamped `base_offset` and `base_timestamp`, and each frame's deltas resolve against them.
+
+A record may be a server-sliced view of a larger stored batch, so the first polled offset is `base_offset + offset_delta` of the first frame, not necessarily `base_offset` itself. `current_offset` is the partition's newest offset at poll time. The server rebuilds records when decrypting encrypted payloads.
+
+**Send messages. Code: 101.**
+
+```text
+[metadata_length: u32]
+[stream_id: Identifier][topic_id: Identifier][partitioning: Partitioning]
+[messages_count: u32]
+[batch: 256-byte batch header + frames]
+```
+
+`metadata_length` counts the bytes from `stream_id` through `messages_count` inclusive, so a reader can skip straight to the batch. The producer leaves `partition_id`, `base_offset`, and `base_timestamp` zero in the [batch header](/docs/binary-protocol/messages), and the server stamps them. Every checksum is producer-computed and verified at admission. The reserved regions must be zero.
+
+A committed append returns offset confirmations without a metadata result section:
+
+```text
+[confirmations_count: u32]
+[stream_id: u32][topic_id: u32][partition_id: u32][base_offset: u64] x confirmations_count
+```
+
+Each confirmation is 20 bytes. The server reports one partition per append. A zero count or an empty successful body supplies no offset information. A retry can return the retained result rather than append again. Retry coverage is [bounded](/docs/binary-protocol/framing#request-numbering), and crash durability depends on the topic's [durability policy](/docs/server/durability).
+
+### Consumer offsets
+
+**Get consumer offset. Code: 120.**
+
+```text
+[consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
+[partition_flag: u8][partition_id: u32]
+```
+
+When an offset is stored, the response body is 20 bytes. When none is stored, a successful reply has an empty body.
+
+```text
+[partition_id: u32][current_offset: u64][stored_offset: u64]
+```
+
+**Store consumer offset. Code: 121.**
+
+```text
+[consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
+[partition_flag: u8][partition_id: u32][offset: u64][ack: u8]
+```
+
+**Delete consumer offset. Code: 122.**
+
+```text
+[consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
+[partition_flag: u8][partition_id: u32][ack: u8]
+```
+
+The trailing `ack` byte is mandatory on both write commands. A payload without it fails to decode. Ack levels:
+
+| Value | Level | Meaning |
+| ------- | ------- | --------- |
+| 0 | `NoAck` | Local write on a single-replica partition. Replicated partitions use the same consensus path as `Quorum` |
+| 1 | `Quorum` | Replicate through partition consensus. Respond after a quorum commit (default for explicit writes) |
+
+### Consumer groups
+
+**Get consumer group. Code: 600.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][group_id: Identifier]
+```
+
+**Get consumer groups. Code: 601.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier]
+```
+
+**Create consumer group. Code: 602.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][name_len: u8][name: N]
+```
+
+**Delete consumer group. Code: 603.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][group_id: Identifier]
+```
+
+**Join consumer group. Code: 604.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][group_id: Identifier]
+```
+
+**Leave consumer group. Code: 605.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][group_id: Identifier]
+```
+
+**Sync consumer group. Code: 606.**
+
+```text
+[stream_id: Identifier][topic_id: Identifier][group_id: Identifier]
+```
+
+Read-only: a member asks for its current partition assignment and the group generation, so it can select partitions to poll client-side.
+
+### Users
+
+**Get user. Code: 31.**
+
+```text
+[user_id: Identifier]
+```
+
+**Get users. Code: 32.** The request contains the [page block](/docs/binary-protocol/encodings#page-block).
+
+**Create user. Code: 33.**
+
+```text
+[username_len: u8][username: N][password_len: u8][password: N][status: u8]
+[has_permissions: u8][permissions_len: u32, only when has_permissions = 1][permissions: M bytes]
+[options block to end]
+```
+
+`permissions_len` and the permissions bytes are present **only** when `has_permissions = 1`. When it is 0 the options block follows immediately. The user catalog includes `username` and `status` for updates. Creation carries those values in its fixed fields. `status`: 1 = active, 2 = inactive.
+
+**Delete user. Code: 34.**
+
+```text
+[user_id: Identifier]
+```
+
+**Update permissions. Code: 36.**
+
+```text
+[user_id: Identifier][has_permissions: u8]
+[permissions_len: u32, only when has_permissions = 1][permissions: M bytes, only when 1]
+```
+
+As in `CreateUser`, the length field is conditional: with `has_permissions = 0` the payload ends at the flag.
+
+**Change password. Code: 37.**
+
+```text
+[user_id: Identifier]
+[current_password_len: u8][current_password: N]
+[new_password_len: u8][new_password: N]
+```
+
+### Authentication
+
+Login and logout are part of the [connection lifecycle](/docs/binary-protocol/connection-lifecycle):
+
+- **Login register. Code: 40.** `Operation::Register`. The body is `ClientVersionInfo` + credentials, described in [Login-register](/docs/binary-protocol/connection-lifecycle#login-register).
+- **Login register with PAT. Code: 45.** `Operation::Register`. The body is `ClientVersionInfo` + token.
+- **Logout user. Code: 39.** `Operation::Logout`. Empty payload.
+- Codes **38** and **44** are the pre-register login shapes. The server rejects both with a `MalformedLogin` eviction.
+
+### Personal access tokens
+
+**Get personal access tokens. Code: 41.** Empty payload.
+
+**Create personal access token. Code: 42.**
+
+```text
+[name_len: u8][name: N][expiry: u64]
+```
+
+`expiry` is a duration in **microseconds**. Two sentinel values exist: `0` (server default, which currently means no expiry) and `u64::MAX` (never expires).
+
+**Delete personal access token. Code: 43.**
+
+```text
+[name_len: u8][name: N]
+```
+
+### Resource patches
+
+UpdateResource is code 16, operation 150:
+
+```text
+[scope: u8][identifiers][reset_count: u8][reset_key: Name] x reset_count
+[options block to end]
+```
+
+Scope 1 selects a topic with stream and topic identifiers. Scope 2 selects a stream. Scope 3 selects a user. Empty patches, duplicate keys and keys that are both set and reset are rejected. The catalog defines update and reset permissions for each key.
+
+### Partition routes
+
+GetPartitionRoute is code 105. Its request contains stream and topic identifiers followed by a u32 partition ID. The response is exactly 25 bytes:
+
+```text
+[incarnation: u64][metadata_op: u64][view: u32]
+[partitions_count: u32][primary_replica: u8]
+```
+
+The primary value is a configured replica ID, not a roster position. Retain the incarnation and metadata operation when constructing a request. Group ownership adds its own generation.
+
+GetPartitionEpochRoute is code 110. It takes the same request and answers exactly 33 bytes:
+
+```text
+[incarnation: u64][configuration_epoch: u64][metadata_op: u64][view: u32]
+[partitions_count: u32][primary_replica: u8]
+```
+
+A partition moved to another voter set starts a new configuration epoch, and its views can be lower than those of the old voter set. Order routes of one incarnation by configuration epoch, then by view.
+
+A client declares support for code 110 by setting bit 30 (`ROUTES_BY_EPOCH`) in its login or session bind. For a partition at a nonzero configuration epoch, or one being moved, the server refuses code 105 and every partition request on a connection without that bit with `EpochRoutesRequired` (98). Partitions that never moved answer both codes at configuration epoch 0.
+
+### Deferred polls
+
+PollMessagesDeferred is code 106. It extends the PollMessages body:
+
+```text
+[PollMessages body]
+[wait_us: u64][min_count: u32][max_bytes: u32][request_timeout_us: u64]
+```
+
+The response uses the same 40-byte prefix as PollMessages. Waiting requests need a positive count, `min_count` from 1 through count and a byte budget of at least 344. A positive wait requires at least one second of reply margin. Waits cannot exceed 600 seconds, and request timeouts cannot exceed 630 seconds. The server can shorten waits through its configuration.
+
+CancelDeferredRequest is code 108. It has an empty body and identifies the original request through the header request number on the same authenticated connection. The cancel command has no success reply. A committing deferred read still has one terminal reply that tells the caller whether the cancel won or an offset was stored.
+
+### Grouped fetches
+
+FetchMessages is code 109:
+
+```text
+[consumer][stream_id][topic_id][wait_us: u64][request_timeout_us: u64]
+[min_count: u32][count: u32][max_bytes: u32][auto_commit: u8]
+[targets_count: u32]
+[partition_id: u32][strategy: 9 bytes][max_bytes: u32]
+[incarnation: u64][owner_generation: u64] x targets_count
+```
+
+Targets have unique partition IDs and use offset or next strategies. The request applies its count, minimum count and byte limit across all targets. Each target also has a byte limit no greater than the request limit. A fetch requires the one-second reply margin even when its wait is zero.
+
+The response starts with a u32 section count, followed by a table of 56-byte section headers:
+
+```text
+[partition_id: u32][status: u32][current_offset: u64][messages_count: u32]
+[incarnation: u64][owner_generation: u64][metadata_op: u64]
+[next_offset: u64][records_len: u32]
+```
+
+All section headers precede the records. Records follow in table order. A failed section has no records. Inspect every section status before accepting progress. See [Deferred polling](/docs/sdk/deferred-polling) for SDK use.
+
+### Metadata changes
+
+GetMetadataChanges is code 17. It supports Earliest, Latest, After and Current starts, group selection, bounded result counts and optional time bounds. The [request codec](https://github.com/apache/iggy/blob/server-0.10.0/core/binary_protocol/src/requests/system/get_metadata_changes.rs) defines its flags and position encodings. See [Metadata changes](/docs/sdk/metadata-changes) for the follow and rebuild contract.
+
+### Cluster membership
+
+The three commands need root or the global `manage_servers` permission. The two reads end with the [page block](/docs/binary-protocol/encodings#page-block) in id order: a page in creation order, with a name filter or with a creation cursor is refused with `InvalidCommand`. GetClusterOperation also refuses a descending page. Each reply reports who observed it in a shared observation block:
+
+```text
+[metadata_view: u32][configuration_epoch: u64][observer: u8][observer_role: u8][served_at_us: u64]
+```
+
+Observer role 0 is unknown, 1 the metadata primary, 2 a backup, 3 a learner. Other values are refused. Only the metadata primary holds fresh peer evidence. A backup or a learner reports every node but itself as unknown. `served_at_us` is the observer's clock, for display only.
+
+GetClusterMembers is code 700. The request is the page block alone. The reply:
+
+```text
+[cluster_id: u128][revision: u64][observation][active_operation: u64]
+[next_len: u8][next][count: u32][member] x count
+member: [node_id: u8][name: Name][ip: Name][tcp: u16][quic: u16][http: u16]
+        [websocket: u16][replica: u16][rack: Name or 0][intent: u8]
+        [committed_role: u8][storage_incarnation: u128][reachability: u8]
+        [ready: u8][answer_age_us: u64]
+```
+
+Node ids are below 32 and can be sparse. Intent 1 is a voter, 2 a learner. Committed role 0 is none, 1 voter, 2 learner. Reachability 0 is unknown, 1 reachable, 2 unreachable. A node reads as reachable only on fresh evidence of the observation's metadata view, and missing or stale evidence reads as unknown.
+
+`answer_age_us` is `u64::MAX` without an answer in the observation's metadata view. A port of 0 is not served. `revision` is the expected revision of the next ManageCluster request, and `active_operation` is 0 without an operation in progress.
+
+Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises the IP and client ports of its admission. That IP is the replica-plane address the admission names, and the node's `advertised_address` and `advertised_addresses` settings do not apply to it. It must be reachable by clients, including clients following HTTP redirects.
+
+GetClusterOperation is code 701:
+
+```text
+request: [selector_kind: u8][selector][page block]
+reply:   [operation_id: u64][request_id: u128][kind: u8][state: u8][revision: u64]
+         [node_id: u8][created_at_us: u64][expires_at_us: u64][updated_op: u64]
+         [bound_incarnation: u128][blocker: u8][observation]
+         [next_len: u8][next][count: u32][group] x count
+group:   [namespace: u64][created_revision: u64][view: u32][commit: u64]
+         [age_us: u64][stale: u8]
+```
+
+Selector kind 0 is the operation in progress with an empty selector, 1 an `operation_id: u64`, 2 the `request_id: u128` of the request that started it, which finds the operation from any login. Kind 1 is an admission. State 1 is pending, 2 bound, 3 cancelled, 4 expired. Blocker 0 is none, 1 waiting for the joining node, 2 expired. A pending admission waits only for its node, whichever node answers the read.
+
+The groups are what the observer last heard of each partition group, in ascending namespace order. No grant, verifier or secret is part of the reply. An unknown operation is refused with `ClusterOperationNotFound` (15003).
+
+Protocol 0.12.4 inserts the following blocks immediately after the observation and appends movement to each group. Each presence flag is one byte. A zero flag omits its block. Numbers below give byte widths. Integers use little-endian order.
+
+```text
+[has_placement:1][placement if present][has_metadata:1][metadata if present]
+placement (104 bytes):
+  [phase:1][operation_revision:8][subject_nodes:4][awaiting_voters:4]
+  [groups_remaining:8][moves_in_flight:4][moves_started:8][moves_completed:8]
+  [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
+  [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
+  [safe:1][incarnation:16][primaries:4][decided_op:8]
+metadata (38 bytes):
+  [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
+  [staged_nodes:4][cut_op:8][confirm_op:8]
+movement (61 bytes):
+  [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
+  [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
+  [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
+```
+
+Node masks use bit N for node N. An optional node uses 255 for absence. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+
+| Field | Codes |
+| --- | --- |
+| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership |
+| Operation state | 1 Pending, 2 Bound, 3 Cancelled, 4 Expired, 8 InProgress, 9 Completed, 10 Abandoned |
+| Blocker | 0 None, 1 AwaitingJoiner, 2 Expired, 8 NoEligibleDestination, 9 FailureBudget, 10 GroupBusy, 11 AwaitingMetadataMembership, 12 AwaitingMoves, 13 StorageUnknown, 14 HistoryFull, 15 PrimaryDuties, 16 UnavailableVoter, 17 RackLoss, 18 UniqueRepairSource, 19 StoreDuty, 20 ConfigurationEpochExhausted |
+| Placement phase | 1 AwaitingMetadataMembership, 2 Moving, 3 Completed, 4 Cancelled, 5 Maintaining |
+| Move phase | 0 None, 1 Planned, 2 Staging, 3 CutCommitted, 4 Confirmed, 5 Completed, 6 Abandoned |
+| Stop kind | 0 None, 1 Removed, 2 Assessed |
+
+ManageCluster is code 702, operation 152:
+
+```text
+[request_id: u128][expected_revision: u64][action_kind: u8][action]
+AdmitNode (1):       [requested_slot: u8][name: Name][ip: Name][tcp: u16][quic: u16]
+                     [http: u16][websocket: u16][replica: u16][rack: Name or 0]
+                     [grant_verifier: 32 bytes][expires_at_us: u64]
+CancelAdmission (2): [operation_id: u64]
+MovePartition (3):   [stream_id: u32][topic_id: u32][partition_id: u32][count: u8][target_node: u8] x count [primary_node: u8]
+EvacuateNode (8):    [node: u8]
+RedistributeNodes (9): [count: u8][node: u8] x count
+ReplaceNode (10):    [node: u8][spare: u8]
+MaintainNode (11):   [node: u8]
+PromoteMetadataVoters (16): [count: u8][node: u8] x count [primary_node: u8]
+RemoveMetadataVoter (17): [node: u8][primary_node: u8]
+reply:               [operation_id: u64][revision: u64][node_id: u8][existing: u8]
+```
+
+Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77.
+
+A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. The internal bind body carries the operation ID (u64) and disk identity (u128). When the seed authenticated a replica TLS client certificate, the bind appends its 32-byte SHA-256 digest.
+
+`request_id` is a nonzero random identity the client keeps across retries, reconnects and new logins. The request identity is checked before the expected revision: the same request returns its operation with `existing = 1` even after the revision moved, the same identity with other parameters is refused with `ClusterRequestMismatch` (15001), and a new request against a stale revision with `ClusterRevisionChanged` (15000).
+
+A requested slot of 255 takes the lowest free slot. The `ip` is the joining node's replica plane address and must be a literal IP other than the unspecified address, with a nonzero `replica` port, or the request is refused with `InvalidFormat` (4). The operator's client mints a 32-byte join secret and sends only its verifier, `blake3::derive_key("apache.iggy join grant v1", cluster_id_le_bytes || secret)`, with the `cluster_id` the members reply carries.
+
+Admission requires `manage_servers` before checking the cluster configuration and again at commit. A missing permission returns `Unauthorized` (41).
+
+| Result | Condition |
+| --- | --- |
+| `FeatureUnavailable` (5) | Clustering is disabled. |
+| `ClusterJoinRequiresAuth` (15006) | Replica links use no authentication. |
+| `ClusterOperationActive` (15002) | Another admission is pending. |
+| `ClusterOperationNotFound` (15003) | The requested operation does not exist. |
+| `ClusterNodeConflict` (15004) | A roster node, pending admission or bound node holds the slot or replica endpoint. |
+| `ClusterHistoryFull` (15005) | The admission history has no room. |
+| `ClusterAdmissionRefused` (15007) | The request cancels a bound admission. |
+| `ClusterInvalidAdmissionExpiry` (15008) | The expiry is at or before the prepare timestamp or more than 7 days after it. |
+
+The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
+
+A bound node keeps its slot and replica endpoint, so bound operations are limited by the 32 slots. No action releases a bound node in this release. Every grant expires within 7 days of its admission, so a full history has room again once its oldest unbound grant expires.

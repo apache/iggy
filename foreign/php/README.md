@@ -189,6 +189,59 @@ try {
 }
 ```
 
+## Message Headers and Ids
+
+A message can carry user headers and an id. A header is a key and a value, and each of them has a kind, which names the type of its bytes. Without a kind, a key or a value gets the kind of its PHP type: `string`, `int64`, `float64` or `bool`.
+
+```php
+<?php
+
+use Iggy\PollingStrategy;
+use Iggy\PollOptions;
+use Iggy\SendMessage;
+use Iggy\UserHeader;
+
+$headers = [
+    new UserHeader('content-type', 'application/json'),
+    new UserHeader('attempt', 3, value_kind: 'uint8'),
+];
+$client->sendMessages($stream, $topic, $partitionId, [new SendMessage('{"total":12}', $headers, id: 42)]);
+
+$last = $client->pollMessages($stream, $topic, $partitionId, $consumerId, PollingStrategy::last(), new PollOptions(count: 1));
+$message = $last->messages[0];
+$values = array_column($message->userHeaders(), 'value', 'key');
+echo $message->id(), ' ', $values['content-type'], ' ', $values['attempt'], PHP_EOL;
+```
+
+- The kinds are `raw`, `string`, `bool`, `int8` to `int128`, `uint8` to `uint128`, `float32` and `float64`. `raw` and `string` take a string of 1 to 255 bytes. The other kinds take a PHP bool, int or float in their range. `uint64`, `int128` and `uint128` also take a decimal string.
+- `key` and `value` have the PHP type of their kind, and `key_kind` and `value_kind` name the kinds. An integer above `PHP_INT_MAX` and every 128-bit integer is a decimal string.
+- The headers are a list because keys of different kinds can hold the same bytes. A message refuses two headers with the same key and key kind. `userHeaders()` returns the headers in the order of their keys.
+- An id is an unsigned 128-bit number, as an int or a decimal string. Without an id, or with 0, a message gets a random id.
+- `originTimestamp()` is when the producer created the message, in microseconds. `timestamp()` is when the server stored it. The HTTP request carries no origin timestamp, so for a message sent over HTTP `originTimestamp()` is when the server parsed the request.
+
+## Users
+
+`createUser()`, `getUser()`, `updateUser()` and `deleteUser()` manage users. The [security page](../../docs/server/security.mdx) lists the permissions that they need and grant.
+
+```php
+$stream = $client->createStream('invoices');
+$topic = $client->createTopic($stream->id, 'issued', 3);
+
+$client->createUser('billing', 'billing-password', permissions: [
+    'streams' => [$stream->id => ['topics' => [$topic->id => ['poll_messages' => true]]]],
+]);
+print_r($client->getUser('billing')->permissions);
+
+$client->updateUser('billing', status: 'inactive');
+$client->deleteUser('billing');
+```
+
+- `permissions` is a nested array. `global` holds flags, `streams` holds an array for each stream id, and the `topics` of a stream hold an array for each topic id. A flag that you leave out is false. An unknown name, or a flag that is not a bool, throws before anything is sent.
+- `getUser()` returns the same arrays with every flag, so you can pass them to `createUser()`. Its `permissions` are null for a user without permissions.
+- The status is `active` or `inactive`. An inactive user cannot sign in, and its sessions end.
+- `loginUser()` returns an `Iggy\IdentityInfo` with the `user_id` of the user. `logoutUser()` signs out and keeps the connection.
+- Password changes, permission updates and personal access tokens have no typed method.
+
 ## Tests
 
 Run the Dockerized integration suite:
@@ -221,9 +274,24 @@ TLS connection strings use the Rust SDK connection-string format, for example:
 iggy+tcp://iggy:iggy@127.0.0.1:8090?tls=true&tls_domain=localhost&tls_ca_file=/path/to/ca.pem
 ```
 
+## Deprecated connection-string keys
+
+`Iggy\Client::fromConnectionString()` uses the Rust SDK connection-string format.
+Use the canonical keys in new connection strings. Existing strings can still
+use these aliases.
+
+| Transport | Deprecated key | Canonical key |
+| --- | --- | --- |
+| TCP and WebSocket | `reconnection_retries` | `reconnection_max_retries` |
+| QUIC | `reconnection_reestablish_after` | `reestablish_after` |
+| QUIC | `validate_certificate` | `tls_validate_certificate` |
+
+When a key or its alias appears more than once, the last occurrence wins.
+A malformed value fails even if a later occurrence would override it.
+
 ## Resource Options
 
-Streams and topics carry options. A read returns two arrays of option name to value: `options` holds what the creating or updating client set, `derived_options` what the server filled in. Integers above `PHP_INT_MAX`, such as the never-expire and unlimited value 18446744073709551615, are decimal strings, and the 64-bit topic arguments take an int or a decimal string.
+Streams and topics carry options. A read returns two arrays of option name to value: `options` holds what the creating or updating client set, `derived_options` what the server filled in. A third array, `option_kinds`, holds the kind of each value, such as `uint64`. Integers above `PHP_INT_MAX`, such as the never-expire and unlimited value 18446744073709551615, are decimal strings, and the 64-bit topic arguments take an int or a decimal string.
 
 ```php
 $client->createStream('orders', base64_encode(random_bytes(32)));
@@ -243,16 +311,59 @@ foreach ($client->describeOptions(Iggy\OptionsScope::Topic) as $spec) {
 
 - The stream encryption key is the stream's own data key: 32 random bytes, passed as canonical padded standard base64. Raw bytes or any other text are refused as `Invalid encryption key` (code 70) before anything is sent. The key travels in the create request, so protecting it in transit with TLS is the caller's job. The server stores it wrapped and never returns it.
 
-  The key, the `loginUser()` password and the `fromConnectionString()` string are marked `#[\SensitiveParameter]`, so exception traces hold a `SensitiveParameterValue` in their place. The `raw` arrays of `createStream()`, `updateStream()`, `createTopic()` and `updateTopic()` are marked as well, because an unknown key may hold a secret.
+  The key, the `loginUser()` and `createUser()` passwords and the `fromConnectionString()` string are marked `#[\SensitiveParameter]`, so exception traces hold a `SensitiveParameterValue` in their place. The `raw` arrays of the create and update calls for streams, topics and users are marked as well, because an unknown key may hold a secret.
 
   Reads report only `encryption_key_source` (`stream`, `server`, or `none` for a plaintext stream), `encryption_key_fingerprint` and `encryption_kek_fingerprint`, comma-separated during a server key rotation. `Iggy\Client::encryptionKeyFingerprint($key)` computes the fingerprint of a key you hold. Without a key, a server with encryption enabled generates one.
 - `updateStream()` renames a stream and `updateTopic()` renames a topic or changes `message_expiry_micros`, `max_topic_size`, `local_retention_age_micros` and `local_retention_size`, and turns `tiered_storage` on, never off. Null arguments keep stored values.
 - `reset` takes `Iggy\StreamOptionKey` or `Iggy\TopicOptionKey` cases and returns keys to their server defaults. Only the topic's message expiry, size cap, local retention age and local retention size are resettable, every other case is refused with the server's error.
+- A geo topic (`topic_type: 'geo'`) can override six server settings of the same name on each node:
+  `fresh_upload_interval_micros`, `consumer_offset_upload_interval_micros`, `positions_publish_interval_micros`,
+  `tombstone_grace_micros`, `positions_resume_timeout_micros` and `long_term_rewrite_max_interval_micros`.
+  `createTopic()` and `updateTopic()` take each as an int or a decimal string of microseconds. 0 is a value of its own,
+  for example no wait, and null leaves the server setting in force. An update can change them but cannot reset them.
+  A normal topic refuses them as `Invalid option value` (code 4042).
+  Topic reads have properties of the same names. If the topic does not set a duration, its property is null.
+- Any topic, geo included, can override two `[tiered_storage]` settings of the same name on each node, taken as an int
+  or a decimal string of bytes. `read_cache_size` is the memory each node keeps for what the topic's reads fetch from
+  the object store, divided between its partitions, and 0 keeps nothing they fetch. `read_ahead` is the most bytes
+  readahead fetches in front of a sequential reader of the topic, and 0 turns readahead off. Null leaves the server
+  setting in force. An update can change both on any topic but cannot reset them. On a geo topic, these and the six
+  durations are the only options an update can change. Topic reads have properties of the same names, null when the
+  topic does not set one.
 - `raw` on create and update sends string-valued keys this build does not know, and `raw_reset` resets keys by name. The server decides whether each one is accepted. A name listed twice across `reset` and `raw_reset` is refused as `Invalid command`.
 - `createTopic()` takes `replication_factor`, how many nodes store each partition: 1 to 32 and at most the cluster's node count. Null lets the server's `[cluster] default_replication_factor` apply. The factor is create-only, and a value out of range is refused as `Invalid replication factor` (code 2018).
-- A topic read's `partitions` holds one `Iggy\Partition` per partition with `id`, `segments_count`, `current_offset`, `size_bytes`, `messages_count`, `members` (the node ids that store the partition) and `in_sync_members` (the members its primary last reported in sync and that are up, empty until it first reports).
+- `createStream()` and `createTopic()` return the details of the new stream or topic, with its id. The counters in this reply are 0, so read the `segments_count` of a partition with `getTopic()`. A stream read's `topics` holds one `Iggy\Topic` per topic.
+- A topic read's `partitions` holds one `Iggy\Partition` per partition with `id`, `created_at`, `segments_count`, `current_offset`, `size_bytes`, `messages_count`, `members` (the node ids that store the partition) and `in_sync_members` (the members its primary last reported in sync and that are up, empty until it first reports).
 - `describeOptions(Iggy\OptionsScope)` returns the server catalog as `Iggy\OptionSpec` objects with `key`, `kind`, `updatable`, `resettable`, `secret`, `read_only`, `critical`, `default_value` and `description`.
-- SDK exceptions carry the server error code in `getCode()`, for example 4103 (option cannot be updated), 4104 (option cannot be reset), 4105 (read-only option), 4108 (root user cannot be changed by this caller), 4041 (unsupported option key) and 2018 (invalid replication factor).
+- SDK exceptions carry the server error code in `getCode()`, for example 4103 (option cannot be updated), 4104 (option cannot be reset), 4105 (read-only option), 4108 (root user cannot be changed by this caller), 4041 (unsupported option key), 4042 (invalid option value) and 2018 (invalid replication factor).
+- An empty payload is valid. A poll reply that does not decode throws code 4021 (cannot read message payload) instead of 4025, and no call throws 4024 or 4025.
+
+## List Pages
+
+`getStreamsPage()`, `getTopicsPage()`, `getPartitionsPage()`, `getConsumerGroupsPage()` and `getUsersPage()` read one page of a list. Named arguments set the order, the direction, the limit, the cursor and a name filter. To read the next page, call the method again with the same arguments and the `next` of the page as `cursor`. A page can be empty and still have a `next`, so a walk ends at the first page without one.
+
+```php
+use Iggy\PageOrder;
+
+$cursor = null;
+do {
+    $page = $client->getStreamsPage(order: PageOrder::Created, limit: 50, cursor: $cursor, name: 'orders');
+    foreach ($page->items as $stream) {
+        echo $stream->id, ' ', $stream->name, PHP_EOL;
+    }
+    $cursor = $page->next;
+} while ($cursor !== null);
+```
+
+- A null `order` reads in `PageOrder::Id` order, and `descending: true` reverses the order. `PageOrder::Created` sorts by creation time and then by id. Partitions and consumer groups walk by id in both orders, because their ids follow creation.
+- `limit` is 1 to 1000, and a null `limit` reads 100. `name` keeps the entries whose name holds the text, case-sensitive, and is 1 to 255 bytes. A partition has no name, so `getPartitionsPage()` takes no `name`.
+- A cursor is the `pg1_` text that the CLI and the HTTP API use. It holds only a position, so send it back with the same order, direction, filter and parent ids.
+- A query out of range, or a cursor text that the client cannot read, throws `Invalid command` (code 3) before anything is sent. The server refuses a cursor that does not fit the query, and a partition name, with the same error. Over HTTP, these server refusals throw code 300, and the message holds the server's error.
+- The argument check runs first. A `limit` that is not an integer or does not fit 32 unsigned bits throws `IggyException` with code 0.
+- `getStreams()` and `getTopics()` read every page and return one array.
+- Each page is a separate read. An entity that someone creates or deletes during a walk can appear or not appear, so a walk is not a snapshot. `getMetadataChanges()` gives an exact copy. `getTopicsPage()` of a stream that does not exist returns an empty page without `next`.
+- Pages hold `Iggy\Stream`, `Iggy\Topic`, `Iggy\Partition`, `Iggy\ConsumerGroup` or `Iggy\UserInfo` objects with readonly snake_case properties. `created_at` is in microseconds. Streams, topics and users return `options`, `derived_options` and `option_kinds` arrays like `StreamDetails`, and streams also return its three `encryption_*` properties.
+- The reply of `getStream()` or `getTopic()` can pass the server cap of a little over 64 MB. Over TCP, QUIC and WebSocket, the call then throws `ReplyTooLarge` (code 97). The connection stays usable, and `getTopicsPage()` and `getPartitionsPage()` read such a stream or topic in pages.
 
 ## Metadata Changes
 
@@ -323,7 +434,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
 - Current pages need the parent groups of every selected group, for example `Topics` with `Streams`. Keep a rebuilt state private until a change page answers `Ok` with `has_more` false and a `head_op` at or above the last current page's.
 - Pages, cursors, page tokens, records, items and bodies expose their values as readonly snake_case properties, like `StreamDetails`, for example `$record->change->stream_created_op`, so `==` compares their contents. `$record->kind` names the body class in `$record->change`, for example `Iggy\MetadataStreamChange` for `StreamCreated` and `StreamUpdated`.
 - A record or item this build does not know has a null `kind` or `group` and a `MetadataUnknownChange` or `MetadataUnknownItem` body with its codes and raw body, so a mirror can stop there rather than skip a change.
-- Stream, topic and user bodies return `options` and `derived_options` arrays like `StreamDetails`: a stream's key source and fingerprints, never its key.
+- Stream, topic and user bodies return `options`, `derived_options` and `option_kinds` arrays like `StreamDetails`: a stream's key source and fingerprints, never its key.
 - Unsigned 64-bit values such as ops and timestamps are ints, or decimal strings above `PHP_INT_MAX`. Log ids, checksums and client ids are 128-bit decimal strings. A cursor cast to string gives its `mc1_` text and a page token its `cs1_` text, and `MetadataChangeCursor::parse()` and `MetadataCurrentPageToken::parse()` read them back, so a mirror can store its position as a string.
 - `MetadataChanges::decode()` reads the payload `sendBinaryRequest(17, ...)` returns, and `MetadataChanges::fromJson()` the body of `GET /metadata/changes`.
 
@@ -367,8 +478,11 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
 - Each node counts the messages in its stream, topic and system stats. After a
   successful send, a node that is not the partition primary shows the new count
   only after the next prepare or commit broadcast. When no other write follows,
-  this delay is at most `cluster.commit_broadcast_interval` (500 ms by default).
+  this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
   See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+- Over HTTP a stream, topic, consumer group, user or consumer travels as text in the URL, and the
+  server reads text that is a number, such as `"7"` or `"007"`, as the id 7. So an HTTP client refuses a
+  name that is a number before it sends anything. Pass the id of such a resource instead.
 - Methods are exposed to PHP as camelCase, for example `createStream()` and
   `pollMessages()`.
 - Classes live in the `Iggy` namespace, for example `Iggy\Client` and
@@ -397,6 +511,8 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   at delivery, or when `mark($checkpoint)` marks it. `AutoCommit::default()` stores every
   10,000 messages or 5 seconds after processing. `pollMessages()` refuses `auto()`.
 - With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, also to a `disconnect()` while the poll waits, then throws `FetchProgressUncertain` (14010), and the partition stays blocked until `abandonOperation()`. `disconnect()` closes the connection until the next `connect()`, after which `loginUser()` signs in again.
+- `createConsumerGroup()`, `getConsumerGroup()` and `deleteConsumerGroup()` manage the
+  consumer groups of a topic. `getConsumerGroup()` lists the members with their partitions.
 - `consumerGroup()` builds a member of a consumer group, and creates a missing group
   by default. `reader()` builds a batch reader of chosen partitions as a standalone
   consumer, and `groupReader()` a batch reader of an existing consumer group. A group
@@ -467,6 +583,11 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `Iggy\PollingStrategy::timestampSeconds()` for PHP `time()` values.
 - PHP strings are passed as named identifiers, including strings that contain
   only digits. PHP integers are passed as numeric identifiers.
+- `getConnectionInfo()` returns the `protocol` of the client and the `server_address` that
+  it talks to. A client that connects to a follower moves to the metadata leader, and the
+  address then names the leader. `getClusterMetadata()` returns the `name` of the cluster
+  and its `nodes`, each with a `replica_id`, a `name`, an `ip`, the ports of its
+  `endpoints`, a `role` and a `status`.
 - `Iggy\SendMessage::payload` and `Iggy\ReceiveMessage::payload()` copy the payload
   bytes into a PHP string on each read. Cache large payloads in PHP if they will
   be read repeatedly.
@@ -474,7 +595,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   getters return PHP integers and are limited to `PHP_INT_MAX`.
 - `Iggy\Client::sendBinaryRequest(int $code, string $payload): string` sends a
   command code and payload and returns the raw response body.
-- `Iggy\Client::sendBinaryRequestToReplica(int $code, string $payload, int $replica_id): string` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns, for example to read that node's `GetStats`. Replicated commands, polls, consumer-offset reads and session-control codes throw an invalid-command exception before anything is sent. An unknown id throws an invalid-identifier exception, and a `NotPrimary` reply is thrown, never sent to another node.
+- `Iggy\Client::sendBinaryRequestToReplica(int $code, string $payload, int $replica_id): string` sends a raw command to one node of a cluster, named by the `replica_id` that `getClusterMetadata()` returns, for example to read that node's `GetStats`. Replicated commands, polls, consumer-offset reads and session-control codes throw an invalid-command exception before anything is sent. An unknown id throws an invalid-identifier exception, and a `NotPrimary` reply is thrown, never sent to another node.
 - `Iggy\Client` is synchronous and blocks the current PHP thread.
 - The extension owns a lazy global Tokio runtime. Do not call `pcntl_fork()` after
   the first Iggy SDK call; the child process inherits file descriptors but not

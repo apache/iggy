@@ -1,0 +1,92 @@
+---
+title: Cluster Membership
+description: "Read the cluster's nodes and operations, admit a node as a learner, change the metadata voters and retry a membership change safely."
+---
+
+The cluster membership reads and changes need root or the global `manage_servers` permission. In this release only the Rust SDK exposes them.
+
+## Read members and operations
+
+`get_cluster_members_page` returns one page of the cluster's nodes in node id order. Each node carries three separate records: the membership it is meant to have (`intent`), the membership the metadata group committed (`committed_role`), and what the answering node observed of it (`observation`).
+
+The page header names the observer, its metadata role, the view, the configuration epoch and when it answered. An admitted learner reports its role as `learner`. The primary can report fresh peer observations. A backup or learner reports only its own reachability. Missing or stale peer evidence reads as unknown.
+
+Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises the IP and client ports of its admission. That IP is the replica-plane address the admission names, and the node's `advertised_address` and `advertised_addresses` settings do not apply to it. It must be reachable by clients, including clients following HTTP redirects.
+
+`get_cluster_operation` returns one operation with one page of the group progress the observer holds. Select the operation in progress, an operation by id, or the operation a request started. The reply names the first thing the operation waits for and never contains a grant, verifier or secret. A pending admission waits only for its joining node.
+
+Both reads page in id order with [`PageQuery`](/docs/sdk/introduction). Read the next page with `PageQuery::next` until the page has no `next`. `get_cluster_operation` refuses a descending page.
+
+## Admit a node
+
+A node absent from the static roster joins as a nonvoting learner:
+
+```rust
+let members = client.get_cluster_members_page(&PageQuery::default()).await?;
+let secret = JoinGrantSecret::generate()?;
+let admission = AdmitClusterNode {
+    request_id: ClusterRequestId::generate()?,
+    expected_revision: members.revision,
+    requested_slot: None,
+    endpoint: ClusterNodeEndpoint {
+        name: "joiner".to_owned(),
+        ip: "10.0.0.9".to_owned(),
+        tcp: 8090,
+        quic: 0,
+        http: 0,
+        websocket: 0,
+        replica: 8091,
+    },
+    rack: None,
+    grant_verifier: secret.verifier(members.cluster_id),
+    expires_at: IggyTimestamp::from(IggyTimestamp::now().as_micros() + 3_600_000_000),
+};
+let committed = client.admit_cluster_node(&admission).await?;
+// The joining node needs three values, once:
+// `cluster.join.operation_id` = `committed.operation_id`,
+// `--replica-id` = `committed.node_id`,
+// `cluster.join.secret` = `secret.expose_hex()`.
+```
+
+The joining node presents the secret to an authenticated seed. Enable cluster TLS to encrypt it in transit. The cluster stores only its verifier. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the joiner's configuration.
+
+The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterInvalidAdmissionExpiry` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
+
+A completed evacuation or replacement releases the named disk and revokes its admission grant. A new disk can bind the released slot with a fresh grant. A slot whose object namespace is still delegated to another node remains reserved, together with that node, until that duty ends. The duty ends when a sweep by that node lists the namespace from its first key and finds no object left. A namespace that still holds objects a topic keeps stays delegated until retention removes them.
+
+The cluster keeps up to 1024 admission operations. When an admission finds no room, the cluster drops the oldest operation that is not bound and whose grant expired, together with its request identities. With none to drop the admission fails with `ClusterHistoryFull`. Every grant expires within 7 days, so a full history has room again once its oldest grant expires.
+
+## Change the metadata voters
+
+A bound learner follows the metadata group without voting in it. Two operations change who votes:
+
+| Operation | Method | HTTP route | What it does |
+| --- | --- | --- | --- |
+| Promotion | `promote_metadata_voters` | `POST /cluster/metadata/voters` | Makes bound learners voters, after the voters the group has. |
+| Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Takes one voter out of the group. The node stays a member of the cluster. |
+
+Both name `primary_node`, the voter that leads the new configuration first, and both carry a request identity and an expected revision like every membership change. One change of the metadata voters runs at a time, and a second one fails with `ClusterOperationActive`.
+
+A promoted node that is not a bound learner fails with `ClusterNotBoundLearner`, one that already votes with `ClusterNodeConflict`, and one whose disk is not recorded with `ClusterNodeStorageUnknown`. Removing a node that does not vote fails with `ClusterNotMetadataVoter`, and removing the last voter with `ClusterMetadataGroupTooSmall`. A `primary_node` outside the new voters fails with `ClusterMetadataPrimaryNotInTarget`. The first change also fails with `ClusterNodeStorageUnknown` until every static roster node has started this release and recorded its disk, because those disks fix the roster size the cluster formed with. A static node whose disk is lost records a fresh disk when it starts on a new one.
+
+`get_cluster_operation` reports each change with kind `metadata_membership`. A client on binary protocol 0.12.3 reads only admissions and gets `ReplyNeedsNewerProtocol` (99) for a metadata voter change. Its `metadata` field holds the phase (`staging`, `cut_committed` or `confirmed`), the voters before and after, the target primary and the promoted nodes that staged. The operation is `in_progress` until the metadata group confirms the target configuration and `completed` after. A node's `committed_role` shows the result.
+
+Scaling follows a fixed order. To scale out, admit the node as a learner, promote it to a metadata voter, then move partitions onto it with a [redistribution](/docs/sdk/cluster-placement). A partition move cuts over to a node only once it votes in the metadata group. To scale in, evacuate the node, which moves every copy off it, then remove it from the metadata voters last.
+
+## Retry a membership change
+
+Every change carries a request identity and an expected revision. Keep the `AdmitClusterNode` or `CancelClusterAdmission` value and send it again unchanged after a timeout, a reconnect or a new login: the cluster checks the request identity before the revision and returns the operation the first attempt started, with `existing` set. That reply does not say whether the operation is still pending, so read it with `get_cluster_operation` to see whether it was bound, cancelled or expired since.
+
+Sending the same identity with other parameters fails with `ClusterRequestMismatch`. A new request against a revision that moved fails with `ClusterRevisionChanged`: read the members again and decide anew. A caller that lost the reply entirely finds its operation with `ClusterOperationSelector::Request`.
+
+A retry is answered from the request identity until its operation is dropped to make room, which happens only after the grant expired. A retry after that fails with `ClusterRevisionChanged`. Against the current revision, a dropped admission fails with `ClusterOperationActive` while another admission is pending and with `ClusterInvalidAdmissionExpiry` for its expired grant otherwise, and a dropped cancellation fails with `ClusterOperationNotFound`. A retry never admits the node again.
+
+## SDK methods
+
+| SDK | Methods |
+| --- | --- |
+| Rust | `get_cluster_members_page`, `get_cluster_operation`, `admit_cluster_node`, `cancel_cluster_admission`, `promote_metadata_voters`, `remove_metadata_voter`, and the placement methods of [Cluster Placement](/docs/sdk/cluster-placement) |
+
+The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters` and `POST /cluster/metadata/voters/remove`.
+
+Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The Rust HTTP client adds it to both reads.

@@ -18,7 +18,7 @@
 use clap::Subcommand;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum SessionAction {
+pub enum SessionAction {
     /// Show current login session status
     ///
     /// Displays whether you have an active login session and which

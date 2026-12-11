@@ -323,6 +323,8 @@ impl ReaderBuilder {
             assignment_state: None,
         };
         let config = Config {
+            #[cfg(feature = "reader-diagnostics")]
+            queue_probe: Arc::default(),
             client: self.client,
             stream,
             topic,

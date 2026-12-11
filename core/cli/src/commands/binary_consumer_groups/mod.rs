@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `iggy consumer-group create`.
 pub mod create_consumer_group;
+/// `iggy consumer-group delete`.
 pub mod delete_consumer_group;
+/// `iggy consumer-group get`: one consumer group and its members.
 pub mod get_consumer_group;
+/// `iggy consumer-group list`.
 pub mod get_consumer_groups;

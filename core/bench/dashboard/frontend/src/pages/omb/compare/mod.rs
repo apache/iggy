@@ -24,9 +24,11 @@ mod matrix;
 mod settings;
 mod summary;
 
+use bench_dashboard_shared::labels::messages_text;
 use bench_dashboard_shared::omb::compare::OmbComparability;
 use bench_dashboard_shared::omb::detail::OmbRunDetail;
 use bench_dashboard_shared::omb::id::OmbRunId;
+use bench_dashboard_shared::omb::labels::{conditions, environment_text, run_name, short_id};
 use bench_dashboard_shared::omb::summary::{OmbRunList, OmbRunSummary};
 use yew::prelude::*;
 use yew_router::Routable;
@@ -43,7 +45,6 @@ use crate::api::fetch_omb_run;
 use crate::components::chart::series_color;
 use crate::components::headline::neutral_chip;
 use crate::components::page::{breadcrumbs, page_shell, section_head};
-use crate::components::run_labels::messages_text;
 use crate::components::section_nav::{NavSection, SectionNav};
 use crate::components::share_button::ShareButton;
 use crate::pages::compare::RUN_COLORS;
@@ -52,8 +53,8 @@ use crate::pages::compare::runs::{
 };
 use crate::pages::omb::common::{
     CONSUME_HINT, END_TO_END_LATENCY_HINT, EndToEnd, MESSAGES_HINT, OmbCompareLink,
-    PUBLISH_LATENCY_HINT, PUBLISH_THROUGHPUT_HINT, conditions, driver_tag, environment_text,
-    omb_crumb, omb_page_head, run_name, run_route, runs_status, short_id, time_view, version_view,
+    PUBLISH_LATENCY_HINT, PUBLISH_THROUGHPUT_HINT, driver_tag, omb_crumb, omb_page_head, run_route,
+    runs_status, time_view, version_view,
 };
 use crate::router::AppRoute;
 use crate::state::data::{Loadable, fetch_into};
@@ -101,8 +102,7 @@ pub fn omb_compare_page() -> Html {
     let list: RunList<OmbRunId> = use_location()
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
         .and_then(|pairs| pairs.into_iter().find(|(key, _)| key == RUNS_PARAM))
-        .map(|(_, runs)| RunList::from(runs.as_str()))
-        .unwrap_or_default();
+        .map_or_default(|(_, runs)| RunList::from(runs.as_str()));
     let lookup = use_memo((data.runs.clone(), list), |(runs, list)| {
         Lookup::new(runs, list)
     });
@@ -116,11 +116,11 @@ pub fn omb_compare_page() -> Html {
         Callback::from(move |()| {
             let ids = fetched.clone();
             fetch_into(details.clone(), async move {
-                let mut fetched = Vec::with_capacity(ids.len());
+                let mut loaded = Vec::with_capacity(ids.len());
                 for id in ids {
-                    fetched.push(fetch_omb_run(id).await?);
+                    loaded.push(fetch_omb_run(id).await?);
                 }
-                Ok(fetched)
+                Ok(loaded)
             });
         })
     };
@@ -241,8 +241,8 @@ impl MissingEndToEnd {
                 (not_in_file, NOT_IN_FILE_REASON),
             ]
             .into_iter()
-            .filter(|(names, _)| !names.is_empty())
-            .map(|(names, reason)| format!("No line for {}: {reason}", names.join(", ")))
+            .filter(|(run_names, _)| !run_names.is_empty())
+            .map(|(run_names, reason)| format!("No line for {}: {reason}", run_names.join(", ")))
             .collect(),
         )
     }
@@ -284,15 +284,7 @@ fn compare_view(
     reload: &Callback<()>,
     scroll_ref: &NodeRef,
 ) -> Html {
-    let lead = match view.runs.first() {
-        Some(baseline) if view.runs.len() > 1 => format!(
-            "{} OMB runs, each against the baseline {}.",
-            view.runs.len(),
-            run_name(baseline)
-        ),
-        _ => "Two or three OMB runs side by side, each against the first run, the baseline."
-            .to_owned(),
-    };
+    let lead = lead_text(view);
     if view.runs.len() < 2 {
         return html! {
             <>
@@ -389,6 +381,19 @@ fn compare_view(
                 { settings_view(view) }
             </section>
         </>
+    }
+}
+
+/// The count of the runs and the baseline, or what the page shows once it has two runs.
+fn lead_text(view: &CompareView) -> String {
+    match view.runs.first() {
+        Some(baseline) if view.runs.len() > 1 => format!(
+            "{} OMB runs, each against the baseline {}.",
+            view.runs.len(),
+            run_name(baseline)
+        ),
+        _ => "Two or three OMB runs side by side, each against the first run, the baseline."
+            .to_owned(),
     }
 }
 
@@ -620,7 +625,7 @@ fn chart_runs(view: &CompareView) -> Vec<ChartRun> {
 /// A run without end-to-end numbers has no line, and a note names it with the reason.
 fn end_to_end_chart(view: &CompareView, chart: Html) -> Html {
     match MissingEndToEnd::of(&view.runs) {
-        MissingEndToEnd::Every(note) => html! { <p class="data-status">{ note }</p> },
+        MissingEndToEnd::Every(message) => html! { <p class="data-status">{ message }</p> },
         MissingEndToEnd::Runs(notes) => html! {
             <>
                 { chart }
@@ -663,13 +668,13 @@ fn columns(view: &CompareView) -> Vec<Column> {
         .enumerate()
         .map(|(position, (run, color))| {
             let name = run_name(run);
-            let run = if position == 0 {
+            let heading = if position == 0 {
                 format!("{name} ({BASELINE})")
             } else {
                 name
             };
             Column {
-                run: run.into(),
+                run: heading.into(),
                 style: series_color(color).into(),
             }
         })
@@ -822,8 +827,8 @@ fn settings_view(view: &CompareView) -> Html {
         rows.iter().partition(|row| row.differs);
     let columns = columns(view);
     let colspan = (view.runs.len() + 1).to_string();
-    let part = |title: &'static str, rows: &[&SettingRow]| {
-        if rows.is_empty() {
+    let part = |title: &'static str, part_rows: &[&SettingRow]| {
+        if part_rows.is_empty() {
             return Html::default();
         }
         html! {
@@ -831,7 +836,7 @@ fn settings_view(view: &CompareView) -> Html {
                 <tr class="compare-part">
                     <th scope="colgroup" colspan={colspan.clone()}>{ title }</th>
                 </tr>
-                { for rows.iter().map(|row| setting_row(row, &columns)) }
+                { for part_rows.iter().map(|row| setting_row(row, &columns)) }
             </tbody>
         }
     };
@@ -901,7 +906,7 @@ mod tests {
         let view = view(&format!("{},{},{}", runs[0], runs[1], runs[2]));
 
         assert_eq!(view.ids(), runs);
-        assert!(view.missing.is_empty());
+        assert_eq!(view.missing, Vec::<String>::new());
         assert_eq!(view.dropped, 0);
     }
 
@@ -934,7 +939,7 @@ mod tests {
                 RunEntry::Invalid(simple.clone())
             ]
         );
-        assert!(view.runs.is_empty());
+        assert_eq!(view.runs, Vec::new());
         assert_eq!(view.missing, [hyphenated, simple]);
     }
 
@@ -985,7 +990,7 @@ mod tests {
         unmeasured.end_to_end_latency_ms = None;
         assert_eq!(unmeasured.workload.consumers_per_topic, 1);
 
-        let some = MissingEndToEnd::of(&[rc1.clone(), unmeasured.clone()]);
+        let some = MissingEndToEnd::of(&[rc1, unmeasured.clone()]);
         let every = MissingEndToEnd::of(&[unmeasured.clone(), OMB_NO_CONSUMERS.summary()]);
 
         assert_eq!(

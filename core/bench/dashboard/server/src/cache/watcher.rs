@@ -17,7 +17,7 @@
 
 use crate::error::IggyBenchDashboardServerError;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
@@ -37,7 +37,7 @@ impl CacheWatcher {
     /// Watches `results_dir` and calls `reload` on a blocking thread after its files change. The
     /// server starts one watcher per results directory, so a change reloads only the runs of
     /// that directory.
-    pub fn new<F>(reload: F, results_dir: PathBuf) -> Result<Self, IggyBenchDashboardServerError>
+    pub fn new<F>(reload: F, results_dir: &Path) -> Result<Self, IggyBenchDashboardServerError>
     where
         F: Fn() -> Result<(), IggyBenchDashboardServerError> + Send + Sync + 'static,
     {
@@ -50,7 +50,7 @@ impl CacheWatcher {
                 if matches!(
                     event.kind,
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                ) && let Err(TrySendError::Closed(())) = changes.try_send(())
+                ) && changes.try_send(()) == Err(TrySendError::Closed(()))
                 {
                     error!("The cache reload task has stopped, so the cache stays as it is");
                 }
@@ -60,14 +60,15 @@ impl CacheWatcher {
         .map_err(|e| IggyBenchDashboardServerError::InvalidPath(e.to_string()))?;
 
         watcher
-            .watch(&results_dir, RecursiveMode::Recursive)
+            .watch(results_dir, RecursiveMode::Recursive)
             .map_err(|e| IggyBenchDashboardServerError::InvalidPath(e.to_string()))?;
 
-        tokio::spawn(reload_on_change(
+        // The task ends when the watcher drops its sender, so nothing joins it.
+        drop(tokio::spawn(reload_on_change(
             Arc::new(reload),
             pending_changes,
             RELOAD_DELAY,
-        ));
+        )));
 
         Ok(Self { _watcher: watcher })
     }
@@ -81,7 +82,7 @@ where
     while pending_changes.recv().await.is_some() {
         sleep(delay).await;
         // The load below reads after every change so far. A change from here on refills the slot.
-        let _ = pending_changes.try_recv();
+        let _: Option<()> = pending_changes.try_recv().ok();
         info!("Reloading cache...");
 
         let reload = Arc::clone(&reload);
@@ -94,6 +95,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::cache::BenchmarkCache;

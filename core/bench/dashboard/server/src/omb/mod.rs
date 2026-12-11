@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! OpenMessaging Benchmark (OMB) runs from `--omb-results-dir`. They have their own cache, watcher
+//! `OpenMessaging` Benchmark (OMB) runs from `--omb-results-dir`. They have their own cache, watcher
 //! and endpoints, so they never mix with the iggy-bench runs.
 
+pub mod embed;
 mod loader;
 #[cfg(test)]
-pub(crate) mod test_fixtures;
+pub mod test_fixtures;
 
 use bench_dashboard_shared::omb::id::OmbRunId;
 use bench_dashboard_shared::omb::setup::omb_setup_download_name;
@@ -130,8 +131,7 @@ impl OmbRunFiles {
     pub fn result_file_name(&self) -> String {
         self.result
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|name| name.to_string_lossy().into_owned())
     }
 
     /// The name of the setup download, which the run page's download link names too.
@@ -163,7 +163,8 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, OmbFileError> {
     }
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
     // The limit holds even for a file that grows after the size check.
-    file.take(OMB_MAX_FILE_BYTES + 1)
+    let _: usize = file
+        .take(OMB_MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(read_error)?;
     if bytes.len() as u64 > OMB_MAX_FILE_BYTES {
@@ -181,7 +182,7 @@ fn open_without_links(path: &Path) -> io::Result<File> {
     let directory = path
         .parent()
         .filter(|directory| !directory.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -216,7 +217,9 @@ impl OmbRuns {
         let mut summaries = Vec::with_capacity(runs.len());
         let mut files = HashMap::with_capacity(runs.len());
         for (position, run) in runs.into_iter().enumerate() {
-            files.insert(run.summary.id, (position, run.files));
+            // The loader keeps one run of each id.
+            let _: Option<(usize, OmbRunFiles)> =
+                files.insert(run.summary.id, (position, run.files));
             summaries.push(run.summary);
         }
         Self {
@@ -342,6 +345,6 @@ mod tests {
         let list = cache.run_list();
 
         assert!(list.enabled);
-        assert!(list.runs.is_empty());
+        assert_eq!(list.runs, Vec::<OmbRunSummary>::new());
     }
 }

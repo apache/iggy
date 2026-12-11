@@ -24,19 +24,23 @@ use serde::{Deserialize, Serialize};
 use crate::omb::result::OmbResult;
 
 /// Every workload value that an OMB result records, so two runs with the same key ran the same
-/// workload as far as the files can tell. The driver is not part of the key: the driver name is
-/// the only label of a driver configuration, and comparing two configurations of one workload is
-/// a main use of the compare page. The file doesn't record the target rate, so two workloads that
-/// differ only in rate share a key unless their names differ.
+/// workload as far as the files can tell.
+///
+/// The driver is not part of the key: the driver name is the only label of a driver
+/// configuration, and comparing two configurations of one workload is a main use of the compare
+/// page. The file doesn't record the target rate, so two workloads that differ only in rate share
+/// a key unless their names differ.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OmbWorkloadKey {
     /// The `name` from the workload file, free text.
     pub name: String,
     /// In bytes. For a workload with a message size distribution, the weighted average.
     pub message_size: u64,
+    /// Topics that the workload creates.
     pub topics: u32,
     /// Partitions per topic.
     pub partitions: u32,
+    /// Producers that send to each topic.
     pub producers_per_topic: u32,
     /// Consumers per subscription of a topic.
     pub consumers_per_topic: u32,
@@ -47,11 +51,17 @@ pub struct OmbWorkloadKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OmbWorkloadField {
+    /// [`OmbWorkloadKey::name`], the free text name from the workload file.
     Name,
+    /// [`OmbWorkloadKey::message_size`], in bytes.
     MessageSize,
+    /// [`OmbWorkloadKey::topics`].
     Topics,
+    /// [`OmbWorkloadKey::partitions`], per topic.
     Partitions,
+    /// [`OmbWorkloadKey::producers_per_topic`].
     ProducersPerTopic,
+    /// [`OmbWorkloadKey::consumers_per_topic`], per subscription.
     ConsumersPerTopic,
 }
 
@@ -71,6 +81,7 @@ impl From<&OmbResult> for OmbWorkloadKey {
 impl OmbWorkloadKey {
     /// The fields where `other` differs from this key, in key order. The destructuring makes a new
     /// key field a compile error here, so it can't be left out of the comparison.
+    #[must_use]
     pub fn differences(&self, other: &Self) -> Vec<OmbWorkloadField> {
         let Self {
             name,
@@ -174,10 +185,10 @@ mod tests {
         let original = key(&RC1_DEFAULT.result());
         let changes: [FieldChange; 6] = [
             (OmbWorkloadField::Name, |changed| {
-                changed.name.push_str(" (rerun)")
+                changed.name.push_str(" (rerun)");
             }),
             (OmbWorkloadField::MessageSize, |changed| {
-                changed.message_size = 1024
+                changed.message_size = 1024;
             }),
             (OmbWorkloadField::Topics, |changed| changed.topics = 1),
             (OmbWorkloadField::Partitions, |changed| {
@@ -192,11 +203,11 @@ mod tests {
         ];
 
         for (field, change) in changes {
-            let mut changed = original.clone();
-            change(&mut changed);
+            let mut modified = original.clone();
+            change(&mut modified);
 
-            assert_eq!(original.differences(&changed), [field], "{field}");
-            assert_eq!(changed.differences(&original), [field], "{field}");
+            assert_eq!(original.differences(&modified), [field], "{field}");
+            assert_eq!(modified.differences(&original), [field], "{field}");
         }
     }
 

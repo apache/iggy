@@ -31,7 +31,8 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use iggy::prelude::{
     DEFAULT_POLL_MAX_BYTES, DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, IggyByteSize,
-    IggyDuration, IggyError, IggyExpiry, MaxTopicSize, PollOptions, TransportProtocol,
+    IggyDuration, IggyError, IggyExpiry, MAX_PAYLOAD_SIZE, MaxTopicSize, PollOptions,
+    TransportProtocol,
 };
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE};
 use iggy_binary_protocol::requests::messages::{
@@ -44,7 +45,10 @@ use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag, not a state"
+)]
 pub struct IggyBenchArgs {
     /// Benchmark kind
     #[command(subcommand)]
@@ -134,6 +138,19 @@ pub struct IggyBenchArgs {
     /// Topic option at creation, so it has no effect with `--reuse-streams`.
     #[arg(long)]
     pub messages_required_to_save: Option<NonZeroU32>,
+
+    /// Type of the newly created benchmark topics. A geo topic uploads each
+    /// send to the object store before it commits it, so the server needs
+    /// one. Topic option at creation, so it has no effect with
+    /// `--reuse-streams`.
+    #[arg(long, default_value_t = iggy::prelude::TopicType::Normal)]
+    pub topic_type: iggy::prelude::TopicType,
+
+    /// Create the benchmark topics with tiered storage, which moves sealed
+    /// segments to the object store. A geo topic cannot have it. Topic option
+    /// at creation, so it has no effect with `--reuse-streams`.
+    #[arg(long, default_value_t = false)]
+    pub tiered_storage: bool,
 }
 
 impl IggyBenchArgs {
@@ -162,6 +179,10 @@ impl IggyBenchArgs {
         u32::try_from(bytes).unwrap_or(u32::MAX)
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only three of the many `IggyError` variants get a message that names the flag"
+    )]
     fn poll_options_error(&self, error: &IggyError) -> String {
         let duration = |micros| IggyDuration::from(Duration::from_micros(micros));
         match error {
@@ -205,10 +226,6 @@ impl IggyBenchArgs {
         self.benchmark_kind.transport_command().transport()
     }
 
-    pub fn nodelay(&self) -> bool {
-        self.benchmark_kind.transport_command().nodelay()
-    }
-
     pub fn server_address(&self) -> &str {
         self.benchmark_kind
             .inner()
@@ -245,6 +262,15 @@ impl IggyBenchArgs {
                 .exit();
         }
 
+        if self.tiered_storage && self.topic_type == iggy::prelude::TopicType::Geo {
+            Self::command()
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "--tiered-storage cannot be used with --topic-type geo",
+                )
+                .exit();
+        }
+
         if (self.message_batches, self.total_data) == (None, None) {
             self.message_batches = Some(DEFAULT_MESSAGE_BATCHES);
         }
@@ -259,6 +285,15 @@ impl IggyBenchArgs {
                     )
                     .exit();
             }
+        }
+
+        if self.producers() > 0 && self.message_size.max() > MAX_PAYLOAD_SIZE {
+            Self::command()
+                .error(
+                    ErrorKind::ValueValidation,
+                    format!("--message-size must be at most {MAX_PAYLOAD_SIZE} bytes"),
+                )
+                .exit();
         }
 
         if self.high_level_api && !self.messages_per_batch.is_fixed() {
@@ -290,6 +325,10 @@ impl IggyBenchArgs {
     }
 
     // Used only for generation of unique directory name
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`IggyBenchArgs::validate` sets `message_batches` when `total_data` is unset"
+    )]
     pub fn data_volume_identifier(&self) -> String {
         self.total_data().map_or_else(
             || self.message_batches().unwrap().to_string(),
@@ -450,10 +489,6 @@ impl IggyBenchArgs {
         self.benchmark_kind.inner().message_expiry()
     }
 
-    pub fn read_amplification(&self) -> Option<f32> {
-        self.benchmark_kind.inner().read_amplification()
-    }
-
     pub const fn high_level_api(&self) -> bool {
         self.high_level_api
     }
@@ -468,6 +503,22 @@ impl IggyBenchArgs {
 
     pub const fn consumer_offset_durability(&self) -> iggy::prelude::Durability {
         self.consumer_offset_durability
+    }
+
+    /// The type the benchmark topics are created with, `None` for the
+    /// server's own default.
+    pub fn topic_type(&self) -> Option<iggy::prelude::TopicType> {
+        (self.topic_type != iggy::prelude::TopicType::Normal).then_some(self.topic_type)
+    }
+
+    /// Whether the benchmark topics are created with tiered storage, `None`
+    /// for the server's own default.
+    pub const fn tiered_storage(&self) -> Option<bool> {
+        if self.tiered_storage {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     pub const fn messages_required_to_save(&self) -> Option<NonZeroU32> {
@@ -652,6 +703,21 @@ mod tests {
             "--max-wait 11m must be at most 10m"
         );
         assert!(poll_error(&["--max-bytes", "1"]).starts_with("--max-bytes 1 "));
+    }
+
+    #[test]
+    fn given_topic_flags_when_parsed_should_set_only_the_options_they_name() {
+        let unset = parse(&[]);
+        assert_eq!(unset.topic_type(), None);
+        assert_eq!(unset.tiered_storage(), None);
+
+        let geo = parse(&["--topic-type", "geo"]);
+        assert_eq!(geo.topic_type(), Some(iggy::prelude::TopicType::Geo));
+        assert_eq!(geo.tiered_storage(), None);
+
+        let tiered = parse(&["--tiered-storage"]);
+        assert_eq!(tiered.topic_type(), None);
+        assert_eq!(tiered.tiered_storage(), Some(true));
     }
 
     #[test]

@@ -16,8 +16,9 @@
 // under the License.
 
 //! Checkpoint-shaped edge cases for metadata + client-table state transfer,
-//! metadata-plane commands only (`CreateStream`). The 3-node cases drive the
-//! raw VSR wire; the solo case at the bottom uses the regular TCP client.
+//! metadata-plane commands only (`CreateStream`, `UpdateStream`). The 3-node
+//! cases drive the raw VSR wire; the solo cases at the bottom use the regular
+//! TCP client.
 //!
 //! `metadata_state_transfer` pins the base case: one checkpoint, a live
 //! post-checkpoint tail, one restart. This file covers the shapes around it:
@@ -34,16 +35,17 @@
 //!   and serve as the local floor for another transfer round);
 //! - a SOLO replica restarting after its own checkpoint: no transfer in the
 //!   picture, so recovery has to fold the local snapshot back in as the floor
-//!   and replay the WAL suffix on top.
+//!   and replay the WAL suffix on top;
+//! - the first checkpoint after a SOLO restart: it writes only the changed
+//!   stream and still lists the segment files of the root that boot loaded.
 //!
 //! Checkpoint placement in the 3-node cases is config-driven: with
-//! `metadata.journal_slots = 256` and the built-in checkpoint margin (64), a
-//! checkpoint fires when the journal holds 192 committed ops, i.e. at op 192,
-//! 384, ... The register commits at op 1 and request K at op K + 1, so request
-//! 191 lands checkpoint one and request 383 lands checkpoint two. Requests
-//! here are sequential with one in flight, which keeps that arithmetic exact;
-//! the `forced checkpoint completed` markers below pin it rather than trust
-//! it.
+//! `metadata.journal_slots = 256` a checkpoint starts once half the journal,
+//! 128 ops, committed past the last one, i.e. at op 128, 256, ... The register
+//! commits at op 1 and request K at op K + 1, so request 127 lands checkpoint
+//! one and request 255 lands checkpoint two. Requests here are sequential with
+//! one in flight, which keeps that arithmetic exact; the `forced checkpoint
+//! completed` markers below pin it rather than trust it.
 
 use super::client_table_restart::{
     commit_request, create_stream_payload, register, resume_request, tcp_addr, tcp_addrs,
@@ -54,9 +56,8 @@ use integration::iggy_harness;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
-/// With `journal_slots = 256` and the margin floor (64), a checkpoint fires
-/// every 192 committed ops.
-const CHECKPOINT_EVERY: u64 = 192;
+/// With `journal_slots = 256` a checkpoint starts every 128 committed ops.
+const CHECKPOINT_EVERY: u64 = 128;
 
 /// Requests that land the commit log exactly on the first checkpoint:
 /// register = op 1, request K = op K + 1.
@@ -69,6 +70,8 @@ const MARKER_BUDGET: Duration = Duration::from_secs(30);
 const MARKER_POLL: Duration = Duration::from_millis(200);
 
 const INSTALL_MARKER: &str = "metadata state transfer installed";
+
+const CHECKPOINT_MARKER: &str = "forced checkpoint completed";
 
 /// Poll until `node`'s stdout contains `marker` `at_least` times.
 async fn await_marker(
@@ -96,16 +99,15 @@ async fn await_marker(
 /// primary needs its snapshot on disk to offer a transfer, and the restarted
 /// node's own drained journal is the precondition the test is about.
 ///
-/// Generations are counted per node, not matched by op: the trigger fires on
-/// journal occupancy but each node snapshots at its own applied watermark,
-/// so a backup checkpoints one op behind the primary (191 vs 192 for the
-/// first generation here).
+/// Generations are counted per node, not matched by op: each node starts its
+/// checkpoint at its own commit point, so a node that learns of commits in a
+/// batch checkpoints at a later op.
 async fn await_checkpoint_on_all_nodes(harness: &TestHarness, generation: usize) {
     for node in 0..3 {
         await_marker(
             harness,
             node,
-            "forced checkpoint completed",
+            CHECKPOINT_MARKER,
             generation,
             "checkpoint wait",
         )
@@ -117,9 +119,9 @@ async fn await_checkpoint_on_all_nodes(harness: &TestHarness, generation: usize)
 // a checkpoint, so the transfer descriptor's `commit_op == snapshot_seq` and
 // the post-install tail repair has nothing to fetch (`commit_min ==
 // commit_max` skips it). The below-floor retry then proves the reply ring
-// rode the transferred table: request 191's reply was minted at op 192, and
+// rode the transferred table: request 127's reply was minted at op 128, and
 // replay starts at `snapshot_seq + 1`, so no node re-executes it. The
-// checkpoint drain keeps op 192's entry as the commit-point header a
+// checkpoint drain keeps op 128's entry as the commit-point header a
 // `DoViewChange` needs, but never replays it.
 #[iggy_harness(cluster_nodes = 3, server(metadata.journal_slots = "256"))]
 async fn given_drained_journal_when_node_restarts_should_install_snapshot_only(
@@ -281,11 +283,9 @@ async fn given_installed_snapshot_when_node_restarts_again_should_transfer_again
     .await;
 }
 
-/// The prepare WAL has `SLOT_COUNT = 1024` slots and the coordinator checkpoints at
-/// `<= CHECKPOINT_MARGIN` (64) remaining, so after ~960 uncheckpointed ops. 1024
-/// stream creates clears that with room for a WAL suffix above the checkpoint, and
-/// stays under `MAX_STREAMS`.
-const STREAMS: u32 = 1024;
+/// With `journal_slots = 256` the checkpoint starts at op 128 and the next one only
+/// at op 256, so 200 stream creates drain a prefix and leave a WAL suffix above it.
+const STREAMS: u32 = 200;
 
 const RECOVER_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -334,8 +334,8 @@ async fn wait_for_stream(harness: &TestHarness, stream: &str) -> IggyClient {
 // it in the superblock, and DRAINS the snapshotted prefix from the WAL. A restart
 // after that must fold the snapshot back in as the recovery floor and replay only the
 // committed suffix on top, rather than rely on a full WAL replay, which no longer
-// holds the drained ops. This drives a real checkpoint by pushing the metadata WAL
-// past `CHECKPOINT_MARGIN`, restarts the process, and asserts that a stream from the
+// holds the drained ops. This drives a real checkpoint by filling half the metadata
+// WAL, restarts the process, and asserts that a stream from the
 // drained prefix, recoverable only from the snapshot, and one from the WAL suffix
 // both survive.
 //
@@ -343,7 +343,10 @@ async fn wait_for_stream(harness: &TestHarness, stream: &str) -> IggyClient {
 // bulk creation is fast and the WAL is fully committed with no uncommitted suffix to
 // reconcile, exercising checkpoint and snapshot-fold recovery in isolation without an
 // election in the mix.
-#[iggy_harness(cluster_nodes = 1, server(sharding.cpu_allocation = "0..1"))]
+#[iggy_harness(
+    cluster_nodes = 1,
+    server(sharding.cpu_allocation = "0..1", metadata.journal_slots = "256")
+)]
 async fn given_checkpointed_metadata_when_solo_replica_restarts_should_recover_from_snapshot_and_wal(
     harness: &mut TestHarness,
 ) {
@@ -356,20 +359,10 @@ async fn given_checkpointed_metadata_when_solo_replica_restarts_should_recover_f
     }
     drop(client);
 
-    // Crossing CHECKPOINT_MARGIN must have driven the coordinator to persist a snapshot
-    // and drain the WAL prefix behind it.
-    let snapshot_path = harness
-        .node(0)
-        .data_path()
-        .join("metadata")
-        .join("snapshot.bin");
-    let snapshot_len = std::fs::metadata(&snapshot_path).map(|m| m.len()).ok();
-    assert!(
-        snapshot_len.is_some_and(|len| len > 0),
-        "{STREAMS} committed metadata ops must cross CHECKPOINT_MARGIN and persist a \
-         non-empty snapshot at {}, got {snapshot_len:?}",
-        snapshot_path.display()
-    );
+    // Filling half the WAL must have driven the coordinator to persist a snapshot and
+    // drain the WAL prefix behind it. The snapshot file is on disk before the drain,
+    // and a restart before it replays the whole WAL.
+    await_marker(harness, 0, CHECKPOINT_MARKER, 1, "solo checkpoint").await;
 
     // Restart the solo node: recovery loads the snapshot, holding the drained prefix,
     // and replays the committed WAL suffix on top.
@@ -391,4 +384,130 @@ async fn given_checkpointed_metadata_when_solo_replica_restarts_should_recover_f
             "stream {name} must survive the checkpointed restart"
         );
     }
+}
+
+/// Streams created ahead of the first checkpoint. Their creates take fewer
+/// than [`CHECKPOINT_EVERY`] ops, so its capture holds each of them.
+const CARRIED_STREAMS: u32 = 64;
+
+/// Streams that take a write after the creates.
+const RENAMED_STREAMS: u64 = 1;
+
+// The first checkpoint after a restart writes only the streams that changed
+// since the root that boot loaded, and it still lists the files of that root.
+// Boot carries the list of the root into the checkpoint reference. A boot
+// that drops it leaves a reference that lists no file, and the next checkpoint
+// writes every stream again.
+//
+// Solo, so that no state transfer replaces the list. After the creates, one
+// stream takes every write, so no checkpoint after the first one has another
+// stream to write.
+#[iggy_harness(
+    cluster_nodes = 1,
+    server(sharding.cpu_allocation = "0..1", metadata.journal_slots = "256")
+)]
+async fn given_a_checkpointed_catalog_when_one_stream_changes_after_a_restart_should_checkpoint_only_that_stream(
+    harness: &mut TestHarness,
+) {
+    let client = connect(harness).await;
+    let mut first = None;
+    for index in 0..CARRIED_STREAMS {
+        let stream = client
+            .create_stream(&stream_name(index), &StreamCreateOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("create stream {index}: {e}"));
+        first.get_or_insert(stream.id);
+    }
+    let changed = Identifier::numeric(first.expect("at least one stream")).unwrap();
+    let before = rename_until_checkpoint(harness, &client, &changed, 0).await;
+    drop(client);
+
+    harness.node_mut(0).stop().expect("stop the solo node");
+    harness.node_mut(0).start().expect("restart the solo node");
+    let client = wait_for_stream(harness, &stream_name(CARRIED_STREAMS - 1)).await;
+    let after = rename_until_checkpoint(harness, &client, &changed, before.checkpoint_op).await;
+
+    assert_eq!(
+        after.changed_streams, RENAMED_STREAMS,
+        "the first checkpoint after the restart wrote {} streams, and the first checkpoint \
+         {}: the boot dropped the list of its root",
+        after.changed_streams, before.changed_streams
+    );
+    // No merge can shorten this list: a merge result lives in memory and only
+    // waits for the checkpoints of the process that ran the merge.
+    assert!(
+        after.listed_segments > before.listed_segments,
+        "the first checkpoint after the restart lists {} segment files, and the root that \
+         boot loaded {}: the checkpoint dropped the files of that root",
+        after.listed_segments,
+        before.listed_segments
+    );
+}
+
+/// The fields of one `forced checkpoint completed` line.
+#[derive(Clone, Copy, Debug)]
+struct LoggedCheckpoint {
+    checkpoint_op: u64,
+    changed_streams: u64,
+    listed_segments: u64,
+}
+
+/// Rename `stream` until the solo node logs a checkpoint above `floor_op`,
+/// and return that checkpoint. Its op picks the line, since a verbose log
+/// spans restarts.
+async fn rename_until_checkpoint(
+    harness: &TestHarness,
+    client: &IggyClient,
+    stream: &Identifier,
+    floor_op: u64,
+) -> LoggedCheckpoint {
+    let deadline = Instant::now() + MARKER_BUDGET;
+    let mut renames = 0u64;
+    loop {
+        if let Some(checkpoint) = logged_checkpoints(harness)
+            .into_iter()
+            .find(|checkpoint| checkpoint.checkpoint_op > floor_op)
+        {
+            return checkpoint;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no checkpoint above op {floor_op} within {MARKER_BUDGET:?} and {renames} renames"
+        );
+        renames += 1;
+        client
+            .update_stream(
+                stream,
+                &StreamUpdateOptions {
+                    name: Some(format!("ckpt-renamed-{floor_op}-{renames}")),
+                    ..StreamUpdateOptions::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("rename {renames}: {e}"));
+    }
+}
+
+/// Each checkpoint that the solo node logged, oldest first.
+fn logged_checkpoints(harness: &TestHarness) -> Vec<LoggedCheckpoint> {
+    harness
+        .node(0)
+        .stdout_plain()
+        .lines()
+        .filter(|line| line.contains(CHECKPOINT_MARKER))
+        .map(|line| LoggedCheckpoint {
+            checkpoint_op: log_field(line, "checkpoint_op"),
+            changed_streams: log_field(line, "changed_streams"),
+            listed_segments: log_field(line, "listed_segments"),
+        })
+        .collect()
+}
+
+/// The number that `line` logs for `field`.
+fn log_field(line: &str, field: &str) -> u64 {
+    line.split(&format!(" {field}="))
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_else(|| panic!("{line:?} logs no number for {field}"))
 }

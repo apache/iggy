@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::args::common::ListMode;
+use crate::args::common::{ListMode, NamedPageArgs};
 use clap::{Args, Subcommand};
 use iggy::prelude::Identifier;
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ConsumerGroupAction {
+pub enum ConsumerGroupAction {
     /// Create consumer group with given name for given stream ID and topic ID.
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -77,12 +77,13 @@ pub(crate) enum ConsumerGroupAction {
     ///  iggy consumer-group list stream 2 --list-mode table
     ///  iggy consumer-group list 3 topic -l table
     ///  iggy consumer-group list production sensor -l table
+    ///  iggy consumer-group list production sensor --desc --limit 20
     #[clap(verbatim_doc_comment, visible_alias = "l")]
     List(ConsumerGroupListArgs),
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupCreateArgs {
+pub struct ConsumerGroupCreateArgs {
     /// Stream ID to create consumer group
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -98,7 +99,11 @@ pub(crate) struct ConsumerGroupCreateArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupDeleteArgs {
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap shows the field names as the value names in the help text"
+)]
+pub struct ConsumerGroupDeleteArgs {
     /// Stream ID to delete consumer group
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -117,7 +122,11 @@ pub(crate) struct ConsumerGroupDeleteArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupGetArgs {
+#[expect(
+    clippy::struct_field_names,
+    reason = "clap shows the field names as the value names in the help text"
+)]
+pub struct ConsumerGroupGetArgs {
     /// Stream ID to get consumer group
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -136,7 +145,7 @@ pub(crate) struct ConsumerGroupGetArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ConsumerGroupListArgs {
+pub struct ConsumerGroupListArgs {
     /// Stream ID to list consumer groups
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -150,4 +159,6 @@ pub(crate) struct ConsumerGroupListArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
+    #[command(flatten)]
+    pub(crate) page: NamedPageArgs,
 }

@@ -219,6 +219,14 @@ impl PartitionIoQuiescence {
         self.active.get()
     }
 
+    /// No job, no local work, and no retirement or interruption under way.
+    pub(crate) const fn is_idle(&self) -> bool {
+        self.active.get().is_none()
+            && self.local_work.get() == 0
+            && !self.retiring.get()
+            && !self.interrupted.get()
+    }
+
     pub(crate) fn set(&self, active: Option<PartitionIoIdentity>) {
         self.active.set(active);
         if active.is_none() {
@@ -341,6 +349,8 @@ pub struct PartitionIoPlan {
 #[derive(Debug)]
 pub struct PreparedPrimaryTransfer {
     pub created_revision: u64,
+    /// The epoch of the voter set the grant was computed for.
+    pub configuration_epoch: u64,
     pub expected_view: u32,
     pub target: u8,
     pub expires_at: Instant,

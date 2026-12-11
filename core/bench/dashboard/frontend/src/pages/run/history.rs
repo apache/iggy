@@ -19,15 +19,16 @@
 //! medians are the same ones that the headline number changes compare.
 
 use bench_dashboard_shared::delta::{Metric, ValueRange};
+use bench_dashboard_shared::history::HistoryLine;
+use bench_dashboard_shared::labels::{metric_name, metric_value_text, version_tag};
 use bench_dashboard_shared::summary::BenchmarkSummary;
 use bench_report::group_metrics_kind::GroupMetricsKind;
 use uuid::Uuid;
 use yew::prelude::*;
 use yew_router::prelude::Link;
 
-use super::change::{HistoryLine, metric_name, metric_value_text};
 use super::chart::VersionChart;
-use crate::components::run_labels::{DayLabel, version_tag, version_tag_view};
+use crate::components::run_labels::{DayLabel, version_tag_view};
 use crate::pages::compare::{CompareLink, oldest_first};
 use crate::router::AppRoute;
 
@@ -37,7 +38,7 @@ const RATE_LIMITED_CHARTS: [Metric; 2] = [Metric::Throughput, Metric::P99];
 const UNCAPPED_CHARTS: [Metric; 1] = [Metric::Throughput];
 const LATENCY_COLUMNS: [Metric; 3] = [Metric::P50, Metric::P99, Metric::P999];
 const ONLY_RUN_NOTE: &str = "This is the only run of this workload on this machine and topology.";
-pub(crate) const NO_VALUE: &str = "-";
+pub const NO_VALUE: &str = "-";
 pub(super) const CURRENT_LABEL: &str = "This run";
 pub(super) const VERSION_HEADER: &str = "Version";
 const COMMIT_HEADER: &str = "Commit";
@@ -123,7 +124,7 @@ impl History {
     }
 
     /// A line with one run has nothing to compare.
-    pub fn is_single_run(&self) -> bool {
+    pub const fn is_single_run(&self) -> bool {
         self.rows.len() == 1
     }
 }

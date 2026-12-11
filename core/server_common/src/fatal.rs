@@ -49,6 +49,7 @@ pub enum FatalReason {
 }
 
 impl FatalReason {
+    /// The process exit status for this reason: its discriminant.
     #[must_use]
     pub const fn exit_status(self) -> u8 {
         self as u8
@@ -84,9 +85,9 @@ pub fn fatal(reason: FatalReason, message: &str) -> ! {
 /// [`fatal`] for the owner of the log appenders. `flush_logs` runs after the
 /// log event and before the exit, so the event reaches the log files too.
 pub fn fatal_with_log_flush(reason: FatalReason, message: &str, flush_logs: impl FnOnce()) -> ! {
-    let exhaustion = first_descriptor_exhaustion()
-        .map(|at| format!("; a storage open first found no free file descriptor at {at} UTC"))
-        .unwrap_or_default();
+    let exhaustion = first_descriptor_exhaustion().map_or_default(|at| {
+        format!("; a storage open first found no free file descriptor at {at} UTC")
+    });
     tracing::error!(
         target: FATAL_LOG_TARGET,
         reason = ?reason,
@@ -94,11 +95,13 @@ pub fn fatal_with_log_flush(reason: FatalReason, message: &str, flush_logs: impl
         "{message}{exhaustion}"
     );
     flush_logs();
-    let _ = writeln!(
+    // A broken stderr has no better place to report to, and the exit goes on.
+    let _: Option<()> = writeln!(
         std::io::stderr().lock(),
         "iggy fatal: reason={reason:?} exit_status={}: {message}{exhaustion}",
         reason.exit_status()
-    );
+    )
+    .ok();
     std::process::exit(i32::from(reason.exit_status()));
 }
 
@@ -185,6 +188,12 @@ fn open_file_limits() -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

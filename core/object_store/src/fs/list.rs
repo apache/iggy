@@ -44,6 +44,7 @@ pub(super) struct Walk {
     after: Option<String>,
     page_len: usize,
     now: SystemTime,
+    removes_scratch: bool,
 }
 
 /// The directories that the last page read, for the page that resumes it.
@@ -79,7 +80,7 @@ enum Child {
 }
 
 impl Walk {
-    pub(super) fn new(root: &Path, request: &ListRequest<'_>) -> Self {
+    pub(super) fn new(root: &Path, request: &ListRequest<'_>, removes_scratch: bool) -> Self {
         // A continuation from another listing can sort before the prefix, and
         // the walk must still start inside it.
         let after = request
@@ -91,6 +92,7 @@ impl Walk {
             after: after.map(str::to_owned),
             page_len: request.page_len(),
             now: SystemTime::now(),
+            removes_scratch,
         }
     }
 
@@ -240,7 +242,7 @@ impl Walk {
                 continue;
             };
             if name.starts_with('.') {
-                if is_scratch(&name) {
+                if self.removes_scratch && is_scratch(&name) {
                     self.remove_if_stale(&entry);
                 }
                 continue;
@@ -271,7 +273,9 @@ impl Walk {
                 })
         });
         if stale {
-            let _ = fs::remove_file(entry.path());
+            // A scratch file is never listed, so one left behind is only
+            // wasted space until the next listing tries again.
+            let _: Option<()> = fs::remove_file(entry.path()).ok();
         }
     }
 
@@ -288,7 +292,8 @@ impl Walk {
             .metadata()
             .map_err(|error| io_error(key, "reading", &error))?;
         let mut start = Vec::with_capacity(MAX_HEADER_LEN);
-        file.by_ref()
+        let _: usize = file
+            .by_ref()
             .take(MAX_HEADER_LEN as u64)
             .read_to_end(&mut start)
             .map_err(|error| io_error(key, "reading", &error))?;

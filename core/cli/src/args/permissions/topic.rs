@@ -23,7 +23,7 @@ use super::constants::{
     READ_TOPIC_LONG, READ_TOPIC_SHORT, SEND_MESSAGES_LONG, SEND_MESSAGES_SHORT,
 };
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum TopicPermission {
     ManageTopic,
     ReadTopic,
@@ -31,18 +31,18 @@ enum TopicPermission {
     SendMessages,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TopicPermissionError(String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicPermissionError(String);
 
 impl FromStr for TopicPermission {
     type Err = TopicPermissionError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            MANAGE_TOPIC_SHORT | MANAGE_TOPIC_LONG => Ok(TopicPermission::ManageTopic),
-            READ_TOPIC_SHORT | READ_TOPIC_LONG => Ok(TopicPermission::ReadTopic),
-            POLL_MESSAGES_SHORT | POLL_MESSAGES_LONG => Ok(TopicPermission::PollMessages),
-            SEND_MESSAGES_SHORT | SEND_MESSAGES_LONG => Ok(TopicPermission::SendMessages),
+            MANAGE_TOPIC_SHORT | MANAGE_TOPIC_LONG => Ok(Self::ManageTopic),
+            READ_TOPIC_SHORT | READ_TOPIC_LONG => Ok(Self::ReadTopic),
+            POLL_MESSAGES_SHORT | POLL_MESSAGES_LONG => Ok(Self::PollMessages),
+            SEND_MESSAGES_SHORT | SEND_MESSAGES_LONG => Ok(Self::SendMessages),
             "" => Err(TopicPermissionError("[empty]".to_owned())),
             _ => Err(TopicPermissionError(s.to_owned())),
         }
@@ -50,7 +50,7 @@ impl FromStr for TopicPermission {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TopicPermissionsArg {
+pub struct TopicPermissionsArg {
     pub(crate) topic_id: usize,
     pub(crate) permissions: TopicPermissions,
 }
@@ -75,7 +75,7 @@ impl TopicPermissionsArg {
         result
     }
 
-    fn set_permission(&mut self, permission: TopicPermission) {
+    const fn set_permission(&mut self, permission: TopicPermission) {
         match permission {
             TopicPermission::ManageTopic => self.permissions.manage_topic = true,
             TopicPermission::ReadTopic => self.permissions.read_topic = true,
@@ -92,7 +92,7 @@ impl FromStr for TopicPermissionsArg {
         let mut parts = s.split(':');
         let topic_id = parts
             .next()
-            .ok_or("Missing topic ID".to_string())
+            .ok_or_else(|| "Missing topic ID".to_string())
             .and_then(|id| {
                 id.parse()
                     .map_err(|error| format!("Invalid topic ID - {error}"))
@@ -102,13 +102,14 @@ impl FromStr for TopicPermissionsArg {
             Some(permissions_str) => {
                 let (values, errors): (Vec<_>, Vec<_>) = permissions_str
                     .split(',')
-                    .map(|s| s.parse::<TopicPermission>())
+                    .map(str::parse::<TopicPermission>)
                     .partition(Result::is_ok);
 
                 if !errors.is_empty() {
                     let errors = errors
                         .into_iter()
-                        .map(|e| format!("\"{}\"", e.err().unwrap().0))
+                        .filter_map(Result::err)
+                        .map(|e| format!("\"{}\"", e.0))
                         .collect::<Vec<String>>();
 
                     return Err(format!(
@@ -122,16 +123,20 @@ impl FromStr for TopicPermissionsArg {
                     ));
                 }
 
-                values.into_iter().map(|p| p.unwrap()).collect()
+                values.into_iter().flatten().collect()
             }
             None => vec![],
         };
 
-        Ok(TopicPermissionsArg::new(topic_id, permissions))
+        Ok(Self::new(topic_id, permissions))
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use super::*;
 

@@ -33,6 +33,7 @@ import { SYNC_GROUP } from '../wire/consumer-group/sync-group.command.js';
 import { UPDATE_USER } from '../wire/user/update-user.command.js';
 import { UPDATE_TOPIC } from '../wire/topic/update-topic.command.js';
 import { UPDATE_STREAM } from '../wire/stream/update-stream.command.js';
+import { getStreams } from '../wire/stream/get-streams.command.js';
 import { OptionsScope } from '../wire/system/describe-options.command.js';
 import { MetadataChangeStart, getMetadataChanges } from '../wire/system/get-metadata-changes.command.js';
 import { CHANGE_PASSWORD } from '../wire/user/change-password.command.js';
@@ -71,7 +72,9 @@ import {
 import { Operation, operationForCode } from '../wire/vsr/operation.js';
 import { VsrEvictionError } from '../wire/vsr/reply.js';
 import { IggyConnection, type LinkAttempt } from './client.connection.js';
-import { FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED } from './client.operation.js';
+import {
+  FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+} from './client.operation.js';
 import {
   CommandResponseStream, FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError
@@ -97,6 +100,7 @@ const UNAUTHENTICATED = 40;
 const UNAUTHORIZED = 41;
 const WAIT_LIMIT_MS = 2_000;
 const PARTITION_NOT_FOUND = 3007;
+const SHADOW_STREAM_READ_ONLY = 1021;
 /** How long a test server holds a logout reply while the client goes on. */
 const LOGOUT_DELAY_MS = 50;
 /** The error of a request whose link the server closed. */
@@ -1542,38 +1546,41 @@ describe('VSR client socket', () => {
     }
   });
 
-  it('replays the identical frame on a transient response', async () => {
-    let attempts = 0;
-    const server = await startVsrServer((frame, socket) => {
-      const operation = frame.readUInt8(REQUEST_OFFSET.operation);
-      if (operation !== Operation.NonReplicated ||
-          frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetStats)
-        return singleNodeHandler(server.port)(frame, socket);
-      attempts += 1;
-      socket.write(
-        attempts === 1
-          ? replyFrame(frame, operation, Buffer.alloc(0), 57)
-          : replyFrame(frame, operation, Buffer.from('done'))
-      );
+  for (const code of [COMMAND_CODE.GetStats, COMMAND_CODE.GetUsers, COMMAND_CODE.GetStreams,
+    COMMAND_CODE.GetTopics, COMMAND_CODE.GetPartitions, COMMAND_CODE.GetGroups]) {
+    it(`replays the identical frame of read ${code} on a transient response`, async () => {
+      let attempts = 0;
+      const server = await startVsrServer((frame, socket) => {
+        const operation = frame.readUInt8(REQUEST_OFFSET.operation);
+        if (operation !== Operation.NonReplicated ||
+            frame.readUInt32LE(REQUEST_OFFSET.reserved) !== code)
+          return singleNodeHandler(server.port)(frame, socket);
+        attempts += 1;
+        socket.write(
+          attempts === 1
+            ? replyFrame(frame, operation, Buffer.alloc(0), 57)
+            : replyFrame(frame, operation, Buffer.from('done'))
+        );
+      });
+      const client = new CommandResponseStream(vsrConfig(server.port));
+      try {
+        const response = await client.sendCommand(
+          code,
+          Buffer.from('retry-me')
+        );
+        assert.equal(attempts, 2);
+        assert.deepEqual(response.data, Buffer.from('done'));
+        const sent = server.frames.filter(
+          (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === code
+        );
+        assert.equal(sent.length, 2);
+        assert.deepEqual(sent[0], sent[1]);
+      } finally {
+        client.destroy();
+        await server.close();
+      }
     });
-    const client = new CommandResponseStream(vsrConfig(server.port));
-    try {
-      const response = await client.sendCommand(
-        COMMAND_CODE.GetStats,
-        Buffer.from('retry-me')
-      );
-      assert.equal(attempts, 2);
-      assert.deepEqual(response.data, Buffer.from('done'));
-      const sent = server.frames.filter(
-        (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetStats
-      );
-      assert.equal(sent.length, 2);
-      assert.deepEqual(sent[0], sent[1]);
-    } finally {
-      client.destroy();
-      await server.close();
-    }
-  });
+  }
 
   it('resends a metadata changes read after an uncommitted response', async () => {
     // A behind answer before op 1: status 1, phase 0, no log id, zero ops, no cursor.
@@ -2696,6 +2703,26 @@ describe('VSR client socket', () => {
     }
   });
 
+  it('sends a batch once that the server refuses as a write to a shadow stream', async () => {
+    const cluster = await startPollCluster((frame, socket) => {
+      if (frame.readUInt8(REQUEST_OFFSET.operation) !== Operation.SendMessages)
+        return false;
+      socket.write(replyFrame(frame, Operation.SendMessages, Buffer.alloc(0), SHADOW_STREAM_READ_ONLY));
+      return true;
+    });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await assert.rejects(
+        () => cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend,
+          { deadline: Date.now() + WAIT_LIMIT_MS }),
+        (error: unknown) => error instanceof ResponseError && error.fromServer &&
+          error.commandCode === COMMAND_CODE.SendMessages && error.errorCode === SHADOW_STREAM_READ_ONLY);
+      assert.equal(framesOf(cluster.primary, Operation.SendMessages).length, 1, 'the batch went out again');
+    } finally {
+      await cluster.close();
+    }
+  });
+
   it('keeps a lifecycle restart ahead of later mutations in its lane', async () => {
     let refuse!: () => void;
     let received!: () => void;
@@ -3370,6 +3397,54 @@ describe('native mutation recovery', () => {
       await send;
       assert.equal(framesOf(server, Operation.SendMessages).length, 1);
     } finally { client.destroy(); await server.close(); }
+  });
+
+  /** A node whose stream list has `pages` empty pages. It runs `onPage` before it answers each one. */
+  const startStreamListServer = async (pages: number, onPage = () => {}): Promise<VsrTestServer> => {
+    const server = await startVsrServer((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetStreams) {
+        singleNodeHandler(server.port)(frame, socket);
+        return;
+      }
+      onPage();
+      const page = countCommand(server, COMMAND_CODE.GetStreams);
+      // `[next_len:u8][next][count:u32 = 0]`, with a one-byte next on each page but the last.
+      socket.write(replyFrame(frame, Operation.NonReplicated,
+        page < pages ? Buffer.from([1, page, 0, 0, 0, 0]) : Buffer.alloc(5)));
+    });
+    return server;
+  };
+
+  it('ends a whole list walk with 40 when the caller signs in as another user between its pages', async () => {
+    const server = await startStreamListServer(2);
+    const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
+    try {
+      await client.sendCommand(LOGIN.code, LOGIN.serialize({ username: 'first', password: 'secret' }));
+      const sendCommand = client.sendCommand.bind(client);
+      let pages = 0;
+      client.sendCommand = async (code, payload, options) => {
+        if (code === COMMAND_CODE.GetStreams && ++pages === 2)
+          await sendCommand(LOGIN.code, LOGIN.serialize({ username: 'other', password: 'secret' }));
+        return sendCommand(code, payload, options);
+      };
+      await assert.rejects(getStreams(async () => client)(), (error: unknown) => error instanceof ResponseError &&
+        error.errorCode === UNAUTHENTICATED && error.commandCode === COMMAND_CODE.GetStreams);
+      assert.equal(readWireName(registerCredentialsBody(framesOf(server, Operation.Register).at(-1)!), 0).value, 'other');
+      assert.equal(countCommand(server, COMMAND_CODE.GetStreams), 1);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('ends a whole list walk with 58 at the deadline it started with and sends no later page', async (context) => {
+    // Each page takes 0.6 of the deadline, so the third page would start after it.
+    const server = await startStreamListServer(3, () => context.mock.timers.tick(0.6 * OPERATION_TIMEOUT_MS));
+    const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
+    try {
+      await client.authenticate(vsrConfig(server.port).credentials);
+      context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      await assert.rejects(getStreams(async () => client)(), (error: unknown) => error instanceof ResponseError &&
+        error.errorCode === TRANSIENT_NOT_ACCEPTED && error.commandCode === COMMAND_CODE.GetStreams);
+      assert.equal(countCommand(server, COMMAND_CODE.GetStreams), 2);
+    } finally { context.mock.timers.reset(); client.destroy(); await server.close(); }
   });
 
   it('ends a call that waits for its first sign-in with 58 at its deadline', async () => {
@@ -7723,4 +7798,208 @@ describe('deferred requests', () => {
         await cluster.close();
       }
     });
+});
+
+describe('connection info', () => {
+  it('reports the configured endpoint, then the metadata primary that the roster names', async () => {
+    const roster = (frame: Buffer, socket: Socket): boolean => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      socket.write(replyFrame(frame, Operation.NonReplicated, twoNodeMetadataBody(follower.port, leader.port)));
+      return true;
+    };
+    const leader = await startVsrServer((frame, socket) => {
+      if (!roster(frame, socket)) singleNodeHandler(leader.port)(frame, socket);
+    });
+    const follower = await startVsrServer((frame, socket) => {
+      if (!roster(frame, socket)) singleNodeHandler(follower.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(follower.port), heartbeatInterval: 0 });
+    try {
+      assert.deepEqual(client.connectionInfo(), { protocol: 'tcp', serverAddress: `127.0.0.1:${follower.port}` });
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      assert.deepEqual(client.connectionInfo(), { protocol: 'tcp', serverAddress: `127.0.0.1:${leader.port}` });
+    } finally {
+      client.destroy();
+      await Promise.all([leader.close(), follower.close()]);
+    }
+  });
+
+  it('writes an IPv6 host in brackets', () => {
+    const client = new CommandResponseStream({ ...vsrConfig(8090), options: { host: '::1', port: 8090 } });
+    assert.equal(client.connectionInfo().serverAddress, '[::1]:8090');
+    client.destroy();
+  });
+});
+
+describe('disconnect and connect', () => {
+  it('fails a parked committing poll as uncertain, and keeps its partition blocked after a new sign-in', async () => {
+    let polls = 0;
+    const cluster = await startPollCluster((frame) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.PollMessages) return false;
+      polls += 1;
+      // The first poll parks and gets no reply.
+      return polls === 1;
+    });
+    try {
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      const parked = cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
+      await waitUntil(() => polls === 1);
+      cluster.client.disconnect();
+      let operationId!: bigint;
+      await assert.rejects(parked, (error: unknown) => {
+        assert.ok(error instanceof FetchProgressUncertainError, String(error));
+        operationId = error.operationId!;
+        return true;
+      });
+      assert.equal(cluster.client.isAuthenticated, false);
+
+      await cluster.client.connect();
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      await assert.rejects(cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload()), (error: unknown) =>
+        error instanceof LaneBlockedError && error.errorCode === PARTITION_LANE_BLOCKED &&
+        error.operationId === operationId);
+      cluster.client.abandonOperation(operationId);
+      await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
+      assert.equal(polls, 2);
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  const isSignedOut = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED;
+
+  for (const automatic of [false, true]) {
+    for (const phase of ['is still queued', 'dials', 'waits for its reply', 'reads its roster'] as const) {
+      it(`ends ${automatic ? 'an automatic' : 'an explicit'} sign-in that ${phase}`, async (context) => {
+        const server = await startVsrServer((frame, socket) => {
+          const first = frame[REQUEST_OFFSET.operation] === Operation.Register && framesOf(server, Operation.Register).length === 1;
+          const firstRoster = frame[REQUEST_OFFSET.operation] === Operation.NonReplicated &&
+            frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata &&
+            countCommand(server, COMMAND_CODE.GetClusterMetadata) === 1;
+          if (phase === 'reads its roster' && firstRoster) return;
+          if (!first || phase !== 'waits for its reply') singleNodeHandler(server.port)(frame, socket);
+        });
+        const client = new CommandResponseStream(vsrConfig(server.port));
+        const dial = context.mock.method(IggyConnection.prototype, 'connect');
+        if (phase === 'dials')
+          dial.mock.mockImplementationOnce((signal: AbortSignal) => new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => { reject(signal.reason); });
+          }));
+        const call = () => client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        try {
+          const earlier = (automatic ? call() : client.authenticate({ username: 'caller', password: 'secret' }))
+            .catch((error: unknown) => error);
+          if (phase === 'dials') await waitUntil(() => dial.mock.callCount() === 1);
+          if (phase === 'waits for its reply') await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+          if (phase === 'reads its roster') await waitUntil(() => countCommand(server, COMMAND_CODE.GetClusterMetadata) === 1);
+          const dials = dial.mock.callCount();
+
+          client.disconnect();
+
+          const refusal = await earlier;
+          assert.ok(isSignedOut(refusal), String(refusal));
+          assert.equal(dial.mock.callCount(), dials);
+          assert.equal(client.isAuthenticated, false);
+          // A sign-in of the caller that fails leaves nobody to sign in as.
+          if (!automatic) await assert.rejects(call(), isSignedOut);
+          else await call();
+          await client.authenticate({ username: 'caller', password: 'secret' });
+        } finally { client.destroy(); await server.close(); }
+      });
+    }
+  }
+
+  it('signs in on the link that connect dialed', async (context) => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const dial = context.mock.method(IggyConnection.prototype, 'connect');
+    try {
+      await client.connect();
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      assert.equal(dial.mock.callCount(), 1);
+
+      client.disconnect();
+      await client.connect();
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      assert.equal(dial.mock.callCount(), 2);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('starts no dial for a connect that is already cancelled or past its deadline', async (context) => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const dial = context.mock.method(IggyConnection.prototype, 'connect');
+    try {
+      await assert.rejects(client.connect({ signal: AbortSignal.abort() }), { name: 'AbortError' });
+      await assert.rejects(client.connect({ deadline: Date.now() - 1 }), VsrResponseTimeoutError);
+      assert.equal(dial.mock.callCount(), 0);
+      await client.connect();
+      assert.equal(dial.mock.callCount(), 1);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('signs in for a call that starts while an older sign-in still ends', async () => {
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] !== Operation.Register || framesOf(server, Operation.Register).length > 1)
+        singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const call = () => client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+    try {
+      const earlier = call().catch((error: unknown) => error);
+      await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+
+      client.disconnect();
+      const later = call();
+
+      assert.ok(isSignedOut(await earlier));
+      await later;
+      assert.equal(client.isAuthenticated, true);
+      assert.equal(framesOf(server, Operation.Register).length, 2);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  // As in the Rust SDK: a new session cannot replay the write, so it does not block the lane of that session.
+  it('forgets a write whose outcome is unknown, and frees its lane', async () => {
+    let refused = false;
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.CreateStream) {
+        // 85 leaves the outcome unknown.
+        socket.write(replyFrame(frame, Operation.CreateStream, refused ? metadataResult(0) : Buffer.alloc(0), refused ? 0 : 85));
+        refused = true;
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const create = () => client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0));
+    try {
+      let operationId!: bigint;
+      await assert.rejects(create(), (error: unknown) => {
+        assert.ok(error instanceof OperationUncertainError);
+        operationId = error.operationId!;
+        return true;
+      });
+      await assert.rejects(create(), LaneBlockedError);
+
+      client.disconnect();
+
+      await assert.rejects(client.resolveOperation(operationId), OperationNotRetainedError);
+      await create();
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('signs in again by itself on the next call after a disconnect', async () => {
+    const cluster = await startPollCluster();
+    try {
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      cluster.client.disconnect();
+      assert.equal(cluster.client.isAuthenticated, false);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      assert.equal(cluster.client.isAuthenticated, true);
+    } finally {
+      await cluster.close();
+    }
+  });
 });

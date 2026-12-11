@@ -55,7 +55,6 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// # Errors
 ///
 /// Returns `IggyError::TcpError` if the write or flush fails.
-#[allow(clippy::future_not_send)]
 pub async fn write_message<S: AsyncWriteExt>(
     stream: &mut S,
     message: Message<GenericHeader>,
@@ -103,7 +102,6 @@ pub async fn write_message<S: AsyncWriteExt>(
 /// Returns `IggyError::ConnectionClosed` on EOF.
 /// Returns `IggyError::TcpError` on I/O errors.
 /// Returns `IggyError::InvalidCommand` if the header fails validation.
-#[allow(clippy::future_not_send)]
 pub async fn read_message<S: AsyncReadExt>(
     stream: &mut S,
     max_message_size: usize,
@@ -128,9 +126,10 @@ pub async fn read_message<S: AsyncReadExt>(
     let body_size = total_size - HEADER_SIZE;
 
     // Stage 2: grow the same `Owned` in place and fill the tail via a
-    // slice read. Total allocations for a body frame: ONE
-    // (`Owned::with_capacity(HEADER_SIZE)` plus one in-place realloc of
-    // the backing AVec). The body lands in this `Owned` in one pass. A
+    // slice read. Total allocations for a body frame: ONE. The header
+    // buffer takes a whole `MESSAGE_ALIGN` unit, so a frame up to that
+    // size grows inside it and a bigger frame reallocs the backing AVec
+    // once. The body lands in this `Owned` in one pass. A
     // buffered read half skips the buffer only on an empty buffer and a
     // caller slice of at least one buffer, so a body of one to two buffers
     // crosses the buffer whole.
@@ -157,13 +156,13 @@ pub async fn read_message<S: AsyncReadExt>(
         );
         IggyError::TcpError
     })?;
-    let BufResult(result, slice) = stream
+    let BufResult(body_result, slice) = stream
         .read_exact(owned.slice(HEADER_SIZE..total_size))
         .await;
-    result.map_err(|e| to_read_error(&e))?;
-    let owned = slice.into_inner();
+    body_result.map_err(|e| to_read_error(&e))?;
+    let frame = slice.into_inner();
 
-    Message::<GenericHeader>::try_from(owned).map_err(|_| IggyError::InvalidCommand)
+    Message::<GenericHeader>::try_from(frame).map_err(|_| IggyError::InvalidCommand)
 }
 
 fn to_read_error(e: &std::io::Error) -> IggyError {
@@ -183,7 +182,7 @@ mod tests {
     use iggy_binary_protocol::{Command, SIZE_FIELD_OFFSET};
     use std::rc::Rc;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn make_header_only(command: Command) -> Message<GenericHeader> {
         Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut GenericHeader| {
             h.command = command;
@@ -191,7 +190,6 @@ mod tests {
         })
     }
 
-    #[allow(clippy::future_not_send)]
     async fn local_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -203,7 +201,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn write_then_read_header_only() {
         let (mut a, mut b) = local_pair().await;
         let msg = make_header_only(Command::Ping);
@@ -214,7 +211,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn read_rejects_oversize_size_field() {
         use compio::io::AsyncWriteExt;
         let (mut a, mut b) = local_pair().await;
@@ -230,11 +226,46 @@ mod tests {
         assert!(matches!(res, Err(IggyError::InvalidCommand)));
     }
 
+    /// Frames from one write come out whole on an unbuffered stream. Each
+    /// lands in the one alignment unit the header was read into, up to a
+    /// frame that fills it, and the read still stops at the size from the
+    /// header.
+    #[compio::test]
+    async fn read_splits_back_to_back_frames_that_fit_their_block() {
+        const FRAME_LENS: [usize; 3] = [624, 1000, MESSAGE_ALIGN];
+        let frames: Vec<_> = FRAME_LENS
+            .into_iter()
+            .zip(1u8..)
+            .map(|(frame_len, fill)| {
+                let mut msg = Message::<GenericHeader>::new(frame_len).transmute_header(
+                    |_, h: &mut GenericHeader| {
+                        h.command = Command::Ping;
+                        h.size = u32::try_from(frame_len).expect("test frame size fits u32");
+                    },
+                );
+                msg.as_mut_slice()[HEADER_SIZE..].fill(fill);
+                msg.into_frozen()
+            })
+            .collect();
+        let expected: Vec<Vec<u8>> = frames.iter().map(|frame| frame.to_vec()).collect();
+
+        let (mut a, mut b) = local_pair().await;
+        a.write_vectored_all(frames).await.0.unwrap();
+
+        for frame in &expected {
+            let read = read_message(&mut b, MAX_MESSAGE_SIZE)
+                .await
+                .unwrap()
+                .into_frozen();
+            assert_eq!(read.as_slice(), frame.as_slice());
+            assert_eq!(read.backing_capacity(), MESSAGE_ALIGN);
+        }
+    }
+
     /// The one place the batching factor is asserted: here the traffic
     /// shape is controlled, so many frames provably land in one socket
     /// read. On a live link the ratio depends on arrival timing.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn buffered_read_batches_many_frames_per_socket_read() {
         const FRAMES: usize = 64;
         const CAPACITY: usize = 64 * 1024;
@@ -263,7 +294,6 @@ mod tests {
     /// cross the buffer in buffer-sized pieces: a read at least one
     /// buffer long goes straight to the socket.
     #[compio::test]
-    #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
     async fn buffered_read_decodes_frame_larger_than_buffer() {
         const CAPACITY: usize = 4 * 1024;
         const MULTIPLE: usize = 8;
@@ -272,11 +302,11 @@ mod tests {
         let mut msg = Message::<GenericHeader>::new(frame_len).transmute_header(
             |_, h: &mut GenericHeader| {
                 h.command = Command::Ping;
-                h.size = frame_len as u32;
+                h.size = u32::try_from(frame_len).expect("test frame size fits u32");
             },
         );
         for (at, byte) in msg.as_mut_slice()[HEADER_SIZE..].iter_mut().enumerate() {
-            *byte = (at % 251) as u8;
+            *byte = u8::try_from(at % 251).expect("below 251");
         }
         let expected = msg.as_slice().to_vec();
 
@@ -302,7 +332,6 @@ mod tests {
     /// EOF partway through a header stays a closed connection rather than
     /// a framing error once the read half is buffered.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn buffered_read_reports_eof_after_partial_header() {
         use compio::io::AsyncWriteExt;
         let (mut a, b) = local_pair().await;
@@ -318,7 +347,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn read_rejects_undersize_size_field() {
         use compio::io::AsyncWriteExt;
         let (mut a, mut b) = local_pair().await;

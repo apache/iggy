@@ -19,12 +19,13 @@ use super::benchmark::Benchmarkable;
 use crate::args::common::IggyBenchArgs;
 use crate::benchmarks::common::build_producer_futures;
 use crate::utils::ClientFactory;
+use crate::utils::warmup::BenchmarkWarmup;
 use async_trait::async_trait;
 use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::individual_metrics::BenchmarkIndividualMetrics;
 use iggy::prelude::*;
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 pub struct BalancedProducerBenchmark {
@@ -49,11 +50,12 @@ impl Benchmarkable for BalancedProducerBenchmark {
         self.init_streams().await?;
         let cf = &self.client_factory;
         let args = self.args.clone();
-        let producer_futures = build_producer_futures(cf, &args);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let producer_futures = build_producer_futures(cf, &args, warmup);
         let mut tasks = JoinSet::new();
 
         for fut in producer_futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

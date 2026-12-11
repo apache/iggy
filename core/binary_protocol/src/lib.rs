@@ -63,6 +63,7 @@ pub mod dispatch;
 pub mod error;
 pub mod framing;
 pub mod namespace;
+pub mod placement;
 pub mod primitives;
 pub mod requests;
 pub mod responses;
@@ -70,20 +71,23 @@ pub mod version;
 
 pub use codec::{WireDecode, WireEncode};
 pub use consensus::{
-    CHECKSUM_UNSEALED, Command, CommitHeader, CommitReplyHeader, ConsensusError, ConsensusHeader,
-    ConsumerSession, ConsumerSessionHeartbeatHeader, DVC_HEADERS_MAX, DoViewChangeHeader,
-    EvictionHeader, EvictionReason, ForwardCompletionHeader, ForwardLogoutHeader,
-    ForwardLogoutOutcome, ForwardLogoutResultHeader, ForwardRegisterHeader, ForwardRegisterOutcome,
-    ForwardRegisterResultHeader, GenericHeader, HEADER_SIZE, LIFECYCLE_BATCH_HEADER_SIZE,
-    LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX, MAX_CONSUMER_SESSIONS_PER_HEARTBEAT,
-    Operation, PrepareHeader, PrepareOkHeader, PrepareProgressHeader, PrimaryRebalanceHeader,
-    PrimaryRebalanceKind, REJECTION_SECTION_LEN, RESERVED_COMMAND_LEN, RepairPrepareHeader,
-    RepairRangeReplyHeader, ReplyHeader, RequestHeader, RequestPreparesHeader,
-    RequestStartViewHeader, RequestStateChunkHeader, RequestStateTransferHeader,
-    RoutedRequestHeader, SIZE_FIELD_OFFSET, SegmentDeleteHeader, SegmentDeleteKind,
-    StartViewChangeHeader, StartViewHeader, StateChunkHeader, StateTransferTargetHeader,
-    frame_body, frame_checksum_bytes, prepare_identity_checksum_bytes, read_size_field,
-    result_code, result_section_len, write_rejection_section,
+    CHECKSUM_UNSEALED, COMMIT_BATCH_ENTRIES_MAX, COMMIT_BATCH_FRAME_MAX,
+    COMMIT_REPLY_BATCH_ENTRIES_MAX, CONFIGURATION_EPOCH_OFFSET, Command, CommitEntry, CommitHeader,
+    CommitReplyEntry, CommitReplyHeader, ConsensusError, ConsensusHeader, ConsumerSession,
+    ConsumerSessionHeartbeatHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader,
+    EvictionReason, ForwardCompletionHeader, ForwardLogoutHeader, ForwardLogoutOutcome,
+    ForwardLogoutResultHeader, ForwardRegisterHeader, ForwardRegisterOutcome,
+    ForwardRegisterResultHeader, GenericHeader, HEADER_SIZE, HeartbeatState,
+    LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX,
+    MAX_CONSUMER_SESSIONS_PER_HEARTBEAT, Operation, PrepareHeader, PrepareOkHeader,
+    PrepareProgressHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind, REJECTION_SECTION_LEN,
+    RESERVED_COMMAND_LEN, RepairPrepareHeader, RepairRangeReplyHeader, ReplyHeader, RequestHeader,
+    RequestPreparesHeader, RequestStartViewHeader, RequestStateChunkHeader,
+    RequestStateTransferHeader, RoutedRequestHeader, SIZE_FIELD_OFFSET, SegmentDeleteHeader,
+    SegmentDeleteKind, StartViewChangeHeader, StartViewHeader, StateChunkHeader,
+    StateTransferTargetHeader, batch_entries, batch_frame_size, frame_body, frame_checksum_bytes,
+    prepare_identity_checksum_bytes, read_size_field, result_code, result_section_len,
+    write_rejection_section,
 };
 pub use dispatch::{
     COMMAND_TABLE, CommandMeta, command_index, lookup_by_operation, lookup_command,
@@ -109,7 +113,7 @@ pub use primitives::user_headers::{
 };
 pub use version::{
     ClientVersionInfo, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, ProtocolVersion,
-    REPLICA_WIRE_REVISION, is_protocol_compatible,
+    REPLICA_WIRE_REVISION, ROUTES_BY_EPOCH, is_protocol_compatible, routes_by_epoch,
 };
 
 /// Maximum number of partitions allowed in a single create/delete request.
@@ -130,3 +134,21 @@ pub const MAX_RECORD_SIZE: usize = batch::BATCH_HEADER_SIZE
 pub const MAX_RECORD_REPLY_SIZE: usize = consensus::HEADER_SIZE
     + responses::messages::FetchMessagesResponse::head_size(MAX_PARTITIONS_PER_REQUEST as usize)
     + MAX_RECORD_SIZE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clients size their reply caps from these limits, so each one is part
+    /// of the protocol.
+    #[test]
+    fn given_the_record_limits_when_summed_should_match_the_protocol_sizes() {
+        assert_eq!(MAX_MESSAGE_PAYLOAD_SIZE, 64_000_000);
+        assert_eq!(MAX_MESSAGE_USER_HEADERS_SIZE, 100_000);
+        // Plus a 256-byte batch header and a 48-byte message header.
+        assert_eq!(MAX_RECORD_SIZE, 64_100_304);
+        // Plus a 256-byte frame header and a fetch table of 1,000 sections
+        // of 56 bytes behind a 4-byte count.
+        assert_eq!(MAX_RECORD_REPLY_SIZE, 64_156_564);
+    }
+}

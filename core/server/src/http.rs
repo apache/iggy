@@ -61,7 +61,10 @@ use compio::net::{TcpListener, TcpStream};
 use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
 use configs::server::ServerConfig;
-use iggy_common::IggyError;
+use iggy_common::{
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+};
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
 use send_wrapper::SendWrapper;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -69,15 +72,17 @@ use tracing::{error, info, warn};
 
 use crate::cluster_meta::ClusterRoster;
 use crate::http::handlers::{
-    change_password, create_cg, create_partitions, create_pat, create_stream, create_topic,
-    create_user, delete_cg, delete_consumer_offset, delete_partitions, delete_pat,
-    delete_pat_named_login, delete_segments, delete_stream, delete_topic, delete_user,
-    describe_options, get_cg, get_cgs, get_client, get_clients, get_cluster_metadata,
-    get_consumer_offset, get_metadata_changes, get_pats, get_snapshot, get_stats, get_stream,
-    get_streams, get_topic, get_topics, get_user, get_users, login_user,
-    login_with_personal_access_token, logout_user, ping, poll_messages, poll_messages_committing,
-    poll_messages_deferred, refresh_token, send_messages, store_consumer_offset,
-    update_permissions, update_stream, update_topic, update_user,
+    admit_cluster_node, cancel_cluster_admission, change_password, create_cg, create_partitions,
+    create_pat, create_stream, create_topic, create_user, delete_cg, delete_consumer_offset,
+    delete_partitions, delete_pat, delete_pat_named_login, delete_segments, delete_stream,
+    delete_topic, delete_user, describe_options, get_active_cluster_operation, get_cg, get_cgs,
+    get_client, get_clients, get_cluster_members, get_cluster_metadata, get_cluster_operation,
+    get_cluster_operation_of_request, get_consumer_offset, get_metadata_changes, get_partitions,
+    get_pats, get_snapshot, get_stats, get_stream, get_streams, get_topic, get_topics, get_user,
+    get_users, login_user, login_with_personal_access_token, logout_user, manage_cluster_with,
+    ping, poll_messages, poll_messages_committing, poll_messages_deferred, refresh_token,
+    retire_geo_origin, send_messages, store_consumer_offset, update_permissions, update_stream,
+    update_topic, update_user,
 };
 use crate::http::jwt::JwtManager;
 use crate::http::session::RegistrationBarrier;
@@ -530,7 +535,9 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         )
         .route(
             "/streams/{stream_id}/topics/{topic_id}/partitions",
-            post(create_partitions).delete(delete_partitions),
+            get(get_partitions)
+                .post(create_partitions)
+                .delete(delete_partitions),
         )
         .route(
             "/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}",
@@ -551,6 +558,55 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         .route(
             "/personal-access-tokens/login",
             delete(delete_pat_named_login),
+        )
+        .route("/geo/origins/{origin}/retire", post(retire_geo_origin))
+        .route(
+            "/cluster/members",
+            get(get_cluster_members).post(admit_cluster_node),
+        )
+        .route(
+            "/cluster/operations/active",
+            get(get_active_cluster_operation),
+        )
+        .route(
+            "/cluster/operations/requests/{request_id}",
+            get(get_cluster_operation_of_request),
+        )
+        .route(
+            "/cluster/operations/{operation_id}",
+            get(get_cluster_operation),
+        )
+        .route(
+            "/cluster/operations/{operation_id}/cancel",
+            post(cancel_cluster_admission),
+        )
+        .route(
+            "/cluster/moves",
+            post(manage_cluster_with::<MoveClusterPartition>),
+        )
+        .route(
+            "/cluster/evacuations",
+            post(manage_cluster_with::<EvacuateClusterNode>),
+        )
+        .route(
+            "/cluster/redistributions",
+            post(manage_cluster_with::<RedistributeClusterNodes>),
+        )
+        .route(
+            "/cluster/replacements",
+            post(manage_cluster_with::<ReplaceClusterNode>),
+        )
+        .route(
+            "/cluster/maintenance",
+            post(manage_cluster_with::<MaintainClusterNode>),
+        )
+        .route(
+            "/cluster/metadata/voters",
+            post(manage_cluster_with::<PromoteMetadataVoters>),
+        )
+        .route(
+            "/cluster/metadata/voters/remove",
+            post(manage_cluster_with::<RemoveMetadataVoter>),
         )
         .route_layer(from_fn_with_state(state, forward::forward_to_primary))
 }

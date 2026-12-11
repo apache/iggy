@@ -18,29 +18,30 @@
 //! The facts that a run's page lists: its conditions, command, parameters, options, environment and
 //! latency percentiles, as text built from the typed fields of the summary and the report.
 
-use std::{fmt, iter};
+use std::iter;
 
 use bench_dashboard_shared::BenchmarkReportLight;
 use bench_dashboard_shared::delta::Metric;
+use bench_dashboard_shared::format::{format_bytes, group_digits};
 use bench_dashboard_shared::identity::{DataVolumeKey, KindFamily, WorkloadField, WorkloadKey};
+use bench_dashboard_shared::labels::{
+    MachineName, data_volume_text, durability_text, memory_text, metric_name, milliseconds,
+    nodes_text, numeric_text, rate_text,
+};
 use bench_dashboard_shared::metrics::rate_limit_bytes;
 use bench_dashboard_shared::summary::{BenchmarkSummary, actors, kind_name};
 use bench_report::group_metrics_summary::BenchmarkGroupMetricsSummary;
 use bench_report::hardware::BenchmarkHardware;
 use bench_report::numeric_parameter::BenchmarkNumericParameter;
-use bench_report::options::{BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOptions};
+use bench_report::options::{
+    BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOptions, BenchmarkTopicStorage,
+};
 use bench_report::params::{BenchmarkDataVolume, BenchmarkParams};
 use bench_report::server_stats::BenchmarkServerStats;
 use bench_report::transport::BenchmarkTransport;
 
-use super::change::metric_name;
 use crate::components::ladder::log_bar_pcts;
-use crate::components::run_labels::{
-    CONDITION_SEPARATOR, DayLabel, MachineName, batch_size_text, data_volume_text, durability_text,
-    memory_text, message_size_text, milliseconds, nodes_text, numeric_text, rate_limit_text,
-    rate_text, topic_durability,
-};
-use crate::format::{format_bytes, group_digits};
+use crate::components::run_labels::DayLabel;
 
 pub const NO_OPTIONS_NOTE: &str = "The report doesn't record any options, so the bench defaults \
                                    apply.";
@@ -111,26 +112,6 @@ pub struct LadderRow {
     pub bar_pct: f64,
 }
 
-/// The run's conditions in one line: message size, batch size, data volume, rate limit, transport,
-/// durability, machine and topology.
-pub fn conditions(summary: &BenchmarkSummary) -> String {
-    let key = &summary.workload_key;
-    let mut parts = vec![
-        message_size_text(key.message_size),
-        batch_size_text(key.messages_per_batch),
-        data_volume_text(key.data_volume),
-        rate_limit_text(key.rate_limit.as_deref()),
-        key.transport.to_string(),
-    ];
-    parts
-        .extend(topic_durability(summary).map(|durability| durability_text(durability).to_owned()));
-    parts.extend([
-        MachineName(&summary.machine).to_string(),
-        nodes_text(summary.nodes),
-    ]);
-    parts.join(CONDITION_SEPARATOR)
-}
-
 impl Command {
     /// `None` when the report has neither the recorded nor the rebuilt command.
     pub fn of(params: &BenchmarkParams) -> Option<Self> {
@@ -196,26 +177,21 @@ pub fn option_groups(params: &BenchmarkParams) -> Vec<FactGroup> {
             ),
             fact("Max topic size", max_topic_size_text(topic.max_topic_size)),
             fact("Message expiry", message_expiry_text(topic.message_expiry)),
+            fact("Topic storage", topic_storage_text(topic.storage)),
         ],
     }];
     if let Some(consumer) = &options.consumer {
-        let mut facts = vec![
-            fact(
-                "Offset durability",
-                durability_text(consumer.consumer_offset_durability),
-            ),
-            fact("Max wait", duration_text(consumer.max_wait_us)),
-            fact("Min count", group_digits(consumer.min_count.into())),
-            fact("Max bytes", max_bytes_text(consumer.max_bytes)),
-        ];
-        facts.extend(
-            consumer
-                .read_amplification
-                .map(|factor| fact("Read amplification", amplification_text(factor))),
-        );
         groups.push(FactGroup {
             title: "Consumer",
-            facts,
+            facts: vec![
+                fact(
+                    "Offset durability",
+                    durability_text(consumer.consumer_offset_durability),
+                ),
+                fact("Max wait", duration_text(consumer.max_wait_us)),
+                fact("Min count", group_digits(consumer.min_count.into())),
+                fact("Max bytes", max_bytes_text(consumer.max_bytes)),
+            ],
         });
     }
     groups.push(FactGroup {
@@ -296,6 +272,7 @@ pub fn field_value(field: WorkloadField, key: &WorkloadKey) -> FieldValue {
             },
             text: message_expiry_text(topic.message_expiry),
         },
+        WorkloadField::TopicStorage => word(topic_storage_text(topic.storage)),
         WorkloadField::ConsumerOffsetDurability => poll.map_or_else(not_polled, |options| {
             word(durability_text(options.consumer_offset_durability))
         }),
@@ -307,9 +284,6 @@ pub fn field_value(field: WorkloadField, key: &WorkloadKey) -> FieldValue {
             size: options.max_bytes.map(u64::from),
             text: max_bytes_text(options.max_bytes),
         }),
-        WorkloadField::ReadAmplification => poll
-            .and_then(|options| options.read_amplification.as_deref())
-            .map_or_else(not_polled, |factor| word(&amplification_text(factor))),
         WorkloadField::WarmupTime => amount(
             key.client.warmup_time_us,
             duration_text(key.client.warmup_time_us),
@@ -455,10 +429,12 @@ fn cache_facts(stats: &BenchmarkServerStats) -> Option<FactGroup> {
     ];
     let accesses = hits.saturating_add(misses);
     if accesses > 0 {
-        facts.push(fact(
-            "Hit ratio",
-            usage_text(hits as f64 / accesses as f64 * PERCENT),
-        ));
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a ratio for display: above 2^52 accesses the loss is far below the shown digits"
+        )]
+        let hit_ratio = hits as f64 / accesses as f64;
+        facts.push(fact("Hit ratio", usage_text(hit_ratio * PERCENT)));
     }
     Some(FactGroup {
         title: "Cache",
@@ -589,6 +565,14 @@ fn max_topic_size_text(size: BenchmarkMaxTopicSize) -> String {
     }
 }
 
+const fn topic_storage_text(storage: BenchmarkTopicStorage) -> &'static str {
+    match storage {
+        BenchmarkTopicStorage::Local => "local",
+        BenchmarkTopicStorage::Tiered => "tiered",
+        BenchmarkTopicStorage::Geo => "geo",
+    }
+}
+
 fn message_expiry_text(expiry: BenchmarkMessageExpiry) -> String {
     match expiry {
         BenchmarkMessageExpiry::ServerDefault => SERVER_DEFAULT.to_owned(),
@@ -604,11 +588,6 @@ fn max_bytes_text(bytes: Option<u32>) -> String {
     )
 }
 
-/// The report holds the factor as a number and the workload key as its exact text.
-fn amplification_text(factor: impl fmt::Display) -> String {
-    format!("{factor}x")
-}
-
 const fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -620,6 +599,7 @@ mod tests {
     use crate::test_support::{
         RELEASE, consumer, group_summary, params, producer, rate_limited, run, summarize,
     };
+    use bench_dashboard_shared::labels::conditions;
     use bench_report::benchmark_kind::BenchmarkKind;
     use bench_report::numeric_parameter::BenchmarkNumericParameter;
     use bench_report::options::BenchmarkDurability;
@@ -718,6 +698,7 @@ mod tests {
                 ("Messages required to save", "server default"),
                 ("Max topic size", "unlimited"),
                 ("Message expiry", "never"),
+                ("Topic storage", "local"),
                 ("Offset durability", "replicated"),
                 ("Max wait", "1 s"),
                 ("Min count", "1"),
@@ -770,7 +751,7 @@ mod tests {
         let mut summary = serde_json::to_value(group_summary()).expect("a summary serializes");
         let fields = summary.as_object_mut().expect("a summary is a JSON object");
         for field in ["min_latency_ms", "max_latency_ms", "std_dev_latency_ms"] {
-            fields.remove(field);
+            let _: Option<serde_json::Value> = fields.remove(field);
         }
         let group: BenchmarkGroupMetricsSummary =
             serde_json::from_value(summary).expect("a summary of an old report parses");

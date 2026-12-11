@@ -38,7 +38,10 @@ use crate::OptionsPatch;
 use crate::http::users::defaults::{
     MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH, MIN_USERNAME_LENGTH,
 };
-use crate::{BinaryClient, ClientState, Credentials, IdentityInfo};
+use crate::{
+    BinaryClient, ClientState, Credentials, IdentityInfo, NamedPageQuery, Page, PageQuery,
+    binary_operation_deadline, with_binary_deadline, with_binary_lineage,
+};
 use bytes::Bytes;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -49,10 +52,30 @@ use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::requests::users::{LoginRegisterRequest, LoginRegisterWithPatRequest};
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{
-    ClientVersionInfo, IGGY_PROTOCOL_VERSION, MAX_WIRE_NAME_LENGTH, WireDecode, WireName,
+    ClientVersionInfo, IGGY_PROTOCOL_VERSION, MAX_WIRE_NAME_LENGTH, ROUTES_BY_EPOCH, WireDecode,
+    WireName,
 };
 use secrecy::ExposeSecret;
 use tokio::time::timeout_at;
+
+/// Reads a whole list as one call, as the one request before paging did. Every
+/// page keeps the caller sign-in and the budget that the walk started with, so
+/// a caller sign-in between two pages ends the walk.
+async fn read_whole_list<B, T, F, Fut>(client: &B, read_page: F) -> Result<Vec<T>, IggyError>
+where
+    B: BinaryClient + ?Sized,
+    F: FnMut(NamedPageQuery) -> Fut,
+    Fut: Future<Output = Result<Page<T>, IggyError>>,
+{
+    with_binary_lineage(
+        client.operation_lineage(),
+        with_binary_deadline(
+            binary_operation_deadline(),
+            NamedPageQuery::from(PageQuery::whole_list()).read_to_end(read_page),
+        ),
+    )
+    .await
+}
 
 /// Send one `UpdateResource` patch for `target`.
 async fn update_resource<B: BinaryClient + ?Sized>(
@@ -78,12 +101,13 @@ async fn update_resource<B: BinaryClient + ?Sized>(
 /// send their own (e.g. `go-sdk`) once they adopt VSR framing.
 pub(crate) const RUST_SDK_NAME: &str = "rust-sdk";
 
-/// Version prefix for both login-register request shapes. `sdk_version`
-/// comes from [`crate::VsrSessionControl::sdk_version`] so it is the SDK
-/// crate's version, not this crate's.
+/// Version prefix for both login-register request shapes and `BindSession`.
+/// `sdk_version` comes from [`crate::VsrSessionControl::sdk_version`] so it is
+/// the SDK crate's version, not this crate's. The Rust SDK reads partition
+/// routes with their epoch, so it declares `ROUTES_BY_EPOCH`.
 pub fn rust_sdk_version_info(sdk_version: &str) -> Result<ClientVersionInfo, IggyError> {
     Ok(ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version: IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH,
         sdk_name: WireName::new(RUST_SDK_NAME).expect("RUST_SDK_NAME is 1-255 bytes"),
         sdk_version: WireName::new(sdk_version).map_err(|_| IggyError::InvalidFormat)?,
     })
@@ -136,7 +160,7 @@ pub async fn binary_sign_in<B: BinaryClient>(
     let fence = client.session_fence();
     let (code, payload) = sign_in_request(
         &credentials,
-        rust_sdk_version_info(client.sdk_version())?,
+        client.sdk_version_info()?,
         client.session_bind_secret().await?,
     )?;
     let response = client.send_raw_with_response(code, payload).await?;

@@ -65,6 +65,7 @@ pub struct ConnectionContext {
     /// A connection this map does not know reads as `0` -- it was promised
     /// nothing, so its reads wait for nothing.
     pub metadata_watermark: u64,
+    pub protocol_version: u32,
 }
 
 /// A binding is local to a connection; several connections can share a session.
@@ -103,6 +104,8 @@ pub struct Connection {
     pub last_heartbeat: Instant,
     /// Recorded at login; `None` until the connection authenticates.
     pub sdk: Option<ClientSdkInfo>,
+    /// Packed version and capability bits from the last login or bind.
+    pub protocol_version: u32,
     /// Highest metadata op this connection has been told committed.
     ///
     /// Seeded from the bound session (the register's own commit op, which
@@ -115,6 +118,10 @@ pub struct Connection {
     /// THIS socket was told, and a client that reconnects re-seeds from the
     /// session it binds.
     pub metadata_watermark: u64,
+    /// The applied metadata frontier when a partition request of this
+    /// connection last waited for it in vain. The drains of the connection
+    /// hand it on, one to the next.
+    frontier_wait_expired_at: Option<u64>,
     consumer_session: Option<(u128, SessionAttachment)>,
     deferred_requests: AHashMap<u64, DeferredRequestEntry>,
 }
@@ -180,7 +187,9 @@ impl SessionManager {
                 state: ConnectionState::Connected,
                 last_heartbeat: now,
                 sdk: None,
+                protocol_version: 0,
                 metadata_watermark: 0,
+                frontier_wait_expired_at: None,
                 consumer_session: None,
                 deferred_requests: AHashMap::new(),
             });
@@ -193,17 +202,22 @@ impl SessionManager {
     /// `None` means the connection is not registered yet, which happens
     /// only on a transport's first frame; the caller installs it from the
     /// bus metadata ([`Self::ensure_connection`]) and asks again.
+    ///
+    /// A binding whose credential expired at `realtime_micros` reads as
+    /// unbound, so an expired personal access token stops serving requests
+    /// before a committed delete ends its session.
     pub(crate) fn touch_connection(
         &mut self,
         connection_id: u128,
         include_attachment: bool,
         now: Instant,
+        realtime_micros: u64,
     ) -> Option<ConnectionContext> {
         let conn = self.connections.get_mut(&connection_id)?;
         if conn
             .consumer_session
             .as_ref()
-            .is_some_and(|(_, attachment)| !attachment.is_valid())
+            .is_some_and(|(_, attachment)| !attachment.is_valid_at(realtime_micros))
         {
             conn.state = ConnectionState::Connected;
             conn.consumer_session = None;
@@ -228,6 +242,7 @@ impl SessionManager {
             user_id,
             address: Some(conn.address),
             metadata_watermark: conn.metadata_watermark,
+            protocol_version: conn.protocol_version,
         })
     }
 
@@ -267,6 +282,13 @@ impl SessionManager {
     pub fn record_sdk_info(&mut self, connection_id: u128, info: ClientSdkInfo) {
         if let Some(conn) = self.connections.get_mut(&connection_id) {
             conn.sdk = Some(info);
+        }
+    }
+
+    /// Record the protocol this connection presented at login or bind.
+    pub fn record_protocol_version(&mut self, connection_id: u128, protocol_version: u32) {
+        if let Some(conn) = self.connections.get_mut(&connection_id) {
+            conn.protocol_version = protocol_version;
         }
     }
 
@@ -338,6 +360,7 @@ impl SessionManager {
         client: u128,
         session: u64,
         wire_request_id: u64,
+        now_micros: u64,
     ) -> bool {
         let Some(connection) = self.connections.get(&connection_id) else {
             return false;
@@ -346,7 +369,7 @@ impl SessionManager {
             || connection
                 .consumer_session
                 .as_ref()
-                .is_none_or(|(_, attachment)| !attachment.is_valid())
+                .is_none_or(|(_, attachment)| !attachment.is_valid_at(now_micros))
         {
             return false;
         }
@@ -446,6 +469,26 @@ impl SessionManager {
     pub fn record_metadata_watermark(&mut self, connection_id: u128, commit: u64) {
         if let Some(conn) = self.connections.get_mut(&connection_id) {
             conn.metadata_watermark = conn.metadata_watermark.max(commit);
+        }
+    }
+
+    /// The frontier mark that the last drain of the connection left. `None`
+    /// for an unknown connection.
+    pub(crate) fn frontier_wait_expired_at(&self, connection_id: u128) -> Option<u64> {
+        self.connections
+            .get(&connection_id)?
+            .frontier_wait_expired_at
+    }
+
+    /// Keeps the frontier mark of a drain that ended for the next drain of
+    /// the connection. No-op for an unknown connection.
+    pub(crate) fn record_frontier_wait_expired(
+        &mut self,
+        connection_id: u128,
+        expired_at: Option<u64>,
+    ) {
+        if let Some(connection) = self.connections.get_mut(&connection_id) {
+            connection.frontier_wait_expired_at = expired_at;
         }
     }
 
@@ -560,13 +603,14 @@ impl SessionManager {
         &self,
         timeout: std::time::Duration,
         now: Instant,
+        now_micros: u64,
     ) -> impl Iterator<Item = ConsumerSession> + '_ {
         self.connections.values().filter_map(move |connection| {
             if now.saturating_duration_since(connection.last_heartbeat) >= timeout
                 || connection
                     .consumer_session
                     .as_ref()
-                    .is_none_or(|(_, attachment)| !attachment.is_valid())
+                    .is_none_or(|(_, attachment)| !attachment.is_valid_at(now_micros))
             {
                 return None;
             }
@@ -705,7 +749,9 @@ mod tests {
     use super::*;
     use crate::reply_frame::build_empty_reply;
     use consensus::ClientTable;
-    use iggy_binary_protocol::{Command, Operation, RoutedRequestHeader};
+    use iggy_binary_protocol::{
+        Command, IGGY_PROTOCOL_VERSION, Operation, ROUTES_BY_EPOCH, RoutedRequestHeader,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     const CLIENT: u128 = 7;
@@ -779,7 +825,7 @@ mod tests {
         }
         assert_eq!(
             sessions
-                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now())
+                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now(), 0)
                 .count(),
             0
         );
@@ -848,7 +894,7 @@ mod tests {
         );
         assert_eq!(
             sessions
-                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now())
+                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now(), 0)
                 .count(),
             0
         );
@@ -859,7 +905,7 @@ mod tests {
             Instant::now().checked_sub(TIMEOUT).unwrap();
         assert_eq!(
             sessions
-                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now())
+                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now(), 0)
                 .collect::<Vec<_>>(),
             [ConsumerSession {
                 client_id: CLIENT,
@@ -867,25 +913,52 @@ mod tests {
             }]
         );
         sessions
-            .touch_connection(1, false, std::time::Instant::now())
+            .touch_connection(1, false, std::time::Instant::now(), 0)
             .unwrap();
         assert_eq!(
             sessions
-                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now())
+                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now(), 0)
                 .count(),
             2
         );
         sessions.remove_connection(2);
         assert_eq!(
             sessions
-                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now())
+                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now(), 0)
                 .count(),
             1
         );
         table.end_session(CLIENT, USER, EPOCH, EPOCH + 1);
         assert_eq!(
             sessions
-                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now())
+                .iter_consumer_sessions(TIMEOUT, std::time::Instant::now(), 0)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn given_expired_binding_when_reporting_members_should_stop_renewing_its_lease() {
+        let mut table = registry(CLIENT, USER, EPOCH);
+        let mut sessions = SessionManager::new();
+        bind(&mut sessions, &mut table, 1);
+        let (_, attachment) = sessions
+            .connections
+            .get_mut(&1)
+            .unwrap()
+            .consumer_session
+            .as_mut()
+            .unwrap();
+        *attachment = attachment.clone().expiring_at(100);
+        assert_eq!(
+            sessions
+                .iter_consumer_sessions(Duration::MAX, Instant::now(), 99)
+                .count(),
+            1
+        );
+        assert_eq!(
+            sessions
+                .iter_consumer_sessions(Duration::MAX, Instant::now(), 100)
                 .count(),
             0
         );
@@ -923,7 +996,7 @@ mod tests {
         assert_eq!(sessions.get_session(1), Some((CLIENT, EPOCH)));
         assert_eq!(
             sessions
-                .touch_connection(1, false, Instant::now())
+                .touch_connection(1, false, Instant::now(), 0)
                 .map(|context| context.metadata_watermark),
             Some(EPOCH + 5)
         );
@@ -969,6 +1042,76 @@ mod tests {
     }
 
     #[test]
+    fn given_a_login_or_bind_version_when_touched_should_report_whether_it_routes_by_epoch() {
+        let mut sessions = SessionManager::new();
+        sessions.ensure_connection(
+            1,
+            addr(5000),
+            ClientTransportKind::Tcp,
+            std::time::Instant::now(),
+        );
+        let routes_by_epoch = |sessions: &mut SessionManager| {
+            iggy_binary_protocol::routes_by_epoch(
+                sessions
+                    .touch_connection(1, false, Instant::now(), 0)
+                    .unwrap()
+                    .protocol_version,
+            )
+        };
+        assert!(
+            !routes_by_epoch(&mut sessions),
+            "a new connection routes by view"
+        );
+
+        sessions.record_protocol_version(1, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
+        assert!(routes_by_epoch(&mut sessions));
+        sessions.record_protocol_version(1, IGGY_PROTOCOL_VERSION);
+        assert!(
+            !routes_by_epoch(&mut sessions),
+            "a later login without the bit routes by view again"
+        );
+    }
+
+    #[test]
+    fn given_binding_whose_credential_expired_when_touched_should_read_as_unbound() {
+        const EXPIRES_AT: u64 = 1_000;
+        let mut table = registry(CLIENT, USER, EPOCH);
+        let mut sessions = SessionManager::new();
+        sessions.ensure_connection(
+            1,
+            addr(5000),
+            ClientTransportKind::Tcp,
+            std::time::Instant::now(),
+        );
+        let attachment = table
+            .attach_session(CLIENT, EPOCH, USER)
+            .unwrap()
+            .expiring_at(EXPIRES_AT);
+        sessions
+            .bind_authenticated_connection(
+                1,
+                CLIENT,
+                EPOCH,
+                USER,
+                attachment,
+                EPOCH,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+
+        let before = sessions
+            .touch_connection(1, false, Instant::now(), EXPIRES_AT - 1)
+            .unwrap();
+        let at_expiry = sessions
+            .touch_connection(1, false, Instant::now(), EXPIRES_AT)
+            .unwrap();
+
+        assert_eq!(before.bound, Some((CLIENT, EPOCH)));
+        assert_eq!((at_expiry.bound, at_expiry.user_id), (None, None));
+        assert_eq!(sessions.get_session(1), None);
+    }
+
+    #[test]
     fn disconnect_is_idempotent_and_does_not_remove_other_bindings() {
         let mut table = registry(CLIENT, USER, EPOCH);
         let mut sessions = SessionManager::new();
@@ -987,7 +1130,7 @@ mod tests {
         bind(&mut sessions, &mut table, 1);
         assert_eq!(
             sessions
-                .touch_connection(1, false, Instant::now())
+                .touch_connection(1, false, Instant::now(), 0)
                 .map(|context| context.metadata_watermark),
             Some(EPOCH)
         );
@@ -996,7 +1139,7 @@ mod tests {
         bind(&mut sessions, &mut table, 1);
         assert_eq!(
             sessions
-                .touch_connection(1, false, Instant::now())
+                .touch_connection(1, false, Instant::now(), 0)
                 .map(|context| context.metadata_watermark),
             Some(50)
         );
@@ -1010,7 +1153,7 @@ mod tests {
         sessions.record_metadata_watermark(1, 50);
         table.end_session(CLIENT, USER, EPOCH, EPOCH + 1);
         let context = sessions
-            .touch_connection(1, true, std::time::Instant::now())
+            .touch_connection(1, true, std::time::Instant::now(), 0)
             .unwrap();
         assert_eq!(context.bound, None);
         assert_eq!(context.user_id, None);
@@ -1033,7 +1176,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             sessions
-                .touch_connection(1, false, Instant::now())
+                .touch_connection(1, false, Instant::now(), 0)
                 .map(|context| context.metadata_watermark),
             Some(EPOCH + 2)
         );
@@ -1045,7 +1188,7 @@ mod tests {
         sessions.record_metadata_watermark(9, 5);
         assert!(
             sessions
-                .touch_connection(9, false, Instant::now())
+                .touch_connection(9, false, Instant::now(), 0)
                 .is_none()
         );
         assert_eq!(sessions.client_count(), 0);
@@ -1096,18 +1239,18 @@ mod tests {
         assert!(
             !sessions
                 .borrow()
-                .cancel_deferred_request(1, CLIENT + 1, EPOCH, 10)
+                .cancel_deferred_request(1, CLIENT + 1, EPOCH, 10, 0)
         );
         assert!(
             !sessions
                 .borrow()
-                .cancel_deferred_request(1, CLIENT, EPOCH + 1, 10)
+                .cancel_deferred_request(1, CLIENT, EPOCH + 1, 10, 0)
         );
         assert!(first.as_mut().now_or_never().is_none());
         assert!(
             sessions
                 .borrow()
-                .cancel_deferred_request(1, CLIENT, EPOCH, 10)
+                .cancel_deferred_request(1, CLIENT, EPOCH, 10, 0)
         );
         assert!(first.as_mut().now_or_never().unwrap().is_err());
         assert!(other.as_mut().now_or_never().is_none());
@@ -1154,7 +1297,7 @@ mod tests {
             assert!(
                 sessions
                     .borrow()
-                    .cancel_deferred_request(1, CLIENT, EPOCH, request)
+                    .cancel_deferred_request(1, CLIENT, EPOCH, request, 0)
             );
         }
 

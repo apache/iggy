@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `LoginWithPersonalAccessToken` response: the id of the logged-in user.
 pub type LoginWithPersonalAccessTokenResponse = crate::responses::users::IdentityResponse;

@@ -18,12 +18,15 @@
 //! The Advanced section: the additional insights, closed by default. Its charts only mount once the
 //! reader first opens the section, because the percentile curves hold thousands of points.
 
+use bench_dashboard_shared::embed::OmbChartType;
+use bench_dashboard_shared::omb::chart::{QuantileGroup, WindowMetric};
 use bench_dashboard_shared::omb::detail::{OmbRunDetail, OmbSeries};
 use web_sys::Element;
 use yew::prelude::*;
 
-use super::chart::{DetailRef, QuantileChart, QuantileGroup, WindowChart, WindowMetric};
+use super::chart::{DetailRef, QuantileChart, WindowChart};
 use super::with_detail;
+use crate::components::embed::{EmbedButton, EmbedChart};
 use crate::state::data::Loadable;
 
 const OPEN_ATTRIBUTE: &str = "open";
@@ -104,6 +107,7 @@ fn views(detail: &DetailRef) -> Html {
         <>
             <article class="card run-chart-card">
                 <h3>{"Latency percentiles"}</h3>
+                <EmbedButton chart={EmbedChart::Omb(OmbChartType::Quantiles)} />
                 <QuantileChart detail={detail.clone()} group={QuantileGroup::Latency} />
                 <p class="card-note">{ LATENCY_CURVES_NOTE }</p>
             </article>
@@ -125,12 +129,12 @@ fn views(detail: &DetailRef) -> Html {
     }
 }
 
-fn window_card(detail: &DetailRef, metric: WindowMetric, note: &'static str) -> Html {
+fn window_card(detail: &DetailRef, metric: WindowMetric, caption: &'static str) -> Html {
     html! {
         <article class="card run-chart-card">
             <h3>{ card_title(metric) }</h3>
             <WindowChart detail={detail.clone()} {metric} />
-            <p class="card-note">{ note }</p>
+            <p class="card-note">{ caption }</p>
         </article>
     }
 }
@@ -164,7 +168,7 @@ mod tests {
         let mut older_omb = without_errors.clone();
         older_omb.publish_errors_per_second.clear();
 
-        assert!(!without_errors.publish_errors_per_second.is_empty());
+        assert_ne!(without_errors.publish_errors_per_second, Vec::<f64>::new());
         assert_eq!(
             PublishErrors::of(&without_errors),
             PublishErrors::NoneFailed

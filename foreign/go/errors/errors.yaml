@@ -359,6 +359,18 @@
   code: 96
   format: "tiered data cannot be read from the object store; a retry does not help"
   fields: []
+- name: ReplyTooLarge
+  code: 97
+  format: "the reply is larger than the reply size limit"
+  fields: []
+- name: EpochRoutesRequired
+  code: 98
+  format: "the partition moved to another voter set, so this client must route by epoch"
+  fields: []
+- name: ReplyNeedsNewerProtocol
+  code: 99
+  format: "the reply needs a newer binary protocol than this connection negotiated"
+  fields: []
 - name: ClientNotFound
   code: 100
   format: "client with id: %d was not found."
@@ -534,6 +546,10 @@
 - name: TooManyStreams
   code: 1020
   format: "too many streams"
+  fields: []
+- name: ShadowStreamReadOnly
+  code: 1021
+  format: "the stream is a shadow of another cluster's stream and takes no writes"
   fields: []
 - name: CannotCreateTopicsDirectory
   code: 2000
@@ -917,7 +933,7 @@
   fields: []
 - name: CannotReadMessagePayload
   code: 4021
-  format: "cannot save messages to segment"
+  format: "cannot read message payload"
   fields: []
 - name: TooBigMessagePayload
   code: 4022
@@ -927,10 +943,13 @@
   code: 4023
   format: "too many messages"
   fields: []
+# Obsolete: nothing raises it, because an empty payload is valid.
 - name: EmptyMessagePayload
   code: 4024
   format: "empty message payload"
   fields: []
+# Obsolete: nothing raises it. An empty payload is valid, and a record that
+# does not decode raises 4021 CannotReadMessagePayload.
 - name: InvalidMessagePayloadLength
   code: 4025
   format: "invalid message payload length"
@@ -1408,3 +1427,123 @@
   fields:
     - name: OperationID
       type: uint64
+- name: ClusterRevisionChanged
+  code: 15000
+  format: "cluster membership changed since the revision the request expected"
+  fields: []
+- name: ClusterRequestMismatch
+  code: 15001
+  format: "cluster request identity was used with other parameters"
+  fields: []
+- name: ClusterOperationActive
+  code: 15002
+  format: "another cluster operation is in progress"
+  fields: []
+- name: ClusterOperationNotFound
+  code: 15003
+  format: "cluster operation not found"
+  fields: []
+- name: ClusterNodeConflict
+  code: 15004
+  format: "cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+  fields: []
+- name: ClusterHistoryFull
+  code: 15005
+  format: "cluster operation history is full"
+  fields: []
+- name: ClusterJoinRequiresAuth
+  code: 15006
+  format: "joining a cluster requires replica authentication"
+  fields: []
+- name: ClusterAdmissionRefused
+  code: 15007
+  format: "cluster admission refused"
+  fields: []
+- name: ClusterInvalidAdmissionExpiry
+  code: 15008
+  format: "cluster admission expiry is outside the allowed TTL window"
+  fields: []
+- name: ClusterMoveTargetUnchanged
+  code: 15009
+  format: "partition move target is the partition's current voter set"
+  fields: []
+- name: ClusterMovePrimaryNotInTarget
+  code: 15010
+  format: "partition move primary is not one of its target nodes"
+  fields: []
+- name: ClusterNodeStorageUnknown
+  code: 15011
+  format: "cluster node has no known storage incarnation"
+  fields: []
+- name: ClusterConfigurationEpochExhausted
+  code: 15012
+  format: "partition configuration epoch cannot advance"
+  fields: []
+- name: ClusterStaticDiskConflict
+  code: 15013
+  format: "static cluster node slot is bound to another disk"
+  fields: []
+- name: ClusterTransitionMismatch
+  code: 15014
+  format: "cluster transition report contradicts its operation"
+  fields: []
+- name: ClusterTransitionOutOfOrder
+  code: 15015
+  format: "cluster transition report precedes the step it follows"
+  fields: []
+- name: ClusterPlacementStale
+  code: 15030
+  format: "cluster placement step was planned against an older operation revision"
+  fields: []
+- name: ClusterNodeUnknown
+  code: 15031
+  format: "cluster node is not a member of the cluster"
+  fields: []
+- name: ClusterPlacementRefused
+  code: 15032
+  format: "cluster placement step breaks a placement rule"
+  fields: []
+- name: ClusterSpareInUse
+  code: 15033
+  format: "cluster spare node already stores partition copies"
+  fields: []
+- name: ClusterOperationFinished
+  code: 15034
+  format: "cluster operation already finished"
+  fields: []
+- name: ClusterNotMetadataVoter
+  code: 15040
+  format: "cluster node is not a voter of the metadata group"
+  fields: []
+- name: ClusterNotBoundLearner
+  code: 15041
+  format: "cluster node is not a bound learner of the metadata group"
+  fields: []
+- name: ClusterMetadataGroupTooSmall
+  code: 15042
+  format: "metadata group cannot lose its last voter"
+  fields: []
+- name: ClusterMetadataPrimaryNotInTarget
+  code: 15043
+  format: "metadata group primary is not one of its target voters"
+  fields: []
+- name: ClusterMoveTargetNotMetadataVoter
+  code: 15044
+  format: "partition move target is not yet a voter of the metadata group"
+  fields: []
+- name: ClusterNodeHoldsCopies
+  code: 15045
+  format: "cluster node still stores partition copies"
+  fields: []
+- name: ClusterVoterCertificateUnpinned
+  code: 15046
+  format: "cluster node has no replica certificate pin, which this cluster requires of every voter"
+  fields: []
+- name: ClusterStoreClaimHeld
+  code: 15051
+  format: "cluster node claims the store root until the claim moves to a successor"
+  fields: []
+- name: ClusterStoreObjectsHeld
+  code: 15052
+  format: "cluster node has store objects that it has not settled or handed to a successor"
+  fields: []

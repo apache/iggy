@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The `[external_auth]` section: the login callout to an outside service.
+
 use crate::ConfigurationError;
-use configs::ConfigEnv;
+use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyDuration, Validatable};
 use serde::{Deserialize, Serialize};
-use serde_with::DisplayFromStr;
 use serde_with::serde_as;
 
 /// External authentication callout configuration.
@@ -36,12 +37,17 @@ use serde_with::serde_as;
 #[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct ExternalAuthConfig {
+    /// Send the logins of users that the local store does not know to `url`.
     #[serde(default)]
     pub enabled: bool,
+    /// Endpoint of the outside service, an `http` or `https` URL with a host.
+    /// It counts as a secret: the env provider masks it in its log line, and
+    /// the serialized config leaves it out.
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub url: String,
-    #[serde_as(as = "DisplayFromStr")]
+    /// Longest wait for one callout, nonzero.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
     #[serde(default = "default_external_auth_timeout")]
     #[config_env(leaf)]
     pub timeout: IggyDuration,
@@ -83,7 +89,7 @@ impl Validatable<ConfigurationError> for ExternalAuthConfig {
                 return Err(ConfigurationError::InvalidConfigurationValue);
             }
         }
-        if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        if parsed.host_str().is_none_or(str::is_empty) {
             eprintln!("external_auth.url has no host");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }

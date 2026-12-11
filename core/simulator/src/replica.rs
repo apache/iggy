@@ -19,10 +19,13 @@ use crate::bus::{SharedSimOutbox, SimOutbox};
 use crate::client::SIM_STREAM_KEK;
 use crate::deps::SimSuperblock;
 use crate::deps::{MemStorage, SimJournal, SimMuxStateMachine, SimSnapshot};
+use crate::disk_incarnation;
 use configs::server::PersonalAccessTokenConfig;
 use configs::server::ServerConfig;
 use consensus::{
-    ClientTable, ConsensusClock, HistoryRecovery, LocalPipeline, Sequencer, VsrConsensus, VsrState,
+    ClientTable, ConsensusClock, GroupConfiguration, HistoryRecovery, Learner, LearnerSet,
+    LocalPipeline, MetadataBootstrap, MetadataRestore, ReplicaSet, Sequencer, VsrConsensus,
+    VsrState,
 };
 use futures::FutureExt;
 use iggy_common::variadic;
@@ -32,14 +35,16 @@ use message_bus::MessageBus;
 use metadata::change_log::{ChangeLog, MetadataChangeLog};
 use metadata::impls::metadata::IggySnapshot;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::impls::recovery::{remove_unlisted_segment_files, verify_checkpoint_pairing};
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
 use metadata::stm::snapshot::RestoreSnapshot;
 use metadata::stm::stream::{Streams, StreamsInner};
 use metadata::stm::user::{Users, UsersInner};
 use metadata::{AppliedFrontier, IggyMetadata, apply_committed_prepare};
-use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
+use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig, RepairRingBudget};
 use server::boot::ServerHost;
+use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
 use server::shell::ShellShardHandle;
 use server_common::crypto;
 use server_common::sharding::{METADATA_GROUP, ShardId};
@@ -103,15 +108,23 @@ pub const SIM_INBOX_CAPACITY: usize = 8192;
 ///
 /// A file that exists but does not load panics rather than reading as `None`:
 /// production refuses boot on a torn snapshot, and booting empty instead would turn
-/// a storage fault into the silent state loss this path exists to prevent.
+/// a storage fault into the silent state loss this path exists to prevent. A
+/// lookup that fails panics for the same reason.
 ///
 /// # Panics
-/// If `snapshot.bin` exists but cannot be read or decoded.
+/// If the lookup of `snapshot.bin` fails, or if it exists but cannot be read or
+/// decoded.
 fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u128)> {
     let path = data_dir
         .join(metadata::impls::METADATA_DIR)
         .join(metadata::impls::SNAPSHOT_FILE_NAME);
-    if !path.exists() {
+    let exists = path.try_exists().unwrap_or_else(|error| {
+        panic!(
+            "metadata checkpoint at {} cannot be looked up: {error}",
+            path.display(),
+        )
+    });
+    if !exists {
         return None;
     }
     let loaded = IggySnapshot::load(&path).unwrap_or_else(|error| {
@@ -144,10 +157,19 @@ fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u1
 /// for shard 0 and `Some` for every peer; the return bundle is `Some` only
 /// for shard 0.
 ///
+/// `repair_ring_bytes_max` is the repair ring budget of the shard, which the
+/// server bootstrap always sets. `None` leaves the rings to their
+/// per-partition caps.
+///
+/// `fence_storage` boots a multi-voter metadata replica as a server boot does:
+/// a probing backup that fences its storage until fresh peers bound its view.
+///
 /// # Panics
 /// Panics if `senders` is not in canonical order (a bug in the caller's
 /// mesh construction), or if `reader_bundle` disagrees with `shard_idx`
-/// (peer without a bundle, or shard 0 with one).
+/// (peer without a bundle, or shard 0 with one). Panics also if the
+/// superblock of shard 0 records a checkpoint that the root on disk does
+/// not pair with: the server refuses that boot.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn new_shard(
     replica_id: u8,
@@ -166,6 +188,7 @@ pub fn new_shard(
     metadata_journal: Option<Rc<SimJournal<MemStorage>>>,
     recovered_state: Option<&VsrState>,
     incarnation: u128,
+    fence_storage: bool,
     data_dir: Option<std::path::PathBuf>,
     system_path: &std::path::Path,
     seed_namespaces: &[(
@@ -174,6 +197,7 @@ pub fn new_shard(
         iggy_common::Durability,
     )],
     applied_frontier: Arc<AppliedFrontier>,
+    repair_ring_bytes_max: Option<usize>,
 ) -> (
     Rc<Replica>,
     Option<SimMetadataBundle>,
@@ -238,6 +262,32 @@ pub fn new_shard(
     let checkpoint_seq = local_checkpoint
         .as_ref()
         .map_or(0, |(snapshot, _)| snapshot.snapshot().sequence_number);
+    // As the server boot does, and in its order. First the pairing check: a
+    // root that does not pair with the superblock refuses the boot and keeps
+    // every file. Then the removal: the crash dropped the record of each
+    // segment file that no root lists, so nothing else removes such a file.
+    if let Some(data_dir) = data_dir.as_deref().filter(|_| shard_idx == 0) {
+        let metadata_dir = data_dir.join(metadata::impls::METADATA_DIR);
+        let checkpoint_checksum = local_checkpoint
+            .as_ref()
+            .map_or(0, |(_, checksum)| *checksum);
+        verify_checkpoint_pairing(
+            recovered_state,
+            checkpoint_seq,
+            checkpoint_checksum,
+            &metadata_dir,
+        )
+        .unwrap_or_else(|error| {
+            panic!("metadata checkpoint does not pair with the superblock: {error}")
+        });
+        remove_unlisted_segment_files(
+            &metadata_dir,
+            local_checkpoint
+                .as_ref()
+                .map_or_default(|(snapshot, _)| snapshot.segments()),
+        )
+        .expect("the metadata directory of a simulator replica is readable");
+    }
 
     let (recovered_commit, chain_break_op) = metadata_journal
         .as_ref()
@@ -286,15 +336,68 @@ pub fn new_shard(
     // by comparing against this exact value; anything else hashes to an
     // arbitrary shard with no metadata consensus.
     let metadata_consensus = (shard_idx == 0).then(|| {
-        let mut consensus = VsrConsensus::with_clock(
-            CLUSTER_ID,
+        let bus = SharedSimOutbox(Rc::clone(bus));
+        let bootstrap = read_bootstrap(system_path, replica_id);
+        let role = MetadataBootstrap::restore(
+            bootstrap.as_ref(),
             replica_id,
-            replica_count,
-            METADATA_GROUP,
-            SharedSimOutbox(Rc::clone(bus)),
-            LocalPipeline::new(),
-            clock.clone(),
-        );
+            disk_incarnation(replica_id),
+            recovered_state.and_then(|state| state.configuration.as_deref()),
+        )
+        .expect("metadata boot authority");
+        let configuration = match role {
+            MetadataRestore::Voter {
+                configuration,
+                entry_view: None,
+            } => configuration,
+            MetadataRestore::Learner { source, .. } => source,
+            MetadataRestore::Static => GroupConfiguration::derived(ReplicaSet::all(replica_count)),
+            // A source superblock resumes through its WAL before the driver enters the target.
+            MetadataRestore::Voter {
+                entry_view: Some(_),
+                ..
+            } => bootstrap.as_ref().expect("cut record").source,
+            role => panic!("cannot open metadata replica {replica_id} with role {role:?}"),
+        };
+        let mut consensus = if bootstrap.is_none() && replica_id < replica_count {
+            VsrConsensus::with_clock(
+                CLUSTER_ID,
+                replica_id,
+                replica_count,
+                METADATA_GROUP,
+                bus,
+                LocalPipeline::new(),
+                clock.clone(),
+            )
+        } else {
+            let members = configuration.members();
+            let voter = members.member(replica_id).is_some();
+            let learners = if voter {
+                LearnerSet::default()
+            } else {
+                let learner = Learner {
+                    node: replica_id,
+                    incarnation: disk_incarnation(replica_id),
+                };
+                LearnerSet::new(&members, &[learner]).expect("bound learner")
+            };
+            let constructor = if voter {
+                VsrConsensus::voter
+            } else {
+                VsrConsensus::learner
+            };
+            constructor(
+                CLUSTER_ID,
+                replica_id,
+                configuration,
+                learners,
+                METADATA_GROUP,
+                bus,
+                LocalPipeline::new(),
+                clock.clone(),
+            )
+            .expect("metadata role")
+        };
         // Seed-derived incarnation, bumped per restart by the harness, so a StartView
         // from a previous incarnation is ignored while replay stays deterministic; an
         // OS-random nonce would break byte-identical replay.
@@ -326,11 +429,18 @@ pub fn new_shard(
         // of an uncommitted suffix is skipped, since a rejoining replica is always a
         // backup.
         let restored_head = restored_op.unwrap_or(0);
-        if !solo && (restored_head > 0 || recovered_state.is_some() || has_checkpoint) {
+        if consensus.is_learner() {
+            consensus.begin_state_transfer_await();
+        } else if !solo
+            && (fence_storage || restored_head > 0 || recovered_state.is_some() || has_checkpoint)
+        {
             consensus.init_as_backup();
             consensus.begin_view_probe();
         } else {
             consensus.init();
+        }
+        if !solo && fence_storage {
+            consensus.require_recovery_view();
         }
         if let Some(head) = restored_op {
             let commit_watermark = recovered_commit;
@@ -376,6 +486,7 @@ pub fn new_shard(
     if let Some(coordinator) = metadata.coordinator.as_mut() {
         coordinator.use_synchronous_io();
     }
+    metadata.verify_checkpoints();
     // Default-config PAT cap, so the sim admits exactly what a
     // default-configured server does.
     metadata.set_max_tokens_per_user(PersonalAccessTokenConfig::default().max_tokens_per_user);
@@ -383,8 +494,10 @@ pub fn new_shard(
     // Both halves are load-bearing: the pairing keeps a later view-change superblock
     // write from regressing to `(0, 0)`, and the folded table is the floor the replayed
     // suffix advances, so a session below the drained prefix keeps its watermark.
+    // The seed takes the segment files that the loaded root lists, so the first
+    // root that drops one removes its file.
     if let Some((snapshot, checksum)) = local_checkpoint.as_ref() {
-        metadata.seed_checkpoint_ref(snapshot.snapshot().sequence_number, *checksum);
+        metadata.seed_checkpoint_ref(snapshot, *checksum);
         if let Some(table) = snapshot.snapshot().client_table.clone() {
             let restored = ClientTable::from_snapshot(table)
                 .expect("the local checkpoint's client table decodes");
@@ -497,6 +610,10 @@ pub fn new_shard(
     // `IggyShard::id`. Replica identity lives in `name` and in the VSR
     // ids carried by `PartitionConsensusConfig`.
     let partitions = IggyPartitions::new(ShardId::new(shard_idx), partitions_config);
+    let partitions = match repair_ring_bytes_max {
+        Some(bytes_max) => partitions.with_repair_rings(Rc::new(RepairRingBudget::new(bytes_max))),
+        None => partitions,
+    };
 
     // The host's handlers upgrade this weak self-reference per frame; it
     // stays `None` until the shard is built and downgraded into it below.
@@ -539,6 +656,7 @@ pub fn new_shard(
                 clock,
             ),
             None,
+            config.cluster.coordinator.skip_shard_zero_for_partitions,
             shard::metrics::ShardMetrics::for_shard(),
         )
         .expect("sim mesh senders are built in canonical order"),
@@ -546,6 +664,9 @@ pub fn new_shard(
 
     // The host needs the finished shard for internal completion submissions.
     *shard_handle.borrow_mut() = Some(Rc::downgrade(&shard));
+    if shard_idx == 0 {
+        server::boot::install_checkpoint_spawner(&shard);
+    }
     let mut stop_txs = Vec::new();
     if shell {
         let (stop_tx, stop_rx) = shard::channel(1);
@@ -572,4 +693,17 @@ pub fn new_shard(
         }
     }
     (shard, metadata_bundle, stop_txs)
+}
+
+pub(crate) fn read_bootstrap(directory: &std::path::Path, node: u8) -> Option<MetadataBootstrap> {
+    let path = directory.join(METADATA_BOOTSTRAP_FILE);
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let record = MetadataBootstrap::decode(&bytes).expect("valid metadata bootstrap");
+            assert_eq!((record.cluster, record.node), (CLUSTER_ID, node));
+            Some(record)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read metadata bootstrap: {error}"),
+    }
 }

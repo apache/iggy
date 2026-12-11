@@ -18,13 +18,14 @@
 //! The configuration table of the OMB compare page: one row per workload field, per setup value
 //! and per sidecar property, one column per run.
 
+use bench_dashboard_shared::format::group_digits;
 use bench_dashboard_shared::omb::compare::{OmbPropertyRow, OmbSetupField};
+use bench_dashboard_shared::omb::labels::{length_text, version_text};
 use bench_dashboard_shared::omb::setup::OmbSetup;
 use bench_dashboard_shared::omb::summary::OmbRunSummary;
 use bench_dashboard_shared::omb::workload::{OmbWorkloadField, OmbWorkloadKey};
 
-use crate::format::group_digits;
-use crate::pages::omb::common::{NOT_RECORDED, length_text, version_text};
+use crate::pages::omb::common::NOT_RECORDED;
 
 /// What a property cell shows for a run whose sidecar doesn't set the property.
 pub const NOT_SET: &str = "not set";
@@ -41,7 +42,7 @@ const SETUP_FIELDS: [OmbSetupField; 5] = [
     OmbSetupField::OmbGitref,
 ];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingRow {
     pub label: String,
     /// One per run, the baseline first.
@@ -95,15 +96,14 @@ pub fn setting_rows(runs: &[&OmbRunSummary]) -> Vec<SettingRow> {
     .chain(
         OmbWorkloadField::ALL
             .into_iter()
-            .filter(|field| *field != OmbWorkloadField::Name)
+            .filter(|workload_field| *workload_field != OmbWorkloadField::Name)
             .map(field),
     )
     .chain([row(WINDOWS_LABEL, &windows_text)]);
-    let setup = [recorded(VERSION_LABEL, &version_text)]
-        .into_iter()
-        .chain(SETUP_FIELDS.map(|field| {
-            recorded(&field.to_string(), &|run| {
-                setup_text(field, run.setup.as_ref())
+    let setup = std::iter::once(recorded(VERSION_LABEL, &version_text))
+        .chain(SETUP_FIELDS.map(|setup_field| {
+            recorded(&setup_field.to_string(), &|run| {
+                setup_text(setup_field, run.setup.as_ref())
             })
         }))
         .flatten();
@@ -121,7 +121,7 @@ pub fn setting_rows(runs: &[&OmbRunSummary]) -> Vec<SettingRow> {
     let (differing, equal): (Vec<_>, Vec<_>) = workload
         .chain(setup)
         .chain(properties)
-        .partition(|row| row.differs);
+        .partition(|setting| setting.differs);
     differing.into_iter().chain(equal).collect()
 }
 

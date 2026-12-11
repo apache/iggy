@@ -15,15 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Builds a producer and a consumer for one stream with `IggyStream`, sends
+//! three messages, prints them as the consumer gets them, and deletes the
+//! stream.
+
 use crate::shared::stream::PrintEventConsumer;
 use iggy::consumer_ext::IggyConsumerMessageExt;
 use iggy::prelude::*;
 use iggy_examples::shared;
+use std::error::Error;
 use std::str::FromStr;
 use tokio::sync::oneshot;
 
 #[tokio::main]
-async fn main() -> Result<(), IggyError> {
+async fn main() -> Result<(), Box<dyn Error>> {
     println!("Build iggy client and connect it.");
     let client = shared::client::build_client("test_stream", "test_topic", true).await?;
 
@@ -40,25 +45,25 @@ async fn main() -> Result<(), IggyError> {
 
     println!("Start message stream");
     let (sender, receiver) = oneshot::channel();
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         match consumer
             // PrintEventConsumer is imported from examples/src/shared/stream.rs
             .consume_messages(&PrintEventConsumer {}, receiver)
             .await
         {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(err) => eprintln!("Failed to consume messages: {err}"),
         }
-    });
+    }));
 
     println!("Send 3 test messages...");
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hello World")?)
         .await?;
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hola Iggy")?)
         .await?;
-    producer
+    let _: SendMessagesResponse = producer
         .send_one(IggyMessage::from_str("Hi Apache")?)
         .await?;
 
@@ -66,7 +71,9 @@ async fn main() -> Result<(), IggyError> {
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
 
     println!("Stop the message stream and shutdown iggy client");
-    sender.send(()).expect("Failed to send shutdown signal");
+    sender
+        .send(())
+        .map_err(|()| "Failed to send shutdown signal")?;
     let stream_id = Identifier::named(stream_config.producer_config().stream_name())?;
     client.delete_stream(&stream_id).await?;
     client.shutdown().await?;

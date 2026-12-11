@@ -44,13 +44,21 @@ use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use consensus::ReplicationStats;
 use iggy_binary_protocol::{COMMAND_TABLE, Command, command_index};
 use iggy_common::ConsumerKind;
-use message_bus::{ReplicaLinkMetrics, ReplicaReadMetrics};
+
+use partitions::CheckpointTrigger;
+use server_common::sharding::IggyNamespace;
+
+mod durability;
+mod long_term;
+mod object_store;
+mod partition_state;
+mod registration;
 
 /// Label for `frame_drops_total`.
 ///
@@ -75,6 +83,34 @@ pub struct FrameDropLabel {
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
 pub struct ConsumerOffsetKindLabel {
     pub kind: &'static str,
+}
+
+/// Label of the geo peer gauges: the origin name of the peer, as the
+/// configuration gives it.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoPeerLabel {
+    pub origin: String,
+}
+
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct CheckpointTriggerLabel {
+    pub trigger: &'static str,
+}
+
+/// Label of the geo peer request counters: the peer's origin and the
+/// request, `list` or `get`.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoPeerRequestLabel {
+    pub origin: String,
+    pub request: &'static str,
+}
+
+/// Label of the counters of a geo peer's copies that say why: the peer's
+/// origin and the reason.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoPeerReasonLabel {
+    pub origin: String,
+    pub reason: &'static str,
 }
 
 /// Label for `partition_frames_incarnation_mismatch_total`: the dropped
@@ -108,6 +144,25 @@ impl From<Command> for FrameCommandLabel {
             command: CommandLabel(command),
         }
     }
+}
+
+/// What one partition that places its batches has yet to rewrite into
+/// long-term segments, as the shard that leads it found at its last tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongTermLag {
+    pub namespace: IggyNamespace,
+    /// Messages it committed that no long-term segment holds.
+    pub messages: u64,
+    /// Bytes of those messages, `None` until its replica counted them.
+    pub bytes: Option<u64>,
+}
+
+/// The lags a shard reported last, and the list of the report before it,
+/// which the next report fills so that a tick allocates none.
+#[derive(Debug, Default)]
+struct LongTermLags {
+    reported: Vec<LongTermLag>,
+    spare: Vec<LongTermLag>,
 }
 
 /// Variant labels used in `frame_drops_total`. Exposed as constants to
@@ -187,6 +242,7 @@ pub mod frame_drop_reason {
     /// until they are aligned, a replication frame's consensus group gap-stops
     /// here.
     pub const UNSUPPORTED_OPERATION: &str = "unsupported_operation";
+
     /// A consensus frame failed typed decode for any other reason (corrupt
     /// header, bad size, client-bound command on the inbound path).
     pub const UNPARSABLE: &str = "unparsable";
@@ -203,13 +259,21 @@ pub mod frame_drop_reason {
     pub const SUBMIT_ABANDONED: &str = "submit_abandoned";
     /// A partition write's reply did not arrive within the submit budget.
     pub const SUBMIT_TIMEOUT: &str = "submit_timeout";
+    /// A frame names a member index its authenticated sender does not hold,
+    /// or a learner sent a frame only a voter may send.
+    pub const SENDER_UNBOUND: &str = "sender_unbound";
+    /// The frame was queued before its group installed its configuration.
+    pub const STALE_CONFIGURATION: &str = "stale_configuration";
+    /// The frame names another configuration epoch of its group than the one
+    /// installed here.
+    pub const EPOCH_MISMATCH: &str = "epoch_mismatch";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
 const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 11;
+const REASON_COUNT: usize = 14;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -236,6 +300,9 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::PARK_DROPPED,
     frame_drop_reason::SUBMIT_ABANDONED,
     frame_drop_reason::SUBMIT_TIMEOUT,
+    frame_drop_reason::SENDER_UNBOUND,
+    frame_drop_reason::STALE_CONFIGURATION,
+    frame_drop_reason::EPOCH_MISMATCH,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {
@@ -244,6 +311,149 @@ fn variant_index(s: &str) -> Option<usize> {
 
 fn reason_index(s: &str) -> Option<usize> {
     REASONS.iter().position(|r| *r == s)
+}
+
+/// What the tier store of a shard did to the puts it can send again, see
+/// [`crate::tier_service::TierStore`]. Clones count into the same counters.
+#[derive(Debug, Clone, Default)]
+pub struct TierStoreCounters {
+    put_retries: Counter,
+    second_attempts: Counter,
+    second_attempt_wins: Counter,
+    own_objects_found: Counter,
+    parts_uploads: Counter,
+    parts_uploads_completed: Counter,
+    parts_uploads_aborted: Counter,
+    parts_fallbacks: Counter,
+    parts_sent: Counter,
+}
+
+impl TierStoreCounters {
+    /// A put is sent again after an attempt that failed.
+    pub(crate) fn record_put_retry(&self) {
+        self.put_retries.inc();
+    }
+
+    /// A slow create-only put got a second attempt beside its first.
+    pub(crate) fn record_second_attempt(&self) {
+        self.second_attempts.inc();
+    }
+
+    /// The second attempt of a put stored the object first.
+    pub(crate) fn record_second_attempt_win(&self) {
+        self.second_attempt_wins.inc();
+    }
+
+    /// A create-only put that the store refused found the object that an
+    /// earlier attempt of the same put stored.
+    pub(crate) fn record_own_object_found(&self) {
+        self.own_objects_found.inc();
+    }
+
+    /// An upload in parts began.
+    pub(crate) fn record_parts_upload(&self) {
+        self.parts_uploads.inc();
+    }
+
+    /// An upload in parts created its object.
+    pub(crate) fn record_parts_upload_completed(&self) {
+        self.parts_uploads_completed.inc();
+    }
+
+    /// An upload in parts ended without its object and was aborted.
+    pub(crate) fn record_parts_upload_aborted(&self) {
+        self.parts_uploads_aborted.inc();
+    }
+
+    /// A put that would go up in parts went whole, because the store does
+    /// not take uploads in parts.
+    pub(crate) fn record_parts_fallback(&self) {
+        self.parts_fallbacks.inc();
+    }
+
+    /// One attempt at a part went out.
+    pub(crate) fn record_part_sent(&self) {
+        self.parts_sent.inc();
+    }
+
+    /// Test-only read: uploads in parts begun, completed, aborted, fallen
+    /// back to a whole put, and parts sent.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn parts_values(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.parts_uploads.get(),
+            self.parts_uploads_completed.get(),
+            self.parts_uploads_aborted.get(),
+            self.parts_fallbacks.get(),
+            self.parts_sent.get(),
+        )
+    }
+
+    /// Test-only read: put retries, second attempts, second attempt wins and
+    /// own objects found.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn values(&self) -> (u64, u64, u64, u64) {
+        (
+            self.put_retries.get(),
+            self.second_attempts.get(),
+            self.second_attempt_wins.get(),
+            self.own_objects_found.get(),
+        )
+    }
+
+    fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "object_store_put_retries",
+            "attempts at a put to the object store, whose body the shard holds in memory, after an \
+             attempt that failed",
+            self.put_retries.clone(),
+        );
+        registry.register(
+            "object_store_put_second_attempts",
+            "second attempts at a create-only put to the object store that ran past \
+             tiered_storage.second_attempt_after",
+            self.second_attempts.clone(),
+        );
+        registry.register(
+            "object_store_put_second_attempt_wins",
+            "create-only puts to the object store whose second attempt stored the object first",
+            self.second_attempt_wins.clone(),
+        );
+        registry.register(
+            "object_store_put_own_objects_found",
+            "create-only puts that the object store refused because an earlier attempt of the same \
+             put had stored the object, counted as stored",
+            self.own_objects_found.clone(),
+        );
+        registry.register(
+            "object_store_parts_uploads",
+            "uploads in parts of large objects to the object store that began",
+            self.parts_uploads.clone(),
+        );
+        registry.register(
+            "object_store_parts_uploads_completed",
+            "uploads in parts that created their object",
+            self.parts_uploads_completed.clone(),
+        );
+        registry.register(
+            "object_store_parts_uploads_aborted",
+            "uploads in parts that ended without their object and were aborted",
+            self.parts_uploads_aborted.clone(),
+        );
+        registry.register(
+            "object_store_parts_fallbacks",
+            "puts that would have gone up in parts and went whole, because the object store does \
+             not take uploads in parts",
+            self.parts_fallbacks.clone(),
+        );
+        registry.register(
+            "object_store_parts_sent",
+            "attempts at the parts of uploads in parts",
+            self.parts_sent.clone(),
+        );
+    }
 }
 
 #[derive(Clone, Default)]
@@ -333,6 +543,7 @@ impl DeferredPollMetrics {
 /// resolved at scrape time via the per-shard registry, not as a label.
 #[derive(Clone)]
 pub struct ShardMetrics {
+    pub placement: Arc<crate::coordinator::ShardPlacement>,
     partition_io_capacity: Gauge,
     partition_io_bytes_max: Gauge,
     partition_io_active_jobs: Gauge,
@@ -346,6 +557,8 @@ pub struct ShardMetrics {
     pub(crate) deferred_polls: DeferredPollMetrics,
     partition_wal_disk_bytes: Gauge,
     partition_wal_retained_bytes: Gauge,
+    partition_wal_reload_bytes: Gauge,
+    partition_wal_reload_budget_bytes: Gauge,
     partition_wal_queued_bytes: Gauge,
     partition_wal_in_flight_bytes: Gauge,
     partition_wal_checkpoints_pending: Gauge,
@@ -354,8 +567,27 @@ pub struct ShardMetrics {
     partition_wal_group_commit_waits: Counter,
     partition_repair_ring_entries: Gauge,
     partition_repair_ring_bytes: Gauge,
+    partition_repair_ring_budget_bytes: Gauge,
+    partition_repair_ring_charged_bytes: Gauge,
+    partition_journal_resident_bytes: Gauge,
+    partition_journal_command_bytes: Gauge,
+    partition_repair_ring_floor_bytes: Gauge,
+    partition_repair_ring_bodies_released: Counter,
+    partition_repair_ring_entries_dropped: Counter,
+    partition_journal_relief_bytes: Gauge,
+    partition_journal_relief_excluded_bytes: Gauge,
+    partition_journal_flushes_asked: Counter,
+    partition_journal_checkpoints_asked: Counter,
+    partition_journal_commands_released: Counter,
     partition_wal_checkpoints: Counter,
+    partition_wal_checkpoint_starts: Family<CheckpointTriggerLabel, Counter>,
+    checkpoint_start_counters: [Counter; CheckpointTrigger::COUNT],
+    partition_checkpoint_queue_length: Gauge,
+    partition_checkpoints_queued_in_flight: Gauge,
+    partition_stop_checkpoints_missed: Counter,
     partition_wal_errors: Counter,
+    partition_tick_visits: Counter,
+    partition_missed_wakeups: Counter,
     frame_drops: FrameDropMetrics,
     partitions_materialised_total: Counter,
     partitions_removed_total: Counter,
@@ -364,24 +596,69 @@ pub struct ShardMetrics {
     partitions_reconcile_repairs_total: Counter,
     partition_transfer_refusals_total: Counter,
     partition_applied_divergences_total: Counter,
+    partition_chain_rebuilds_total: Counter,
+    partition_chain_rebuild_refusals_total: Counter,
+    partitions_awaiting_chain_rebuild: Gauge,
+    partition_segment_verify_passes_total: Counter,
+    partition_stored_segments_verified_total: Counter,
+    partition_segment_verify_unanswered_total: Counter,
+    partition_stored_segments_missing: Gauge,
+    partition_stored_segments_diverged: Gauge,
     partitions_untrusted_log: Gauge,
+    partitions_merge_deadlocked: Gauge,
+    partitions_storage_recovering: Gauge,
+    partitions_awaiting_load: Gauge,
+    partitions_in_view_change: Gauge,
+    partition_view_change_votes_held: Gauge,
     partitions_under_replicated: Gauge,
     partitions_below_write_quorum: Gauge,
     partitions_owing_retirement: Gauge,
     partition_segment_upload_lag_seconds: Gauge,
+    partition_long_term_rewrite_lag_messages: Gauge,
+    partition_long_term_unannounced_objects: Gauge,
+    partition_long_term_merges_total: Counter,
+    partition_long_term_merged_segments_total: Counter,
+    partition_long_term_segments: Gauge,
+    partition_long_term_dead_objects: Gauge,
+    partition_long_term_trims_total: Counter,
+    partition_long_term_deleted_objects_total: Counter,
+    fresh_objects: Gauge,
+    fresh_object_bytes: Gauge,
+    fresh_object_oldest_age_seconds: Gauge,
+    fresh_objects_unnamed: Gauge,
+    fresh_objects_due: Gauge,
+    fresh_objects_proving: Gauge,
+    fresh_listings_truncated: Gauge,
+    fresh_sweeps_held: Gauge,
+    fresh_objects_deleted_total: Counter,
+    orphan_sweeps_total: Counter,
+    orphan_incarnations: Gauge,
+    orphan_incarnations_deleted_total: Counter,
+    orphan_objects_before_claim: Gauge,
+    orphan_identity_skips_total: Counter,
+    partition_long_term_backlog_bytes: Gauge,
+    partition_long_term_lags: Arc<Mutex<LongTermLags>>,
+    partition_long_term_delayed_sends_total: Counter,
     retirement_debts_paid_total: Counter,
     partition_frames_rejected_stale_total: Counter,
     partition_frames_rejected_ahead_total: Counter,
     partition_frames_incarnation_mismatch_total: Family<FrameCommandLabel, Counter>,
+    partition_frames_dropped_unbuilt_total: Counter,
+    partition_held_reads_expired_total: Counter,
+    partition_held_reads_refused_total: Counter,
+    partition_held_reads: Gauge,
     partition_requests_denied_transient_total: Counter,
     partition_prepare_gap_drops_total: Counter,
     metadata_prepare_gap_drops_total: Counter,
     partition_applied_log_contradictions_total: Counter,
     metadata_applied_log_contradictions_total: Counter,
     metadata_read_frontier_refusals_total: Counter,
+    partition_request_frontier_refusals_total: Counter,
     client_requests_denied_queue_full_total: Counter,
     replica_socket_reads_total: Counter,
     replica_inbound_frames_total: Counter,
+    commit_batches: BatchCounters,
+    commit_reply_batches: BatchCounters,
     replica_outbound_drops_total: Counter,
     replication_live_refusals_total: Counter,
     replication_replayed_prepares_total: Counter,
@@ -399,6 +676,69 @@ pub struct ShardMetrics {
     /// How late each consensus tick of the message pump ran after its timer
     /// was due: the time the shard's thread spent on other work first.
     pump_tick_lateness: Histogram,
+    /// Fresh objects this shard stored, the ones the store refused, and the
+    /// bytes of the stored ones.
+    fresh_uploads_total: Counter,
+    fresh_upload_failures_total: Counter,
+    fresh_upload_bytes_total: Counter,
+    /// Attempts at storing a fresh object after one that failed.
+    fresh_upload_retries_total: Counter,
+    /// Sends to partitions that place their batches that this shard answered
+    /// as not accepted, before or after it stored their messages.
+    fresh_sends_denied_total: Counter,
+    /// Of those, the sends turned away because the waiting sends of their
+    /// partition held its share of the bytes, and because the waiting sends
+    /// of the shard held all the bytes they may: the bounds
+    /// `tiered_storage.fresh_partition_pending_bytes` and
+    /// `tiered_storage.fresh_pending_bytes`.
+    fresh_sends_denied_partition_share_total: Counter,
+    fresh_sends_denied_shard_cap_total: Counter,
+    /// Fresh objects whose upload holds one of the shard's upload slots.
+    fresh_uploads_in_flight: Gauge,
+    /// Sends whose messages this shard holds or stored and whose request
+    /// has not reached its partition.
+    fresh_staged_sends: Gauge,
+    /// The three parts of a send to a partition that places its batches:
+    /// the wait of its upload window, the upload of its fresh object, and
+    /// the commit of where its messages sit.
+    fresh_window_wait: Histogram,
+    fresh_upload: Histogram,
+    fresh_commit: Histogram,
+    /// Bytes of each fresh object this shard stored. Objects far below
+    /// `FRESH_OBJECT_BYTES` under load mean that windows close with few
+    /// sends, so the store is asked for more objects than the load needs.
+    fresh_object_size: Histogram,
+    /// How long the oldest proof row of a batch that committed has waited
+    /// for a stored object to carry it. Another cluster reads a batch only
+    /// once its row is stored.
+    fresh_proof_lag_seconds: Gauge<f64, AtomicU64>,
+    /// Fresh objects this shard stored that carry proof rows and no data,
+    /// because no window closed soon enough after their batches committed.
+    fresh_confirmations_total: Counter,
+    /// Blocks of objects that polls took from the read cache of the shard,
+    /// and the blocks they fetched or waited for.
+    remote_read_block_hits_total: Counter,
+    remote_read_block_misses_total: Counter,
+    /// First reads of blocks that readahead fetched, and the blocks it
+    /// fetched.
+    remote_read_ahead_hits_total: Counter,
+    remote_read_blocks_fetched_ahead_total: Counter,
+    /// Bytes of the GETs that polls waited for, and of the GETs of readahead.
+    remote_read_demand_bytes_total: Counter,
+    remote_read_ahead_bytes_total: Counter,
+    /// Bytes that the read cache holds.
+    remote_read_cache_bytes: Gauge,
+    /// Of those, bytes of the fresh objects this shard uploaded that it
+    /// holds for the polls of their partitions.
+    remote_read_held_bytes: Gauge,
+    /// Fresh objects the shard stopped holding once the long-term floors of
+    /// their partitions passed them.
+    remote_read_fresh_releases_total: Counter,
+    /// Bytes of long-term segments that rewrites handed to the read cache.
+    remote_read_carried_bytes_total: Counter,
+    /// Blocks and objects that left the read cache because their partition
+    /// was over its limit.
+    remote_read_limit_evictions_total: Counter,
     /// 1 while this node passes the store identity check of tiered storage.
     /// Both object store gauges hold for the whole node, so every shard
     /// exports the same ones, see [`Self::share_object_store_gauges`].
@@ -406,6 +746,91 @@ pub struct ShardMetrics {
     /// 1 while the object store did not answer the last read of its identity
     /// object: the boot probe, then each identity check.
     object_store_unreachable: Gauge,
+    /// What the tier store of this shard did to its puts.
+    tier_store: TierStoreCounters,
+    /// Per geo peer, 1 while this node reads the peer: a check verified the
+    /// cluster that owns the peer's root. Node-wide like the object store
+    /// gauges.
+    geo_peer_identity_verified: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer, 1 while the peer's store did not answer the last read of
+    /// its identity object.
+    geo_peer_unreachable: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer, 1 once committed metadata retired its origin, so this
+    /// node follows nothing of it again.
+    geo_peer_retired: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer, the shadow topics that serve what they hold because the
+    /// peer's store did not answer the last listing of its topic objects. Set
+    /// by the metadata primary.
+    geo_shadow_topics_stale: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer and request, the manifest listings and reads this shard
+    /// sent to the peer's store.
+    geo_peer_manifest_requests_total: Family<GeoPeerRequestLabel, Counter>,
+    /// Per geo peer and request, the ones of those that failed.
+    geo_peer_manifest_failures_total: Family<GeoPeerRequestLabel, Counter>,
+    /// Per geo peer, the manifests that the shadow partitions here refused
+    /// to commit: the alarm of a manifest that goes back, names another
+    /// incarnation or does not check.
+    geo_peer_manifests_refused_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the commands that committed its manifests, as the
+    /// primaries here proposed them.
+    geo_peer_manifest_commands_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the Unix time in seconds of the last listing of its
+    /// manifests that succeeded. Set by shard 0.
+    geo_peer_manifest_listed_seconds: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer, the shadow partitions whose primary is here and whose
+    /// committed manifest is behind the one the peer lists.
+    geo_shadow_partitions_behind: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer, how long the furthest behind of those has been behind,
+    /// in seconds.
+    geo_shadow_manifest_lag_seconds: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer and request, the listings and reads of its consumer
+    /// group positions that this shard sent to its store.
+    geo_peer_position_requests_total: Family<GeoPeerRequestLabel, Counter>,
+    /// Per geo peer and request, the ones of those that failed.
+    geo_peer_position_failures_total: Family<GeoPeerRequestLabel, Counter>,
+    /// Per geo peer, the positions of its consumer groups that the
+    /// partitions here proposed to take.
+    geo_peer_positions_adopted_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that the copies here stored in the
+    /// node's own store.
+    geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the copy passes that stopped early.
+    geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that waited too long for their copy and
+    /// that shadow partitions here serve from the peer's store.
+    geo_peer_copy_exposed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the objects of its segments that the store copied
+    /// inside itself for the copies here.
+    geo_peer_server_side_copies_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those objects.
+    geo_peer_server_side_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the objects that the copies here streamed
+    /// through the node rather than copy inside the store.
+    geo_peer_copy_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer and reason, the refusals of a copy inside the store,
+    /// after each of which the copies stream for a while.
+    geo_peer_server_side_copy_refusals_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer, the objects of the copies here that were deleted.
+    geo_peer_copy_deleted_objects_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that the shadow partitions here list and
+    /// their copies do not hold yet.
+    geo_peer_copy_behind_segments: Family<GeoPeerLabel, Gauge>,
+    /// Objects of consumer group positions that this shard stored in the
+    /// node's store.
+    geo_positions_stored_total: Counter,
+    /// The ones of those that the store refused.
+    geo_positions_store_failures_total: Counter,
+    /// Offset stores of consumer groups on geo and shadow partitions that
+    /// were answered once the node's store held their positions.
+    geo_positions_commits_confirmed_total: Counter,
+    /// The ones answered `TransientNotCommitted` instead, as their positions
+    /// were not stored in time or their partitions stopped being led here.
+    geo_positions_commits_uncertain_total: Counter,
+    /// 1 while the group polls of geo and shadow partitions on this shard
+    /// wait for the first positions of every geo peer since the node started.
+    geo_positions_resume_waiting: Gauge,
 }
 
 impl ShardMetrics {
@@ -414,6 +839,14 @@ impl ShardMetrics {
     /// appear in the label set (see [`FrameDropLabel`] doc).
     #[must_use]
     pub fn for_shard() -> Self {
+        Self::with_placement(Arc::default())
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn with_placement(placement: Arc<crate::coordinator::ShardPlacement>) -> Self {
+        let partitions_awaiting_load = Gauge::default();
+        partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
         let cached_counters = Arc::new(std::array::from_fn(|_| {
             std::array::from_fn(|_| OnceLock::new())
@@ -429,6 +862,15 @@ impl ShardMetrics {
                 })
                 .clone()
         });
+        let partition_wal_checkpoint_starts: Family<CheckpointTriggerLabel, Counter> =
+            Family::default();
+        let checkpoint_start_counters = CheckpointTrigger::ALL.map(|trigger| {
+            partition_wal_checkpoint_starts
+                .get_or_create(&CheckpointTriggerLabel {
+                    trigger: trigger.as_str(),
+                })
+                .clone()
+        });
         let partition_consumer_offsets_stranded: Family<ConsumerOffsetKindLabel, Gauge> =
             Family::default();
         let consumer_offset_stranded_gauges = ConsumerKind::ALL.map(|kind| {
@@ -439,6 +881,7 @@ impl ShardMetrics {
                 .clone()
         });
         Self {
+            placement,
             partition_io_capacity: Gauge::default(),
             partition_io_bytes_max: Gauge::default(),
             partition_io_active_jobs: Gauge::default(),
@@ -451,6 +894,8 @@ impl ShardMetrics {
             deferred_polls: DeferredPollMetrics::default(),
             partition_wal_disk_bytes: Gauge::default(),
             partition_wal_retained_bytes: Gauge::default(),
+            partition_wal_reload_bytes: Gauge::default(),
+            partition_wal_reload_budget_bytes: Gauge::default(),
             partition_wal_queued_bytes: Gauge::default(),
             partition_wal_in_flight_bytes: Gauge::default(),
             partition_wal_checkpoints_pending: Gauge::default(),
@@ -459,8 +904,27 @@ impl ShardMetrics {
             partition_wal_group_commit_waits: Counter::default(),
             partition_repair_ring_entries: Gauge::default(),
             partition_repair_ring_bytes: Gauge::default(),
+            partition_repair_ring_budget_bytes: Gauge::default(),
+            partition_repair_ring_charged_bytes: Gauge::default(),
+            partition_journal_resident_bytes: Gauge::default(),
+            partition_journal_command_bytes: Gauge::default(),
+            partition_repair_ring_floor_bytes: Gauge::default(),
+            partition_repair_ring_bodies_released: Counter::default(),
+            partition_repair_ring_entries_dropped: Counter::default(),
+            partition_journal_relief_bytes: Gauge::default(),
+            partition_journal_relief_excluded_bytes: Gauge::default(),
+            partition_journal_flushes_asked: Counter::default(),
+            partition_journal_checkpoints_asked: Counter::default(),
+            partition_journal_commands_released: Counter::default(),
             partition_wal_checkpoints: Counter::default(),
+            partition_wal_checkpoint_starts,
+            checkpoint_start_counters,
+            partition_checkpoint_queue_length: Gauge::default(),
+            partition_checkpoints_queued_in_flight: Gauge::default(),
+            partition_stop_checkpoints_missed: Counter::default(),
             partition_wal_errors: Counter::default(),
+            partition_tick_visits: Counter::default(),
+            partition_missed_wakeups: Counter::default(),
             frame_drops: FrameDropMetrics {
                 total: frame_drops_total,
                 cached_counters,
@@ -472,24 +936,69 @@ impl ShardMetrics {
             partitions_reconcile_repairs_total: Counter::default(),
             partition_transfer_refusals_total: Counter::default(),
             partition_applied_divergences_total: Counter::default(),
+            partition_chain_rebuilds_total: Counter::default(),
+            partition_chain_rebuild_refusals_total: Counter::default(),
+            partitions_awaiting_chain_rebuild: Gauge::default(),
+            partition_segment_verify_passes_total: Counter::default(),
+            partition_stored_segments_verified_total: Counter::default(),
+            partition_segment_verify_unanswered_total: Counter::default(),
+            partition_stored_segments_missing: Gauge::default(),
+            partition_stored_segments_diverged: Gauge::default(),
             partitions_untrusted_log: Gauge::default(),
+            partitions_merge_deadlocked: Gauge::default(),
+            partitions_storage_recovering: Gauge::default(),
+            partitions_awaiting_load,
+            partitions_in_view_change: Gauge::default(),
+            partition_view_change_votes_held: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
             partitions_below_write_quorum: Gauge::default(),
             partitions_owing_retirement: Gauge::default(),
             partition_segment_upload_lag_seconds: Gauge::default(),
+            partition_long_term_rewrite_lag_messages: Gauge::default(),
+            partition_long_term_unannounced_objects: Gauge::default(),
+            partition_long_term_merges_total: Counter::default(),
+            partition_long_term_merged_segments_total: Counter::default(),
+            partition_long_term_segments: Gauge::default(),
+            partition_long_term_dead_objects: Gauge::default(),
+            partition_long_term_trims_total: Counter::default(),
+            partition_long_term_deleted_objects_total: Counter::default(),
+            fresh_objects: Gauge::default(),
+            fresh_object_bytes: Gauge::default(),
+            fresh_object_oldest_age_seconds: Gauge::default(),
+            fresh_objects_unnamed: Gauge::default(),
+            fresh_objects_due: Gauge::default(),
+            fresh_objects_proving: Gauge::default(),
+            fresh_listings_truncated: Gauge::default(),
+            fresh_sweeps_held: Gauge::default(),
+            fresh_objects_deleted_total: Counter::default(),
+            orphan_sweeps_total: Counter::default(),
+            orphan_incarnations: Gauge::default(),
+            orphan_incarnations_deleted_total: Counter::default(),
+            orphan_objects_before_claim: Gauge::default(),
+            orphan_identity_skips_total: Counter::default(),
+            partition_long_term_backlog_bytes: Gauge::default(),
+            partition_long_term_lags: Arc::default(),
+            partition_long_term_delayed_sends_total: Counter::default(),
             retirement_debts_paid_total: Counter::default(),
             partition_frames_rejected_stale_total: Counter::default(),
             partition_frames_rejected_ahead_total: Counter::default(),
             partition_frames_incarnation_mismatch_total: Family::default(),
+            partition_frames_dropped_unbuilt_total: Counter::default(),
+            partition_held_reads_expired_total: Counter::default(),
+            partition_held_reads_refused_total: Counter::default(),
+            partition_held_reads: Gauge::default(),
             partition_requests_denied_transient_total: Counter::default(),
             partition_prepare_gap_drops_total: Counter::default(),
             metadata_prepare_gap_drops_total: Counter::default(),
             partition_applied_log_contradictions_total: Counter::default(),
             metadata_applied_log_contradictions_total: Counter::default(),
             metadata_read_frontier_refusals_total: Counter::default(),
+            partition_request_frontier_refusals_total: Counter::default(),
             client_requests_denied_queue_full_total: Counter::default(),
             replica_socket_reads_total: Counter::default(),
             replica_inbound_frames_total: Counter::default(),
+            commit_batches: BatchCounters::default(),
+            commit_reply_batches: BatchCounters::default(),
             replica_outbound_drops_total: Counter::default(),
             replication_live_refusals_total: Counter::default(),
             replication_replayed_prepares_total: Counter::default(),
@@ -505,1008 +1014,65 @@ impl ShardMetrics {
             fetches: FetchMetrics::new(),
             readiness_push_to_fire: latency_histogram(),
             pump_tick_lateness: latency_histogram(),
+            fresh_uploads_total: Counter::default(),
+            fresh_upload_failures_total: Counter::default(),
+            fresh_upload_bytes_total: Counter::default(),
+            fresh_upload_retries_total: Counter::default(),
+            fresh_sends_denied_total: Counter::default(),
+            fresh_sends_denied_partition_share_total: Counter::default(),
+            fresh_sends_denied_shard_cap_total: Counter::default(),
+            fresh_uploads_in_flight: Gauge::default(),
+            fresh_staged_sends: Gauge::default(),
+            fresh_window_wait: fresh_latency_histogram(),
+            fresh_upload: fresh_latency_histogram(),
+            fresh_commit: fresh_latency_histogram(),
+            fresh_object_size: fresh_object_size_histogram(),
+            fresh_proof_lag_seconds: Gauge::default(),
+            fresh_confirmations_total: Counter::default(),
+            remote_read_block_hits_total: Counter::default(),
+            remote_read_block_misses_total: Counter::default(),
+            remote_read_ahead_hits_total: Counter::default(),
+            remote_read_blocks_fetched_ahead_total: Counter::default(),
+            remote_read_demand_bytes_total: Counter::default(),
+            remote_read_ahead_bytes_total: Counter::default(),
+            remote_read_cache_bytes: Gauge::default(),
+            remote_read_held_bytes: Gauge::default(),
+            remote_read_fresh_releases_total: Counter::default(),
+            remote_read_carried_bytes_total: Counter::default(),
+            remote_read_limit_evictions_total: Counter::default(),
             object_store_identity_verified: Gauge::default(),
             object_store_unreachable: Gauge::default(),
+            tier_store: TierStoreCounters::default(),
+            geo_peer_identity_verified: Family::default(),
+            geo_peer_unreachable: Family::default(),
+            geo_peer_retired: Family::default(),
+            geo_shadow_topics_stale: Family::default(),
+            geo_peer_manifest_requests_total: Family::default(),
+            geo_peer_manifest_failures_total: Family::default(),
+            geo_peer_manifests_refused_total: Family::default(),
+            geo_peer_manifest_commands_total: Family::default(),
+            geo_peer_manifest_listed_seconds: Family::default(),
+            geo_shadow_partitions_behind: Family::default(),
+            geo_shadow_manifest_lag_seconds: Family::default(),
+            geo_peer_position_requests_total: Family::default(),
+            geo_peer_position_failures_total: Family::default(),
+            geo_peer_positions_adopted_total: Family::default(),
+            geo_peer_copied_segments_total: Family::default(),
+            geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_copy_failures_total: Family::default(),
+            geo_peer_copy_exposed_segments_total: Family::default(),
+            geo_peer_server_side_copies_total: Family::default(),
+            geo_peer_server_side_copied_bytes_total: Family::default(),
+            geo_peer_copy_fallbacks_total: Family::default(),
+            geo_peer_server_side_copy_refusals_total: Family::default(),
+            geo_peer_copy_deleted_objects_total: Family::default(),
+            geo_peer_copy_behind_segments: Family::default(),
+            geo_positions_stored_total: Counter::default(),
+            geo_positions_store_failures_total: Counter::default(),
+            geo_positions_commits_confirmed_total: Counter::default(),
+            geo_positions_commits_uncertain_total: Counter::default(),
+            geo_positions_resume_waiting: Gauge::default(),
         }
-    }
-
-    /// Counts a client request by its command `code`. A code that the
-    /// command table does not hold counts as `unknown`.
-    pub fn record_client_request(&self, code: u32) {
-        self.client_requests.record(code);
-    }
-
-    /// Counts one answered fetch (109).
-    pub fn record_fetch(&self, fetch: &FetchRecord) {
-        self.fetches.record(fetch);
-    }
-
-    pub(crate) fn record_readiness_push_to_fire(&self, elapsed: Duration) {
-        self.readiness_push_to_fire.observe(elapsed.as_secs_f64());
-    }
-
-    pub(crate) fn record_pump_tick_lateness(&self, lateness: Duration) {
-        self.pump_tick_lateness.observe(lateness.as_secs_f64());
-    }
-
-    /// Set `object_store_identity_verified`, for every shard that shares it.
-    pub fn set_object_store_identity_verified(&self, verified: bool) {
-        self.object_store_identity_verified.set(i64::from(verified));
-    }
-
-    /// Set `object_store_unreachable`, for every shard that shares it.
-    pub fn set_object_store_unreachable(&self, unreachable: bool) {
-        self.object_store_unreachable.set(i64::from(unreachable));
-    }
-
-    /// Export the object store gauges of `node` from this shard as well.
-    /// Only the boot probe and the store identity check of shard 0 set them.
-    pub fn share_object_store_gauges(&mut self, node: &Self) {
-        self.object_store_identity_verified = node.object_store_identity_verified.clone();
-        self.object_store_unreachable = node.object_store_unreachable.clone();
-    }
-
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn object_store_identity_verified_value(&self) -> bool {
-        self.object_store_identity_verified.get() != 0
-    }
-
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn object_store_unreachable_value(&self) -> bool {
-        self.object_store_unreachable.get() != 0
-    }
-
-    pub fn record_persistence(&self, metrics: &partitions::PersistenceMetrics) {
-        self.partition_wal_disk_bytes
-            .set(i64::try_from(metrics.disk_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_retained_bytes
-            .set(i64::try_from(metrics.retained_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_queued_bytes
-            .set(i64::try_from(metrics.queued_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_in_flight_bytes
-            .set(i64::try_from(metrics.in_flight_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_checkpoints_pending
-            .set(i64::try_from(metrics.checkpoints_pending).unwrap_or(i64::MAX));
-        self.partition_wal_batches.inc_by(metrics.completed_batches);
-        self.partition_wal_prepares.inc_by(metrics.batched_prepares);
-        self.partition_wal_group_commit_waits
-            .inc_by(metrics.group_commit_waits);
-        self.partition_wal_checkpoints
-            .inc_by(metrics.completed_checkpoints);
-        self.partition_wal_errors.inc_by(metrics.failed_writes);
-    }
-
-    /// Fold one sweep's worth of replica socket-read deltas in.
-    ///
-    /// Deltas, never running totals: [`ReplicaReadMetrics`] comes from a
-    /// take that resets the source, so feeding cumulative values here
-    /// would double count every sweep. Both counters stay at zero on a
-    /// shard that owns no plaintext replica link, which is what makes
-    /// them identify the link shard.
-    pub fn record_replica_reads(&self, metrics: &ReplicaReadMetrics) {
-        self.replica_socket_reads_total.inc_by(metrics.reads);
-        self.replica_inbound_frames_total.inc_by(metrics.frames);
-    }
-
-    /// Fold one sweep's replica link events in. The counters take deltas,
-    /// as in [`Self::record_replica_reads`]; `bundles_up` is a gauge.
-    /// Bundles, preambles and their refusals live on shard 0 only, so the
-    /// other shards report zero there.
-    pub fn record_replica_link_stats(&self, stats: &ReplicaLinkMetrics) {
-        self.replica_bundle_teardowns_total
-            .inc_by(stats.bundle_teardowns);
-        self.replica_preamble_refusals_total
-            .inc_by(stats.preamble_refusals);
-        self.replica_handshake_failures_total
-            .inc_by(stats.handshake_failures);
-        self.replica_outbound_drops_total
-            .inc_by(stats.outbound_drops);
-        self.replica_bundles_up
-            .set(i64::try_from(stats.bundles_up).unwrap_or(i64::MAX));
-    }
-
-    /// Fold one sweep's replication flow events in, drained by
-    /// `VsrConsensus::take_replication_stats`. Both stay at zero while every
-    /// backup keeps up, so a nonzero value on a run with no fault means that
-    /// flow control held prepares back.
-    pub fn record_replication(&self, stats: ReplicationStats) {
-        self.replication_live_refusals_total
-            .inc_by(stats.live_refusals);
-        self.replication_replayed_prepares_total
-            .inc_by(stats.replayed);
-    }
-
-    /// Snapshot of `replication_live_refusals_total`. Test/simulator accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn replication_live_refusals_value(&self) -> u64 {
-        self.replication_live_refusals_total.get()
-    }
-
-    /// Snapshot of `replication_replayed_prepares_total`. Test/simulator accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn replication_replayed_prepares_value(&self) -> u64 {
-        self.replication_replayed_prepares_total.get()
-    }
-
-    fn register_persistence(&self, registry: &mut Registry) {
-        registry.register(
-            "partition_wal_disk_bytes",
-            "active partition WAL bytes",
-            self.partition_wal_disk_bytes.clone(),
-        );
-        registry.register(
-            "partition_wal_retained_bytes",
-            "retained partition prepare bytes charged to the WAL budget",
-            self.partition_wal_retained_bytes.clone(),
-        );
-        registry.register(
-            "partition_wal_queued_bytes",
-            "queued partition WAL bytes",
-            self.partition_wal_queued_bytes.clone(),
-        );
-        registry.register(
-            "partition_wal_in_flight_bytes",
-            "partition WAL bytes being written",
-            self.partition_wal_in_flight_bytes.clone(),
-        );
-        registry.register(
-            "partition_wal_checkpoints_pending",
-            "partition checkpoints awaiting storage completion",
-            self.partition_wal_checkpoints_pending.clone(),
-        );
-        registry.register(
-            "partition_wal_batches",
-            "completed partition WAL durability batches",
-            self.partition_wal_batches.clone(),
-        );
-        registry.register(
-            "partition_wal_prepares",
-            "prepares covered by completed partition WAL batches",
-            self.partition_wal_prepares.clone(),
-        );
-        registry.register(
-            "partition_wal_group_commit_waits",
-            "durable groups that took the optional pre-barrier wait",
-            self.partition_wal_group_commit_waits.clone(),
-        );
-        registry.register(
-            "partition_repair_ring_entries",
-            "committed entries this shard's partitions retain for peer repair",
-            self.partition_repair_ring_entries.clone(),
-        );
-        registry.register(
-            "partition_repair_ring_bytes",
-            "payload bytes this shard's partitions retain for peer repair, excluding allocation overhead",
-            self.partition_repair_ring_bytes.clone(),
-        );
-        registry.register(
-            "partition_wal_checkpoints",
-            "completed partition WAL checkpoints",
-            self.partition_wal_checkpoints.clone(),
-        );
-        registry.register(
-            "partition_wal_errors",
-            "partition WAL writer failures",
-            self.partition_wal_errors.clone(),
-        );
-    }
-
-    pub(crate) fn set_partition_io_limits(&self, capacity: usize, bytes_max: usize) {
-        self.partition_io_capacity
-            .set(i64::try_from(capacity).unwrap_or(i64::MAX));
-        self.partition_io_bytes_max
-            .set(i64::try_from(bytes_max).unwrap_or(i64::MAX));
-    }
-
-    pub(crate) fn partition_io_fenced_counter(&self) -> Counter {
-        self.partition_io_fenced.clone()
-    }
-
-    pub(crate) fn partition_io_timeouts_counter(&self) -> Counter {
-        self.partition_io_timeouts.clone()
-    }
-
-    pub(crate) fn set_partition_io(
-        &self,
-        active: usize,
-        queued: usize,
-        bytes: usize,
-        waiting: usize,
-        quarantined: usize,
-    ) {
-        self.partition_io_active_jobs
-            .set(i64::try_from(active).unwrap_or(i64::MAX));
-        self.partition_io_queued_results
-            .set(i64::try_from(queued).unwrap_or(i64::MAX));
-        self.partition_io_charged_bytes
-            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
-        self.partition_io_wait_depth
-            .set(i64::try_from(waiting).unwrap_or(i64::MAX));
-        self.partition_io_quarantined_jobs
-            .set(i64::try_from(quarantined).unwrap_or(i64::MAX));
-    }
-
-    /// Republished by every partition sweep: what the repair rings on this
-    /// shard actually hold, which the configured per-partition ceilings do not
-    /// say. The ceilings multiply by the partition count on every replica, so
-    /// this is the only place an operator can see the real cost of raising
-    /// them.
-    pub fn set_repair_ring(&self, entries: usize, bytes: u64) {
-        self.partition_repair_ring_entries
-            .set(i64::try_from(entries).unwrap_or(i64::MAX));
-        self.partition_repair_ring_bytes
-            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
-    }
-
-    /// Count consumer offset capacity denials from explicit client requests
-    /// and automatic commit admission during poll completion.
-    pub fn record_consumer_offset_denied(&self, kind: ConsumerKind) {
-        self.consumer_offset_denied_counters[kind.index()].inc();
-    }
-
-    /// Republished by every partition sweep: the sum over this shard's
-    /// partitions of offset keys whose file could not be loaded or unlinked.
-    /// Such a key stays counted against `consumer_offsets_max` until a later
-    /// store or delete of it succeeds, so a non-zero value that never falls is
-    /// an offsets directory an operator has to repair.
-    pub fn set_consumer_offsets_stranded(&self, kind: ConsumerKind, count: usize) {
-        self.consumer_offset_stranded_gauges[kind.index()]
-            .set(i64::try_from(count).unwrap_or(i64::MAX));
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn consumer_offset_denied_value(&self, kind: ConsumerKind) -> u64 {
-        self.consumer_offset_denied_counters[kind.index()].get()
-    }
-
-    /// Bumped every time a client request is answered with a retryable denial
-    /// because that client already has the maximum number of requests queued
-    /// behind one the shard has not answered yet.
-    ///
-    /// The queue only grows while a client pipelines faster than its own
-    /// frames are served, so a sustained rate means one connection is stalled
-    /// on something - a held metadata read, a slow commit - while it keeps
-    /// sending.
-    pub fn record_client_request_denied_queue_full(&self) {
-        self.client_requests_denied_queue_full_total.inc();
-    }
-
-    /// Current value of [`Self::record_client_request_denied_queue_full`], for
-    /// tests that assert the denial was counted.
-    #[must_use]
-    pub fn client_requests_denied_queue_full_value(&self) -> u64 {
-        self.client_requests_denied_queue_full_total.get()
-    }
-
-    /// Bumped every time a metadata read is refused because this node's
-    /// applied frontier never reached what the caller was told committed.
-    ///
-    /// The counter is the signal, not a log line: a node that lags durably
-    /// refuses every held read of every client for as long as it lags, so the
-    /// refusal itself logs at `debug!` and this is what a dashboard alerts on.
-    /// Any sustained rate means reads on this node are failing retryable while
-    /// its commit walk stays behind.
-    pub fn record_metadata_read_frontier_refusal(&self) {
-        self.metadata_read_frontier_refusals_total.inc();
-    }
-
-    /// Current value of [`Self::record_metadata_read_frontier_refusal`], for
-    /// tests that assert a refusal was counted rather than scraping it.
-    #[must_use]
-    pub fn metadata_read_frontier_refusals_value(&self) -> u64 {
-        self.metadata_read_frontier_refusals_total.get()
-    }
-
-    /// Increment `frame_drops_total{variant, reason}` by 1.
-    ///
-    /// Callers should pass label constants from [`frame_drop_variant`]
-    /// and [`frame_drop_reason`]; those hit the cached counter table.
-    /// Any unknown pair falls back to the `Family::get_or_create` slow
-    /// path so accounting is preserved even if a future caller forgets
-    /// to extend the const tables above.
-    pub fn record_frame_drop(&self, variant: &'static str, reason: &'static str) {
-        self.frame_drops.record(variant, reason);
-    }
-
-    /// The completion lane shares these handles once during shard setup.
-    pub(crate) const fn frame_drop_metrics(&self) -> &FrameDropMetrics {
-        &self.frame_drops
-    }
-
-    /// Bumped on the owning shard each time the partition reconciliation
-    /// loop materialises a newly committed namespace via
-    /// `build_partition_fresh`.
-    pub fn record_partition_materialised(&self) {
-        self.partitions_materialised_total.inc();
-    }
-
-    /// Bumped on the owning shard each time the partition reconciliation
-    /// loop drops an `IggyPartition` whose namespace left the committed
-    /// metadata.
-    pub fn record_partition_removed(&self) {
-        self.partitions_removed_total.inc();
-    }
-
-    /// Bumped when the pump discards a duplicate `InsertOwned` for a namespace
-    /// that is already live. The reconciler's staged-op guard should make this
-    /// unreachable, so a non-zero value is a caught correctness anomaly, not
-    /// routine churn: the discarded build re-planted segment 0 over the live
-    /// incarnation's path and folded its initial segment into the shared stats
-    /// before the pump caught it.
-    pub fn record_duplicate_partition_build_discarded(&self) {
-        self.partitions_duplicate_builds_discarded_total.inc();
-    }
-
-    /// Bumped each time `build_partition_fresh` or
-    /// `delete_partitions_from_disk` returns `Err`. The reconciler retries
-    /// next tick, but a sustained climb surfaces a stuck partition (disk
-    /// full, permission denied, ENOENT on a path it cannot recreate, etc.).
-    pub fn record_partition_reconcile_failure(&self) {
-        self.partitions_reconcile_failures_total.inc();
-    }
-
-    /// Bumped when the periodic full reconcile changes a partition that no
-    /// committed change and no local record announced. The reconciler's
-    /// change sources should make this unreachable, so a non-zero value is a
-    /// caught correctness anomaly that only the repair fixed.
-    pub fn record_partition_reconcile_repair(&self) {
-        self.partitions_reconcile_repairs_total.inc();
-    }
-
-    /// Test-only read, mirroring the siblings; the production scrape goes
-    /// through the prometheus registry.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partitions_reconcile_repairs_value(&self) -> u64 {
-        self.partitions_reconcile_repairs_total.get()
-    }
-
-    /// Bumped every time a serving peer refuses a partition state transfer.
-    ///
-    /// Transient refusals re-arm on a flat interval and charge no failure
-    /// count -- deliberately, since the alternative routes through a 1024x
-    /// backoff cap that pins a partition for ~17 minutes after the peer has
-    /// already caught up -- which also means a partition stuck rejoining for
-    /// hours produces no signal of its own. This counter plus the escalating
-    /// log level at the refusal site is that signal.
-    pub fn record_partition_transfer_refusal(&self) {
-        self.partition_transfer_refusals_total.inc();
-    }
-
-    /// Test-only read, mirroring the siblings; the production scrape goes
-    /// through the prometheus registry.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_transfer_refusals_value(&self) -> u64 {
-        self.partition_transfer_refusals_total.get()
-    }
-
-    /// Bumped when a view this replica adopts contradicts a partition op it
-    /// already applied, and the partition is set aside for a resync.
-    ///
-    /// Any non-zero value means committed history diverged between replicas:
-    /// the resync keeps the node serving, but the local copy it quarantined
-    /// into `.fenced.N` holds an op the group did not keep.
-    pub fn record_partition_applied_divergence(&self) {
-        self.partition_applied_divergences_total.inc();
-    }
-
-    /// Test-only read, mirroring the siblings.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_applied_divergences_value(&self) -> u64 {
-        self.partition_applied_divergences_total.get()
-    }
-
-    /// Republished by every partition sweep: how many of this shard's
-    /// partitions elected on a log that may lack acknowledged ops and are
-    /// waiting for a trusted quorum or every replica to report before they
-    /// serve again.
-    pub fn set_partitions_untrusted_log(&self, count: usize) {
-        self.partitions_untrusted_log
-            .set(i64::try_from(count).unwrap_or(i64::MAX));
-    }
-
-    /// Test-only read, mirroring the siblings.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partitions_untrusted_log_value(&self) -> i64 {
-        self.partitions_untrusted_log.get()
-    }
-
-    /// Republished by every partition sweep, over the partitions this shard
-    /// leads: those with a member out of sync, and those with too few members
-    /// in sync to commit. The metadata primary's first shard adds the
-    /// partitions whose primary is down among too many members to commit.
-    pub fn set_partition_replication(&self, under_replicated: usize, below_write_quorum: usize) {
-        self.partitions_under_replicated
-            .set(i64::try_from(under_replicated).unwrap_or(i64::MAX));
-        self.partitions_below_write_quorum
-            .set(i64::try_from(below_write_quorum).unwrap_or(i64::MAX));
-    }
-
-    /// Republished with the replication gauges: partitions on this shard that
-    /// refuse sessions until a retirement debt payment commits.
-    pub fn set_partitions_owing_retirement(&self, owing: usize) {
-        self.partitions_owing_retirement
-            .set(i64::try_from(owing).unwrap_or(i64::MAX));
-    }
-
-    /// Republished by every timed upload pass: the age of the oldest sealed
-    /// segment that waits for its upload, over the tiered partitions this
-    /// shard leads. Zero when none waits.
-    pub fn set_segment_upload_lag(&self, lag: Duration) {
-        self.partition_segment_upload_lag_seconds
-            .set(i64::try_from(lag.as_secs()).unwrap_or(i64::MAX));
-    }
-
-    /// Test-only read, mirroring the siblings.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn segment_upload_lag_seconds_value(&self) -> i64 {
-        self.partition_segment_upload_lag_seconds.get()
-    }
-
-    pub fn record_retirement_debt_paid(&self) {
-        self.retirement_debts_paid_total.inc();
-    }
-
-    /// Test-only read, mirroring the siblings.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partitions_under_replicated_value(&self) -> i64 {
-        self.partitions_under_replicated.get()
-    }
-
-    /// Test-only read, mirroring the siblings.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partitions_below_write_quorum_value(&self) -> i64 {
-        self.partitions_below_write_quorum.get()
-    }
-
-    /// Bumped when a parked partition frame is answered instead of served
-    /// because it was addressed to an incarnation this shard no longer holds
-    /// (delete + recreate recycled the namespace's slab keys). Serving it would
-    /// have written a dead topic's op into the topic that replaced it, so a
-    /// non-zero value is a caught correctness anomaly, not routine churn.
-    pub fn record_partition_frame_rejected_stale(&self) {
-        self.partition_frames_rejected_stale_total.inc();
-    }
-
-    /// Bumped when a parked frame carries an epoch AHEAD of the one its
-    /// partition materialised at: the recreate committed between the reconciler
-    /// snapshotting the epoch for `InsertOwned` and the pump applying it. Split
-    /// from `partition_frames_rejected_stale_total` so that counter keeps meaning
-    /// caught correctness anomaly; this direction is an expected race and would
-    /// fire the alert on ordinary delete + recreate churn. Both still reject.
-    pub fn record_partition_frame_rejected_ahead(&self) {
-        self.partition_frames_rejected_ahead_total.inc();
-    }
-
-    /// Bumped when a partition control frame is dropped because it addresses
-    /// another incarnation of its namespace than the one this shard hosts: the
-    /// sender still runs the deleted topic, or already runs its recreation.
-    /// Expected while delete + recreate churn converges, so unlike
-    /// `partition_frames_rejected_stale_total` it is no anomaly on its own; a
-    /// rate that outlives the churn means a peer never converged on the
-    /// namespace's current incarnation.
-    ///
-    /// Returns the drops counted so far for `frame`'s command, so the drop
-    /// site's paced log can report them.
-    #[must_use]
-    pub fn record_partition_incarnation_mismatch(&self, frame: Command) -> u64 {
-        self.partition_frames_incarnation_mismatch_total
-            .get_or_create(&FrameCommandLabel::from(frame))
-            .inc()
-            .saturating_add(1)
-    }
-
-    /// Snapshot of `partition_frames_incarnation_mismatch_total` for one
-    /// command, 0 when none was dropped. Test-only accessor.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partition_incarnation_mismatch_value(&self, frame: Command) -> u64 {
-        self.partition_frames_incarnation_mismatch_total
-            .get(&FrameCommandLabel::from(frame))
-            .map_or(0, |counter| counter.get())
-    }
-
-    /// Total frame drops across every `{variant, reason}` pair.
-    ///
-    /// Simulator assertion hook: a run without injected loss must keep
-    /// this at zero, otherwise an inbox silently shed a frame (capacity
-    /// too small, or a routing bug). Production scrape goes through the
-    /// prometheus registry.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn frame_drops_value(&self) -> u64 {
-        self.frame_drops
-            .cached_counters
-            .iter()
-            .flatten()
-            .filter_map(OnceLock::get)
-            .map(prometheus_client::metrics::counter::Counter::get)
-            .sum()
-    }
-
-    /// One `reason` summed over every variant, for the assertions that are about
-    /// the reason alone: `unroutable` and `misrouted` must stay at zero however
-    /// the drop was classified, while `full` and `disconnected` are what a
-    /// crashed inbox produces and cannot be asserted on. Listing variants at the
-    /// call site would let a new drop site under an unlisted one escape.
-    /// Unknown reasons read as zero, as in [`Self::frame_drop_count`].
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn frame_drop_count_for_reason(&self, reason: &'static str) -> u64 {
-        let Some(reason_idx) = reason_index(reason) else {
-            return 0;
-        };
-        self.frame_drops
-            .cached_counters
-            .iter()
-            .filter_map(|variant| variant[reason_idx].get())
-            .map(prometheus_client::metrics::counter::Counter::get)
-            .sum()
-    }
-
-    /// Snapshot of `partitions_materialised_total`. Test-only accessor;
-    /// production scrape goes through the prometheus registry.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partitions_materialised_value(&self) -> u64 {
-        self.partitions_materialised_total.get()
-    }
-
-    /// Snapshot of `partitions_removed_total`. Test-only accessor.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partitions_removed_value(&self) -> u64 {
-        self.partitions_removed_total.get()
-    }
-
-    /// Snapshot of `partitions_reconcile_failures_total`. Test-only accessor.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partitions_reconcile_failures_value(&self) -> u64 {
-        self.partitions_reconcile_failures_total.get()
-    }
-
-    /// Bumped for every partition request answered with
-    /// `TransientNotAccepted` rather than served - a namespace mid-teardown, an
-    /// unverified incarnation, a shed park buffer, or a build this shard gave up
-    /// on. Counted only once the answer has been handed to a transport or the
-    /// pump, so it measures answers delivered rather than attempted. The client
-    /// re-issues, so this is retry pressure rather than error rate, and it is
-    /// what distinguishes "answered and retried" from the silent sheds it
-    /// replaced.
-    pub fn record_partition_request_denied_transient(&self) {
-        self.partition_requests_denied_transient_total.inc();
-    }
-
-    /// Snapshot of `partition_requests_denied_transient_total`. Test/simulator
-    /// accessor; production scrape goes through the prometheus registry.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_requests_denied_transient_value(&self) -> u64 {
-        self.partition_requests_denied_transient_total.get()
-    }
-
-    /// Add the prepares a partition's backup gap check destroyed since the last
-    /// sweep. Drained per tick from `IggyPartition::take_prepare_gap_drops`,
-    /// and once more when `ConfirmRemove` drops the partition: a tombstoned
-    /// namespace is invisible to the sweep, so the tail it left would otherwise
-    /// go to the floor with the value.
-    ///
-    /// Counts the prepares that ARRIVED after a hole, not the holes: a gap
-    /// opened by the last prepare of a burst leaves this at zero. A nonzero
-    /// value proves the repair driver has work; a zero one proves nothing.
-    ///
-    /// Deliberately NOT a `frame_drops_total{variant=partition}` reason: that
-    /// family means the bus or the router shed a frame, and the simulator
-    /// asserts it stays at zero on runs with no injected loss. A gap drop is a
-    /// protocol-ordering drop that any real loss produces, and the sweep repairs
-    /// it, so folding the two would turn a routing-fault alert into noise.
-    ///
-    /// Shard-scoped, with no namespace label: a server runs hundreds of groups
-    /// per shard, so labelling by namespace is unbounded cardinality, and every
-    /// other partition counter in this file is shard-scoped for the same
-    /// reason. The per-group detail is in the arm's log line.
-    ///
-    /// The metadata plane's own gap drop is NOT counted here: it has its own
-    /// counter, and its own level-triggered driver in `tick_metadata`. See
-    /// [`Self::record_metadata_prepare_gap_drops`].
-    pub fn record_partition_prepare_gap_drops(&self, drops: u64) {
-        self.partition_prepare_gap_drops_total.inc_by(drops);
-    }
-
-    /// Snapshot of `partition_prepare_gap_drops_total`. Test/simulator accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_prepare_gap_drops_value(&self) -> u64 {
-        self.partition_prepare_gap_drops_total.get()
-    }
-
-    /// Add the prepares the metadata backup gap check destroyed since the last
-    /// tick, drained from `IggyMetadata::take_prepare_gap_drops`.
-    ///
-    /// The sibling of [`Self::record_partition_prepare_gap_drops`], and it
-    /// carries every caveat that one does: it counts the prepares that ARRIVED
-    /// after a hole rather than the holes, so a nonzero value proves the
-    /// metadata repair driver has work and a zero one proves nothing. There is
-    /// one metadata group per node, so unlike the partition counter it needs no
-    /// argument about namespace cardinality.
-    ///
-    /// Deliberately NOT a `frame_drops_total` reason, for the same reason: that
-    /// family means the bus or the router shed a frame and the simulator
-    /// asserts it stays at zero on runs with no injected loss, while a gap drop
-    /// is a protocol-ordering drop the tick repairs.
-    pub fn record_metadata_prepare_gap_drops(&self, drops: u64) {
-        self.metadata_prepare_gap_drops_total.inc_by(drops);
-    }
-
-    /// Snapshot of `metadata_prepare_gap_drops_total`. Test/simulator accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn metadata_prepare_gap_drops_value(&self) -> u64 {
-        self.metadata_prepare_gap_drops_total.get()
-    }
-
-    /// Add the views whose logs a partition refused for contradicting an op
-    /// it applied, drained from `VsrConsensus::take_applied_log_contradictions`.
-    ///
-    /// A refusing replica keeps refusing every later log of that quorum, so it
-    /// drops out of its group. Any non-zero value is a safety violation that
-    /// needs an operator. Shard-scoped for the reason given at
-    /// [`Self::record_partition_prepare_gap_drops`].
-    pub fn record_partition_applied_log_contradictions(&self, views: u64) {
-        self.partition_applied_log_contradictions_total
-            .inc_by(views);
-    }
-
-    /// Snapshot of `partition_applied_log_contradictions_total`. Test/simulator
-    /// accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_applied_log_contradictions_value(&self) -> u64 {
-        self.partition_applied_log_contradictions_total.get()
-    }
-
-    /// The metadata sibling of
-    /// [`Self::record_partition_applied_log_contradictions`].
-    pub fn record_metadata_applied_log_contradictions(&self, views: u64) {
-        self.metadata_applied_log_contradictions_total.inc_by(views);
-    }
-
-    /// Snapshot of `metadata_applied_log_contradictions_total`. Test/simulator
-    /// accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn metadata_applied_log_contradictions_value(&self) -> u64 {
-        self.metadata_applied_log_contradictions_total.get()
-    }
-
-    /// Snapshot of `partition_frames_rejected_stale_total`. Test/simulator
-    /// accessor, readable from any crate under those cfgs so the crates that
-    /// drive the reconciler can assert a reject did not happen.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_frames_rejected_stale_value(&self) -> u64 {
-        self.partition_frames_rejected_stale_total.get()
-    }
-
-    /// Snapshot of `partition_frames_rejected_ahead_total`. Test/simulator
-    /// accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_frames_rejected_ahead_value(&self) -> u64 {
-        self.partition_frames_rejected_ahead_total.get()
-    }
-
-    /// Snapshot of one `frame_drops_total{variant, reason}` pair, or 0 when the
-    /// pair is not a known label combination.
-    ///
-    /// An unknown pair reports 0 rather than falling through to
-    /// `Family::get_or_create`, which would materialise a permanent zero-valued
-    /// series in the registry as a side effect of a read: a typo'd label in a
-    /// test or assertion would then leak a metric series into production scrapes.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn frame_drop_count(&self, variant: &'static str, reason: &'static str) -> u64 {
-        match (variant_index(variant), reason_index(reason)) {
-            (Some(v_idx), Some(r_idx)) => self.frame_drops.cached_counters[v_idx][r_idx]
-                .get()
-                .map_or(0, prometheus_client::metrics::counter::Counter::get),
-            _ => 0,
-        }
-    }
-
-    /// Register every metric this handle owns with `registry`, which the
-    /// server scopes per shard (a `shard`-labelled sub-registry) before the
-    /// `[http.metrics]` scrape encodes it. Names are registered without the
-    /// `_total` suffix; the prometheus text exposition appends it for
-    /// counters.
-    #[allow(clippy::too_many_lines)]
-    pub fn register(&self, registry: &mut Registry) {
-        self.register_persistence(registry);
-        self.deferred_polls.register(registry);
-        registry.register(
-            "partition_io_capacity",
-            "configured partition file-job slots per shard",
-            self.partition_io_capacity.clone(),
-        );
-        registry.register(
-            "partition_io_bytes_max",
-            "configured allocation ceiling for partition file jobs per shard",
-            self.partition_io_bytes_max.clone(),
-        );
-        registry.register(
-            "partition_io_active_jobs",
-            "partition file jobs whose physical work has not completed",
-            self.partition_io_active_jobs.clone(),
-        );
-        registry.register(
-            "partition_io_queued_results",
-            "completed partition file jobs awaiting acceptance by their owner",
-            self.partition_io_queued_results.clone(),
-        );
-        registry.register(
-            "partition_io_charged_bytes",
-            "bytes reserved for partition file jobs and retained continuations",
-            self.partition_io_charged_bytes.clone(),
-        );
-        registry.register(
-            "partition_io_wait_depth",
-            "partition continuations ready to run or waiting for file-job capacity",
-            self.partition_io_wait_depth.clone(),
-        );
-        registry.register(
-            "partition_io_quarantined_jobs",
-            "interrupted partition file jobs retaining their reservation and resource fence",
-            self.partition_io_quarantined_jobs.clone(),
-        );
-        registry.register(
-            "partition_io_fenced",
-            "partition file jobs fenced after interruption or timeout",
-            self.partition_io_fenced.clone(),
-        );
-        registry.register(
-            "partition_io_timeouts",
-            "partition file jobs that exceeded their completion deadline",
-            self.partition_io_timeouts.clone(),
-        );
-
-        registry.register(
-            "frame_drops",
-            "frames shed instead of delivered, by frame class and refusal reason",
-            self.frame_drops.total.clone(),
-        );
-        registry.register(
-            "partitions_materialised",
-            "partitions materialised by the reconciliation loop",
-            self.partitions_materialised_total.clone(),
-        );
-        registry.register(
-            "partitions_removed",
-            "partitions dropped after their namespace left the committed metadata",
-            self.partitions_removed_total.clone(),
-        );
-        registry.register(
-            "partitions_reconcile_failures",
-            "partition build or delete attempts the reconciler will retry",
-            self.partitions_reconcile_failures_total.clone(),
-        );
-        registry.register(
-            "partitions_duplicate_builds_discarded",
-            "duplicate partition builds discarded by the pump; non-zero is a caught anomaly",
-            self.partitions_duplicate_builds_discarded_total.clone(),
-        );
-        registry.register(
-            "partitions_reconcile_repairs",
-            "partitions the periodic full reconcile changed although no change announced them; non-zero is a caught anomaly",
-            self.partitions_reconcile_repairs_total.clone(),
-        );
-        registry.register(
-            "partition_transfer_refusals",
-            "partition state transfers refused by the serving peer",
-            self.partition_transfer_refusals_total.clone(),
-        );
-        registry.register(
-            "partition_applied_divergences",
-            "adopted views that contradicted an applied partition op; non-zero means committed \
-             history diverged",
-            self.partition_applied_divergences_total.clone(),
-        );
-        registry.register(
-            "partitions_untrusted_log",
-            "partitions electing on a log that may lack acknowledged ops; a view starts only \
-             once a trusted quorum or every replica reports",
-            self.partitions_untrusted_log.clone(),
-        );
-        registry.register(
-            "partitions_under_replicated",
-            "partitions this shard leads with a member it cannot reach or that has trailed \
-             the commit point for longer than the lag window",
-            self.partitions_under_replicated.clone(),
-        );
-        registry.register(
-            "partitions_below_write_quorum",
-            "partitions this shard leads with too few members in sync to commit a write; \
-             on the metadata primary's first shard also partitions with too few members up \
-             whose primary is down",
-            self.partitions_below_write_quorum.clone(),
-        );
-        registry.register(
-            "partitions_owing_retirement",
-            "partitions on this shard refusing sessions until they retire sessions that \
-             finalized while the partition lacked a quorum of its members",
-            self.partitions_owing_retirement.clone(),
-        );
-        registry.register(
-            "partition_segment_upload_lag_seconds",
-            "age of the oldest sealed segment that waits for its upload to the object store, \
-             over the tiered partitions this shard leads",
-            self.partition_segment_upload_lag_seconds.clone(),
-        );
-        registry.register(
-            "retirement_debts_paid",
-            "retirement debts this node paid as a partition primary",
-            self.retirement_debts_paid_total.clone(),
-        );
-        registry.register(
-            "partition_frames_rejected_stale",
-            "parked frames rejected for a dead incarnation; non-zero is a caught anomaly",
-            self.partition_frames_rejected_stale_total.clone(),
-        );
-        registry.register(
-            "partition_frames_rejected_ahead",
-            "parked frames rejected for an epoch ahead of the materialised one",
-            self.partition_frames_rejected_ahead_total.clone(),
-        );
-        registry.register(
-            "partition_frames_incarnation_mismatch",
-            "partition control frames dropped for addressing another incarnation of their \
-             namespace, by frame command",
-            self.partition_frames_incarnation_mismatch_total.clone(),
-        );
-        registry.register(
-            "partition_requests_denied_transient",
-            "partition requests answered with a retriable transient denial",
-            self.partition_requests_denied_transient_total.clone(),
-        );
-        registry.register(
-            "partition_prepare_gap_drops",
-            "replicated prepares dropped out of order by a backup's gap check",
-            self.partition_prepare_gap_drops_total.clone(),
-        );
-        registry.register(
-            "replica_socket_reads",
-            "completed socket reads on this shard's plaintext replica links",
-            self.replica_socket_reads_total.clone(),
-        );
-        registry.register(
-            "replica_inbound_frames",
-            "frames decoded off this shard's plaintext replica links",
-            self.replica_inbound_frames_total.clone(),
-        );
-        registry.register(
-            "replica_outbound_drops",
-            "replica frames dropped because a peer send queue was full",
-            self.replica_outbound_drops_total.clone(),
-        );
-        registry.register(
-            "replication_live_refusals",
-            "live prepares that a backup's replication window, replay cursor or busy state refused",
-            self.replication_live_refusals_total.clone(),
-        );
-        registry.register(
-            "replication_replayed_prepares",
-            "prepares resent to a backup by ordered replay",
-            self.replication_replayed_prepares_total.clone(),
-        );
-        registry.register(
-            "replica_bundle_teardowns",
-            "replica bundles torn down because a link closed or the bundle stayed incomplete",
-            self.replica_bundle_teardowns_total.clone(),
-        );
-        registry.register(
-            "replica_preamble_refusals",
-            "inbound replica connections closed for a missing or refused placement preamble",
-            self.replica_preamble_refusals_total.clone(),
-        );
-        registry.register(
-            "replica_handshake_failures",
-            "delegated replica link handshakes that failed or ran out of handshake_grace",
-            self.replica_handshake_failures_total.clone(),
-        );
-        registry.register(
-            "replica_bundles_up",
-            "peers whose replica links are all installed, so frames flow to them",
-            self.replica_bundles_up.clone(),
-        );
-        registry.register(
-            "metadata_prepare_gap_drops",
-            "replicated metadata prepares dropped out of order by a backup's gap check",
-            self.metadata_prepare_gap_drops_total.clone(),
-        );
-        registry.register(
-            "partition_applied_log_contradictions",
-            "views whose partition log this replica refused for naming another prepare at an op \
-             it applied; non-zero is a safety violation",
-            self.partition_applied_log_contradictions_total.clone(),
-        );
-        registry.register(
-            "metadata_applied_log_contradictions",
-            "views whose metadata log this replica refused for naming another prepare at an op \
-             it applied; non-zero is a safety violation",
-            self.metadata_applied_log_contradictions_total.clone(),
-        );
-        registry.register(
-            "metadata_read_frontier_refusals",
-            "metadata reads refused because this node never applied the caller's committed op",
-            self.metadata_read_frontier_refusals_total.clone(),
-        );
-        registry.register(
-            "client_requests_denied_queue_full",
-            "client requests denied retryable because that client's request queue was full",
-            self.client_requests_denied_queue_full_total.clone(),
-        );
-        registry.register(
-            "partition_consumer_offsets_denied",
-            "consumer offset creations denied at the per-partition admission limit (best effort: \
-             explicit client denials and poll-side reservation refusals)",
-            self.partition_consumer_offsets_denied_total.clone(),
-        );
-        registry.register(
-            "partition_consumer_offsets_stranded",
-            "consumer offset keys whose file could not be loaded or unlinked, still counted \
-             against the limit",
-            self.partition_consumer_offsets_stranded.clone(),
-        );
-        registry.register(
-            "client_requests",
-            "client requests by command",
-            self.client_requests.total.clone(),
-        );
-        self.fetches.register(registry);
-        registry.register(
-            "readiness_push_to_fire_seconds",
-            "time from applying the pushed partition state that made a parked readiness wait \
-             ready to the end of that wait",
-            self.readiness_push_to_fire.clone(),
-        );
-        registry.register(
-            "pump_tick_lateness_seconds",
-            "how late each consensus tick of the message pump ran after its timer was due",
-            self.pump_tick_lateness.clone(),
-        );
-        registry.register(
-            "object_store_identity_verified",
-            "1 while this node passes the store identity check of tiered storage, so it runs uploads and object deletes",
-            self.object_store_identity_verified.clone(),
-        );
-        registry.register(
-            "object_store_unreachable",
-            "1 while the object store did not answer the last read of its identity object, at boot or in the check every minute",
-            self.object_store_unreachable.clone(),
-        );
-    }
-
-    /// The text scrape of this handle alone, for the assertions on series
-    /// without a value accessor, such as histogram counts.
-    #[cfg(test)]
-    pub(crate) fn scrape(&self) -> String {
-        let mut registry = Registry::default();
-        self.register(&mut registry);
-        let mut buffer = String::new();
-        prometheus_client::encoding::text::encode(&mut buffer, &registry)
-            .expect("scrape encoding succeeds");
-        buffer
     }
 }
 
@@ -1611,6 +1177,25 @@ fn latency_histogram() -> Histogram {
     ))
 }
 
+/// Buckets for the parts of a send that goes to the object store first, which
+/// take from 1 ms to a few hundred: every millisecond up to 5 ms, every 5 ms
+/// up to 100 ms, every 10 ms up to 200 ms, and from there half as much again
+/// per bucket up to about a minute.
+fn fresh_latency_histogram() -> Histogram {
+    let millis = (1..=5_u32)
+        .chain((10..=100).step_by(5))
+        .chain((110..=200).step_by(10))
+        .map(|millis| f64::from(millis) / 1_000.0);
+    Histogram::new(millis.chain(exponential_buckets(0.3, 1.5, 14)))
+}
+
+/// Buckets for the bytes of a stored fresh object: each twice the one before,
+/// from 1 KiB to 32 MiB. An object closes at 4 MiB, and is larger only when
+/// one send is.
+fn fresh_object_size_histogram() -> Histogram {
+    Histogram::new(exponential_buckets(1024.0, 2.0, 16))
+}
+
 /// The `command` of a request whose code the command table does not hold.
 const UNKNOWN_COMMAND: &str = "unknown";
 const COMMAND_COUNT: usize = COMMAND_TABLE.len();
@@ -1689,331 +1274,57 @@ impl FrameDropMetrics {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use iggy_binary_protocol::codes::FETCH_MESSAGES_CODE;
+mod tests;
 
-    #[test]
-    fn frame_drop_counter_increments_per_label_set() {
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_frame_drop(frame_drop_variant::CONSENSUS, frame_drop_reason::FULL);
-        metrics.record_frame_drop(frame_drop_variant::CONSENSUS, frame_drop_reason::FULL);
-        metrics.record_frame_drop(
-            frame_drop_variant::CONSENSUS,
-            frame_drop_reason::DISCONNECTED,
-        );
+/// Batches and entries of one batched command that a shard sent and received.
+#[derive(Clone, Default)]
+struct BatchCounters {
+    batches_sent: Counter,
+    entries_sent: Counter,
+    batches_received: Counter,
+    entries_received: Counter,
+}
 
-        let count = |variant, reason| {
-            metrics
-                .frame_drops
-                .total
-                .get_or_create(&FrameDropLabel { variant, reason })
-                .get()
-        };
-
-        assert_eq!(
-            count(frame_drop_variant::CONSENSUS, frame_drop_reason::FULL),
-            2,
-            "two FULL drops land on one label set",
-        );
-        assert_eq!(
-            count(
-                frame_drop_variant::CONSENSUS,
-                frame_drop_reason::DISCONNECTED,
-            ),
-            1,
-            "a distinct reason gets its own counter",
-        );
+impl BatchCounters {
+    fn record_sent(&self, entries: usize) {
+        self.batches_sent.inc();
+        self.entries_sent.inc_by(entries as u64);
     }
 
-    #[test]
-    fn frame_drop_count_for_reason_sums_one_reason_across_variants() {
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_frame_drop(frame_drop_variant::CONSENSUS, frame_drop_reason::UNROUTABLE);
-        metrics.record_frame_drop(frame_drop_variant::PARTITION, frame_drop_reason::UNROUTABLE);
-        metrics.record_frame_drop(frame_drop_variant::CONSENSUS, frame_drop_reason::FULL);
-
-        assert_eq!(
-            metrics.frame_drop_count_for_reason(frame_drop_reason::UNROUTABLE),
-            2,
-            "one reason sums across every variant that recorded it",
-        );
-        assert_eq!(
-            metrics.frame_drop_count_for_reason(frame_drop_reason::MISROUTED),
-            0,
-            "an unproduced reason reads as zero, not as the total",
-        );
-        assert_eq!(
-            metrics.frame_drops_value(),
-            3,
-            "the per-reason view must not disturb the total",
-        );
+    fn record_received(&self, entries: usize) {
+        self.batches_received.inc();
+        self.entries_received.inc_by(entries as u64);
     }
 
-    #[test]
-    fn persistence_scrape_distinguishes_retained_budget_from_wal_file_bytes() {
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_persistence(&partitions::PersistenceMetrics {
-            disk_bytes: 4096,
-            retained_bytes: 65536,
-            ..Default::default()
-        });
-        let mut registry = Registry::default();
-        metrics.register(&mut registry);
-        let mut buffer = String::new();
-        prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
-        assert!(
-            buffer
-                .lines()
-                .any(|line| line == "partition_wal_disk_bytes 4096")
-        );
-        assert!(
-            buffer
-                .lines()
-                .any(|line| line == "partition_wal_retained_bytes 65536")
-        );
+    fn values(&self) -> [u64; 4] {
+        [
+            self.batches_sent.get(),
+            self.entries_sent.get(),
+            self.batches_received.get(),
+            self.entries_received.get(),
+        ]
     }
 
-    #[test]
-    fn replica_link_stats_add_up_and_bundles_up_follows_the_last_sweep() {
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_replica_link_stats(&ReplicaLinkMetrics {
-            bundle_teardowns: 2,
-            preamble_refusals: 1,
-            handshake_failures: 3,
-            outbound_drops: 2,
-            bundles_up: 1,
-        });
-        metrics.record_replica_link_stats(&ReplicaLinkMetrics {
-            bundle_teardowns: 1,
-            outbound_drops: 1,
-            bundles_up: 2,
-            ..ReplicaLinkMetrics::default()
-        });
-        let mut registry = Registry::default();
-        metrics.register(&mut registry);
-        let mut buffer = String::new();
-        prometheus_client::encoding::text::encode(&mut buffer, &registry)
-            .expect("scrape encoding succeeds");
-        for line in [
-            "replica_bundle_teardowns_total 3",
-            "replica_preamble_refusals_total 1",
-            "replica_handshake_failures_total 3",
-            "replica_outbound_drops_total 3",
-            "replica_bundles_up 2",
-        ] {
-            assert!(buffer.lines().any(|scraped| scraped == line), "{line}");
-        }
-    }
-
-    #[test]
-    fn unproduced_pairs_never_enter_the_scrape() {
-        // The lazy fast-path cache must not mint the full variant x reason
-        // cross product: a pair no drop site produced would otherwise sit in
-        // every scrape as a permanent zero-valued series.
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_frame_drop(frame_drop_variant::CONSENSUS, frame_drop_reason::FULL);
-        let mut registry = Registry::default();
-        metrics.register(&mut registry);
-        let mut buffer = String::new();
-        prometheus_client::encoding::text::encode(&mut buffer, &registry)
-            .expect("scrape encoding succeeds");
-        assert!(
-            buffer.contains(frame_drop_variant::CONSENSUS),
-            "the produced pair must appear in the scrape",
+    fn register(&self, registry: &mut Registry, prefix: &str, command: &str) {
+        registry.register(
+            format!("{prefix}_batches_sent"),
+            format!("{command} batches that this shard sent"),
+            self.batches_sent.clone(),
         );
-        assert!(
-            !buffer.contains(frame_drop_reason::PARK_OVERFLOW),
-            "a pair no drop site produced must not appear in the scrape",
+        registry.register(
+            format!("{prefix}_batch_entries_sent"),
+            format!("{command} entries in the batches that this shard sent"),
+            self.entries_sent.clone(),
         );
-    }
-
-    #[test]
-    fn cached_counter_aliases_family_entry() {
-        // Cached fast-path counters must point at the same underlying
-        // atomic as the `Family`'s get_or_create entry, otherwise a future
-        // scrape exporter would observe zero while the fast path
-        // incremented the cache and the slow path queried the family.
-        let metrics = ShardMetrics::for_shard();
-        for _ in 0..5 {
-            metrics.record_frame_drop(frame_drop_variant::PARTITION, frame_drop_reason::UNROUTABLE);
-        }
-        let from_family = metrics
-            .frame_drops
-            .total
-            .get_or_create(&FrameDropLabel {
-                variant: frame_drop_variant::PARTITION,
-                reason: frame_drop_reason::UNROUTABLE,
-            })
-            .get();
-        assert_eq!(from_family, 5);
-    }
-
-    #[test]
-    fn consumer_offset_denials_use_one_cached_series_per_kind() {
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_consumer_offset_denied(ConsumerKind::Consumer);
-        metrics.record_consumer_offset_denied(ConsumerKind::Consumer);
-        metrics.record_consumer_offset_denied(ConsumerKind::ConsumerGroup);
-        metrics.record_consumer_offset_denied(ConsumerKind::ExternalGroup);
-
-        assert_eq!(
-            metrics.consumer_offset_denied_value(ConsumerKind::Consumer),
-            2
+        registry.register(
+            format!("{prefix}_batches_received"),
+            format!("{command} batches that this shard received"),
+            self.batches_received.clone(),
         );
-        assert_eq!(
-            metrics.consumer_offset_denied_value(ConsumerKind::ConsumerGroup),
-            1
+        registry.register(
+            format!("{prefix}_batch_entries_received"),
+            format!("{command} entries in the batches that this shard received"),
+            self.entries_received.clone(),
         );
-        assert_eq!(
-            metrics.consumer_offset_denied_value(ConsumerKind::ExternalGroup),
-            1
-        );
-        let mut registry = Registry::default();
-        metrics.register(&mut registry);
-        let mut buffer = String::new();
-        prometheus_client::encoding::text::encode(&mut buffer, &registry)
-            .expect("scrape encoding succeeds");
-        assert_eq!(
-            buffer
-                .lines()
-                .filter(|line| line.starts_with("partition_consumer_offsets_denied_total"))
-                .count(),
-            3
-        );
-    }
-
-    #[test]
-    fn client_requests_count_by_command_name_and_unknown_codes_together() {
-        let metrics = ShardMetrics::for_shard();
-        let unknown_code = u32::MAX;
-        metrics.record_client_request(FETCH_MESSAGES_CODE);
-        metrics.record_client_request(FETCH_MESSAGES_CODE);
-        metrics.record_client_request(unknown_code);
-        let scrape = metrics.scrape();
-        let mut series: Vec<_> = scrape
-            .lines()
-            .filter(|line| line.starts_with("client_requests_total"))
-            .collect();
-        // A family encodes its series in hash order.
-        series.sort_unstable();
-        assert_eq!(
-            series,
-            [
-                "client_requests_total{command=\"message.fetch\"} 2",
-                "client_requests_total{command=\"unknown\"} 1",
-            ],
-            "a command without requests stays out of the scrape",
-        );
-    }
-
-    #[test]
-    fn object_store_gauges_follow_their_last_setting() {
-        let metrics = ShardMetrics::for_shard();
-        let series = |name: &str| {
-            metrics
-                .scrape()
-                .lines()
-                .find(|line| line.starts_with(&format!("{name} ")))
-                .map(str::to_owned)
-        };
-
-        assert_eq!(
-            series("object_store_identity_verified").as_deref(),
-            Some("object_store_identity_verified 0")
-        );
-        assert_eq!(
-            series("object_store_unreachable").as_deref(),
-            Some("object_store_unreachable 0")
-        );
-        metrics.set_object_store_identity_verified(true);
-        metrics.set_object_store_unreachable(true);
-        assert_eq!(
-            series("object_store_identity_verified").as_deref(),
-            Some("object_store_identity_verified 1")
-        );
-        assert_eq!(
-            series("object_store_unreachable").as_deref(),
-            Some("object_store_unreachable 1")
-        );
-        metrics.set_object_store_unreachable(false);
-        assert_eq!(
-            series("object_store_unreachable").as_deref(),
-            Some("object_store_unreachable 0")
-        );
-    }
-
-    #[test]
-    fn shared_object_store_gauges_show_the_settings_of_shard_0_on_every_shard() {
-        let shard_0 = ShardMetrics::for_shard();
-        let mut shard_1 = ShardMetrics::for_shard();
-        shard_1.share_object_store_gauges(&shard_0);
-
-        shard_0.set_object_store_identity_verified(true);
-        shard_0.set_object_store_unreachable(true);
-
-        assert!(shard_1.object_store_identity_verified_value());
-        assert!(shard_1.object_store_unreachable_value());
-        let scrape = shard_1.scrape();
-        assert!(
-            scrape
-                .lines()
-                .any(|line| line == "object_store_identity_verified 1")
-        );
-        assert!(
-            scrape
-                .lines()
-                .any(|line| line == "object_store_unreachable 1")
-        );
-        shard_0.set_object_store_identity_verified(false);
-        shard_0.set_object_store_unreachable(false);
-        assert!(!shard_1.object_store_identity_verified_value());
-        assert!(!shard_1.object_store_unreachable_value());
-    }
-
-    #[test]
-    fn fetch_records_add_up_and_count_empty_replies() {
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_fetch(&FetchRecord {
-            sections: 2,
-            bytes: 300,
-            budget_waits: 1,
-            quota_refusals: 1,
-            fire_to_reply: Duration::from_micros(50),
-        });
-        metrics.record_fetch(&FetchRecord::default());
-        let scrape = metrics.scrape();
-        for series in [
-            "fetches_total 2",
-            "fetch_sections_total 2",
-            "fetch_bytes_total 300",
-            "fetch_empty_total 1",
-            "fetch_budget_waits_total 1",
-            "fetch_quota_refusals_total 1",
-            "fetch_fire_to_reply_seconds_count 2",
-        ] {
-            assert!(
-                scrape.lines().any(|line| line == series),
-                "{series} is not in the scrape:\n{scrape}"
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_label_set_falls_back_to_family() {
-        // A label outside the const tables must still record via the slow
-        // path so we never silently drop accounting. A scrape that filters
-        // on the unknown pair must show the bump.
-        let metrics = ShardMetrics::for_shard();
-        metrics.record_frame_drop("unexpected_variant", "unexpected_reason");
-        let from_family = metrics
-            .frame_drops
-            .total
-            .get_or_create(&FrameDropLabel {
-                variant: "unexpected_variant",
-                reason: "unexpected_reason",
-            })
-            .get();
-        assert_eq!(from_family, 1);
     }
 }

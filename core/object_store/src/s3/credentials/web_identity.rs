@@ -22,68 +22,22 @@
 use std::io;
 use std::path::PathBuf;
 
+use super::sts::{parse_answer, target};
+use super::{CredentialError, CredentialRequest, CredentialTransport, FetchedCredentials};
 use http::Method;
-use serde::Deserialize;
-
-use super::{
-    CredentialError, CredentialRequest, CredentialResponse, CredentialTransport, Credentials,
-    FetchedCredentials, parse_expiration,
-};
-
-/// The STS error codes that a retry can get past.
-const TRANSIENT_CODES: [&str; 4] = [
-    "IDPCommunicationError",
-    "InternalFailure",
-    "ServiceUnavailable",
-    "Throttling",
-];
 
 /// A role that STS hands out credentials of for the token in `token_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebIdentity {
+    /// The file that holds the token. The platform replaces the token before
+    /// it expires, so each fetch reads the file again.
     pub token_file: PathBuf,
+    /// The ARN of the role whose credentials STS hands out.
     pub role_arn: String,
     /// The name of the session, which the role's logs show.
     pub session_name: String,
     /// The base URL of STS.
     pub endpoint: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct AssumeRoleWithWebIdentityResponse {
-    assume_role_with_web_identity_result: AssumeRoleWithWebIdentityResult,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct AssumeRoleWithWebIdentityResult {
-    credentials: StsCredentials,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct StsCredentials {
-    access_key_id: String,
-    secret_access_key: String,
-    session_token: String,
-    expiration: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct ErrorResponse {
-    #[serde(default)]
-    error: StsError,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct StsError {
-    #[serde(default)]
-    code: String,
-    #[serde(default)]
-    message: String,
 }
 
 impl WebIdentity {
@@ -103,11 +57,12 @@ impl WebIdentity {
                 path: self.token_file.clone(),
                 source,
             })?;
-        let answer = transport.send(self.request(token.trim())).await?;
+        let answer = transport.send(self.request(token.trim())?).await?;
         parse_answer(&answer)
     }
 
-    fn request(&self, token: &str) -> CredentialRequest {
+    fn request(&self, token: &str) -> Result<CredentialRequest, CredentialError> {
+        let url = target(&self.endpoint)?.url;
         let body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("Action", "AssumeRoleWithWebIdentity")
             .append_pair("Version", "2011-06-15")
@@ -115,59 +70,24 @@ impl WebIdentity {
             .append_pair("RoleSessionName", &self.session_name)
             .append_pair("WebIdentityToken", token)
             .finish();
-        CredentialRequest {
+        Ok(CredentialRequest {
             method: Method::POST,
-            url: format!("{}/", self.endpoint.trim_end_matches('/')),
+            url,
             headers: vec![(
                 "content-type",
                 "application/x-www-form-urlencoded".to_owned(),
             )],
             body,
-        }
+        })
     }
-}
-
-fn parse_answer(answer: &CredentialResponse) -> Result<FetchedCredentials, CredentialError> {
-    let text = std::str::from_utf8(&answer.body)
-        .map_err(|_| CredentialError::Malformed("an answer of STS is not UTF-8".to_owned()))?;
-    if !(200..=299).contains(&answer.status) {
-        let error = quick_xml::de::from_str::<ErrorResponse>(text)
-            .unwrap_or_default()
-            .error;
-        let detail = format!(
-            "STS answered {} {}: {}",
-            answer.status, error.code, error.message
-        );
-        return Err(
-            if answer.status >= 500 || TRANSIENT_CODES.contains(&error.code.as_str()) {
-                CredentialError::Unavailable(detail)
-            } else {
-                CredentialError::Refused(detail)
-            },
-        );
-    }
-    // The error of a parser can quote the document, which holds keys.
-    let response: AssumeRoleWithWebIdentityResponse =
-        quick_xml::de::from_str(text).map_err(|_| {
-            CredentialError::Malformed("the credentials that STS handed out".to_owned())
-        })?;
-    let credentials = response.assume_role_with_web_identity_result.credentials;
-    Ok(FetchedCredentials {
-        expires_at: Some(parse_expiration(&credentials.expiration)?),
-        credentials: Credentials {
-            access_key_id: credentials.access_key_id,
-            secret_access_key: credentials.secret_access_key,
-            session_token: Some(credentials.session_token),
-        },
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::super::tests::RecordedTransport;
     use super::*;
+    use crate::credentials::testing::RecordedTransport;
 
     /// An answer of STS as AWS documents it, with example values.
     const ANSWER: &str = r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">

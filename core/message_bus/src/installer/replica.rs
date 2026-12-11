@@ -20,6 +20,7 @@
 use super::common::drain_rejected_registration;
 use crate::lifecycle::{FusedShutdown, InstanceToken, Shutdown, ShutdownToken};
 use crate::replica::auth::{ChannelBinding, EXPORTER_LABEL, EXPORTER_LEN, LinkPlacement};
+use crate::replica::handshake::ReplicaTlsCtx;
 use crate::replica::handshake::{self, ReplicaHandshakeCtx};
 use crate::replica::listener::MessageHandler;
 use crate::replica::preamble::{Preamble, write_preamble};
@@ -32,6 +33,7 @@ use async_channel::Receiver;
 use compio::io::compat::AsyncStream;
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::net::TcpStream;
+use compio::runtime::JoinHandle;
 use compio::tls::TlsStream;
 use futures::FutureExt;
 use iggy_binary_protocol::GenericHeader;
@@ -40,7 +42,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 /// Shared scaffold for both delegated install directions: shutdown
@@ -117,7 +119,6 @@ fn spawn_replica_install<Fut>(
 ///
 /// Shard 0 placed the link from its preamble, so `link` names the peer
 /// and the link the hello must announce; the acceptor refuses any other.
-#[allow(clippy::future_not_send)]
 pub fn install_replica_inbound(
     bus: &Rc<IggyMessageBus>,
     stream: TcpStream,
@@ -144,9 +145,11 @@ pub fn install_replica_inbound(
                         accept_and_install(
                             &bus,
                             stream,
-                            &ctx,
-                            link,
-                            ChannelBinding::Plaintext,
+                            AcceptParams {
+                                ctx: &ctx,
+                                link,
+                                binding: ChannelBinding::Plaintext,
+                            },
                             move |stream| {
                                 TcpTransportConn::new(stream)
                                     .with_replica_read(read_buffer, read_stats)
@@ -167,15 +170,30 @@ pub fn install_replica_inbound(
                             .accept(Box::pin(AsyncStream::new(stream)))
                             .await
                             .map_err(|e| warn!(peer = %peer, "replica TLS accept failed: {e}"))?;
+                        if !tls.certificate_matches_slot(
+                            link.replica,
+                            ReplicaTlsCtx::certificate_digest(
+                                tls_stream.get_ref().1.peer_certificates(),
+                            ),
+                            bus.peer_directory(),
+                        ) {
+                            warn!(
+                                replica = link.replica,
+                                "Replica certificate does not match the announced slot"
+                            );
+                            return Err(());
+                        }
                         let binding = exporter_binding(tls_stream.get_ref().1)
                             .map_err(|e| warn!(peer = %peer, "replica TLS exporter failed: {e}"))?;
                         let close_grace = bus.config().close_grace;
                         accept_and_install(
                             &bus,
                             TlsStream::from(tls_stream),
-                            &ctx,
-                            link,
-                            binding,
+                            AcceptParams {
+                                ctx: &ctx,
+                                link,
+                                binding,
+                            },
                             |tls_stream| {
                                 TcpTlsTransportConn::from_established(tls_stream)
                                     .with_close_grace(close_grace)
@@ -191,16 +209,22 @@ pub fn install_replica_inbound(
     );
 }
 
+/// The acceptor handshake inputs of one inbound link.
+struct AcceptParams<'a> {
+    ctx: &'a ReplicaHandshakeCtx,
+    /// The peer and the link that shard 0 placed from the preamble.
+    link: ReplicaLinkId,
+    /// What every MAC of the handshake binds, see [`ChannelBinding`].
+    binding: ChannelBinding,
+}
+
 /// Shared tail of the inbound path: run the acceptor handshake over
 /// `stream` (plaintext or TLS) and install the connection built by
-/// `make_conn` as `link`.
-#[allow(clippy::future_not_send, clippy::too_many_arguments)]
+/// `make_conn` as `params.link`.
 async fn accept_and_install<S, C, F>(
     bus: &Rc<IggyMessageBus>,
     mut stream: S,
-    ctx: &ReplicaHandshakeCtx,
-    link: ReplicaLinkId,
-    binding: ChannelBinding,
+    params: AcceptParams<'_>,
     make_conn: F,
     on_message: MessageHandler,
     peer: &str,
@@ -210,14 +234,14 @@ where
     C: TransportConn,
     F: FnOnce(S) -> C,
 {
-    let max_message_size = bus.config().max_message_size;
+    let AcceptParams { ctx, link, binding } = params;
     handshake::acceptor_handshake(
         &mut stream,
         ctx,
+        bus.peer_directory(),
         link.replica,
         placement(bus, link),
         binding,
-        max_message_size,
     )
     .await
     .map_err(|e| warn!(peer = %peer, "delegated replica handshake failed: {e}"))?;
@@ -243,7 +267,7 @@ fn placement(bus: &IggyMessageBus, link: ReplicaLinkId) -> LinkPlacement {
 /// fail. TLS 1.3 (the only version the replica plane negotiates) defines
 /// the exporter for every session, so an error here is unexpected and
 /// drops the connection.
-fn exporter_binding<Data>(
+pub(crate) fn exporter_binding<Data>(
     conn: &rustls::ConnectionCommon<Data>,
 ) -> Result<ChannelBinding, rustls::Error> {
     let exporter = conn.export_keying_material([0u8; EXPORTER_LEN], EXPORTER_LABEL, None)?;
@@ -262,7 +286,7 @@ fn exporter_binding<Data>(
 /// handshake share ONE `handshake_grace` budget. The peer id is known
 /// upfront (configured roster); failures are log-only - the shard-0
 /// reconnect sweep redials once the ack clears the pending entry.
-#[allow(clippy::future_not_send)]
+/// A directory peer's id comes from the directory, and its admitted IP names and verifies it.
 pub fn install_replica_outbound(
     bus: &Rc<IggyMessageBus>,
     link: ReplicaLinkId,
@@ -307,7 +331,16 @@ pub fn install_replica_outbound(
                         .await
                     }
                     Some(tls) => {
-                        let Some(peer_name) = tls.peer_names.get(&peer_id) else {
+                        let directory = bus.peer_directory();
+                        let name = tls
+                            .peer_names
+                            .get(&peer_id)
+                            .filter(|_| directory.released_slots() & (1 << peer_id) == 0);
+                        let Some(peer_name) = name.cloned().or_else(|| {
+                            directory
+                                .peer(peer_id)
+                                .map(|directory_peer| directory_peer.endpoint.ip().into())
+                        }) else {
                             warn!(
                                 peer = %peer,
                                 "no TLS peer name for replica id; dropping dialed connection"
@@ -318,11 +351,24 @@ pub fn install_replica_outbound(
                         // see the inbound twin for the rationale.
                         let tls_stream =
                             futures_rustls::TlsConnector::from(Arc::clone(&tls.client))
-                                .connect(peer_name.clone(), Box::pin(AsyncStream::new(stream)))
+                                .connect(peer_name, Box::pin(AsyncStream::new(stream)))
                                 .await
                                 .map_err(
                                     |e| warn!(peer = %peer, "replica TLS connect failed: {e}"),
                                 )?;
+                        if !tls.certificate_matches_slot(
+                            link.replica,
+                            ReplicaTlsCtx::certificate_digest(
+                                tls_stream.get_ref().1.peer_certificates(),
+                            ),
+                            bus.peer_directory(),
+                        ) {
+                            warn!(
+                                replica = link.replica,
+                                "Replica certificate does not match the announced slot"
+                            );
+                            return Err(());
+                        }
                         let binding = exporter_binding(tls_stream.get_ref().1)
                             .map_err(|e| warn!(peer = %peer, "replica TLS exporter failed: {e}"))?;
                         let close_grace = bus.config().close_grace;
@@ -349,7 +395,6 @@ pub fn install_replica_outbound(
 /// Shared tail of the outbound path: run the dialer handshake over
 /// `stream` (plaintext or TLS) and install the connection built by
 /// `make_conn` as `link`.
-#[allow(clippy::future_not_send)]
 async fn dial_and_install<S, C, F>(
     bus: &Rc<IggyMessageBus>,
     mut stream: S,
@@ -364,14 +409,13 @@ where
     C: TransportConn,
     F: FnOnce(S) -> C,
 {
-    let max_message_size = bus.config().max_message_size;
     handshake::dialer_handshake(
         &mut stream,
         ctx,
+        bus.peer_directory(),
         link.replica,
         placement(bus, link),
         binding,
-        max_message_size,
     )
     .await?;
     if !bus.is_shutting_down() {
@@ -389,7 +433,6 @@ where
 /// `spawn_replica_install` scaffold; transports with no equivalent
 /// layer call this entry directly with their already-configured
 /// connection.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub fn install_replica_conn<C: TransportConn>(
     bus: &Rc<IggyMessageBus>,
     link: ReplicaLinkId,
@@ -487,11 +530,92 @@ pub fn install_replica_conn<C: TransportConn>(
         peer: peer_fmt,
     };
 
+    let cells = InstallCells {
+        notified: &notified,
+        install_aborted: &install_aborted,
+        install_token: &install_token,
+    };
+    let transport_handle = spawn_replica_transport(bus, link, conn, ctx, cells);
+    let close_peer_timeout = bus.config().close_peer_timeout;
+    let dispatch_handle = spawn_replica_dispatch(
+        bus,
+        link,
+        in_rx,
+        on_message,
+        conn_token,
+        cells,
+        close_peer_timeout,
+    );
+
+    match bus.replicas().insert(
+        peer_id,
+        tx,
+        transport_handle,
+        dispatch_handle,
+        conn_shutdown,
+    ) {
+        Ok(token) => {
+            // Owner-table slot was already claimed at the top of this
+            // function; nothing more to publish here. The matching
+            // release runs from `IggyMessageBus::notify_connection_lost`
+            // on either of the post-loop guards firing. Shard 0 learns of
+            // the install from the handshake ack and counts it towards
+            // the bundle of the peer.
+            install_token.set(Some(token));
+            info!(
+                replica = peer_id,
+                link = link.link,
+                epoch = link.epoch,
+                "replica link installed"
+            );
+        }
+        Err(rejected) => {
+            // Defensive: on single-threaded compio there is no `.await`
+            // between the contains-check above and this insert, so a
+            // same-shard parallel install cannot interleave and this
+            // branch is unreachable. Kept as belt-and-suspenders in case
+            // a future refactor inserts an `.await` in the synchronous
+            // setup block: we own the owner-table slot from the CAS at
+            // the top, so unstamp it before draining the orphan to
+            // avoid an owner-table entry with no live registry.
+            install_aborted.set(true);
+            let _: bool = bus.clear_replica_owned(link);
+            warn!(replica = peer_id, "replica registry insert raced");
+            // Allow bounded cooperative cleanup of the losing connection.
+            // Track the drain so bus shutdown awaits it; dropping its
+            // handle would cancel that cleanup.
+            let drain_handle =
+                compio::runtime::spawn(drain_rejected_registration(rejected, close_peer_timeout));
+            bus.track_background(drain_handle);
+        }
+    }
+}
+
+/// The cells that [`install_replica_conn`] shares with the transport and
+/// dispatch tasks of one connection. Each one is described at its
+/// creation there.
+#[derive(Clone, Copy)]
+struct InstallCells<'a> {
+    notified: &'a Rc<Cell<bool>>,
+    install_aborted: &'a Rc<Cell<bool>>,
+    install_token: &'a Rc<Cell<Option<InstanceToken>>>,
+}
+
+/// Spawn the transport task of a replica connection. On exit, also on a
+/// panic, it evicts the registry slot and reports the lost link once.
+fn spawn_replica_transport<C: TransportConn>(
+    bus: &Rc<IggyMessageBus>,
+    link: ReplicaLinkId,
+    conn: C,
+    ctx: ActorContext,
+    cells: InstallCells<'_>,
+) -> JoinHandle<()> {
+    let peer_id = link.replica;
     let bus_for_transport = Rc::clone(bus);
-    let aborted_transport = Rc::clone(&install_aborted);
-    let token_for_transport = Rc::clone(&install_token);
-    let notified_transport = Rc::clone(&notified);
-    let transport_handle = compio::runtime::spawn(async move {
+    let aborted_transport = Rc::clone(cells.install_aborted);
+    let token_for_transport = Rc::clone(cells.install_token);
+    let notified_transport = Rc::clone(cells.notified);
+    compio::runtime::spawn(async move {
         // Scopeguard so registry eviction + connection-lost notification fire
         // on PANIC as well as clean exit. compio's `spawn` wraps the future
         // with `AssertUnwindSafe(future).catch_unwind()` which silently
@@ -521,21 +645,33 @@ pub fn install_replica_conn<C: TransportConn>(
             }
         });
         conn.run(ctx).await;
-    });
+    })
+}
 
+/// Spawn the dispatch task of a replica connection: it hands each inbound
+/// message to `on_message` and closes the link when the loop ends.
+fn spawn_replica_dispatch(
+    bus: &Rc<IggyMessageBus>,
+    link: ReplicaLinkId,
+    in_rx: Receiver<Message<GenericHeader>>,
+    on_message: MessageHandler,
+    conn_token: ShutdownToken,
+    cells: InstallCells<'_>,
+    close_peer_timeout: Duration,
+) -> JoinHandle<()> {
+    let peer_id = link.replica;
     let bus_for_dispatch = Rc::clone(bus);
     let bus_for_dispatch_guard = Rc::clone(bus);
     let bus_token_dispatch = bus.token();
     let bus_token_dispatch_guard = bus.token();
     let conn_token_dispatch = conn_token;
-    let aborted_dispatch = Rc::clone(&install_aborted);
-    let aborted_dispatch_guard = Rc::clone(&install_aborted);
-    let token_for_dispatch = Rc::clone(&install_token);
-    let token_for_dispatch_guard = Rc::clone(&install_token);
-    let notified_dispatch = Rc::clone(&notified);
-    let notified_dispatch_guard = Rc::clone(&notified);
-    let close_peer_timeout = bus.config().close_peer_timeout;
-    let dispatch_handle = compio::runtime::spawn(async move {
+    let aborted_dispatch = Rc::clone(cells.install_aborted);
+    let aborted_dispatch_guard = Rc::clone(cells.install_aborted);
+    let token_for_dispatch = Rc::clone(cells.install_token);
+    let token_for_dispatch_guard = Rc::clone(cells.install_token);
+    let notified_dispatch = Rc::clone(cells.notified);
+    let notified_dispatch_guard = Rc::clone(cells.notified);
+    compio::runtime::spawn(async move {
         // Scopeguard mirroring the transport-side cleanup so a panic
         // inside the dispatch loop (most likely from a panicking
         // `on_message` handler) still evicts the registry slot and fires
@@ -608,50 +744,7 @@ pub fn install_replica_conn<C: TransportConn>(
             }
         }
         info!(replica = peer_id, "peer replica disconnected");
-    });
-
-    match bus.replicas().insert(
-        peer_id,
-        tx,
-        transport_handle,
-        dispatch_handle,
-        conn_shutdown,
-    ) {
-        Ok(token) => {
-            // Owner-table slot was already claimed at the top of this
-            // function; nothing more to publish here. The matching
-            // release runs from `IggyMessageBus::notify_connection_lost`
-            // on either of the post-loop guards firing. Shard 0 learns of
-            // the install from the handshake ack and counts it towards
-            // the bundle of the peer.
-            install_token.set(Some(token));
-            info!(
-                replica = peer_id,
-                link = link.link,
-                epoch = link.epoch,
-                "replica link installed"
-            );
-        }
-        Err(rejected) => {
-            // Defensive: on single-threaded compio there is no `.await`
-            // between the contains-check above and this insert, so a
-            // same-shard parallel install cannot interleave and this
-            // branch is unreachable. Kept as belt-and-suspenders in case
-            // a future refactor inserts an `.await` in the synchronous
-            // setup block: we own the owner-table slot from the CAS at
-            // the top, so unstamp it before draining the orphan to
-            // avoid an owner-table entry with no live registry.
-            install_aborted.set(true);
-            let _ = bus.clear_replica_owned(link);
-            warn!(replica = peer_id, "replica registry insert raced");
-            // Allow bounded cooperative cleanup of the losing connection.
-            // Track the drain so bus shutdown awaits it; dropping its
-            // handle would cancel that cleanup.
-            let drain_handle =
-                compio::runtime::spawn(drain_rejected_registration(rejected, close_peer_timeout));
-            bus.track_background(drain_handle);
-        }
-    }
+    })
 }
 
 /// Dispatch loop for a delegated replica connection. Pulls inbound
@@ -669,7 +762,6 @@ pub fn install_replica_conn<C: TransportConn>(
 /// from the insert-race path; alongside the bus-wide token, both wake
 /// this loop without waiting for the transport to drop its
 /// `Sender<Message>`.
-#[allow(clippy::future_not_send)]
 async fn replica_dispatch_loop(
     replica_id: u8,
     in_rx: Receiver<Message<GenericHeader>>,

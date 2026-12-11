@@ -189,7 +189,7 @@ T1 asserts the absence of `CLUSTER ALTER` rather than its presence. Iggy reads `
 one rule, as an alias for `read_servers`, so rendering an alter grant from it would advertise an
 ability with nowhere to be used; [`ACL_MAPPING.md`](ACL_MAPPING.md) carries the argument.
 
-This procedure is now automated, in `gateways/kafka/tests/kafka_client_e2e_tests.rs`, driving the
+This procedure is now automated, in `gateways/kafka/tests/kafka_client_e2e_tests/admin_tools.rs`, driving the
 same `kafka-acls.sh` image against the same stack. The automated version runs two principals this
 table does not: one holding only `poll_messages` and one holding only `send_messages`, which are
 what separate the group binding's real source from polling. Run the manual procedure when changing
@@ -430,15 +430,16 @@ request itself. To check v5 with a real client, run `kafka-broker-api-versions.s
 | 22 | InitProducerId | 0 | 5 | −1, 0, 5, 6 |
 | 32 | DescribeConfigs | 1 | 4 | 0, 1, 4, 5 |
 | 33 | AlterConfigs | 0 | 2 | −1, 0, 2, 3 |
+| 35 | DescribeLogDirs | 1 | 5 | 0, 1, 5, 6 |
 | 37 | CreatePartitions | 0 | 3 | −1, 0, 3, 4 |
 | 44 | IncrementalAlterConfigs | 0 | 1 | −1, 0, 1, 2 |
 
 | ID | Test | Expected for in-range | Expected for out-of-range |
 | ---- | ------ | ---------------------- | --------------------------- |
-| B1 | ApiVersions negotiation | `error_code=0`; body lists 20 API keys with correct min/max (SASL off) | KIP-511 exception: still answers, `error_code=35` (UNSUPPORTED_VERSION), v0 response header regardless of the request's own encoding |
+| B1 | ApiVersions negotiation | `error_code=0`; body lists 25 API keys with correct min/max (SASL off) | KIP-511 exception: still answers, `error_code=35` (UNSUPPORTED_VERSION), v0 response header regardless of the request's own encoding |
 | B2 | Metadata out-of-range | N/A | **Connection closes**, no response sent - Metadata has no top-level error field to carry a version-correct error in |
 | B3 | Produce/Fetch/ListOffsets/CreateTopics/DeleteTopics/CreatePartitions/InitProducerId/OffsetCommit/OffsetFetch out-of-range | N/A | **Connection closes** for both above-max and below-min - `kafka_protocol`'s schema floor for each of these nine messages equals `SUPPORTED_RANGES`' own min, so there is no encodable error response below min either (see `SCOPE.md`'s Governance model) |
-| B4 | ApiVersions lists only scoped keys | Decode response | Contains keys 0,1,2,3,8,9,10,11,12,13,14,15,16,18,19,20,22,32,33,37,44 only, and no transaction keys (24, 25, 26, 28) |
+| B4 | ApiVersions lists only scoped keys | Decode response | Contains keys 0,1,2,3,8,9,10,11,12,13,14,15,16,18,19,20,22,32,33,35,37,42,44,47,60 only, and no transaction keys (24, 25, 26, 28) |
 
 An out-of-range version only ever produces `error_code=35` on ApiVersions (B1); every other API
 key's out-of-range case closes the connection - see B2/B3. InitProducerId and Produce also send
@@ -532,7 +533,7 @@ success. This category predates the bridge landing: G2/G3's "fails at metadata" 
 | G12 | List groups | `kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9093 --list` after G5 joined | Prints the group. `--list --state Empty` matches a group that was issued a member id and did not join yet. With the bridge on, it also matches a group whose members left or expired and that holds offsets. A group with neither members nor offsets is absent |
 | G13 | Describe members | `kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9093 --describe --members --group g2` | Prints member ids. Assignment and protocol are filled only while the group is Stable |
 | G14 | Describe state | `kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9093 --describe --state --group g2` | Prints the state string (`Stable`, `PreparingRebalance`, `CompletingRebalance`, or `Empty`). With the bridge on, the default `--describe` (no `--members` or `--state`) prints each committed offset and its lag. Without the bridge, its OffsetFetch answers `COORDINATOR_LOAD_IN_PROGRESS` (14) |
-| G15 | Grow a topic | Bridge on and topic `orders` made as in Category I. `kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --alter --topic orders --partitions 3`, then `--describe --topic orders`, then `--alter --topic orders --partitions 2` | The describe prints `PartitionCount: 3`. The second alter fails with `InvalidPartitionsException` naming the current count, and a describe still prints 3. Automated in `kafka_client_e2e_tests.rs` |
+| G15 | Grow a topic | Bridge on and topic `orders` made as in Category I. `kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --alter --topic orders --partitions 3`, then `--describe --topic orders`, then `--alter --topic orders --partitions 2` | The describe prints `PartitionCount: 3`. The second alter fails with `InvalidPartitionsException` naming the current count, and a describe still prints 3. Automated in `kafka_client_e2e_tests/admin_tools.rs` |
 | G16 | Alter retention with `kafka-configs.sh` | Bridged, topic `orders` as in Category I. `kafka-configs.sh --bootstrap-server 127.0.0.1:9093 --alter --entity-type topics --entity-name orders --add-config retention.ms=8000`, then the same with `--describe`, then with `--delete-config retention.ms` | Sends IncrementalAlterConfigs (44) only. Each alter prints `Completed updating config for topic orders.`; describe shows `retention.ms=8000` after the add and `retention.ms=-1` after the delete |
 | G17 | Group with no live members | Bridge on. After G9's second run ends, `kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9093 --list --state`, then `--describe --group g9` | The group is listed as `Empty`. `--describe` prints `Consumer group 'g9' has no active members.` and then each committed offset and its lag |
 | G18 | Delete offsets | Bridge on. While a G9 consumer runs, `kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9093 --delete-offsets --group g9 --topic orders`. Stop the consumer and run the command again | The first run fails for each partition with `GroupSubscribedToTopicException`. The second prints `Successful` for each partition, and the default `--describe` prints no offsets for `orders` |
@@ -612,6 +613,72 @@ docker run -d --name akhq-iggy --network host \
 | J2 | Records | `curl -s 'http://127.0.0.1:18080/api/iggy/topic/orders/data?sort=OLDEST'` (also `sort=NEWEST`) | Every record, with its partition, offset, timestamp and value |
 | J3 | Time search | Add `&timestamp=<ISO-8601 time between two sends>` to J2 | Only the records sent after that time |
 | J4 | Teardown | `docker rm -f akhq-iggy` | Container removed |
+
+### Category K — Topic sizes with kminion
+
+kminion reads the size of each partition with `DescribeLogDirs` (35), from every broker that
+Metadata lists, and sums them per topic and per broker. One failed log directory makes it drop
+every topic size of the scrape. The automated suite checks the same answer with
+`kafka-log-dirs.sh` from `apache/kafka:4.4.0`, which sends v5. Start Iggy and the gateway as in
+Category J, create `orders` with 3 partitions and `idle` with 2, and send records to `orders`
+(for example `kafka-producer-perf-test.sh --num-records 3000 --record-size 200`). kminion reads
+ApiVersions once at start, and leaves log directories out when key 35 is missing, so start it
+after the gateway:
+
+```bash
+docker run -d --name kminion-iggy --network host \
+  -e KAFKA_BROKERS=127.0.0.1:9093 -e EXPORTER_PORT=18081 redpandadata/kminion:v2.3.0
+```
+
+| ID | Test | Steps | Expected |
+| ---- | ------ | ------- | ---------- |
+| K1 | Exporter up | `curl -s http://127.0.0.1:18081/metrics \| grep '^kminion_exporter_up'` | `1` |
+| K2 | Topic sizes | `curl -s http://127.0.0.1:18081/metrics \| grep topic_log_dir_size` | `orders` with the sum of the `size` of its partitions in `kafka-log-dirs.sh --describe`, and `idle` with 0 |
+| K3 | Broker size | `curl -s http://127.0.0.1:18081/metrics \| grep broker_log_dir_size` | One series per gateway, each the sum of every partition |
+| K4 | Iggy down | Stop `iggy-server`, wait one scrape, repeat K1 to K3 | `kminion_exporter_up` 0 and no size series: Metadata closes the connection, and a log directory carries `KAFKA_STORAGE_ERROR` (56) |
+| K5 | Teardown | `docker rm -f kminion-iggy` | Container removed |
+
+### Category L — Group lag with Burrow
+
+Burrow reads every commit from `__consumer_offsets`, and the end offset of each partition with
+ListOffsets. Start the gateway as in Category K with `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`. Have
+a group consume part of `orders` and commit, for example
+`kafka-console-consumer.sh --topic orders --group burrow-demo --from-beginning --max-messages 1000`.
+Then run Burrow (checked at commit `66bdb05` of its `master`) with no notifier, so it needs no
+ZooKeeper, and this `burrow.toml`:
+
+```toml
+[client-profile.iggy]
+kafka-version="2.8.0"
+
+[cluster.iggy]
+class-name="kafka"
+servers=["127.0.0.1:9093"]
+client-profile="iggy"
+
+[consumer.iggy]
+class-name="kafka"
+cluster="iggy"
+servers=["127.0.0.1:9093"]
+client-profile="iggy"
+offsets-topic="__consumer_offsets"
+
+[httpserver.default]
+address=":18000"
+
+[storage.default]
+class-name="inmemory"
+```
+
+| ID | Test | Steps | Expected |
+| ---- | ------ | ------- | ---------- |
+| L1 | Records | `kafka-console-consumer.sh --topic __consumer_offsets --from-beginning --formatter org.apache.kafka.tools.consumer.OffsetsMessageFormatter` | One record per committed partition: key type 1 with group, topic and partition, value version 3 with the offset and the commit time |
+| L2 | Groups | `curl -s http://127.0.0.1:18000/v3/kafka/iggy/consumer` | `burrow-demo` listed |
+| L3 | Lag | `curl -s http://127.0.0.1:18000/v3/kafka/iggy/consumer/burrow-demo/lag` | `totallag` equal to the `LAG` sum of `kafka-consumer-groups.sh --describe --group burrow-demo` |
+| L4 | Caught up | Consume the rest with the same group, repeat L3 | `status` `OK`, `totallag` 0 |
+| L5 | Read only | `kafka-topics.sh --delete --topic __consumer_offsets`, then `kafka-configs.sh --alter` on it | Both refused with `InvalidTopicException` naming the topic internal; the topic stays |
+| L6 | kminion offsets mode | Run Category K's kminion with `-e MINION_CONSUMERGROUPS_SCRAPEMODE=offsetsTopic`, grep `consumer_group_topic_lag` | The same lag as in `adminApi` mode, and `kminion_exporter_up` 1 |
+| L7 | Group deletion | With the consumer stopped, `kafka-consumer-groups.sh --delete --group burrow-demo`, then repeat L2 and L6 | Burrow no longer lists `burrow-demo`, and kminion has no lag series for it. L1 shows a record with no value for each partition of `orders` |
 
 ---
 

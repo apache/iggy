@@ -15,9 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Benchmark report of `iggy-bench`: the serde types of `report.json`, which the dashboard reads
+//! back from runs of every tool version, and the `ECharts` charts drawn from a report.
+
 pub mod plotting;
-pub mod types;
+/// Statistics, downsampling and terminal helpers shared by the bench and the dashboard.
 pub mod utils;
+
+mod types;
 
 mod prints;
 
@@ -33,14 +38,32 @@ pub use types::*;
 
 const LATENCY_AXIS_NAME: &str = "Latency [ms]";
 
+/// Throughput over time: MB/s on the left axis and msg/s on the right.
+///
+/// It has a thin line per actor and a thick line per group, without the producers-and-consumers
+/// aggregate. `dark` sets the dark page background, and `strip_title_and_subtext` leaves out the
+/// title and the subtext.
+#[must_use]
 pub fn create_throughput_chart(
     report: &BenchmarkReport,
     dark: bool,
     strip_title_and_subtext: bool,
 ) -> Chart {
+    create_throughput_chart_with_subtext(report, &report.subtext(), dark, strip_title_and_subtext)
+}
+
+/// [`create_throughput_chart`] with `subtext` in place of the report's own, for a caller that
+/// measures the report's numbers in another way.
+#[must_use]
+pub fn create_throughput_chart_with_subtext(
+    report: &BenchmarkReport,
+    subtext: &str,
+    dark: bool,
+    strip_title_and_subtext: bool,
+) -> Chart {
     let title = report.title(ChartKind::Throughput);
 
-    let mut chart = IggyChart::new(&title, &report.subtext(), dark, strip_title_and_subtext)
+    let mut chart = IggyChart::new(&title, subtext, dark, strip_title_and_subtext)
         .with_time_x_axis()
         .with_dual_y_axis("Throughput [MB/s]", "Throughput [msg/s]");
 
@@ -102,14 +125,28 @@ pub fn create_throughput_chart(
     chart.inner
 }
 
+/// Latency over time in ms: a thin line per actor and a thick average line per group, without the
+/// producers-and-consumers aggregate. The flags work as in [`create_throughput_chart`].
+#[must_use]
 pub fn create_latency_chart(
     report: &BenchmarkReport,
     dark: bool,
     strip_title_and_subtext: bool,
 ) -> Chart {
+    create_latency_chart_with_subtext(report, &report.subtext(), dark, strip_title_and_subtext)
+}
+
+/// [`create_latency_chart`] with `subtext` in place of the report's own.
+#[must_use]
+pub fn create_latency_chart_with_subtext(
+    report: &BenchmarkReport,
+    subtext: &str,
+    dark: bool,
+    strip_title_and_subtext: bool,
+) -> Chart {
     let title = report.title(ChartKind::Latency);
 
-    let mut chart = IggyChart::new(&title, &report.subtext(), dark, strip_title_and_subtext)
+    let mut chart = IggyChart::new(&title, subtext, dark, strip_title_and_subtext)
         .with_time_x_axis()
         .with_y_axis("Latency [ms]");
 
@@ -148,13 +185,32 @@ pub fn create_latency_chart(
     chart.inner
 }
 
+/// Latency histogram and fitted log-normal curve of each group, see [`add_latency_distributions`].
+/// The flags work as in [`create_throughput_chart`].
+#[must_use]
 pub fn create_latency_distribution_chart(
     report: &BenchmarkReport,
     dark: bool,
     strip_title_and_subtext: bool,
 ) -> Chart {
+    create_latency_distribution_chart_with_subtext(
+        report,
+        &report.subtext(),
+        dark,
+        strip_title_and_subtext,
+    )
+}
+
+/// [`create_latency_distribution_chart`] with `subtext` in place of the report's own.
+#[must_use]
+pub fn create_latency_distribution_chart_with_subtext(
+    report: &BenchmarkReport,
+    subtext: &str,
+    dark: bool,
+    strip_title_and_subtext: bool,
+) -> Chart {
     let title = report.title(ChartKind::LatencyDistribution);
-    let chart = IggyChart::new(&title, &report.subtext(), dark, strip_title_and_subtext);
+    let chart = IggyChart::new(&title, subtext, dark, strip_title_and_subtext);
     let groups = report
         .group_metrics
         .iter()
@@ -162,8 +218,9 @@ pub fn create_latency_distribution_chart(
     add_latency_distributions(chart, LATENCY_AXIS_NAME, groups).inner
 }
 
-/// Draws a histogram and its fitted log-normal curve per group, from the distributions alone, so a
-/// report without time series can draw them too. `groups` holds every group of the report in report
+/// Draws a histogram and its fitted log-normal curve per group.
+///
+/// It reads the distributions alone, so a report without time series can draw them too. `groups` holds every group of the report in report
 /// order, including those without a distribution, because a group's position picks its colors.
 /// `x_axis_name` can be empty for a chart without room at the axis end.
 pub fn add_latency_distributions<'a>(
@@ -208,6 +265,10 @@ pub fn add_latency_distributions<'a>(
     chart
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a bin index is far below 2^53, so `f64` holds it exactly"
+)]
 fn add_distribution_series(
     mut chart: IggyChart,
     x_axis_name: &str,

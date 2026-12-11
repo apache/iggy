@@ -84,22 +84,6 @@ func DeserializeStream(payload []byte) (*iggcon.StreamDetails, error) {
 	}, nil
 }
 
-func DeserializeStreams(payload []byte) ([]iggcon.Stream, error) {
-	streams := make([]iggcon.Stream, 0)
-	position := 0
-
-	for position < len(payload) {
-		stream, readBytes, err := DeserializeToStream(payload, position)
-		if err != nil {
-			return nil, fmt.Errorf("failed to deserialize stream at offset %d: %w", position, err)
-		}
-		streams = append(streams, stream)
-		position += readBytes
-	}
-
-	return streams, nil
-}
-
 const streamFixedSize = 4 + 8 + 4 + 8 + 8 + 1 // 33 bytes: id + created_at + topics_count + size_bytes + messages_count + name_len
 
 func DeserializeToStream(payload []byte, position int) (iggcon.Stream, int, error) {
@@ -346,9 +330,17 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 
 			switch compression {
 			case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
-				payloadSlice, err = s2.Decode(nil, payloadSlice)
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
+				// S2 output is never 0 bytes, so an empty payload was sent raw
+				// and s2.Decode would refuse it as corrupt. A fresh slice keeps
+				// it apart from the reply, as a decoded payload is: the view's
+				// spare capacity runs into the user headers.
+				if len(payloadSlice) == 0 {
+					payloadSlice = []byte{}
+				} else {
+					payloadSlice, err = s2.Decode(nil, payloadSlice)
+					if err != nil {
+						return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
+					}
 				}
 			}
 
@@ -467,29 +459,6 @@ func readLengthPrefixed(payload []byte, position int, field string) ([]byte, int
 	return payload[position : position+length], 4 + length, nil
 }
 
-func DeserializeTopics(payload []byte) ([]iggcon.Topic, error) {
-	if len(payload) < 4 {
-		return nil, fmt.Errorf(
-			"not enough data to read topics count: need 4 bytes, got %d", len(payload))
-	}
-	topicsCount := binary.LittleEndian.Uint32(payload[0:4])
-	position := 4
-
-	// The declared count is server-controlled; the allocation hint is capped
-	// by what the body could possibly hold.
-	topics := make([]iggcon.Topic, 0, boundedCapacity(topicsCount, len(payload)-position, topicMinimumSize))
-	for i := uint32(0); i < topicsCount; i++ {
-		topic, readBytes, err := DeserializeToTopic(payload, position)
-		if err != nil {
-			return nil, err
-		}
-		topics = append(topics, topic)
-		position += readBytes
-	}
-
-	return topics, nil
-}
-
 func DeserializeTopic(payload []byte) (*iggcon.TopicDetails, error) {
 	topic, position, err := DeserializeToTopic(payload, 0)
 	if err != nil {
@@ -583,6 +552,8 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 	topic.SegmentMaxAge = iggcon.Duration(topicUint64Option(topic, iggcon.TopicOptionSegmentMaxAge, uint64(iggcon.IggyExpiryNeverExpire)))
 	topic.LocalRetentionAge = iggcon.Duration(topicUint64Option(topic, iggcon.TopicOptionLocalRetentionAge, defaultLocalRetentionAge))
 	topic.LocalRetentionSize = topicUint64Option(topic, iggcon.TopicOptionLocalRetentionSize, math.MaxUint64)
+	topic.ReadCacheSize = topicOptionalUint64Option(topic, iggcon.TopicOptionReadCacheSize)
+	topic.ReadAhead = topicOptionalUint64Option(topic, iggcon.TopicOptionReadAhead)
 	if value, ok := topicOption(topic, iggcon.TopicOptionTieredStorage); ok && value.Kind == iggcon.Bool && len(value.Value) == 1 {
 		topic.TieredStorage = value.Value[0] != 0
 	}
@@ -591,6 +562,25 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 		if algorithm, known := compressionAlgorithms[string(value.Value)]; known {
 			topic.CompressionAlgorithm = uint8(algorithm)
 		}
+	}
+	topic.TopicType = iggcon.TopicTypeNormal
+	if topicStringOption(topic, iggcon.TopicOptionTopicType) == string(iggcon.TopicTypeGeo) {
+		topic.TopicType = iggcon.TopicTypeGeo
+	}
+	// The server refuses a mode and the durations on a normal topic, so stored
+	// ones are ignored rather than trusted.
+	if topic.TopicType == iggcon.TopicTypeGeo {
+		mode := iggcon.GeoModeGeo
+		if topicStringOption(topic, iggcon.TopicOptionGeoMode) == string(iggcon.GeoModeGeoTiered) {
+			mode = iggcon.GeoModeGeoTiered
+		}
+		topic.GeoMode = &mode
+		topic.FreshUploadInterval = topicDurationOption(topic, iggcon.TopicOptionFreshUploadInterval)
+		topic.ConsumerOffsetUploadInterval = topicDurationOption(topic, iggcon.TopicOptionConsumerOffsetUploadInterval)
+		topic.PositionsPublishInterval = topicDurationOption(topic, iggcon.TopicOptionPositionsPublishInterval)
+		topic.TombstoneGrace = topicDurationOption(topic, iggcon.TopicOptionTombstoneGrace)
+		topic.PositionsResumeTimeout = topicDurationOption(topic, iggcon.TopicOptionPositionsResumeTimeout)
+		topic.LongTermRewriteMaxInterval = topicDurationOption(topic, iggcon.TopicOptionLongTermRewriteMaxInterval)
 	}
 
 	return topic, readBytes, nil
@@ -617,6 +607,16 @@ func topicOption(topic iggcon.Topic, key iggcon.TopicOptionKey) (iggcon.HeaderVa
 	return value, ok
 }
 
+// topicStringOption reads a String option, empty when the server reported
+// none.
+func topicStringOption(topic iggcon.Topic, key iggcon.TopicOptionKey) string {
+	value, ok := topicOption(topic, key)
+	if !ok || value.Kind != iggcon.String {
+		return ""
+	}
+	return string(value.Value)
+}
+
 // topicUint64Option reads a Uint64 option, or the catalog default when the
 // server reported none.
 func topicUint64Option(topic iggcon.Topic, key iggcon.TopicOptionKey, fallback uint64) uint64 {
@@ -625,6 +625,28 @@ func topicUint64Option(topic iggcon.Topic, key iggcon.TopicOptionKey, fallback u
 		return fallback
 	}
 	return binary.LittleEndian.Uint64(value.Value)
+}
+
+// topicDurationOption reads a Uint64 duration that has no default, nil when
+// the server reported none.
+func topicDurationOption(topic iggcon.Topic, key iggcon.TopicOptionKey) *iggcon.Duration {
+	value := topicOptionalUint64Option(topic, key)
+	if value == nil {
+		return nil
+	}
+	duration := iggcon.Duration(*value)
+	return &duration
+}
+
+// topicOptionalUint64Option reads a Uint64 option that has no default, nil
+// when the server reported none.
+func topicOptionalUint64Option(topic iggcon.Topic, key iggcon.TopicOptionKey) *uint64 {
+	value, ok := topicOption(topic, key)
+	if !ok || value.Kind != iggcon.Uint64 || len(value.Value) != 8 {
+		return nil
+	}
+	number := binary.LittleEndian.Uint64(value.Value)
+	return &number
 }
 
 // partitionCountersSize covers id + created_at + segments_count +
@@ -688,42 +710,37 @@ func deserializeNodeIds(payload []byte, position int, field string) ([]uint8, in
 	return bytes.Clone(payload[start : start+count]), start + count, nil
 }
 
-func DeserializeConsumerGroups(payload []byte) []iggcon.ConsumerGroup {
-	var consumerGroups []iggcon.ConsumerGroup
-	length := len(payload)
-	position := 0
+// consumerGroupFixedSize covers the fields before the name:
+// id + partitions_count + members_count + name_len.
+const consumerGroupFixedSize = 4 + 4 + 4 + 1
 
-	for position < length {
-		// use slices
-		consumerGroup, readBytes := DeserializeToConsumerGroup(payload, position)
-		consumerGroups = append(consumerGroups, *consumerGroup)
-		position += readBytes
+func DeserializeToConsumerGroup(payload []byte, position int) (iggcon.ConsumerGroup, int, error) {
+	remaining := len(payload) - position
+	if remaining < consumerGroupFixedSize {
+		return iggcon.ConsumerGroup{}, 0, fmt.Errorf(
+			"not enough data to read consumer group header: need %d bytes, got %d",
+			consumerGroupFixedSize, remaining)
+	}
+	readBytes := consumerGroupFixedSize + int(payload[position+12])
+	if remaining < readBytes {
+		return iggcon.ConsumerGroup{}, 0, fmt.Errorf(
+			"not enough data to read consumer group name: need %d bytes, got %d",
+			readBytes, remaining)
 	}
 
-	return consumerGroups
+	return iggcon.ConsumerGroup{
+		Id:              binary.LittleEndian.Uint32(payload[position : position+4]),
+		PartitionsCount: binary.LittleEndian.Uint32(payload[position+4 : position+8]),
+		MembersCount:    binary.LittleEndian.Uint32(payload[position+8 : position+12]),
+		Name:            string(payload[position+consumerGroupFixedSize : position+readBytes]),
+	}, readBytes, nil
 }
 
-func DeserializeToConsumerGroup(payload []byte, position int) (*iggcon.ConsumerGroup, int) {
-	id := binary.LittleEndian.Uint32(payload[position : position+4])
-	partitionsCount := binary.LittleEndian.Uint32(payload[position+4 : position+8])
-	membersCount := binary.LittleEndian.Uint32(payload[position+8 : position+12])
-	nameLength := int(payload[position+12])
-	name := string(payload[position+13 : position+13+nameLength])
-
-	readBytes := 12 + 1 + nameLength
-
-	consumerGroup := iggcon.ConsumerGroup{
-		Id:              id,
-		MembersCount:    membersCount,
-		PartitionsCount: partitionsCount,
-		Name:            name,
+func DeserializeConsumerGroup(payload []byte) (*iggcon.ConsumerGroupDetails, error) {
+	consumerGroup, pos, err := DeserializeToConsumerGroup(payload, 0)
+	if err != nil {
+		return nil, err
 	}
-
-	return &consumerGroup, readBytes
-}
-
-func DeserializeConsumerGroup(payload []byte) *iggcon.ConsumerGroupDetails {
-	consumerGroup, pos := DeserializeToConsumerGroup(payload, 0)
 	members := make([]iggcon.ConsumerGroupMember, 0)
 	for pos < len(payload) {
 		m, readBytes := DeserializeToConsumerGroupMember(payload, pos)
@@ -734,9 +751,9 @@ func DeserializeConsumerGroup(payload []byte) *iggcon.ConsumerGroupDetails {
 		return members[i].ID < members[j].ID
 	})
 	return &iggcon.ConsumerGroupDetails{
-		ConsumerGroup: *consumerGroup,
+		ConsumerGroup: consumerGroup,
 		Members:       members,
-	}
+	}, nil
 }
 
 func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.ConsumerGroupMember, int) {
@@ -753,27 +770,6 @@ func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.Cons
 		PartitionsCount: partitionsCount,
 		Partitions:      partitions,
 	}, readBytes
-}
-
-func DeserializeUsers(payload []byte) ([]iggcon.UserInfo, error) {
-	if len(payload) == 0 {
-		return nil, errors.New("empty payload")
-	}
-
-	var result []iggcon.UserInfo
-	length := len(payload)
-	position := 0
-
-	for position < length {
-		response, readBytes, err := deserializeToUser(payload, position)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, *response)
-		position += readBytes
-	}
-
-	return result, nil
 }
 
 func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {

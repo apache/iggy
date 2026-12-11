@@ -558,6 +558,55 @@ async fn given_group_of_two_primary_awaiting_its_own_transfer_when_offer_request
     assert_refuses_nothing_committed(&mut primary, "a pending transfer of its own").await;
 }
 
+#[compio::test]
+async fn given_a_persisted_single_copy_when_its_repair_entry_is_gone_should_transfer_the_commit_anchor()
+ {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (mut source, _) = recording_partition_at(0, 1);
+    source.set_partition_dir(source_dir.path().to_string_lossy().into_owned());
+    source.open_persistence().await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"single");
+    let checksum = prepare.header().checksum;
+    source
+        .dedup_mut()
+        .commit_capacity(prepare.header().retry_capacity as usize)
+        .unwrap();
+    source
+        .log
+        .journal()
+        .inner
+        .append(prepare.into_frozen())
+        .await
+        .unwrap();
+    source.log.journal().inner.evict_prefix(1);
+    source.consensus().sequencer().set_sequence(1);
+    source.consensus().set_last_prepare_checksum(checksum);
+    source.consensus().advance_commit_max(1);
+    source.consensus().advance_commit_min(1);
+    assert!(source.log.journal().inner.repair_entry(1).is_none());
+    let offer = source.state_transfer_offer(&repair_config()).await.unwrap();
+    assert_eq!(offer.commit_op, 1);
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let (mut target, _) = recording_partition_at(0, 1);
+    target.set_partition_dir(target_dir.path().to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut target, target_dir.path());
+    target.open_persistence().await.unwrap();
+    target
+        .install_state_transfer(
+            &repair_config(),
+            offer.commit_op,
+            Vec::new(),
+            &offer.offsets.1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        target.persistence.as_ref().unwrap().checksum(1),
+        Some(checksum)
+    );
+}
+
 /// The primary of a group of two in [`GROUP_OF_TWO_VIEW`], with a partition
 /// directory and nothing committed.
 fn primary_of_two() -> (tempfile::TempDir, IggyPartition<RecordingBus>) {
@@ -738,7 +787,7 @@ async fn given_lagging_message_less_replica_when_window_fully_evicted_should_cat
     let (_receiver_directory, mut receiver) = transfer_receiver();
     receiver.consensus().advance_commit_max(3);
     // An empty serving journal reports eviction from its commit point.
-    receiver.repair = Some(armed_session(3, 3));
+    receiver.set_repair(Some(armed_session(3, 3)));
 
     let conclusion = receiver.complete_repair(&repair_config()).await;
     assert_eq!(
@@ -769,7 +818,7 @@ async fn given_lagging_message_less_replica_when_window_partly_evicted_should_ca
     let (_receiver_directory, mut receiver) = transfer_receiver();
     receiver.consensus().advance_commit_max(3);
     // The serving peer evicted op 1 and still retains ops 2 and 3.
-    receiver.repair = Some(armed_session(3, 1));
+    receiver.set_repair(Some(armed_session(3, 1)));
     for op in [2, 3] {
         receiver
             .apply_repaired_prepare(retained_prepare(&origin, op))
@@ -840,7 +889,7 @@ async fn given_restarted_message_less_backup_when_floor_skips_unserved_op_should
         assert!(receiver.log.journal().inner.holds_op(1), "{durability:?}");
         assert_eq!(receiver.consensus().commit_min(), 0, "{durability:?}");
         receiver.consensus().advance_commit_max(3);
-        receiver.repair = Some(armed_session(3, 2));
+        receiver.set_repair(Some(armed_session(3, 2)));
         receiver
             .apply_repaired_prepare(retained_prepare(&origin, 3))
             .await;
@@ -878,6 +927,7 @@ fn batch_stats(base_offset: u64, message_count: u32) -> CommittedBatchStats {
         base_offset,
         message_count,
         size_bytes: 128,
+        placed: None,
     }
 }
 

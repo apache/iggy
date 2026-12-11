@@ -41,6 +41,7 @@ use reqwest_retry::{
 use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -612,6 +613,39 @@ impl HttpClient {
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
     {
+        self.execute_with(method, url, may_commit, decorate, Self::handle_response)
+            .await
+    }
+
+    /// DELETE the session at `path`. Only the server's own unauthenticated refusal is
+    /// [`IggyError::Unauthenticated`], so a proxy 401 never reads as an ended session.
+    pub(crate) async fn delete_session(&self, path: &str) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::DELETE,
+            url,
+            true,
+            |request| request,
+            Self::handle_session_response,
+        )
+        .await
+    }
+
+    /// [`Self::execute`] with `handle` mapping each response.
+    async fn execute_with<F, H, R>(
+        &self,
+        method: Method,
+        url: Url,
+        may_commit: bool,
+        decorate: F,
+        handle: H,
+    ) -> Result<Response, IggyError>
+    where
+        F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
+        H: Fn(Response) -> R + Send + Sync,
+        R: Future<Output = Result<Response, IggyError>> + Send,
+    {
         let outcome_unknown = Arc::new(AtomicBool::new(false));
         let client = self.retrying_client(may_commit, &outcome_unknown);
         let deadline = Instant::now() + LIFECYCLE_RETRY_DEADLINE;
@@ -632,7 +666,7 @@ impl HttpClient {
                 return Err(IggyError::TransientNotCommitted);
             }
             let response = response.map_err(|_| IggyError::InvalidHttpRequest)?;
-            match Self::handle_response(response).await {
+            match handle(response).await {
                 Ok(response) => return Ok(response),
                 Err(IggyError::LifecycleBusy) if Instant::now() + pause < deadline => {
                     sleep(pause).await;
@@ -673,6 +707,22 @@ impl HttpClient {
         }
     }
 
+    /// [`Self::handle_response`], except that a 401 is [`IggyError::Unauthenticated`] only
+    /// with the server's unauthenticated body.
+    async fn handle_session_response(response: Response) -> Result<Response, IggyError> {
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Self::handle_response(response).await;
+        }
+        let reason = response.text().await.unwrap_or("error".to_string());
+        if error_id(&reason) == Some(IggyError::Unauthenticated.as_code()) {
+            return Err(IggyError::Unauthenticated);
+        }
+        Err(IggyError::HttpResponseError(
+            StatusCode::UNAUTHORIZED.as_u16(),
+            reason,
+        ))
+    }
+
     async fn fail_if_not_authenticated(&self, path: &str) -> Result<(), IggyError> {
         if PUBLIC_PATHS.contains(&path) {
             return Ok(());
@@ -692,12 +742,14 @@ impl HttpClient {
     }
 
     fn response_error(status: StatusCode, reason: String) -> IggyError {
+        if let Some(error) = typed_refusal(&reason) {
+            return error;
+        }
         match status {
             StatusCode::UNAUTHORIZED => IggyError::Unauthenticated,
             StatusCode::FORBIDDEN => IggyError::Unauthorized,
             StatusCode::NOT_FOUND => IggyError::ResourceNotFound(reason),
-            _ => typed_refusal(&reason)
-                .unwrap_or_else(|| IggyError::HttpResponseError(status.as_u16(), reason)),
+            _ => IggyError::HttpResponseError(status.as_u16(), reason),
         }
     }
 }
@@ -859,7 +911,9 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
 /// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`, as over the binary transports.
+/// object store refused for good returns `TieredReadFailed`. The cluster membership
+/// refusals also preserve their binary error IDs. A recognized ID takes precedence over
+/// HTTP status 401, 403 or 404.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
@@ -871,6 +925,36 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::InvalidSizeBytes,
         IggyError::InvalidReplicationFactor,
         IggyError::TieredReadFailed,
+        IggyError::ClusterRevisionChanged,
+        IggyError::ClusterRequestMismatch,
+        IggyError::ClusterOperationActive,
+        IggyError::ClusterOperationNotFound,
+        IggyError::ClusterNodeConflict,
+        IggyError::ClusterHistoryFull,
+        IggyError::ClusterJoinRequiresAuth,
+        IggyError::ClusterAdmissionRefused,
+        IggyError::ClusterInvalidAdmissionExpiry,
+        IggyError::ClusterMoveTargetUnchanged,
+        IggyError::ClusterMovePrimaryNotInTarget,
+        IggyError::ClusterNodeStorageUnknown,
+        IggyError::ClusterConfigurationEpochExhausted,
+        IggyError::ClusterStaticDiskConflict,
+        IggyError::ClusterTransitionMismatch,
+        IggyError::ClusterTransitionOutOfOrder,
+        IggyError::ClusterPlacementStale,
+        IggyError::ClusterNodeUnknown,
+        IggyError::ClusterPlacementRefused,
+        IggyError::ClusterSpareInUse,
+        IggyError::ClusterOperationFinished,
+        IggyError::ClusterNotMetadataVoter,
+        IggyError::ClusterNotBoundLearner,
+        IggyError::ClusterMetadataGroupTooSmall,
+        IggyError::ClusterMetadataPrimaryNotInTarget,
+        IggyError::ClusterMoveTargetNotMetadataVoter,
+        IggyError::ClusterNodeHoldsCopies,
+        IggyError::ClusterVoterCertificateUnpinned,
+        IggyError::ClusterStoreClaimHeld,
+        IggyError::ClusterStoreObjectsHeld,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -893,12 +977,36 @@ fn error_id(body: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Recorded, Reply, ScriptedServer};
-    use crate::prelude::{Identifier, StreamClient, TopicClient, TopicCreateOptions};
+    use crate::prelude::{
+        ClientWrapper, Identifier, IggyClient, StreamClient, TopicClient, TopicCreateOptions,
+    };
     use std::iter;
 
     /// The number of `LifecycleBusy` refusals scripted for a request retried until the deadline,
     /// more than the retries that fit before it.
     const REFUSALS_PAST_THE_DEADLINE: usize = 40;
+
+    #[tokio::test]
+    async fn given_an_unanswered_http_heartbeat_when_the_interval_passes_should_ping_again() {
+        let server = ScriptedServer::start(vec![Reply::stall(), Reply::empty(200)]).await;
+        let mut http = server.client();
+        http.heartbeat_interval = "100 ms".parse().unwrap();
+        let client = IggyClient::new(ClientWrapper::Http(http));
+        client.connect().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            server.request_arrived().await;
+            server.request_arrived().await;
+        })
+        .await
+        .expect("one unanswered ping must not stop subsequent heartbeats");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.line == "GET /ping HTTP/1.1")
+        );
+    }
 
     fn pauses(requests: &[Recorded]) -> Vec<Duration> {
         requests
@@ -1086,8 +1194,47 @@ mod tests {
             IggyError::InvalidSizeBytes,
             IggyError::InvalidReplicationFactor,
             IggyError::TieredReadFailed,
+            IggyError::ClusterRevisionChanged,
+            IggyError::ClusterRequestMismatch,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterNodeConflict,
+            IggyError::ClusterHistoryFull,
+            IggyError::ClusterJoinRequiresAuth,
+            IggyError::ClusterAdmissionRefused,
+            IggyError::ClusterInvalidAdmissionExpiry,
+            IggyError::ClusterMoveTargetUnchanged,
+            IggyError::ClusterMovePrimaryNotInTarget,
+            IggyError::ClusterNodeStorageUnknown,
+            IggyError::ClusterConfigurationEpochExhausted,
+            IggyError::ClusterStaticDiskConflict,
+            IggyError::ClusterTransitionMismatch,
+            IggyError::ClusterTransitionOutOfOrder,
+            IggyError::ClusterPlacementStale,
+            IggyError::ClusterNodeUnknown,
+            IggyError::ClusterPlacementRefused,
+            IggyError::ClusterSpareInUse,
+            IggyError::ClusterOperationFinished,
+            IggyError::ClusterNotMetadataVoter,
+            IggyError::ClusterNotBoundLearner,
+            IggyError::ClusterMetadataGroupTooSmall,
+            IggyError::ClusterMetadataPrimaryNotInTarget,
+            IggyError::ClusterMoveTargetNotMetadataVoter,
+            IggyError::ClusterNodeHoldsCopies,
+            IggyError::ClusterVoterCertificateUnpinned,
+            IggyError::ClusterStoreClaimHeld,
+            IggyError::ClusterStoreObjectsHeld,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
+            let status = if matches!(
+                error,
+                IggyError::ClusterOperationNotFound | IggyError::ClusterNodeUnknown
+            ) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(HttpClient::response_error(status, body.clone()), error);
             assert_eq!(typed_refusal(&body), Some(error));
         }
         for body in ["", "unavailable", r#"{"id":500}"#, r#"{"id":"87"}"#] {

@@ -157,7 +157,7 @@ impl OmbQuery {
         for (key, value) in pairs {
             let (key, value) = (key.as_ref(), value.as_ref());
             match key {
-                SEARCH_PARAM => query.search = value.to_owned(),
+                SEARCH_PARAM => value.clone_into(&mut query.search),
                 SORT_PARAM => query.sort = from_api_name(value).unwrap_or(query.sort),
                 _ => {
                     if let Some(facet) = Facet::ALL.into_iter().find(|facet| facet.param() == key)

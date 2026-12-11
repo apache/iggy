@@ -16,15 +16,22 @@
 // under the License.
 
 pub mod authz;
+pub mod cluster;
 pub mod consumer_group;
 pub mod id_slab;
 pub mod lifecycle;
 pub mod mux;
 pub mod partition_directory;
+pub mod placement_operation;
 pub mod result;
+pub mod segment;
+pub mod shadow;
 pub mod snapshot;
+pub mod stamped_slab;
+pub mod store_duties;
 pub mod stream;
 pub mod user;
+pub mod walk;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::Either;
 use left_right::{Absorb, ReadHandle, ReadHandleFactory, WriteHandle};
@@ -359,6 +366,7 @@ macro_rules! define_state {
                 $(
                     $field_vis $field_name: $field_type,
                 )*
+                pub(crate) installed_snapshot_op: u64,
                 pub(crate) last_result: Option<$crate::stm::result::ApplyReply>,
                 pub(crate) apply_context: $crate::stm::ApplyContext,
             }
@@ -477,7 +485,7 @@ macro_rules! collect_handlers {
                 /// `RestoreSnapshotInPlace`); absorbed on both left-right
                 /// buffers like any op, which is what makes an in-place
                 /// restore sound under the double-apply contract.
-                RestoreSnapshot([<$state Snapshot>]),
+                RestoreSnapshot([<$state Snapshot>], u64),
             }
 
             impl $crate::stm::Command for [<$state Inner>] {
@@ -530,8 +538,9 @@ macro_rules! collect_handlers {
                                 $crate::stm::StateHandler::apply(payload, self, *ts)
                             },
                         )*)?
-                        [<$state Command>]::RestoreSnapshot(snapshot) => {
+                        [<$state Command>]::RestoreSnapshot(snapshot, op) => {
                             self.restore_in_place(snapshot.clone());
+                            self.installed_snapshot_op = *op;
                             $crate::stm::result::ApplyReply::default()
                         },
                     });
@@ -700,5 +709,28 @@ mod tests {
             "readers must see no command of the batch before all of them apply"
         );
         assert_eq!(lr.read(|probe| probe.applied), 3);
+    }
+
+    #[test]
+    fn given_a_writer_and_a_reader_when_formatting_should_show_which_holds_the_write_handle() {
+        let writer: LeftRight<Counter, CounterCmd> = Counter::default().into();
+        let reader = LeftRight::<Counter, CounterCmd>::from_factory(writer.factory());
+
+        assert!(format!("{writer:?}").contains("WriteCell"), "{writer:?}");
+        assert!(!format!("{reader:?}").contains("WriteCell"), "{reader:?}");
+        let refusal = reader.try_apply(CounterCmd::Inc).unwrap_err().to_string();
+        assert!(refusal.contains("reader-only"), "{refusal}");
+    }
+
+    #[test]
+    fn given_observed_ids_when_allocating_should_hand_out_only_ids_above_every_one_seen() {
+        let allocator = ConsensusGroupAllocator::new(5);
+        assert_eq!(allocator.highest(), 5);
+
+        allocator.observe(7);
+        allocator.observe(6);
+        assert_eq!(allocator.highest(), 7, "a lower id must not lower the mark");
+        assert_eq!(allocator.allocate_many(2), [8, 9]);
+        assert_eq!(allocator.highest(), 9);
     }
 }

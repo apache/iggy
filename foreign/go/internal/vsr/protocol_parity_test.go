@@ -67,6 +67,10 @@ var goOperations = map[string]Operation{
 	"UpdateTopicResolved":             OperationUpdateTopicResolved,
 	"UpdateUserResolved":              OperationUpdateUserResolved,
 	"RewrapStreamKeys":                OperationRewrapStreamKeys,
+	"ShadowTopic":                     OperationShadowTopic,
+	"ManageClusterResolved":           OperationManageClusterResolved,
+	"BindClusterNode":                 OperationBindClusterNode,
+	"ReportClusterTransition":         OperationReportClusterTransition,
 	"CreateStream":                    OperationCreateStream,
 	"DeleteStream":                    OperationDeleteStream,
 	"CreateTopic":                     OperationCreateTopic,
@@ -85,6 +89,8 @@ var goOperations = map[string]Operation{
 	"JoinConsumerGroup":               OperationJoinConsumerGroup,
 	"LeaveConsumerGroup":              OperationLeaveConsumerGroup,
 	"UpdateResource":                  OperationUpdateResource,
+	"RetireGeoOrigin":                 OperationRetireGeoOrigin,
+	"ManageCluster":                   OperationManageCluster,
 	"SendMessages":                    OperationSendMessages,
 	"StoreConsumerOffset":             OperationStoreConsumerOffset,
 	"DeleteConsumerOffset":            OperationDeleteConsumerOffset,
@@ -94,6 +100,7 @@ var goOperations = map[string]Operation{
 	"RetireConsumerGroupOwners":       OperationRetireConsumerGroupOwners,
 	"TransitionPartitionHistory":      OperationTransitionPartitionHistory,
 	"StateMachineCommand":             OperationStateMachineCommand,
+	"RollSegment":                     OperationRollSegment,
 }
 
 // goEvictionReasons names every eviction discriminant the codec declares.

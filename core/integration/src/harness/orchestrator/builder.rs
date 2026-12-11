@@ -23,7 +23,7 @@ use crate::harness::config::{
 use crate::harness::context::TestContext;
 use crate::harness::error::TestBinaryError;
 use crate::harness::handle::ServerHandle;
-use crate::harness::peer_relay::PeerRelays;
+use crate::harness::peer_relay::{PeerFrameFilter, PeerRelays};
 use crate::harness::port_reserver::ClusterPortReserver;
 use crate::harness::traits::TestBinary;
 use std::collections::HashMap;
@@ -44,6 +44,7 @@ pub struct TestHarnessBuilder {
     cleanup: bool,
     cluster_node_count: Option<usize>,
     peer_relays: bool,
+    peer_frame_filter: Option<PeerFrameFilter>,
 }
 
 impl Default for TestHarnessBuilder {
@@ -60,6 +61,7 @@ impl Default for TestHarnessBuilder {
             cleanup: true,
             cluster_node_count: None,
             peer_relays: false,
+            peer_frame_filter: None,
         }
     }
 }
@@ -207,6 +209,15 @@ impl TestHarnessBuilder {
         self
     }
 
+    pub fn filter_peer_frames(
+        mut self,
+        filter: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.peer_relays = true;
+        self.peer_frame_filter = Some(Arc::new(filter));
+        self
+    }
+
     /// Build the TestHarness. Does NOT start any binaries.
     pub fn build(self) -> Result<TestHarness, TestBinaryError> {
         let mut context = TestContext::new(self.test_name, self.cleanup)?;
@@ -217,6 +228,7 @@ impl TestHarnessBuilder {
             self.server_config,
             self.cluster_node_count,
             self.peer_relays,
+            self.peer_frame_filter,
             &context,
         )?;
 
@@ -248,6 +260,7 @@ impl TestHarnessBuilder {
             jwks_config: self.jwks_config,
             jwks_server: None,
             floci_bucket: None,
+            gcs_bucket: None,
             started: false,
             peer_relays,
         })
@@ -258,6 +271,7 @@ fn build_servers(
     server_config: Option<TestServerConfig>,
     cluster_node_count: Option<usize>,
     peer_relays: bool,
+    peer_frame_filter: Option<PeerFrameFilter>,
     context: &Arc<TestContext>,
 ) -> Result<(Vec<ServerHandle>, Option<PeerRelays>), TestBinaryError> {
     let Some(config) = server_config else {
@@ -310,7 +324,11 @@ fn build_servers(
                     })
             })
             .collect::<Result<Vec<SocketAddr>, _>>()?;
-        Some(PeerRelays::bind(config.ip_kind.loopback(), &replica_addrs)?)
+        Some(PeerRelays::bind(
+            config.ip_kind.loopback(),
+            &replica_addrs,
+            peer_frame_filter,
+        )?)
     } else {
         None
     };

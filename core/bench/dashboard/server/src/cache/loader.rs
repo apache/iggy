@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{BenchmarkCache, Result, Runs};
+use super::{BenchmarkCache, LoadedReport, Result, Runs};
+use crate::embed_cache::FileStamp;
 use crate::error::IggyBenchDashboardServerError;
 use bench_dashboard_shared::BenchmarkReportLight;
 use bench_dashboard_shared::summary::BenchmarkSummary;
@@ -34,37 +35,44 @@ impl BenchmarkCache {
         let entries: Vec<_> = std::fs::read_dir(&self.results_dir)
             .map_err(IggyBenchDashboardServerError::Io)?
             .filter_map(|r: std::result::Result<std::fs::DirEntry, std::io::Error>| r.ok())
-            .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
             // Servers from before --cache-dir wrote their PNG cache here. It isn't a benchmark run.
             .filter(|entry| entry.file_name() != "embed_cache")
             .collect();
 
         let mut reports = HashMap::with_capacity(entries.len());
-        entries.iter().for_each(|entry| {
+        for entry in &entries {
             // Relative path to report.json, for example `./performance_results/poll_8_1000_100_10000_tcp_no_cache_e1393367_atlas/report.json`
             let path = entry.path().join("report.json");
 
-            let light_report = match self.load_light_report(&path) {
-                Ok(report) => report,
+            let (report, stamp) = match Self::load_light_report(&path) {
+                Ok(loaded) => loaded,
                 Err(e) => {
                     error!(
                         "Failed to load light report for {}: {}",
                         entry.path().display(),
                         e
                     );
-                    return;
+                    continue;
                 }
             };
 
             info!("Loaded light benchmark report for {:?}", &entry.path());
 
-            // Store the benchmark report
-            reports.insert(light_report.uuid, (light_report, path));
-        });
+            // Of two run directories with one uuid, the one that `read_dir` lists last wins.
+            let _: Option<LoadedReport> = reports.insert(
+                report.uuid,
+                LoadedReport {
+                    report,
+                    path,
+                    stamp,
+                },
+            );
+        }
 
         let mut summaries: Vec<_> = reports
             .values()
-            .map(|(report, _)| BenchmarkSummary::new(report, &self.thresholds))
+            .map(|loaded| BenchmarkSummary::new(&loaded.report, &self.thresholds))
             .collect();
         summaries.sort_by(|a, b| {
             b.version_order
@@ -75,19 +83,21 @@ impl BenchmarkCache {
         info!("Built {} benchmark summaries", summaries.len());
         self.replace_runs(Runs {
             reports,
-            summaries: Arc::new(summaries),
+            summaries: Arc::from(summaries),
         });
 
         Ok(())
     }
 
-    pub fn load_light_report(&self, path: &Path) -> Result<BenchmarkReportLight> {
+    /// The light report in `path`, with the stamp of the bytes that it came from.
+    pub fn load_light_report(path: &Path) -> Result<(BenchmarkReportLight, FileStamp)> {
         let data = std::fs::read_to_string(path).map_err(|e| {
             error!("Failed to read benchmark file {:?}: {}", path, e);
             IggyBenchDashboardServerError::Io(e)
         })?;
+        let stamp = FileStamp::of_bytes(data.as_bytes());
 
-        serde_json::from_str(&data).map_err(|e| {
+        let report = serde_json::from_str(&data).map_err(|e| {
             error!(
                 "Failed to parse JSON from {:?}: {}. Content: {}",
                 path,
@@ -99,7 +109,8 @@ impl BenchmarkCache {
                 }
             );
             IggyBenchDashboardServerError::InvalidJson(e.to_string())
-        })
+        })?;
+        Ok((report, stamp))
     }
 }
 

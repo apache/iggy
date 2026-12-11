@@ -21,6 +21,7 @@
 mod catalog;
 mod query;
 
+use bench_dashboard_shared::omb::labels::NO_VALUE;
 use std::rc::Rc;
 
 use gloo::console::error;
@@ -35,9 +36,9 @@ use crate::api::{api_name, from_api_name};
 use crate::components::page::{Crumb, breadcrumbs, page_shell};
 use crate::components::run_labels::version_tag_view;
 use crate::components::select_field::SelectField;
-use crate::pages::explore::{HistoryEntry, SEARCH_KEY, focus_search};
+use crate::pages::explore::{HistoryEntry, PAGE_SIZE, SEARCH_KEY, focus_search};
 use crate::pages::omb::common::{
-    DRIVER_HINT, END_TO_END_LATENCY_HINT, NO_VALUE, NOT_MEASURED, OMB_CRUMB, OmbCompareToggle,
+    DRIVER_HINT, END_TO_END_LATENCY_HINT, NOT_MEASURED, OMB_CRUMB, OmbCompareToggle,
     OmbCompareTray, PUBLISH_LATENCY_HINT, PUBLISH_THROUGHPUT_HINT, day_view, loaded_runs,
     omb_page_head, run_route,
 };
@@ -74,12 +75,20 @@ pub fn omb_runs_page() -> Html {
     let navigator = use_navigator();
     let query = use_location()
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
-        .map(OmbQuery::from_pairs)
-        .unwrap_or_default();
+        .map_or_default(OmbQuery::from_pairs);
+    let shown = use_state(|| PAGE_SIZE);
+    {
+        let shown = shown.clone();
+        use_effect_with(query.clone(), move |_| {
+            if *shown != PAGE_SIZE {
+                shown.set(PAGE_SIZE);
+            }
+        });
+    }
 
     let catalog = use_memo(data.runs.clone(), |runs| match runs {
         Loadable::Ready(list) => Some(OmbCatalog::new(&list.runs)),
-        _ => None,
+        Loadable::Loading | Loadable::Failed(_) => None,
     });
     let view = {
         let catalog = Rc::clone(&catalog);
@@ -115,14 +124,19 @@ pub fn omb_runs_page() -> Html {
         (Some(view), Loadable::Ready(list)) if !list.runs.is_empty() => stat_tiles(&view.stats),
         _ => Html::default(),
     };
-    let body = loaded_runs(&data, |_| match &*view {
-        Some(view) => html! {
-            <>
-                { controls(view, &search_ref, &show) }
-                { results(view, &show) }
-            </>
-        },
-        None => Html::default(),
+    let show_more = {
+        let shown = shown.clone();
+        Callback::from(move |_| shown.set(*shown + PAGE_SIZE))
+    };
+    let body = loaded_runs(&data, |_| {
+        (*view).as_ref().map_or_else(Html::default, |view| {
+            html! {
+                <>
+                    { controls(view, &search_ref, &show) }
+                    { results(view, *shown, &show, show_more) }
+                </>
+            }
+        })
     });
     let content = html! {
         <>
@@ -142,41 +156,44 @@ pub fn omb_runs_page() -> Html {
     page_shell(&scroll_ref, content)
 }
 
-/// A breadcrumb to the run list narrowed to one workload.
-pub fn workload_crumb(workload_name: &str) -> Crumb {
+/// The query of the run list narrowed to the workload named `workload_name`.
+pub fn workload_query(workload_name: &str) -> Vec<(&'static str, String)> {
     let mut query = OmbQuery::default();
     query.set_facet(Facet::Workload, Some(workload_name.to_owned()));
-    Crumb {
-        query: query.to_pairs(),
-        ..Crumb::new(workload_name, AppRoute::OmbRuns)
-    }
+    query.to_pairs()
 }
 
 #[function_component(RunRowView)]
 fn run_row_view(props: &RunRowProps) -> Html {
     let row = &props.row;
     let numbers = &row.numbers;
-    let end_to_end = match &numbers.end_to_end_latency {
-        Some(latency) => latency_metric(latency),
-        None => html! {
-            <span class="explore-main omb-runs-missing" title={NOT_MEASURED_NOTE}>
-                { NOT_MEASURED }
-            </span>
+    let end_to_end = numbers.end_to_end_latency.as_ref().map_or_else(
+        || {
+            html! {
+                <span class="explore-main omb-runs-missing" title={NOT_MEASURED_NOTE}>
+                    { NOT_MEASURED }
+                </span>
+            }
         },
-    };
-    let version = match &row.version {
-        Some(version) => html! {
-            <>
-                { version_tag_view(&version.text, version.release) }
-                if let Some(detail) = &version.detail {
-                    <span class="explore-sub">{ detail.as_str() }</span>
-                }
-            </>
+        latency_metric,
+    );
+    let version = row.version.as_ref().map_or_else(
+        || {
+            html! {
+                <span class="explore-main omb-runs-missing" title={NO_VERSION_NOTE}>{ NO_VALUE }</span>
+            }
         },
-        None => html! {
-            <span class="explore-main omb-runs-missing" title={NO_VERSION_NOTE}>{ NO_VALUE }</span>
+        |version| {
+            html! {
+                <>
+                    { version_tag_view(&version.text, version.release) }
+                    if let Some(detail) = &version.detail {
+                        <span class="explore-sub">{ detail.as_str() }</span>
+                    }
+                </>
+            }
         },
-    };
+    );
     html! {
         <li>
             <Link<AppRoute> to={run_route(row.id)} classes={classes!("explore-row")}>
@@ -232,10 +249,10 @@ fn write_view(navigator: &Navigator, query: &OmbQuery, entry: HistoryEntry) {
 }
 
 fn stat_tiles(stats: &ViewStats) -> Html {
-    let newest = match &stats.newest {
-        Some(time) => day_view(time),
-        None => html! { NO_VALUE },
-    };
+    let newest = stats
+        .newest
+        .as_ref()
+        .map_or_else(|| html! { NO_VALUE }, day_view);
     let tiles = [
         ("Runs", html! { stats.runs.to_string() }),
         ("Drivers", html! { stats.drivers.to_string() }),
@@ -339,11 +356,10 @@ fn facet_select(
     query: &OmbQuery,
     show: &Callback<(OmbQuery, HistoryEntry)>,
 ) -> Html {
-    let options: Vec<_> = [(
+    let options: Vec<_> = std::iter::once((
         String::new(),
         format!("{} ({})", facet.any_label(), counts.any),
-    )]
-    .into_iter()
+    ))
     .chain(
         counts
             .options
@@ -370,11 +386,18 @@ fn facet_select(
     }
 }
 
-fn results(view: &OmbListView, show: &Callback<(OmbQuery, HistoryEntry)>) -> Html {
+fn results(
+    view: &OmbListView,
+    shown: usize,
+    show: &Callback<(OmbQuery, HistoryEntry)>,
+    show_more: Callback<MouseEvent>,
+) -> Html {
     if view.rows.is_empty() {
         return no_match(&view.query, show);
     }
+    let total = view.rows.len();
     html! {
+        <>
         <div class="explore-table omb-runs-table">
             <div class="explore-head" aria-hidden="true">
                 <span>{"Workload"}</span>
@@ -386,11 +409,20 @@ fn results(view: &OmbListView, show: &Callback<(OmbQuery, HistoryEntry)>) -> Htm
                 <span>{"Date"}</span>
             </div>
             <ol class="explore-rows">
-                { for view.rows.iter().map(|row| html! {
+                { for view.rows.iter().take(shown).map(|row| html! {
                     <RunRowView key={row.id.to_string()} row={Rc::clone(row)} />
                 }) }
             </ol>
         </div>
+        if total > shown {
+            <div class="explore-more">
+                <p class="explore-more-count">{ format!("Showing {shown} of {total} runs") }</p>
+                <button type="button" class="explore-reset" onclick={show_more}>
+                    { "Show more" }
+                </button>
+            </div>
+        }
+        </>
     }
 }
 
@@ -430,25 +462,5 @@ fn latency_metric(latency: &Latency) -> Html {
             <span class="explore-main">{ latency.p99.as_str() }</span>
             <span class="explore-sub">{ format!("P50 {}", latency.p50) }</span>
         </>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::OMB_RC1_DEFAULT;
-
-    #[test]
-    fn given_fixture_workload_when_crumb_built_should_link_list_narrowed_to_it() {
-        let name = OMB_RC1_DEFAULT.summary().workload.name;
-
-        let crumb = workload_crumb(&name);
-
-        assert_eq!(crumb.label, name);
-        assert_eq!(crumb.route, AppRoute::OmbRuns);
-        assert_eq!(
-            OmbQuery::from_pairs(crumb.query),
-            OmbQuery::from_pairs([("workload", name.as_str())])
-        );
     }
 }

@@ -15,10 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{ClusterMetadata, IggyError};
+use crate::{
+    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
+    MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+};
 use async_trait::async_trait;
 
 /// This trait defines the methods to interact with the cluster module.
+///
+/// Every mutation after [`Self::admit_cluster_node`] follows its retry rules
+/// and requires root or the global `manage_servers` permission.
 #[async_trait]
 #[whichever::dispatchable]
 pub trait ClusterClient {
@@ -26,4 +34,92 @@ pub trait ClusterClient {
     ///
     /// Requires authentication; leader placement happens after login.
     async fn get_cluster_metadata(&self) -> Result<ClusterMetadata, IggyError>;
+    /// Retire the geo peer `origin`, a datacenter that never returns. This
+    /// cluster then follows nothing of it again: its shadow topics serve what
+    /// they hold until their retention removes it, and a client may delete
+    /// them. A datacenter that comes back needs another origin name.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError>;
+    /// One page of the cluster's nodes in node id order, with what the
+    /// answering node observed of them. Only the metadata primary holds fresh
+    /// evidence, a backup reports every other node as unknown.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    /// Over HTTP, connect to the metadata primary or a follower with an active relay.
+    async fn get_cluster_members_page(
+        &self,
+        query: &PageQuery,
+    ) -> Result<ClusterMembers, IggyError>;
+    /// One cluster operation with one page of its group progress in namespace
+    /// order. A descending page is refused.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    /// Over HTTP, connect to the metadata primary or a follower with an active relay.
+    async fn get_cluster_operation(
+        &self,
+        selector: ClusterOperationSelector,
+        query: &PageQuery,
+    ) -> Result<ClusterOperation, IggyError>;
+    /// Admit a node absent from the static roster as a nonvoting learner. A
+    /// retry of the same request returns the operation it started, the same
+    /// request identity with other parameters fails with
+    /// `ClusterRequestMismatch`, a stale revision with `ClusterRevisionChanged`.
+    /// A bound node keeps its slot and replica endpoint.
+    ///
+    /// Requires root or the global `manage_servers` permission, and a
+    /// clustered server that authenticates its replica links.
+    async fn admit_cluster_node(
+        &self,
+        admission: &AdmitClusterNode,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Cancel a pending admission and revoke its grant, or stop a placement
+    /// operation from starting more moves. Moves already started run to completion.
+    async fn cancel_cluster_admission(
+        &self,
+        cancellation: &CancelClusterAdmission,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Start moving one partition to another ordered set of as many nodes.
+    /// The mutation names the primary node of the target. A partition takes
+    /// one move at a time, and each target node must have its disk recorded.
+    async fn move_cluster_partition(
+        &self,
+        movement: &MoveClusterPartition,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Start moving every copy off one node, then retire it. The operation
+    /// completes only once no group stores the node, and its stop status then
+    /// reports a durable removal.
+    async fn evacuate_cluster_node(
+        &self,
+        evacuation: &EvacuateClusterNode,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Start spreading copies onto nodes that joined with their disks recorded.
+    async fn redistribute_cluster_nodes(
+        &self,
+        redistribution: &RedistributeClusterNodes,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Start moving every copy of one node to a spare node that stores nothing yet.
+    async fn replace_cluster_node(
+        &self,
+        replacement: &ReplaceClusterNode,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Open a maintenance window on one node. Its primary duties drain, and
+    /// the operation's stop status is a live assessment to read again before
+    /// stopping the node. Cancel the operation to close the window.
+    async fn maintain_cluster_node(
+        &self,
+        maintenance: &MaintainClusterNode,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Make bound learners voters of the metadata group. The operation
+    /// completes once the new metadata configuration confirms.
+    async fn promote_metadata_voters(
+        &self,
+        request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError>;
+    /// Take one node out of the voters of the metadata group. The node stays
+    /// a member of the cluster.
+    async fn remove_metadata_voter(
+        &self,
+        request: &RemoveMetadataVoter,
+    ) -> Result<ClusterMutation, IggyError>;
 }

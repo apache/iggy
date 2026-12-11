@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::commands::cli_command::{CliCommand, PRINT_TARGET, print_json};
+use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use crate::commands::utils::list_rows::{ListRows, print_next};
 use anyhow::Context;
 use async_trait::async_trait;
 use comfy_table::Table;
@@ -24,32 +25,45 @@ use iggy_common::{Identifier, IggyExpiry};
 use std::fmt::{self, Display, Formatter};
 use tracing::{Level, event};
 
+/// How `iggy topic list` prints the topics.
 pub enum GetTopicsOutput {
+    /// A table with a header row.
     Table,
+    /// One line per topic, its fields separated by `|`.
     List,
+    /// Pretty JSON on stdout, for scripts.
     Json,
 }
 
 impl Display for GetTopicsOutput {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            GetTopicsOutput::Table => write!(f, "table"),
-            GetTopicsOutput::List => write!(f, "list"),
-            GetTopicsOutput::Json => write!(f, "json"),
+            Self::Table => write!(f, "table"),
+            Self::List => write!(f, "list"),
+            Self::Json => write!(f, "json"),
         }?;
 
         Ok(())
     }
 }
 
+/// Lists the topics of a stream.
 pub struct GetTopicsCmd {
     stream_id: Identifier,
     output: GetTopicsOutput,
+    rows: ListRows,
 }
 
 impl GetTopicsCmd {
-    pub fn new(stream_id: Identifier, output: GetTopicsOutput) -> Self {
-        Self { stream_id, output }
+    /// Creates the command for stream `stream_id`, which prints `rows` in the
+    /// `output` format.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, output: GetTopicsOutput, rows: ListRows) -> Self {
+        Self {
+            stream_id,
+            output,
+            rows,
+        }
     }
 }
 
@@ -67,16 +81,18 @@ impl CliCommand for GetTopicsCmd {
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        let topics = client
-            .get_topics(&self.stream_id)
+        let stream_id = &self.stream_id;
+        let (topics, next) = self
+            .rows
+            .read(|query| async move { client.get_topics_page(stream_id, &query).await })
             .await
-            .with_context(|| format!("Problem getting topics from stream {}", self.stream_id))?;
+            .with_context(|| format!("Problem getting topics from stream {stream_id}"))?;
 
         match self.output {
             GetTopicsOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec![
+                let _: &mut Table = table.set_header(vec![
                     "ID",
                     "Created",
                     "Name",
@@ -88,9 +104,9 @@ impl CliCommand for GetTopicsCmd {
                     "Partitions Count",
                 ]);
 
-                topics.iter().for_each(|topic| {
+                for topic in &topics {
                     let resolved = topic.resolved_options();
-                    table.add_row(vec![
+                    let _: &mut Table = table.add_row(vec![
                         format!("{}", topic.id),
                         topic.created_at.to_utc_string("%Y-%m-%d %H:%M:%S"),
                         topic.name.clone(),
@@ -105,12 +121,12 @@ impl CliCommand for GetTopicsCmd {
                         format!("{}", topic.messages_count),
                         format!("{}", topic.partitions_count),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetTopicsOutput::List => {
-                topics.iter().for_each(|topic| {
+                for topic in &topics {
                     let resolved = topic.resolved_options();
                     event!(target: PRINT_TARGET, Level::INFO,
                             "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -128,10 +144,11 @@ impl CliCommand for GetTopicsCmd {
                             topic.messages_count,
                             topic.partitions_count
                         );
-                });
+                }
             }
-            GetTopicsOutput::Json => print_json(&topics)?,
+            GetTopicsOutput::Json => return self.rows.print_json(topics, next),
         }
+        print_next(next);
 
         Ok(())
     }

@@ -28,7 +28,9 @@ use std::borrow::Cow;
 /// `[user_id:WireIdentifier][has_permissions:u8][permissions_len:u32_le?][permissions:M?]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatePermissionsRequest {
+    /// User, by numeric id or by name.
     pub user_id: WireIdentifier,
+    /// The new permission set, `None` for none.
     pub permissions: Option<WirePermissions>,
 }
 
@@ -47,7 +49,10 @@ impl WireEncode for UpdatePermissionsRequest {
         if let Some(perms) = &self.permissions {
             buf.put_u8(1);
             let perm_bytes = perms.to_bytes();
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a permission set holds a few bytes per granted stream and topic, far below `u32::MAX`"
+            )]
             buf.put_u32_le(perm_bytes.len() as u32);
             buf.put_slice(&perm_bytes);
         } else {

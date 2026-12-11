@@ -40,7 +40,6 @@ use std::rc::Rc;
 /// "rebuild from fd" API and re-attaching the tungstenite state machine
 /// across shards would lose protocol invariants the dispatcher already
 /// enforced.
-#[allow(clippy::future_not_send)]
 pub fn install_client_ws(
     bus: &Rc<IggyMessageBus>,
     meta: ClientConnMeta,

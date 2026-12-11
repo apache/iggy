@@ -16,31 +16,40 @@
 // under the License.
 
 use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use crate::commands::utils::list_rows::{ListRows, print_next};
 use anyhow::Context;
 use async_trait::async_trait;
 use comfy_table::Table;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// How `iggy user list` prints the users.
 pub enum GetUsersOutput {
+    /// A table with a header row.
     Table,
+    /// One line per user, its fields separated by `|`.
     List,
 }
 
+/// Lists the users.
 pub struct GetUsersCmd {
     output: GetUsersOutput,
+    rows: ListRows,
 }
 
 impl GetUsersCmd {
-    pub fn new(output: GetUsersOutput) -> Self {
-        GetUsersCmd { output }
+    /// Creates the command that prints `rows` in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetUsersOutput, rows: ListRows) -> Self {
+        Self { output, rows }
     }
 }
 
 impl Default for GetUsersCmd {
     fn default() -> Self {
-        GetUsersCmd {
+        Self {
             output: GetUsersOutput::Table,
+            rows: ListRows::default(),
         }
     }
 }
@@ -56,8 +65,9 @@ impl CliCommand for GetUsersCmd {
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        let users = client
-            .get_users()
+        let (users, next) = self
+            .rows
+            .read(|query| async move { client.get_users_page(&query).await })
             .await
             .with_context(|| String::from("Problem getting list of users"))?;
 
@@ -70,21 +80,21 @@ impl CliCommand for GetUsersCmd {
             GetUsersOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec!["ID", "Created", "Status", "Username"]);
+                let _: &mut Table = table.set_header(vec!["ID", "Created", "Status", "Username"]);
 
-                users.iter().for_each(|user| {
-                    table.add_row(vec![
+                for user in &users {
+                    let _: &mut Table = table.add_row(vec![
                         format!("{}", user.id),
                         user.created_at.to_local_string("%Y-%m-%d %H:%M:%S"),
                         user.status.clone().to_string(),
                         user.username.clone(),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetUsersOutput::List => {
-                users.iter().for_each(|user| {
+                for user in &users {
                     event!(target: PRINT_TARGET, Level::INFO,
                         "{}|{}|{}|{}",
                         user.id,
@@ -92,9 +102,10 @@ impl CliCommand for GetUsersCmd {
                         user.status.clone().to_string(),
                         user.username.clone(),
                     );
-                });
+                }
             }
         }
+        print_next(next);
 
         Ok(())
     }

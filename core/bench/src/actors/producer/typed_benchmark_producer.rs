@@ -24,7 +24,7 @@ use crate::{
             low_level::LowLevelProducerClient,
         },
     },
-    utils::finish_condition::BenchmarkFinishCondition,
+    utils::{finish_condition::BenchmarkFinishCondition, warmup::BenchmarkWarmup},
 };
 use bench_report::{
     benchmark_kind::BenchmarkKind, individual_metrics::BenchmarkIndividualMetrics,
@@ -38,31 +38,50 @@ pub enum TypedBenchmarkProducer {
     Low(BenchmarkProducer<LowLevelProducerClient>),
 }
 
+/// The arguments of [`TypedBenchmarkProducer::new`].
+pub struct ProducerParams {
+    pub use_high_level_api: bool,
+    pub client_factory: Arc<dyn ClientFactory>,
+    pub benchmark_kind: BenchmarkKind,
+    pub producer_id: u32,
+    pub stream_id: String,
+    pub partitions: u32,
+    pub messages_per_batch: BenchmarkNumericParameter,
+    pub message_size: BenchmarkNumericParameter,
+    pub finish_condition: Arc<BenchmarkFinishCondition>,
+    pub warmup: BenchmarkWarmup,
+    pub sampling_time: IggyDuration,
+    pub moving_average_window: u32,
+    pub limit_bytes_per_second: Option<IggyByteSize>,
+    pub pretty: bool,
+}
+
 impl TypedBenchmarkProducer {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        use_high_level_api: bool,
-        client_factory: Arc<dyn ClientFactory>,
-        benchmark_kind: BenchmarkKind,
-        producer_id: u32,
-        stream_id: String,
-        partitions: u32,
-        messages_per_batch: BenchmarkNumericParameter,
-        message_size: BenchmarkNumericParameter,
-        finish_condition: Arc<BenchmarkFinishCondition>,
-        warmup_time: IggyDuration,
-        sampling_time: IggyDuration,
-        moving_average_window: u32,
-        limit_bytes_per_second: Option<IggyByteSize>,
-        pretty: bool,
-    ) -> Self {
+    pub fn new(params: ProducerParams) -> Self {
+        let ProducerParams {
+            use_high_level_api,
+            client_factory,
+            benchmark_kind,
+            producer_id,
+            stream_id,
+            partitions,
+            messages_per_batch,
+            message_size,
+            finish_condition,
+            warmup,
+            sampling_time,
+            moving_average_window,
+            limit_bytes_per_second,
+            pretty,
+        } = params;
+
         let config = BenchmarkProducerConfig {
             producer_id,
             stream_id,
             partitions,
             messages_per_batch,
             message_size,
-            warmup_time,
+            warmup,
             pretty,
         };
 
