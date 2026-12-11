@@ -32,8 +32,10 @@ use iggy_common::DiagnosticEvent;
 use iggy_common::IggyError;
 use mux::MuxLink;
 use quic::QuicLink;
+use rustls::crypto::CryptoProvider;
 use std::future::pending;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
@@ -61,6 +63,18 @@ pub const OPERATION_TIMEOUT: Duration = iggy_common::BINARY_OPERATION_TIMEOUT;
 /// cap, see [`backoff`].
 pub const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(50);
 pub const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+pub fn tls_crypto_provider() -> Result<Arc<CryptoProvider>, IggyError> {
+    if CryptoProvider::get_default().is_none() {
+        // A concurrent installer may win. Use the process default in either case.
+        let _: Option<()> = rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+    }
+    CryptoProvider::get_default()
+        .cloned()
+        .ok_or(IggyError::InvalidConfiguration)
+}
 
 /// Takes the one reply of a cancelled committing request, or the error that ended its link.
 pub type LateReply = Box<dyn FnOnce(Result<Reply, IggyError>) + Send>;

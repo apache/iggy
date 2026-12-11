@@ -1082,6 +1082,7 @@ mod tests {
             session: 5,
             request: 8,
             user_id: 0,
+            ..ApplyContext::default()
         }
     }
 

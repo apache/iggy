@@ -639,6 +639,7 @@ fn from(link_node: u8) -> FrameOrigin {
     FrameOrigin {
         link_node,
         queued_at: configuration_installs(),
+        link: None,
     }
 }
 

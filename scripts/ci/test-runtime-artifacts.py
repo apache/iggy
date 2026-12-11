@@ -470,6 +470,20 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
+        self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+
+    def test_scaling_compatibility_inputs_select_the_check(self):
+        for path in (
+            "scripts/ci/scaling-compat.sh",
+            "core/integration/tests/server/geo_grow_partitions_fs.rs",
+            "core/integration/tests/server/mod.rs",
+            "core/integration/tests/server/raw_tcp.rs",
+            "core/sdk/src/session_owner.rs",
+            "core/object_store/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                plan = json.loads(self.select([path])["rust_plan"])
+                self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")

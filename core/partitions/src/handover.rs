@@ -83,14 +83,17 @@ pub struct GroupCut {
 }
 
 impl GroupCut {
+    fn encoded_size(&self) -> usize {
+        CUT_FIXED_SIZE + usize::from(self.target.members().len()) * CUT_MEMBER_SIZE
+    }
+
     /// The command payload: `authorized_op`, the source and target epochs,
     /// `designated` and the member count, then the node id and the storage
     /// incarnation of each target member, little-endian.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let members = self.target.members();
-        let mut payload =
-            Vec::with_capacity(CUT_FIXED_SIZE + usize::from(members.len()) * CUT_MEMBER_SIZE);
+        let mut payload = Vec::with_capacity(self.encoded_size());
         payload.extend_from_slice(&self.authorized_op.to_le_bytes());
         payload.extend_from_slice(&u64::from(self.source_epoch).to_le_bytes());
         payload.extend_from_slice(&u64::from(self.target.epoch()).to_le_bytes());
@@ -345,6 +348,18 @@ impl PartitionStateMachine for Handover {
             }
             _ => Applied::Refused,
         }
+    }
+
+    fn snapshot_size(&self) -> usize {
+        if !self.holds_state() {
+            return 0;
+        }
+        size_of::<u64>()
+            + 1
+            + self
+                .cut
+                .as_ref()
+                .map_or(0, |applied| size_of::<u64>() + applied.cut.encoded_size())
     }
 
     fn snapshot_into(&self, out: &mut Vec<u8>) {
