@@ -212,7 +212,7 @@ impl IggyStreamProducer {
     /// # Errors
     ///
     /// - [`IggyError::InvalidConnectionString`] when `connection_string` cannot be parsed.
-    /// - Any error raised while connecting to the server.
+    /// - Any error raised while connecting to the server, or while signing in over HTTP.
     /// - Any error returned by [`IggyProducer::init()`].
     ///
     /// [`IggyClient`]: crate::prelude::IggyClient
@@ -231,50 +231,20 @@ impl IggyStreamProducer {
         Ok((client, iggy_producer))
     }
 
-    /// Creates an [`IggyClient`] from `connection_string` and connects it.
+    /// Creates an [`IggyClient`] from `connection_string`, connects it and signs it in.
     ///
-    /// This builds no producer. It is a shorthand for [`IggyClient::from_connection_string()`]
-    /// followed by [`IggyClient::connect()`], and it is useful when one client serves several
-    /// calls to [`build()`](Self::build).
-    ///
-    /// # Examples
-    ///
-    /// Connect one client and build a producer for two topics:
-    ///
-    /// ```rust,no_run
-    /// use iggy::prelude::*;
-    ///
-    /// # async fn example() -> Result<(), IggyError> {
-    /// let client = IggyStreamProducer::build_iggy_client("iggy://iggy:iggy@localhost:8090").await?;
-    ///
-    /// let orders = IggyProducerConfig::from_stream_topic(
-    ///     "my-stream",
-    ///     "orders",
-    ///     100,
-    ///     IggyDuration::new_from_secs(1),
-    /// )?;
-    /// let shipments = IggyProducerConfig::from_stream_topic(
-    ///     "my-stream",
-    ///     "shipments",
-    ///     100,
-    ///     IggyDuration::new_from_secs(1),
-    /// )?;
-    ///
-    /// let order_producer = IggyStreamProducer::build(&client, &orders).await?;
-    /// let shipment_producer = IggyStreamProducer::build(&client, &shipments).await?;
-    /// # let _ = (order_producer, shipment_producer);
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// This builds no producer. It is useful when one client serves several calls to
+    /// [`build()`](Self::build), as the example of [`IggyStream::build_iggy_client()`] shows. The
+    /// binary transports sign in with the credentials of `connection_string` when they connect.
+    /// HTTP does not, so over HTTP this function signs in with those credentials itself.
     ///
     /// # Errors
     ///
     /// - [`IggyError::InvalidConnectionString`] when `connection_string` cannot be parsed.
-    /// - Any error raised while connecting to the server.
+    /// - Any error raised while connecting to the server, or while signing in over HTTP.
     ///
     /// [`IggyClient`]: crate::prelude::IggyClient
-    /// [`IggyClient::connect()`]: crate::prelude::Client::connect
-    /// [`IggyClient::from_connection_string()`]: crate::prelude::IggyClient::from_connection_string
+    /// [`IggyStream::build_iggy_client()`]: crate::stream_builder::IggyStream::build_iggy_client
     pub async fn build_iggy_client(connection_string: &str) -> Result<IggyClient, IggyError> {
         trace!("Build and connect iggy client");
         let client = build::build_iggy_client(connection_string).await?;

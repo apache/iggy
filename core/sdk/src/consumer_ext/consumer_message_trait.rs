@@ -27,52 +27,8 @@ use tokio::sync::oneshot;
 /// replaces the `while let` loop you would otherwise write around
 /// [`StreamExt::next`](futures_util::StreamExt::next).
 ///
-/// # Examples
-///
-/// Read a topic until Ctrl-C, then shut the consumer down, also after an error:
-///
-/// ```rust,no_run
-/// use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
-/// use iggy::prelude::*;
-/// use tokio::sync::oneshot;
-///
-/// struct PrintMessage;
-///
-/// impl MessageConsumer for PrintMessage {
-///     async fn consume(&self, message: ReceivedMessage) -> Result<(), IggyError> {
-///         println!("Offset: {}", message.message.header.offset);
-///         Ok(())
-///     }
-/// }
-///
-/// # async fn example() -> Result<(), IggyError> {
-/// let client = IggyClient::from_connection_string("iggy://iggy:iggy@localhost:8090")?;
-/// client.connect().await?;
-///
-/// let mut consumer = client
-///     .consumer_group("order-workers", "my-stream", "my-topic")?
-///     .poll_options(PollOptions {
-///         commit: CommitPolicy::Auto(AutoCommit::default()),
-///         ..PollOptions::wait(IggyDuration::ONE_SECOND)
-///     })
-///     .polling_strategy(PollingStrategy::next())
-///     .build();
-/// consumer.init().await?;
-///
-/// let (sender, receiver) = oneshot::channel();
-/// tokio::spawn(async move {
-///     tokio::signal::ctrl_c().await.expect("failed to listen for ctrl-c");
-///     let _ = sender.send(());
-/// });
-///
-/// let consumed = consumer.consume_messages(&PrintMessage, receiver).await;
-///
-/// consumer.shutdown().await?;
-/// client.shutdown().await?;
-/// consumed?;
-/// # Ok(())
-/// # }
-/// ```
+/// The [module example](crate::consumer_ext#examples) reads a topic until Ctrl-C, and shuts the
+/// consumer down also after an error.
 ///
 /// [`IggyConsumer`]: crate::prelude::IggyConsumer
 #[async_trait]

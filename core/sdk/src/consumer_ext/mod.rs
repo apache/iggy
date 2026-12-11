@@ -27,7 +27,8 @@
 //!
 //! # Examples
 //!
-//! Handle every message with a printer, and stop the loop on Ctrl-C:
+//! Handle every message with a printer, store the offsets of the handled messages, and stop the
+//! loop on Ctrl-C. The consumer is shut down also after an error:
 //!
 //! ```rust,no_run
 //! use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
@@ -48,7 +49,10 @@
 //! let config = IggyConsumerConfig::from_stream_topic(
 //!     "my-stream",
 //!     "my-topic",
-//!     PollOptions::wait(IggyDuration::ONE_SECOND),
+//!     PollOptions {
+//!         commit: CommitPolicy::Auto(AutoCommit::default()),
+//!         ..PollOptions::wait(IggyDuration::ONE_SECOND)
+//!     },
 //! )?;
 //! let (client, mut consumer) =
 //!     IggyStreamConsumer::with_client_from_url("iggy://iggy:iggy@localhost:8090", &config)

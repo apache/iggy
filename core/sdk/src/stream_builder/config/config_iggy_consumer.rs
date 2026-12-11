@@ -65,7 +65,7 @@ const DEFAULT_PARTITION_ID: u32 = 0;
 /// | [`create_topic_if_not_exists()`](Self::create_topic_if_not_exists) | off | creating a missing topic |
 /// | [`poll_options()`](Self::poll_options) | [`PollOptions::wait`] of five seconds | the limits of each request and the [`CommitPolicy`], [`CommitPolicy::Manual`] by default |
 /// | [`polling_strategy()`](Self::polling_strategy) | [`PollingStrategy::next()`] | where reading a partition without a position starts |
-/// | [`polling_retry_interval()`](Self::polling_retry_interval) | one second | how long a refused partition waits before the next read |
+/// | [`polling_retry_interval()`](Self::polling_retry_interval) | one second | the first wait of a refused partition before the next read, which grows while the refusal lasts |
 /// | [`prefetch_bytes()`](Self::prefetch_bytes), [`prefetch_messages()`](Self::prefetch_messages) | 16 MiB, unset | the requested budget for buffered and in-flight batches |
 /// | [`init_retries()`](Self::init_retries), [`init_interval()`](Self::init_interval) | five retries, three seconds apart | retries for a missing stream or topic |
 /// | [`encryptor()`](Self::encryptor) | none | decrypting payloads and user headers |
@@ -87,8 +87,8 @@ const DEFAULT_PARTITION_ID: u32 = 0;
 ///   [`CommitPolicy::Auto`] or [`CommitPolicy::OnRead`] in the poll options to store them.
 /// - [`create_stream_if_not_exists()`](Self::create_stream_if_not_exists) and
 ///   [`create_topic_if_not_exists()`](Self::create_topic_if_not_exists) are off, so a consumer alone
-///   creates nothing. It waits out [`init_retries()`](Self::init_retries) instead, which covers a
-///   producer that creates the topic at the same time.
+///   creates no stream and no topic. It waits out [`init_retries()`](Self::init_retries)
+///   instead, which covers a producer that creates the topic at the same time.
 ///
 /// [`IggyStreamConsumer`] creates the stream and the topic under
 /// [`stream_name()`](Self::stream_name) and [`topic_name()`](Self::topic_name) if the create flags
@@ -201,7 +201,8 @@ pub struct IggyConsumerConfig {
     /// `PollingStrategy` specifies from where to start polling messages. See `PollingStrategy` for details.
     #[builder(default = PollingStrategy::next())]
     polling_strategy: PollingStrategy,
-    /// Sets how long a refused partition waits before the next read.
+    /// Sets the first wait of a refused partition before the next read. The wait grows while
+    /// the refusal lasts.
     polling_retry_interval: NonZeroIggyDuration,
     /// Sets the number of retries when initializing the consumer if the stream or topic is not found.
     init_retries: Option<u32>,
@@ -433,7 +434,7 @@ impl IggyConsumerConfig {
         &self.consumer_name
     }
 
-    /// Returns whether the consumer joins a group or reads one partition alone.
+    /// Returns whether the consumer joins a group or reads its selected partitions alone.
     #[must_use]
     pub const fn consumer_kind(&self) -> ConsumerKind {
         self.consumer_kind
@@ -469,7 +470,8 @@ impl IggyConsumerConfig {
         self.encryptor.clone()
     }
 
-    /// Returns how long a refused partition waits before the next read.
+    /// Returns the first wait of a refused partition before the next read. The wait grows while
+    /// the refusal lasts.
     #[must_use]
     pub const fn polling_retry_interval(&self) -> NonZeroIggyDuration {
         self.polling_retry_interval

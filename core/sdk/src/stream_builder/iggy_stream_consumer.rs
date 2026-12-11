@@ -48,6 +48,10 @@ use tracing::trace;
 /// spent. The default allows five retries three seconds apart, which covers a producer that
 /// creates the topic at the same time.
 ///
+/// When only [`create_topic_if_not_exists()`] is on and the stream is missing, the call waits for
+/// the stream itself, with the same retries, and then creates the topic. It fails with
+/// [`IggyError::StreamNameNotFound`] when the stream is still missing after the retries.
+///
 /// # What the configuration sets
 ///
 /// | Field of [`IggyConsumerConfig`] | Effect |
@@ -59,7 +63,7 @@ use tracing::trace;
 /// | [`partitions()`], [`with_partitions()`] | for [`ConsumerKind::Consumer`], the partitions the consumer reads |
 /// | [`poll_options()`] | the limits of each request, and whether and when offsets are stored |
 /// | [`polling_strategy()`] | where reading a partition without a position starts |
-/// | [`polling_retry_interval()`] | how long a refused partition waits before the next read |
+/// | [`polling_retry_interval()`] | the first wait of a refused partition before the next read, which grows while the refusal lasts |
 /// | [`prefetch_bytes()`], [`prefetch_messages()`] | the requested budget for buffered and in-flight batches |
 /// | [`init_retries()`], [`init_interval()`] | retries for a missing stream or topic |
 /// | [`encryptor()`] | decrypting payloads and user headers, and it replaces the client's own |
@@ -69,6 +73,8 @@ use tracing::trace;
 /// partition, or use [`ConsumerKind::ConsumerGroup`] and let the server divide the partitions.
 ///
 /// A consumer built as `ConsumerKind::ConsumerGroup` here always creates its group when the group is missing, and always joins it.
+/// Over HTTP, which cannot join a group, it fails with [`IggyError::FeatureUnavailable`], see
+/// [the module documentation](crate::stream_builder#over-http).
 /// Build through [`IggyClient::consumer()`] or [`IggyClient::consumer_group()`] when you need to
 /// replay messages, set the offset drain timeout, or leave a missing group uncreated.
 ///
@@ -76,11 +82,12 @@ use tracing::trace;
 ///
 /// [`IggyConsumerConfig`] takes most defaults of [`IggyConsumerBuilder`]: a
 /// [`PollOptions::wait`] of five seconds with [`CommitPolicy::Manual`],
-/// [`PollingStrategy::next()`], and a one-second retry interval. It differs in one place:
+/// [`PollingStrategy::next()`], and a one-second retry interval. It differs in two places:
 ///
 /// | Option | [`IggyConsumerConfig`] | [`IggyConsumerBuilder`] |
 /// | --- | --- | --- |
 /// | [`init_retries()`] | five retries, three seconds apart | none |
+/// | [`partitions()`] | partition 0 | none, so a [`ConsumerKind::Consumer`] names its partitions |
 ///
 /// [`CommitPolicy::Manual`] stores no offset by itself, so a restarted consumer reads the same
 /// messages again unless the application commits. See
@@ -187,10 +194,11 @@ use tracing::trace;
 /// # Shutting down
 ///
 /// `IggyStreamConsumer` builds the consumer and then steps out of the way, so stopping it is your
-/// job. [`IggyConsumer::shutdown()`] tries to store the counted offsets within the offset drain
-/// timeout, five seconds by default, and leaves the group. It logs a failed store and does not
-/// return it, so commit a checkpoint with [`IggyConsumer::commit()`] when you need to know that
-/// the offset is stored. [`IggyClient::shutdown()`] closes the connection.
+/// job. [`IggyConsumer::shutdown()`] leaves the group. Under [`CommitPolicy::Auto`] it first tries
+/// to store the counted offsets within the offset drain timeout, five seconds by default, and logs
+/// a failed store instead of returning it. Under [`CommitPolicy::OnRead`] it moves the stored
+/// offset back to the last message that the consumer yielded, and returns a failed store.
+/// [`IggyClient::shutdown()`] closes the connection.
 ///
 /// [`CommitPolicy`]: crate::prelude::CommitPolicy
 /// [`CommitPolicy::Auto`]: crate::prelude::CommitPolicy::Auto
@@ -204,7 +212,6 @@ use tracing::trace;
 /// [`IggyClient::consumer_group()`]: crate::prelude::IggyClient::consumer_group
 /// [`IggyClient::shutdown()`]: crate::prelude::Client::shutdown
 /// [`IggyConsumer`]: crate::prelude::IggyConsumer
-/// [`IggyConsumer::commit()`]: crate::prelude::IggyConsumer::commit
 /// [`IggyConsumer::init()`]: crate::prelude::IggyConsumer::init
 /// [`IggyConsumer::shutdown()`]: crate::prelude::IggyConsumer::shutdown
 /// [`IggyConsumerBuilder`]: crate::prelude::IggyConsumerBuilder
@@ -315,8 +322,8 @@ impl IggyStreamConsumer {
     /// - [`IggyError::FeatureUnavailable`] when `config` has
     ///   [`ConsumerKind::ExternalGroup`].
     /// - [`IggyError::InvalidConnectionString`] when `connection_string` cannot be parsed.
-    /// - Any error raised while connecting to the server, or while creating the stream or the
-    ///   topic.
+    /// - Any error raised while connecting to the server, signing in over HTTP, or creating the
+    ///   stream or the topic.
     /// - Any error returned by [`IggyConsumer::init()`].
     ///
     /// [`ConsumerKind::ExternalGroup`]: crate::prelude::ConsumerKind::ExternalGroup
@@ -340,48 +347,20 @@ impl IggyStreamConsumer {
         Ok((client, iggy_consumer))
     }
 
-    /// Creates an [`IggyClient`] from `connection_string` and connects it.
+    /// Creates an [`IggyClient`] from `connection_string`, connects it and signs it in.
     ///
-    /// This builds no consumer. It is a shorthand for [`IggyClient::from_connection_string()`]
-    /// followed by [`IggyClient::connect()`], and it is useful when one client serves several
-    /// calls to [`build()`](Self::build).
-    ///
-    /// # Examples
-    ///
-    /// Connect one client and build a consumer for two topics:
-    ///
-    /// ```rust,no_run
-    /// use iggy::prelude::*;
-    ///
-    /// # async fn example() -> Result<(), IggyError> {
-    /// let client = IggyStreamConsumer::build_iggy_client("iggy://iggy:iggy@localhost:8090").await?;
-    ///
-    /// let orders = IggyConsumerConfig::from_stream_topic(
-    ///     "my-stream",
-    ///     "orders",
-    ///     PollOptions::wait(IggyDuration::ONE_SECOND),
-    /// )?;
-    /// let shipments = IggyConsumerConfig::from_stream_topic(
-    ///     "my-stream",
-    ///     "shipments",
-    ///     PollOptions::wait(IggyDuration::ONE_SECOND),
-    /// )?;
-    ///
-    /// let order_consumer = IggyStreamConsumer::build(&client, &orders).await?;
-    /// let shipment_consumer = IggyStreamConsumer::build(&client, &shipments).await?;
-    /// # let _ = (order_consumer, shipment_consumer);
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// This builds no consumer. It is useful when one client serves several calls to
+    /// [`build()`](Self::build), as the example of [`IggyStream::build_iggy_client()`] shows. The
+    /// binary transports sign in with the credentials of `connection_string` when they connect.
+    /// HTTP does not, so over HTTP this function signs in with those credentials itself.
     ///
     /// # Errors
     ///
     /// - [`IggyError::InvalidConnectionString`] when `connection_string` cannot be parsed.
-    /// - Any error raised while connecting to the server.
+    /// - Any error raised while connecting to the server, or while signing in over HTTP.
     ///
     /// [`IggyClient`]: crate::prelude::IggyClient
-    /// [`IggyClient::connect()`]: crate::prelude::Client::connect
-    /// [`IggyClient::from_connection_string()`]: crate::prelude::IggyClient::from_connection_string
+    /// [`IggyStream::build_iggy_client()`]: crate::stream_builder::IggyStream::build_iggy_client
     pub async fn build_iggy_client(connection_string: &str) -> Result<IggyClient, IggyError> {
         trace!("Build and connect iggy client");
         let client = build::build_iggy_client(connection_string).await?;

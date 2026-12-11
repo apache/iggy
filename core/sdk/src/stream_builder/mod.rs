@@ -32,8 +32,9 @@
 //!
 //! - `build()` uses an [`IggyClient`] that is connected already.
 //! - `with_client_from_url()`, called `with_client_from_connection_string()` on [`IggyStream`],
-//!   creates and connects the client as well, and returns it next to the clients it built.
-//! - `build_iggy_client()` only creates and connects an [`IggyClient`].
+//!   creates, connects and signs in the client as well, and returns it next to the clients it
+//!   built.
+//! - `build_iggy_client()` only creates, connects and signs in an [`IggyClient`].
 //!
 //! # What you give up
 //!
@@ -46,6 +47,15 @@
 //!   create its stream and topic.
 //! - A consumer that does not create a missing group, or that replays messages.
 //! - Any option this module does not carry, such as the expiry and the size limit of a topic.
+//!
+//! # Over HTTP
+//!
+//! An `iggy+http://` connection string works with `with_client_from_url()`,
+//! `with_client_from_connection_string()` and `build_iggy_client()`. They sign in with the
+//! credentials of the connection string. Over HTTP the consumer must be a
+//! `ConsumerKind::Consumer`, because HTTP cannot join a consumer group. A
+//! `ConsumerKind::ConsumerGroup` fails with [`IggyError::FeatureUnavailable`] when the consumer
+//! starts, which is after the build created a missing stream and topic.
 //!
 //! # Reading the messages
 //!
@@ -98,6 +108,7 @@
 //! [`IggyClient::producer()`]: crate::prelude::IggyClient::producer
 //! [`IggyConsumer`]: crate::prelude::IggyConsumer
 //! [`IggyConsumerMessageExt::consume_messages`]: crate::prelude::IggyConsumerMessageExt::consume_messages
+//! [`IggyError::FeatureUnavailable`]: crate::prelude::IggyError::FeatureUnavailable
 //! [`IggyProducer`]: crate::prelude::IggyProducer
 //! [`Partitioner`]: crate::prelude::Partitioner
 

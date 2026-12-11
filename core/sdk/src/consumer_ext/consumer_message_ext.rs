@@ -46,11 +46,13 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// | Variant | The message counts |
     /// | --- | --- |
     /// | [`CommitAfter::Delivery`] | before the handler runs |
-    /// | [`CommitAfter::Processing`] | after the handler returns `Ok`. A handler that fails ends the loop with its error, and its message stays uncounted. A new consumer reads it again from the stored offset. Another call on this consumer goes on after it, so the next success counts past it |
+    /// | [`CommitAfter::Processing`] | after the handler returns `Ok`. A handler that fails ends the loop with its error, and its message stays uncounted. A new consumer with [`PollingStrategy::next()`] reads it again from the stored offset. Another call on this consumer goes on after it, so the next success on the same partition counts past it |
     /// | [`CommitAfter::Marked`] | when the handler marks its checkpoint, see below |
     ///
     /// A counted message is not stored at once. The consumer stores the latest counted position
-    /// at the interval or event of [`AutoCommit`], and on shutdown.
+    /// at the interval or event of [`AutoCommit`], and on shutdown. A mark never ends a batch, so
+    /// [`CommitEvery::Batch`] never stores under [`CommitAfter::Marked`]. Under that variant, store
+    /// at an interval, or on [`CommitEvery::Message`] or [`CommitEvery::Messages`].
     ///
     /// The loop hands the handler only the message. To mark or commit it, give the handler the
     /// [`IggyConsumerState`] of [`state()`] before the loop starts, and pass
@@ -147,6 +149,9 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// [`CommitAfter`]: crate::prelude::CommitAfter
     /// [`CommitAfter::Delivery`]: crate::prelude::CommitAfter::Delivery
     /// [`CommitAfter::Marked`]: crate::prelude::CommitAfter::Marked
+    /// [`CommitEvery::Batch`]: crate::prelude::CommitEvery::Batch
+    /// [`CommitEvery::Message`]: crate::prelude::CommitEvery::Message
+    /// [`CommitEvery::Messages`]: crate::prelude::CommitEvery::Messages
     /// [`CommitAfter::Processing`]: crate::prelude::CommitAfter::Processing
     /// [`CommitPolicy::Auto`]: crate::prelude::CommitPolicy::Auto
     /// [`CommitPolicy::Manual`]: crate::prelude::CommitPolicy::Manual

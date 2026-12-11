@@ -107,7 +107,8 @@ use tracing::trace;
 ///
 /// producer.send_one(IggyMessage::from_str("hello")?).await?;
 ///
-/// sender.send(()).expect("the reader task is gone");
+/// // The reader task can end before the signal, for example after a failed read.
+/// let _ = sender.send(());
 /// reader.await.expect("the reader task panicked")?;
 ///
 /// producer.shutdown().await;
@@ -241,7 +242,7 @@ impl IggyStream {
     /// - [`IggyError::FeatureUnavailable`] when `config`'s consumer half has
     ///   [`ConsumerKind::ExternalGroup`].
     /// - [`IggyError::InvalidConnectionString`] when `connection_string` cannot be parsed.
-    /// - Any error raised while connecting to the server.
+    /// - Any error raised while connecting to the server, or while signing in over HTTP.
     /// - Any error returned by [`build()`](Self::build).
     ///
     /// [`ConsumerKind::ExternalGroup`]: crate::prelude::ConsumerKind::ExternalGroup
@@ -260,11 +261,12 @@ impl IggyStream {
         Ok((client, iggy_producer, iggy_consumer))
     }
 
-    /// Creates an [`IggyClient`] from `connection_string` and connects it.
+    /// Creates an [`IggyClient`] from `connection_string`, connects it and signs it in.
     ///
-    /// This builds no producer and no consumer. It is a shorthand for
-    /// [`IggyClient::from_connection_string()`] followed by [`IggyClient::connect()`], and it is
-    /// useful when one client serves several calls to [`build()`](Self::build).
+    /// This builds no producer and no consumer. It is useful when one client serves several calls
+    /// to [`build()`](Self::build). The binary transports sign in with the credentials of
+    /// `connection_string` when they connect. HTTP does not, so over HTTP this function signs in
+    /// with those credentials itself.
     ///
     /// # Examples
     ///
@@ -301,11 +303,9 @@ impl IggyStream {
     /// # Errors
     ///
     /// - [`IggyError::InvalidConnectionString`] when `connection_string` cannot be parsed.
-    /// - Any error raised while connecting to the server.
+    /// - Any error raised while connecting to the server, or while signing in over HTTP.
     ///
     /// [`IggyClient`]: crate::prelude::IggyClient
-    /// [`IggyClient::connect()`]: crate::prelude::Client::connect
-    /// [`IggyClient::from_connection_string()`]: crate::prelude::IggyClient::from_connection_string
     pub async fn build_iggy_client(connection_string: &str) -> Result<IggyClient, IggyError> {
         trace!("Build and connect iggy client");
         let client = build::build_iggy_client(connection_string).await?;
