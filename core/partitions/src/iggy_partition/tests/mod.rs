@@ -16,32 +16,74 @@
 // under the License.
 
 use super::*;
+use crate::PollingArgs;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
 use crate::iggy_index_reader::IggyIndexReader;
+use crate::journal::MessageLookup;
 use crate::offset_storage::{OffsetRecord, decode_offset_record, persist_offset};
+use crate::persistence::PersistenceCompletion;
+use crate::poll_plan::DiskReadPlan;
+use crate::poll_plan::DiskSegment;
+use crate::poll_plan::PartitionDirResolution;
+use crate::poll_plan::PollContext;
+
+use crate::poll_plan::PollReadResult;
+use crate::poll_plan::PollTier;
 use crate::poll_plan::{DiskFault, DiskReadOutcome, SealedSegmentHandle, SegmentSource};
+use crate::producer_state::ProducerAdmission;
+use crate::producer_state::StampedBatch;
+
+use crate::state_transfer::PartitionTransferUnavailable;
+use crate::types::COMMIT_WALK_OPS_MAX;
+use crate::types::RepairConclusion;
+use crate::view_fence::ViewWindowVerdict;
 use crate::{IggyIndexWriter, MessagesWriter};
 use bytes::{Bytes, BytesMut};
 use compio::io::AsyncWriteAtExt;
+use consensus::AutoCommitRequestContext;
+use consensus::Consensus;
 use consensus::LocalPipeline;
+use consensus::Pipeline;
+use consensus::PipelineEntry;
+use consensus::PlaneKind;
+use consensus::Project;
+use consensus::Sequencer;
+use consensus::build_reply_message;
+use iggy_binary_protocol::AckLevel;
+use iggy_binary_protocol::PrepareOkHeader;
+use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
+
+use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
+use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HeartbeatState, ReplyHeader,
     StartViewHeader, WireConsumer, WireEncode, WireName,
 };
 use iggy_common::Aes256GcmEncryptor;
+use iggy_common::ConsumerGroupId;
 use iggy_common::Durability::{Persisted, Replicated};
+
 use journal::DurableAppend;
+use journal::Journal as _;
 use journal::durable_storage::{DiskStorage, DurableStorage, OpenMode, RegularFiles, StorageEntry};
+use message_bus::AUTO_COMMIT_CLIENT_ID;
 use message_bus::{BusMessage, SendError};
 use server_common::MESSAGE_ALIGN;
+use server_common::SegmentStorage;
 use server_common::iobuf::Owned;
+use server_common::send_messages::BatchHeader;
+
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
     decode_batch_slice,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[cfg(target_os = "linux")]
@@ -161,6 +203,25 @@ fn test_partition() -> IggyPartition<IggyMessageBus> {
 
 pub fn test_partition_with_replicas(replica_count: u8) -> IggyPartition<IggyMessageBus> {
     test_partition_with_pipeline(replica_count, LocalPipeline::new())
+}
+
+/// On a cloneable bus, as entering a configuration needs one.
+pub fn test_partition_on_shared_bus(replica_count: u8) -> IggyPartition<Rc<IggyMessageBus>> {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consensus = VsrConsensus::new(
+        TEST_CLUSTER,
+        0,
+        replica_count,
+        namespace.inner(),
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1024 * 1024),
+    )
 }
 
 pub fn test_partition_with_pipeline(
@@ -671,6 +732,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
     const TEST_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
     crate::PreparedPrimaryTransfer {
         created_revision: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
@@ -718,7 +780,7 @@ async fn commit_on_heartbeat(
     commit: u64,
 ) {
     let group = partition.namespace().inner();
-    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0);
+    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0, 0);
     assert!(matches!(
         partition.consensus().handle_commit(&heartbeat),
         consensus::CommitOutcome::Advanced
@@ -2103,6 +2165,7 @@ mod offset_reservations;
 mod offset_storage;
 mod offsets;
 mod origin_recovery;
+mod peer_copy;
 mod peer_log;
 mod peer_log_merges;
 mod peer_log_skips;

@@ -59,12 +59,12 @@ pub struct Fragment<const ALIGN: usize = 4096> {
 
 impl<const ALIGN: usize> Fragment<ALIGN> {
     #[must_use]
-    pub fn allocation_bytes(&self) -> usize {
+    pub const fn allocation_bytes(&self) -> usize {
         self.source.allocation_bytes()
     }
 
     #[must_use]
-    pub fn whole(source: Frozen<ALIGN>) -> Self {
+    pub const fn whole(source: Frozen<ALIGN>) -> Self {
         let end = source.len();
         Self {
             source,

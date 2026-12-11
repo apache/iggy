@@ -593,6 +593,10 @@ where
                     // partition-ref-across-`.await` UB this fold closed.
                     self.tick_metadata().await;
                     self.tick_primary_handoff();
+                    for request in self.handover_submissions() {
+                        let (reply, _unread) = crate::channel(1);
+                        self.dispatch_partition_submit(request, reply, None, None).await;
+                    }
                     if let Some(fault) = self.tick_partitions(&mut namespace_scratch).await {
                         fatal = Some(fault);
                         break;
@@ -1212,6 +1216,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated client fd"
                 );
@@ -1222,6 +1227,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WS client fd (pre-upgrade)"
                 );
@@ -1237,6 +1243,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated TCP-TLS client fd (pre-handshake)"
                 );
@@ -1257,6 +1264,7 @@ where
                 tracing::info!(
                     shard = self.id,
                     client_id = meta.client_id,
+                    peer_addr = %meta.peer_addr,
                     raw_fd = fd.as_raw_fd(),
                     "installing delegated WSS client fd (pre-handshake)"
                 );
@@ -1557,6 +1565,12 @@ where
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;
             }
+            LifecycleFrame::PeerCopyPass { now, targets } => {
+                self.on_peer_copy_pass(now, targets);
+            }
+            LifecycleFrame::PeerCopyFinished(finished) => {
+                self.on_peer_copy_finished(*finished);
+            }
             LifecycleFrame::RetainRetiredPeer {
                 namespace,
                 created_revision,
@@ -1714,19 +1728,20 @@ mod tests {
     use crate::host::NoopHost;
     use crate::metrics::ShardMetrics;
     use crate::partition_placement_tests::{PlacementShard, owner};
-    use crate::shards_table::PapayaShardsTable;
+    use crate::shards_table::{PapayaShardsTable, PartitionShards};
     use crate::{
         PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology,
-        ShardIdentity, TaggedSender, build_deny_reply_from_request_header, shard_channel,
-        shard_mesh_channels,
+        ShardIdentity, TaggedSender, shard_channel, shard_mesh_channels,
     };
-    use consensus::{LocalPipeline, VsrConsensus};
+    use consensus::{LocalPipeline, VsrConsensus, build_deny_reply_from_request_header};
     use iggy_binary_protocol::{
-        Command, ConsensusError, GenericHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
-        ReplyHeader, RoutedRequestHeader, prepare_identity_checksum_bytes,
+        Command, ConsensusError, ConsensusHeader, GenericHeader, HEADER_SIZE, HeartbeatState,
+        PrepareHeader, ReplyHeader, RoutedRequestHeader, StartViewChangeHeader,
+        prepare_identity_checksum_bytes,
     };
     use iggy_common::{IggyByteSize, IggyError, IggyTimestamp, PartitionStats, variadic};
     use message_bus::IggyMessageBus;
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{
         Partition as TopicPartition, Stream, Streams, StreamsInner, Topic,
     };
@@ -1987,6 +2002,63 @@ mod tests {
     }
 
     #[test]
+    fn given_an_empty_routing_table_when_frames_arrive_should_distinguish_partition_zero_from_metadata()
+     {
+        for skip in [false, true] {
+            let (mut shard, _) = owner(0);
+            let (senders, inboxes, _replies) = shard_mesh_channels(4, 4, 1);
+            shard.attach_senders(senders);
+            shard.partition_shards = PartitionShards::new(4, skip);
+            let inboxes: Vec<_> = inboxes.into_iter().map(Option::unwrap).collect();
+            let partition_owner = if skip { 2 } else { 1 };
+            for (group, target, operation) in [
+                (METADATA_GROUP, 0, Operation::CreateStream),
+                (0, partition_owner, Operation::SendMessages),
+            ] {
+                let request = Message::<RoutedRequestHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, header: &mut RoutedRequestHeader| {
+                        header.command = Command::Request;
+                        header.client = 1;
+                        header.session = 1;
+                        header.request = 1;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        header.operation = operation;
+                        header.group = group;
+                    },
+                );
+                let control = Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+                    |_, header: &mut StartViewChangeHeader| {
+                        header.command = Command::StartViewChange;
+                        header.view = 1;
+                        header.replica = 1;
+                        header.size = u32::try_from(HEADER_SIZE).unwrap();
+                        header.group = group;
+                        header.seal();
+                    },
+                );
+                shard.dispatch(request.into_generic());
+                shard.dispatch(control.into_generic());
+                let inbox = &inboxes[target];
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(ShardFrame::Consensus {
+                        message: MessageBag::Request(_),
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(ShardFrame::Consensus {
+                        message: MessageBag::StartViewChange(_),
+                        ..
+                    })
+                ));
+                assert_eq!(usize::from(shard.group_shard(group)), target);
+            }
+        }
+    }
+
+    #[test]
     fn given_commit_batches_when_dispatched_should_send_each_owner_shard_one_frame_of_its_entries()
     {
         const SHARDS: u16 = 2;
@@ -2005,7 +2077,7 @@ mod tests {
         let on_zero = groups_on(0).next().unwrap();
         let on_one: Vec<u64> = groups_on(1).take(2).collect();
 
-        let commit = |group| CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 0);
+        let commit = |group| CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 0, 0);
         let one_owner = [commit(METADATA_GROUP), commit(on_zero)];
         let two_owners = [commit(on_zero), commit(on_one[0]), commit(METADATA_GROUP)];
         for entries in [&one_owner[..], &two_owners] {
@@ -2021,7 +2093,7 @@ mod tests {
         );
         assert_eq!(routed(&inboxes[1]), [(SENDER, vec![commit(on_one[0])])]);
 
-        let reply = |group| CommitReplyEntry::new(group, 1, 2, 3, 0);
+        let reply = |group| CommitReplyEntry::new(group, 1, 2, 3, 0, 0);
         let one_owner = [reply(on_one[0]), reply(on_one[1])];
         let two_owners = [reply(on_one[1]), reply(METADATA_GROUP), reply(on_one[0])];
         for entries in [&one_owner[..], &two_owners] {
@@ -2122,7 +2194,7 @@ mod tests {
         let mut stream = Stream::default();
         stream.topics.insert(topic);
         let mut streams = StreamsInner::default();
-        streams.items.insert(Arc::new(stream));
+        streams.items.insert(Arc::new(stream), WITHOUT_OP);
         let segment_size = IggyByteSize::from(SEGMENT_SIZE_BYTES);
         let config = PartitionsConfig {
             messages_required_to_save: MESSAGES_REQUIRED_TO_SAVE,

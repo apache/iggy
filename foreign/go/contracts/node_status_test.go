@@ -20,6 +20,8 @@ package iggcon
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	ierror "github.com/apache/iggy/foreign/go/errors"
@@ -100,5 +102,27 @@ func TestClusterNodeStatus_String(t *testing.T) {
 		if got := test.status.String(); got != test.want {
 			t.Errorf("ClusterNodeStatus(%d).String() = %q, want %q", uint8(test.status), got, test.want)
 		}
+		if got := fmt.Sprint(test.status); got != test.want {
+			t.Errorf("fmt.Sprint(ClusterNodeStatus(%d)) = %q, want %q", uint8(test.status), got, test.want)
+		}
+		s := test.status
+		if got := fmt.Sprint(&s); got != test.want {
+			t.Errorf("fmt.Sprint(&ClusterNodeStatus(%d)) = %q, want %q", uint8(test.status), got, test.want)
+		}
+	}
+}
+
+func TestClusterNode_FmtFormatsRoleAndStatus(t *testing.T) {
+	node := ClusterNode{
+		Name:   "node-1",
+		IP:     "127.0.0.1",
+		Role:   RoleFollower,
+		Status: Maintenance,
+	}
+	if got := fmt.Sprintf("%v", node); !strings.Contains(got, "follower maintenance") {
+		t.Errorf("fmt.Sprintf(\"%%v\", node) = %q, want role and status names", got)
+	}
+	if got := fmt.Sprintf("%+v", node); !strings.Contains(got, "Role:follower Status:maintenance") {
+		t.Errorf("fmt.Sprintf(\"%%+v\", node) = %q, want Role:follower Status:maintenance", got)
 	}
 }

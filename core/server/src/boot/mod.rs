@@ -28,6 +28,8 @@ mod fd_limit;
 mod handoff;
 mod learners;
 mod listeners;
+mod memory;
+pub mod metadata_transition;
 mod recovery;
 #[cfg(feature = "systemd")]
 pub mod systemd;
@@ -49,6 +51,7 @@ use crate::boot::handoff::{
 use crate::boot::listeners::{
     make_replica_delegation_fns, make_shard_zero_client_accept_fns, start_tcp_runtime,
 };
+use crate::boot::memory::PartitionMemory;
 use crate::boot::recovery::{
     RecoveredOwnerState, ShardBuild, build_shard_for_thread, restore_metadata_consensus,
 };
@@ -66,6 +69,7 @@ use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_peers::PeerAuth;
 use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
 };
@@ -82,16 +86,19 @@ use crate::tiered_storage::SharedStore;
 use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
-use consensus::{Learner, MetadataHandle, PartitionsHandle};
+use consensus::{Learner, MetadataHandle, MetadataRestore, PartitionsHandle};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{StorageIncarnation, Validatable};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
+use message_bus::replica::auth::cluster_domain_id;
 use message_bus::replica::handshake::{CompatibleRelease, ReplicaHandshakeCtx};
 use message_bus::transports::tls::install_default_crypto_provider;
 use message_bus::{IggyMessageBus, MessageBus, ReplicaOwnerTable};
 use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::recovery::{MetadataRecoveryIdentity, recover};
+use metadata::impls::recovery::{BootstrappedIdentity, MetadataRecoveryIdentity, recover};
 use metadata::{AppliedFrontier, ReplicaIdentity};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
@@ -114,13 +121,34 @@ use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
 const STORAGE_FORMAT_TEMP_FILE: &str = "storage-format.tmp";
-/// The marker of the builds whose data directory this build takes over.
+/// The markers of the builds whose data directory this build takes over.
 ///
-/// Their revision records have no checksum, and this build reads them. They
-/// take a record with one for damage and refuse its partition. So boot replaces
-/// this marker before it writes anything else, and they refuse the whole
-/// directory instead.
-const PREVIOUS_STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
+/// This build reads each file of such a directory. Those builds do not read
+/// what this build writes: their snapshot load refuses the metadata snapshot
+/// of this build, and the build of the older marker also takes a revision
+/// record with a checksum for damage and refuses its partition. So boot
+/// replaces either marker with [`STORAGE_FORMAT`] before it writes anything
+/// else, and those builds refuse the whole directory instead.
+const PREVIOUS_STORAGE_FORMATS: [&[u8]; 2] = [
+    b"IGGY-REVISION-CHECKSUMS-1\n",
+    b"IGGY-TIERED-SEGMENT-CHAIN-2\n",
+];
+/// The most bytes of a marker file that the gate reads and a refusal
+/// prints. A marker file can hold any bytes at any length. Each marker that
+/// this file names is at most 28 bytes, so 64 shows a marker of a build
+/// whole and keeps the refusal short.
+const STORAGE_FORMAT_READ_MAX: usize = 64;
+
+// The gate compares what it read with a whole marker. A marker as long as
+// the read limit would also match a longer file that starts with it.
+const _: () = {
+    assert!(STORAGE_FORMAT.len() < STORAGE_FORMAT_READ_MAX);
+    let mut index = 0;
+    while index < PREVIOUS_STORAGE_FORMATS.len() {
+        assert!(PREVIOUS_STORAGE_FORMATS[index].len() < STORAGE_FORMAT_READ_MAX);
+        index += 1;
+    }
+};
 
 /// Load the server configuration from the active config provider.
 ///
@@ -129,6 +157,40 @@ const PREVIOUS_STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
 /// Returns an error if the configuration cannot be read or parsed.
 pub async fn load_config() -> Result<ServerConfig, ServerError> {
     ServerConfig::load().await.map_err(ServerError::Config)
+}
+
+/// Resolves the formation roster before validating discovery settings on a dynamic disk.
+///
+/// # Errors
+/// Returns configuration, identity or bootstrap errors before starting the server.
+pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerConfig, ServerError> {
+    let mut config = ServerConfig::read().await.map_err(ServerError::Config)?;
+    if !fresh
+        && config.cluster.enabled
+        && let Some(node) = node
+    {
+        let directory = Path::new(&config.path);
+        let cluster = cluster_domain_id(&config.cluster.name);
+        if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
+            let roster: Vec<u8> = config
+                .cluster
+                .nodes
+                .iter()
+                .map(|member| member.replica_id)
+                .collect();
+            for divergence in record.roster_divergences(Some(&roster)) {
+                warn!(%divergence, "The durable metadata voters stand over the configured roster: {divergence}.");
+            }
+            let disk = storage_identity::load(directory, cluster, node)
+                .await?
+                .map_or(StorageIncarnation::UNBOUND, |identity| {
+                    identity.storage_incarnation
+                });
+            config.cluster.nodes = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+        }
+    }
+    config.validate().map_err(ServerError::Config)?;
+    Ok(config)
 }
 
 /// Prepare the on-disk layout the server boots from and complete late
@@ -157,7 +219,13 @@ pub async fn prepare_runtime_dirs(
     if fresh {
         wipe_system_path(config).await?;
     }
-    if format != Some(STORAGE_FORMAT) {
+    if format == Some(STORAGE_FORMAT) {
+        // The boot that published this marker can have stopped between the
+        // rename and the sync of the directory. Until that sync, a power loss
+        // can bring the marker of an earlier build back, after this boot
+        // wrote files that the earlier build does not read.
+        persist_storage_format(&system_path)?;
+    } else {
         publish_storage_format(&system_path)?;
         if format.is_some() {
             info!(
@@ -187,24 +255,27 @@ pub async fn prepare_runtime_dirs(
 
 /// The marker of the data directory at `system_path`, `None` when the directory
 /// is missing or empty. A marker that this build does not take is an error.
+/// The gate writes nothing.
 fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, ServerError> {
     let path = system_path.join(STORAGE_FORMAT_FILE);
     match std::fs::File::open(&path) {
         Ok(file) => {
-            // One byte more than any marker, so a longer file matches none.
-            let limit = STORAGE_FORMAT.len().max(PREVIOUS_STORAGE_FORMAT.len()) + 1;
-            let mut found = Vec::with_capacity(limit);
-            file.take(limit as u64)
+            let mut found = Vec::with_capacity(STORAGE_FORMAT_READ_MAX);
+            file.take(STORAGE_FORMAT_READ_MAX as u64)
                 .read_to_end(&mut found)
                 .map_err(|source| ServerError::StorageFormatIo {
                     path: path.clone(),
                     source,
                 })?;
-            [STORAGE_FORMAT, PREVIOUS_STORAGE_FORMAT]
-                .into_iter()
+            std::iter::once(STORAGE_FORMAT)
+                .chain(PREVIOUS_STORAGE_FORMATS)
                 .find(|format| *format == found)
                 .map(Some)
-                .ok_or(ServerError::UnsupportedStorage { path })
+                .ok_or(ServerError::UnsupportedStorage {
+                    path,
+                    found: Some(found),
+                    expected: STORAGE_FORMAT,
+                })
         }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::read_dir(system_path) {
@@ -227,6 +298,8 @@ fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, 
                         }
                         return Err(ServerError::UnsupportedStorage {
                             path: system_path.to_owned(),
+                            found: None,
+                            expected: STORAGE_FORMAT,
                         });
                     }
                 }
@@ -252,10 +325,20 @@ fn publish_storage_format(system_path: &Path) -> Result<(), ServerError> {
         let mut file = std::fs::File::create(&temporary)?;
         file.write_all(STORAGE_FORMAT)?;
         file.sync_all()?;
-        std::fs::rename(temporary, &path)?;
-        std::fs::File::open(system_path)?.sync_all()
+        std::fs::rename(temporary, &path)
     })()
-    .map_err(|source| ServerError::StorageFormatIo { path, source })
+    .map_err(|source| ServerError::StorageFormatIo { path, source })?;
+    persist_storage_format(system_path)
+}
+
+/// Make the directory entry of the marker file durable.
+fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
+    std::fs::File::open(system_path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| ServerError::StorageFormatIo {
+            path: system_path.join(STORAGE_FORMAT_FILE),
+            source,
+        })
 }
 
 /// Delete the configured system path so the server boots on empty state.
@@ -320,7 +403,7 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// function were called twice with the same inboxes.
 #[allow(clippy::too_many_lines)]
 pub fn bootstrap(
-    config: ServerConfig,
+    mut config: ServerConfig,
     current_replica_id: Option<u8>,
     admission: Option<&JoinRecord>,
     lost_voters: &[u8],
@@ -346,6 +429,7 @@ pub fn bootstrap(
     let object_store_answered =
         crate::tiered_storage::probe(&config.tiered_storage, &tiered_store)?;
     crate::geo_peers::preflight(&config.geo)?;
+    crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
     let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
     let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, &mut s3_roles)?;
     // The sync GetStats read path has no access to server config, so capture
@@ -357,6 +441,12 @@ pub fn bootstrap(
     crate::sysinfo_probe::start_system_stats_sampler(sysinfo_print_interval)
         .map_err(|source| ServerError::SystemStatsSamplerSpawnFailed { source })?;
     let (assignments, total_shards) = resolve_shard_assignments(&config.sharding)?;
+    let partition_shards = PartitionShards::new(
+        total_shards,
+        config.cluster.coordinator.skip_shard_zero_for_partitions,
+    );
+    check_partition_shards(partition_shards)?;
+    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards.owner_count())?;
     let shards_count = assignments.len();
 
     // Re-check the full valid range, not just the zero floor: a caller
@@ -404,12 +494,11 @@ pub fn bootstrap(
         &config,
         total_shards,
     )?));
-    let partition_shards = PartitionShards::new(
+    if partition_frames_cross_shard_zero(
+        &config.cluster,
         total_shards,
-        config.cluster.coordinator.skip_shard_zero_for_partitions,
-    );
-    check_partition_shards(partition_shards)?;
-    if partition_frames_cross_shard_zero(&config.cluster, total_shards) {
+        owner_table.layout().links(),
+    ) {
         warn!(
             "cluster.coordinator.skip_shard_zero_for_partitions is true, but \
              cluster.coordinator.skip_shard_zero_for_replicas is false, so a replica link stays \
@@ -420,12 +509,6 @@ pub fn bootstrap(
     let owning_shards = partition_shards.owner_count();
     check_repair_ring_share(&config.partition, owning_shards)?;
     check_wal_reload_share(&config.partition, owning_shards)?;
-    let repair_memory = Arc::new(partitions::RepairMemoryBudget::new(
-        usize::try_from(config.partition.repair_memory_bytes_max.as_bytes_u64()).map_err(|_| {
-            ServerError::Config(configs::ConfigurationError::InvalidConfigurationValue)
-        })?,
-    ));
-
     // Single-shot bundle handoff (see `MetadataHandoff`): shard 0 sends
     // one cloned `ServerMetadataBundle` per peer; each peer drains
     // exactly one. Bounded to the peer count so shard 0's broadcast
@@ -475,8 +558,9 @@ pub fn bootstrap(
     // shard bumps its own entry, and shard 0's HTTP scrape endpoint registers
     // the whole set (counters are Arc-backed, so cross-thread reads see the
     // owning shard's bumps).
-    let mut shard_metrics_all: Vec<ShardMetrics> = (0..shards_count)
-        .map(|_| ShardMetrics::for_shard())
+    let mut shard_metrics_all: Vec<ShardMetrics> = senders
+        .iter()
+        .map(|sender| ShardMetrics::with_placement(Arc::clone(sender.placement())))
         .collect();
     // The object store gauges hold for the whole node. The boot probe and the
     // store identity check of shard 0 set them.
@@ -499,7 +583,7 @@ pub fn bootstrap(
         let config_for_shard = Arc::clone(&config);
         let shutdown_flag_for_shard = Arc::clone(&shutdown_flag);
         let owner_table_for_shard = Arc::clone(&owner_table);
-        let repair_memory_for_shard = Arc::clone(&repair_memory);
+        let memory_for_shard = partition_memory.clone();
         let metadata_handoff_for_shard = if shard_id == 0 {
             MetadataHandoff::Owner {
                 bundle_tx: metadata_bundle_tx.clone(),
@@ -548,7 +632,7 @@ pub fn bootstrap(
                     metadata_handoff_for_shard,
                     barrier_for_shard,
                     owner_table_for_shard,
-                    repair_memory_for_shard,
+                    memory_for_shard,
                     roster_cells_for_shard,
                     applied_frontier_for_shard,
                     shard_metrics_for_shard,
@@ -629,7 +713,7 @@ async fn shard_main(
     metadata_handoff: MetadataHandoff,
     barrier: BootstrapBarrier,
     owner_table: Arc<ReplicaOwnerTable>,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
     roster_cells: RosterCells,
     metadata_applied_frontier: Arc<AppliedFrontier>,
     shard_metrics_all: Vec<ShardMetrics>,
@@ -641,14 +725,21 @@ async fn shard_main(
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     let topology = resolve_tcp_topology(config, replica_id, admission)?;
+    let data_dir = Path::new(&config.path);
+    let recorded =
+        metadata_bootstrap::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
     if shard_id == 0 {
         warn_listeners_off_roster_ip(&topology, config);
     }
-    let bus = Rc::new(IggyMessageBus::with_config_and_owner_table(
-        shard_id,
-        config,
-        owner_table,
-    ));
+    let bus = Rc::new(
+        IggyMessageBus::with_config_and_owner_table(shard_id, config, owner_table)
+            .with_installed_replica_links(
+                senders[usize::from(shard_id)]
+                    .placement()
+                    .installed_replica_links
+                    .clone(),
+            ),
+    );
     // Every shard can own a delegated replica connection, so every
     // shard's bus needs the handshake identity (the handshake itself
     // runs on the owning shard, not on shard 0).
@@ -676,7 +767,7 @@ async fn shard_main(
         self_id: topology.self_replica_id,
         replica_count: topology.replica_count,
         auth: load_replica_auth(config).map(Rc::new),
-        tls: load_replica_tls_ctx(config, &topology)?.map(Rc::new),
+        tls: load_replica_tls_ctx(config, &topology, recorded.as_ref())?.map(Rc::new),
         heartbeat: heartbeat_timings(config),
     });
     // A node outside the roster binds its own disk into every link it forms.
@@ -702,7 +793,6 @@ async fn shard_main(
     // WAL access, no replay. Writes still funnel through shard 0's
     // metadata VSR; per-commit `publish()` (in `WriteCell::apply`)
     // bounds reader staleness to one op.
-    let data_dir = Path::new(&config.path);
     // The bundle broadcast is deliberately NOT inside the owner arm: it is
     // the first moment a peer can hold a read handle over shard 0's writer,
     // so the writer must first be parked in a binding that outlives the peer
@@ -730,13 +820,38 @@ async fn shard_main(
                     replica_id: topology.self_replica_id,
                     replica_count: topology.replica_count,
                 };
+                let bootstrap = recorded.clone();
+                let metadata_source = bootstrap.as_ref().map(|bootstrap| bootstrap.source);
+                let recovery_identity = match bootstrap {
+                    Some(bootstrap) => {
+                        let replica_count = bootstrap.in_force().members().len();
+                        MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+                            identity: ReplicaIdentity {
+                                replica_count,
+                                ..identity
+                            },
+                            storage: stored_identity
+                                .map_or(StorageIncarnation::UNBOUND, |stored| {
+                                    stored.storage_incarnation
+                                }),
+                            bootstrap,
+                        }))
+                    }
+                    None if let Some(admission) = &topology.admission => {
+                        let group = admission.learner_configuration()?;
+                        let identity = ReplicaIdentity {
+                            replica_count: group
+                                .as_ref()
+                                .map_or(identity.replica_count, |group| group.members().len()),
+                            ..identity
+                        };
+                        MetadataRecoveryIdentity::AdmittedLearner(identity, group.map(Box::new))
+                    }
+                    None => MetadataRecoveryIdentity::Voter(identity),
+                };
                 let recovered = recover::<ServerMuxStateMachine>(
                     data_dir,
-                    if topology.admission.is_some() {
-                        MetadataRecoveryIdentity::AdmittedLearner(identity)
-                    } else {
-                        MetadataRecoveryIdentity::Voter(identity)
-                    },
+                    recovery_identity,
                     config.metadata.journal_slots,
                     config.metadata.clients_table_max,
                     |_| {},
@@ -747,6 +862,21 @@ async fn shard_main(
                 )
                 .await
                 .map_err(ServerError::MetadataRecovery)?;
+                // An admitted node that entered the voters restarts as a voter,
+                // and a voter proves its disk before it trusts it.
+                let entered_voter = topology.admission.is_some()
+                    && matches!(
+                        recovered.restore,
+                        MetadataRestore::Voter {
+                            entry_view: None,
+                            ..
+                        }
+                    );
+                if entered_voter {
+                    record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING)
+                        .await?;
+                }
+                let verify_storage = verify_storage || entered_voter;
                 let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
                     recovered
                         .snapshot
@@ -754,6 +884,17 @@ async fn shard_main(
                         .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number)
                 }) == 0
                     && recovered.recovered_state.is_none();
+                if let Some(formed) = recovered
+                    .mux_stm
+                    .streams()
+                    .read(|inner| inner.cluster.static_roster_size())
+                    .filter(|formed| *formed != usize::from(topology.replica_count))
+                {
+                    return Err(ServerError::StaticRosterChanged {
+                        configured: topology.replica_count,
+                        formed,
+                    });
+                }
                 if let Some((namespace, node)) = recovered
                     .mux_stm
                     .streams()
@@ -787,9 +928,26 @@ async fn shard_main(
                     "The disk of this node has storage incarnation {storage_incarnation}."
                 );
                 // Before any replica link exists, so no frame of a retired voter is let in.
-                bus.set_retired_nodes(
-                    retired_nodes::load(Path::new(&config.get_system_path())).await?,
-                );
+                let system_path = config.get_system_path();
+                let retired = retired_nodes::load(Path::new(&system_path)).await?;
+                let occupants = recovered
+                    .mux_stm
+                    .streams()
+                    .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
+                let (resolved, blocked) = retired.resolve(topology.replica_count, &occupants);
+                if resolved != retired {
+                    retired_nodes::record(Path::new(&system_path), &resolved).await?;
+                }
+                if blocked != 0 && !occupants.is_empty() {
+                    let slots: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
+                        .filter(|slot| blocked & (1 << slot) != 0)
+                        .collect();
+                    warn!(
+                        "This node retired slots {slots:?} as lost and no disk of theirs is known. \
+                         They stay fenced until each restarts with an empty data directory."
+                    );
+                }
+                bus.set_retired_nodes(resolved.enforced(&occupants));
                 (
                     Rc::new(recovered.mux_stm),
                     Rc::new(recovered.change_log),
@@ -807,6 +965,8 @@ async fn shard_main(
                         verify_storage,
                         retirement_requests,
                         storage_empty: fresh_storage,
+                        metadata_role: recovered.restore,
+                        metadata_source,
                     }),
                     root_credentials,
                 )
@@ -866,7 +1026,7 @@ async fn shard_main(
         journal_for_metadata,
         snapshot_for_metadata,
         superblock_for_metadata,
-        checkpoint_seed,
+        snapshot_checksum,
         recovered_client_table,
     ) = if let Some(owner) = owner_state {
         // `recover()` already opened the superblock, read `recovered_state`, and
@@ -881,11 +1041,11 @@ async fn shard_main(
             Some(owner.journal),
             owner.snapshot,
             Some(superblock),
-            owner.snapshot_checkpoint,
+            owner.snapshot_checkpoint.1,
             Some(owner.client_table),
         )
     } else {
-        (None, None, None, None, (0, 0), None)
+        (None, None, None, None, 0, None)
     };
     let metadata = ServerMetadata::new(
         metadata_consensus,
@@ -905,6 +1065,19 @@ async fn shard_main(
     metadata.set_clients_table_max(config.metadata.clients_table_max);
     metadata.set_partitions_max(config.metadata.partitions_max);
     metadata.set_default_replication_factor(config.cluster.default_replication_factor.factor());
+    metadata.set_static_roster(topology.replica_count);
+    metadata.set_pinned_slots(
+        bus.replica_handshake_ctx()
+            .and_then(|ctx| ctx.tls.as_deref())
+            .and_then(|tls| {
+                (!tls.voter_certificates.is_empty()).then(|| {
+                    (0..CLUSTER_NODE_SLOTS)
+                        .zip(&tls.voter_certificates)
+                        .filter(|(_, pin)| pin.is_some())
+                        .fold(0, |slots, (slot, _)| slots | (1 << slot))
+                })
+            }),
+    );
     let mut racks = vec![None; config.cluster.nodes.len()];
     for node in &config.cluster.nodes {
         if let Some(rack) = racks.get_mut(usize::from(node.replica_id)) {
@@ -925,8 +1098,13 @@ async fn shard_main(
     }
     // Seed the coordinator's last-checkpoint pairing so the first post-boot
     // view-change superblock write records the real (checkpoint_op, checksum)
-    // instead of (0, 0). No-op on peer shards, which have no coordinator.
-    metadata.seed_checkpoint_ref(checkpoint_seed.0, checkpoint_seed.1);
+    // instead of (0, 0). Peer shards and a node without a checkpoint hold no
+    // snapshot, and a new coordinator already records no checkpoint.
+    // The seed takes the segment files that the recovered root lists, so the
+    // first root that drops one removes its file.
+    if let Some(snapshot) = metadata.snapshot.as_ref() {
+        metadata.seed_checkpoint_ref(snapshot, snapshot_checksum);
+    }
     // Keep the forced-checkpoint margin >= the configured prepare-queue
     // depth: ops already pipelined while a checkpoint runs append into that
     // margin (config validation keeps journal_slots >= 4x this).
@@ -958,30 +1136,21 @@ async fn shard_main(
         reply_inbox,
         shard_metrics,
         &roster_cells,
-        repair_memory,
+        partition_memory,
     ))
     .await?;
 
-    // Shard 0 owns the metadata consensus; publish its view so every shard's
-    // cluster-metadata read (and the SDK's leader discovery) marks the live
-    // primary. Detached: dies with this shard's runtime at process exit.
     if shard_id == 0 {
         let publisher_shard = Rc::clone(&shard);
-        let publisher_view = Arc::clone(&roster_cells.metadata_view);
+        let publisher_primary = Arc::clone(&roster_cells.metadata_primary);
         compio::runtime::spawn(async move {
             loop {
                 if let Some(consensus) = publisher_shard.plane.metadata().consensus.as_ref() {
-                    // While this replica declines its recovered view's
-                    // primaryship, that view must not reach the roster: the
-                    // delegated shards would compute a leader that never
-                    // heartbeats. Publish "unknown" until the election
-                    // resolves the role.
-                    let published = if consensus.advertised_primary_index().is_none() {
-                        crate::cluster_meta::METADATA_VIEW_UNKNOWN
-                    } else {
-                        u64::from(consensus.view())
-                    };
-                    publisher_view.store(published, Ordering::Relaxed);
+                    let primary = consensus.advertised_primary_node();
+                    publisher_primary.store(
+                        primary.unwrap_or(crate::cluster_meta::METADATA_PRIMARY_UNKNOWN),
+                        Ordering::Relaxed,
+                    );
                 }
                 compio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -1034,7 +1203,72 @@ async fn shard_main(
             learners::spawn_learner_sync(
                 &shard,
                 &bus,
-                learners::LearnerSync::new(own),
+                learners::LearnerSync::new(
+                    own,
+                    topology.admission.as_ref().and_then(|record| {
+                        record.configuration.as_ref().map(|group| {
+                            (
+                                record.operation_id,
+                                group
+                                    .members
+                                    .iter()
+                                    .filter(|peer| {
+                                        !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
+                                    })
+                                    .copied()
+                                    .collect(),
+                            )
+                        })
+                    }),
+                ),
+                Arc::clone(&shutdown_flag_for_handoff),
+            );
+            let storage =
+                storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
+                    .await?
+                    .map_or(StorageIncarnation::UNBOUND, |identity| {
+                        identity.storage_incarnation
+                    });
+            let static_endpoints = topology
+                .peers
+                .iter()
+                .copied()
+                .chain(
+                    topology
+                        .replica_listen_addr
+                        .map(|address| (topology.self_replica_id, address)),
+                )
+                .map(|(slot, endpoint)| {
+                    let certificate = bus
+                        .replica_handshake_ctx()
+                        .and_then(|ctx| ctx.tls.as_deref())
+                        .and_then(|tls| {
+                            tls.voter_certificates
+                                .get(usize::from(slot))
+                                .copied()
+                                .flatten()
+                        });
+                    consensus::BootstrapEndpoint {
+                        slot,
+                        endpoint,
+                        certificate,
+                        storage_incarnation: StorageIncarnation::UNBOUND,
+                    }
+                })
+                .collect();
+            metadata_transition::spawn_metadata_transition_driver(
+                &shard,
+                &bus,
+                metadata_transition::MetadataTransitionDriver::new(
+                    data_dir.to_path_buf(),
+                    topology.cluster_id,
+                    topology.self_replica_id,
+                    storage,
+                    static_endpoints,
+                    recorded,
+                    PathBuf::from(config.get_system_path()),
+                ),
+                config.cluster.nodes.clone(),
                 Arc::clone(&shutdown_flag_for_handoff),
             );
         }
@@ -1185,6 +1419,7 @@ async fn shard_main(
         &bus,
         &shard,
         topology.self_replica_id,
+        topology.replica_count,
         &tiered_store,
     );
     let geo_peers_stop = crate::geo_peers::start(
@@ -1424,13 +1659,17 @@ fn check_partition_shards(partition_shards: PartitionShards) -> Result<(), Serve
 /// shards of its range. With one link per shard that range holds only shard
 /// 0, so the replicas flag moves no link and the link carries no partition
 /// frame.
-const fn partition_frames_cross_shard_zero(cluster: &ClusterConfig, total_shards: u16) -> bool {
+const fn partition_frames_cross_shard_zero(
+    cluster: &ClusterConfig,
+    total_shards: u16,
+    links: u16,
+) -> bool {
     let coordinator = &cluster.coordinator;
     cluster.enabled
         && cluster.nodes.len() > 1
         && coordinator.skip_shard_zero_for_partitions
         && !coordinator.skip_shard_zero_for_replicas
-        && coordinator.replica_connections_per_peer < total_shards
+        && links < total_shards
 }
 
 /// Every shard that owns partitions sheds its repair rings against an equal
@@ -1616,29 +1855,39 @@ mod tests {
     #[compio::test]
     async fn given_missing_empty_or_previous_storage_when_booting_should_publish_this_format_without_wiping()
      {
+        const PREVIOUS_DATA: &[u8] = b"data of the previous format";
         let mut logging = Logging::new(crate::VERSION);
         logging.early_init();
-        for (exists, interrupted, previous) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
-            (true, true, true),
-        ] {
+        let cases = [
+            (false, false, None),
+            (true, false, None),
+            (true, true, None),
+        ]
+        .into_iter()
+        .chain(
+            PREVIOUS_STORAGE_FORMATS
+                .into_iter()
+                .flat_map(|previous| [(true, false, Some(previous)), (true, true, Some(previous))]),
+        );
+        for (exists, interrupted, previous) in cases {
+            let case = format!(
+                "exists {exists}, interrupted {interrupted}, previous {:?}",
+                previous.map(String::from_utf8_lossy)
+            );
             let directory = tempfile::tempdir().unwrap();
             let data_path = directory.path().join("data");
             let marker = data_path.join(STORAGE_FORMAT_FILE);
-            let sentinel = data_path.join("existing-data");
-            let bytes = b"preserve existing data";
+            let temporary = data_path.join(STORAGE_FORMAT_TEMP_FILE);
+            let previous_data = data_path.join("previous-data");
             if exists {
                 std::fs::create_dir(&data_path).unwrap();
             }
             if interrupted {
-                std::fs::write(data_path.join(STORAGE_FORMAT_TEMP_FILE), b"IGGY-").unwrap();
+                std::fs::write(&temporary, b"IGGY-").unwrap();
             }
-            if previous {
-                std::fs::write(&marker, PREVIOUS_STORAGE_FORMAT).unwrap();
-                std::fs::write(&sentinel, bytes).unwrap();
+            if let Some(previous) = previous {
+                std::fs::write(&marker, previous).unwrap();
+                std::fs::write(&previous_data, PREVIOUS_DATA).unwrap();
             }
             let mut config = ServerConfig {
                 path: data_path.to_string_lossy().into_owned(),
@@ -1648,11 +1897,18 @@ mod tests {
             config.telemetry.enabled = false;
             prepare_runtime_dirs(&config, &mut logging, false)
                 .await
-                .unwrap();
-            assert_eq!(std::fs::read(&marker).unwrap(), STORAGE_FORMAT);
-            if previous {
-                assert_eq!(std::fs::read(&sentinel).unwrap(), bytes);
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(std::fs::read(&marker).unwrap(), STORAGE_FORMAT, "{case}");
+            assert!(!temporary.exists(), "{case}: the publish left its file");
+            if previous.is_some() {
+                assert_eq!(
+                    std::fs::read(&previous_data).unwrap(),
+                    PREVIOUS_DATA,
+                    "{case}"
+                );
             }
+            let sentinel = data_path.join("existing-data");
+            let bytes = b"preserve existing data";
             std::fs::write(&sentinel, bytes).unwrap();
             prepare_runtime_dirs(&config, &mut logging, false)
                 .await
@@ -1674,7 +1930,10 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&wal).unwrap(), bytes);
         assert!(!marker.exists());
-        for format in [
+        let mangled = std::iter::once(STORAGE_FORMAT)
+            .chain(PREVIOUS_STORAGE_FORMATS)
+            .flat_map(|taken| [taken[..taken.len() - 1].to_vec(), [taken, b"\n"].concat()]);
+        let refused = [
             b"old format\n".as_slice(),
             b"IGGY-NO-PURGE-1\n",
             b"IGGY-OWNERSHIP-HISTORY-3\n",
@@ -1690,12 +1949,12 @@ mod tests {
             b"IGGY-METADATA-CHANGE-LOG-2\n",
             b"IGGY-METADATA-CHANGE-LOG-3\n",
             b"IGGY-TIERED-SEGMENT-CHAIN-1\n",
-            &PREVIOUS_STORAGE_FORMAT[..PREVIOUS_STORAGE_FORMAT.len() - 1],
-            &STORAGE_FORMAT[..STORAGE_FORMAT.len() - 1],
-            &[STORAGE_FORMAT, b"\n"].concat(),
-            &[PREVIOUS_STORAGE_FORMAT, b"\n"].concat(),
-        ] {
-            std::fs::write(&marker, format).unwrap();
+        ]
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .chain(mangled);
+        for format in refused {
+            std::fs::write(&marker, &format).unwrap();
             assert!(matches!(
                 validate_storage_format(directory.path()),
                 Err(ServerError::UnsupportedStorage { .. })
@@ -1711,18 +1970,70 @@ mod tests {
             assert!(matches!(error, ServerError::UnsupportedStorage { .. }));
             let diagnostic = error.to_string();
             assert!(diagnostic.contains("startup refused without modifying data"));
-            assert!(diagnostic.contains("No in-place upgrade is supported"));
+            assert!(diagnostic.contains("No in-place upgrade of this storage is supported"));
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
             assert_eq!(std::fs::read(&marker).unwrap(), format);
             assert_eq!(std::fs::read(&wal).unwrap(), bytes);
         }
-        for format in [STORAGE_FORMAT, PREVIOUS_STORAGE_FORMAT] {
+        for format in std::iter::once(STORAGE_FORMAT).chain(PREVIOUS_STORAGE_FORMATS) {
             std::fs::write(&marker, format).unwrap();
             assert_eq!(
                 validate_storage_format(directory.path()).unwrap(),
                 Some(format)
             );
+            assert_eq!(
+                std::fs::read(&marker).unwrap(),
+                format,
+                "the gate itself must write nothing"
+            );
         }
+    }
+
+    #[test]
+    fn given_refused_storage_when_printing_the_refusal_should_name_the_found_and_the_expected_marker()
+     {
+        const EXPECTED: &str = r#"this build expects "IGGY-METADATA-SEGMENTS-1\n""#;
+        /// A control byte and a byte that is no UTF-8, ahead of the filler.
+        const HOSTILE_PREFIX: [u8; 2] = [0x1b, 0xff];
+        const FILLER: &str = "#";
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join(STORAGE_FORMAT_FILE);
+        let refusal = || {
+            validate_storage_format(directory.path())
+                .unwrap_err()
+                .to_string()
+        };
+
+        std::fs::write(directory.path().join("journal"), b"existing durable data").unwrap();
+        let without_marker = refusal();
+        assert!(
+            without_marker.contains("found marker absent"),
+            "{without_marker}"
+        );
+        assert!(without_marker.contains(EXPECTED), "{without_marker}");
+
+        std::fs::write(&marker, b"IGGY-TIERED-SEGMENT-CHAIN-1\n").unwrap();
+        let older = refusal();
+        assert!(
+            older.contains(r#"found marker "IGGY-TIERED-SEGMENT-CHAIN-1\n""#),
+            "{older}"
+        );
+        assert!(older.contains(EXPECTED), "{older}");
+
+        let mut hostile = HOSTILE_PREFIX.to_vec();
+        hostile.extend(FILLER.repeat(STORAGE_FORMAT_READ_MAX * 4).bytes());
+        std::fs::write(&marker, &hostile).unwrap();
+        let bounded = refusal();
+        assert!(
+            !bounded.contains(char::from(HOSTILE_PREFIX[0])),
+            "a control byte reached the text: {bounded:?}"
+        );
+        let printed_filler = STORAGE_FORMAT_READ_MAX - HOSTILE_PREFIX.len();
+        assert!(
+            bounded.contains(&FILLER.repeat(printed_filler))
+                && !bounded.contains(&FILLER.repeat(printed_filler + 1)),
+            "the text must hold the first {STORAGE_FORMAT_READ_MAX} bytes of the file: {bounded}"
+        );
     }
 
     #[test]
@@ -1738,7 +2049,7 @@ mod tests {
         let coordinator = ClusterCoordinatorConfig {
             skip_shard_zero_for_partitions: true,
             skip_shard_zero_for_replicas: false,
-            replica_connections_per_peer: 1,
+            replica_connections_per_peer: Some(1),
             ..ClusterCoordinatorConfig::default()
         };
         let cluster = |coordinator: ClusterCoordinatorConfig| ClusterConfig {
@@ -1748,7 +2059,8 @@ mod tests {
         };
         assert!(partition_frames_cross_shard_zero(
             &cluster(coordinator.clone()),
-            SHARDS
+            SHARDS,
+            1
         ));
 
         let standalone = ClusterConfig {
@@ -1766,7 +2078,7 @@ mod tests {
             ..coordinator
         });
         let one_link_per_shard = cluster(ClusterCoordinatorConfig {
-            replica_connections_per_peer: SHARDS,
+            replica_connections_per_peer: Some(SHARDS),
             ..coordinator
         });
         for (case, cluster) in [
@@ -1777,7 +2089,11 @@ mod tests {
             ("one link per shard", one_link_per_shard),
         ] {
             assert!(
-                !partition_frames_cross_shard_zero(&cluster, SHARDS),
+                !partition_frames_cross_shard_zero(
+                    &cluster,
+                    SHARDS,
+                    cluster.coordinator.replica_connections_per_peer.unwrap()
+                ),
                 "{case}"
             );
         }
@@ -1818,8 +2134,10 @@ mod tests {
             b"IGGY-RESOURCE-OPTIONS-1\n",
             b"IGGY-METADATA-CHANGE-LOG-1\n",
             b"IGGY-METADATA-CHANGE-LOG-2\n",
-            PREVIOUS_STORAGE_FORMAT,
-        ] {
+        ]
+        .into_iter()
+        .chain(PREVIOUS_STORAGE_FORMATS)
+        {
             assert_ne!(
                 message_bus::replica::handshake::binary_identity(crate::VERSION, STORAGE_FORMAT),
                 message_bus::replica::handshake::binary_identity(crate::VERSION, older_format),

@@ -96,7 +96,15 @@ pub async fn within<T>(
 /// The error of a request that the client failed. A failure to connect, in
 /// the name lookup, the TCP connect or the TLS handshake, comes before any
 /// byte of the request is written, so the request was never sent.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers pass it to map_err, which hands the error over by value"
+)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the variants of cyper::Error depend on the features that the workspace enables, \
+              and every one but a failed connect is a transport error"
+)]
 pub fn transport(error: cyper::Error) -> ObjectStoreError {
     match &error {
         cyper::Error::HyperClient(client) if client.is_connect() => {
@@ -111,7 +119,8 @@ fn with_sources(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
-        let _ = write!(text, ": {cause}");
+        // Writing to a String cannot fail.
+        let _: Option<()> = write!(text, ": {cause}").ok();
         source = cause.source();
     }
     text
@@ -131,6 +140,12 @@ fn plain_http_tls_config() -> Result<rustls::ClientConfig, ObjectStoreError> {
 /// Endpoints for the tests of the providers that tell a request that never
 /// left from one whose answer was lost, and that drop a request.
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 pub mod test_endpoints {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;

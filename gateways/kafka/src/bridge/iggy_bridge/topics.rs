@@ -33,15 +33,15 @@ use super::shadows::list_shadows;
 use super::{IggyBridge, REQUEST_TIMEOUT, metadata_write_on, with_request_timeout};
 use crate::bridge::error::BridgeError;
 use crate::bridge::topic_map::{
-    IggyNames, SHADOW_STREAM_PREFIX, ShadowCandidate, Shadows, validate_geo_kafka_topic_name,
-    validate_kafka_topic_name,
+    CONSUMER_OFFSETS_TOPIC, IggyNames, SHADOW_STREAM_PREFIX, ShadowCandidate, Shadows,
+    validate_geo_kafka_topic_name, validate_kafka_topic_name,
 };
 use crate::bridge::topic_settings::{
     KafkaTopicSettings, TopicConfigSnapshot, TopicConfigUpdate, replication_factor_of,
 };
 
-/// Partitions of a topic whose creator leaves the count to the broker: Kafka's own
-/// `num.partitions` default.
+/// Kafka's own `num.partitions` default: the partitions of a topic whose creator leaves the count
+/// to the broker, while no operator set `IGGY_KAFKA_TOPIC_PARTITIONS`.
 pub const DEFAULT_TOPIC_PARTITIONS: u32 = 1;
 
 /// Iggy's own server-side cap on the partitions one create or one add names
@@ -127,8 +127,9 @@ impl IggyBridge {
     ///
     /// `partition_count` is `u32`, so it cannot carry Kafka's own `CreateTopics` sentinel
     /// (`num_partitions == -1`, KIP-464 "use the broker default" - `protocol/responses.rs`
-    /// already accepts that sentinel at the wire-validation layer). The broker default is for
-    /// the first caller with a real Kafka request (`Metadata` or `CreateTopics`) to decide.
+    /// already accepts that sentinel at the wire-validation layer). The caller with a real Kafka
+    /// request (`Metadata` or `CreateTopics`) passes the broker default,
+    /// [`TopicDefaults::partition_count`](crate::bridge::TopicDefaults::partition_count).
     ///
     /// No caching: every call pays a stream-create attempt (`ensure_stream`) and a
     /// `get_topic` (two round trips once both already exist), even for a topic this same bridge
@@ -160,6 +161,7 @@ impl IggyBridge {
                 kafka_topic: kafka_topic.to_string(),
             });
         }
+        self.refuse_internal(kafka_topic)?;
         let fresh = self.names_from_iggy(&self.client, kafka_topic).await?;
         if let Some(origin) = fresh.names.origin.or(fresh.reserved_by) {
             return Err(shadow_topic(kafka_topic, &origin));
@@ -572,10 +574,10 @@ impl IggyBridge {
 
     /// [`Self::create_kafka_topic`] on a client of its own, for `Metadata`'s auto topic creation.
     ///
-    /// Not the admin client: the SDK runs one request at a time per client, so creations queued
-    /// behind a slow Iggy would hold every Metadata lookup and `CreateTopics` behind them. A call
-    /// that times out drops this client, so the next creation dials a new one instead of queueing
-    /// behind the exchange that is still pending.
+    /// Not the admin client: a creation is a metadata write, and the SDK runs one metadata write
+    /// at a time per client, so creations queued behind a slow Iggy would hold every
+    /// `CreateTopics` behind them. A call that times out drops this client, so the next creation
+    /// dials a new one instead of waiting behind the write that is still pending.
     ///
     /// # Errors
     ///
@@ -621,6 +623,15 @@ impl IggyBridge {
             validate_geo_kafka_topic_name(kafka_topic)?;
         }
         let fresh = self.names_from_iggy(client, kafka_topic).await?;
+        if self.is_consumer_offsets(kafka_topic) {
+            // The gateway alone creates it, at startup. Kafka answers a create of it that exists.
+            return match named_topic(client, &fresh.names).await? {
+                Some(_) => Ok(TopicCreationOutcome::AlreadyExists),
+                None => Err(BridgeError::InternalTopic {
+                    kafka_topic: kafka_topic.to_string(),
+                }),
+            };
+        }
         if let Some(origin) = &fresh.names.origin {
             // Tools that make sure a topic exists take this answer for a shadow that Iggy holds.
             return match named_topic(client, &fresh.names).await? {
@@ -764,8 +775,10 @@ impl IggyBridge {
         // should still see its topics listed.
         let topics = with_request_timeout(client.get_topics(&default_stream_id)).await?;
         for topic in topics {
+            // The gateway's own `__consumer_offsets` takes the name, as an override does.
             if default_stream_override_targets.contains(topic.name.as_str())
                 || override_keys.contains(topic.name.as_str())
+                || mapping.is_consumer_offsets(&topic.name)
             {
                 continue;
             }
@@ -792,6 +805,23 @@ impl IggyBridge {
         }
         self.list_shadow_topics(client, &shadows, &listed, &mut results)
             .await?;
+        if mapping.serves_consumer_offsets() {
+            let names = mapping.resolve_name(CONSUMER_OFFSETS_TOPIC, &shadows);
+            match named_topic(client, &names).await {
+                Ok(Some(details)) => {
+                    results.push(listed_topic(CONSUMER_OFFSETS_TOPIC.to_string(), &details));
+                }
+                Ok(None) => {}
+                // As an override the bridge user may not read.
+                Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
+                    debug!(
+                        "skipping {CONSUMER_OFFSETS_TOPIC} in Metadata: unauthorized to read it"
+                    );
+                    unreadable.push(CONSUMER_OFFSETS_TOPIC.to_string());
+                }
+                Err(error) => return Err(error),
+            }
+        }
 
         Ok(KafkaTopicListing {
             topics: results,
@@ -925,11 +955,27 @@ impl IggyBridge {
     ///
     /// [`BridgeError::ShadowTopic`] for a shadow, else as [`Self::names_from_iggy`].
     async fn writable_names(&self, kafka_topic: &str) -> Result<IggyNames, BridgeError> {
+        self.refuse_internal(kafka_topic)?;
         let names = self.names_from_iggy(&self.client, kafka_topic).await?.names;
         match &names.origin {
             Some(origin) => Err(shadow_topic(kafka_topic, origin)),
             None => Ok(names),
         }
+    }
+
+    /// Refuses a write to `__consumer_offsets` while the gateway serves it: deleting it,
+    /// growing it, changing its settings or appending to it from a Kafka client.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::InternalTopic`] for that topic.
+    pub fn refuse_internal(&self, kafka_topic: &str) -> Result<(), BridgeError> {
+        if self.is_consumer_offsets(kafka_topic) {
+            return Err(BridgeError::InternalTopic {
+                kafka_topic: kafka_topic.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// [`Self::names_from_iggy`] on the admin client, by `deadline`.

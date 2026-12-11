@@ -27,6 +27,7 @@ pub use chain_rebuild::{
 mod consumer_offset_capacity;
 mod free_space;
 pub mod geo_positions;
+pub mod handover;
 mod iggy_index;
 mod iggy_index_reader;
 mod iggy_index_writer;
@@ -40,6 +41,8 @@ mod messages_writer;
 mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
+mod peer_copy;
+pub use peer_copy::PeerCopyReads;
 mod peer_log;
 pub mod peer_manifests;
 pub use peer_log::{
@@ -105,6 +108,7 @@ mod proven_batch;
 pub use manifest_publish::{
     ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
     MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher,
+    ManifestReceipt,
 };
 pub use origin_recovery::{
     DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, PartitionRecovery,

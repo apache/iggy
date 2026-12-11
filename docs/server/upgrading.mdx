@@ -27,7 +27,7 @@ Compare your configuration with the [0.10 reference](/docs/server/configuration)
 - Remove `consumer_group.session_timeout`. Session expiry derives from `heartbeat.interval` with a factor of 1.2. `consumer_group.heartbeat_interval` controls membership heartbeat pacing.
 - Replace `user_id` with `username` in `http.jwt.trusted_issuers`. The mapped account must exist and cannot be root. HTTP clients and the Web UI must log in again because old self-issued access and refresh tokens are rejected.
 - Supply a valid `logging.level`. An invalid filter stops startup. Log files rotate by size, with retention and total-size cleanup.
-- Keep `cluster.coordinator.replica_connections_per_peer` identical on all nodes. Cluster membership is limited to 32 nodes.
+- Keep the replica link count identical on all nodes. Cluster membership is limited to 32 nodes.
 - Keep node clocks synchronized. Authenticated HTTP forwarding uses short-lived proofs.
 
 New topics inherit `cluster.default_replication_factor`, which defaults to `all`. Select a different factor at topic creation with `replication_factor`. Existing topics retain their stored value. See [Multi-leader partitions](/docs/clustering/multi-leader).
@@ -57,6 +57,14 @@ Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart 
 External Rust implementations of `ClusterClient` must implement the four new membership methods when upgrading.
 
 Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2` in later builds. Nodes with different markers refuse each other, so stop every node, keep its data directory and restart the cluster on the new build. The first start replaces the marker, and older builds then refuse the directory. To be able to roll back, copy the complete data directory of every node after you stop the cluster and before that first start. A rollback restores the copies on all nodes and starts the old build. Everything written after the copy is lost.
+
+A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
+
+Server 0.10.1-edge.4 uses revision 12. It binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
+
+The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the same copies first, because they are the only rollback.
+
+An omitted `cluster.coordinator.replica_connections_per_peer` selected one link in 0.10.0. Builds with automatic sizing derive the count from the configured roster and allocated shards. An explicit assignment still selects that count, including one. To enable automatic sizing, remove or comment out the assignment and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart all nodes together if the effective count changes. If nodes derive different counts, configure a common value they all support.
 
 ## Release compatibility
 
@@ -111,6 +119,8 @@ Apply the new default after every node has rejoined. For a larger `metadata.jour
 Later builds of 0.10.1-edge.2 add a `read_cache` field of type `TopicReadCache` to the Rust SDK's `TopicCreateOptions` and `TopicUpdateOptions`. A struct literal that names every field of either one stops compiling. Add `read_cache: TopicReadCache::default()`, which leaves both settings to each node, or end the literal with `..TopicCreateOptions::default()` or `..TopicUpdateOptions::default()`, so that a later field needs no change either.
 
 A pattern that destructures every field of `TopicResolvedOptions` adds `read_cache` or `..` the same way.
+
+Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a subclass can override. `createStream()`, `createTopic()` and `loginUser()` return `Iggy\StreamDetails`, `Iggy\TopicDetails` and `Iggy\IdentityInfo` instead of `void`, and `consumer()` and `consumerGroup()` take `$stream` and `$topic` as `mixed`, an id or a name, instead of `string`. PHP stops with a fatal error when it loads a subclass whose override keeps the old signature. Declare the new return type and return the result of the `parent::` call, and declare `$stream` and `$topic` as `mixed`. The new methods `createUser()`, `getUser()`, `updateUser()`, `deleteUser()`, `logoutUser()`, `getStreams()`, `getTopics()`, `createConsumerGroup()`, `getConsumerGroup()`, `deleteConsumerGroup()`, `getConnectionInfo()` and `getClusterMetadata()` stop a subclass in the same way when it already has a method of that name with another signature.
 
 ## Check the cutover
 

@@ -911,7 +911,7 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
 /// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`. The nine cluster membership
+/// object store refused for good returns `TieredReadFailed`. The cluster membership
 /// refusals also preserve their binary error IDs. A recognized ID takes precedence over
 /// HTTP status 401, 403 or 404.
 fn typed_refusal(body: &str) -> Option<IggyError> {
@@ -934,6 +934,27 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterJoinRequiresAuth,
         IggyError::ClusterAdmissionRefused,
         IggyError::ClusterInvalidAdmissionExpiry,
+        IggyError::ClusterMoveTargetUnchanged,
+        IggyError::ClusterMovePrimaryNotInTarget,
+        IggyError::ClusterNodeStorageUnknown,
+        IggyError::ClusterConfigurationEpochExhausted,
+        IggyError::ClusterStaticDiskConflict,
+        IggyError::ClusterTransitionMismatch,
+        IggyError::ClusterTransitionOutOfOrder,
+        IggyError::ClusterPlacementStale,
+        IggyError::ClusterNodeUnknown,
+        IggyError::ClusterPlacementRefused,
+        IggyError::ClusterSpareInUse,
+        IggyError::ClusterOperationFinished,
+        IggyError::ClusterNotMetadataVoter,
+        IggyError::ClusterNotBoundLearner,
+        IggyError::ClusterMetadataGroupTooSmall,
+        IggyError::ClusterMetadataPrimaryNotInTarget,
+        IggyError::ClusterMoveTargetNotMetadataVoter,
+        IggyError::ClusterNodeHoldsCopies,
+        IggyError::ClusterVoterCertificateUnpinned,
+        IggyError::ClusterStoreClaimHeld,
+        IggyError::ClusterStoreObjectsHeld,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -956,12 +977,36 @@ fn error_id(body: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Recorded, Reply, ScriptedServer};
-    use crate::prelude::{Identifier, StreamClient, TopicClient, TopicCreateOptions};
+    use crate::prelude::{
+        ClientWrapper, Identifier, IggyClient, StreamClient, TopicClient, TopicCreateOptions,
+    };
     use std::iter;
 
     /// The number of `LifecycleBusy` refusals scripted for a request retried until the deadline,
     /// more than the retries that fit before it.
     const REFUSALS_PAST_THE_DEADLINE: usize = 40;
+
+    #[tokio::test]
+    async fn given_an_unanswered_http_heartbeat_when_the_interval_passes_should_ping_again() {
+        let server = ScriptedServer::start(vec![Reply::stall(), Reply::empty(200)]).await;
+        let mut http = server.client();
+        http.heartbeat_interval = "100 ms".parse().unwrap();
+        let client = IggyClient::new(ClientWrapper::Http(http));
+        client.connect().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            server.request_arrived().await;
+            server.request_arrived().await;
+        })
+        .await
+        .expect("one unanswered ping must not stop subsequent heartbeats");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.line == "GET /ping HTTP/1.1")
+        );
+    }
 
     fn pauses(requests: &[Recorded]) -> Vec<Duration> {
         requests
@@ -1158,9 +1203,33 @@ mod tests {
             IggyError::ClusterJoinRequiresAuth,
             IggyError::ClusterAdmissionRefused,
             IggyError::ClusterInvalidAdmissionExpiry,
+            IggyError::ClusterMoveTargetUnchanged,
+            IggyError::ClusterMovePrimaryNotInTarget,
+            IggyError::ClusterNodeStorageUnknown,
+            IggyError::ClusterConfigurationEpochExhausted,
+            IggyError::ClusterStaticDiskConflict,
+            IggyError::ClusterTransitionMismatch,
+            IggyError::ClusterTransitionOutOfOrder,
+            IggyError::ClusterPlacementStale,
+            IggyError::ClusterNodeUnknown,
+            IggyError::ClusterPlacementRefused,
+            IggyError::ClusterSpareInUse,
+            IggyError::ClusterOperationFinished,
+            IggyError::ClusterNotMetadataVoter,
+            IggyError::ClusterNotBoundLearner,
+            IggyError::ClusterMetadataGroupTooSmall,
+            IggyError::ClusterMetadataPrimaryNotInTarget,
+            IggyError::ClusterMoveTargetNotMetadataVoter,
+            IggyError::ClusterNodeHoldsCopies,
+            IggyError::ClusterVoterCertificateUnpinned,
+            IggyError::ClusterStoreClaimHeld,
+            IggyError::ClusterStoreObjectsHeld,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
-            let status = if matches!(error, IggyError::ClusterOperationNotFound) {
+            let status = if matches!(
+                error,
+                IggyError::ClusterOperationNotFound | IggyError::ClusterNodeUnknown
+            ) {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST

@@ -18,7 +18,9 @@
 //! The S3 provider, for AWS S3 and the stores with its API, such as Ceph RGW
 //! and R2.
 
+mod copy;
 pub mod credentials;
+mod partition;
 mod sigv4;
 mod xml;
 
@@ -29,15 +31,19 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
 use http::{HeaderMap, Method, StatusCode};
 use url::Url;
 
+pub use copy::MAX_COPY_LEN;
 pub use credentials::SharedCredentials;
+pub use partition::AwsPartition;
 pub use sigv4::Credentials;
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -86,8 +92,11 @@ pub struct S3Config {
     /// The base URL of the store, without a path, such as
     /// `https://s3.eu-central-1.amazonaws.com` or `http://localhost:4566`.
     pub endpoint: String,
+    /// The region that each request is signed for, such as `eu-central-1`.
     pub region: String,
+    /// The name of the bucket that holds the objects.
     pub bucket: String,
+    /// Whether the bucket goes in the path or in the host of each request.
     pub url_style: UrlStyle,
     /// What the store signs with: fixed keys, or the credentials that a
     /// refresher of the node keeps fresh.
@@ -114,6 +123,12 @@ pub struct S3Store {
     client: cyper::Client,
     /// `scheme://host[:port]` of every request.
     origin: String,
+    /// `scheme://host[:port]` of the endpoint, without the bucket, for a
+    /// source of a server-side copy to compare with.
+    endpoint: String,
+    /// The AWS partition of the endpoint when it is the S3 service of AWS,
+    /// which copies between the regions of one partition.
+    aws: Option<AwsPartition>,
     /// The `host` header, which the signature covers.
     host: String,
     /// The encoded path of the bucket, empty when the host names the bucket.
@@ -134,6 +149,15 @@ struct S3Request<'a> {
     /// The headers that the signature covers, with lowercase names.
     headers: Vec<(String, String)>,
     payload_sha256: &'a str,
+}
+
+/// One request with its signature, as it goes out.
+struct SignedRequest {
+    method: Method,
+    url: String,
+    /// The signed headers, with lowercase names.
+    headers: Vec<(String, String)>,
+    authorization: String,
 }
 
 /// What a failed call was about, for the error that it returns.
@@ -167,10 +191,13 @@ impl S3Store {
         {
             return Err(invalid("has a path, a query or user information"));
         }
-        let host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
-        let authority = endpoint
-            .port()
-            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        let endpoint_host = endpoint.host_str().ok_or_else(|| invalid("has no host"))?;
+        let authority = endpoint.port().map_or_else(
+            || endpoint_host.to_owned(),
+            |port| format!("{endpoint_host}:{port}"),
+        );
+        let aws = AwsPartition::of_endpoint(&endpoint);
+        let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
             UrlStyle::Path => (
                 authority,
@@ -181,6 +208,8 @@ impl S3Store {
         Ok(Self {
             client: crate::http::client(scheme)?,
             origin: format!("{scheme}://{host}"),
+            endpoint: endpoint_origin,
+            aws,
             host,
             bucket_path,
             bucket: config.bucket,
@@ -232,7 +261,7 @@ impl S3Store {
     /// in the signature.
     async fn send(
         &self,
-        mut request: S3Request<'_>,
+        request: S3Request<'_>,
         unsigned: &[(&str, String)],
         body: cyper::Body,
     ) -> Result<cyper::Response, ObjectStoreError> {
@@ -242,6 +271,33 @@ impl S3Store {
             )
         })?;
         let now = Utc::now() + self.clock_offset.get();
+        let signed = self.sign(request, &credentials, now);
+        let mut builder = self
+            .client
+            .request(signed.method, signed.url.as_str())
+            .map_err(transport)?;
+        let headers = signed
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain(unsigned.iter().map(|(name, value)| (*name, value.as_str())))
+            .chain([("authorization", signed.authorization.as_str())]);
+        for (name, value) in headers {
+            builder = builder.header(name, value).map_err(|error| {
+                ObjectStoreError::InvalidRequest(format!("header {name}: {error}"))
+            })?;
+        }
+        builder.body(body).send().await.map_err(transport)
+    }
+
+    /// `request` with the headers that every request carries and its
+    /// signature at `now`.
+    fn sign(
+        &self,
+        mut request: S3Request<'_>,
+        credentials: &Credentials,
+        now: DateTime<Utc>,
+    ) -> SignedRequest {
         request.headers.extend([
             ("host".to_owned(), self.host.clone()),
             ("x-amz-date".to_owned(), sigv4::amz_date(now)),
@@ -264,7 +320,8 @@ impl S3Store {
                 headers: &request.headers,
                 payload_sha256: request.payload_sha256,
             },
-            &credentials,
+            credentials,
+            sigv4::S3_SERVICE,
             &self.region,
             now,
         );
@@ -273,22 +330,12 @@ impl S3Store {
             url.push('?');
             url.push_str(&query);
         }
-        let mut builder = self
-            .client
-            .request(request.method, url.as_str())
-            .map_err(transport)?;
-        let headers = request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .chain(unsigned.iter().map(|(name, value)| (*name, value.as_str())))
-            .chain([("authorization", authorization.as_str())]);
-        for (name, value) in headers {
-            builder = builder.header(name, value).map_err(|error| {
-                ObjectStoreError::InvalidRequest(format!("header {name}: {error}"))
-            })?;
+        SignedRequest {
+            method: request.method,
+            url,
+            headers: request.headers,
+            authorization,
         }
-        builder.body(body).send().await.map_err(transport)
     }
 
     /// `AbortMultipartUpload` of `upload_id` under `key`.
@@ -325,7 +372,7 @@ impl S3Store {
             // without an error before the request goes out.
             let mut pieces = body.into_pieces();
             while let Some(piece) = pieces.next().await {
-                piece.map_err(ObjectStoreError::Body)?;
+                let _: Bytes = piece.map_err(ObjectStoreError::Body)?;
             }
             cyper::Body::empty()
         } else {
@@ -380,6 +427,15 @@ impl ObjectStore for S3Store {
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        self.put_with_etag(key, body, options).await.map(drop)
+    }
+
+    async fn put_with_etag(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<Option<String>, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let mut headers: Vec<(String, String)> = options
@@ -387,9 +443,8 @@ impl ObjectStore for S3Store {
             .iter()
             .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
             .collect();
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
@@ -403,7 +458,7 @@ impl ObjectStore for S3Store {
         };
         let response = self.send_body(request, body).await?;
         if response.status().is_success() {
-            return Ok(());
+            return Ok(etag(response.headers()).ok());
         }
         let (status, date, error) = read_failure(response).await;
         Err(self.failure(status, date, &error, &Subject::Object(key)))
@@ -424,7 +479,7 @@ impl ObjectStore for S3Store {
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
-            self.head(key).await?;
+            let _: ObjectMeta = self.head(key).await?;
             return Err(invalid_range());
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
@@ -438,12 +493,12 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::empty()).await?;
         let status = response.status();
         if !status.is_success() {
-            let (status, date, error) = read_failure(response).await;
+            let (failure_status, date, error) = read_failure(response).await;
             let subject = Subject::Range {
                 key,
                 range: range.clone(),
             };
-            return Err(self.failure(status, date, &error, &subject));
+            return Err(self.failure(failure_status, date, &error, &subject));
         }
         let etag = etag(response.headers())?;
         let size = match status {
@@ -695,9 +750,8 @@ impl ObjectStore for S3Store {
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
         }
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         let request = S3Request {
             method: Method::POST,
@@ -810,6 +864,17 @@ impl ObjectStore for S3Store {
         }
         Ok(swept)
     }
+
+    /// `CopyObject`, asking the store for the CRC32C of the copy.
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.copy(source, from, to, size).await
+    }
 }
 
 impl Subject<'_> {
@@ -852,8 +917,11 @@ fn classify(
         (404, _) => ObjectStoreError::BucketNotFound(bucket.to_owned()),
         (412, _) if subject.key().is_some() => ObjectStoreError::PreconditionFailed { key: key() },
         (416, _) => match subject {
-            Subject::Range { key, range } => ObjectStoreError::InvalidRange {
-                key: (*key).to_owned(),
+            Subject::Range {
+                key: range_key,
+                range,
+            } => ObjectStoreError::InvalidRange {
+                key: (*range_key).to_owned(),
                 start: range.start,
                 end: range.end,
             },
@@ -950,6 +1018,26 @@ fn detail(status: StatusCode, error: &xml::ErrorBody) -> String {
     }
 }
 
+fn put_condition(mode: &PutMode) -> Result<Option<(String, String)>, ObjectStoreError> {
+    Ok(match mode {
+        PutMode::Overwrite => None,
+        PutMode::IfAbsent => Some(("if-none-match".to_owned(), "*".to_owned())),
+        PutMode::IfMatch(tag) => {
+            let tag = xml::unquote_etag(tag);
+            if tag.is_empty()
+                || !tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+            {
+                return Err(ObjectStoreError::Malformed(
+                    "invalid S3 object etag".to_owned(),
+                ));
+            }
+            Some(("if-match".to_owned(), format!("\"{tag}\"")))
+        }
+    })
+}
+
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
     header_text(headers, &ETAG).map(|etag| xml::unquote_etag(etag).to_owned())
 }
@@ -1018,6 +1106,11 @@ fn header_crc32c(headers: &HeaderMap) -> Result<Option<u32>, ObjectStoreError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::time::Duration;
 
@@ -1267,6 +1360,28 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn given_a_stale_etag_when_putting_should_send_if_match_and_report_the_refusal() {
+        let fake = Recorder::start(|_| {
+            (
+                412,
+                Vec::new(),
+                b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+            )
+        });
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("prior".to_owned()),
+            ..PutOptions::default()
+        };
+        let result = run(store.put("a/b", PutBody::from_bytes("version"), &options));
+        assert!(matches!(
+            result,
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        assert_eq!(fake.requests()[0].headers["if-match"], "\"prior\"");
+    }
+
     fn put_to(store: &S3Store) -> Result<(), ObjectStoreError> {
         let options = PutOptions {
             mode: PutMode::IfAbsent,
@@ -1277,6 +1392,63 @@ mod tests {
             PutBody::from_bytes("segment bytes"),
             &options,
         ))
+    }
+
+    #[test]
+    fn given_an_etag_when_putting_should_send_it_as_the_condition() {
+        let fake = Recorder::start(|_| (200, Vec::new(), Vec::new()));
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("\"e1\"".to_owned()),
+            ..PutOptions::default()
+        };
+
+        crate::contract::shard_runtime()
+            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
+            .unwrap();
+
+        let [request] = fake.requests().try_into().unwrap();
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.headers["if-match"], "\"e1\"");
+        assert!(!request.headers.contains_key("if-none-match"));
+    }
+
+    #[test]
+    fn given_the_etag_of_a_range_read_when_replacing_should_send_it_quoted() {
+        let fake = Recorder::start(|request| {
+            match request.method.as_str() {
+            "GET" => (
+                206,
+                vec![
+                    ("etag", "\"abc\"".to_owned()),
+                    ("content-range", "bytes 0-4/5".to_owned()),
+                ],
+                b"bytes".to_vec(),
+            ),
+            _ => (
+                200,
+                Vec::new(),
+                b"<CompleteMultipartUploadResult><ETag>\"x-2\"</ETag></CompleteMultipartUploadResult>"
+                    .to_vec(),
+            ),
+        }
+        });
+        let store = static_store(&fake.endpoint);
+        let read = run(store.get_range("a/b", 0..5)).unwrap();
+        assert_eq!(read.etag, "abc");
+        let options = PutOptions {
+            mode: PutMode::IfMatch(read.etag),
+            ..PutOptions::default()
+        };
+
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
+        run(store.complete_parts(&upload("a/b"), &parts(), &options, 12)).unwrap();
+
+        let [_, put, complete] = fake.requests().try_into().unwrap();
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.headers["if-match"], "\"abc\"");
+        assert_eq!(complete.method, "POST");
+        assert_eq!(complete.headers["if-match"], "\"abc\"");
     }
 
     /// A refused connection proves that the store never saw the put, so a

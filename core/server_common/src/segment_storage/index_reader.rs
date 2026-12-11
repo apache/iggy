@@ -18,7 +18,9 @@
 use tracing::trace;
 
 /// Path handle for a segment's index file, validated openable at segment
-/// build. Reads go through the partition's own index reader; this exists so
+/// build.
+///
+/// Reads go through the partition's own index reader; this exists so
 /// storage plumbing (bootstrap, state transfer) can resolve the index path.
 #[derive(Debug)]
 pub struct IndexReader {
@@ -26,6 +28,8 @@ pub struct IndexReader {
 }
 
 impl IndexReader {
+    /// The path of the index file.
+    #[must_use]
     pub fn path(&self) -> String {
         self.file_path.clone()
     }

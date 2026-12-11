@@ -26,15 +26,17 @@
 
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use configs::geo::GeoConfig;
 use configs::tiered_storage::{
     GcsConfig as GcsSection, S3UrlStyle, TieredStorageBackend, TieredStorageConfig,
 };
 use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_common::IggyByteSize;
 use iggy_object_store::gcs::{GcsAuth, GcsConfig, GcsStore};
-use iggy_object_store::s3::{S3Config, S3Store, SharedCredentials, UrlStyle};
+use iggy_object_store::s3::{AwsPartition, S3Config, S3Store, SharedCredentials, UrlStyle};
 use iggy_object_store::{
     Backend, ErrorClass, FsStore, IdentityRead, KeyLayout, MockS3Latency, MockS3Store, ObjectStore,
     ObjectStoreError, StoreIdentity,
@@ -51,7 +53,7 @@ use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
     TierServiceConfig,
 };
-use shard::{Sender, channel};
+use shard::{ExecutorPeerCopyStore, Sender, channel};
 use tracing::{info, warn};
 
 use crate::origin_recovery::OriginRecovery;
@@ -147,6 +149,34 @@ pub fn preflight(config: &TieredStorageConfig) -> Result<(), ServerError> {
         }
     }
     layout(config)?;
+    Ok(())
+}
+
+/// Boot-time checks of the copies that `[[geo.peers]] keep_copy` asks for:
+/// this node needs a store of its own, and a copy root under its prefix
+/// with room for every key of the peer's layout.
+///
+/// # Errors
+/// [`ServerError::GeoPeerCopy`] for the first peer whose copy cannot be
+/// kept.
+pub fn preflight_peer_copies(
+    config: &TieredStorageConfig,
+    geo: &GeoConfig,
+) -> Result<(), ServerError> {
+    for peer in geo.peers.iter().filter(|peer| peer.keep_copy) {
+        let refuse = |reason: String| ServerError::GeoPeerCopy {
+            origin: peer.origin.clone(),
+            reason,
+        };
+        if config.backend == TieredStorageBackend::None {
+            return Err(refuse(
+                "keep_copy needs a [tiered_storage] backend to hold the copy".to_owned(),
+            ));
+        }
+        layout(config)?
+            .peer_copy_root(&peer.origin)
+            .map_err(|error| refuse(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -268,6 +298,7 @@ pub fn start(
     bus: &Rc<IggyMessageBus>,
     shard: &Rc<ServerShard>,
     replica_id: u8,
+    replica_count: u8,
     node_store: &SharedStore,
 ) -> Option<Sender<()>> {
     // `preflight` and `probe` refused the boot already when these fail.
@@ -281,7 +312,10 @@ pub fn start(
             IdentityChecker::new(
                 store,
                 layout,
-                replica_id == 0,
+                replica_id,
+                1_u32
+                    .checked_shl(u32::from(replica_count))
+                    .map_or(u32::MAX, |bit| bit - 1),
                 identity_timeout(config),
                 recovery,
             )
@@ -337,6 +371,7 @@ where
         shard: shard.id,
         layout: Some(layout.clone()),
         counters: shard.metrics().tier_store_counters(),
+        frontier: Some(Arc::clone(shard.plane.metadata().applied_frontier())),
     };
     let service =
         TierService::with_writer(store, shard.bus.clone(), &service_config(config), writer);
@@ -356,6 +391,10 @@ where
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
             .with_runtime(Rc::new(shard.bus.clone())),
     ));
+    shard.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(
+        service.clone(),
+        layout.clone(),
+    )));
     shard
         .plane
         .metadata()
@@ -473,8 +512,12 @@ fn store(
                 .clone()
                 .ok_or_else(|| refuse("the s3 backend has no credentials".to_owned()))?;
             Some(Backend::S3(
-                S3Store::new(S3Location::from(config).config(credentials))
-                    .map_err(|error| refuse(error.to_string()))?,
+                S3Store::new(
+                    S3Location::from(config)
+                        .config(credentials)
+                        .map_err(refuse)?,
+                )
+                .map_err(|error| refuse(error.to_string()))?,
             ))
         }
         TieredStorageBackend::Gcs => {
@@ -535,11 +578,21 @@ impl<'a> From<&'a TieredStorageConfig> for S3Location<'a> {
 impl S3Location<'_> {
     /// The location in the form the provider takes. An empty endpoint is AWS
     /// in the region.
-    #[must_use]
-    pub fn config(&self, credentials: SharedCredentials) -> S3Config {
+    ///
+    /// # Errors
+    /// The reason, for an empty endpoint and a region in no AWS partition
+    /// that the node knows the domain of.
+    pub fn config(&self, credentials: SharedCredentials) -> Result<S3Config, String> {
         let aws = self.endpoint.trim().is_empty();
-        S3Config {
-            endpoint: self.endpoint(),
+        let endpoint = self.endpoint().ok_or_else(|| {
+            format!(
+                "region {:?} is in no AWS partition that iggy knows the S3 host of. Set the \
+                 endpoint",
+                self.region
+            )
+        })?;
+        Ok(S3Config {
+            endpoint,
             region: self.region.to_owned(),
             bucket: self.bucket.to_owned(),
             url_style: match self.url_style {
@@ -548,16 +601,18 @@ impl S3Location<'_> {
                 S3UrlStyle::Auto | S3UrlStyle::Path => UrlStyle::Path,
             },
             credentials,
-        }
+        })
     }
 
-    /// The endpoint, or AWS in the region when it is empty.
+    /// The endpoint, or else S3 of AWS in the region, in the domain of its
+    /// partition. `None` when it is empty and the region is in no partition
+    /// that the node knows.
     #[must_use]
-    pub fn endpoint(&self) -> String {
+    pub fn endpoint(&self) -> Option<String> {
         if self.endpoint.trim().is_empty() {
-            format!("https://s3.{}.amazonaws.com", self.region)
+            AwsPartition::s3_endpoint(self.region.trim())
         } else {
-            self.endpoint.to_owned()
+            Some(self.endpoint.to_owned())
         }
     }
 }
@@ -565,7 +620,10 @@ impl S3Location<'_> {
 /// The endpoint and the bucket, for the log.
 impl Display for S3Location<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.endpoint(), self.bucket)
+        match self.endpoint() {
+            Some(endpoint) => write!(f, "{endpoint}/{}", self.bucket),
+            None => write!(f, "s3 of region {:?}/{}", self.region, self.bucket),
+        }
     }
 }
 
@@ -720,6 +778,38 @@ mod tests {
             configs::tiered_storage::FRESH_PENDING_BYTES_MIN,
             shard::FRESH_OBJECT_BYTES
         );
+    }
+
+    #[test]
+    fn given_a_peer_that_keeps_a_copy_when_preflighting_should_need_a_store_with_room_for_the_copy()
+    {
+        let geo = |keep_copy| GeoConfig {
+            peers: vec![configs::geo::GeoPeerConfig {
+                origin: "dc-a".to_owned(),
+                keep_copy,
+                ..configs::geo::GeoPeerConfig::default()
+            }],
+            ..GeoConfig::default()
+        };
+        let with_prefix = |prefix: String| TieredStorageConfig {
+            backend: TieredStorageBackend::MockS3,
+            prefix,
+            ..TieredStorageConfig::default()
+        };
+        let segment = "a".repeat(200);
+        let longest_root = format!("{segment}/{segment}/{segment}/{segment}/{}", "a".repeat(87));
+
+        assert!(KeyLayout::new(&longest_root).is_ok());
+        assert!(preflight_peer_copies(&TieredStorageConfig::default(), &geo(false)).is_ok());
+        assert!(matches!(
+            preflight_peer_copies(&TieredStorageConfig::default(), &geo(true)),
+            Err(ServerError::GeoPeerCopy { .. })
+        ));
+        assert!(preflight_peer_copies(&with_prefix("iggy".to_owned()), &geo(true)).is_ok());
+        assert!(matches!(
+            preflight_peer_copies(&with_prefix(longest_root), &geo(true)),
+            Err(ServerError::GeoPeerCopy { .. })
+        ));
     }
 
     #[test]
@@ -986,7 +1076,8 @@ mod tests {
 
     #[test]
     fn given_s3_sections_when_mapping_should_pick_the_endpoint_and_url_style() {
-        let s3_config = |config: &TieredStorageConfig| S3Location::from(config).config(keys());
+        let s3_config =
+            |config: &TieredStorageConfig| S3Location::from(config).config(keys()).unwrap();
         let aws = s3_config(&s3_section(""));
         let custom = s3_config(&s3_section("http://localhost:4566"));
         let forced = s3_config(&TieredStorageConfig {

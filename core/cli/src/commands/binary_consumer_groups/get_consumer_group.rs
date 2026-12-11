@@ -23,6 +23,11 @@ use iggy_common::Client;
 use iggy_common::Identifier;
 use tracing::{Level, event};
 
+/// Prints one consumer group of a topic.
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields are the three ids that `Client::get_consumer_group` takes"
+)]
 pub struct GetConsumerGroupCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -30,7 +35,14 @@ pub struct GetConsumerGroupCmd {
 }
 
 impl GetConsumerGroupCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, consumer_group_id: Identifier) -> Self {
+    /// Creates the command for the group `consumer_group_id` in topic
+    /// `topic_id` of stream `stream_id`.
+    #[must_use]
+    pub const fn new(
+        stream_id: Identifier,
+        topic_id: Identifier,
+        consumer_group_id: Identifier,
+    ) -> Self {
         Self {
             stream_id,
             topic_id,
@@ -59,35 +71,38 @@ impl CliCommand for GetConsumerGroupCmd {
                 )
             })?;
 
-        if consumer_group.is_none() {
+        let Some(consumer_group) = consumer_group else {
             event!(target: PRINT_TARGET, Level::INFO, "Consumer group with ID: {} was not found", self.group_id);
             return Ok(());
-        }
+        };
 
-        let consumer_group = consumer_group.unwrap();
         let mut table = Table::new();
 
-        table.set_header(vec!["Property", "Value"]);
-        table.add_row(vec![
-            "Consumer group id",
-            format!("{}", consumer_group.id).as_str(),
-        ]);
-        table.add_row(vec!["Consumer group name", consumer_group.name.as_str()]);
-        table.add_row(vec![
-            "Partitions count",
-            format!("{}", consumer_group.partitions_count).as_str(),
-        ]);
-        table.add_row(vec![
-            "Members count",
-            format!("{}", consumer_group.members_count).as_str(),
-        ]);
+        let _: &mut Table = table
+            .set_header(vec!["Property", "Value"])
+            .add_row(vec![
+                "Consumer group id",
+                format!("{}", consumer_group.id).as_str(),
+            ])
+            .add_row(vec!["Consumer group name", consumer_group.name.as_str()])
+            .add_row(vec![
+                "Partitions count",
+                format!("{}", consumer_group.partitions_count).as_str(),
+            ])
+            .add_row(vec![
+                "Members count",
+                format!("{}", consumer_group.members_count).as_str(),
+            ]);
 
         if consumer_group.members_count > 0 {
             let mut members_table = Table::new();
-            members_table.load_style(ASCII_NO_BORDERS);
-            members_table.set_header(vec!["Member id", "Partitions count", "Partitions"]);
+            let _: &mut Table = members_table.load_style(ASCII_NO_BORDERS).set_header(vec![
+                "Member id",
+                "Partitions count",
+                "Partitions",
+            ]);
             for member in consumer_group.members {
-                members_table.add_row(vec![
+                let _: &mut Table = members_table.add_row(vec![
                     format!("{}", member.id).as_str(),
                     format!("{}", member.partitions_count).as_str(),
                     member
@@ -99,7 +114,7 @@ impl CliCommand for GetConsumerGroupCmd {
                         .as_str(),
                 ]);
             }
-            table.add_row(vec!["Members", members_table.to_string().as_str()]);
+            let _: &mut Table = table.add_row(vec!["Members", members_table.to_string().as_str()]);
         }
 
         event!(target: PRINT_TARGET, Level::INFO,"{table}");

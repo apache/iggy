@@ -474,6 +474,7 @@ pub(crate) fn authorize(
         | Operation::UpdateResource
         | Operation::ManageCluster
         | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
         | Operation::DeleteSegments
         | Operation::CreatePersonalAccessToken
         | Operation::DeletePersonalAccessToken
@@ -723,6 +724,7 @@ mod tests {
     use crate::stm::snapshot::{
         FillSnapshot, MetadataSnapshot, RestoreSnapshot, RestoreSnapshotInPlace,
     };
+    use crate::stm::user::{CreatePersonalAccessTokenRequest, PAT_TOKEN_HASH_BYTES};
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::primitives::permissions::{
         WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
@@ -733,6 +735,7 @@ mod tests {
     use iggy_binary_protocol::{Command, WireEncode, WireName, WireOptions};
     use iggy_common::{StreamPermissions, UserStatus};
     use server_common::iobuf::Owned;
+    use server_common::sharding::IggyNamespace;
     use std::collections::BTreeMap;
 
     const HEADER_SIZE: usize = size_of::<PrepareHeader>();
@@ -1598,6 +1601,187 @@ mod tests {
             reply.code,
             u32::from(UpdatePermissionsResult::CannotChangePermissions),
             "the refusal of apply must win over the dangling-grant refusal"
+        );
+    }
+
+    #[test]
+    fn given_a_topic_when_asking_to_create_its_partitions_should_admit_only_root_or_a_granted_user()
+    {
+        const BOB: u32 = 2;
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        commit_as_root(
+            &mux,
+            2,
+            Operation::CreateTopicWithAssignments,
+            &create_topic_body(0, "t0"),
+        );
+        commit_as_root(
+            &mux,
+            3,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        commit_as_root(
+            &mux,
+            4,
+            Operation::CreateUser,
+            &create_user_body("bob", no_grants(), vec![stream_manage_topics(0)]),
+        );
+
+        for (user_id, topic_id, admitted, reason) in [
+            (ROOT, 0, true, "root needs no grant"),
+            (ALICE, 0, false, "alice holds no grant"),
+            (BOB, 0, true, "bob manages the topics of the stream"),
+            (ROOT, 1, false, "the topic does not exist"),
+        ] {
+            let create = PartitionsCreate::Partitions {
+                topic_id: WireIdentifier::numeric(topic_id),
+            };
+            assert_eq!(
+                admits_partitions_create(
+                    mux.users(),
+                    mux.streams(),
+                    user_id,
+                    &WireIdentifier::numeric(0),
+                    &create,
+                ),
+                admitted,
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_token_when_replay_checks_its_session_should_hold_it_only_while_the_token_lives() {
+        const TOKEN_OP: u64 = 2;
+        let mux = mux();
+        commit_as_root(
+            &mux,
+            1,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        // The prepare timestamp is 0, so the token expires at 1,000 micros.
+        let token = CreatePersonalAccessTokenRequest {
+            user_id: ALICE,
+            name: WireName::new("ci").unwrap(),
+            expiry: 1_000,
+            token_hash: [b'a'; PAT_TOKEN_HASH_BYTES],
+        };
+        let reply = mux
+            .gated_update(make_prepare(
+                TOKEN_OP,
+                Operation::CreatePersonalAccessToken,
+                ALICE,
+                &token.to_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(reply.code, 0);
+
+        for (user_id, token_id, now, live) in [
+            (ALICE, TOKEN_OP, 999, true),
+            (ALICE, TOKEN_OP, 1_000, false),
+            (ROOT, TOKEN_OP, 999, false),
+            (ALICE, TOKEN_OP + 1, 999, false),
+        ] {
+            assert_eq!(
+                mux.holds_live_token(user_id, token_id, IggyTimestamp::from(now)),
+                live,
+                "user {user_id}, token {token_id} at {now}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_group_member_when_replay_refreshes_its_session_should_fence_the_member_with_it() {
+        const CLIENT: u128 = 7;
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        commit_as_root(
+            &mux,
+            2,
+            Operation::CreateTopicWithAssignments,
+            &create_topic_body(0, "t0"),
+        );
+        commit_as_root(
+            &mux,
+            3,
+            Operation::CreateConsumerGroup,
+            &CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("g0").unwrap(),
+            }
+            .to_bytes(),
+        );
+        commit_as_root(
+            &mux,
+            4,
+            Operation::JoinConsumerGroup,
+            &JoinConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                group_id: WireIdentifier::numeric(0),
+                client_id: CLIENT,
+                session: 1,
+            }
+            .to_bytes(),
+        );
+        let sessions = || {
+            mux.streams().read(|inner| {
+                inner.items[0].topics[0].consumer_groups[&0]
+                    .members
+                    .iter()
+                    .map(|(_, member)| member.session)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(sessions(), [Some(1)]);
+
+        let header = PrepareHeader {
+            client: CLIENT,
+            op: 5,
+            timestamp: 5,
+            ..Default::default()
+        };
+        mux.refresh_session(&header, 2, None);
+        assert_eq!(sessions(), [Some(2)]);
+    }
+
+    #[test]
+    fn given_a_finalized_session_when_replay_records_its_debt_should_owe_it_on_the_partition() {
+        const DEBT_OP: u64 = 9;
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        commit_as_root(
+            &mux,
+            2,
+            Operation::CreateTopicWithAssignments,
+            &create_topic_body(0, "t0"),
+        );
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let created_revision = mux
+            .streams()
+            .with_committed_partition(namespace, |partition| partition.created_revision)
+            .unwrap();
+        assert_eq!(
+            mux.streams()
+                .retirement_debt_for(namespace, created_revision),
+            Some(0)
+        );
+
+        mux.record_retirement_debt(
+            &[RetirementDebt {
+                namespace: namespace.inner(),
+                created_revision,
+            }],
+            DEBT_OP,
+        );
+        assert_eq!(
+            mux.streams()
+                .retirement_debt_for(namespace, created_revision),
+            Some(DEBT_OP)
         );
     }
 }

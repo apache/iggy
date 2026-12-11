@@ -40,18 +40,19 @@ const ANSWER_KEYS: [&str; 3] = ["result", "error", "timeout"];
 /// The keys of an answer of `expect_frames`.
 const FRAME_ANSWER_KEYS: [&str; 3] = ["client", "index", "frame"];
 
+/// The entries of a skip list, such as `conformance/skips.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkipList {
     #[serde(default)]
-    pub skip: Vec<AllowedSkip>,
+    pub(crate) skip: Vec<AllowedSkip>,
     #[serde(default)]
-    pub divergence: Vec<Divergence>,
+    pub(crate) divergence: Vec<Divergence>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Divergence {
+pub(crate) struct Divergence {
     pub sdk: String,
     /// The test id, `<file>#<description>`.
     pub test: String,
@@ -67,7 +68,7 @@ pub struct Divergence {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AllowedSkip {
+pub(crate) struct AllowedSkip {
     pub sdk: String,
     /// The test id, `<file>#<description>`.
     pub test: String,
@@ -84,22 +85,34 @@ pub struct AllowedSkip {
 /// A skip list that cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum SkipListError {
+    /// The file cannot be read.
     #[error("cannot read {path}: {source}")]
     Read {
+        /// The path of the skip list.
         path: PathBuf,
+        /// The read error.
         source: std::io::Error,
     },
+    /// The file is not TOML of the skip list form.
     #[error("{path}: {source}")]
     Parse {
+        /// The path of the skip list.
         path: PathBuf,
+        /// The decode error.
         source: toml::de::Error,
     },
+    /// An entry breaks a rule of the list.
     #[error("{path}: the {kind} of {test} for {sdk}: {error}")]
     Entry {
+        /// The path of the skip list.
         path: PathBuf,
+        /// `skip` or `divergence`.
         kind: &'static str,
+        /// The test id of the entry.
         test: String,
+        /// The SDK of the entry.
         sdk: String,
+        /// The rule that the entry breaks.
         error: Box<EntryError>,
     },
 }
@@ -107,27 +120,46 @@ pub enum SkipListError {
 /// An entry that does not name one cause or one failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EntryError {
+    /// A skip names both or neither of `capability` and `operation`.
     #[error("a skip needs exactly one of capability and operation")]
     SkipCause,
+    /// A skip names a stage where no `unsupported` answer can come.
     #[error("an unsupported answer comes at an operation or at create_entities, not at {0}")]
     SkipStage(Stage),
+    /// A divergence names a stage where no test fails with an answer.
     #[error("a test fails at an operation, at expect_frames or at outcome, not at {0}")]
     DivergenceStage(Stage),
+    /// The answer of a divergence is not an object with the keys of its
+    /// stage.
     #[error("the answer at {stage} is an object with {keys}")]
-    AnswerShape { stage: Stage, keys: &'static str },
+    AnswerShape {
+        /// The stage of the divergence.
+        stage: Stage,
+        /// The keys that an answer at that stage can have.
+        keys: &'static str,
+    },
+    /// The answer of a divergence is too loose to name one failure, such as
+    /// an error without a code or an empty result. Holds the answer as compact
+    /// JSON.
     #[error("the answer {0} matches more answers than the failure that the entry names")]
     VagueAnswer(String),
+    /// The answer of a divergence uses `$$capture` or `$$ref`.
     #[error("an answer has no captures, so it takes neither $$capture nor $$ref")]
     AnswerName,
+    /// The answer of a divergence is not a valid expectation.
     #[error(transparent)]
     Expectation(#[from] ExpectationError),
+    /// The issue is not a link to an issue of apache/iggy.
     #[error("{0:?} is not a link to an issue of {ISSUES}")]
     Issue(String),
+    /// The reason is empty.
     #[error("the entry needs a reason")]
     Reason,
 }
 
 impl SkipList {
+    /// Reads the skip list at `path` and checks every entry.
+    ///
     /// # Errors
     ///
     /// Fails when the file cannot be read or parsed, or when an entry does
@@ -167,8 +199,9 @@ impl SkipList {
 
     /// The failed tests of `report` that a divergence names, with the place
     /// and the answer of the failure.
+    #[cfg(test)]
     #[must_use]
-    pub fn known_failures(&self, report: &RunReport) -> Vec<&Divergence> {
+    pub(crate) fn known_failures(&self, report: &RunReport) -> Vec<&Divergence> {
         report
             .tests
             .iter()
@@ -180,7 +213,7 @@ impl SkipList {
     /// The entry that names the failure or the skip of `test` for `sdk`, for
     /// the reports.
     #[must_use]
-    pub fn listing(&self, sdk: &str, test: &TestReport) -> Option<Listed> {
+    pub(crate) fn listing(&self, sdk: &str, test: &TestReport) -> Option<Listed> {
         match test.verdict {
             Verdict::Failed(_) => self.divergence_of(sdk, test).map(|divergence| Listed {
                 issue: divergence.issue.clone(),
@@ -274,7 +307,7 @@ impl SkipList {
                         test.id
                     ));
                 }
-                _ => {}
+                Verdict::Passed | Verdict::Failed(_) | Verdict::Errored(_) => {}
             }
         }
         if !filtered {
@@ -321,8 +354,8 @@ impl AllowedSkip {
     fn validate(&self) -> Result<(), EntryError> {
         validate_issue(&self.issue, &self.reason)?;
         match (&self.capability, self.operation) {
-            (Some(_), None) => Ok(()),
-            (None, Some(Stage::Operation(_) | Stage::Phase(Phase::CreateEntities))) => Ok(()),
+            (Some(_), None)
+            | (None, Some(Stage::Operation(_) | Stage::Phase(Phase::CreateEntities))) => Ok(()),
             (None, Some(stage)) => Err(EntryError::SkipStage(stage)),
             _ => Err(EntryError::SkipCause),
         }
@@ -472,7 +505,7 @@ mod tests {
     fn entry_error(text: &str) -> EntryError {
         match parse(text).unwrap_err() {
             SkipListError::Entry { error, .. } => *error,
-            other => panic!("{other}"),
+            other @ (SkipListError::Read { .. } | SkipListError::Parse { .. }) => panic!("{other}"),
         }
     }
 
@@ -496,7 +529,7 @@ mod tests {
             json!({"error": {"code": 57, "operation_id": 9}}),
         );
         assert_eq!(list.known_failures(&failed).len(), 1);
-        assert!(list.violations(&failed, false).is_empty());
+        assert_eq!(list.violations(&failed, false), Vec::<String>::new());
         let listed = list.listing("swift", &failed.tests[0]).unwrap();
         assert_eq!(listed.issue, "https://github.com/apache/iggy/issues/1");
     }
@@ -538,6 +571,25 @@ mod tests {
             json!({"client": "client0", "index": 2, "frame": null}),
         );
         assert!(list.known_failures(&short).is_empty());
+    }
+
+    #[test]
+    fn given_a_divergence_of_one_frame_when_another_frame_fails_should_report_it() {
+        let list = list(&divergence(
+            "\"expect_frames\"",
+            "{index = 0, frame = {connection = 2, outcome = \"closed_after\"}}",
+        ));
+        let frame = |index: usize, outcome: &str| {
+            failed_at(
+                Stage::Phase(Phase::ExpectFrames),
+                json!({"client": "client0", "index": index, "frame": {"connection": 2, "outcome": outcome}}),
+            )
+        };
+        assert_eq!(list.known_failures(&frame(0, "closed_after")).len(), 1);
+        for other in [frame(2, "closed_after"), frame(0, "forwarded")] {
+            assert!(list.known_failures(&other).is_empty());
+            assert_eq!(list.violations(&other, false).len(), 1);
+        }
     }
 
     #[test]
@@ -591,21 +643,24 @@ mod tests {
             Stage::Phase(Phase::Requirements),
             SkipCause::Capability(vec!["reader".to_owned()]),
         );
-        assert!(capability.violations(&lacks_reader, false).is_empty());
+        assert_eq!(
+            capability.violations(&lacks_reader, false),
+            Vec::<String>::new()
+        );
         let unsupported = skipped(Stage::Operation(1), SkipCause::Unsupported);
         assert_eq!(capability.violations(&unsupported, false).len(), 1);
 
         let operation = list(&skip("operation = 3"));
         assert_eq!(operation.violations(&unsupported, false).len(), 1);
         let at_three = skipped(Stage::Operation(3), SkipCause::Unsupported);
-        assert!(operation.violations(&at_three, false).is_empty());
+        assert_eq!(operation.violations(&at_three, false), Vec::<String>::new());
     }
 
     #[test]
     fn given_an_unsupported_client_when_a_skip_names_create_entities_should_allow_it() {
         let list = list(&skip("operation = \"create_entities\""));
         let at_create = skipped(Stage::Phase(Phase::CreateEntities), SkipCause::Unsupported);
-        assert!(list.violations(&at_create, false).is_empty());
+        assert_eq!(list.violations(&at_create, false), Vec::<String>::new());
         assert!(list.listing("swift", &at_create.tests[0]).is_some());
         assert!(matches!(
             entry_error(&skip("operation = \"outcome\"")),
@@ -616,7 +671,10 @@ mod tests {
     #[test]
     fn given_a_skip_for_a_missing_topology_when_checking_should_need_no_entry() {
         let topology = skipped(Stage::Phase(Phase::Requirements), SkipCause::Topology);
-        assert!(SkipList::default().violations(&topology, false).is_empty());
+        assert_eq!(
+            SkipList::default().violations(&topology, false),
+            Vec::<String>::new()
+        );
         let unlisted = skipped(Stage::Operation(0), SkipCause::Unsupported);
         assert_eq!(SkipList::default().violations(&unlisted, false).len(), 1);
     }

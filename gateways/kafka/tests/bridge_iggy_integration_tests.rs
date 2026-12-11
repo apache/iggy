@@ -40,9 +40,9 @@ use tokio::time::Instant;
 
 use iggy_gateway_kafka::auth::{IggyAuthenticator, SaslAuthenticator};
 use iggy_gateway_kafka::bridge::{
-    BridgeError, DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridge, IggyBridgeConfig,
-    IggyTls, KnownNodes, OffsetCalls, PartitionBatch, ProduceSessionLimits, Producer, Reach,
-    TopicCreationOutcome, TopicDefaults, TopicMapping, TopicOverride,
+    BridgeError, DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridge,
+    IggyBridgeConfig, IggyTls, KnownNodes, OffsetCalls, PartitionBatch, ProduceSessionLimits,
+    Producer, Reach, SignIns, TopicCreationOutcome, TopicDefaults, TopicMapping, TopicOverride,
 };
 use iggy_gateway_kafka::protocol::api::ERROR_REQUEST_TIMED_OUT;
 use iggy_gateway_kafka::protocol::sasl::PlainCredentials;
@@ -626,10 +626,12 @@ async fn connect_to_unreachable_iggy_returns_err_not_panic() {
             .expect("valid mapping for this test's fixture data"),
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
+        record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     };
 
@@ -655,10 +657,12 @@ async fn connect_to_a_black_hole_address_times_out_instead_of_hanging() {
             .expect("valid mapping for this test's fixture data"),
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
+        record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),
+        sign_ins: SignIns::default(),
         topic_defaults: TopicDefaults::default(),
     };
 

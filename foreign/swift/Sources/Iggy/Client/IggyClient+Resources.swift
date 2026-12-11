@@ -70,7 +70,6 @@ extension IggyClient {
     public func deleteStream(_ streamID: Identifier) async throws {
         let lineage = try await requireAuthenticated()
         _ = try await send(.deleteStream, Requests.identifierOnly(streamID), lineage: lineage)
-        core.groupState.invalidateTopicDiscovery()
     }
 }
 
@@ -152,7 +151,6 @@ extension IggyClient {
     public func deleteTopic(streamID: Identifier, topicID: Identifier) async throws {
         let lineage = try await requireAuthenticated()
         _ = try await send(.deleteTopic, Requests.streamAndTopic(streamID, topicID), lineage: lineage)
-        core.groupState.invalidateTopicDiscovery()
     }
 }
 
@@ -163,14 +161,12 @@ extension IggyClient {
     public func createPartitions(streamID: Identifier, topicID: Identifier, count: UInt32) async throws {
         let lineage = try await requireAuthenticated()
         _ = try await send(.createPartitions, Requests.partitions(streamID: streamID, topicID: topicID, partitionsCount: count), lineage: lineage)
-        core.groupState.invalidateTopicDiscovery()
     }
 
     /// Removes the last `count` partitions of a topic.
     public func deletePartitions(streamID: Identifier, topicID: Identifier, count: UInt32) async throws {
         let lineage = try await requireAuthenticated()
         _ = try await send(.deletePartitions, Requests.partitions(streamID: streamID, topicID: topicID, partitionsCount: count), lineage: lineage)
-        core.groupState.invalidateTopicDiscovery()
     }
 
     /// One page of the partitions of a topic. A query that breaks a page rule

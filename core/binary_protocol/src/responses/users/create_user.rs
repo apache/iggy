@@ -15,4 +15,5 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `CreateUser` response is empty.
 pub type CreateUserResponse = super::EmptyResponse;

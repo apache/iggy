@@ -68,8 +68,8 @@ use crate::stats::Stats as PyStats;
 use crate::stream::{Stream, StreamDetails};
 use crate::topic::{IggyExpiry, MaxTopicSize, Topic, TopicDetails};
 use crate::user::{
-    IdentityInfo as PyIdentityInfo, UserInfo as PyUserInfo, UserInfoDetails as PyUserInfoDetails,
-    UserStatus as PyUserStatus,
+    IdentityInfo as PyIdentityInfo, PersonalAccessTokenInfo as PyPersonalAccessTokenInfo,
+    UserInfo as PyUserInfo, UserInfoDetails as PyUserInfoDetails, UserStatus as PyUserStatus,
 };
 use tokio::sync::{Mutex, watch};
 
@@ -686,6 +686,62 @@ impl IggyClient {
                 .await
                 .map_err(to_runtime_error)?;
             Ok(PyIdentityInfo::from(identity))
+        })
+    }
+
+    /// Get the personal access tokens of the signed-in user.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `list[PersonalAccessTokenInfo]`.
+    ///
+    /// Raises:
+    ///     RuntimeError: If the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[list[PersonalAccessTokenInfo]]", imports=("collections.abc")))]
+    fn get_personal_access_tokens<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+
+        future_into_py(py, async move {
+            let tokens = inner
+                .get_personal_access_tokens()
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(tokens
+                .into_iter()
+                .map(|token| PyPersonalAccessTokenInfo {
+                    name: token.name,
+                    expiry: token.expiry_at.map(|expiry| expiry.as_micros()),
+                })
+                .collect::<Vec<_>>())
+        })
+    }
+
+    /// Delete a personal access token of the signed-in user by name.
+    ///
+    /// Deleting the token this client signed in with ends its own session, and auto-login
+    /// with that token cannot sign in again.
+    ///
+    /// Args:
+    ///     name: Token name as `str`.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `None` when the token is deleted.
+    ///
+    /// Raises:
+    ///     RuntimeError: If no token has this name or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    fn delete_personal_access_token<'a>(
+        &self,
+        py: Python<'a>,
+        name: String,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+
+        future_into_py(py, async move {
+            inner
+                .delete_personal_access_token(&name)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(())
         })
     }
 
@@ -2532,7 +2588,8 @@ impl IggyClient {
     }
 
     /// Creates a new consumer group consumer, which joins the group before it returns.
-    /// The member reads the partitions the server assigns to it.
+    /// The member reads the partitions the server assigns to it. `stream` and `topic` are an
+    /// `int` id or a `str` name. A `str` of digits only is a name too, unlike in `reader()`.
     ///
     /// `polling_strategy` is where a partition without a stored offset starts,
     /// `PollingStrategy.Next()` by default. `poll_options` sets each request, and defaults to
@@ -2549,7 +2606,8 @@ impl IggyClient {
     /// `offset_drain_timeout` controls how long shutdown waits for pending automatic offset
     /// stores before closing the reader. It defaults to five seconds; zero skips that wait.
     /// Call `shutdown()` before dropping the consumer.
-    /// Returns the consumer or raises `IggyError` on failure. Raises `ValueError` if
+    /// Returns the consumer or raises `IggyError` on failure, with `InvalidIdentifier` (6) for a
+    /// name that is empty or longer than 255 bytes. Raises `ValueError` if
     /// `polling_retry_interval` or `init_retry_interval` is negative or zero, or if
     /// `offset_drain_timeout` is negative.
     ///
@@ -2577,8 +2635,8 @@ impl IggyClient {
         &self,
         py: Python<'a>,
         name: &str,
-        stream: &str,
-        topic: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
         #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
             &PollingStrategy,
         >,
@@ -2599,10 +2657,16 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
+        // then set them as the caller gives them: an id stays an id.
         let mut builder = self
             .inner
-            .consumer_group(name, stream, topic)
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor();
         builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -2630,9 +2694,9 @@ impl IggyClient {
     /// stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
     /// stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
     ///
-    /// The other arguments are those of `consumer_group()`. Call `shutdown()` before dropping
-    /// the consumer. Raises `IggyError` with `InvalidCommand` (3) without partitions, and the
-    /// errors of `poll_options`.
+    /// The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
+    /// Call `shutdown()` before dropping the consumer. Raises `IggyError` with
+    /// `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         name,
@@ -2654,8 +2718,8 @@ impl IggyClient {
         &self,
         py: Python<'a>,
         name: &str,
-        stream: &str,
-        topic: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
         partitions: Vec<u32>,
         #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
             &PollingStrategy,
@@ -2674,10 +2738,14 @@ impl IggyClient {
         init_retry_interval: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
         let builder = self
             .inner
-            .consumer(name, stream, topic)
+            .consumer(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor()
             .partitions(partitions);
         let settings = ConsumerSettings {

@@ -36,9 +36,10 @@ use super::COMPONENT;
 use super::tiered_storage::{GcsConfig, S3UrlStyle, TieredStorageBackend};
 use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyDuration, Validatable};
+use iggy_common::{IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
 
@@ -55,6 +56,8 @@ pub const MAX_ORIGIN_LEN: usize = 32;
 /// The bounds of the settings that a geo topic can also set for itself.
 pub use iggy_common::{CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX, LONG_TERM_REWRITE_MAX_INTERVAL_MIN};
 
+/// The `[geo]` section: the origin of this cluster and the stores of its
+/// peers, for topics copied between datacenters.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
@@ -200,10 +203,31 @@ pub struct GeoPeerConfig {
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub secret_access_key: String,
+    /// An IAM role, usually of the peer's AWS account, that the node assumes
+    /// with the credentials above to read an `s3` peer. Empty reads with
+    /// those credentials directly.
+    #[serde(default)]
+    pub role_arn: String,
+    /// The `ExternalId` that the trust policy of `role_arn` asks for, if
+    /// any. Not a secret, but kept out of the printed configuration.
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub external_id: String,
     /// The peer's bucket and the access tokens that read it, for the `gcs`
     /// backend. Read-only access to the bucket is enough.
     #[serde(default)]
     pub gcs: GcsConfig,
+    /// Whether this cluster copies each long-term segment that the peer
+    /// publishes into its own store, and serves the peer's shadow topics from
+    /// that copy, so they keep serving the published history while the
+    /// peer's region is down.
+    #[serde(default)]
+    pub keep_copy: bool,
+    /// The topics of the peer that the copy holds, as `"<stream>/<topic>"`
+    /// or `"<stream>/*"` with the names the peer gives them. Empty, the
+    /// default, holds every topic. Needs `keep_copy`.
+    #[serde(default)]
+    pub keep_copy_topics: Vec<String>,
 }
 
 impl Default for GeoPeerConfig {
@@ -219,7 +243,11 @@ impl Default for GeoPeerConfig {
             url_style: S3UrlStyle::default(),
             access_key_id: String::new(),
             secret_access_key: String::new(),
+            role_arn: String::new(),
+            external_id: String::new(),
             gcs: GcsConfig::default(),
+            keep_copy: false,
+            keep_copy_topics: Vec::new(),
         }
     }
 }
@@ -272,7 +300,8 @@ impl Display for GeoPeerConfig {
         write!(
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
-             region: {}, url_style: {}, credentials: {}, gcs: {} }}",
+             region: {}, url_style: {}, credentials: {}, role_arn: {}, external_id: {}, \
+             gcs: {}, keep_copy: {}, keep_copy_topics: {:?} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -282,7 +311,15 @@ impl Display for GeoPeerConfig {
             self.region,
             self.url_style,
             self.credentials(),
+            self.role_arn,
+            if self.external_id.is_empty() {
+                "none"
+            } else {
+                "[redacted]"
+            },
             self.gcs,
+            self.keep_copy,
+            self.keep_copy_topics,
         )
     }
 }
@@ -372,6 +409,14 @@ impl Validatable<ConfigurationError> for GeoConfig {
 }
 
 impl GeoPeerConfig {
+    /// The topics of this peer that this cluster keeps a copy of, `None`
+    /// without `keep_copy`.
+    #[must_use]
+    pub fn copied_topics(&self) -> Option<CopiedTopics> {
+        self.keep_copy
+            .then(|| CopiedTopics::new(&self.keep_copy_topics))
+    }
+
     /// What the printed configuration shows for the credentials.
     fn credentials(&self) -> &'static str {
         if !self.access_key_id.is_empty() || !self.secret_access_key.is_empty() {
@@ -385,7 +430,7 @@ impl GeoPeerConfig {
 
     /// The static key that is missing while the other one is set, and that
     /// other one.
-    fn half_of_the_keys(&self) -> Option<(&'static str, &'static str)> {
+    const fn half_of_the_keys(&self) -> Option<(&'static str, &'static str)> {
         match (
             self.access_key_id.is_empty(),
             self.secret_access_key.is_empty(),
@@ -400,6 +445,17 @@ impl GeoPeerConfig {
     fn fault(&self) -> Option<String> {
         if let Err(reason) = check_origin(&self.origin) {
             return Some(format!("origin {:?} {reason}", self.origin));
+        }
+        if let Some(fault) = self.role_fault() {
+            return Some(fault);
+        }
+        if !self.keep_copy_topics.is_empty() && !self.keep_copy {
+            return Some("keep_copy_topics needs keep_copy = true".to_owned());
+        }
+        for (index, entry) in self.keep_copy_topics.iter().enumerate() {
+            if let Err(reason) = check_keep_copy_topic(entry) {
+                return Some(format!("keep_copy_topics[{index}] {entry:?} {reason}"));
+            }
         }
         let missing = match self.backend {
             TieredStorageBackend::None | TieredStorageBackend::MockS3 => {
@@ -436,6 +492,34 @@ impl GeoPeerConfig {
         ))
     }
 
+    /// Why `role_arn` or `external_id` cannot be used, or `None`.
+    fn role_fault(&self) -> Option<String> {
+        if self.role_arn.is_empty() {
+            return (!self.external_id.is_empty())
+                .then(|| "external_id must be set only with role_arn".to_owned());
+        }
+        if self.backend != TieredStorageBackend::S3 {
+            return Some(format!(
+                "role_arn is only for the s3 backend, not for {}",
+                self.backend
+            ));
+        }
+        if !is_role_arn(&self.role_arn) {
+            return Some(format!(
+                "role_arn {:?} is not an IAM role ARN such as \
+                 arn:aws:iam::123456789012:role/iggy-geo-reader",
+                self.role_arn
+            ));
+        }
+        if !self.external_id.is_empty() && !is_external_id(&self.external_id) {
+            return Some(
+                "external_id must be 2 to 1224 letters, digits or characters of +=,.@:/-"
+                    .to_owned(),
+            );
+        }
+        None
+    }
+
     /// What tells two peer roots apart: the backend, where its objects are,
     /// and the prefix. An empty `s3` endpoint is AWS in the region.
     fn root(&self) -> (TieredStorageBackend, String, &str) {
@@ -457,13 +541,12 @@ impl GeoPeerConfig {
     }
 }
 
-/// Whether `origin` is a valid origin name: 1 to [`MAX_ORIGIN_LEN`] bytes of
-/// lowercase ASCII letters, digits and `-`, starting with a letter and not
-/// ending with `-`. It holds no `_`, so `__shadow_{origin}_{stream}` splits
-/// back at the first `_` after the marker.
-/// Why `origin` cannot name a cluster among the datacenters: a lowercase
-/// letter, then lowercase letters, digits and '-', at most
-/// [`MAX_ORIGIN_LEN`] bytes, not ending with '-'.
+/// Check that `origin` can name a cluster among the datacenters.
+///
+/// A valid origin name is 1 to [`MAX_ORIGIN_LEN`] bytes of lowercase ASCII
+/// letters, digits and `-`, starting with a letter and not ending with `-`.
+/// It holds no `_`, so `__shadow_{origin}_{stream}` splits back at the first
+/// `_` after the marker.
 ///
 /// # Errors
 /// The reason, as a phrase that follows the name.
@@ -486,6 +569,157 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// Whether `arn` has the shape `arn:<partition>:iam::<12 digits>:role/<path
+/// and name>`. IAM allows any printable ASCII but space in a path and only
+/// `[A-Za-z0-9+=,.@_-]` in the role name, so each part has its own rule. STS
+/// checks the rest.
+fn is_role_arn(arn: &str) -> bool {
+    let mut parts = arn.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let role_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || b"+=,.@_-".contains(&byte);
+    let path_byte = |byte: u8| byte.is_ascii_graphic();
+    !partition.is_empty()
+        && partition
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+        && account.len() == 12
+        && account.bytes().all(|byte| byte.is_ascii_digit())
+        && resource.strip_prefix("role/").is_some_and(|path_and_name| {
+            let (path, name) = path_and_name
+                .rsplit_once('/')
+                .unwrap_or(("", path_and_name));
+            (1..=MAX_ROLE_NAME_LEN).contains(&name.len())
+                && name.bytes().all(role_name_byte)
+                && path.len() + 2 <= MAX_ROLE_PATH_LEN
+                && !path_and_name.starts_with('/')
+                && !path_and_name.contains("//")
+                && path.bytes().all(path_byte)
+        })
+}
+
+/// The longest IAM role name.
+const MAX_ROLE_NAME_LEN: usize = 64;
+/// The longest IAM path, its leading and trailing `/` included.
+const MAX_ROLE_PATH_LEN: usize = 512;
+
+/// Whether `external_id` is an `ExternalId` that STS takes.
+fn is_external_id(external_id: &str) -> bool {
+    (2..=1224).contains(&external_id.len())
+        && external_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+=,.@:/_-".contains(&byte))
+}
+
+/// Why `entry` of `keep_copy_topics` names no topic.
+///
+/// It must be `"<stream>/*"` with a stream name, or `"<stream>/<topic>"` with
+/// a `/` between a stream name and a topic name, and `*` only as the whole
+/// topic part of the first. Each name holds at most [`MAX_NAME_LENGTH`]
+/// bytes, as no stream or topic holds a longer one.
+///
+/// # Errors
+/// The reason, as a phrase that follows the entry.
+pub fn check_keep_copy_topic(entry: &str) -> Result<(), &'static str> {
+    // The reasons below spell out the limit.
+    const _: () = assert!(MAX_NAME_LENGTH == 255);
+    let fits = |name: &str| name.len() <= MAX_NAME_LENGTH;
+    if let Some(stream) = entry.strip_suffix("/*") {
+        return if stream.is_empty() {
+            Err("names no stream")
+        } else if stream.contains('*') {
+            Err("holds a '*' other than a whole topic part")
+        } else if !fits(stream) {
+            Err("names a stream longer than 255 bytes")
+        } else {
+            Ok(())
+        };
+    }
+    if entry.contains('*') {
+        Err("holds a '*' other than a whole topic part")
+    } else if exact_splits(entry).next().is_none() {
+        Err("must be \"<stream>/<topic>\" or \"<stream>/*\" with names on both sides")
+    } else if !exact_splits(entry).any(|(stream, topic)| fits(stream) && fits(topic)) {
+        Err("splits into no stream and topic names of at most 255 bytes each")
+    } else {
+        Ok(())
+    }
+}
+
+/// The topics of a peer that a copy holds, indexed once from
+/// `keep_copy_topics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopiedTopics {
+    /// Empty `keep_copy_topics`: every topic.
+    every: bool,
+    /// The streams of the `"<stream>/*"` entries.
+    streams: HashSet<String>,
+    /// The `"<stream>/<topic>"` entries, each once. A name may hold '/', so
+    /// a topic matches by its stream and topic names joined by one '/'.
+    exact: HashSet<String>,
+}
+
+impl CopiedTopics {
+    /// Index the `keep_copy_topics` entries of a peer. No entries means every
+    /// topic.
+    #[must_use]
+    pub fn new(entries: &[String]) -> Self {
+        let mut topics = Self {
+            every: entries.is_empty(),
+            ..Self::default()
+        };
+        for entry in entries {
+            if let Some(stream) = entry.strip_suffix("/*") {
+                let _: bool = topics.streams.insert(stream.to_owned());
+                continue;
+            }
+            let _: bool = topics.exact.insert(entry.clone());
+        }
+        topics
+    }
+
+    /// Whether the copy holds every topic, whatever its names.
+    #[must_use]
+    pub const fn holds_every(&self) -> bool {
+        self.every
+    }
+
+    /// Whether the copy holds the topic `topic` of the stream `stream`, by
+    /// the names the peer gives them.
+    #[must_use]
+    pub fn holds(&self, stream: &str, topic: &str) -> bool {
+        self.every || self.streams.contains(stream) || self.holds_exactly(stream, topic)
+    }
+
+    fn holds_exactly(&self, stream: &str, topic: &str) -> bool {
+        if self.exact.is_empty() || stream.is_empty() || topic.is_empty() {
+            return false;
+        }
+        let mut joined = String::with_capacity(stream.len() + 1 + topic.len());
+        joined.push_str(stream);
+        joined.push('/');
+        joined.push_str(topic);
+        self.exact.contains(&joined)
+    }
+}
+
+/// Each way to read `entry` as `"<stream>/<topic>"` with both names
+/// non-empty.
+fn exact_splits(entry: &str) -> impl Iterator<Item = (&str, &str)> {
+    entry
+        .match_indices('/')
+        .map(|(at, _)| (&entry[..at], &entry[at + 1..]))
+        .filter(|(stream, topic)| !stream.is_empty() && !topic.is_empty())
 }
 
 /// 32 lowercase hex digits, as the store identity object writes a
@@ -550,7 +784,14 @@ fn default_positions_resume_timeout() -> IggyDuration {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
+    use figment::Figment;
+    use figment::providers::{Format, Toml};
+
     use super::*;
 
     fn s3_peer(origin: &str) -> GeoPeerConfig {
@@ -1077,5 +1318,359 @@ mod tests {
         assert!(peers[1].contains("credentials: [redacted]"), "{}", peers[1]);
         assert!(peers[2].contains("credentials: none"), "{}", peers[2]);
         assert!(peers[3].contains("credentials: none"), "{}", peers[3]);
+    }
+
+    const ROLE_ARN: &str = "arn:aws:iam::210987654321:role/iggy-geo-reader";
+
+    fn role_peer(origin: &str) -> GeoPeerConfig {
+        GeoPeerConfig {
+            role_arn: ROLE_ARN.to_owned(),
+            external_id: "dc-a-reads-dc-b".to_owned(),
+            ..keyless_s3_peer(origin)
+        }
+    }
+
+    #[test]
+    fn given_a_role_arn_in_toml_when_loading_should_take_it_for_an_s3_peer() {
+        let load = |text: &str| -> GeoConfig {
+            Figment::new().merge(Toml::string(text)).extract().unwrap()
+        };
+        let config = load(&format!(
+            "origin = \"dc-a\"\n[[peers]]\norigin = \"dc-b\"\nbackend = \"s3\"\n\
+             bucket = \"iggy-dc-b\"\nregion = \"us-east-1\"\nrole_arn = \"{ROLE_ARN}\"\n\
+             external_id = \"dc-a-reads-dc-b\"\n"
+        ));
+        let without = load(
+            "origin = \"dc-a\"\n[[peers]]\norigin = \"dc-b\"\nbackend = \"s3\"\n\
+             bucket = \"iggy-dc-b\"\nregion = \"us-east-1\"\n",
+        );
+
+        assert_eq!(config.peers[0].role_arn, ROLE_ARN);
+        assert_eq!(config.peers[0].external_id, "dc-a-reads-dc-b");
+        assert!(config.validate().is_ok(), "{config}");
+        assert_eq!(without.peers[0].role_arn, "");
+        assert_eq!(without.peers[0].external_id, "");
+        assert!(without.validate().is_ok());
+    }
+
+    #[test]
+    fn given_a_role_arn_on_a_peer_other_than_s3_when_validating_should_refuse() {
+        for peer in [fs_peer("dc-b"), gcs_peer("dc-b")] {
+            let backend = peer.backend;
+            let peer = GeoPeerConfig {
+                role_arn: ROLE_ARN.to_owned(),
+                ..peer
+            };
+
+            let fault = peer.fault().unwrap_or_default();
+            assert!(
+                fault.starts_with("role_arn is only for the s3 backend"),
+                "{backend}: {fault}"
+            );
+            assert!(with_peers(vec![peer]).validate().is_err(), "{backend}");
+        }
+    }
+
+    #[test]
+    fn given_role_arns_when_validating_should_take_only_iam_roles() {
+        let peer = |role_arn: &str| GeoPeerConfig {
+            role_arn: role_arn.to_owned(),
+            ..role_peer("dc-b")
+        };
+
+        for accepted in [
+            ROLE_ARN,
+            "arn:aws-cn:iam::123456789012:role/reader",
+            "arn:aws-us-gov:iam::123456789012:role/team/geo/reader+1=,.@_-",
+            "arn:aws:iam::123456789012:role/team!blue/reader",
+            "arn:aws:iam::123456789012:role/a~b#c$/d%e&f*(x)[y]{z}<>?;:'\"|^`/reader",
+        ] {
+            assert_eq!(peer(accepted).fault(), None, "{accepted}");
+            assert!(with_peers(vec![peer(accepted)]).validate().is_ok());
+        }
+        for refused in [
+            "iggy-geo-reader",
+            "arn:aws:iam::12345678901:role/reader",
+            "arn:aws:iam::1234567890123:role/reader",
+            "arn:aws:iam::12345678901a:role/reader",
+            "arn:aws:iam:us-east-1:123456789012:role/reader",
+            "arn:aws:s3:::iggy-dc-b",
+            "arn:aws:iam::123456789012:user/reader",
+            "arn:aws:iam::123456789012:role/",
+            "arn:aws:iam::123456789012:role/team/",
+            "arn:aws:iam::123456789012:role/read er",
+            "arn::iam::123456789012:role/reader",
+            "arn:AWS:iam::123456789012:role/reader",
+            "arn:aws:iam::123456789012:role/team/read!er",
+            "arn:aws:iam::123456789012:role/team blue/reader",
+            "arn:aws:iam::123456789012:role//reader",
+            "arn:aws:iam::123456789012:role/team//reader",
+            "arn:aws:iam::123456789012:role/team/\u{e9}/reader",
+        ] {
+            let fault = peer(refused).fault().unwrap_or_default();
+            assert!(
+                fault.contains("is not an IAM role ARN"),
+                "{refused}: {fault}"
+            );
+            assert!(with_peers(vec![peer(refused)]).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn given_role_arns_at_the_iam_limits_when_validating_should_take_only_those_within() {
+        let role_arn = |path: &str, name: &str| {
+            let separator = if path.is_empty() { "" } else { "/" };
+            format!("arn:aws:iam::123456789012:role/{path}{separator}{name}")
+        };
+        let peer = |role_arn: String| GeoPeerConfig {
+            role_arn,
+            ..role_peer("dc-b")
+        };
+
+        let longest_name = "n".repeat(MAX_ROLE_NAME_LEN);
+        let longest_path = "p".repeat(MAX_ROLE_PATH_LEN - 2);
+        assert_eq!(peer(role_arn("", &longest_name)).fault(), None);
+        assert_eq!(peer(role_arn(&longest_path, "reader")).fault(), None);
+        for refused in [
+            role_arn("", &"n".repeat(MAX_ROLE_NAME_LEN + 1)),
+            role_arn(&"p".repeat(MAX_ROLE_PATH_LEN - 1), "reader"),
+        ] {
+            let fault = peer(refused.clone()).fault().unwrap_or_default();
+            assert!(fault.contains("is not an IAM role ARN"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn given_external_ids_when_validating_should_take_them_only_with_a_role() {
+        let without_role = GeoPeerConfig {
+            role_arn: String::new(),
+            ..role_peer("dc-b")
+        };
+        let external = |external_id: &str| GeoPeerConfig {
+            external_id: external_id.to_owned(),
+            ..role_peer("dc-b")
+        };
+
+        assert!(
+            without_role
+                .fault()
+                .is_some_and(|fault| fault.starts_with("external_id must be set only with"))
+        );
+        assert_eq!(external("").fault(), None);
+        assert_eq!(external("ab").fault(), None);
+        assert_eq!(external(&"x".repeat(1224)).fault(), None);
+        for refused in ["a", "two words", &"x".repeat(1225)] {
+            assert!(external(refused).fault().is_some(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_role_peer_when_printing_or_serializing_should_show_the_role_and_never_the_external_id()
+     {
+        let config = with_peers(vec![role_peer("dc-b"), s3_peer("dc-c")]);
+
+        let printed = [
+            config.to_string(),
+            format!("{config:?}"),
+            format!("{:?}", config.peers[0]),
+            serde_json::to_string(&config).unwrap(),
+        ];
+
+        for text in &printed {
+            assert!(!text.contains("dc-a-reads-dc-b"), "{text}");
+            assert!(!text.contains("peerSecretKeyExample"), "{text}");
+            assert!(text.contains(ROLE_ARN), "{text}");
+        }
+        assert!(
+            printed[0].contains(&format!("role_arn: {ROLE_ARN}, external_id: [redacted]")),
+            "{}",
+            printed[0]
+        );
+        assert!(
+            printed[0].contains("role_arn: , external_id: none"),
+            "{}",
+            printed[0]
+        );
+    }
+
+    fn copying_peer(topics: &[&str]) -> GeoPeerConfig {
+        GeoPeerConfig {
+            keep_copy: true,
+            keep_copy_topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+            ..fs_peer("dc-b")
+        }
+    }
+
+    fn holds(peer: &GeoPeerConfig, stream: &str, topic: &str) -> bool {
+        peer.copied_topics()
+            .is_some_and(|topics| topics.holds(stream, topic))
+    }
+
+    #[test]
+    fn given_keep_copy_without_topics_when_selecting_should_copy_every_topic() {
+        let peer = copying_peer(&[]);
+        let off = fs_peer("dc-b");
+
+        assert!(holds(&peer, "orders", "eu"));
+        assert!(holds(&peer, "billing", "invoices"));
+        assert!(!holds(&off, "orders", "eu"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_selecting_should_copy_only_the_listed_topics() {
+        let peer = copying_peer(&["orders/eu", "billing/*", "a/b/c"]);
+
+        assert!(holds(&peer, "orders", "eu"));
+        assert!(!holds(&peer, "orders", "us"));
+        assert!(!holds(&peer, "orders-archive", "eu"));
+        assert!(!holds(&peer, "order", "s/eu"));
+        assert!(holds(&peer, "billing", "invoices"));
+        assert!(holds(&peer, "billing", "refunds"));
+        assert!(!holds(&peer, "billing-eu", "invoices"));
+        assert!(holds(&peer, "a", "b/c"));
+        assert!(holds(&peer, "a/b", "c"));
+        assert!(!holds(&peer, "a", "b"));
+        assert!(!holds(&peer, "a/b/c", "c"));
+    }
+
+    #[test]
+    fn given_names_with_a_slash_at_either_end_when_selecting_should_compare_the_whole_name() {
+        let peer = copying_peer(&["/sales/events", "orders/eu/", "/archive/*"]);
+
+        assert!(holds(&peer, "/sales", "events"));
+        assert!(holds(&peer, "orders", "eu/"));
+        assert!(!holds(&peer, "orders", "eu"));
+        assert!(!holds(&peer, "sales", "events"));
+        assert!(holds(&peer, "/archive", "anything"));
+        assert!(!holds(&peer, "archive", "anything"));
+        assert!(with_peers(vec![peer]).validate().is_ok());
+    }
+
+    #[test]
+    fn given_a_wildcard_of_a_stream_with_a_slash_when_selecting_should_never_match_the_literal_topic()
+     {
+        let peer = copying_peer(&["a/b/*"]);
+
+        assert!(holds(&peer, "a/b", "c"));
+        assert!(!holds(&peer, "a", "b/*"), "the wildcard is no exact entry");
+        assert!(!holds(&peer, "a", "b/c"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_without_keep_copy_when_validating_should_refuse() {
+        let peer = GeoPeerConfig {
+            keep_copy: false,
+            ..copying_peer(&["orders/eu"])
+        };
+
+        assert!(!holds(&peer, "orders", "eu"));
+        assert!(with_peers(vec![peer]).validate().is_err());
+        assert!(
+            with_peers(vec![copying_peer(&["orders/eu", "billing/*"])])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_keep_copy_topic_entries_when_validating_should_take_only_stream_and_topic() {
+        for valid in [
+            "orders/eu",
+            "billing/*",
+            "a/b/c",
+            "a b/c d",
+            "a/b/*",
+            "/sales/events",
+            "orders/eu/",
+            "/sales/*",
+            "a//b",
+        ] {
+            assert_eq!(check_keep_copy_topic(valid), Ok(()), "{valid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&[valid])]).validate().is_ok(),
+                "{valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "orders",
+            "/eu",
+            "orders/",
+            "/*",
+            "/",
+            "//",
+            "*",
+            "*/eu",
+            "*/*",
+            "orders/e*",
+            "or*ders/eu",
+            "orders/**",
+            "a*/b/*",
+        ] {
+            assert!(check_keep_copy_topic(invalid).is_err(), "{invalid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&["orders/eu", invalid])])
+                    .validate()
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_names_past_the_name_limit_when_validating_keep_copy_topics_should_refuse_them() {
+        let longest = "s".repeat(MAX_NAME_LENGTH);
+        let too_long = "s".repeat(MAX_NAME_LENGTH + 1);
+
+        for valid in [
+            format!("{longest}/*"),
+            format!("{longest}/{longest}"),
+            format!("{}/{}/{}", "s".repeat(10), "t".repeat(240), "u".repeat(30)),
+        ] {
+            assert_eq!(check_keep_copy_topic(&valid), Ok(()), "{}", valid.len());
+        }
+        for invalid in [
+            format!("{too_long}/*"),
+            format!("a/{too_long}"),
+            format!("{too_long}/b"),
+            format!("{too_long}/{too_long}"),
+        ] {
+            assert!(
+                check_keep_copy_topic(&invalid).is_err(),
+                "{}",
+                invalid.len()
+            );
+            assert!(
+                with_peers(vec![copying_peer(&[&invalid])])
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_entry_with_many_slashes_when_selecting_should_match_each_split_of_it() {
+        let entry = "/".repeat(4096);
+        let peer = copying_peer(&[&entry, "x/y"]);
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+
+        assert_eq!(topics.exact.len(), 2, "each entry is stored once");
+        assert!(holds(&peer, &"/".repeat(100), &"/".repeat(3995)));
+        assert!(holds(&peer, &"/".repeat(4000), &"/".repeat(95)));
+        assert!(!holds(&peer, &"/".repeat(100), &"/".repeat(100)));
+        assert!(holds(&peer, "x", "y"));
+        assert!(!holds(&peer, "", "x/y"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_printing_should_show_the_list() {
+        let listed = copying_peer(&["orders/eu", "billing/*"]).to_string();
+        let every = copying_peer(&[]).to_string();
+
+        assert!(
+            listed.contains(r#"keep_copy: true, keep_copy_topics: ["orders/eu", "billing/*"] }"#),
+            "{listed}"
+        );
+        assert!(every.contains("keep_copy_topics: [] }"), "{every}");
     }
 }

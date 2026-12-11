@@ -45,7 +45,11 @@ use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, CoordinationConfig};
 use crate::error::{KafkaProtocolError, Result};
 use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
-use crate::listener::{BrokerEntry, ListenerConfig, SecurityProtocol, check_brokers, peers_of};
+use crate::listener::{
+    BROKERS_BY_CLIENT_CIDR, BrokerEntry, ClientNetworkBroker, ListenerConfig, NetworkEndpoints,
+    SecurityProtocol, check_brokers, check_brokers_by_client_cidr, endpoints_by_network, peers_of,
+    select_endpoints,
+};
 use crate::observability::{
     Census, CensusSource, CloseCause, Disconnect, FrameTimeout, ListenerCensus, Observability,
     Pool, PoolCensus,
@@ -175,8 +179,8 @@ pub struct GatewayConfig {
     ///
     /// Client certificate user lookups get the same number of slots again, separate from these.
     pub max_concurrent_authentications: usize,
-    /// Whether a `Metadata` lookup of a missing topic creates it, and with how many partitions
-    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_*`). Off by default.
+    /// Whether a `Metadata` lookup of a missing topic creates it
+    /// (`IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED`). Off by default.
     pub auto_topic_creation: AutoTopicCreationConfig,
     /// This gateway's node id among `brokers` (`IGGY_KAFKA_NODE_ID`). Metadata names it as the
     /// leader of every partition.
@@ -184,6 +188,10 @@ pub struct GatewayConfig {
     /// Every gateway in front of the Iggy cluster, this one included (`IGGY_KAFKA_BROKERS`).
     /// Empty for a gateway alone.
     pub brokers: Vec<BrokerEntry>,
+    /// The endpoints advertised to the clients of named networks instead of the listener's own
+    /// (`IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`). Empty by default, so every client gets the listener's
+    /// endpoints.
+    pub brokers_by_client_cidr: Vec<ClientNetworkBroker>,
     /// Whether the gateways share the consumer groups through the coordinator log in Iggy
     /// (`IGGY_KAFKA_COORDINATOR_LOG`). Off here by default. `load_config` in `main.rs` makes it
     /// [`CoordinatorLog::Preferred`] when the bridge is on, `IGGY_KAFKA_BROKERS` lists the
@@ -215,6 +223,7 @@ impl Default for GatewayConfig {
             auto_topic_creation: AutoTopicCreationConfig::default(),
             node_id: DEFAULT_NODE_ID,
             brokers: Vec::new(),
+            brokers_by_client_cidr: Vec::new(),
             coordinator_log: CoordinatorLog::Off,
             coordination: CoordinationConfig::default(),
         }
@@ -397,6 +406,8 @@ struct Listener {
     broker: BrokerAdvertise,
     /// The gateways this listener lists in Metadata.
     brokers: Arc<Brokers>,
+    /// The endpoints the clients of named networks are told instead of `broker` and `brokers`.
+    networks: Vec<NetworkEndpoints>,
     /// Whether this listener names a principal, by SASL or by a verified client certificate.
     /// Decides whether `DescribeAcls` is advertised and answered.
     acls_enabled: bool,
@@ -407,13 +418,16 @@ struct Listener {
 }
 
 impl Listener {
-    fn connection_state(&self) -> ConnectionState {
-        ConnectionState::for_listener(
-            self.broker.clone(),
-            self.protocol.uses_sasl(),
-            self.acls_enabled,
-        )
-        .with_brokers(Arc::clone(&self.brokers))
+    /// The state of a connection from `peer`, with the endpoints of the longest network that
+    /// holds it, or the listener's own.
+    fn connection_state(&self, peer: SocketAddr) -> ConnectionState {
+        let (broker, brokers) = select_endpoints(&self.networks, peer.ip())
+            .map_or((&self.broker, &self.brokers), |endpoints| {
+                (&endpoints.broker, &endpoints.brokers)
+            });
+        ConnectionState::for_listener(broker.clone(), self.protocol.uses_sasl(), self.acls_enabled)
+            .with_brokers(Arc::clone(brokers))
+            .with_peer(peer)
     }
 
     const fn advertisement(&self) -> Advertisement {
@@ -550,11 +564,13 @@ impl KafkaGateway {
             );
             let protocol = config.protocol;
             let brokers = self.brokers_of(protocol, &broker);
+            let networks = self.networks_of(protocol);
             bound.push((
                 Arc::new(Listener {
                     protocol,
                     broker,
                     brokers,
+                    networks,
                     acls_enabled: names_principals(protocol),
                     anonymous_without_principal: any_names_principals && !protocol.uses_sasl(),
                 }),
@@ -568,7 +584,12 @@ impl KafkaGateway {
         // otherwise hold the drain open for a full rebalance timeout.
         let cancel = CancellationToken::new();
         let cluster_id = self.cluster_id().await?;
+        // The binary prepared it before binding, with retries. This covers an embedded gateway.
+        if let Some(bridge) = &self.bridge {
+            bridge.prepare_consumer_offsets().await?;
+        }
         let state = Arc::new(self.shared_state(cluster_id, &cancel).await?);
+
         let shared_auth = Arc::new(SharedAuth::new(
             self.authenticator.clone(),
             resolver,
@@ -681,7 +702,7 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
-        .with_auto_topic_creation(self.config.auto_topic_creation)?;
+        .with_auto_topic_creation(self.config.auto_topic_creation);
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
         }
@@ -846,16 +867,21 @@ impl KafkaGateway {
         TlsState::load(tls_config).map(|state| Some(Arc::new(state)))
     }
 
-    /// Checks `IGGY_KAFKA_BROKERS` against the listeners, when it lists any gateway.
+    /// Checks `IGGY_KAFKA_BROKERS` and `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR` against the listeners.
     fn check_broker_list(&self, listeners: &[BoundListener]) -> Result<()> {
-        if self.config.brokers.is_empty() {
-            return Ok(());
-        }
         let configs: Vec<ListenerConfig> = listeners
             .iter()
             .map(|listener| listener.config.clone())
             .collect();
-        check_brokers(&self.config.brokers, &configs, self.config.node_id)
+        if !self.config.brokers.is_empty() {
+            check_brokers(&self.config.brokers, &configs, self.config.node_id)?;
+        }
+        check_brokers_by_client_cidr(
+            &self.config.brokers_by_client_cidr,
+            &self.config.brokers,
+            &configs,
+            self.config.node_id,
+        )
     }
 
     /// The gateways that the `protocol` listener lists in Metadata, this one at `advertised`.
@@ -866,6 +892,24 @@ impl KafkaGateway {
             node_id: i32::from(node_id),
             peers: peers_of(&self.config.brokers, protocol, node_id),
         })
+    }
+
+    /// The endpoint sets the `protocol` listener advertises to clients of each configured
+    /// network.
+    fn networks_of(&self, protocol: SecurityProtocol) -> Vec<NetworkEndpoints> {
+        let networks = endpoints_by_network(
+            &self.config.brokers_by_client_cidr,
+            protocol,
+            self.config.node_id,
+        );
+        for endpoints in &networks {
+            info!(
+                brokers = ?endpoints.brokers.listed(&endpoints.broker),
+                "{BROKERS_BY_CLIENT_CIDR}: {protocol} listener endpoints for clients in {}",
+                endpoints.network
+            );
+        }
+        networks
     }
 }
 
@@ -942,6 +986,12 @@ impl CensusSource for ServingView {
             let (used, capacity) = bridge.fetch_slot_use();
             pools.push(PoolCensus {
                 pool: Pool::Fetch,
+                used,
+                capacity,
+            });
+            let (used, capacity) = bridge.record_wait_use();
+            pools.push(PoolCensus {
+                pool: Pool::RecordWait,
                 used,
                 capacity,
             });
@@ -1408,10 +1458,7 @@ async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let connection_state = connection
-        .listener
-        .connection_state()
-        .with_peer(connection.peer);
+    let connection_state = connection.listener.connection_state(connection.peer);
     let bridge = connection.state.bridge.clone();
     let disconnect = serve_frames(stream, connection, certificate_name, &connection_state).await;
     // A producer without a producer id has its Produce session by connection, so it ends here.
@@ -1613,7 +1660,8 @@ struct PermissionFollow<'a> {
 
 impl<'a> PermissionFollow<'a> {
     fn new(bridge: Option<&'a IggyBridge>, follows: bool) -> Self {
-        let board = bridge.map(IggyBridge::permission_board);
+        let board: Option<&PermissionBoard> =
+            bridge.map(|bridge| bridge.permission_board().as_ref());
         Self {
             board,
             seen: board.map_or(0, PermissionBoard::revision),
@@ -1623,7 +1671,9 @@ impl<'a> PermissionFollow<'a> {
 
     /// Applies to `principal` what the change log said of its Iggy user since the last call. The
     /// board's revision from before that. `Err` when the user was deleted or is no longer
-    /// active: the connection then closes, as Iggy ends the sessions of such a user.
+    /// active: the connection then closes, as Iggy ends the sessions of such a user. `Err` too
+    /// when the credential cache admitted the connection, and the board does not follow the log
+    /// or can have missed a change since that login.
     fn apply(
         &mut self,
         principal: Option<&mut AuthenticatedPrincipal>,
@@ -1635,6 +1685,19 @@ impl<'a> PermissionFollow<'a> {
         let Some(principal) = principal.filter(|_| self.follows) else {
             return Ok(revision);
         };
+        // The cache matched the password against an earlier login. A password change since then
+        // can wait unread in the log while the board does not follow it, or hide in a gap, so the
+        // client signs in again. Asked at each request and apart from `seen`, so that no read of
+        // the board can move past a gap unseen.
+        if principal
+            .cached_login
+            .is_some_and(|login| !board.follows() || board.missed_changes_since(login))
+        {
+            return Err(Disconnect::with_detail(
+                CloseCause::ReauthenticationRequired,
+                format!("user {}", principal.username),
+            ));
+        }
         match board.changed_since(principal.user, &principal.username, &mut self.seen) {
             Some(UserAccess::Active(grants)) => {
                 principal.permissions = grants.permissions;
@@ -2282,7 +2345,162 @@ pub fn init_tracing() -> WorkerGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseCause, Closing, Disconnect, Unchecked, sdk_quieted_filter};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::time::advance;
+
+    use super::{
+        AuthenticatedPrincipal, CloseCause, Closing, Disconnect, PermissionBoard, PermissionFollow,
+        Unchecked, UserAccess, sdk_quieted_filter,
+    };
+    use crate::auth::{Grants, UserKey};
+    use crate::protocol::acl::PrincipalPermissions;
+
+    const ALICE: UserKey = UserKey {
+        user_id: 7,
+        created_at: 1_000,
+    };
+
+    /// Longer than any test runs.
+    const TEST_RUN: Duration = Duration::from_hours(1);
+
+    fn alice(cached_login: Option<u64>) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            username: "alice".to_owned(),
+            user: Some(ALICE),
+            permissions: PrincipalPermissions::default(),
+            topic_reads: Arc::default(),
+            permissions_known: true,
+            cached_login,
+        }
+    }
+
+    /// The place on `board` of a connection whose principal signed in, as of revision `seen`.
+    fn follow(board: &PermissionBoard, seen: u64) -> PermissionFollow<'_> {
+        PermissionFollow {
+            board: Some(board),
+            seen,
+            follows: true,
+        }
+    }
+
+    /// A board that holds `alice` and follows the change log for `period` from now.
+    fn board_following_for(period: Duration) -> PermissionBoard {
+        let board = PermissionBoard::default();
+        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
+        board.show_following_for(period);
+        board
+    }
+
+    /// A gap in the change log can hide a password change. A connection that the credential cache
+    /// admitted signs in again. One whose password Iggy checked stays, as before.
+    #[test]
+    fn given_a_gap_in_the_log_should_close_only_the_connections_that_the_cache_admitted() {
+        let board = board_following_for(TEST_RUN);
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+        let before_the_gap = cached_follow.apply(Some(&mut cached));
+
+        board.show_current_state(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), UserAccess::Active(Grants::default())),
+        )]));
+        let after_the_gap = cached_follow.apply(Some(&mut cached));
+
+        assert!(before_the_gap.is_ok());
+        assert_eq!(
+            after_the_gap.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
+
+    /// The board can find a gap between two reads of one request. The place of the connection on
+    /// the board then moves past the gap, and the connection still signs in again at its next
+    /// request.
+    #[test]
+    fn given_a_connection_that_looked_past_a_gap_should_still_close_it() {
+        let board = board_following_for(TEST_RUN);
+        let login = board.revision();
+        let mut cached = alice(Some(login));
+        board.show_current_state(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), UserAccess::Active(Grants::default())),
+        )]));
+        let mut past_the_gap = follow(&board, board.revision());
+
+        let next_request = past_the_gap.apply(Some(&mut cached));
+
+        assert_eq!(
+            next_request.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+    }
+
+    /// A read of the current state that fails, or a bridge that stops reading the log, leaves
+    /// the board without the changes from then on. The connections that the cache admitted do
+    /// not wait for a read that may never come.
+    #[test]
+    fn given_a_board_that_lost_the_log_should_close_the_connections_that_the_cache_admitted() {
+        let board = board_following_for(TEST_RUN);
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+
+        board.show_lost_log();
+
+        assert_eq!(
+            cached_follow
+                .apply(Some(&mut cached))
+                .map_err(|disconnect| disconnect.cause())
+                .err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
+
+    /// The follower's node answers behind its position, or its reads time out. No read reaches
+    /// the end of the log, and the board stops following without a gap. A password change can
+    /// wait unread in the log meanwhile, so a connection that the cache admitted signs in again
+    /// at its next request. One whose password Iggy checked stays, as before.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_board_whose_last_read_to_the_end_is_old_should_close_the_connections_that_the_cache_admitted()
+     {
+        let board = board_following_for(Duration::from_secs(2));
+        let login = board.revision();
+        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
+        let (mut cached_follow, mut checked_follow) =
+            (follow(&board, login), follow(&board, login));
+        let while_following = cached_follow.apply(Some(&mut cached));
+
+        advance(Duration::from_secs(3)).await;
+        let once_old = cached_follow.apply(Some(&mut cached));
+
+        assert!(while_following.is_ok());
+        assert!(
+            !board.missed_changes_since(login),
+            "no gap, only no read to the end"
+        );
+        assert_eq!(
+            once_old.map_err(|disconnect| disconnect.cause()).err(),
+            Some(CloseCause::ReauthenticationRequired)
+        );
+        assert!(
+            checked_follow.apply(Some(&mut checked)).is_ok(),
+            "Iggy checked its password"
+        );
+    }
 
     /// The log line of an unchecked login says why. A shutdown is not a fault, so it counts and
     /// logs as one.

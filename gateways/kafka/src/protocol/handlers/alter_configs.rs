@@ -256,6 +256,12 @@ async fn alter_one(
         );
     }
 
+    // Before the lookup, so `validate_only` answers as the alter itself does.
+    if let Err(error) = bridge.refuse_internal(name) {
+        let (code, message) = bridge_failure(&error, "AlterConfigs", "altering");
+        return resource_error(resource, code, message);
+    }
+
     // Existence is checked before config keys. A missing topic is
     // UNKNOWN_TOPIC_OR_PARTITION even when a key would also be invalid.
     // A deadline that has already passed must not start the lockstep Iggy call.
@@ -334,6 +340,7 @@ mod tests {
             },
             topic_reads: Arc::default(),
             permissions_known,
+            cached_login: None,
         }
     }
 

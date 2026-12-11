@@ -47,12 +47,12 @@ use bytes::{Buf, Bytes};
 use crate::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
     API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_DESCRIBE_ACLS, API_KEY_DESCRIBE_CLUSTER,
-    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_FETCH, API_KEY_FIND_COORDINATOR,
-    API_KEY_HEARTBEAT, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_INIT_PRODUCER_ID,
-    API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_LIST_OFFSETS,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_OFFSET_FETCH,
-    API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE, API_KEY_SYNC_GROUP,
-    ApiVersionRange,
+    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_DESCRIBE_LOG_DIRS, API_KEY_FETCH,
+    API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT, API_KEY_INCREMENTAL_ALTER_CONFIGS,
+    API_KEY_INIT_PRODUCER_ID, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS,
+    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
+    API_KEY_OFFSET_FETCH, API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE,
+    API_KEY_SYNC_GROUP, ApiVersionRange,
 };
 use crate::error::{KafkaWireError, Result};
 
@@ -115,6 +115,7 @@ pub const GUARDED_RANGES: &[ApiVersionRange] = &[
     range(API_KEY_DESCRIBE_ACLS, 1, 3),
     range(API_KEY_DESCRIBE_CONFIGS, 1, 4),
     range(API_KEY_ALTER_CONFIGS, 0, 2),
+    range(API_KEY_DESCRIBE_LOG_DIRS, 1, 5),
     range(API_KEY_SASL_AUTHENTICATE, 0, 2),
     range(API_KEY_CREATE_PARTITIONS, 0, 3),
     range(API_KEY_DELETE_GROUPS, 0, 2),
@@ -1678,13 +1679,13 @@ pub fn validate_describe_acls_shape(version: i16, body: &Bytes) -> Result<()> {
     guard_version(API_KEY_DESCRIBE_ACLS, version)?;
     let mut c = ShapeCursor::new(body.clone(), usize::MAX);
     let flexible = version >= 2;
-    c.read_i8()?;
+    let _resource_type_filter = c.read_i8()?;
     if flexible {
         c.compact_string(true)?;
     } else {
         c.legacy_string(true)?;
     }
-    c.read_i8()?;
+    let _pattern_type_filter = c.read_i8()?;
     if flexible {
         c.compact_string(true)?;
         c.compact_string(true)?;
@@ -1692,8 +1693,8 @@ pub fn validate_describe_acls_shape(version: i16, body: &Bytes) -> Result<()> {
         c.legacy_string(true)?;
         c.legacy_string(true)?;
     }
-    c.read_i8()?;
-    c.read_i8()?;
+    let _operation = c.read_i8()?;
+    let _permission_type = c.read_i8()?;
     if flexible {
         c.tagged_fields()?;
     }
@@ -1711,14 +1712,53 @@ pub fn validate_describe_acls_shape(version: i16, body: &Bytes) -> Result<()> {
 pub fn validate_describe_cluster_shape(version: i16, body: &Bytes) -> Result<()> {
     guard_version(API_KEY_DESCRIBE_CLUSTER, version)?;
     let mut c = ShapeCursor::new(body.clone(), usize::MAX);
-    c.read_bool()?;
+    let _include_cluster_authorized_operations = c.read_bool()?;
     if version >= 1 {
-        c.read_i8()?;
+        let _endpoint_type = c.read_i8()?;
     }
     if version >= 2 {
-        c.read_bool()?;
+        let _include_fenced_brokers = c.read_bool()?;
     }
     c.tagged_fields()?;
+    Ok(())
+}
+
+/// Mirrors the field order `DescribeLogDirsRequest::decode` walks. v5 has the v4 layout.
+///
+/// `Topics` is nullable: null asks for every topic. The response lists only the partitions that
+/// exist, so its size follows the catalog and not this body, and no response budget applies.
+///
+/// # Errors
+///
+/// Returns an error when a declared array or string length cannot fit in the bytes remaining
+/// in the frame, or the body is truncated or malformed in a way that cannot be walked.
+pub fn validate_describe_log_dirs_shape(version: i16, body: &Bytes) -> Result<()> {
+    guard_version(API_KEY_DESCRIBE_LOG_DIRS, version)?;
+    let mut c = ShapeCursor::new(body.clone(), usize::MAX);
+    let flexible = version >= 2;
+    let topics_count = if flexible {
+        c.compact_array_count_nullable()?
+    } else {
+        c.legacy_array_count_nullable()?
+    };
+    for _ in 0..topics_count {
+        let partitions_count = if flexible {
+            c.compact_string(false)?;
+            c.compact_array_count()?
+        } else {
+            c.legacy_string(false)?;
+            c.legacy_array_count()?
+        };
+        for _ in 0..partitions_count {
+            let _partition = c.read_i32()?;
+        }
+        if flexible {
+            c.tagged_fields()?;
+        }
+    }
+    if flexible {
+        c.tagged_fields()?;
+    }
     Ok(())
 }
 
@@ -1789,6 +1829,10 @@ fn walk_offset_fetch_topics(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code decodes a body only to prove that kafka_protocol accepts it"
+)]
 mod tests {
     use bytes::BytesMut;
     use kafka_protocol::messages::{

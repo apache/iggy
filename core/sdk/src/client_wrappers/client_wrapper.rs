@@ -46,17 +46,19 @@ use iggy_common::{
     ClientInfoDetails, ClusterClient, ClusterMembers, ClusterMetadata, ClusterMutation,
     ClusterOperation, ClusterOperationSelector, ConsumerGroup, ConsumerGroupAssignment,
     ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo,
-    DecodeError, DiagnosticEvent, IdentityInfo, MetadataChanges, MetadataChangesQuery,
-    NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition,
-    PartitionClient, Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry,
-    PersonalAccessTokenInfo, PolledMessages, RawPersonalAccessToken, SegmentClient, Snapshot,
-    SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions, StreamDetails,
-    StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails,
-    TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
-    UserUpdateOptions,
+    DecodeError, DiagnosticEvent, EvacuateClusterNode, IdentityInfo, MaintainClusterNode,
+    MetadataChanges, MetadataChangesQuery, MoveClusterPartition, NamedPageQuery,
+    NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition, PartitionClient,
+    Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo,
+    PolledMessages, PromoteMetadataVoters, RawPersonalAccessToken, RedistributeClusterNodes,
+    RemoveMetadataVoter, ReplaceClusterNode, SegmentClient, Snapshot, SnapshotCompression, Stats,
+    Stream, StreamClient, StreamCreateOptions, StreamDetails, StreamUpdateOptions,
+    SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails, TopicUpdateOptions,
+    UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::time::timeout;
 
 // `whichever` writes `impl <Trait> for ClientWrapper` for each client trait: one `match` per
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
@@ -192,7 +194,10 @@ impl ClientWrapper {
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         match self {
             Self::Iggy(client) => Box::pin(client.client.read().await.keepalive()).await,
-            Self::Http(client) => client.ping().await.map(|()| true),
+            Self::Http(client) => timeout(client.heartbeat_interval.get_duration(), client.ping())
+                .await
+                .map_err(|_| IggyError::TaskTimeout)?
+                .map(|()| true),
             Self::Tcp(client) => client.keepalive().await,
             Self::Quic(client) => client.keepalive().await,
             Self::WebSocket(client) => client.keepalive().await,
@@ -246,8 +251,12 @@ impl ClientWrapper {
     /// One `FetchMessages` (109) request for the `targets` of one readiness group, with the
     /// contract of [`fetch_binary_messages`]. The sections of a nested [`IggyClient`] decode
     /// with its encryptor. HTTP has no fetch and returns `FeatureUnavailable`.
+    ///
+    /// Public but hidden for the Kafka gateway, which waits in Iggy for the next record of a
+    /// topic. Name the partitions of one group of [`Self::readiness_groups`].
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fetch_messages(
+    pub async fn fetch_messages(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
@@ -355,7 +364,11 @@ impl ClientWrapper {
     /// in flight per group. Each group keeps the order of `partitions`, and the first
     /// failed route lookup in that order is the error. HTTP has no groups and
     /// returns `FeatureUnavailable`.
-    pub(crate) async fn readiness_groups(
+    ///
+    /// Public but hidden for the Kafka gateway, which waits in Iggy with
+    /// [`Self::fetch_messages`].
+    #[doc(hidden)]
+    pub async fn readiness_groups(
         &self,
         stream: &Identifier,
         topic: &Identifier,

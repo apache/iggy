@@ -27,8 +27,11 @@ use bytes::{BufMut, BytesMut};
 ///  [new_password_len:u8][new_password:N]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangePasswordRequest {
+    /// User, by numeric id or by name.
     pub user_id: WireIdentifier,
+    /// Current password, at most 255 bytes.
     pub current_password: String,
+    /// New password, at most 255 bytes.
     pub new_password: String,
 }
 
@@ -44,10 +47,16 @@ impl WireEncode for ChangePasswordRequest {
                 && u8::try_from(self.new_password.len()).is_ok(),
             "password exceeds u8 length prefix; callers must validate before encoding"
         );
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers keep a password within 255 bytes, which the `debug_assert!` above checks"
+        )]
         buf.put_u8(self.current_password.len() as u8);
         buf.put_slice(self.current_password.as_bytes());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers keep a password within 255 bytes, which the `debug_assert!` above checks"
+        )]
         buf.put_u8(self.new_password.len() as u8);
         buf.put_slice(self.new_password.as_bytes());
     }

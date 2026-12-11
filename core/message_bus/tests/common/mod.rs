@@ -21,10 +21,10 @@
 //! `mod common;` and uses the helpers to keep the tests compact.
 //!
 //! Note: integration tests live in separate binaries, so each binary that
-//! does not consume every helper triggers `dead_code`. The crate-level
-//! `#![allow(dead_code)]` below is intentional.
+//! does not consume every helper triggers `dead_code`. The module-level
+//! `#![expect(dead_code)]` below is intentional.
 
-#![allow(dead_code)] // each test binary uses a subset
+#![expect(dead_code, reason = "each test binary uses a subset of the helpers")]
 
 use compio::io::{AsyncRead, AsyncWriteExt};
 use compio::net::{TcpListener, TcpStream};
@@ -79,7 +79,7 @@ pub fn loopback() -> SocketAddr {
 ///
 /// Used by tests to fabricate `Request`, `Reply`, `Ping`, etc. directly.
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
 pub fn header_only(command: Command, cluster: u128, replica: u8) -> Message<GenericHeader> {
     Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut GenericHeader| {
         h.command = command;
@@ -132,7 +132,8 @@ pub fn set_replica_ctx_of_release(
     let compatible_releases = release
         .compatible_with
         .iter()
-        .map(|release| CompatibleRelease::new(release, STORAGE_FORMAT))
+        .copied()
+        .map(compatible_release)
         .collect();
     install_replica_ctx(
         bus,
@@ -170,6 +171,12 @@ fn install_replica_ctx(
 #[must_use]
 pub fn release_identity(release: &str) -> [u8; 32] {
     binary_identity(release, STORAGE_FORMAT)
+}
+
+/// The entry for `release` in the compatibility row of a test node.
+#[must_use]
+pub fn compatible_release(release: &str) -> CompatibleRelease {
+    CompatibleRelease::new(release, STORAGE_FORMAT)
 }
 
 /// [`set_replica_ctx`] variant with a replica TLS context attached.
@@ -283,7 +290,6 @@ pub fn install_dialed_replicas_locally(
 /// back up in the kernel buffers of both ends. The cluster, the build
 /// identity and the link layout come from `template`, a bus of the same
 /// cluster. Dropping the returned task closes the held links.
-#[allow(clippy::future_not_send)]
 pub async fn spawn_stalled_replica(
     template: &IggyMessageBus,
     self_id: u8,
@@ -303,7 +309,10 @@ pub async fn spawn_stalled_replica(
     let grace = template.config().handshake_grace;
     let accept = compio::runtime::spawn(async move {
         // Held only to keep the links open; the stalled replica never reads.
-        #[allow(clippy::collection_is_never_read)]
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "the vector only keeps the accepted sockets open"
+        )]
         let mut held = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
             let bytes = read_preamble(&mut stream, grace)
@@ -446,7 +455,6 @@ pub fn install_wss_clients_locally(
     })
 }
 
-#[allow(clippy::future_not_send)]
 pub async fn wait_for_client_count(bus: &IggyMessageBus, count: usize) {
     compio::time::timeout(CLIENT_CLEANUP_TIMEOUT, async {
         while bus.clients().len() != count {
@@ -457,7 +465,6 @@ pub async fn wait_for_client_count(bus: &IggyMessageBus, count: usize) {
     .unwrap_or_else(|_| panic!("expected {count} clients, got {}", bus.clients().len()));
 }
 
-#[allow(clippy::future_not_send)]
 pub async fn assert_failed_tls_installs_are_removed(transport: ClientTransportKind) {
     const OWNER: u16 = 1;
     const FIRST_CLIENT_ID: u128 = (OWNER as u128) << 112 | 1;
@@ -488,7 +495,9 @@ pub async fn assert_failed_tls_installs_are_removed(transport: ClientTransportKi
                 install_wss_clients_locally(Rc::clone(&bus), on_request),
             )
         }
-        _ => panic!("expected encrypted TCP transport"),
+        ClientTransportKind::Tcp | ClientTransportKind::Ws | ClientTransportKind::Quic | _ => {
+            panic!("expected encrypted TCP transport")
+        }
     };
 
     let mut invalid = TcpStream::connect(address).await.unwrap();

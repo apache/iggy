@@ -21,7 +21,7 @@
 //!
 //! This module is TCP-only by design, not by omission. Do NOT add WS,
 //! QUIC, or HTTP paths here. The VSR chain-hash safety proof
-//! (`last_prepare_checksum` in `core/consensus/src/plane_helpers.rs`),
+//! (`last_prepare_checksum` in `core/consensus/src/impls/state.rs`),
 //! the fd-delegation path (`F_DUPFD_CLOEXEC` dups the raw TCP fd before
 //! any protocol state exists), and the single-digit RTT assumptions
 //! used by the view-change timer all rest on a FIFO byte stream between
@@ -81,7 +81,6 @@ pub type MessageHandler = Rc<dyn Fn(u8, Message<GenericHeader>)>;
 /// # Errors
 ///
 /// Returns [`IggyError::CannotBindToSocket`] if the bind fails.
-#[allow(clippy::future_not_send)]
 pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyError> {
     let listener = bind_reusable_tcp_listener(addr)
         .map_err(|_| IggyError::CannotBindToSocket(addr.to_string()))?;
@@ -126,10 +125,10 @@ pub fn admit_inbound(
             }
             Ok(InboundPlacement::Join) => {
                 serve_join_link(&task_bus, stream, deadline).await;
-                task_bus.release_replica_handshake_slot(slot);
+                let _: bool = task_bus.release_replica_handshake_slot(slot);
             }
             Err(error) => {
-                task_bus.release_replica_handshake_slot(slot);
+                let _: bool = task_bus.release_replica_handshake_slot(slot);
                 warn!(
                     peer = ?stream.peer_addr().ok(),
                     "refusing inbound replica connection: {error}"
@@ -151,7 +150,6 @@ pub fn admit_inbound(
 /// pause of [`pause_after_accept_error`]. Neither waits on what a peer
 /// sends, so a hostile or slow peer cannot stall admission of subsequent
 /// peers.
-#[allow(clippy::future_not_send)]
 pub async fn run(listener: TcpListener, token: ShutdownToken, on_accepted: AcceptedReplicaFn) {
     info!(
         "Replica listener accepting on {:?}",

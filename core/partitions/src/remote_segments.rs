@@ -39,7 +39,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Either, LocalBoxFuture, Shared};
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use iggy_object_store::{
     ErrorClass, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
     ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass, TierJobRequest,
@@ -57,7 +57,8 @@ use crate::io::PartitionIoQuiescence;
 use crate::poll_plan::DiskFault;
 use crate::read_runtime::{CompioRuntime, ReadRuntime};
 use crate::remote_blocks::{
-    PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, RemoteReadMetrics, StoreSlot,
+    OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks,
+    RemoteReadMetrics, StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
@@ -474,6 +475,38 @@ impl RemoteSegments {
         remote
     }
 
+    /// Reads of the copy that the node keeps of a geo peer's segments in its
+    /// own store, under `layout`, the root of the copy, through the tier
+    /// service `executor`. They go through `cache` as the store in `slot`
+    /// when the cache keeps what reads fetch. The node's own store is always
+    /// open, whatever the peer's state.
+    #[must_use]
+    pub fn peer_copy<E>(
+        executor: E,
+        layout: KeyLayout,
+        cache: Option<&Rc<ReadCache>>,
+        slot: StoreSlot,
+    ) -> Self
+    where
+        E: TierExecutor + Clone + 'static,
+    {
+        let demand: Rc<dyn RemoteObjects> = Rc::new(ExecutorObjects::new(executor.clone()));
+        match cache.filter(|cache| cache.keeps_fetched()) {
+            Some(cache) => Self::through_cache(
+                demand,
+                Rc::new(ExecutorObjects::with_class(
+                    executor,
+                    TierJobClass::SpeculativeFetch,
+                )),
+                layout,
+                cache,
+                slot,
+                Rc::new(OwnStoreGate),
+            ),
+            None => Self::new(demand, layout),
+        }
+    }
+
     /// Read the node's own store through `cache`, and fetch ahead through
     /// `ahead`.
     #[must_use]
@@ -884,15 +917,35 @@ impl RemoteSegments {
         prefix: ObjectPrefix,
         segments: Vec<SegmentRecord>,
     ) -> Vec<SegmentRecord> {
-        stream::iter(segments)
-            .map(
-                |record| async move { self.holds_segment(prefix, &record).await.then_some(record) },
-            )
-            .buffered(STORED_SEGMENT_CHECKS)
-            .take_while(|held| future::ready(held.is_some()))
-            .filter_map(future::ready)
+        self.check_segments(prefix, segments)
+            .take_while(|(_, held)| future::ready(*held))
+            .map(|(record, _)| record)
             .collect()
             .await
+    }
+
+    pub(crate) async fn unreadable_segment(
+        &self,
+        prefix: ObjectPrefix,
+        segments: Vec<SegmentRecord>,
+    ) -> Option<u64> {
+        self.check_segments(prefix, segments)
+            .filter_map(|(record, held)| future::ready((!held).then_some(record.start_offset)))
+            .next()
+            .await
+    }
+
+    fn check_segments(
+        &self,
+        prefix: ObjectPrefix,
+        segments: Vec<SegmentRecord>,
+    ) -> impl Stream<Item = (SegmentRecord, bool)> {
+        stream::iter(segments)
+            .map(move |record| async move {
+                let held = self.holds_segment(prefix, &record).await;
+                (record, held)
+            })
+            .buffered(STORED_SEGMENT_CHECKS)
     }
 
     async fn holds_segment(&self, prefix: ObjectPrefix, record: &SegmentRecord) -> bool {

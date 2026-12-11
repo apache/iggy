@@ -166,8 +166,11 @@ pub struct FreshObjectHeader {
 /// The idempotent producer of a batch, as the batch header carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FreshProducer {
+    /// The id that the producer writes under.
     pub producer_id: u64,
+    /// The epoch of the producer id that wrote the batch.
     pub epoch: u16,
+    /// The sequence number of the first message of the batch.
     pub base_sequence: u32,
 }
 
@@ -182,9 +185,11 @@ pub struct FreshDirectoryRow {
     pub view: u32,
     /// Its first row of the batch table.
     pub first_batch: u32,
+    /// How many rows of the batch table follow `first_batch`.
     pub batch_count: u32,
     /// Its first row of the proof table.
     pub first_proof: u32,
+    /// How many rows of the proof table follow `first_proof`.
     pub proof_count: u32,
     /// The messages of its batches.
     pub messages: u32,
@@ -205,12 +210,15 @@ pub struct FreshDirectoryRow {
 /// One batch whose blob the object holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreshBatchRow {
+    /// The messages of the batch, never zero.
     pub message_count: u32,
+    /// The bytes of the batch's blob in the data, never zero.
     pub blob_length: u32,
     /// As the batch header carries it.
     pub origin_timestamp: u64,
     /// XXH3 of the blob, as its placement records it.
     pub blob_checksum: u64,
+    /// The idempotent producer of the batch, `None` without one.
     pub producer: Option<FreshProducer>,
 }
 
@@ -221,8 +229,12 @@ pub struct FreshProofRow {
     pub object_id: FreshObjectId,
     /// Where the blob starts in that object.
     pub position: u64,
+    /// The offset at which the batch committed.
     pub base_offset: u64,
+    /// The timestamp that the partition gave the batch when it committed.
     pub base_timestamp: u64,
+    /// The messages of the batch, never zero, so the next proof of the
+    /// partition starts at `base_offset` plus this.
     pub message_count: u32,
     /// The checksum of the placed batch the partition committed, which the
     /// batch rebuilt from the rows must carry.
@@ -232,21 +244,32 @@ pub struct FreshProofRow {
 /// A batch that a writer puts in an object, with its blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshBatch<B> {
+    /// The messages of the batch, never zero.
     pub message_count: u32,
+    /// As the batch header carries it.
     pub origin_timestamp: u64,
     /// XXH3 of `blob`, which the writer computed for its placement.
     pub blob_checksum: u64,
+    /// The idempotent producer of the batch, `None` without one.
     pub producer: Option<FreshProducer>,
+    /// The bytes of the batch that the object holds, at most `u32::MAX`.
     pub blob: B,
 }
 
 /// What a writer puts in an object for one partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshPartition<B> {
+    /// The partition's `IggyNamespace`, raw. The partitions of an object are
+    /// given ascending by it.
     pub namespace: u64,
+    /// The partition's incarnation, as in [`crate::ObjectPrefix`].
     pub created_revision: u64,
+    /// The partition's consensus view when the object is sealed.
     pub view: u32,
+    /// The offset the writer expects the first message of `batches` to
+    /// commit at, as [`FreshDirectoryRow::claimed_first_offset`].
     pub claimed_first_offset: u64,
+    /// As [`FreshDirectoryRow::proven_below`].
     pub proven_below: u64,
     /// In the order they came.
     pub batches: Vec<FreshBatch<B>>,
@@ -270,6 +293,7 @@ pub struct FreshIndex {
 /// An object as it goes to the store, and its index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedFreshObject {
+    /// The whole object: its index, then the blobs of its batches.
     pub bytes: Bytes,
     /// What a reader decodes of [`Self::bytes`]. Its
     /// [`FreshIndex::positions`] say where each batch's blob starts, in the
@@ -277,62 +301,149 @@ pub struct SealedFreshObject {
     pub index: FreshIndex,
 }
 
+/// Why [`FreshIndex::decode`] or [`SealedFreshObject::seal`] refuses an
+/// object. Every variant but [`Self::Incomplete`] refuses it for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FreshObjectError {
     /// Not an error of the object: read the bytes `have..need` of it and
     /// decode again.
     #[error("the index takes the first {need} bytes of the object, and {have} are read")]
-    Incomplete { have: u64, need: u64 },
+    Incomplete {
+        /// The bytes of the object that the reader holds.
+        have: u64,
+        /// The bytes from the start of the object that the decode needs.
+        need: u64,
+    },
+    /// The object does not start with the magic of the index. It holds the
+    /// first 8 bytes.
     #[error("the object starts with {0:?}, the magic of no index this build reads")]
     UnknownMagic([u8; 8]),
+    /// The header sets a flag that this build does not know. It holds all
+    /// the flags.
     #[error("the object sets flags {0:#x}, of which this build does not know some")]
     UnknownFlags(u32),
+    /// No partition, more partitions than batch and proof rows together, or
+    /// more rows than [`FRESH_OBJECT_BATCHES_MAX`] or
+    /// [`FRESH_OBJECT_PROOFS_MAX`].
     #[error(
         "{partitions} partitions, {batches} batches and {proofs} proofs are outside the limits of an object"
     )]
     RowCounts {
+        /// The rows of the directory.
         partitions: u32,
+        /// The rows of the batch table.
         batches: u32,
+        /// The rows of the proof table.
         proofs: u32,
     },
+    /// The index's bytes do not hash to the checksum after them.
     #[error("the index checksum is {stored:#018x}, and its bytes hash to {computed:#018x}")]
-    ChecksumMismatch { stored: u64, computed: u64 },
+    ChecksumMismatch {
+        /// The checksum that the index carries.
+        stored: u64,
+        /// The CRC32C of the index's bytes.
+        computed: u64,
+    },
+    /// The object carries another id than the one its key names.
     #[error("the object names itself {found:?}, and was read under the key of {expected:?}")]
     WrongObject {
+        /// The id of the key that the object was read under.
         expected: FreshObjectId,
+        /// The id in the object's header.
         found: FreshObjectId,
     },
+    /// The confirmation flag is set on an object with batches, or clear on
+    /// one without.
     #[error(
         "the object's confirmation flag is {confirmation_only}, and it holds {batches} batches"
     )]
     ConfirmationFlag {
+        /// Whether the header marks the object as confirmation only.
         confirmation_only: bool,
+        /// The rows of the batch table.
         batches: u32,
     },
+    /// A directory row whose namespace is not above the one before it.
     #[error("the directory row of namespace {namespace} does not follow the one before it")]
-    PartitionOutOfOrder { namespace: u64 },
+    PartitionOutOfOrder {
+        /// The namespace of the row.
+        namespace: u64,
+    },
+    /// A directory row with neither a batch nor a proof.
     #[error("the directory row of namespace {namespace} has neither a batch nor a proof")]
-    EmptyPartition { namespace: u64 },
+    EmptyPartition {
+        /// The namespace of the row.
+        namespace: u64,
+    },
+    /// A directory row whose batch or proof rows are outside their table, or
+    /// do not start where the rows of the partition before it end.
     #[error("the rows of namespace {namespace} do not follow the rows before them")]
-    RowRange { namespace: u64 },
+    RowRange {
+        /// The namespace of the row.
+        namespace: u64,
+    },
+    /// A directory row whose data does not start where the data before it
+    /// ends, or whose length is not the sum of its blobs.
     #[error("the data of namespace {namespace} does not match its batches")]
-    DataRange { namespace: u64 },
+    DataRange {
+        /// The namespace of the row.
+        namespace: u64,
+    },
+    /// A directory row whose messages are not the sum of its batches', or
+    /// whose claimed offsets would pass `u64::MAX`.
     #[error("the messages of namespace {namespace} do not match its batches or its claim")]
-    MessageCount { namespace: u64 },
+    MessageCount {
+        /// The namespace of the row.
+        namespace: u64,
+    },
+    /// A batch row without messages or bytes, or with bytes where the layout
+    /// has zeros.
     #[error("batch row {row} is not a valid batch")]
-    InvalidBatch { row: u32 },
+    InvalidBatch {
+        /// The row in the batch table, from 0.
+        row: u32,
+    },
+    /// A proof row without messages, whose offsets pass `u64::MAX`, or with
+    /// bytes where the layout has zeros.
     #[error("proof row {row} is not a valid proof")]
-    InvalidProof { row: u32 },
+    InvalidProof {
+        /// The row in the proof table, from 0.
+        row: u32,
+    },
+    /// A proof that does not start where the proof of the partition before it
+    /// ends.
     #[error("the proofs of namespace {namespace} skip or repeat offsets at {base_offset}")]
-    ProofGap { namespace: u64, base_offset: u64 },
+    ProofGap {
+        /// The namespace of the partition.
+        namespace: u64,
+        /// The base offset of the proof that does not follow.
+        base_offset: u64,
+    },
+    /// A proof that names the object that holds it, while a proof can only
+    /// name an earlier object.
     #[error("a proof of namespace {namespace} names the object that holds it")]
-    SelfProof { namespace: u64 },
+    SelfProof {
+        /// The namespace of the partition.
+        namespace: u64,
+    },
+    /// Batch or proof rows after the rows of the last directory row.
     #[error("some batch or proof rows belong to no partition")]
     UnclaimedRows,
+    /// A blob longer than `u32::MAX` bytes, which a batch row cannot hold.
     #[error("a blob of {length} bytes of namespace {namespace} is too long for a batch row")]
-    BlobTooLong { namespace: u64, length: u64 },
+    BlobTooLong {
+        /// The namespace of the partition.
+        namespace: u64,
+        /// The bytes of the blob.
+        length: u64,
+    },
+    /// More than [`FRESH_OBJECT_DATA_BYTES_MAX`] bytes of data in more than
+    /// one batch, or more data than this host can hold in memory.
     #[error("{length} bytes of data in more than one batch are over the limit of an object")]
-    DataTooLong { length: u64 },
+    DataTooLong {
+        /// The bytes of data of the object.
+        length: u64,
+    },
 }
 
 impl FreshDirectoryRow {
@@ -512,13 +623,13 @@ impl FreshIndex {
         {
             return Err(FreshObjectError::UnknownMagic(*magic));
         }
-        let Some(header) = prefix.first_chunk::<FRESH_HEADER_SIZE>() else {
+        let Some(header_bytes) = prefix.first_chunk::<FRESH_HEADER_SIZE>() else {
             return Err(FreshObjectError::Incomplete {
                 have,
                 need: FRESH_HEADER_SIZE as u64,
             });
         };
-        let mut fields = Fields(&header[MAGIC.len()..]);
+        let mut fields = Fields(&header_bytes[MAGIC.len()..]);
         let header = FreshObjectHeader {
             object_id: FreshObjectId::from_raw(fields.u128()),
             cluster_uid: fields.u128(),
@@ -572,6 +683,7 @@ impl FreshIndex {
         )
     }
 
+    /// Who wrote the object, and when.
     #[must_use]
     pub const fn header(&self) -> &FreshObjectHeader {
         &self.header
@@ -601,11 +713,14 @@ impl FreshIndex {
         &self.directory
     }
 
+    /// The batch table: the batches of each directory row in turn, each in
+    /// the order the writer gave them.
     #[must_use]
     pub fn batches(&self) -> &[FreshBatchRow] {
         &self.batches
     }
 
+    /// The proof table: the proofs of each directory row in turn.
     #[must_use]
     pub fn proofs(&self) -> &[FreshProofRow] {
         &self.proofs
@@ -637,6 +752,8 @@ impl FreshIndex {
         positions.iter().copied().zip(batches)
     }
 
+    /// The proofs of `row`, ascending by offset, each starting where the one
+    /// before it ends.
     #[must_use]
     pub fn proofs_of(&self, row: &FreshDirectoryRow) -> &[FreshProofRow] {
         self.proofs.get(row.proof_range()).unwrap_or_default()
@@ -960,6 +1077,11 @@ impl Fields<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::fresh::FreshObject;

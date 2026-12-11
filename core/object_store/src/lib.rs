@@ -38,12 +38,15 @@
 //! tests, [`RecordingStore`] shows which calls reach a provider, and
 //! [`contract`] holds the cases that providers pass.
 
-// Every future here runs on the shard that owns it and never crosses threads.
-#![allow(clippy::future_not_send)]
+#![expect(
+    clippy::future_not_send,
+    reason = "every future here runs on the shard that owns it and never crosses threads"
+)]
 
 mod backend;
 mod byte_cache;
 pub mod contract;
+mod copy;
 pub mod credentials;
 mod error;
 mod fresh;
@@ -70,6 +73,7 @@ mod topic;
 
 pub use backend::Backend;
 pub use byte_cache::{AHEAD_SHARE, Admission, ByteCache, Lookup, UNHELD_SHARE};
+pub use copy::{CopiedObject, CopySource};
 pub use error::{ErrorClass, ObjectStoreError};
 pub use fresh::{FreshObject, FreshObjectId, is_fresh_object};
 pub use fresh_index::{
@@ -102,8 +106,8 @@ pub use store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ListedObject, MAX_KEY_LEN,
     MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST, MAX_METADATA_LEN, ObjectMeta,
     ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, PutParts, StoredPart, SweptUploads, UserMetadata, validate_delete, validate_key,
-    validate_metadata, validate_prefix, validate_range,
+    PutOptions, PutParts, StoredPart, SweptUploads, UserMetadata, copies_unsupported,
+    validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
 };
 pub use tier::{
     ScopeCancelled, TierExecutor, TierJobCancelled, TierJobClass, TierJobHandle, TierJobRequest,

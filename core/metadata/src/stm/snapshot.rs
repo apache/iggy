@@ -18,9 +18,11 @@
 use iggy_binary_protocol::IGGY_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::change_log::{ChangeLogEncoder, ChangeLogSnapshot, RingSnapshot};
-use crate::stm::stream::{StreamsCapture, StreamsEncoder, StreamsSnapshot};
+use crate::stm::segment::StreamSegmentRef;
+use crate::stm::stream::{Stream, StreamsCapture, StreamsEncoder, StreamsSnapshot};
 use crate::stm::user::{UsersEncoder, UsersSnapshot};
 
 /// The snapshot format version written by this build.
@@ -29,7 +31,7 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// fields change, including nested fields: `MessagePack` encodes structs
 /// positionally, so a layout change can reinterpret bytes without an error.
 ///
-/// [`MetadataSnapshot::decode`] accepts versions 21 and 22. It checks the
+/// [`MetadataSnapshot::decode`] accepts versions 21 through 24. It checks the
 /// version before deserializing the payload.
 ///
 /// Version 2: `status` sits at reply-header offset 216 (version 1 carried a
@@ -96,7 +98,19 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// Version 22: `StreamsSnapshot` gained `cluster`, the membership revision,
 /// the admission operations and their request identities, as a trailing,
 /// defaulted field, so version 21 stays readable.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 22;
+///
+/// Version 23: `StreamsSnapshot` gained `segments`, the segment files that
+/// hold the streams, as a trailing, defaulted field. A root lists its streams
+/// inline or in segment files, never both. A snapshot of version 21 or 22 has
+/// no list, so it reads as a root with every stream inline.
+///
+/// Version 24: `ClusterState` gained the static disk bindings, the partition
+/// moves, the metadata group's committed voters and the transitions of its
+/// own voters, the store claim and the settled store objects of each node,
+/// and each `PartitionSnapshot` its configuration epoch, member
+/// disks, epoch view and move in progress, all as trailing, defaulted fields,
+/// so versions 21 through 23 stay readable.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 24;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -104,6 +118,16 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 22;
 /// the token each session was opened with. An older snapshot has neither, so
 /// it could only restore accounts and sessions that no credential proves, and
 /// is refused.
+///
+/// A node keeps a root of format 21 through 23 until its first checkpoint above the
+/// op of that root. A state transfer ships such a root as it is, and the receiver
+/// writes the bytes that it received. So a node of this build can hold one
+/// at any time: raise this minimum only together with the storage format
+/// marker of the server.
+///
+/// The minimum bounds the records of the segment files too. Each listed file
+/// holds records in the layout of its root, because the first checkpoint of a
+/// build on a root of another version writes every stream to new files.
 pub const MIN_READABLE_SNAPSHOT_FORMAT_VERSION: u32 = 21;
 
 /// The release that wrote a snapshot: the packed `iggy_binary_protocol` semver of
@@ -306,8 +330,8 @@ impl From<std::io::Error> for SnapshotError {
 /// (`impls::metadata::checkpoint_checksum`), so it no longer depends on this, but
 /// cross-replica state comparison and any future content-addressed transfer do: two
 /// replicas with identical state must serialize identically. Regression guards:
-/// `stream::tests::populated_streams_snapshot_reencode_is_byte_stable` and
-/// `impls::metadata::tests::populated_snapshot_reencode_and_checksum_are_stable`.
+/// `stream::tests::snapshots::populated_streams_snapshot_reencode_is_byte_stable` and
+/// `impls::metadata::tests::snapshots::populated_snapshot_reencode_and_checksum_are_stable`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSnapshot {
     /// The version of the snapshot format in use, reserved for breaking changes.
@@ -390,8 +414,8 @@ impl MetadataSnapshot {
         rmp_serde::to_vec(self).map_err(SnapshotError::Serialize)
     }
 
-    /// Decode a snapshot from msgpack bytes, refusing a format version this build
-    /// does not read.
+    /// Decode a self-contained snapshot from msgpack bytes, refusing a format
+    /// version this build does not read.
     ///
     /// The version is checked before the payload is deserialized, so a snapshot
     /// whose layout past that field is unknown is refused by version rather than by
@@ -401,28 +425,85 @@ impl MetadataSnapshot {
     /// [`SnapshotError::UnsupportedFormatVersion`] when the stamped version is
     /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`SNAPSHOT_FORMAT_VERSION`],
     /// or [`SnapshotError::Deserialize`] if `MessagePack` deserialization fails.
+    /// [`SnapshotError::InvalidState`] for a root that lists segment files and
+    /// for state that does not restore.
     pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let snapshot = Self::decode_root(bytes)?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    /// Decode a root, which can list segment files in place of its streams.
+    /// The state is not validated: the streams of such a root are in its
+    /// files.
+    ///
+    /// # Errors
+    /// As [`Self::decode`] for the version and the layout, and
+    /// [`SnapshotError::InvalidState`] for a root that holds streams inline
+    /// and lists segment files.
+    pub(crate) fn decode_root(bytes: &[u8]) -> Result<Self, SnapshotError> {
         // Bytes carrying no readable version are not a snapshot at all, so they fall
         // through to the deserializer, whose error names what actually went wrong.
         if let Some(version) = peek_format_version(bytes) {
             ensure_readable_format_version(version)?;
         }
         let snapshot: Self = rmp_serde::from_slice(bytes).map_err(SnapshotError::Deserialize)?;
-        snapshot.validate()?;
+        if snapshot
+            .streams
+            .as_ref()
+            .is_some_and(|streams| !streams.items.is_empty() && !streams.segments.is_empty())
+        {
+            return Err(SnapshotError::InvalidState(
+                "a root holds streams inline and lists segment files",
+            ));
+        }
         Ok(snapshot)
     }
 
+    /// Encode this self-contained snapshot as a root that lists `segments` in
+    /// place of its streams. The streams leave the snapshot for the encode
+    /// and return after it, so no stream is copied.
+    ///
+    /// # Errors
+    /// [`SnapshotError::InvalidState`] without a streams section, else as
+    /// [`Self::encode`].
+    pub(crate) fn encode_root(
+        &mut self,
+        segments: &[StreamSegmentRef],
+    ) -> Result<Vec<u8>, SnapshotError> {
+        let Some(streams) = &mut self.streams else {
+            return Err(SnapshotError::InvalidState(
+                "a snapshot without a streams section lists no segment file",
+            ));
+        };
+        let items = std::mem::take(&mut streams.items);
+        streams.segments = segments.to_vec();
+        let root = self.encode();
+        if let Some(streams) = &mut self.streams {
+            streams.items = items;
+            streams.segments.clear();
+        }
+        root
+    }
+
+    /// Every restore validates first, so the refusal of listed segment files
+    /// here keeps a root from restoring as an empty catalog.
     pub(crate) fn validate(&self) -> Result<(), SnapshotError> {
+        if let Some(streams) = &self.streams {
+            streams.validate_segments_folded()?;
+        }
         validate_credentials(
             self.users.as_ref(),
             self.client_table.as_ref(),
             self.sequence_number,
         )?;
         if let Some(streams) = &self.streams {
+            streams.validate_stream_keys()?;
             streams.validate_ownership_history(self.sequence_number)?;
             streams.validate_partition_members()?;
             streams.validate_partition_order()?;
             streams.cluster.validate()?;
+            streams.validate_partition_moves()?;
         }
         self.change_log.validate(self.sequence_number)
     }
@@ -452,33 +533,63 @@ fn validate_credentials(
     Ok(())
 }
 
-/// The state of one commit in the shape of [`MetadataSnapshot`], with the streams
-/// section held by pointer.
+/// The state of one commit as a checkpoint writes it: the root in the shape of
+/// [`MetadataSnapshot`], and the streams for the segment files of the
+/// checkpoint, held by pointer.
 ///
-/// Taking it copies no stream (see [`StreamsCapture`]), so it can be encoded
-/// while the state machines move on. `CaptureEncoder` writes the bytes
-/// [`MetadataSnapshot::encode`] writes for the same state: the fields keep the
-/// order and types of [`MetadataSnapshot`], and the streams section encodes as a
-/// [`StreamsSnapshot`].
+/// Taking it copies no stream, so it can be encoded while the state machines
+/// move on. `CaptureEncoder` writes the bytes [`MetadataSnapshot::encode`]
+/// writes for the root: the fields keep the order and types of
+/// [`MetadataSnapshot`], and the streams section encodes as a
+/// [`StreamsSnapshot`] that holds no stream.
 #[derive(Debug)]
 pub struct MetadataCapture {
     pub(crate) version: u32,
     pub(crate) created_at: u64,
     pub(crate) sequence_number: u64,
     pub(crate) users: Option<UsersSnapshot>,
+    /// The streams section of the root. It holds no stream: `changes` holds
+    /// the streams.
     pub(crate) streams: Option<StreamsCapture>,
     pub(crate) client_table: Option<consensus::ClientTableSnapshot>,
     pub(crate) change_log: ChangeLogSnapshot,
     pub(crate) writer_release: u32,
+    /// The op of the checkpoint whose segment files this capture builds on.
+    /// `changes` holds the streams written after it. Without one, `changes`
+    /// holds every stream.
+    pub(crate) floor: Option<u64>,
+    /// The streams that the segment files of this checkpoint hold, ascending
+    /// by id, with `None` for a stream that is gone.
+    pub(crate) changes: Vec<(usize, Option<Arc<Stream>>)>,
+    /// The streams of the commit. The files of the floor and of `changes`
+    /// fold to that many.
+    pub(crate) stream_count: usize,
+    /// The op and the root checksum of the checkpoint that the capture was
+    /// taken against. Its writer refuses it once another checkpoint is the
+    /// last one.
+    pub(crate) reference: (u64, u128),
+    /// Every stream of the same commit, for the check of the checkpoint
+    /// after its write.
+    #[cfg(any(test, feature = "simulator"))]
+    pub(crate) every_stream: Option<StreamsCapture>,
 }
 
 impl MetadataCapture {
     /// Capture the state machines of `stm`. The client table and the change log
     /// are not state machines, so the caller folds them in.
     ///
+    /// `floor` is the op of the checkpoint whose segment files the capture
+    /// builds on. The capture then holds the streams written after it.
+    /// Without a `floor` it holds every stream.
+    ///
     /// # Errors
     /// Whatever a state machine's [`FillSnapshot`] returns.
-    pub fn create<T>(stm: &T, sequence_number: u64, created_at: u64) -> Result<Self, SnapshotError>
+    pub fn create<T>(
+        stm: &T,
+        sequence_number: u64,
+        created_at: u64,
+        floor: Option<u64>,
+    ) -> Result<Self, SnapshotError>
     where
         T: FillSnapshot<Self>,
     {
@@ -491,6 +602,12 @@ impl MetadataCapture {
             client_table: None,
             change_log: ChangeLogSnapshot::default(),
             writer_release: SNAPSHOT_WRITER_RELEASE,
+            floor,
+            changes: Vec::new(),
+            stream_count: 0,
+            reference: (0, 0),
+            #[cfg(any(test, feature = "simulator"))]
+            every_stream: None,
         };
         stm.fill_snapshot(&mut capture)?;
         Ok(capture)
@@ -507,6 +624,27 @@ impl MetadataCapture {
             self.client_table.as_ref(),
             self.sequence_number,
         )
+    }
+
+    /// Make the root list `segments` in place of its streams.
+    ///
+    /// # Errors
+    /// [`SnapshotError::InvalidState`] for a list with no streams section to
+    /// hold it.
+    pub(crate) fn list_segments(
+        &mut self,
+        segments: Vec<StreamSegmentRef>,
+    ) -> Result<(), SnapshotError> {
+        match &mut self.streams {
+            Some(streams) => streams.segments = segments,
+            None if segments.is_empty() => {}
+            None => {
+                return Err(SnapshotError::InvalidState(
+                    "a capture without a streams section lists no segment file",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) const fn into_encoder(self) -> CaptureEncoder {
@@ -538,7 +676,8 @@ pub(crate) struct CaptureEncoder {
 enum CaptureStep {
     Head,
     Users(UsersEncoder),
-    Streams(StreamsEncoder),
+    /// Boxed because the cluster state it carries outweighs every other step.
+    Streams(Box<StreamsEncoder>),
     ClientTable,
     ClientSlots(ArraySteps<(u32, consensus::ClientEntrySnapshot)>),
     ChangeLog(ChangeLogEncoder),
@@ -599,7 +738,7 @@ impl CaptureEncoder {
 
     fn streams_step(&mut self, out: &mut Vec<u8>) -> Result<CaptureStep, SnapshotError> {
         Ok(if let Some(streams) = self.capture.streams.take() {
-            CaptureStep::Streams(StreamsEncoder::from(streams))
+            CaptureStep::Streams(Box::new(StreamsEncoder::from(streams)))
         } else {
             encode_value(out, &None::<StreamsSnapshot>)?;
             CaptureStep::ClientTable
@@ -968,19 +1107,40 @@ macro_rules! impl_fill_restore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::stm::ApplyContext;
     use crate::stm::cluster::ClusterState;
-    use crate::stm::cluster::tests::{EXPIRES_US, admission_request, cancel, endpoint};
+    use crate::stm::cluster::tests::{
+        EXPIRES_US, admission_request, cancel, cut, endpoint, learner_fixture, movable,
+        move_partition, promote, report,
+    };
+    use crate::stm::cluster::{BootstrapPhase, MovePhase};
     use crate::stm::consumer_group::ConsumerGroupSnapshot;
+    use crate::stm::lifecycle::LifecycleIntent;
+    use crate::stm::result::ApplyReply;
+    use crate::stm::segment::StreamSegmentRef;
+    use crate::stm::shadow::RetiredOrigin;
+    use crate::stm::store_duties::{StoreClaim, StoreDuties, StoreRelease};
     use crate::stm::stream::{
-        PartitionSnapshot, StatsSnapshot, StreamSnapshot, StreamsSnapshot, TopicSnapshot,
+        PartitionSnapshot, StatsSnapshot, StreamSnapshot, Streams, StreamsInner, StreamsSnapshot,
+        TopicSnapshot,
     };
     use crate::stm::user::{PersonalAccessTokenSnapshot, UserSnapshot, Users};
     use iggy_binary_protocol::requests::cluster::{BindClusterNodeRequest, WireClusterAction};
     use iggy_common::{
         HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
+        StorageIncarnation,
+    };
+    use server_common::sharding::IggyNamespace;
+    use std::collections::BTreeMap;
+    use std::error::Error as _;
+
+    const LISTED_SEGMENT: StreamSegmentRef = StreamSegmentRef {
+        id: 4,
+        run: 3,
+        len: 64,
+        checksum: 0x5eed,
     };
 
     #[test]
@@ -1005,7 +1165,7 @@ mod tests {
         const CREATED_AT: u64 = 1_700_000_000_000_000;
         let mut expected = MetadataSnapshot::new(7);
         expected.created_at = CREATED_AT;
-        let mut encoder = MetadataCapture::create(&(), 7, CREATED_AT)
+        let mut encoder = MetadataCapture::create(&(), 7, CREATED_AT, None)
             .unwrap()
             .into_encoder();
 
@@ -1042,7 +1202,7 @@ mod tests {
         let mut expected = MetadataSnapshot::new(7);
         expected.created_at = CREATED_AT;
         expected.client_table = Some(client_table.clone());
-        let mut capture = MetadataCapture::create(&(), 7, CREATED_AT).unwrap();
+        let mut capture = MetadataCapture::create(&(), 7, CREATED_AT, None).unwrap();
         capture.client_table = Some(client_table);
         let mut encoder = capture.into_encoder();
 
@@ -1110,7 +1270,7 @@ mod tests {
         let mut expected = MetadataSnapshot::new(7);
         expected.created_at = CREATED_AT;
         expected.users = Some(users.clone());
-        let mut capture = MetadataCapture::create(&(), 7, CREATED_AT).unwrap();
+        let mut capture = MetadataCapture::create(&(), 7, CREATED_AT, None).unwrap();
         capture.users = Some(users);
         let mut encoder = capture.into_encoder();
 
@@ -1141,7 +1301,7 @@ mod tests {
         // operator's boot reading one field's bytes as another's. Changing either
         // number is the reminder to change the other.
         const FIELD_COUNT: u32 = 8;
-        const PINNED_VERSION: u32 = 22;
+        const PINNED_VERSION: u32 = 24;
 
         let encoded = MetadataSnapshot::new(0).encode().unwrap();
         let mut cursor = encoded.as_slice();
@@ -1166,10 +1326,17 @@ mod tests {
         // actually grows need their own pins.
         const TOPIC_FIELD_COUNT: u32 = 12;
         const STREAM_FIELD_COUNT: u32 = 8;
-        const STREAMS_FIELD_COUNT: u32 = 6;
-        const CLUSTER_FIELD_COUNT: u32 = 3;
-        const ADMISSION_FIELD_COUNT: u32 = 11;
+        const STREAMS_FIELD_COUNT: u32 = 7;
+        const CLUSTER_FIELD_COUNT: u32 = 9;
+        const STORE_DUTIES_FIELD_COUNT: u32 = 2;
+        const STORE_CLAIM_FIELD_COUNT: u32 = 4;
+        const STORE_RELEASE_FIELD_COUNT: u32 = 2;
+        const METADATA_TRANSITION_FIELD_COUNT: u32 = 9;
+        const ADMISSION_FIELD_COUNT: u32 = 12;
         const REQUEST_FIELD_COUNT: u32 = 2;
+        const MOVE_FIELD_COUNT: u32 = 14;
+        const STORED_CONFIGURATION_FIELD_COUNT: u32 = 3;
+        const SEGMENT_REF_FIELD_COUNT: u32 = 4;
         const USER_FIELD_COUNT: u32 = 8;
         const PERSONAL_ACCESS_TOKEN_FIELD_COUNT: u32 = 5;
         const CLIENT_ENTRY_FIELD_COUNT: u32 = 8;
@@ -1180,8 +1347,8 @@ mod tests {
         // Version 5 appended `created_view` the same way. Version 10 dropped
         // `purge_generation` from the middle, which no default can cover.
         // `members`, `retirement_debt_op` and `created_op` are appended with
-        // defaults.
-        const PARTITION_FIELD_COUNT: u32 = 9;
+        // defaults, and so are the four configuration fields of version 24.
+        const PARTITION_FIELD_COUNT: u32 = 13;
 
         let client_table = consensus::ClientTableSnapshot {
             slots: Vec::new(),
@@ -1247,6 +1414,10 @@ mod tests {
             members: Vec::new(),
             retirement_debt_op: 0,
             created_op: 0,
+            configuration_epoch: 0,
+            incarnations: Vec::new(),
+            epoch_view: 0,
+            transition: None,
         };
         let encoded = rmp_serde::to_vec(&partition).unwrap();
         assert_eq!(
@@ -1283,6 +1454,7 @@ mod tests {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
+            segments: Vec::new(),
         };
         let encoded = rmp_serde::to_vec(&streams).unwrap();
         assert_eq!(
@@ -1298,6 +1470,30 @@ mod tests {
             CLUSTER_FIELD_COUNT,
             "ClusterState's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
+        let store = stored_duties();
+        for (encoded, count, name) in [
+            (
+                rmp_serde::to_vec(&store).unwrap(),
+                STORE_DUTIES_FIELD_COUNT,
+                "StoreDuties",
+            ),
+            (
+                rmp_serde::to_vec(&store.claim).unwrap(),
+                STORE_CLAIM_FIELD_COUNT,
+                "StoreClaim",
+            ),
+            (
+                rmp_serde::to_vec(&store.releases[&1]).unwrap(),
+                STORE_RELEASE_FIELD_COUNT,
+                "StoreRelease",
+            ),
+        ] {
+            assert_eq!(
+                rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+                count,
+                "{name}'s field count changed, bump SNAPSHOT_FORMAT_VERSION with it"
+            );
+        }
         let mut admission = cluster.admissions[&40].clone();
         admission.endpoint.tcp = 1;
         admission.endpoint.quic = 2;
@@ -1306,11 +1502,13 @@ mod tests {
         admission.endpoint.replica = 5;
         let encoded = rmp_serde::to_vec(&admission).unwrap();
         assert_eq!(encoded, [
-            b"\x9b(\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x03\x97\xa6joiner\xa810" as &[u8],
+            b"\x9c(\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x03\x97\xa6joiner\xa810" as &[u8],
             b".0.0.9\x01\x02\x03\x04\x05\xc0\xd9@6b6b6b6b6b6b6b6b6b" as &[u8],
             b"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b" as &[u8],
             b"6b6b6b6b6b6b6b\xd9 ffffffffffffffff" as &[u8],
             b"fffffffffffffffd\xcd\x03\xe8\xce\x00\x1e\x84\x80)\xa5Bound" as &[u8],
+            b"\xdc\x00\x20" as &[u8],
+            &[11; 32],
         ].concat());
         assert_eq!(
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
@@ -1332,6 +1530,92 @@ mod tests {
             states,
             [&b"\xa9Cancelled"[..], b"\xa5Bound", b"\xa7Pending"],
             "AdmissionState writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
+        );
+        let mut moving = movable();
+        reply_ok(&move_partition(&mut moving, 20, 0, &[0, 1, 3], 3));
+        let record = &moving.cluster.moves[&20];
+        let encoded = rmp_serde::to_vec(record).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            MOVE_FIELD_COUNT,
+            "MoveRecord's field count changed, so bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let encoded = rmp_serde::to_vec(&record.target).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            STORED_CONFIGURATION_FIELD_COUNT,
+            "StoredConfiguration's field count changed, so bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let phases: Vec<Vec<u8>> = [
+            MovePhase::Staging,
+            MovePhase::CutCommitted {
+                cut_op: 1,
+                cut_checksum: 2,
+                cut_view: 3,
+                target_view: 4,
+            },
+            MovePhase::Confirmed {
+                cut_op: 1,
+                cut_checksum: 2,
+                target_view: 4,
+                confirm_op: 2,
+            },
+            MovePhase::Completed,
+            MovePhase::Abandoned,
+        ]
+        .iter()
+        .map(|phase| rmp_serde::to_vec(phase).unwrap())
+        .collect();
+        assert_eq!(
+            phases,
+            [
+                &b"\xa7Staging"[..],
+                b"\x81\xacCutCommitted\x94\x01\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x03\x04",
+                b"\x81\xa9Confirmed\x94\x01\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04\x02",
+                b"\xa9Completed",
+                b"\xa9Abandoned",
+            ],
+            "MovePhase writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
+        );
+        let mut growing = learner_fixture();
+        reply_ok(&promote(&mut growing, 20, &[3], 0));
+        let encoded = rmp_serde::to_vec(&growing.cluster.metadata_transitions[&20]).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            METADATA_TRANSITION_FIELD_COUNT,
+            "MetadataTransitionRecord's field count changed, so bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let phases: Vec<Vec<u8>> = [
+            BootstrapPhase::Authorized,
+            BootstrapPhase::Cut {
+                cut_op: 1,
+                cut_view: 3,
+                target_view: 4,
+            },
+            BootstrapPhase::Confirmed {
+                cut_op: 1,
+                target_view: 4,
+                confirm_op: 2,
+            },
+        ]
+        .iter()
+        .map(|phase| rmp_serde::to_vec(phase).unwrap())
+        .collect();
+        assert_eq!(
+            phases,
+            [
+                &b"\xa7Staging"[..],
+                b"\x81\xacCutCommitted\x93\x01\x03\x04",
+                b"\x81\xa9Confirmed\x93\x01\x04\x02",
+            ],
+            "BootstrapPhase writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
+        );
+
+        let encoded = rmp_serde::to_vec(&LISTED_SEGMENT).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            SEGMENT_REF_FIELD_COUNT,
+            "StreamSegmentRef's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
 
         let user = crate::stm::user::UserSnapshot {
@@ -1497,6 +1781,31 @@ mod tests {
             peek_sequence_number(&short),
             Err(SnapshotError::Deserialize(_))
         ));
+    }
+
+    #[test]
+    fn given_a_header_of_only_the_leading_fields_when_peeking_sequence_number_should_read_it() {
+        let header = rmp_serde::to_vec(&(SNAPSHOT_FORMAT_VERSION, 0u64, 5u64)).unwrap();
+        assert_eq!(peek_sequence_number(&header).unwrap(), 5);
+    }
+
+    #[test]
+    fn given_a_failure_with_a_cause_when_reading_its_source_should_return_the_cause() {
+        let cause = || std::io::Error::other("disk gone");
+        for error in [
+            SnapshotError::Io(cause()),
+            SnapshotError::Persist {
+                stage: PersistStage::Rename,
+                source: cause(),
+            },
+        ] {
+            assert_eq!(
+                error.source().map(ToString::to_string).as_deref(),
+                Some("disk gone"),
+                "{error}"
+            );
+        }
+        assert!(SnapshotError::Truncated { size: 3 }.source().is_none());
     }
 
     #[test]
@@ -1670,6 +1979,7 @@ mod tests {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
+            segments: Vec::new(),
             revision: 0,
             namespace_revision: 0,
             items: vec![(3, stream)],
@@ -1687,9 +1997,35 @@ mod tests {
         ));
     }
 
+    /// A streams section with `items` and `segments`.
+    fn streams_section(
+        items: Vec<(usize, StreamSnapshot)>,
+        segments: Vec<StreamSegmentRef>,
+    ) -> StreamsSnapshot {
+        StreamsSnapshot {
+            items,
+            revision: 0,
+            namespace_revision: 0,
+            lifecycle_intents: BTreeMap::new(),
+            retired_origins: BTreeMap::new(),
+            cluster: ClusterState::default(),
+            segments,
+        }
+    }
+
+    fn inline_stream() -> (usize, StreamSnapshot) {
+        let stats = StatsSnapshot {
+            size_bytes: 0,
+            messages_count: 0,
+            segments_count: 0,
+        };
+        (3, stream_snapshot_fixture(3, "orders", stats))
+    }
+
     #[test]
     fn given_cluster_records_when_round_tripping_a_snapshot_should_keep_them() {
-        let cluster = admitted_cluster();
+        let mut cluster = admitted_cluster();
+        cluster.store = stored_duties();
         let mut snapshot = MetadataSnapshot::new(50);
         snapshot.streams = Some(StreamsSnapshot {
             cluster: cluster.clone(),
@@ -1749,24 +2085,441 @@ mod tests {
     }
 
     #[test]
-    fn decode_refuses_any_other_format_version() {
-        // Newer and older than the readable window alike, both directions are the
-        // same refusal. Version 0 is what a zeroed or absent stamp reads as.
-        for forged in [
-            SNAPSHOT_FORMAT_VERSION + 1,
-            MIN_READABLE_SNAPSHOT_FORMAT_VERSION - 1,
-            0,
+    fn given_a_version_22_snapshot_when_decoding_should_read_no_moves_and_static_partitions() {
+        // The version 22 shapes: `ClusterState` without static disks and
+        // moves, `PartitionSnapshot` without its configuration.
+        #[derive(serde::Serialize)]
+        struct ClusterVersion22 {
+            revision: u64,
+            admissions: std::collections::BTreeMap<u64, crate::stm::cluster::AdmissionRecord>,
+            requests: std::collections::BTreeMap<u128, crate::stm::cluster::RequestRecord>,
+        }
+        #[derive(serde::Serialize)]
+        struct PartitionVersion22 {
+            id: usize,
+            consensus_group_id: u64,
+            created_at: IggyTimestamp,
+            created_revision: u64,
+            deleted_up_to_offset: u64,
+            created_view: u32,
+            members: Vec<u8>,
+            retirement_debt_op: u64,
+            created_op: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct StreamsVersion22 {
+            items: Vec<(usize, StreamSnapshot)>,
+            revision: u64,
+            namespace_revision: u64,
+            lifecycle_intents:
+                std::collections::BTreeMap<u64, crate::stm::lifecycle::LifecycleIntent>,
+            retired_origins: std::collections::BTreeMap<String, crate::stm::shadow::RetiredOrigin>,
+            cluster: ClusterVersion22,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            segments: Option<Vec<StreamSegmentRef>>,
+        }
+        #[derive(serde::Serialize)]
+        struct SnapshotVersion22 {
+            version: u32,
+            created_at: u64,
+            sequence_number: u64,
+            users: Option<UsersSnapshot>,
+            streams: Option<StreamsVersion22>,
+            client_table: Option<consensus::ClientTableSnapshot>,
+            change_log: ChangeLogSnapshot,
+            writer_release: u32,
+        }
+        let admitted = admitted_cluster();
+        let mut written = SnapshotVersion22 {
+            version: 22,
+            created_at: 0,
+            sequence_number: 50,
+            users: None,
+            streams: Some(StreamsVersion22 {
+                items: Vec::new(),
+                revision: 4,
+                namespace_revision: 4,
+                lifecycle_intents: std::collections::BTreeMap::new(),
+                retired_origins: std::collections::BTreeMap::new(),
+                segments: None,
+                cluster: ClusterVersion22 {
+                    revision: admitted.revision,
+                    admissions: admitted.admissions.clone(),
+                    requests: admitted.requests.clone(),
+                },
+            }),
+            client_table: None,
+            change_log: MetadataSnapshot::new(50).change_log,
+            writer_release: SNAPSHOT_WRITER_RELEASE,
+        };
+
+        let decoded = MetadataSnapshot::decode(&rmp_serde::to_vec(&written).unwrap()).unwrap();
+        assert_eq!(decoded.version, 22);
+        assert_eq!(decoded.streams.unwrap().cluster, admitted);
+
+        written.version = 23;
+        written.streams.as_mut().unwrap().segments = Some(vec![LISTED_SEGMENT]);
+        let root = MetadataSnapshot::decode_root(&rmp_serde::to_vec(&written).unwrap()).unwrap();
+        let streams = root.streams.unwrap();
+        assert_eq!(streams.cluster, admitted);
+        assert_eq!(streams.segments, [LISTED_SEGMENT]);
+
+        let partition = PartitionVersion22 {
+            id: 3,
+            consensus_group_id: 7,
+            created_at: IggyTimestamp::from(9),
+            created_revision: 2,
+            deleted_up_to_offset: 0,
+            created_view: 5,
+            members: vec![2, 0, 1],
+            retirement_debt_op: 0,
+            created_op: 4,
+        };
+        let decoded: PartitionSnapshot =
+            rmp_serde::from_slice(&rmp_serde::to_vec(&partition).unwrap()).unwrap();
+        assert_eq!(
+            (
+                decoded.members,
+                decoded.configuration_epoch,
+                decoded.incarnations,
+                decoded.epoch_view,
+                decoded.transition,
+            ),
+            (vec![2, 0, 1], 0, Vec::new(), 0, None)
+        );
+    }
+
+    #[test]
+    fn given_a_cluster_section_without_metadata_voters_when_decoding_should_read_the_static_roster_as_voters()
+     {
+        // A `ClusterState` written before the metadata group's own
+        // voters joined it as trailing fields.
+        #[derive(serde::Serialize)]
+        struct ClusterWithoutMetadataVoters {
+            revision: u64,
+            admissions: std::collections::BTreeMap<u64, crate::stm::cluster::AdmissionRecord>,
+            requests: std::collections::BTreeMap<u128, crate::stm::cluster::RequestRecord>,
+            static_bindings: std::collections::BTreeMap<u8, iggy_common::StorageIncarnation>,
+            moves: std::collections::BTreeMap<u64, crate::stm::cluster::MoveRecord>,
+        }
+        let mut moving = movable();
+        reply_ok(&move_partition(&mut moving, 20, 0, &[0, 1, 3], 3));
+        let mut expected = moving.cluster.clone();
+        expected.metadata_configuration = None;
+        let written = ClusterWithoutMetadataVoters {
+            revision: expected.revision,
+            admissions: expected.admissions.clone(),
+            requests: expected.requests.clone(),
+            static_bindings: expected.static_bindings.clone(),
+            moves: expected.moves.clone(),
+        };
+
+        let decoded: ClusterState =
+            rmp_serde::from_slice(&rmp_serde::to_vec(&written).unwrap()).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.metadata_configuration(), None);
+        assert_eq!(decoded.metadata_transition(), None);
+    }
+
+    #[test]
+    fn given_a_metadata_group_in_transition_when_round_tripping_should_keep_its_voters_and_record()
+    {
+        let mut growing = learner_fixture();
+        reply_ok(&promote(&mut growing, 20, &[3], 0));
+        let staged = iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest::MetadataStaged {
+            operation_id: 20,
+            node: 3,
+            incarnation: 0x13,
+        };
+        reply_ok(&report(&mut growing, staged, 21));
+        let cluster = growing.cluster.clone();
+        let mut snapshot = MetadataSnapshot::new(21);
+        Streams::from(growing).fill_snapshot(&mut snapshot).unwrap();
+
+        let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let restored = &decoded.streams.as_ref().unwrap().cluster;
+        assert_eq!(restored, &cluster);
+        assert_eq!(
+            restored.metadata_transition().map(|record| record.phase),
+            Some(BootstrapPhase::Authorized)
+        );
+        let mut contradicting = decoded.clone();
+        if let Some(streams) = contradicting.streams.as_mut() {
+            streams
+                .cluster
+                .metadata_transitions
+                .get_mut(&20)
+                .unwrap()
+                .staged_nodes = 0b1;
+        }
+        assert!(
+            MetadataSnapshot::decode(&contradicting.encode().unwrap()).is_err(),
+            "a staged node the target does not promote refuses the snapshot"
+        );
+    }
+
+    #[test]
+    fn given_a_partition_in_a_move_when_round_tripping_should_keep_both_and_refuse_either_without_the_other()
+     {
+        let mut inner = movable();
+        reply_ok(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
+        reply_ok(&report(&mut inner, cut(90, 5), 21));
+        let cluster = inner.cluster.clone();
+        let mut snapshot = MetadataSnapshot::new(21);
+        Streams::from(inner).fill_snapshot(&mut snapshot).unwrap();
+
+        let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let streams = decoded.streams.as_ref().unwrap();
+        assert_eq!(streams.cluster, cluster);
+        assert_eq!(
+            streams.items[0].1.topics[0].1.partitions[0].transition,
+            Some(20)
+        );
+        let restored: Streams = RestoreSnapshot::restore_snapshot(&decoded).unwrap();
+        assert_eq!(
+            restored.partition_move(IggyNamespace::new(0, 0, 0)),
+            cluster.moves.get(&20).cloned()
+        );
+
+        let mut dangling = decoded.clone();
+        dangling.streams.as_mut().unwrap().items[0].1.topics[0]
+            .1
+            .partitions[0]
+            .transition = None;
+        assert!(
+            dangling.validate().is_err(),
+            "a move in progress names no partition"
+        );
+        let mut unnamed = decoded;
+        unnamed.streams.as_mut().unwrap().items[0].1.topics[0]
+            .1
+            .partitions[1]
+            .transition = Some(20);
+        assert!(
+            unnamed.validate().is_err(),
+            "a partition names another partition's move"
+        );
+    }
+
+    #[track_caller]
+    fn reply_ok(reply: &ApplyReply) {
+        assert_eq!(reply.code, 0, "refused with {}", reply.code);
+    }
+
+    #[test]
+    fn given_a_root_that_lists_segments_when_decoding_should_need_its_segment_files() {
+        let mut root = MetadataSnapshot::new(9);
+        root.streams = Some(streams_section(Vec::new(), vec![LISTED_SEGMENT]));
+        let encoded = root.encode().unwrap();
+
+        let refused = MetadataSnapshot::decode(&encoded);
+        assert!(
+            matches!(
+                refused,
+                Err(SnapshotError::InvalidState(
+                    "the root needs its segment files"
+                ))
+            ),
+            "{refused:?}"
+        );
+        let root = MetadataSnapshot::decode_root(&encoded).unwrap();
+        let unfolded = root.validate();
+        assert!(
+            matches!(
+                unfolded,
+                Err(SnapshotError::InvalidState(
+                    "the root needs its segment files"
+                ))
+            ),
+            "a restore validates first, and must not see an empty catalog: {unfolded:?}"
+        );
+        let streams = root.streams.unwrap();
+        assert!(streams.items.is_empty());
+        assert_eq!(streams.segments, [LISTED_SEGMENT]);
+    }
+
+    #[test]
+    fn given_streams_inline_and_in_segments_when_decoding_a_root_should_refuse() {
+        let mut root = MetadataSnapshot::new(9);
+        root.streams = Some(streams_section(vec![inline_stream()], vec![LISTED_SEGMENT]));
+        let encoded = root.encode().unwrap();
+
+        for refused in [
+            MetadataSnapshot::decode(&encoded),
+            MetadataSnapshot::decode_root(&encoded),
         ] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(SnapshotError::InvalidState(
+                        "a root holds streams inline and lists segment files"
+                    ))
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_self_contained_snapshot_when_decoding_should_restore_its_bytes() {
+        let mut snapshot = MetadataSnapshot::new(9);
+        snapshot.streams = Some(streams_section(vec![inline_stream()], Vec::new()));
+        let encoded = snapshot.encode().unwrap();
+
+        for decoded in [
+            MetadataSnapshot::decode(&encoded),
+            MetadataSnapshot::decode_root(&encoded),
+        ] {
+            assert_eq!(decoded.unwrap().encode().unwrap(), encoded);
+        }
+    }
+
+    /// The format whose streams section ends ahead of the cluster records.
+    pub const FORMAT_TWENTY_ONE: u32 = 21;
+    /// The format whose streams section ends ahead of the segment list.
+    pub const FORMAT_TWENTY_TWO: u32 = 22;
+
+    /// `snapshot` as a build of format `shape` encoded it, stamped `version`.
+    /// The streams section holds the elements of that format only: it ends
+    /// ahead of a field that a later format added, it does not hold that
+    /// field empty.
+    pub fn encode_as_earlier_format(
+        snapshot: &MetadataSnapshot,
+        shape: u32,
+        version: u32,
+    ) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct EarlierStreams<'a> {
+            items: &'a [(usize, StreamSnapshot)],
+            revision: u64,
+            namespace_revision: u64,
+            lifecycle_intents: &'a BTreeMap<u64, LifecycleIntent>,
+            retired_origins: &'a BTreeMap<String, RetiredOrigin>,
+            /// `None` for format 21, whose section has five elements.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cluster: Option<&'a ClusterState>,
+        }
+        #[derive(Serialize)]
+        struct EarlierSnapshot<'a> {
+            version: u32,
+            created_at: u64,
+            sequence_number: u64,
+            users: &'a Option<UsersSnapshot>,
+            streams: Option<EarlierStreams<'a>>,
+            client_table: &'a Option<consensus::ClientTableSnapshot>,
+            change_log: &'a ChangeLogSnapshot,
+            writer_release: u32,
+        }
+        let streams = snapshot.streams.as_ref().map(|streams| {
+            assert!(
+                streams.segments.is_empty(),
+                "an earlier format holds every stream inline"
+            );
+            let cluster = match shape {
+                FORMAT_TWENTY_ONE => {
+                    assert_eq!(
+                        streams.cluster,
+                        ClusterState::default(),
+                        "format 21 holds no cluster record"
+                    );
+                    None
+                }
+                FORMAT_TWENTY_TWO => Some(&streams.cluster),
+                other => panic!("format {other} is not an earlier format"),
+            };
+            EarlierStreams {
+                items: &streams.items,
+                revision: streams.revision,
+                namespace_revision: streams.namespace_revision,
+                lifecycle_intents: &streams.lifecycle_intents,
+                retired_origins: &streams.retired_origins,
+                cluster,
+            }
+        });
+        rmp_serde::to_vec(&EarlierSnapshot {
+            version,
+            created_at: snapshot.created_at,
+            sequence_number: snapshot.sequence_number,
+            users: &snapshot.users,
+            streams,
+            client_table: &snapshot.client_table,
+            change_log: &snapshot.change_log,
+            writer_release: snapshot.writer_release,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn given_a_snapshot_of_an_earlier_format_when_decoding_should_read_its_streams_inline() {
+        /// An empty msgpack array, which is what this build writes for the
+        /// segment list of an inline root.
+        const EMPTY_LIST_BYTES: usize = 1;
+        let no_cluster_bytes = rmp_serde::to_vec(&ClusterState::default()).unwrap().len();
+        for (shape, cluster, absent_bytes) in [
+            (
+                FORMAT_TWENTY_ONE,
+                ClusterState::default(),
+                no_cluster_bytes + EMPTY_LIST_BYTES,
+            ),
+            (FORMAT_TWENTY_TWO, admitted_cluster(), EMPTY_LIST_BYTES),
+        ] {
+            let mut inline = MetadataSnapshot::new(9);
+            inline.streams = Some(StreamsSnapshot {
+                cluster,
+                ..streams_section(vec![inline_stream()], Vec::new())
+            });
+
+            // A root stamped with the format of this build and no list reads as
+            // an inline root too. This build never writes one.
+            for version in [shape, SNAPSHOT_FORMAT_VERSION] {
+                inline.version = version;
+                let as_this_build_writes_it = inline.encode().unwrap();
+                let encoded = encode_as_earlier_format(&inline, shape, version);
+                assert_eq!(
+                    encoded.len() + absent_bytes,
+                    as_this_build_writes_it.len(),
+                    "format {shape}: the image must end its streams section ahead of the later fields"
+                );
+
+                for decode in [MetadataSnapshot::decode, MetadataSnapshot::decode_root] {
+                    let decoded = decode(&encoded).unwrap_or_else(|refused| {
+                        panic!("format {shape} stamped {version}: {refused:?}")
+                    });
+                    assert_eq!(decoded.version, version);
+                    let streams = decoded.streams.as_ref().unwrap();
+                    assert_eq!(streams.items.len(), 1);
+                    assert_eq!(streams.segments, []);
+                    assert_eq!(decoded.encode().unwrap(), as_this_build_writes_it);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_refuses_any_format_version_outside_the_readable_window() {
+        // The stamps that this build reads, as literals: a change of either
+        // bound must be a decision, not a side effect.
+        const READABLE: std::ops::RangeInclusive<u32> = 21..=24;
+        // Version 0 is what a zeroed or absent stamp reads as.
+        for stamp in [0, 20, 21, 22, 23, 24, 25] {
             let mut snapshot = MetadataSnapshot::new(9);
-            snapshot.version = forged;
+            snapshot.version = stamp;
             let encoded = snapshot.encode().unwrap();
 
             match MetadataSnapshot::decode(&encoded) {
+                Ok(decoded) => {
+                    assert!(READABLE.contains(&stamp), "read a snapshot stamped {stamp}");
+                    assert_eq!(decoded.version, stamp);
+                }
                 Err(SnapshotError::UnsupportedFormatVersion { found, expected }) => {
-                    assert_eq!(found, forged);
+                    assert!(
+                        !READABLE.contains(&stamp),
+                        "refused a snapshot stamped {stamp}"
+                    );
+                    assert_eq!(found, stamp);
                     assert_eq!(expected, SNAPSHOT_FORMAT_VERSION);
                 }
-                other => panic!("expected an unsupported-version refusal, got {other:?}"),
+                other => panic!("stamped {stamp}: {other:?}"),
             }
         }
     }
@@ -1813,6 +2566,7 @@ mod tests {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
+            segments: Vec::new(),
             revision: 0,
             namespace_revision: 0,
             items: vec![(
@@ -1847,6 +2601,10 @@ mod tests {
                                 members: vec![2, 0, 1],
                                 retirement_debt_op: 9,
                                 created_op: 11,
+                                configuration_epoch: 0,
+                                incarnations: Vec::new(),
+                                epoch_view: 0,
+                                transition: None,
                             }],
                             consumer_groups: Vec::new(),
                             // Nonzero and distinct from every id above so the
@@ -1956,6 +2714,7 @@ mod tests {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
             cluster: ClusterState::default(),
+            segments: Vec::new(),
             revision: 0,
             namespace_revision: 0,
             items: vec![
@@ -2023,8 +2782,27 @@ mod tests {
     /// Request 5 admitted at op 38 and cancelled by request 6 at op 39, request
     /// 7 admitted at op 40 and bound to a disk at op 41, and request 8 admitted
     /// at op 42 and still pending.
+    fn stored_duties() -> StoreDuties {
+        StoreDuties {
+            claim: Some(StoreClaim {
+                node: 0,
+                incarnation: StorageIncarnation::from(0x10),
+                successor: Some(1),
+                revision: 9,
+            }),
+            releases: std::collections::BTreeMap::from([(
+                1,
+                StoreRelease {
+                    incarnation: StorageIncarnation::from(0x11),
+                    successor: Some(2),
+                },
+            )]),
+        }
+    }
+
     fn admitted_cluster() -> ClusterState {
         let mut cluster = ClusterState::default();
+        let partitions = StreamsInner::new();
         let at = IggyTimestamp::from(1_000);
         let context = |metadata_op| ApplyContext {
             metadata_op,
@@ -2037,17 +2815,24 @@ mod tests {
         let bind = BindClusterNodeRequest {
             operation_id: 40,
             storage_incarnation: u128::MAX - 2,
+            certificate: Some([11; 32]),
         };
         let applied = [
-            cluster.manage(&admission_request(5, 0, None, EXPIRES_US), &context(38), at),
-            cluster.manage(&cancel(6, 38, 38), &context(39), at),
+            cluster.manage(
+                &admission_request(5, 0, None, EXPIRES_US),
+                &partitions,
+                &context(38),
+                at,
+            ),
+            cluster.manage(&cancel(6, 38, 38), &partitions, &context(39), at),
             cluster.manage(
                 &admission_request(7, 39, None, EXPIRES_US),
+                &partitions,
                 &context(40),
                 at,
             ),
             cluster.bind(&bind, &context(41), at),
-            cluster.manage(&pending, &context(42), at),
+            cluster.manage(&pending, &partitions, &context(42), at),
         ];
         for reply in applied {
             assert_eq!(reply.code, 0);

@@ -48,10 +48,10 @@ use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::init_producer_id::ProducerIdAllocator;
 use crate::protocol::handlers::{
     alter_configs, api_versions, create_partitions, create_topics, decode_guarded, delete_groups,
-    delete_topics, describe_cluster, describe_configs, describe_groups, dispatch, fetch,
-    find_coordinator, heartbeat, incremental_alter_configs, init_producer_id, join_group,
-    leave_group, list_groups, list_offsets, metadata, offset_commit, offset_delete, offset_fetch,
-    produce, respond_or_close, sync_group,
+    delete_topics, describe_cluster, describe_configs, describe_groups, describe_log_dirs,
+    dispatch, fetch, find_coordinator, heartbeat, incremental_alter_configs, init_producer_id,
+    join_group, leave_group, list_groups, list_offsets, metadata, offset_commit, offset_delete,
+    offset_fetch, produce, respond_or_close, sync_group,
 };
 use crate::protocol::probe_board::ProbeBoard;
 use crate::protocol::sasl::{
@@ -286,6 +286,7 @@ static SUPPORTED_RANGES: &[ApiVersionRange] = &[
     delete_groups::RANGE,
     offset_delete::RANGE,
     describe_cluster::RANGE,
+    describe_log_dirs::RANGE,
 ];
 
 #[must_use]
@@ -422,6 +423,17 @@ impl GatewayState {
         }
     }
 
+    /// This state with probe rounds each `interval`, not each [`PROBE_INTERVAL`], for a test that
+    /// tells a record wait from a probe round.
+    ///
+    /// [`PROBE_INTERVAL`]: crate::protocol::probe_board::PROBE_INTERVAL
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_probe_interval(mut self, interval: Duration) -> Self {
+        self.probe_board = ProbeBoard::with_interval(interval);
+        self
+    }
+
     /// Who leads each partition now. This gateway leads everything without the coordinator log.
     #[must_use]
     pub fn placement(&self) -> Placement {
@@ -456,18 +468,10 @@ impl GatewayState {
 
     /// Turns on Kafka's `auto.create.topics.enable` behaviour for `Metadata` when `config` says
     /// so.
-    ///
-    /// # Errors
-    ///
-    /// [`KafkaProtocolError::InvalidConfig`](crate::error::KafkaProtocolError::InvalidConfig)
-    /// when creation is on and `config.partitions` is 0 or over Iggy's per-topic cap.
-    pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Result<Self> {
-        self.auto_topic_creation = if config.enabled {
-            Some(AutoTopicCreator::new(config.partitions)?)
-        } else {
-            None
-        };
-        Ok(self)
+    #[must_use]
+    pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Self {
+        self.auto_topic_creation = config.enabled.then(AutoTopicCreator::default);
+        self
     }
 
     /// Cancels the auto topic creations still running and waits up to `deadline` for them to
@@ -555,6 +559,9 @@ pub struct ConnectionState {
     client_host: StrBytes,
     /// Keys the Produce session of a producer without a producer id that this gateway gave out.
     id: ConnectionId,
+    /// The record watches that this connection's Fetches can start. See
+    /// [`IggyBridge::record_watches_per_connection`].
+    record_watch_shares: OnceLock<Arc<Semaphore>>,
 }
 
 /// A Kafka connection's number, unique in the process.
@@ -628,6 +635,12 @@ impl ConnectionState {
 
     pub(crate) const fn id(&self) -> u64 {
         self.id.0
+    }
+
+    /// The record watches that this connection's Fetches can start, `limit` at first.
+    pub(crate) fn record_watch_shares(&self, limit: usize) -> &Arc<Semaphore> {
+        self.record_watch_shares
+            .get_or_init(|| Arc::new(Semaphore::new(limit)))
     }
 
     pub(crate) fn note_heartbeat(&self, member: GroupMember) {
@@ -952,6 +965,10 @@ pub fn encode_error_for_key(
         API_KEY_DESCRIBE_CLUSTER => {
             describe_cluster::encode_error_response(api_version, error_code)
         }
+        API_KEY_DESCRIBE_LOG_DIRS => {
+            describe_log_dirs::encode_error_response(api_version, error_code)
+        }
+
         // Carries the listener's live advertisement, not a hardcoded `NONE`: answering an
         // illegal-state ApiVersions with a SASL-less key set contradicts the advertisement sent
         // one frame earlier on the same connection.

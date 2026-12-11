@@ -21,6 +21,17 @@
 //! test forces the collision and verifies the first entry survives while
 //! the second is dropped cleanly.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{header_only, loopback, test_client_meta, test_permit};
@@ -34,7 +45,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-#[allow(clippy::future_not_send)]
 async fn loopback_pair() -> TcpStream {
     let listener = TcpListener::bind(loopback()).await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -48,7 +58,6 @@ async fn loopback_pair() -> TcpStream {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn duplicate_install_drops_second_fd_without_panic() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let on_request: RequestHandler = Rc::new(|_, _| {});
@@ -94,7 +103,6 @@ async fn duplicate_install_drops_second_fd_without_panic() {
 /// connection-lost notice belong to the reinstall, so the replaced
 /// connection's exit must neither remove the one nor fire the other.
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn given_reinstalled_client_id_when_replaced_connection_exits_should_keep_reinstall_meta() {
     let bus = Rc::new(IggyMessageBus::new(0));
     let lost: Rc<Cell<u32>> = Rc::new(Cell::new(0));
@@ -140,7 +148,6 @@ async fn given_reinstalled_client_id_when_replaced_connection_exits_should_keep_
     assert_eq!(outcome.force, 0);
 }
 
-#[allow(clippy::future_not_send)]
 async fn loopback_peer_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind(loopback()).await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -154,7 +161,6 @@ async fn loopback_peer_pair() -> (TcpStream, TcpStream) {
 }
 
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn orphan_reader_from_losing_install_does_not_invoke_on_request() {
     // An orphan reader spawned by the losing side of a duplicate-client-id
     // install must NOT route inbound requests via `on_request`: the
@@ -241,7 +247,6 @@ async fn orphan_reader_from_losing_install_does_not_invoke_on_request() {
 /// timeout: the reader-wake path closes the orphan inside a single
 /// scheduler tick.
 #[compio::test]
-#[allow(clippy::future_not_send)]
 async fn losing_install_drains_well_before_close_peer_timeout() {
     use std::time::Instant;
 

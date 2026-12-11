@@ -146,7 +146,8 @@ public sealed class TopicOptions
     /// <remarks>
     ///     A geo topic needs an object store on every node of the cluster: while one is not ready, the server
     ///     refuses <see cref="Enums.TopicType.Geo" /> with <c>feature_unavailable</c>. A geo topic refuses tiered
-    ///     storage and an encrypted stream, and keeps its name, options and partition count.
+    ///     storage and an encrypted stream, keeps its name and options, and can add partitions but never
+    ///     delete one.
     /// </remarks>
     public TopicType? TopicType { get; init; }
 

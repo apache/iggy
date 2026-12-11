@@ -67,7 +67,6 @@ use tracing::{debug, error, info};
 /// - [`IggyError::IoError`] if building the TLS config, configuring
 ///   `TCP_NODELAY`, or reading the bound address fails.
 /// - [`IggyError::CannotBindToSocket`] if the TCP bind fails.
-#[allow(clippy::future_not_send)]
 pub fn bind(
     addr: SocketAddr,
     credentials: TlsServerCredentials,
@@ -94,7 +93,6 @@ pub fn bind(
 /// The callback owns the stream from that point on; production wiring
 /// delegates the raw fd and configuration through shard 0's coordinator.
 /// The destination shard calls [`crate::installer::install_client_tcp_tls`].
-#[allow(clippy::future_not_send)]
 pub async fn run(
     listener: TcpListener,
     config: Arc<rustls::ServerConfig>,

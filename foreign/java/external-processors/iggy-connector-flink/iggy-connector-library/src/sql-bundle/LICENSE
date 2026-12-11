@@ -1,0 +1,105 @@
+===============================================================================
+APACHE IGGY FLINK SQL CONNECTOR BUNDLED COMPONENTS
+===============================================================================
+
+The flink-sql-connector jar bundles the Apache Iggy Flink connector, the
+Apache Iggy Java SDK and the third-party components listed below, with their
+packages relocated under org.apache.iggy.connector.flink.shaded.
+
+-------------------------------------------------------------------------------
+Components under the Apache License, Version 2.0
+-------------------------------------------------------------------------------
+
+The following components are licensed under the Apache License, Version 2.0,
+whose text is given above:
+
+- com.dynatrace.hash4j:hash4j
+- com.fasterxml.jackson.core:jackson-annotations
+- io.netty:netty-buffer
+- io.netty:netty-codec
+- io.netty:netty-codec-base
+- io.netty:netty-codec-compression
+- io.netty:netty-codec-marshalling
+- io.netty:netty-codec-protobuf
+- io.netty:netty-common
+- io.netty:netty-handler
+- io.netty:netty-resolver
+- io.netty:netty-transport
+- io.netty:netty-transport-native-unix-common
+- org.apache.commons:commons-lang3
+- org.apache.httpcomponents.client5:httpclient5
+- org.apache.httpcomponents.core5:httpcore5
+- org.apache.httpcomponents.core5:httpcore5-h2
+- tools.jackson.core:jackson-core
+- tools.jackson.core:jackson-databind
+
+-------------------------------------------------------------------------------
+Code within those components under other licenses
+-------------------------------------------------------------------------------
+
+The license files named below are part of this jar.
+
+jackson-core contains:
+  * FastDoubleParser, Copyright (c) 2024 Werner Randelshofer (MIT License).
+    See META-INF/FastDoubleParser-LICENSE.
+  * Code that FastDoubleParser derives from fast_double_parser, Copyright (c)
+    Daniel Lemire (Boost Software License 1.0), fast_float, Copyright (c) 2021
+    The fast_float authors (MIT License), and bigint, Copyright 2022 Tim Buktu
+    (BSD 2-Clause License). See META-INF/FastDoubleParser-ThirdParty-LICENSE.
+  * A port of code from jsoniter-scala, Copyright (c) 2017-2026 Andriy
+    Plokhotnyuk and respective contributors (MIT License).
+    See META-INF/jsoniter-scala-LICENSE.
+  * An implementation of the xjb algorithm, Copyright 2026 xjb714 and
+    contributors (Apache License 2.0). See META-INF/xjb-LICENSE.
+
+netty-common, netty-codec-base, netty-codec-compression and
+netty-codec-protobuf contain:
+  * Code derived from SLF4J, Copyright (c) 2004-2007 QOS.ch (MIT License).
+    See META-INF/licenses/LICENSE.netty-slf4j.txt.
+  * Code derived from jbzip2, Copyright (c) 2010-2011 Matthew J. Francis
+    and Contributors of the jbzip2 Project (MIT License).
+    See META-INF/licenses/LICENSE.netty-jbzip2.txt.
+  * Code derived from libdivsufsort, Copyright (c) 2003-2008 Yuta Mori
+    (MIT License). See META-INF/licenses/LICENSE.netty-libdivsufsort.txt.
+  * Code derived from jfastlz, Copyright (c) 2009 William Kinney
+    (MIT License). See META-INF/licenses/LICENSE.netty-jfastlz.txt.
+  * Code derived from Protocol Buffers, Copyright 2013 Google Inc.
+    (BSD 3-Clause License). See META-INF/licenses/LICENSE.netty-protobuf.txt.
+  * Code derived from the works of the JSR-166 Expert Group, Doug Lea and
+    Jason T. Greene (public domain).
+    See META-INF/licenses/LICENSE.netty-jsr166y.txt.
+  * Robert Harder's Base64 encoder and decoder (public domain).
+    See META-INF/licenses/LICENSE.netty-base64.txt.
+  * Code derived from JCTools and Apache Harmony (Apache License 2.0).
+
+hash4j contains:
+  * A port of xxHash, Copyright (c) 2012-2021 Yann Collet (BSD 2-Clause
+    License). See META-INF/licenses/LICENSE.hash4j-xxhash.txt.
+  * A port of FarmHash, Copyright (c) 2014 Google, Inc. (MIT License).
+    See META-INF/licenses/LICENSE.hash4j-farmhash.txt.
+  * A port of Komihash, Copyright (c) 2021-2023 Aleksey Vaneev (MIT License).
+    See META-INF/licenses/LICENSE.hash4j-komihash.txt.
+  * A port of Rapidhash, Copyright 2025 Nicolas De Carli (MIT License).
+    See META-INF/licenses/LICENSE.hash4j-rapidhash.txt.
+  * A port of Imohash, Copyright (c) 2015 Jim Kalafut (MIT License).
+    See META-INF/licenses/LICENSE.hash4j-imohash.txt.
+  * Code derived from AnchorHash, Copyright (c) 2020 anchorhash (MIT
+    License).
+    See META-INF/licenses/LICENSE.hash4j-anchorhash.txt.
+  * A port of PolymurHash, Copyright (c) 2023 Orson Peters (zlib License).
+    See META-INF/licenses/LICENSE.hash4j-polymurhash.txt.
+  * A port of the exponential distribution of Boost.Random, Copyright Jens
+    Maurer 2000-2001 (Boost Software License 1.0).
+    See META-INF/licenses/LICENSE.hash4j-exponential-random.txt.
+  * A port of SplitMix64 by Sebastiano Vigna (CC0 1.0, public domain).
+    See META-INF/licenses/LICENSE.hash4j-splitmix64.txt.
+  * A port of ChibiHash (public domain).
+    See META-INF/licenses/LICENSE.hash4j-chibihash.txt.
+  * Code derived from Guava, MetroHash and Zero-Allocation-Hashing (Apache
+    License 2.0).
+
+httpclient5 contains:
+  * The Public Suffix List, org/publicsuffix/list/effective_tld_names.dat,
+    from https://publicsuffix.org/list/ (Mozilla Public License 2.0). The
+    file is its own source form. See
+    META-INF/licenses/LICENSE.publicsuffix-mpl-2.0.txt.

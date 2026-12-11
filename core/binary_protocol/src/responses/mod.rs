@@ -15,16 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Reply bodies of the client commands.
+//!
+//! Each type encodes and decodes the body that follows the reply header. A command whose reply
+//! is empty has a type alias of [`EmptyResponse`].
+
+/// Clients: one client with its consumer groups, and the list of clients.
 pub mod clients;
+/// Cluster membership: the nodes, one cluster operation, and the result of `ManageCluster`.
 pub mod cluster;
+/// Consumer groups: one group with its members, and the assignment of a member.
 pub mod consumer_groups;
+/// Consumer offsets: the stored offset of a consumer or group.
 pub mod consumer_offsets;
+/// Messages: send confirmations, polled and fetched records, and partition routes.
 pub mod messages;
+/// The page block that ends the reply of a list command.
 pub mod page;
+/// Personal access tokens: a new token, the list of tokens, and the legacy token login.
 pub mod personal_access_tokens;
+/// Streams: one stream with its topics.
 pub mod streams;
+/// System replies: stats, snapshots, cluster metadata, options and metadata changes.
 pub mod system;
+/// Topics: one topic with its partitions.
 pub mod topics;
+/// Users: one user with its permissions, and the logins.
 pub mod users;
 
 pub use page::PageResponse;
@@ -48,5 +64,17 @@ impl WireEncode for EmptyResponse {
 impl WireDecode for EmptyResponse {
     fn decode(_buf: &[u8]) -> Result<(Self, usize), WireError> {
         Ok((Self, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_an_empty_response_when_encoding_or_decoding_should_take_no_bytes() {
+        assert_eq!(EmptyResponse.encoded_size(), 0);
+        assert!(EmptyResponse.to_bytes().is_empty());
+        assert_eq!(EmptyResponse::decode(&[]), Ok((EmptyResponse, 0)));
     }
 }

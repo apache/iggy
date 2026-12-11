@@ -18,7 +18,7 @@
 use clap::builder::{NonEmptyStringValueParser, RangedU64ValueParser};
 use clap::{Args, ValueEnum};
 use iggy::prelude::{
-    NamedPageQuery, OptionKey, PAGE_CURSOR_PREFIX, PageCursor, PageOrder, PageQuery,
+    IggyTimestamp, NamedPageQuery, OptionKey, PAGE_CURSOR_PREFIX, PageCursor, PageOrder, PageQuery,
 };
 use iggy_cli::commands::binary_client::get_clients::GetClientsOutput;
 use iggy_cli::commands::binary_cluster::get_cluster_members::GetClusterMembersOutput;
@@ -37,7 +37,7 @@ use iggy_cli::commands::utils::list_rows::ListRows;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ListMode {
+pub enum ListMode {
     Table,
     List,
 }
@@ -45,8 +45,8 @@ pub(crate) enum ListMode {
 impl From<ListMode> for GetClusterMetadataOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetClusterMetadataOutput::Table,
-            ListMode::List => GetClusterMetadataOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -54,8 +54,8 @@ impl From<ListMode> for GetClusterMetadataOutput {
 impl From<ListMode> for GetClusterMembersOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetClusterMembersOutput::Table,
-            ListMode::List => GetClusterMembersOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -63,8 +63,8 @@ impl From<ListMode> for GetClusterMembersOutput {
 impl From<ListMode> for GetPersonalAccessTokensOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetPersonalAccessTokensOutput::Table,
-            ListMode::List => GetPersonalAccessTokensOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -72,8 +72,8 @@ impl From<ListMode> for GetPersonalAccessTokensOutput {
 impl From<ListMode> for GetUsersOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetUsersOutput::Table,
-            ListMode::List => GetUsersOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -81,8 +81,8 @@ impl From<ListMode> for GetUsersOutput {
 impl From<ListMode> for GetClientsOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetClientsOutput::Table,
-            ListMode::List => GetClientsOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -90,8 +90,8 @@ impl From<ListMode> for GetClientsOutput {
 impl From<ListMode> for GetConsumerGroupsOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetConsumerGroupsOutput::Table,
-            ListMode::List => GetConsumerGroupsOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -99,8 +99,8 @@ impl From<ListMode> for GetConsumerGroupsOutput {
 impl From<ListMode> for GetContextsOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetContextsOutput::Table,
-            ListMode::List => GetContextsOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -109,7 +109,7 @@ impl From<ListMode> for GetContextsOutput {
 ///
 /// `--list-mode` stays for compatibility and covers only the human formats.
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ListOutput {
+pub enum ListOutput {
     Table,
     List,
     Json,
@@ -118,8 +118,8 @@ pub(crate) enum ListOutput {
 impl From<ListMode> for ListOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => ListOutput::Table,
-            ListMode::List => ListOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
@@ -127,9 +127,9 @@ impl From<ListMode> for ListOutput {
 impl From<ListOutput> for GetStreamsOutput {
     fn from(output: ListOutput) -> Self {
         match output {
-            ListOutput::Table => GetStreamsOutput::Table,
-            ListOutput::List => GetStreamsOutput::List,
-            ListOutput::Json => GetStreamsOutput::Json,
+            ListOutput::Table => Self::Table,
+            ListOutput::List => Self::List,
+            ListOutput::Json => Self::Json,
         }
     }
 }
@@ -137,16 +137,16 @@ impl From<ListOutput> for GetStreamsOutput {
 impl From<ListOutput> for GetTopicsOutput {
     fn from(output: ListOutput) -> Self {
         match output {
-            ListOutput::Table => GetTopicsOutput::Table,
-            ListOutput::List => GetTopicsOutput::List,
-            ListOutput::Json => GetTopicsOutput::Json,
+            ListOutput::Table => Self::Table,
+            ListOutput::List => Self::List,
+            ListOutput::Json => Self::Json,
         }
     }
 }
 
 /// List flags shared by commands that can print JSON.
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ListOutputArgs {
+pub struct ListOutputArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
@@ -164,7 +164,7 @@ impl ListOutputArgs {
 
 /// Output format of a get command, set with `--output`.
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum GetOutput {
+pub enum GetOutput {
     Table,
     Json,
 }
@@ -172,8 +172,8 @@ pub(crate) enum GetOutput {
 impl From<GetOutput> for GetStreamOutput {
     fn from(output: GetOutput) -> Self {
         match output {
-            GetOutput::Table => GetStreamOutput::Table,
-            GetOutput::Json => GetStreamOutput::Json,
+            GetOutput::Table => Self::Table,
+            GetOutput::Json => Self::Json,
         }
     }
 }
@@ -181,8 +181,8 @@ impl From<GetOutput> for GetStreamOutput {
 impl From<GetOutput> for GetTopicOutput {
     fn from(output: GetOutput) -> Self {
         match output {
-            GetOutput::Table => GetTopicOutput::Table,
-            GetOutput::Json => GetTopicOutput::Json,
+            GetOutput::Table => Self::Table,
+            GetOutput::Json => Self::Json,
         }
     }
 }
@@ -190,14 +190,14 @@ impl From<GetOutput> for GetTopicOutput {
 impl From<ListMode> for GetPartitionsOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
-            ListMode::Table => GetPartitionsOutput::Table,
-            ListMode::List => GetPartitionsOutput::List,
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ListOrder {
+pub enum ListOrder {
     Id,
     Created,
 }
@@ -205,15 +205,15 @@ pub(crate) enum ListOrder {
 impl From<ListOrder> for PageOrder {
     fn from(order: ListOrder) -> Self {
         match order {
-            ListOrder::Id => PageOrder::Id,
-            ListOrder::Created => PageOrder::Created,
+            ListOrder::Id => Self::Id,
+            ListOrder::Created => Self::Created,
         }
     }
 }
 
 /// The page flags of every list command that reads pages.
 #[derive(Debug, Clone, Args)]
-pub(crate) struct PageArgs {
+pub struct PageArgs {
     /// Print the rows in descending order
     #[arg(long)]
     pub(crate) desc: bool,
@@ -243,7 +243,7 @@ fn parse_page_cursor(text: &str) -> Result<PageCursor, String> {
 /// The page flags of the lists of named entities: streams, topics, consumer
 /// groups and users.
 #[derive(Debug, Clone, Args)]
-pub(crate) struct NamedPageArgs {
+pub struct NamedPageArgs {
     /// Order of the rows, by ID or by creation time
     #[arg(long, value_enum, default_value_t = ListOrder::Id)]
     pub(crate) sort: ListOrder,
@@ -258,7 +258,7 @@ pub(crate) struct NamedPageArgs {
 
 impl From<PageArgs> for ListRows {
     fn from(args: PageArgs) -> Self {
-        ListRows {
+        Self {
             query: NamedPageQuery::from(PageQuery {
                 descending: args.desc,
                 cursor: args.after,
@@ -271,7 +271,7 @@ impl From<PageArgs> for ListRows {
 
 impl From<NamedPageArgs> for ListRows {
     fn from(args: NamedPageArgs) -> Self {
-        let mut rows = ListRows::from(args.page);
+        let mut rows = Self::from(args.page);
         rows.query.page.order = args.sort.into();
         rows.query.name = args.name;
         rows
@@ -279,7 +279,7 @@ impl From<NamedPageArgs> for ListRows {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ListModeExt {
+pub enum ListModeExt {
     Table,
     List,
     Json,
@@ -289,10 +289,10 @@ pub(crate) enum ListModeExt {
 impl From<ListModeExt> for GetStatsOutput {
     fn from(mode: ListModeExt) -> Self {
         match mode {
-            ListModeExt::Table => GetStatsOutput::Table,
-            ListModeExt::List => GetStatsOutput::List,
-            ListModeExt::Json => GetStatsOutput::Json,
-            ListModeExt::Toml => GetStatsOutput::Toml,
+            ListModeExt::Table => Self::Table,
+            ListModeExt::List => Self::List,
+            ListModeExt::Json => Self::Json,
+            ListModeExt::Toml => Self::Toml,
         }
     }
 }
@@ -307,7 +307,7 @@ const MAX_OPTION_FIELD_LEN: usize = 255;
 /// Shared by every resource's option args: divergent copies disagreed on
 /// whether an empty value was legal, which decided whether a pair reached the
 /// encoder at all.
-pub(crate) fn parse_key_value(raw: &str) -> Result<(String, String), String> {
+pub fn parse_key_value(raw: &str) -> Result<(String, String), String> {
     let (key, value) = raw
         .split_once('=')
         .ok_or_else(|| format!("expected KEY=VALUE, got: {raw}"))?;
@@ -329,18 +329,30 @@ pub(crate) fn parse_key_value(raw: &str) -> Result<(String, String), String> {
 
 /// Split repeated `--reset` names into keys this build checks before sending
 /// and newer keys the server decides on.
-pub(crate) fn split_reset(names: &[String]) -> (BTreeSet<OptionKey>, BTreeSet<String>) {
+pub fn split_reset(names: &[String]) -> (BTreeSet<OptionKey>, BTreeSet<String>) {
     let mut known = BTreeSet::new();
     let mut newer = BTreeSet::new();
     for name in names {
         match name.parse::<OptionKey>() {
             Ok(key) => {
-                known.insert(key);
+                let _: bool = known.insert(key);
             }
             Err(_) => {
-                newer.insert(name.clone());
+                let _: bool = newer.insert(name.clone());
             }
         }
     }
     (known, newer)
+}
+
+pub fn parse_micros(raw: &str) -> Result<IggyTimestamp, String> {
+    let micros = raw
+        .parse()
+        .map_err(|error| format!("expected microseconds since the epoch, got {raw}: {error}"))?;
+    timestamp_from_micros(micros)
+}
+
+pub fn timestamp_from_micros(micros: u64) -> Result<IggyTimestamp, String> {
+    IggyTimestamp::checked_from_micros(micros)
+        .ok_or_else(|| format!("{micros} microseconds is past what this platform's clock holds"))
 }

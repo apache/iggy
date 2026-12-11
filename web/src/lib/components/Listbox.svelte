@@ -109,9 +109,9 @@ under the License.
             )}
             use:listbox.item={{ value: option }}
           >
-            <span class="block truncate {selected ? 'font-medium' : 'font-normal'}"
-              >{option.name}</span
-            >
+            <span class="block truncate {selected ? 'font-medium' : 'font-normal'}">
+              {option.name}
+            </span>
           </li>
         {/each}
       </ul>

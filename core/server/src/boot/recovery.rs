@@ -17,6 +17,7 @@
 
 //! Shard construction and the partition recovery it drives.
 
+use crate::boot::memory::{PartitionMemory, partition_io_limits};
 use crate::boot::topology::{RosterCells, TcpTopology, build_cluster_roster};
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
@@ -33,7 +34,7 @@ use crate::shell::{
 use configs::server::ServerConfig;
 use consensus::{
     ClientTable, GroupConfiguration, HistoryRecovery, JoinMode, Learner, LearnerSet, LocalPipeline,
-    PipelineEntry, ReplicaSet, Sequencer, VsrConsensus, VsrRestore, VsrState,
+    MetadataRestore, PipelineEntry, ReplicaSet, Sequencer, VsrConsensus, VsrRestore, VsrState,
 };
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
@@ -117,7 +118,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
     reply_inbox: ShardReceiver<ShardFrame>,
     metrics: ShardMetrics,
     roster_cells: &RosterCells,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
 ) -> Result<ShardBuild, ServerError> {
     let shard_local_id = ShardId::new(shard_id);
     let retired_key: iggy_common::HeaderKey =
@@ -208,7 +209,9 @@ pub(in crate::boot) async fn build_shard_for_thread(
         },
         owned_partitions_capacity,
     )
-    .with_repair_memory(repair_memory)
+    .with_transfer_space(crate::sysinfo_probe::transfer_space_reserve())
+    .with_repair_memory(partition_memory.repair)
+    .with_transfer_slots(partition_memory.transfer_slots)
     .with_checkpoint_delays(partitions::CheckpointDelays::new(
         config.partition.checkpoint_idle_delay.get_duration(),
         config.partition.checkpoint_max_delay.get_duration(),
@@ -303,6 +306,12 @@ pub(in crate::boot) async fn build_shard_for_thread(
     } in owned
     {
         let namespace = IggyNamespace::new(stream_id, topic_id, partition_metadata.id);
+        // Its configuration is judged against the move and the disk identity,
+        // which the reconciler reads.
+        if partition_metadata.configuration_epoch != 0 || partition_metadata.transition.is_some() {
+            unbuilt.push(namespace);
+            continue;
+        }
         let encryptor = match owned_partition_key(
             &partitions,
             &mut deferred_streams,
@@ -443,7 +452,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
         partition_shards.skip_shard_zero(),
         metrics,
     )
-    .with_partition_io_limits(super::threads::partition_io_limits(&config.sharding)?)
+    .with_partition_io_limits(partition_io_limits(&config.sharding)?)
     .build()
     .map_err(ServerError::ShardConstruction)?;
 
@@ -835,6 +844,10 @@ pub(in crate::boot) struct RecoveredOwnerState {
     pub(in crate::boot) retirement_requests: u32,
     /// The metadata store held nothing at boot.
     pub(in crate::boot) storage_empty: bool,
+    /// The role metadata recovery checked against the superblock.
+    pub(in crate::boot) metadata_role: MetadataRestore,
+    /// The source of the metadata transition the bootstrap record holds.
+    pub(in crate::boot) metadata_source: Option<GroupConfiguration>,
 }
 
 /// Rebuild metadata consensus from what recovery read off this replica's own disk.
@@ -842,6 +855,7 @@ pub(in crate::boot) struct RecoveredOwnerState {
 /// Takes the recovery result, topology and config whole rather than the dozen-plus
 /// scalars it needs from them: most were `u64` tick counts, where a misordered
 /// argument type-checks and mistunes a timeout silently.
+#[allow(clippy::too_many_lines)]
 pub(in crate::boot) fn restore_metadata_consensus(
     owner: &RecoveredOwnerState,
     topology: &TcpTopology,
@@ -863,8 +877,14 @@ pub(in crate::boot) fn restore_metadata_consensus(
     );
     let prepare_queue_depth = config.metadata.prepare_queue_depth;
 
+    // An entering node's replay stopped at the cut, and its head is there.
     let last_header = journal
         .last_op()
+        .map(|op| {
+            owner
+                .last_journaled_op
+                .map_or(op, |replayed| op.min(replayed))
+        })
         .and_then(|op| usize::try_from(op).ok())
         .and_then(|op| journal.header(op).map(|header| *header));
     // Every multi-voter group probes before voting. Only a singleton can
@@ -911,7 +931,23 @@ pub(in crate::boot) fn restore_metadata_consensus(
         join,
     };
     let retired_nodes = bus.retired_nodes();
-    let consensus = restore_metadata_group(topology, bus, pipeline, restore)?;
+    if !matches!(owner.metadata_role, MetadataRestore::Static) {
+        let slot = topology.self_replica_id;
+        info!(
+            slot,
+            snapshot_op = snapshot_floor,
+            journal_op = restored_op,
+            "Node {slot} recovered metadata from snapshot op {snapshot_floor} and the journal through op {restored_op}."
+        );
+    }
+    let consensus = restore_metadata_group(
+        topology,
+        &owner.metadata_role,
+        owner.metadata_source.as_ref(),
+        bus,
+        pipeline,
+        restore,
+    )?;
     restore_retirements(&consensus, owner, topology.self_replica_id, retired_nodes);
     if owner.verify_storage
         || recovered_state
@@ -1037,61 +1073,146 @@ fn restore_retirements(
     consensus.set_retirement_requests(owner.retirement_requests);
 }
 
+/// A bootstrap record, when one exists, decides the voters. The roster
+/// derives them only for the static epoch.
 fn restore_metadata_group(
     topology: &TcpTopology,
+    role: &MetadataRestore,
+    source: Option<&GroupConfiguration>,
     bus: Rc<IggyMessageBus>,
     pipeline: LocalPipeline,
     restore: VsrRestore<'_>,
 ) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
     let slot = topology.self_replica_id;
-    let voters = ReplicaSet::all(topology.replica_count);
-    let Some(admission) = &topology.admission else {
-        return Ok(VsrConsensus::restored(
+    let metadata_group = server_common::sharding::METADATA_GROUP;
+    let (configuration, learner) = match *role {
+        MetadataRestore::Static => {
+            let voters = ReplicaSet::all(topology.replica_count);
+            let Some(admission) = &topology.admission else {
+                return Ok(VsrConsensus::restored(
+                    topology.cluster_id,
+                    slot,
+                    voters,
+                    metadata_group,
+                    bus,
+                    pipeline,
+                    restore,
+                ));
+            };
+            info!(slot, storage_incarnation = %admission.storage_incarnation, "Node {slot} runs as a learner of the metadata group.");
+            (
+                admission
+                    .learner_configuration()?
+                    .unwrap_or_else(|| GroupConfiguration::derived(voters)),
+                Some(Learner {
+                    node: slot,
+                    incarnation: admission.storage_incarnation,
+                }),
+            )
+        }
+        MetadataRestore::Voter {
+            configuration,
+            entry_view: None,
+        } => {
+            info!(slot, epoch = %configuration.epoch(), "Node {slot} votes in metadata configuration epoch {} with voters {:?}.", configuration.epoch(), configuration.members().nodes());
+            (configuration, None)
+        }
+        MetadataRestore::Voter {
+            configuration,
+            entry_view: Some(view),
+        } => entering_metadata_role(slot, view, &configuration, source)?,
+        MetadataRestore::Learner {
+            source,
+            learner,
+            target_epoch,
+        } => {
+            info!(
+                slot,
+                "Node {slot} learns the metadata group until it enters epoch {target_epoch}."
+            );
+            (source, Some(learner))
+        }
+        MetadataRestore::Retiring => return Err(ServerError::MetadataGroupLeft { node: slot }),
+        MetadataRestore::Repair { recorded } => {
+            return Err(ServerError::MetadataRepairPending {
+                node: slot,
+                epoch: recorded.into(),
+            });
+        }
+    };
+    if let Some(learner) = learner {
+        let learners = LearnerSet::new(&configuration.members(), &[learner])
+            .map_err(|source| JoinError::LearnerSet { slot, source })?;
+        VsrConsensus::restored_learner(
             topology.cluster_id,
             slot,
-            voters,
-            server_common::sharding::METADATA_GROUP,
+            configuration,
+            learners,
+            metadata_group,
             bus,
             pipeline,
             restore,
-        ));
-    };
-    let learners = LearnerSet::new(
-        &voters,
-        &[Learner {
-            node: slot,
-            incarnation: admission.storage_incarnation,
-        }],
-    )
-    .map_err(|source| JoinError::LearnerSet { slot, source })?;
+        )
+        .map_err(|source| JoinError::Learner { slot, source }.into())
+    } else {
+        VsrConsensus::restored_voter(
+            topology.cluster_id,
+            slot,
+            configuration,
+            LearnerSet::EMPTY,
+            metadata_group,
+            bus,
+            pipeline,
+            restore,
+        )
+        .map_err(|source| ServerError::MetadataRole { node: slot, source })
+    }
+}
+
+fn entering_metadata_role(
+    slot: u8,
+    view: u32,
+    configuration: &GroupConfiguration,
+    source: Option<&GroupConfiguration>,
+) -> Result<(GroupConfiguration, Option<Learner>), ServerError> {
+    let pending = || ServerError::MetadataEntryPending { node: slot, view };
+    let source = source.copied().ok_or_else(pending)?;
     info!(
         slot,
-        storage_incarnation = %admission.storage_incarnation,
-        "Node {slot} runs as a learner of the metadata group."
+        view,
+        "Node {slot} restores metadata configuration epoch {} and enters epoch {} at view {view} once it holds the cut.",
+        source.epoch(),
+        configuration.epoch()
     );
-    VsrConsensus::restored_learner(
-        topology.cluster_id,
-        slot,
-        GroupConfiguration::derived(voters),
-        learners,
-        server_common::sharding::METADATA_GROUP,
-        bus,
-        pipeline,
-        restore,
-    )
-    .map_err(|source| JoinError::Learner { slot, source }.into())
+    let learner = if source.members().member(slot).is_some() {
+        None
+    } else {
+        let member = configuration.members().member(slot).ok_or_else(pending)?;
+        let incarnation = configuration
+            .incarnations()
+            .get(usize::from(member))
+            .copied()
+            .ok_or_else(pending)?;
+        Some(Learner {
+            node: slot,
+            incarnation,
+        })
+    };
+    Ok((source, learner))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{TestMux, prepare_message};
+    use consensus::ConfigurationEpoch;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
     use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName, WireOptions};
+    use iggy_common::StorageIncarnation;
     use iggy_common::wire_conversions::resource_options_to_wire;
     use iggy_common::{
         HeaderKey, HeaderValue, OptionKey, OptionValue, OptionsProvenance, ResourceOptions,
@@ -1100,6 +1221,83 @@ mod tests {
     use metadata::stm::StateMachine as _;
 
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
+
+    #[test]
+    fn given_a_durable_metadata_role_when_restoring_the_group_should_follow_it_over_a_stale_roster()
+    {
+        let configuration = GroupConfiguration::new(
+            ConfigurationEpoch::from(2),
+            ReplicaSet::new(&[0, 7, 31]).expect("members"),
+            &[0x10, 0x17, 0x2F].map(StorageIncarnation::from),
+        )
+        .expect("configuration");
+        let topology = TcpTopology {
+            admission: None,
+            cluster_id: 1,
+            self_replica_id: 31,
+            replica_count: 3,
+            client_listen_addr: "127.0.0.1:8090".parse().expect("address"),
+            replica_listen_addr: None,
+            ws_listen_addr: None,
+            quic_listen_addr: None,
+            http_listen_addr: None,
+            tcp_tls_listen_addr: None,
+            peers: Vec::new(),
+        };
+        let timers = consensus_timers(&ServerConfig::default());
+        let restore_as = |role: &MetadataRestore, source: Option<&GroupConfiguration>| {
+            restore_metadata_group(
+                &topology,
+                role,
+                source,
+                Rc::new(IggyMessageBus::new(0)),
+                LocalPipeline::new(),
+                VsrRestore {
+                    timers: &timers,
+                    durable_view: None,
+                    view_fallback: None,
+                    seed_view: None,
+                    incarnation: Some(3),
+                    join: JoinMode::Init,
+                },
+            )
+        };
+
+        let voter = restore_as(
+            &MetadataRestore::Voter {
+                configuration,
+                entry_view: None,
+            },
+            None,
+        )
+        .expect("a voter of its durable configuration");
+        assert_eq!(voter.members().nodes(), &[0, 7, 31]);
+        assert_eq!((voter.node_id(), voter.replica()), (31, 2));
+        assert_eq!(voter.configuration_epoch(), 2);
+        assert!(matches!(
+            restore_as(&MetadataRestore::Retiring, None),
+            Err(ServerError::MetadataGroupLeft { node: 31 })
+        ));
+        let entering = MetadataRestore::Voter {
+            configuration,
+            entry_view: Some(9),
+        };
+        assert!(matches!(
+            restore_as(&entering, None),
+            Err(ServerError::MetadataEntryPending { node: 31, view: 9 })
+        ));
+        let source = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 7]).expect("members"),
+            &[0x10, 0x17].map(StorageIncarnation::from),
+        )
+        .expect("source");
+        let learner = restore_as(&entering, Some(&source))
+            .expect("a promoted node restores the source until it enters");
+        assert_eq!(learner.members().nodes(), &[0, 7]);
+        assert_eq!((learner.node_id(), learner.configuration_epoch()), (31, 1));
+        assert!(learner.is_learner());
+    }
 
     #[test]
     fn given_default_server_config_when_converting_deferred_poll_limits_should_match_shard_defaults()

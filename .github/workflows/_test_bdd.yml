@@ -57,3 +57,37 @@ jobs:
         with:
           component: ${{ matrix.component }}
           task: ${{ matrix.task }}
+
+  # Joins the reports of every SDK that ran into one table in the summary.
+  conformance-matrix:
+    name: Conformance matrix
+    needs: run
+    if: ${{ !cancelled() && contains(inputs.matrix, 'conformance-') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Only iggy-conformance runs here, and it needs no system library.
+      - name: Download runtime binaries
+        uses: ./.github/actions/utils/download-runtime
+        with:
+          install-system-dependencies: "false"
+
+      - name: Download conformance reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: conformance-*-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: conformance-reports
+          merge-multiple: true
+
+      - name: Join the reports into one matrix
+        shell: bash
+        run: |
+          if compgen -G 'conformance-reports/conformance-*.json' > /dev/null; then
+            {
+              echo "## Conformance matrix"
+              echo
+              target/debug/iggy-conformance matrix conformance-reports/conformance-*.json
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

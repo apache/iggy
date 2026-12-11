@@ -28,9 +28,8 @@ use thiserror::Error;
 
 /// Shard count, links per peer and the shard-0 skip flag of one node.
 ///
-/// Every node of a cluster must run the same link count: the replica
-/// handshake refuses a peer whose count differs. Shard counts may differ,
-/// because each node places links on its own shards.
+/// The handshake requires the same effective link count on both nodes. Nodes
+/// may have different shard counts if they derive or configure the same link count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkLayout {
     shards: u16,
@@ -41,16 +40,30 @@ pub struct LinkLayout {
 /// A link count the node cannot run.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum LinkLayoutError {
+    /// The configured link count is zero.
     #[error("replica_connections_per_peer must be at least 1")]
     NoLinks,
+    /// Each link needs its own shard range, so the count cannot pass the
+    /// shard count.
     #[error("replica_connections_per_peer = {links} exceeds the shard count {shards}")]
-    MoreLinksThanShards { links: u16, shards: u16 },
+    MoreLinksThanShards {
+        /// Configured links per peer.
+        links: u16,
+        /// Shards of this node.
+        shards: u16,
+    },
+    /// All links of all peers together pass the inbound handshake cap.
     #[error(
         "replica_connections_per_peer = {links} with {peers} peers opens more than \
          {cap} links, the inbound handshake cap",
         cap = MAX_INFLIGHT_REPLICA_HANDSHAKES
     )]
-    TooManyLinks { links: u16, peers: usize },
+    TooManyLinks {
+        /// Configured links per peer.
+        links: u16,
+        /// Configured peers of this node.
+        peers: usize,
+    },
 }
 
 impl LinkLayout {
@@ -81,6 +94,7 @@ impl LinkLayout {
         })
     }
 
+    /// Links per peer, at least 1 and at most the shard count.
     #[must_use]
     pub const fn links(self) -> u16 {
         self.links
@@ -153,8 +167,11 @@ pub const fn peer_slot(self_id: u8, peer: u8) -> u8 {
 /// the bundle that replaced it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplicaLinkId {
+    /// Replica id of the peer.
     pub replica: u8,
+    /// Link index, below [`LinkLayout::links`].
     pub link: u16,
+    /// Bundle epoch the link was placed in.
     pub epoch: u32,
 }
 
@@ -162,7 +179,9 @@ pub struct ReplicaLinkId {
 /// it and the epoch it was placed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkClaim {
+    /// The shard that runs the I/O of the link.
     pub owner: u16,
+    /// Bundle epoch the link was placed in.
     pub epoch: u32,
 }
 

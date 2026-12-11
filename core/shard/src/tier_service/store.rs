@@ -26,6 +26,7 @@ use std::io;
 use std::ops::Range;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
@@ -33,11 +34,12 @@ use bytes::Bytes;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::{Stream, StreamExt};
 use iggy_object_store::{
-    DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage, ListRequest, ObjectMeta,
-    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode, PutOptions, SweptUploads,
-    validate_metadata,
+    CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage,
+    ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode,
+    PutOptions, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
+use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
 use tracing::debug;
 
 use crate::metrics::TierStoreCounters;
@@ -46,6 +48,10 @@ pub use iggy_object_store::PUT_ID_METADATA;
 pub use parts::PartsPolicy;
 
 const MIB: u64 = 1024 * 1024;
+
+/// The slowest pace at which a store is taken to copy an object inside
+/// itself, for the timeout of a server-side copy.
+const COPY_MIN_BYTES_PER_SECOND: u64 = 16 * MIB;
 
 /// How the store of a tier service treats the calls of its jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +153,7 @@ pub struct StoreWriter {
     pub shard: u16,
     pub layout: Option<KeyLayout>,
     pub counters: TierStoreCounters,
+    pub frontier: Option<Arc<AppliedFrontier>>,
 }
 
 /// A provider behind the timeouts and retries of a tier service.
@@ -200,6 +207,7 @@ pub struct StoreWriter {
 pub struct TierStore<S, B> {
     provider: S,
     bus: B,
+    frontier: Option<Arc<AppliedFrontier>>,
     policy: StoreCallPolicy,
     ids: PutIds,
     layout: Option<KeyLayout>,
@@ -231,6 +239,7 @@ where
             bus,
             policy,
             ids,
+            frontier: writer.frontier,
             layout: writer.layout,
             counters: writer.counters,
             second_attempts: Slots::default(),
@@ -278,6 +287,23 @@ where
         &self,
         operation: &'static str,
         target: &str,
+        call: F,
+    ) -> Result<T, ObjectStoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, ObjectStoreError>>,
+    {
+        self.retried_unbounded_while(operation, target, &Cell::new(false), call)
+            .await
+    }
+
+    /// [`Self::retried_unbounded`] that stops once `stopped` is set, so a
+    /// call that refuses itself is not sent again.
+    async fn retried_unbounded_while<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        target: &str,
+        stopped: &Cell<bool>,
         mut call: F,
     ) -> Result<T, ObjectStoreError>
     where
@@ -290,7 +316,8 @@ where
             match call().await {
                 Err(error)
                     if error.class() == ErrorClass::Transient
-                        && attempt < self.policy.max_attempts =>
+                        && attempt < self.policy.max_attempts
+                        && !stopped.get() =>
                 {
                     debug!(
                         operation,
@@ -316,13 +343,24 @@ where
         operation: &'static str,
         call: impl Future<Output = Result<T, ObjectStoreError>>,
     ) -> Result<T, ObjectStoreError> {
+        self.bounded_by(operation, self.policy.request_timeout, call)
+            .await
+    }
+
+    /// One attempt at `call`, which fails as a transport error when it gets
+    /// no answer within `timeout`.
+    async fn bounded_by<T>(
+        &self,
+        operation: &'static str,
+        timeout: Duration,
+        call: impl Future<Output = Result<T, ObjectStoreError>>,
+    ) -> Result<T, ObjectStoreError> {
         let call = pin!(call);
-        let timeout = pin!(self.bus.sleep(self.policy.request_timeout));
-        match future::select(call, timeout).await {
+        let sleep = pin!(self.bus.sleep(timeout));
+        match future::select(call, sleep).await {
             Either::Left((result, _)) => result,
             Either::Right(((), _)) => Err(ObjectStoreError::Transport(format!(
-                "{operation} got no answer within {:?}",
-                self.policy.request_timeout
+                "{operation} got no answer within {timeout:?}"
             ))),
         }
     }
@@ -683,6 +721,19 @@ where
     }
 }
 
+impl<S, B> TierStore<S, B> {
+    fn admit_mutation(&self) -> Result<Option<StoreMutation<'_>>, ObjectStoreError> {
+        self.frontier
+            .as_ref()
+            .map(|frontier| {
+                frontier.try_store_mutation().ok_or_else(|| {
+                    ObjectStoreError::NotSent("this node released its store writes".to_owned())
+                })
+            })
+            .transpose()
+    }
+}
+
 impl<S, B> ObjectStore for TierStore<S, B>
 where
     S: ObjectStore,
@@ -694,6 +745,7 @@ where
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        let _mutation = self.admit_mutation()?;
         let Some(tagged) = self.tagged(&body, options) else {
             return self.put_once(key, body, options).await;
         };
@@ -719,6 +771,7 @@ where
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+        let _mutation = self.admit_mutation()?;
         let first = keys.first().map_or("", String::as_str);
         self.retried("DELETE", first, || self.provider.delete(keys))
             .await
@@ -738,10 +791,55 @@ where
     ) -> Result<SweptUploads, ObjectStoreError> {
         // A page sends many requests, so a bound on the whole page would cut
         // it short at the first one that stalls.
+        let _mutation = self.admit_mutation()?;
         let request_timeout = request_timeout.min(self.policy.request_timeout);
         self.retried_unbounded("SWEEP", layout.root(), || {
             self.provider
                 .sweep_uploads(layout, older_than, after, request_timeout)
+        })
+        .await
+    }
+
+    /// The store copies the bytes before it answers, so an attempt waits
+    /// the request timeout and the time to copy `size` bytes at 16 MiB a
+    /// second.
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.copy_from_admitted(source, from, to, size, &|| Ok(()))
+            .await
+    }
+
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        let timeout = self
+            .policy
+            .request_timeout
+            .saturating_add(Duration::from_secs(
+                size.div_ceil(COPY_MIN_BYTES_PER_SECOND),
+            ));
+        let refused = Cell::new(false);
+        // The provider asks before each request it sends, so a copy of
+        // several requests stops between them too.
+        let admitted = || admits().inspect_err(|_| refused.set(true));
+        self.retried_unbounded_while("COPY", to, &refused, || async {
+            self.bounded_by(
+                "COPY",
+                timeout,
+                self.provider
+                    .copy_from_admitted(source, from, to, size, &admitted),
+            )
+            .await
         })
         .await
     }

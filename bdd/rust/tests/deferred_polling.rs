@@ -15,6 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Cucumber runner for `bdd/scenarios/deferred_polling.feature`.
+//!
+//! The steps drive the Rust SDK against the servers that
+//! `scripts/run-bdd-tests.sh` starts.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
+
 pub(crate) mod common;
 pub(crate) mod helpers;
 pub(crate) mod steps;

@@ -139,14 +139,6 @@ tests:
         name: update_stream
         arguments: {stream_id: {$$ref: stream_id}, name: stream-options-renamed}
       - object: client0
-        name: get_stream
-        arguments: {stream_id: {$$ref: stream_id}}
-        expect_result:
-          name: stream-options-renamed
-          options:
-            encryption_key_source: {value: stream}
-            encryption_key_fingerprint: {value: ba16e94c1288bbd8}
-      - object: client0
         name: poll_messages
         arguments:
           stream_id: stream-options-renamed
@@ -156,6 +148,14 @@ tests:
           count: 10
         expect_result:
           messages: [{payload: before-rename}]
+      - object: client0
+        name: get_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+        expect_result:
+          name: stream-options-renamed
+          options:
+            encryption_key_source: {value: stream}
+            encryption_key_fingerprint: {value: ba16e94c1288bbd8}
 
   - description: A reset of the stream key is rejected.
     create_entities:

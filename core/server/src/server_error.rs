@@ -16,13 +16,14 @@
 // under the License.
 
 use crate::shard_allocator::ShardingError;
-use consensus::VsrStateError;
+use consensus::{ConfigurationInstallError, VsrStateError};
 use iggy_binary_protocol::Operation;
 use metadata::impls::recovery::RecoveryError;
 use partitions::{PartitionRecoveryError, StoreViewRequest};
 use server_common::log::LogError;
 use shard::ShardCtorError;
 use std::error::Error as _;
+use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -32,9 +33,18 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[non_exhaustive]
 pub enum ServerError {
     #[error(
-        "storage at {path} does not match this build's storage format; startup refused without modifying data. No in-place upgrade is supported"
+        "storage at {path} does not match this build's storage format: found marker {}, this build expects {}; startup refused without modifying data. No in-place upgrade of this storage is supported",
+        StorageMarkerText(.found.as_deref()),
+        StorageMarkerText(Some(*.expected))
     )]
-    UnsupportedStorage { path: PathBuf },
+    UnsupportedStorage {
+        path: PathBuf,
+        /// The first bytes of the marker file. `None` for a directory that
+        /// holds files and no marker file.
+        found: Option<Vec<u8>>,
+        /// The marker of this build.
+        expected: &'static [u8],
+    },
     #[error("cannot validate or publish the storage format at {path}: {source}")]
     StorageFormatIo {
         path: PathBuf,
@@ -290,6 +300,11 @@ pub enum ServerError {
         expected: u128,
         found: u128,
     },
+    #[error("partition {namespace_raw} cannot run its committed configuration: {source}")]
+    PartitionConfiguration {
+        namespace_raw: u64,
+        source: ConfigurationInstallError,
+    },
     #[error(
         "partition superblock at {dir} falls below committed creation view {created_view}: \
          view {view}, log_view {log_view} (written by an older server, or left behind by a \
@@ -397,6 +412,26 @@ pub enum ServerError {
     StorageIdentity(#[from] crate::storage_identity::StorageIdentityError),
     #[error(transparent)]
     RetiredNodes(#[from] crate::retired_nodes::RetiredNodesError),
+    #[error(transparent)]
+    MetadataBootstrap(Box<crate::metadata_bootstrap::MetadataBootstrapFileError>),
+    #[error("node {node} cannot restore its role in its durable metadata configuration: {source}")]
+    MetadataRole {
+        node: u8,
+        #[source]
+        source: ConfigurationInstallError,
+    },
+    #[error(
+        "node {node} left the metadata group in a confirmed transition and opens no metadata group. Remove it from the cluster or admit it again with an empty data directory"
+    )]
+    MetadataGroupLeft { node: u8 },
+    #[error(
+        "node {node} must enter its target metadata configuration at view {view}, and this release enters it only while running. Restart it after a voter of the target serves"
+    )]
+    MetadataEntryPending { node: u8, view: u32 },
+    #[error(
+        "node {node} records metadata configuration epoch {epoch} without a bootstrap record and opens no metadata group until it is repaired"
+    )]
+    MetadataRepairPending { node: u8, epoch: u64 },
     #[error("--lost-voter needs cluster.enabled=true")]
     LostVoterRequiresCluster,
     #[error("--lost-voter is for a voter of the roster, and node {slot} runs as a learner")]
@@ -419,6 +454,10 @@ pub enum ServerError {
         node: u8,
         nodes: u8,
     },
+    #[error(
+        "cluster.nodes lists {configured} nodes, and the cluster formed with {formed}. List the nodes it formed with, which keeps the partitions created on them in place"
+    )]
+    StaticRosterChanged { configured: u8, formed: usize },
     #[error(
         "--replica-id {supplied} was passed with cluster.enabled=false; the WAL would commit \
          under replica {default} which permanently fixes this node's identity. Either set \
@@ -563,6 +602,22 @@ pub enum ServerError {
     },
     #[error("geo peer {origin:?} can never be read: {reason}")]
     GeoPeer { origin: String, reason: String },
+    #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
+    GeoPeerCopy { origin: String, reason: String },
+}
+
+/// A storage format marker as a refusal prints it, `None` for no marker
+/// file. A marker file can hold any bytes, so they print lossy and escaped:
+/// no control byte reaches the terminal of the operator.
+struct StorageMarkerText<'a>(Option<&'a [u8]>);
+
+impl fmt::Display for StorageMarkerText<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(marker) => write!(formatter, "{:?}", String::from_utf8_lossy(marker)),
+            None => formatter.write_str("absent"),
+        }
+    }
 }
 
 /// Per-shard outcome captured by [`crate::boot::ShardHandles::join_all`]
@@ -632,6 +687,12 @@ impl From<iggy_common::IggyError> for ServerError {
 impl From<crate::join::JoinError> for ServerError {
     fn from(source: crate::join::JoinError) -> Self {
         Self::Join(Box::new(source))
+    }
+}
+
+impl From<crate::metadata_bootstrap::MetadataBootstrapFileError> for ServerError {
+    fn from(source: crate::metadata_bootstrap::MetadataBootstrapFileError) -> Self {
+        Self::MetadataBootstrap(Box::new(source))
     }
 }
 
