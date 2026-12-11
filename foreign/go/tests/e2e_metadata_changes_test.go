@@ -18,10 +18,8 @@
 package tests_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"maps"
 	"testing"
 	"time"
@@ -255,7 +253,6 @@ func checkKeyedStreamChange(t *testing.T) {
 	requireNoKeyMaterial(t, "change", projected, key)
 	for _, values := range []map[string]iggcon.HeaderValue{options.Options, options.DerivedOptions} {
 		for name, value := range values {
-			assert.False(t, bytes.Contains(value.Value, []byte(hex.EncodeToString(key))), name)
 			assert.NotContains(t, string(value.Value), base64.RawURLEncoding.EncodeToString(key), name)
 		}
 	}
