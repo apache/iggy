@@ -861,10 +861,10 @@ Limits:
   first record whatever its size, so a wait reads more when that record alone is larger. The wait
   hands its records to the Fetches that it wakes from an offset among them. Those Fetches serve
   them with no poll of their own, but in a read slot, as a poll. A Fetch that waits for
-  `min_bytes` keeps the records of one wait after the other, up to its `max_bytes` and the
-  `partition_max_bytes` of each partition, and polls for the rest. A wait names only the
-  partitions where a Fetch waits for a new record, not the ones where the Fetches have records to
-  read.
+  `min_bytes` keeps the records of one wait after the other, up to its `max_bytes`, and to the
+  `partition_max_bytes` and 1,000 records of each partition. It polls for the rest. A wait names
+  only the partitions where a Fetch waits for a new record, not the ones where the Fetches have
+  records to read.
 - Record waits count against Iggy's quota of deferred polls, which the long polls of native
   clients share: `sharding.deferred_poll_max_pending_per_session` (64) for each record-wait
   client, which holds 32, and `sharding.deferred_poll_max_pending` (1024) for each shard. If native

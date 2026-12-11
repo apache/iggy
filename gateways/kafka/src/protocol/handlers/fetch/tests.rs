@@ -949,7 +949,7 @@ fn given_no_budget_left_when_planning_first_polls_should_still_poll_for_the_reco
 fn given_records_that_a_record_wait_read_when_planning_first_polls_should_poll_none_for_them() {
     let found = [(0, probe(1000, 100)), (1, probe(1000, 100))];
     let wanted = [want(0, 0), want(1, 0)];
-    let mailbox = Mailbox::new(usize::MAX, [((0, 0), 0, usize::MAX)]);
+    let mailbox = Mailbox::new(usize::MAX, usize::MAX, [((0, 0), 0, usize::MAX)]);
     let payload = vec![7; 100_000];
     mailbox.offer(0, &test_pages::page(0, 0, 0, &[&payload[..]]));
     let runs = mailbox.take();
@@ -1604,7 +1604,8 @@ fn given_a_page_of_another_partition_history_should_tell_it_from_the_probe() {
 /// The runs of a mailbox that reads partition 0 of the first topic from `offset`, after each of
 /// `pages` was offered to it.
 fn runs_of(offset: u64, pages: &[WaitPage]) -> Runs {
-    let mailbox = Mailbox::new(usize::MAX, [((0, 0), offset, usize::MAX)]);
+    let most = usize::try_from(MAX_POLL_COUNT).expect("a count");
+    let mailbox = Mailbox::new(usize::MAX, most, [((0, 0), offset, usize::MAX)]);
     for page in pages {
         mailbox.offer(0, page);
     }
@@ -1778,4 +1779,65 @@ async fn given_a_write_left_to_a_record_wait_should_settle_on_records_or_a_probe
     watch.observe(&[seen]);
     left.settle(0, &waits[&0]);
     assert!(left.0.is_empty(), "records after the write");
+}
+
+#[test]
+fn given_pages_of_more_records_than_one_read_takes_when_kept_should_serve_at_most_that_many() {
+    let payloads = vec![&b"x"[..]; 600];
+    let runs = runs_of(
+        0,
+        &[
+            test_pages::page(0, 1, 0, &payloads),
+            test_pages::page(0, 1, 600, &payloads),
+            test_pages::page(0, 1, 1200, &payloads),
+        ],
+    );
+    let run = &runs[&(0, 0)];
+    assert_eq!(
+        run.pages().len(),
+        2,
+        "the run stops once it holds the records of one read"
+    );
+    let records = kept_records(run, usize::MAX, probe_in_history(1800));
+    assert_eq!(records.messages.len(), 1000);
+    assert_eq!(records.count, 1000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_write_left_to_the_waits_of_two_partitions_should_stay_open_on_each_until_its_records()
+ {
+    let board = ProbeBoard::default();
+    let watch = watch_of(&board, "a").await;
+    let from = |partition| WaitFrom {
+        partition,
+        offset: 5,
+        incarnation: 1,
+    };
+    let wait = board.wait_on("a", vec![from(0), from(1)], &Arc::new(Notify::new()), None);
+    let waits = BTreeMap::from([(0, wait)]);
+    let _on_first = watch.cover(&[(0, 5)]);
+    let on_second = watch.cover(&[(1, 5)]);
+
+    let mut left = LeftWrites::default();
+    let written = Instant::now();
+    assert_eq!(left.leave_covered(vec![(0, written)], &waits), Vec::new());
+    let seen = SeenEnd {
+        partition: 0,
+        end: 9,
+        incarnation: 1,
+        record_size: 10,
+    };
+    watch.observe(&[seen]);
+    left.settle(0, &waits[&0]);
+    assert_eq!(
+        left.lapsed(&waits),
+        Vec::new(),
+        "records came on partition 0, and a wait covers 1"
+    );
+    drop(on_second);
+    assert_eq!(
+        left.lapsed(&waits),
+        vec![(0, written)],
+        "the write can be on partition 1, whose wait ended"
+    );
 }

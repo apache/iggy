@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use bytes::Bytes;
 use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::{
     Consumer, DEFAULT_POLL_MAX_BYTES, IggyClient, IggyError, PolledMessages, PollingStrategy,
@@ -243,6 +244,12 @@ impl WaitPage {
         self.section.records.len()
     }
 
+    /// How many records the page holds, some of them maybe below `first`.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        usize::try_from(self.section.messages_count).unwrap_or(usize::MAX)
+    }
+
     /// Whether the page answers a poll at `offset`: the wait read each record from its start up to
     /// the next offset.
     #[must_use]
@@ -309,14 +316,18 @@ impl Arrivals {
             && self.refused.is_empty()
     }
 
-    /// Sorts the sections of a wait that started each partition at its offset in `starts`.
-    fn sort(starts: &[(u32, u64)], sections: impl IntoIterator<Item = FetchedSection>) -> Self {
+    /// Sorts the sections of one reply to a wait that started each partition at its offset in
+    /// `starts`.
+    fn sort(starts: &[(u32, u64)], sections: Vec<FetchedSection>) -> Self {
         let starts: HashMap<u32, u64> = starts.iter().copied().collect();
+        // Each section shares the buffer of the whole reply, so a page of one section of several
+        // gets a buffer of its own: it then holds only its records.
+        let shared = sections.len() > 1;
         let mut arrivals = Self::default();
         for section in sections {
             let partition = section.partition_id;
             match section.status {
-                Ok(()) => arrivals.served(section, starts.get(&partition).copied()),
+                Ok(()) => arrivals.served(section, starts.get(&partition).copied(), shared),
                 Err(IggyError::NotPrimary) => arrivals.moved.push(partition),
                 Err(error) => arrivals.refused.push((partition, error)),
             }
@@ -324,12 +335,13 @@ impl Arrivals {
         arrivals
     }
 
-    /// Takes in `section`, which served its partition to a wait that started it at `start`.
+    /// Takes in `section`, which served its partition to a wait that started it at `start`. A page
+    /// of a `shared` section copies its records out of the reply.
     ///
     /// Only a section that holds records counts as a record. An empty one can report a current
     /// offset past its start when retention removed the record between the wait and the read, so
     /// its next offset is the only news there.
-    fn served(&mut self, section: FetchedSection, start: Option<u64>) {
+    fn served(&mut self, mut section: FetchedSection, start: Option<u64>, shared: bool) {
         let (partition, incarnation) = (section.partition_id, section.context.incarnation);
         self.histories.push((partition, incarnation));
         let from = start.unwrap_or(0);
@@ -348,6 +360,9 @@ impl Arrivals {
         });
         // The wait read each record from its start up to the next offset.
         if let Some(first) = start.filter(|&first| first < section.next_offset) {
+            if shared {
+                section.records = Bytes::copy_from_slice(&section.records);
+            }
             self.pages.push(WaitPage {
                 first,
                 section: Arc::new(section),
@@ -521,6 +536,10 @@ pub mod test_pages {
 
     use super::WaitPage;
 
+    /// One section of a fetch reply: the partition, its history, the offset of its first
+    /// message, and one message for each payload, at the end of the partition.
+    pub type Served<'a> = (u32, u64, u64, &'a [&'a [u8]]);
+
     /// The section of a fetch reply that served `partition`, in history `incarnation`, one
     /// message for each of `payloads`, from offset `base` on, at the end of the partition.
     pub fn section(
@@ -529,6 +548,46 @@ pub mod test_pages {
         base: u64,
         payloads: &[&[u8]],
     ) -> FetchedSection {
+        reply(&[(partition, incarnation, base, payloads)]).remove(0)
+    }
+
+    /// The sections of one fetch reply, one for each of `served`. They share its buffer.
+    pub fn reply(served: &[Served<'_>]) -> Vec<FetchedSection> {
+        let batches: Vec<BytesMut> = served
+            .iter()
+            .map(|&(partition, _, base, payloads)| batch(partition, base, payloads))
+            .collect();
+        let sections = served
+            .iter()
+            .zip(&batches)
+            .map(|(&(partition, incarnation, base, payloads), records)| {
+                let count = u32::try_from(payloads.len()).expect("a count");
+                let next = base + u64::from(count);
+                FetchMessagesSection {
+                    header: FetchMessagesSectionHeader {
+                        partition_id: partition,
+                        status: STATUS_OK,
+                        current_offset: next - 1,
+                        messages_count: count,
+                        context: PartitionContext {
+                            incarnation,
+                            ..PartitionContext::default()
+                        },
+                        next_offset: next,
+                        records_len: u32::try_from(records.len()).expect("a length"),
+                    },
+                    records,
+                }
+            })
+            .collect();
+        let body = FetchMessagesResponse { sections }
+            .to_bytes()
+            .expect("a fetch reply body");
+        FetchedSection::from_reply(&body).expect("a fetch reply")
+    }
+
+    /// The stored records of one message for each of `payloads`, in one batch from offset `base`.
+    fn batch(partition: u32, base: u64, payloads: &[&[u8]]) -> BytesMut {
         let messages: Vec<RawMessage<'_>> = (1..)
             .zip(payloads.iter().copied())
             .map(|(id, payload)| RawMessage {
@@ -552,30 +611,7 @@ pub mod test_pages {
         let mut header = BatchHeader::decode(&records).expect("a batch header");
         header.base_offset = base;
         header.encode_into(&mut records);
-        let count = u32::try_from(payloads.len()).expect("a count");
-        let next = base + u64::from(count);
-        let body = FetchMessagesResponse {
-            sections: vec![FetchMessagesSection {
-                header: FetchMessagesSectionHeader {
-                    partition_id: partition,
-                    status: STATUS_OK,
-                    current_offset: next - 1,
-                    messages_count: count,
-                    context: PartitionContext {
-                        incarnation,
-                        ..PartitionContext::default()
-                    },
-                    next_offset: next,
-                    records_len: u32::try_from(records.len()).expect("a length"),
-                },
-                records: &records,
-            }],
-        }
-        .to_bytes()
-        .expect("a fetch reply body");
-        FetchedSection::from_reply(&body)
-            .expect("a fetch reply")
-            .remove(0)
+        records
     }
 
     /// The page of a record wait that started at `base` and read [`section`].
@@ -589,8 +625,6 @@ pub mod test_pages {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-
     use super::*;
 
     /// A section in history 3 with one record for each of `payloads`, from offset `base` on.
@@ -635,7 +669,7 @@ mod tests {
     #[test]
     fn given_a_section_with_records_should_keep_them_as_a_page_from_its_first_offset() {
         let section = served(0, 5, &[b"first", b"second", b"third"]);
-        let arrivals = Arrivals::sort(&[(0, 5)], [section]);
+        let arrivals = Arrivals::sort(&[(0, 5)], vec![section]);
 
         assert_eq!(ends(&arrivals), vec![(0, 8)]);
         let [page] = arrivals.pages.as_slice() else {
@@ -673,7 +707,7 @@ mod tests {
     #[test]
     fn given_records_past_the_start_of_the_wait_should_cover_the_page_from_its_start() {
         // Retention removed the records from 2 to 4 between the wait and its read.
-        let arrivals = Arrivals::sort(&[(0, 2)], [served(0, 5, &[b"first", b"second"])]);
+        let arrivals = Arrivals::sort(&[(0, 2)], vec![served(0, 5, &[b"first", b"second"])]);
 
         let [page] = arrivals.pages.as_slice() else {
             panic!("expected one page: {:?}", arrivals.pages);
@@ -692,10 +726,41 @@ mod tests {
     }
 
     #[test]
+    fn given_a_reply_of_several_sections_should_give_each_page_a_buffer_of_its_own() {
+        let several = test_pages::reply(&[(0, 3, 5, &[b"first"]), (1, 3, 7, &[b"second"])]);
+        let shared: Vec<*const u8> = several
+            .iter()
+            .map(|section| section.records.as_ptr())
+            .collect();
+        let arrivals = Arrivals::sort(&[(0, 5), (1, 7)], several);
+        assert_eq!(arrivals.pages.len(), 2);
+        assert!(
+            arrivals
+                .pages
+                .iter()
+                .all(|page| !shared.contains(&page.section.records.as_ptr())),
+            "each page holds a copy of its records alone"
+        );
+        assert_eq!(
+            offsets(&arrivals.pages[1].records_from(7).expect("records from 7")),
+            vec![7]
+        );
+
+        let one = test_pages::reply(&[(0, 3, 5, &[b"first"])]);
+        let own = one[0].records.as_ptr();
+        let arrivals = Arrivals::sort(&[(0, 5)], one);
+        assert_eq!(
+            arrivals.pages[0].section.records.as_ptr(),
+            own,
+            "the reply of one section is the buffer of its page"
+        );
+    }
+
+    #[test]
     fn given_sections_without_records_should_keep_no_page() {
         let arrivals = Arrivals::sort(
             &[(0, 5), (1, 7)],
-            [empty(0, 8, 9), refused(1, IggyError::NotPrimary)],
+            vec![empty(0, 8, 9), refused(1, IggyError::NotPrimary)],
         );
         assert_eq!(ends(&arrivals), Vec::new());
         assert_eq!(arrivals.advanced, vec![(0, 9)]);
@@ -709,7 +774,10 @@ mod tests {
 
     #[test]
     fn given_a_section_with_a_record_should_see_its_partition_up_to_its_current_offset() {
-        let arrivals = Arrivals::sort(&[(0, 5), (1, 7)], [served(0, 9, &[b"x"]), empty(1, 6, 7)]);
+        let arrivals = Arrivals::sort(
+            &[(0, 5), (1, 7)],
+            vec![served(0, 9, &[b"x"]), empty(1, 6, 7)],
+        );
         assert_eq!(ends(&arrivals), vec![(0, 10)]);
         assert_eq!(arrivals.histories, vec![(0, 3), (1, 3)]);
         assert!(arrivals.moved.is_empty() && arrivals.refused.is_empty());
@@ -718,21 +786,21 @@ mod tests {
     #[test]
     fn given_an_empty_section_past_its_start_should_advance_without_a_record() {
         // Retention removed the record at 7 between the wait and the read.
-        let arrivals = Arrivals::sort(&[(1, 7)], [empty(1, 7, 8)]);
+        let arrivals = Arrivals::sort(&[(1, 7)], vec![empty(1, 7, 8)]);
         assert_eq!(arrivals.records, Vec::new(), "no record to wake a Fetch");
         assert_eq!(arrivals.advanced, vec![(1, 8)]);
     }
 
     #[test]
     fn given_an_empty_partition_at_offset_zero_should_see_nothing() {
-        assert!(Arrivals::sort(&[(0, 0)], [empty(0, 0, 0)]).is_empty());
+        assert!(Arrivals::sort(&[(0, 0)], vec![empty(0, 0, 0)]).is_empty());
     }
 
     #[test]
     fn given_the_first_record_of_a_partition_should_see_it_with_its_size() {
         let section = served(0, 0, &[b"first"]);
         let size = u64::try_from(section.records.len()).expect("a length");
-        let arrivals = Arrivals::sort(&[(0, 0)], [section]);
+        let arrivals = Arrivals::sort(&[(0, 0)], vec![section]);
         assert_eq!(
             arrivals.records,
             vec![SeenEnd {
@@ -748,7 +816,7 @@ mod tests {
     fn given_refused_sections_should_tell_moves_from_other_refusals() {
         let arrivals = Arrivals::sort(
             &[(0, 1), (1, 1), (2, 1)],
-            [
+            vec![
                 refused(0, IggyError::NotPrimary),
                 refused(1, IggyError::TransientNotAccepted),
                 refused(2, IggyError::Unauthorized),

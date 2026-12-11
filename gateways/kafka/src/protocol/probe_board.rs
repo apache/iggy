@@ -103,8 +103,8 @@ impl Inbox {
 ///
 /// Its pages take at most `limit` bytes, the size of the response of the Fetch, besides the first
 /// page, which it keeps whatever its size. The pages of a partition stop once they hold what the
-/// Fetch may serve there. A page past those bounds stays out, and the Fetch polls for its records.
-/// The default mailbox reads no partition, so it keeps no page.
+/// Fetch may serve there, in bytes or in records. A page past those bounds stays out, and the
+/// Fetch polls for its records. The default mailbox reads no partition, so it keeps no page.
 #[derive(Default)]
 pub struct Mailbox {
     limit: usize,
@@ -121,17 +121,23 @@ struct Held {
 
 impl Mailbox {
     /// The mailbox of a Fetch that reads each partition of `reads`, given by the slot of its topic
-    /// and its index, from an offset and with a budget of its own. Its pages take at most `limit`
-    /// bytes.
+    /// and its index, from an offset and with a budget of bytes of its own, and at most `most`
+    /// records. Its pages take at most `limit` bytes.
     #[must_use]
-    pub fn new(limit: usize, reads: impl IntoIterator<Item = ((usize, u32), u64, usize)>) -> Self {
+    pub fn new(
+        limit: usize,
+        most: usize,
+        reads: impl IntoIterator<Item = ((usize, u32), u64, usize)>,
+    ) -> Self {
         let runs = reads
             .into_iter()
             .map(|(read, offset, budget)| {
                 let run = Run {
                     offset,
                     budget,
+                    most,
                     bytes: 0,
+                    records: 0,
                     pages: Vec::new(),
                 };
                 (read, run)
@@ -182,8 +188,12 @@ pub struct Run {
     offset: u64,
     /// The bytes that the Fetch may serve from the partition.
     budget: usize,
+    /// The records that the Fetch may serve from the partition.
+    most: usize,
     /// About how many stored bytes the records of the pages take from `offset` on.
     bytes: usize,
+    /// The records of the pages, some of them maybe below `offset`.
+    records: usize,
     pages: Vec<WaitPage>,
 }
 
@@ -238,10 +248,12 @@ impl Run {
             .pages
             .first()
             .is_none_or(|first| first.incarnation() == page.incarnation());
-        if !page.covers(end) || !same_history || self.bytes >= self.budget {
+        let full = self.bytes >= self.budget || self.records >= self.most;
+        if !page.covers(end) || !same_history || full {
             return false;
         }
         self.bytes = self.bytes.saturating_add(page.bytes_from(end));
+        self.records = self.records.saturating_add(page.records());
         self.pages.push(page.clone());
         true
     }
@@ -631,6 +643,22 @@ impl WaitGuard {
     /// in its history. See [`TopicWatch::cover`].
     #[must_use]
     pub fn covered(&self) -> bool {
+        self.covering(self.partitions.iter())
+    }
+
+    /// [`Self::covered`] for `partition` alone. `false` for a partition that this wait does not
+    /// name.
+    #[must_use]
+    pub fn covers(&self, partition: u32) -> bool {
+        let from = self
+            .partitions
+            .iter()
+            .find(|from| from.partition == partition);
+        from.is_some() && self.covering(from.into_iter())
+    }
+
+    /// Whether the Fetch learns of the next record of each partition of `waits` with no probe.
+    fn covering<'w>(&self, mut waits: impl Iterator<Item = &'w WaitFrom>) -> bool {
         let now = Instant::now();
         let covers = self
             .topic
@@ -642,7 +670,7 @@ impl WaitGuard {
             .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let covered = self.partitions.iter().all(|from| {
+        let covered = waits.all(|from| {
             let waited = covers
                 .get(&from.partition)
                 .is_some_and(|&(start, _)| start <= from.offset);
@@ -654,19 +682,25 @@ impl WaitGuard {
         covered
     }
 
-    /// Whether a record wait saw records past the offset of a partition of this wait, in its
+    /// Whether a record wait saw records of `partition` past the offset of this wait there, in its
     /// history, at `since` or later.
     #[must_use]
-    pub fn records_since(&self, since: Instant) -> bool {
+    pub fn records_since(&self, partition: u32, since: Instant) -> bool {
+        let Some(from) = self
+            .partitions
+            .iter()
+            .find(|from| from.partition == partition)
+        else {
+            return false;
+        };
         let seen = self
             .topic
             .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let found = self.partitions.iter().any(|from| {
-            seen.get(&from.partition)
-                .is_some_and(|&(end, at)| at >= since && from.behind(&end))
-        });
+        let found = seen
+            .get(&partition)
+            .is_some_and(|&(end, at)| at >= since && from.behind(&end));
         drop(seen);
         found
     }
@@ -851,8 +885,10 @@ impl TopicWatch {
     }
 
     /// Offers each page in `pages` to the inbox of each Fetch that waits on its partition, in the
-    /// same history, from an offset in the page, so it serves the records with no poll. See
-    /// [`Mailbox::offer`]. Call it before [`Self::observe`] wakes them.
+    /// same history, from an offset below the end of the page, so it serves the records with no
+    /// poll. Its mailbox keeps the page when it holds the offset that the Fetch reads from, or the
+    /// end of the run of pages that it keeps, as for a Fetch that has yet to wait past its first
+    /// page. See [`Mailbox::offer`]. Call it before [`Self::observe`] wakes them.
     pub fn deliver(&self, pages: &[WaitPage]) {
         if pages.is_empty() {
             return;
@@ -867,7 +903,7 @@ impl TopicWatch {
                 continue;
             };
             let inboxes = offsets
-                .range(page.first..page.next())
+                .range(..page.next())
                 .flat_map(|(_, waiters)| waiters)
                 .filter(|waiter| waiter.incarnation == page.incarnation())
                 .filter_map(|waiter| waiter.inbox.as_ref());
@@ -1435,7 +1471,7 @@ mod tests {
         let reads = reads
             .iter()
             .map(|&(partition, offset)| ((0, partition), offset, usize::MAX));
-        Arc::new(Mailbox::new(usize::MAX, reads))
+        Arc::new(Mailbox::new(usize::MAX, usize::MAX, reads))
     }
 
     /// The partition, offset and end of each run that `mailbox` holds.
@@ -1523,6 +1559,28 @@ mod tests {
         assert_eq!((run.offset(), run.end(), run.pages().len()), (5, 8, 2));
     }
 
+    #[tokio::test]
+    async fn given_a_fetch_that_has_yet_to_wait_past_its_first_page_should_still_get_the_next() {
+        let board = ProbeBoard::default();
+        let watch = watch_of(&board, "a").await;
+        let ahead = mailbox(&[(0, 0)]);
+        let behind = mailbox(&[(0, 0)]);
+        let first_ahead = wait_with(&board, "a", vec![from(0, 0)], &ahead);
+        let _behind = wait_with(&board, "a", vec![from(0, 0)], &behind);
+        watch.deliver(&[test_pages::page(0, 1, 0, &[b"x"])]);
+        // One Fetch waits on past its page, and the other has yet to.
+        let _ahead = wait_with(&board, "a", vec![from(0, 1)], &ahead);
+        drop(first_ahead);
+        watch.deliver(&[test_pages::page(0, 1, 1, &[b"y"])]);
+
+        assert_eq!(runs_of(&ahead), vec![(0, 0, 2)]);
+        assert_eq!(
+            runs_of(&behind),
+            vec![(0, 0, 2)],
+            "its run ends where the page starts"
+        );
+    }
+
     #[test]
     fn given_pages_of_a_partition_should_keep_only_those_that_extend_its_run() {
         let records = mailbox(&[(0, 5)]);
@@ -1555,7 +1613,7 @@ mod tests {
             ((0, 1), 0, usize::MAX),
             ((0, 2), 0, 1),
         ];
-        let records = Mailbox::new(one + one / 2, reads);
+        let records = Mailbox::new(one + one / 2, usize::MAX, reads);
         records.offer(0, &page(0, 0, &large));
         records.offer(0, &page(1, 0, &large));
         records.offer(0, &page(2, 0, b"small"));
@@ -1573,7 +1631,7 @@ mod tests {
             "partition 1 passes the size of the response, and partition 2 its own budget"
         );
 
-        let tiny = Mailbox::new(10, [((0, 0), 0, usize::MAX)]);
+        let tiny = Mailbox::new(10, usize::MAX, [((0, 0), 0, usize::MAX)]);
         tiny.offer(0, &page(0, 0, &large));
         assert_eq!(tiny.take().len(), 1, "the first page, whatever its size");
     }
@@ -1600,14 +1658,14 @@ mod tests {
         let wait = board.wait_on("a", vec![from(0, 5)], &wake(), None);
         watch.observe(&[seen(0, 9)]);
         let after = Instant::now() + Duration::from_millis(1);
-        assert!(wait.records_since(Instant::now()));
-        assert!(!wait.records_since(after), "they came before");
+        assert!(wait.records_since(0, Instant::now()));
+        assert!(!wait.records_since(0, after), "they came before");
 
         sleep(Duration::from_millis(1)).await;
         watch.observe(&[seen(0, 10)]);
-        assert!(wait.records_since(after));
+        assert!(wait.records_since(0, after));
         let past = board.wait_on("a", vec![from(0, 10)], &wake(), None);
-        assert!(!past.records_since(after), "none past its offset");
+        assert!(!past.records_since(0, after), "none past its offset");
     }
 
     #[tokio::test]
