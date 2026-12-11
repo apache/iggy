@@ -143,7 +143,7 @@ async fn given_the_first_committing_next_reply_is_lost_when_closing_should_rewin
                 cluster.count(iggy_binary_protocol::codes::DELETE_CONSUMER_OFFSET_CODE),
                 1
             );
-            assert!(stored_offsets(&cluster).is_empty());
+            assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
         } else {
             assert_eq!(stored_offsets(&cluster), [first - 1]);
         }
@@ -166,7 +166,7 @@ async fn given_a_lost_first_read_at_offset_0_without_a_stored_offset_when_closin
     reader.close().await.unwrap();
 
     assert_eq!(offset_resets(&cluster), (vec![Some(PARTITION)], vec![]));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
 }
 
 /// The next reader resumes after the stored offset whatever its start, so the close moves the
@@ -207,7 +207,7 @@ async fn given_an_offset_start_and_an_undelivered_batch_when_closing_should_rewi
                 (vec![Some(PARTITION); 2], vec![Some(PARTITION)]),
                 "the start and the close look the offset up, and the close deletes it"
             );
-            assert!(stored_offsets(&cluster).is_empty());
+            assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
         } else {
             assert_eq!(offset_resets(&cluster), (vec![Some(PARTITION)], vec![]));
             assert_eq!(stored_offsets(&cluster), [start - 1]);
@@ -233,13 +233,12 @@ async fn given_an_offset_start_past_the_end_whose_reply_is_lost_when_closing_sho
 {
     const PAST_END: u64 = PARTITION_END + 1;
     let (client, cluster) = connect_to_three_replicas().await;
-    let server = ServerOffset::default();
     script_fetches(&cluster, [Answer::Silence]);
     // The offset before the start lies past the last message.
     cluster.script(
         &endpoint(PRIMARY),
         STORE_CONSUMER_OFFSET_CODE,
-        [server.store(PAST_END - 1)],
+        [ServerOffset::store(PAST_END - 1)],
     );
     let mut reader = committing(standalone(client, [PARTITION]))
         .start(PollingStrategy::offset(PAST_END))
@@ -251,7 +250,7 @@ async fn given_an_offset_start_past_the_end_whose_reply_is_lost_when_closing_sho
     let closed = reader.close().await;
 
     assert_eq!(closed, Ok(()));
-    assert!(stored_offsets(&cluster).is_empty());
+    assert_eq!(stored_offsets(&cluster), Vec::<u64>::new());
     assert_eq!(offset_resets(&cluster), (vec![Some(PARTITION); 2], vec![]));
 }
 
@@ -505,14 +504,11 @@ async fn close_after_a_lost_first_read(start: PollingStrategy, resolved: u64) ->
 fn assert_rewound_before(cluster: &FakeCluster, resolved: u64, lookups: usize, case: &str) {
     let (looked_up, deleted) = offset_resets(cluster);
     assert_eq!(looked_up, vec![Some(PARTITION); lookups], "{case}");
-    match resolved.checked_sub(1) {
-        Some(before) => {
-            assert_eq!(stored_offsets(cluster), [before], "{case}");
-            assert!(deleted.is_empty(), "{case}");
-        }
-        None => {
-            assert!(stored_offsets(cluster).is_empty(), "{case}");
-            assert_eq!(deleted, [Some(PARTITION)], "{case}");
-        }
+    if let Some(before) = resolved.checked_sub(1) {
+        assert_eq!(stored_offsets(cluster), [before], "{case}");
+        assert!(deleted.is_empty(), "{case}");
+    } else {
+        assert!(stored_offsets(cluster).is_empty(), "{case}");
+        assert_eq!(deleted, [Some(PARTITION)], "{case}");
     }
 }

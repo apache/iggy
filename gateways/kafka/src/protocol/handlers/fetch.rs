@@ -316,7 +316,7 @@ fn round(turn: usize, count: usize) -> impl Iterator<Item = usize> {
 
 /// Whether `page` comes from another history of its partition than `probe`, as when the topic
 /// was deleted and made again under its name between the two. A history of 0 is unknown.
-fn other_history(page: &PolledMessages, probe: PartitionProbe) -> bool {
+const fn other_history(page: &PolledMessages, probe: PartitionProbe) -> bool {
     let incarnation = page.context().incarnation;
     incarnation != 0 && probe.incarnation != 0 && incarnation != probe.incarnation
 }

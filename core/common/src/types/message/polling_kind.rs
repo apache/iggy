@@ -21,7 +21,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 
 /// `PollingKind` is an enum which specifies from where to start polling messages and is used by `PollingStrategy`.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Default, Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default, Copy, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum PollingKind {
     #[default]
@@ -39,24 +39,29 @@ pub enum PollingKind {
 
 impl PollingKind {
     /// Returns code of the polling kind.
-    pub fn as_code(&self) -> u8 {
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
         match self {
-            PollingKind::Offset => 1,
-            PollingKind::Timestamp => 2,
-            PollingKind::First => 3,
-            PollingKind::Last => 4,
-            PollingKind::Next => 5,
+            Self::Offset => 1,
+            Self::Timestamp => 2,
+            Self::First => 3,
+            Self::Last => 4,
+            Self::Next => 5,
         }
     }
 
     /// Returns polling kind from the specified code.
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] for a code outside 1 to 5.
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
-            1 => Ok(PollingKind::Offset),
-            2 => Ok(PollingKind::Timestamp),
-            3 => Ok(PollingKind::First),
-            4 => Ok(PollingKind::Last),
-            5 => Ok(PollingKind::Next),
+            1 => Ok(Self::Offset),
+            2 => Ok(Self::Timestamp),
+            3 => Ok(Self::First),
+            4 => Ok(Self::Last),
+            5 => Ok(Self::Next),
             _ => Err(IggyError::InvalidCommand),
         }
     }
@@ -66,11 +71,11 @@ impl FromStr for PollingKind {
     type Err = IggyError;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         match input {
-            "o" | "offset" => Ok(PollingKind::Offset),
-            "t" | "timestamp" => Ok(PollingKind::Timestamp),
-            "f" | "first" => Ok(PollingKind::First),
-            "l" | "last" => Ok(PollingKind::Last),
-            "n" | "next" => Ok(PollingKind::Next),
+            "o" | "offset" => Ok(Self::Offset),
+            "t" | "timestamp" => Ok(Self::Timestamp),
+            "f" | "first" => Ok(Self::First),
+            "l" | "last" => Ok(Self::Last),
+            "n" | "next" => Ok(Self::Next),
             _ => Err(IggyError::InvalidCommand),
         }
     }
@@ -79,11 +84,11 @@ impl FromStr for PollingKind {
 impl Display for PollingKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PollingKind::Offset => write!(f, "offset"),
-            PollingKind::Timestamp => write!(f, "timestamp"),
-            PollingKind::First => write!(f, "first"),
-            PollingKind::Last => write!(f, "last"),
-            PollingKind::Next => write!(f, "next"),
+            Self::Offset => write!(f, "offset"),
+            Self::Timestamp => write!(f, "timestamp"),
+            Self::First => write!(f, "first"),
+            Self::Last => write!(f, "last"),
+            Self::Next => write!(f, "next"),
         }
     }
 }

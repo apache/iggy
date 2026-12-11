@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use super::*;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;

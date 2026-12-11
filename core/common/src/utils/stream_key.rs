@@ -36,6 +36,7 @@ pub use iggy_binary_protocol::requests::streams::{
     MAX_WRAP_SET_ENVELOPES, WRAPPED_STREAM_KEY_LENGTH,
 };
 
+/// Length of a stream encryption key, in bytes.
 pub const STREAM_KEY_LENGTH: usize = 32;
 /// Most retired config keys a node keeps for unwrapping during a rotation.
 pub const MAX_PREVIOUS_KEYS: usize = MAX_WRAP_SET_ENVELOPES - 1;
@@ -80,9 +81,11 @@ pub enum StreamKeyOrigin {
 #[derive(Clone, PartialEq, Eq)]
 pub struct WrappedStreamKey([u8; WRAPPED_STREAM_KEY_LENGTH]);
 
-/// One stream key wrapped under one or more key-encryption keys: one envelope
-/// outside a rotation, one per configured key during it. All envelopes hold
-/// the same key from the same origin, sorted by KEK fingerprint, none twice.
+/// One stream key wrapped under one or more key-encryption keys.
+///
+/// It holds one envelope outside a rotation, and one per configured key
+/// during it. All envelopes hold the same key from the same origin, sorted by
+/// KEK fingerprint, none twice.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WrapSet {
     envelopes: Vec<WrappedStreamKey>,
@@ -109,6 +112,8 @@ pub enum RewrapPlanError {
         "wrap set already holds {MAX_WRAP_SET_ENVELOPES} wraps and none is retired, retire a key-encryption key fingerprint"
     )]
     WrapSetFull,
+    /// No envelope opens with the keys of this node, or wrapping the key
+    /// failed.
     #[error(transparent)]
     Key(#[from] IggyError),
 }
@@ -170,7 +175,7 @@ impl StreamEncryptionKey {
 impl WrappedStreamKey {
     /// Who chose the key inside this envelope.
     #[must_use]
-    pub fn origin(&self) -> StreamKeyOrigin {
+    pub const fn origin(&self) -> StreamKeyOrigin {
         // Construction refuses any other origin byte.
         if self.0[ORIGIN_OFFSET] == StreamKeyOrigin::Server as u8 {
             StreamKeyOrigin::Server
@@ -239,6 +244,7 @@ impl WrapSet {
         Ok(Self { envelopes, bytes })
     }
 
+    /// The envelopes of the set, sorted by KEK fingerprint.
     #[must_use]
     pub fn envelopes(&self) -> &[WrappedStreamKey] {
         &self.envelopes
@@ -729,7 +735,7 @@ impl TryFrom<&[u8]> for WrappedStreamKey {
         if envelope[0] != WRAPPED_STREAM_KEY_VERSION {
             return Err(unsupported_wrapped_key());
         }
-        StreamKeyOrigin::try_from(envelope[ORIGIN_OFFSET])?;
+        let _: StreamKeyOrigin = StreamKeyOrigin::try_from(envelope[ORIGIN_OFFSET])?;
         Ok(Self(envelope))
     }
 }
@@ -801,6 +807,10 @@ impl Debug for WrapSet {
     }
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the key-encryption keys are secret, so only their fingerprints are shown"
+)]
 impl Debug for ServerKeyContext {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -857,13 +867,13 @@ fn labelled_fingerprint(label: &[u8], key: &[u8]) -> [u8; FINGERPRINT_LENGTH] {
     fingerprint
 }
 
-fn associated_data(origin: u8, kek_fingerprint: &[u8], key_fingerprint: &[u8]) -> Vec<u8> {
+fn associated_data(origin: u8, kek_fingerprint: &[u8], stream_key_fingerprint: &[u8]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(STREAM_KEY_AAD_LABEL.len() + 2 + 2 * FINGERPRINT_LENGTH);
     aad.extend_from_slice(STREAM_KEY_AAD_LABEL);
     aad.push(WRAPPED_STREAM_KEY_VERSION);
     aad.push(origin);
     aad.extend_from_slice(kek_fingerprint);
-    aad.extend_from_slice(key_fingerprint);
+    aad.extend_from_slice(stream_key_fingerprint);
     aad
 }
 
@@ -1061,10 +1071,7 @@ mod tests {
                 "mixed keys",
                 concat(&[sorted[0].clone(), other_key.clone()]),
             ),
-            (
-                "mixed origins",
-                concat(&[wraps[0].clone(), server_origin.clone()]),
-            ),
+            ("mixed origins", concat(&[wraps[0].clone(), server_origin])),
             (
                 "four envelopes",
                 concat(&[sorted.clone(), vec![other_key]].concat()),
@@ -1130,7 +1137,6 @@ mod tests {
         assert_eq!(new_alone.target_set(&both).expect("plans"), None);
 
         let phase_two = new_alone
-            .clone()
             .with_retired_kek_fingerprints(&[KEK_FINGERPRINT_VECTOR.to_owned()])
             .expect("valid retirement");
         let new_only = phase_two
@@ -1278,7 +1284,7 @@ mod tests {
                 "{set:?}"
             );
         }
-        assert!(!phase_one.is_settled(&both.as_ref()[..WRAPPED_STREAM_KEY_LENGTH + 1]));
+        assert!(!phase_one.is_settled(&both.as_ref()[..=WRAPPED_STREAM_KEY_LENGTH]));
         assert!(!phase_one.is_settled(&[]));
         assert!(ServerKeyContext::disabled().is_settled(old_only.as_ref()));
     }

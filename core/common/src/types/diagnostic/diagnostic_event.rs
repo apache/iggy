@@ -18,17 +18,24 @@
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Display, Copy, Clone)]
+/// A change of a client's connection state, published to the listeners of
+/// its diagnostic events.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Display, Copy, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticEvent {
+    /// The client shut down.
     #[display("shutdown")]
     Shutdown,
+    /// The client lost its connection.
     #[display("disconnected")]
     Disconnected,
+    /// The client connected to the server.
     #[display("connected")]
     Connected,
+    /// The client logged in.
     #[display("signed_in")]
     SignedIn,
+    /// The client logged out.
     #[display("signed_out")]
     SignedOut,
 }

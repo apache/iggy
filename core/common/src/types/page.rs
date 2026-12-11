@@ -74,7 +74,9 @@ pub struct PageCursor(WirePageCursor);
 /// type, which cannot carry one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageQuery {
+    /// The order that the pages walk.
     pub order: PageOrder,
+    /// Walk the order from its end.
     pub descending: bool,
     /// The most items of the page, 1 to [`MAX_PAGE_LIMIT`].
     pub limit: u32,
@@ -86,6 +88,7 @@ pub struct PageQuery {
 /// groups and users.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NamedPageQuery {
+    /// The order, direction, limit and cursor of the page.
     pub page: PageQuery,
     /// Only the entries whose name holds this text, case-sensitive.
     pub name: Option<String>,
@@ -94,6 +97,7 @@ pub struct NamedPageQuery {
 /// One page of a list. A page can be short or empty and still have a `next`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page<T> {
+    /// The entries of the page, in the order of the query.
     pub items: Vec<T>,
     /// The cursor of the next page, `None` on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -53,11 +53,12 @@ impl ClusterClient for HttpClient {
     }
 
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
-        self.post(
-            &format!("/geo/origins/{}/retire", encode_segment(origin)),
-            &serde_json::json!({}),
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .post(
+                &format!("/geo/origins/{}/retire", encode_segment(origin)),
+                &serde_json::json!({}),
+            )
+            .await?;
         Ok(())
     }
 
@@ -187,6 +188,10 @@ impl HttpClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Reply, ScriptedServer};

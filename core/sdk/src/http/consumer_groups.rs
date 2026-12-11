@@ -123,7 +123,7 @@ impl ConsumerGroupClient for HttpClient {
             get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
             encode_segment(&group_id.as_cow_str())
         );
-        self.delete(&path).await?;
+        let _: reqwest::Response = self.delete(&path).await?;
         Ok(())
     }
 

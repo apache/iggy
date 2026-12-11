@@ -53,7 +53,8 @@ where
     pub fn accept_transfer_segment_spill(&self, spilled: SpilledSegment) -> StagedSegmentMeta {
         let SpilledSegment { meta, hasher } = spilled;
         *self.spilled_hasher.borrow_mut() = Some(hasher);
-        self.reuse_scan_memo
+        let _: Option<StagedSegmentMeta> = self
+            .reuse_scan_memo
             .borrow_mut()
             .get_or_insert_with(|| ReuseScanMemo {
                 adopted: BTreeMap::new(),
@@ -75,7 +76,7 @@ where
             .ok_or(SpillError::NoPartitionDir)?;
         // A replacement must invalidate the proof before any writer starts.
         if let Some(memo) = self.reuse_scan_memo.borrow_mut().as_mut() {
-            memo.adopted.remove(&entry.frontier);
+            let _: Option<StagedSegmentMeta> = memo.adopted.remove(&entry.frontier);
         }
         Ok(SegmentSpillJob {
             placed: self.keeps_long_term_log(),
@@ -133,13 +134,13 @@ where
             return Poll::Pending;
         };
         let reused = self.accept_reuse_scan(scanned);
-        let Some(session) = self.transfer_mut() else {
+        let Some(transfer) = self.transfer_mut() else {
             return Poll::Ready(None);
         };
-        let segments = ReusedSegments::new(&session.artifacts, &reused);
-        session.scan = None;
+        let segments = ReusedSegments::new(&transfer.artifacts, &reused);
+        transfer.scan = None;
         for (index, meta) in reused {
-            session.artifacts[index as usize] = TransferArtifact::Staged(meta);
+            transfer.artifacts[index as usize] = TransferArtifact::Staged(meta);
         }
         let seed = self
             .transfer()
@@ -230,7 +231,8 @@ where
             .collect();
         scanned.memoized.retain(|_, meta| valid(meta));
         for (_, meta) in &reused {
-            scanned.memoized.insert(meta.start_offset, meta.clone());
+            let _: Option<StagedSegmentMeta> =
+                scanned.memoized.insert(meta.start_offset, meta.clone());
         }
         *self.reuse_scan_memo.borrow_mut() =
             (!scanned.memoized.is_empty()).then_some(ReuseScanMemo {
@@ -274,27 +276,27 @@ where
     /// pump. A failed read leaves the artifact to a whole pull.
     pub fn drive_prefix_seed(&mut self) -> bool {
         let namespace_raw = self.namespace().inner();
-        let Some(session) = self.transfer_mut() else {
+        let Some(transfer) = self.transfer_mut() else {
             return false;
         };
-        let next = session
+        let next = transfer
             .artifacts
             .iter()
             .position(|artifact| !consensus::ChunkProgress::complete(artifact));
-        if session
+        if transfer
             .seed
             .as_ref()
             .is_none_or(|seed| Some(seed.artifact() as usize) != next)
         {
             return false;
         }
-        match session.seed.take() {
+        match transfer.seed.take() {
             Some(PrefixSeed::Planned {
                 artifact,
                 log_path,
                 len,
             }) => {
-                let Some(entry) = session.artifacts[artifact as usize]
+                let Some(entry) = transfer.artifacts[artifact as usize]
                     .pending()
                     .map(|progress| progress.entry)
                 else {
@@ -312,10 +314,10 @@ where
             }
             Some(PrefixSeed::Reading { artifact, read }) => {
                 let Some(landed) = read.result.borrow_mut().take() else {
-                    session.seed = Some(PrefixSeed::Reading { artifact, read });
+                    transfer.seed = Some(PrefixSeed::Reading { artifact, read });
                     return true;
                 };
-                match (landed, session.artifacts[artifact as usize].pending_mut()) {
+                match (landed, transfer.artifacts[artifact as usize].pending_mut()) {
                     (Ok((bytes, prefix)), Some(progress)) if progress.buf.is_empty() => {
                         tracing::info!(
                             target: "partitions::state_transfer",
@@ -326,7 +328,7 @@ where
                             "seeded a partition transfer artifact from the local segment"
                         );
                         progress.buf = bytes;
-                        session.seed = Some(PrefixSeed::Seeded { artifact, prefix });
+                        transfer.seed = Some(PrefixSeed::Seeded { artifact, prefix });
                     }
                     (Err(error), _) => tracing::info!(
                         target: "partitions::state_transfer",
@@ -345,7 +347,7 @@ where
                 false
             }
             seed => {
-                session.seed = seed;
+                transfer.seed = seed;
                 false
             }
         }
@@ -363,7 +365,9 @@ where
             let _ended = ended;
             let _slot = slot;
             if let Some(previous) = previous {
-                let _ = previous.await;
+                // Either result means that the previous writer ended: it drops
+                // its sender when it ends.
+                let _: Option<()> = previous.await.ok();
             }
             work(cancelled).await
         })

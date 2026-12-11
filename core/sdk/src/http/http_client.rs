@@ -104,11 +104,11 @@ pub struct HttpClient {
 #[async_trait]
 impl Client for HttpClient {
     async fn connect(&self) -> Result<(), IggyError> {
-        HttpClient::connect(self).await
+        Ok(())
     }
 
     async fn disconnect(&self) -> Result<(), IggyError> {
-        HttpClient::disconnect(self).await
+        Ok(())
     }
 
     async fn shutdown(&self) -> Result<(), IggyError> {
@@ -127,12 +127,13 @@ impl Client for HttpClient {
     }
 }
 
-unsafe impl Send for HttpClient {}
-unsafe impl Sync for HttpClient {}
-
 impl Default for HttpClient {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the default config names a valid API URL, the only input that create checks"
+    )]
     fn default() -> Self {
-        HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap()
+        Self::create(Arc::new(HttpClientConfig::default())).unwrap()
     }
 }
 
@@ -247,17 +248,15 @@ impl HttpTransport for HttpClient {
         if let Some(token) = token {
             *current_token = token;
         } else {
-            *current_token = "".to_string();
+            *current_token = String::new();
         }
     }
 
     /// Set the access token from the provided identity.
     async fn set_token_from_identity(&self, identity: &IdentityInfo) -> Result<(), IggyError> {
-        if identity.access_token.is_none() {
+        let Some(access_token) = identity.access_token.as_ref() else {
             return Err(IggyError::JwtMissing);
-        }
-
-        let access_token = identity.access_token.as_ref().unwrap();
+        };
         self.set_access_token(Some(access_token.token.clone()))
             .await;
         Ok(())
@@ -516,6 +515,10 @@ impl HttpClient {
     }
 
     /// Create a new HTTP client for interacting with the Iggy API using the provided API URL.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create`].
     pub fn new(api_url: &str) -> Result<Self, IggyError> {
         Self::create(Arc::new(HttpClientConfig {
             api_url: api_url.to_string(),
@@ -524,6 +527,15 @@ impl HttpClient {
     }
 
     /// Create a new HTTP client for interacting with the Iggy API using the provided configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotParseUrl`] or [`IggyError::InvalidApiUrl`] when `config.api_url` is not
+    /// an HTTP or HTTPS URL that the client can call.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a public signature of a published crate"
+    )]
     pub fn create(config: Arc<HttpClientConfig>) -> Result<Self, IggyError> {
         validate_api_url(&config.api_url)?;
         let api_url = Url::parse(&config.api_url).map_err(|_| IggyError::CannotParseUrl)?;
@@ -546,7 +558,12 @@ impl HttpClient {
         })
     }
 
-    /// Create a new HttpClient from a connection string.
+    /// Create a new `HttpClient` from a connection string.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidConnectionString`] when the string names another transport, the error
+    /// of parsing a malformed connection string, else an error of [`Self::create`].
     pub fn from_connection_string(connection_string: &str) -> Result<Self, IggyError> {
         if ConnectionStringUtils::parse_protocol(connection_string)? != TransportProtocol::Http {
             return Err(IggyError::InvalidConnectionString);
@@ -569,6 +586,12 @@ impl HttpClient {
     ///   token may fail with 401.
     /// - the server: stateless. The old token stays valid until its natural
     ///   expiry; refreshing never revokes it.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::AccessTokenMissing`] when the client holds no token, the error of the
+    /// request, [`IggyError::InvalidJsonResponse`] when the reply does not parse, and
+    /// [`IggyError::JwtMissing`] when the reply carries no token.
     pub async fn refresh_access_token(&self) -> Result<IdentityInfo, IggyError> {
         // Release the read guard before `set_token_from_identity` takes the
         // write guard on the same lock, otherwise the reissue self-deadlocks.
@@ -698,12 +721,14 @@ impl HttpClient {
 
     async fn handle_response(response: Response) -> Result<Response, IggyError> {
         let status = response.status();
-        match status.is_success() {
-            true => Ok(response),
-            false => {
-                let reason = response.text().await.unwrap_or("error".to_string());
-                Err(Self::response_error(status, reason))
-            }
+        if status.is_success() {
+            Ok(response)
+        } else {
+            let reason = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "error".to_string());
+            Err(Self::response_error(status, reason))
         }
     }
 
@@ -713,7 +738,10 @@ impl HttpClient {
         if response.status() != StatusCode::UNAUTHORIZED {
             return Self::handle_response(response).await;
         }
-        let reason = response.text().await.unwrap_or("error".to_string());
+        let reason = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "error".to_string());
         if error_id(&reason) == Some(IggyError::Unauthenticated.as_code()) {
             return Err(IggyError::Unauthenticated);
         }
@@ -730,14 +758,6 @@ impl HttpClient {
         if !self.is_authenticated().await {
             return Err(IggyError::Unauthenticated);
         }
-        Ok(())
-    }
-
-    async fn connect(&self) -> Result<(), IggyError> {
-        Ok(())
-    }
-
-    async fn disconnect(&self) -> Result<(), IggyError> {
         Ok(())
     }
 
@@ -838,7 +858,7 @@ impl Drop for ProgressLane<'_> {
             .get(&self.key)
             .is_some_and(|lane| Arc::strong_count(lane) == 1)
         {
-            lanes.remove(&self.key);
+            let _: Option<Arc<tokio::sync::Mutex<()>>> = lanes.remove(&self.key);
         }
     }
 }
@@ -859,7 +879,8 @@ impl PollAttempt<'_> {
 impl Drop for PollAttempt<'_> {
     fn drop(&mut self) {
         if let Some(operation_id) = self.commit {
-            self.client
+            let _: Option<ProgressKey> = self
+                .client
                 .progress_blocks()
                 .insert(operation_id, self.key.clone());
         }
@@ -971,9 +992,13 @@ fn error_id(body: &str) -> Option<u32> {
         .map(|error| error.id)
 }
 
-/// Unit tests for HttpClient.
-/// TODO: Add complete unit tests for HttpClient.
+/// Unit tests for `HttpClient`.
+/// TODO: Add complete unit tests for `HttpClient`.
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Recorded, Reply, ScriptedServer};
@@ -1011,7 +1036,7 @@ mod tests {
     fn pauses(requests: &[Recorded]) -> Vec<Duration> {
         requests
             .windows(2)
-            .map(|pair| pair[1].at - pair[0].at)
+            .map(|pair| pair[1].at.checked_sub(pair[0].at).unwrap())
             .collect()
     }
 
@@ -1293,8 +1318,8 @@ mod tests {
             .await;
         assert!(
             matches!(result, Err(DecodeError { error: IggyError::HttpResponseError(503, body), .. })
-            if serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_u64().unwrap() as u32
-                == IggyError::TransientNotCommitted.as_code())
+            if serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_u64().unwrap()
+                == u64::from(IggyError::TransientNotCommitted.as_code()))
         );
         let waits = requests.await.unwrap();
         assert_eq!(waits.len(), 3);
@@ -1346,12 +1371,12 @@ mod tests {
     /// read leaves the outcome unknown.
     #[tokio::test]
     async fn deferred_poll_bounds_success_and_error_bodies() {
-        const MAX_BYTES: u32 = iggy_common::MIN_DEFERRED_POLL_MAX_BYTES as u32;
+        let max_bytes = u32::try_from(iggy_common::MIN_DEFERRED_POLL_MAX_BYTES).unwrap();
         for status in [200, 503] {
             let (client, requests) = deferred_server(vec![(
                 status,
                 String::new(),
-                deferred_reply_limit(MAX_BYTES) + 1,
+                deferred_reply_limit(max_bytes) + 1,
             )])
             .await;
             let result = client
@@ -1362,7 +1387,7 @@ mod tests {
                         ..deferred_request()
                     },
                     iggy_common::DeferredPollOptions {
-                        max_bytes: MAX_BYTES,
+                        max_bytes,
                         ..Default::default()
                     },
                 )

@@ -17,8 +17,8 @@
  */
 
 use crate::prelude::{
-    Identifier, IggyClient, IggyError, StreamClient, StreamCreateOptions, TopicClient,
-    TopicCreateOptions,
+    Identifier, IggyClient, IggyError, StreamClient, StreamCreateOptions, StreamDetails,
+    TopicClient, TopicCreateOptions, TopicDetails,
 };
 
 use crate::stream_builder::IggyConsumerConfig;
@@ -40,7 +40,7 @@ use tracing::{trace, warn};
 ///
 /// * `IggyError` - If the iggy stream topic cannot be build.
 ///
-pub(crate) async fn build_iggy_stream_topic_if_not_exists(
+pub async fn build_iggy_stream_topic_if_not_exists(
     client: &IggyClient,
     config: &IggyConsumerConfig,
 ) -> Result<(), IggyError> {
@@ -62,7 +62,7 @@ pub(crate) async fn build_iggy_stream_topic_if_not_exists(
         }
 
         trace!("Creating stream: {stream_name}");
-        client
+        let _: StreamDetails = client
             .create_stream(stream_name, &StreamCreateOptions::default())
             .await?;
     }
@@ -79,7 +79,7 @@ pub(crate) async fn build_iggy_stream_topic_if_not_exists(
         }
 
         trace!("Create topic: {topic_name} for stream: {stream_name}");
-        client
+        let _: TopicDetails = client
             .create_topic(
                 &stream_id,
                 topic_name,
