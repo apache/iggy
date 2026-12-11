@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod client;
+mod client_info;
 mod config;
 mod consumer;
 mod durability;
@@ -43,6 +44,7 @@ mod user_headers;
 use client::{
     ConnectionInfo, IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError,
 };
+use client_info::{ClientInfo, ClientInfoDetails, ConsumerGroupInfo};
 use config::{
     AutoLogin, HttpConfig, PendingOperationsConfig, QuicConfig, QuicReconnectionConfig, TcpConfig,
     TcpReconnectionConfig, WebSocketConfig, WebSocketFramingConfig, WebSocketReconnectionConfig,
@@ -217,5 +219,8 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MetadataSessionClosed>()?;
     m.add_class::<MetadataUnknownChange>()?;
     m.add_class::<MetadataUnknownItem>()?;
+    m.add_class::<ClientInfo>()?;
+    m.add_class::<ClientInfoDetails>()?;
+    m.add_class::<ConsumerGroupInfo>()?;
     Ok(())
 }
