@@ -16,4 +16,3 @@
 // under the License.
 
 pub mod env;
-pub mod test_data;

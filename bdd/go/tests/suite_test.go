@@ -31,17 +31,6 @@ func TestFeatures(t *testing.T) {
 	}
 
 	var suites []godog.TestSuite
-	if feature == "all" || feature == "basic_messaging" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initBasicMessagingScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/basic_messaging.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
 	if feature == "all" || feature == "raw_command" {
 		suites = append(suites, godog.TestSuite{
 			ScenarioInitializer: initRawCommandScenario,

@@ -20,18 +20,10 @@
 package org.apache.iggy.bdd;
 
 import org.apache.iggy.client.blocking.IggyBaseClient;
-import org.apache.iggy.message.PolledMessages;
 
 class TestContext {
     IggyBaseClient client;
     String serverAddr;
-    Long lastStreamId;
-    String lastStreamName;
-    Long lastTopicId;
-    String lastTopicName;
-    Long lastTopicPartitions;
-    PolledMessages lastPolledMessages;
-    String lastSentMessage;
     byte[] lastRawResponse;
     RuntimeException lastRawError;
 }

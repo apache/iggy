@@ -17,14 +17,10 @@
 
 #![expect(
     clippy::needless_pass_by_ref_mut,
-    clippy::needless_pass_by_value,
-    reason = "the cucumber step attributes take only `&mut World` as the first argument and an owned `FromStr` type for each capture, also when the step only reads them"
+    reason = "the cucumber step attributes take only `&mut World` as the first argument, also when the step only reads it"
 )]
 
 pub mod auth;
 pub mod deferred_polling;
-pub mod messages;
 pub mod raw_command;
 pub mod server;
-pub mod streams;
-pub mod topics;

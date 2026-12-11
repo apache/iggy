@@ -69,14 +69,9 @@ final class World: @unchecked Sendable {
     /// The outcome of the last call a step made to see it fail.
     var lastError: (any Error)?
 
-    var lastSentMessage: IggyMessage?
-    var lastPolled: PolledMessages?
     var lastRawResponse: [UInt8]?
     var lastStreamID: UInt32?
-    var lastStreamName: String?
     var lastTopicID: UInt32?
-    var lastTopicName: String?
-    var lastTopicPartitions: UInt32?
 
     var createdStreams: [UInt32] = []
 

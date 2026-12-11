@@ -32,7 +32,6 @@ public class TestHooks
     [BeforeScenario]
     public void BeforeScenario()
     {
-        _context.CreatedStream = null;
         _context.LastRawResponse = null;
         _context.LastRawError = null;
     }
