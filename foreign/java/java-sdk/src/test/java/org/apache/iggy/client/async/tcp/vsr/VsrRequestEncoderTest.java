@@ -72,7 +72,7 @@ class VsrRequestEncoderTest {
 
             // Body starts with the ClientVersionInfo prefix.
             int bodyStart = VsrHeaders.HEADER_SIZE;
-            assertThat(frame.getIntLE(bodyStart)).isEqualTo(VsrLoginCodec.PROTOCOL_VERSION);
+            assertThat(frame.getIntLE(bodyStart)).isEqualTo(VsrLoginCodec.MIN_PROTOCOL_VERSION);
             int sdkNameLength = frame.getUnsignedByte(bodyStart + 4);
             byte[] sdkName = new byte[sdkNameLength];
             frame.getBytes(bodyStart + 5, sdkName);

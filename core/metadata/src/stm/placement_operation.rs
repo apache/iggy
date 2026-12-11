@@ -595,6 +595,49 @@ impl StreamsInner {
             })
     }
 
+    /// The committed partition groups strictly after `after` in namespace
+    /// order, yielding `(raw_namespace, members_mask)` without allocating per
+    /// partition.
+    pub fn placement_groups_after(
+        &self,
+        static_roster: u32,
+        after: Option<u64>,
+    ) -> impl Iterator<Item = (u64, u32)> {
+        let after_ns = after.map(IggyNamespace::from_raw);
+        let first_stream = after_ns.as_ref().map_or(0, IggyNamespace::stream_id);
+        let first_topic = after_ns.as_ref().map_or(0, IggyNamespace::topic_id);
+        let after_partition = after_ns.as_ref().map(IggyNamespace::partition_id);
+        self.items
+            .iter_from(first_stream)
+            .flat_map(move |(stream_id, stream)| {
+                let same_stream = stream_id == first_stream;
+                stream
+                    .topics
+                    .iter_from(if same_stream { first_topic } else { 0 })
+                    .flat_map(move |(topic_id, topic)| {
+                        let start = if same_stream && topic_id == first_topic {
+                            after_partition.map_or(0, |partition_id| {
+                                topic
+                                    .partitions
+                                    .partition_point(|partition| partition.id <= partition_id)
+                            })
+                        } else {
+                            0
+                        };
+                        topic.partitions[start..]
+                            .iter()
+                            .filter_map(move |partition| {
+                                let namespace =
+                                    IggyNamespace::try_new(stream_id, topic_id, partition.id)?;
+                                let members = partition
+                                    .members
+                                    .map_or(static_roster, |members| node_mask(members.nodes()));
+                                Some((namespace.inner(), members))
+                            })
+                    })
+            })
+    }
+
     /// The committed group of `namespace`.
     #[must_use]
     pub fn placement_group(
@@ -929,7 +972,14 @@ impl StreamsInner {
             PlacementKind::Maintain { .. } => false,
         };
         let excluded = self.cluster.leaving_nodes() | self.cluster.maintained_nodes();
-        if !fits_kind || excluded & node_mask(&[to]) != 0 {
+        if !fits_kind || excluded & (node_mask(&[to]) | node_mask(&[primary])) != 0 {
+            return Err(refused);
+        }
+        let eligible = self.cluster.storage_nodes(record.static_roster) & !excluded;
+        if record.moves_started == 0
+            && let Some(leaving) = record.kind.leaving_node()
+            && self.has_unmovable_group(leaving, record.static_roster, eligible, &record.kind)
+        {
             return Err(refused);
         }
         let group = self
@@ -956,6 +1006,26 @@ impl StreamsInner {
             target_nodes,
             primary_node: primary,
         })
+    }
+
+    /// Whether any partition holding `leaving` has no eligible final
+    /// destination under `kind`.
+    fn has_unmovable_group(
+        &self,
+        leaving: u8,
+        static_roster: u32,
+        eligible: u32,
+        kind: &PlacementKind,
+    ) -> bool {
+        let leaving_bit = node_mask(&[leaving]);
+        let target_pool = match kind {
+            PlacementKind::Evacuate { .. } => eligible,
+            PlacementKind::Replace { spare, .. } => eligible & node_mask(&[*spare]),
+            PlacementKind::Redistribute { .. } | PlacementKind::Maintain { .. } => return false,
+        };
+        self.placement_index
+            .layouts(static_roster)
+            .any(|members| members & leaving_bit != 0 && target_pool & !members == 0)
     }
 
     /// Whether the copies the operation moves are where it wants them.

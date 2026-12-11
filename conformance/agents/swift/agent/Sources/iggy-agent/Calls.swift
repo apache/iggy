@@ -271,6 +271,124 @@ extension Agent {
         case "get_connection_info":
             try args.finish()
             return .object(["server_address": .string(await client.serverAddress)])
+        case "get_cluster_identity":
+            try args.finish()
+            let identity = try await client.getClusterIdentity()
+            return .object([
+                "name": .string(identity.name), "geo_origin": identity.geoOrigin.map(JSON.string) ?? .null,
+                "cluster_uid": identity.clusterUID.map { .string($0.description) } ?? .null,
+            ])
+        case "get_cluster_members_page":
+            let page = try args.clusterPage()
+            try args.finish()
+            return try await client.getClusterMembersPage(query: page).canonical()
+        case "get_cluster_operation":
+            let page = try args.clusterPage()
+            let selector: ClusterOperationSelector = try args.required("selector")
+            try args.finish()
+            return try await client.getClusterOperation(selector: selector, query: page).canonical()
+        case "admit_cluster_node":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let requestedSlot: UInt8? = try args.optional("requested_slot")
+            let endpoint: ClusterNodeEndpoint = try args.required("endpoint")
+            let rack: String? = try args.optional("rack")
+            let grantVerifier: HexBytes = try args.required("grant_verifier")
+            let expiresAt: UInt64 = try args.required("expires_at_us")
+            try args.finish()
+            return try await client.admitClusterNode(
+                requestID: requestID, expectedRevision: expectedRevision,
+                requestedSlot: requestedSlot, endpoint: endpoint, rack: rack, grantVerifier: grantVerifier.bytes, expiresAt: expiresAt
+            ).canonical()
+        case "cancel_cluster_admission":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let operationID: UInt64 = try args.required("operation_id")
+            try args.finish()
+            return try await client.cancelClusterAdmission(
+                requestID: requestID, expectedRevision: expectedRevision,
+                operationID: operationID
+            ).canonical()
+        case "move_cluster_partition":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let streamID: UInt32 = try args.required("stream_id")
+            let topicID: UInt32 = try args.required("topic_id")
+            let partitionID: UInt32 = try args.required("partition_id")
+            let targetNodes: [UInt8] = try args.required("target_nodes")
+            let primaryNode: UInt8 = try args.required("primary_node")
+            try args.finish()
+            return try await client.moveClusterPartition(
+                requestID: requestID, expectedRevision: expectedRevision,
+                streamID: streamID, topicID: topicID, partitionID: partitionID, targetNodes: targetNodes, primaryNode: primaryNode
+            ).canonical()
+        case "evacuate_cluster_node":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let nodeID: UInt8 = try args.required("node_id")
+            try args.finish()
+            return try await client.evacuateClusterNode(
+                requestID: requestID, expectedRevision: expectedRevision,
+                nodeID: nodeID
+            ).canonical()
+        case "redistribute_cluster_nodes":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let nodeIDs: [UInt8] = try args.required("node_ids")
+            try args.finish()
+            return try await client.redistributeClusterNodes(
+                requestID: requestID, expectedRevision: expectedRevision,
+                nodeIDs: nodeIDs
+            ).canonical()
+        case "replace_cluster_node":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let nodeID: UInt8 = try args.required("node_id")
+            let spareNodeID: UInt8 = try args.required("spare_node_id")
+            try args.finish()
+            return try await client.replaceClusterNode(
+                requestID: requestID, expectedRevision: expectedRevision,
+                nodeID: nodeID, spareNodeID: spareNodeID
+            ).canonical()
+        case "maintain_cluster_node":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let nodeID: UInt8 = try args.required("node_id")
+            try args.finish()
+            return try await client.maintainClusterNode(
+                requestID: requestID, expectedRevision: expectedRevision,
+                nodeID: nodeID
+            ).canonical()
+        case "promote_metadata_voters":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let nodes: [UInt8] = try args.required("nodes")
+            let primaryNode: UInt8 = try args.required("primary_node")
+            try args.finish()
+            return try await client.promoteMetadataVoters(
+                requestID: requestID, expectedRevision: expectedRevision,
+                nodes: nodes, primaryNode: primaryNode
+            ).canonical()
+        case "remove_metadata_voter":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let node: UInt8 = try args.required("node")
+            let primaryNode: UInt8 = try args.required("primary_node")
+            try args.finish()
+            return try await client.removeMetadataVoter(
+                requestID: requestID, expectedRevision: expectedRevision,
+                node: node, primaryNode: primaryNode
+            ).canonical()
+        case "activate_release":
+            let requestID = try args.clusterRequestID()
+            let expectedRevision: UInt64 = try args.required("expected_revision")
+            let sourceLevel: UInt32 = try args.required("source_level")
+            let targetLevel: UInt32 = try args.required("target_level")
+            try args.finish()
+            return try await client.activateRelease(
+                requestID: requestID, expectedRevision: expectedRevision,
+                sourceLevel: sourceLevel, targetLevel: targetLevel
+            ).canonical()
         case "get_cluster_metadata":
             try args.finish()
             return try await client.getClusterMetadata().canonical()

@@ -257,6 +257,19 @@ final class Calls {
                 yield Canonical.object()
                         .put("server_address", client.getConnectionInfo().serverAddress());
             }
+            case "get_cluster_identity",
+                    "get_cluster_members_page",
+                    "get_cluster_operation",
+                    "admit_cluster_node",
+                    "cancel_cluster_admission",
+                    "move_cluster_partition",
+                    "evacuate_cluster_node",
+                    "redistribute_cluster_nodes",
+                    "replace_cluster_node",
+                    "maintain_cluster_node",
+                    "promote_metadata_voters",
+                    "remove_metadata_voter",
+                    "activate_release" -> ClusterCalls.run(call, client.system(), method, raw);
             case "get_cluster_metadata" -> {
                 Args.of(raw);
                 yield Canonical.clusterMetadata(call.await(() -> client.system().getClusterMetadata()));

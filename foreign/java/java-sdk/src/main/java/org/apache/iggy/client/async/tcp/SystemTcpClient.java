@@ -19,13 +19,21 @@
 
 package org.apache.iggy.client.async.tcp;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.SystemClient;
 import org.apache.iggy.cluster.ClusterIdentity;
+import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.BytesSerializer;
+import org.apache.iggy.serde.ClusterDeserializer;
+import org.apache.iggy.serde.ClusterSerializer;
 import org.apache.iggy.serde.CommandCode;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
@@ -33,6 +41,7 @@ import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.system.Stats;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +49,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -216,5 +226,98 @@ public class SystemTcpClient implements SystemClient {
                     response.release();
                     return "pong";
                 });
+    }
+
+    @Override
+    public CompletableFuture<ClusterMembers> getClusterMembersPage(PageQuery query) {
+        return clusterRequest(
+                connection(),
+                CommandCode.System.GET_CLUSTER_MEMBERS,
+                () -> ClusterSerializer.members(query),
+                ClusterDeserializer::members);
+    }
+
+    @Override
+    public CompletableFuture<ClusterOperation> getClusterOperation(ClusterOperationSelector selector, PageQuery query) {
+        AsyncTcpConnection active = connection();
+        return clusterRequest(
+                active,
+                CommandCode.System.GET_CLUSTER_OPERATION,
+                () -> ClusterSerializer.operation(selector, query),
+                response -> ClusterDeserializer.operation(response, active.protocolVersion()));
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> admitClusterNode(ClusterRequest.AdmitClusterNode request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> moveClusterPartition(ClusterRequest.MoveClusterPartition request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> evacuateClusterNode(ClusterRequest.EvacuateClusterNode request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> redistributeClusterNodes(
+            ClusterRequest.RedistributeClusterNodes request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> replaceClusterNode(ClusterRequest.ReplaceClusterNode request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> maintainClusterNode(ClusterRequest.MaintainClusterNode request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request) {
+        return mutate(request);
+    }
+
+    @Override
+    public CompletableFuture<ClusterMutation> activateRelease(ClusterRequest.ActivateRelease request) {
+        return mutate(request);
+    }
+
+    private CompletableFuture<ClusterMutation> mutate(ClusterRequest request) {
+        return clusterRequest(
+                connection(),
+                CommandCode.System.MANAGE_CLUSTER,
+                () -> ClusterSerializer.mutation(request),
+                ClusterDeserializer::mutation);
+    }
+
+    private static <T> CompletableFuture<T> clusterRequest(
+            AsyncTcpConnection connection, CommandCode command, Supplier<ByteBuf> body, Function<ByteBuf, T> decode) {
+        try {
+            return AsyncTcpConnection.mapResponse(connection.send(command.getValue(), body.get()), response -> {
+                try {
+                    return decode.apply(response);
+                } finally {
+                    response.release();
+                }
+            });
+        } catch (RuntimeException error) {
+            return CompletableFuture.failedFuture(error);
+        }
     }
 }

@@ -28,7 +28,20 @@ import (
 // implements, 0.12.4 per core/binary_protocol/src/version.rs. Update it with
 // the Rust constant during stable release preparation. Edge builds sharing
 // this number are not guaranteed to have compatible layouts.
-var ProtocolVersion = packProtocolVersion(0, 12, 4)
+var (
+	ProtocolVersion         = packProtocolVersion(0, 12, 5)
+	ProtocolVersionMin      = packProtocolVersion(0, 12, 3)
+	PlacementStatusProtocol = packProtocolVersion(0, 12, 4)
+)
+
+const RoutesByEpoch uint32 = 1 << 30
+
+func ServerProtocol(server uint32) uint32 {
+	if server < PlacementStatusProtocol {
+		return ProtocolVersionMin
+	}
+	return min(server, ProtocolVersion) | RoutesByEpoch
+}
 
 // packProtocolVersion packs a semver into the ten-bits-per-field layout the
 // register handshake carries.
@@ -70,7 +83,7 @@ func SerializeLoginRegister(username, password, sdkVersion string, bindSecret [B
 	if len(password) > maxWireNameLength {
 		return nil, fmt.Errorf("password: %w", ErrWireNameLength)
 	}
-	body, err := appendVersionInfo(nil, sdkVersion)
+	body, err := appendVersionInfo(nil, sdkVersion, ProtocolVersionMin)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +104,7 @@ func SerializeLoginRegisterWithToken(token, sdkVersion string, bindSecret [BindS
 	if len(token) > maxWireNameLength {
 		return nil, fmt.Errorf("access token: %w", ErrWireNameLength)
 	}
-	body, err := appendVersionInfo(nil, sdkVersion)
+	body, err := appendVersionInfo(nil, sdkVersion, ProtocolVersionMin)
 	if err != nil {
 		return nil, err
 	}
@@ -110,10 +123,14 @@ func NewBindSecret() [BindSecretBytes]byte {
 
 // SerializeBindSession encodes a logical session identity and its proof.
 func SerializeBindSession(identity []byte, sdkVersion string, secret [BindSecretBytes]byte) ([]byte, error) {
+	return SerializeBindSessionAt(identity, sdkVersion, secret, ProtocolVersionMin)
+}
+
+func SerializeBindSessionAt(identity []byte, sdkVersion string, secret [BindSecretBytes]byte, protocol uint32) ([]byte, error) {
 	if len(identity) != SessionIdentityBytes {
 		return nil, fmt.Errorf("session identity must be %d bytes", SessionIdentityBytes)
 	}
-	body, err := appendVersionInfo(nil, sdkVersion)
+	body, err := appendVersionInfo(nil, sdkVersion, protocol)
 	if err != nil {
 		return nil, err
 	}
@@ -150,8 +167,8 @@ func DecodeLoginRegister(body []byte) (LoginRegisterResponse, error) {
 }
 
 // appendVersionInfo appends [protocol version u32][sdk name][sdk version].
-func appendVersionInfo(dst []byte, sdkVersion string) ([]byte, error) {
-	dst = binary.LittleEndian.AppendUint32(dst, ProtocolVersion)
+func appendVersionInfo(dst []byte, sdkVersion string, protocol uint32) ([]byte, error) {
+	dst = binary.LittleEndian.AppendUint32(dst, protocol)
 	dst, err := appendWireName(dst, SDKName)
 	if err != nil {
 		return nil, fmt.Errorf("sdk name: %w", err)

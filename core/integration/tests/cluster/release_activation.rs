@@ -233,6 +233,97 @@ async fn given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_
     );
 }
 
+#[tokio::test]
+async fn given_a_cancelled_activation_when_starting_again_should_require_fresh_readiness_from_the_same_boot()
+ {
+    let responses = Arc::new(Mutex::new(BTreeMap::new()));
+    let observed = Arc::clone(&responses);
+    let held = Arc::new(AtomicU32::new(0));
+    let blocked = Arc::clone(&held);
+    let harness = activation_cluster(move |frame| {
+        let Some((node, readiness)) = readiness_response(frame) else {
+            return true;
+        };
+        observed.lock().unwrap().insert(node, readiness);
+        blocked.load(Ordering::Acquire) & (1 << node) == 0
+    })
+    .await;
+    let primary = metadata_primary(&harness, &VOTERS).await;
+    let [first_ready, first_blocked] = VOTERS
+        .into_iter()
+        .filter(|&node| node != primary)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let client = harness
+        .root_client_for_node(usize::from(primary))
+        .await
+        .unwrap();
+    held.store(1 << first_blocked, Ordering::Release);
+    let (original, first) = submit_activation(&client).await;
+    let old = await_readiness(&responses, first_ready, |frame| {
+        frame.generation == first.operation_id
+    })
+    .await;
+    let waiting = |status: &ClusterOperation, node| {
+        status.state == ClusterOperationState::Pending
+            && status
+                .activation
+                .and_then(|activation| activation.blocker)
+                .is_some_and(|blocker| blocker.node_id.get() == node)
+    };
+    await_operation(&client, first.operation_id, |status| {
+        waiting(status, first_blocked)
+    })
+    .await;
+    cancel_activation(&client, first.operation_id)
+        .await
+        .unwrap();
+
+    held.store(1 << first_ready, Ordering::Release);
+    let (_, second) = submit_activation(&client).await;
+    assert_ne!(first.operation_id, second.operation_id);
+    let fresh = await_readiness(&responses, first_ready, |frame| {
+        frame.generation == second.operation_id
+    })
+    .await;
+    assert_eq!((old.boot, old.disk), (fresh.boot, fresh.disk));
+    assert_ne!(old.inventory_digest, fresh.inventory_digest);
+    assert_ne!(old.challenge, fresh.challenge);
+    let pending = await_operation(&client, second.operation_id, |status| {
+        waiting(status, first_ready)
+    })
+    .await;
+    assert_eq!(pending.activation.unwrap().groups_crossed, 0);
+    let replay = client.activate_release(&original).await.unwrap();
+    assert!(replay.existing);
+    assert_eq!(replay.operation_id, first.operation_id);
+    assert_eq!(
+        client
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .unwrap()
+            .active_operation,
+        Some(second.operation_id)
+    );
+
+    held.store(0, Ordering::Release);
+    let completed = await_operation(&client, second.operation_id, |status| {
+        status.state == ClusterOperationState::Completed
+    })
+    .await;
+    assert_eq!(completed.activation.unwrap().groups_crossed, 3);
+    let cancelled = client
+        .get_cluster_operation(
+            ClusterOperationSelector::Operation(first.operation_id),
+            &PageQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, ClusterOperationState::Cancelled);
+    assert_eq!(cancelled.activation.unwrap().groups_crossed, 0);
+}
+
 fn readiness_response(frame: &[u8]) -> Option<(u8, WireActivationReadiness)> {
     if frame.get(std::mem::offset_of!(GenericHeader, command))
         != Some(&(Command::ActivationReadiness as u8))

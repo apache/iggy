@@ -20,13 +20,19 @@
 package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.cluster.ClusterIdentity;
+import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.system.Stats;
 
 import java.util.List;
@@ -87,4 +93,28 @@ public interface SystemClient {
     List<ClientInfo> getClients();
 
     String ping();
+
+    ClusterMembers getClusterMembersPage(PageQuery query);
+
+    ClusterOperation getClusterOperation(ClusterOperationSelector selector, PageQuery query);
+
+    ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request);
+
+    ClusterMutation cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request);
+
+    ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request);
+
+    ClusterMutation evacuateClusterNode(ClusterRequest.EvacuateClusterNode request);
+
+    ClusterMutation redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request);
+
+    ClusterMutation replaceClusterNode(ClusterRequest.ReplaceClusterNode request);
+
+    ClusterMutation maintainClusterNode(ClusterRequest.MaintainClusterNode request);
+
+    ClusterMutation promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request);
+
+    ClusterMutation removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request);
+
+    ClusterMutation activateRelease(ClusterRequest.ActivateRelease request);
 }

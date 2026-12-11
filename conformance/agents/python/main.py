@@ -46,6 +46,8 @@ CAPABILITIES = [
     "describe_options",
     "metadata_changes",
     "connection_info",
+    "cluster_metadata",
+    "cluster_scaling",
     "wire_operation_ids",
 ]
 # A request line carries a whole batch of messages.

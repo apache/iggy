@@ -36,9 +36,10 @@ using agent::Json;
 constexpr int kProtocolVersion = 1;
 
 Json Hello() {
-    const auto capabilities = Json::array({"reader", "consumer", "resolve_operation", "abandon_operation",
-                                           "raw_command", "raw_command_replica", "describe_options", "metadata_changes",
-                                           "cluster_metadata", "connection_info", "wire_operation_ids"});
+    const auto capabilities =
+        Json::array({"reader", "consumer", "resolve_operation", "abandon_operation", "raw_command",
+                     "raw_command_replica", "describe_options", "metadata_changes", "cluster_metadata",
+                     "cluster_scaling", "connection_info", "wire_operation_ids"});
     return {{"hello",
              {{"sdk", "cpp"},
               {"sdk_version", IGGY_CPP_SDK_VERSION},

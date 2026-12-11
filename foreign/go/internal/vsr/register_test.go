@@ -36,10 +36,10 @@ func registerReplyBody(userID uint32, session uint64, protocol uint32, version s
 }
 
 func TestProtocolVersion_PacksTheWireContractSemver(t *testing.T) {
-	assert.Equal(t, uint32(12292), ProtocolVersion)
+	assert.Equal(t, uint32(12293), ProtocolVersion)
 	assert.Equal(t, uint32(0), ProtocolVersion>>20)
 	assert.Equal(t, uint32(12), (ProtocolVersion>>10)&0x3FF)
-	assert.Equal(t, uint32(4), ProtocolVersion&0x3FF)
+	assert.Equal(t, uint32(5), ProtocolVersion&0x3FF)
 }
 
 func TestSerializeLoginRegister_EncodesTheDeclaredLayout(t *testing.T) {
@@ -47,7 +47,7 @@ func TestSerializeLoginRegister_EncodesTheDeclaredLayout(t *testing.T) {
 	require.NoError(t, err)
 
 	offset := 0
-	assert.Equal(t, ProtocolVersion, binary.LittleEndian.Uint32(body[offset:]))
+	assert.Equal(t, ProtocolVersionMin, binary.LittleEndian.Uint32(body[offset:]))
 	offset += 4
 
 	assert.Equal(t, byte(len(SDKName)), body[offset])

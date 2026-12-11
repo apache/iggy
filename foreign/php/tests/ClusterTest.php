@@ -36,6 +36,30 @@ final class ClusterTest extends TestCase
         ];
     }
 
+    public function testJoinGrantMatchesBothClusterIdWidths(): void
+    {
+        $json = file_get_contents(__DIR__ . '/../../../core/common/fixtures/cluster_scaling.json');
+        self::assertIsString($json);
+        $fixture = json_decode($json, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING)['join_grant'];
+        foreach ($fixture['cases'] as $case) {
+            self::assertSame(
+                $case['verifier_hex'],
+                \Iggy\Client::deriveJoinGrantVerifier($case['cluster_id_hex'], $fixture['secret_hex']),
+            );
+        }
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', \Iggy\Client::generateJoinGrantSecret());
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', \Iggy\Client::generateClusterRequestId());
+    }
+
+    public function testClusterSelectorsRejectOverflowAndUnknownSlots(): void
+    {
+        $client = new_client();
+        assert_throws(fn () => $client->getClusterOperation(['operation' => '18446744073709551616']));
+        assert_throws(fn () => $client->getClusterOperation(['operation' => '1', 'request' => 'invalid']));
+        assert_throws(fn () => $client->maintainClusterNode(\Iggy\Client::generateClusterRequestId(), '1', 32));
+        assert_throws(fn () => $client->promoteMetadataVoters(\Iggy\Client::generateClusterRequestId(), '1', [3 => 1], 0));
+    }
+
     #[DataProvider('transports')]
     #[TestDox('A client reports its protocol and the address of its server on $transport')]
     public function testGivenConnectedClientWhenReadingItsConnectionShouldReturnTheServerAddress(string $transport): void

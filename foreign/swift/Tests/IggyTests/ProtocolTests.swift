@@ -144,7 +144,10 @@ struct CommandCodeTests {
     }
 
     @Test func nonReplicatedCodesCarryNoOperation() {
-        for code in [CommandCode.bindSession, .getPartitionRoute, .pollMessages, .getClusterMetadata, .getClusterIdentity] {
+        for code in [
+            CommandCode.bindSession, .getPartitionRoute, .getPartitionEpochRoute, .pollMessages, .getClusterMetadata,
+            .getClusterIdentity, .getClusterMembers, .getClusterOperation,
+        ] {
             #expect(ConsensusOperation.forCode(code.rawValue) == .nonReplicated)
         }
     }

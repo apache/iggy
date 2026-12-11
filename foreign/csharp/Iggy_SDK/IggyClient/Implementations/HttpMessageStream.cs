@@ -48,7 +48,7 @@ namespace Apache.Iggy.IggyClient.Implementations;
 /// <summary>
 ///     Implementation of <see cref="IIggyClient" /> that uses <see cref="HttpClient" /> to communicate with the server.
 /// </summary>
-public class HttpMessageStream : IIggyClient
+public partial class HttpMessageStream : IIggyClient
 {
     private const string Context = "csharp-sdk";
     private const int DeferredRetryIntervalMs = 50;

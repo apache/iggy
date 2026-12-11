@@ -73,6 +73,7 @@ actor ClientCore {
     /// next address in `currentAddress` while a connection still stands.
     private var connectionAddress = ""
     private var session: ConsensusSession
+    private(set) var negotiatedProtocol: ProtocolVersion = .minimum
     private var currentAddress: String
     private var rosterEndpoints: [String] = []
     private var rosterLearned = false
@@ -1364,17 +1365,7 @@ actor ClientCore {
         let clientID = session.clientID
         let started = lineage
         state = .authenticating
-        let payload = try Requests.bindSession(
-            clientID: clientID, session: bound, metadataWatermark: metadataWatermark, bindSecret: session.bindSecret)
-        let body = try await exchangeOnce(code: CommandCode.bindSession.rawValue, payload: payload, context: .empty, lineage: started)
-        if let refusal = lineageRefusal(started, code: CommandCode.bindSession.rawValue) {
-            await disconnectTransport()
-            throw refusal
-        }
-        let resumed = try Responses.loginRegister(body[...])
-        guard resumed.session == bound else {
-            throw IggyError(.sessionMismatch, context: "asked to resume session \(bound), the server bound \(resumed.session)")
-        }
+        try await negotiateBinding(clientID: clientID, bound: bound, started: started, initial: .minimum)
         // An explicit disconnect or a shutdown while the bind was in flight
         // replaced the session, and the reply must not revive it.
         guard session.clientID == clientID, !disconnectedByCaller, state == .authenticating else {
@@ -1383,6 +1374,51 @@ actor ClientCore {
         logger.info("Resumed session \(bound)")
         state = .authenticated
         publish(.signedIn)
+    }
+
+    func refreshProtocol(lineage started: UInt64, deadline: ContinuousClock.Instant) async throws {
+        guard let bound = session.session, state == .authenticated else {
+            throw IggyError(.unauthenticated)
+        }
+        try await negotiateBinding(clientID: session.clientID, bound: bound, started: started, initial: .minimum, deadline: deadline)
+    }
+
+    private func negotiateBinding(
+        clientID: UInt128Value, bound: UInt64, started: UInt64, initial: ProtocolVersion, deadline: ContinuousClock.Instant? = nil
+    ) async throws {
+        let epoch = connectionEpoch
+        var version = initial
+        var probe = version == .minimum
+        while true {
+            let code = CommandCode.bindSession.rawValue
+            let payload = try Requests.bindSession(
+                clientID: clientID, session: bound, metadataWatermark: metadataWatermark, bindSecret: session.bindSecret, version: version)
+            let body: [UInt8]
+            do {
+                body = try await exchangeOnce(code: code, payload: payload, context: .empty, deadline: deadline, lineage: started)
+            } catch let error as IggyError where error.code == .incompatibleProtocolVersion && version != .minimum {
+                version = .minimum
+                probe = false
+                continue
+            }
+            if let refusal = lineageRefusal(started, code: code) {
+                throw refusal
+            }
+            guard connectionEpoch == epoch, session.clientID == clientID, !disconnectedByCaller else {
+                throw IggyError(.notConnected)
+            }
+            let response = try Responses.loginRegister(body[...])
+            guard response.session == bound else {
+                throw IggyError(.sessionMismatch, context: "asked to bind session \(bound), the server bound \(response.session)")
+            }
+            if probe && version != response.serverProtocolVersion.negotiated {
+                version = response.serverProtocolVersion.negotiated
+                probe = false
+                continue
+            }
+            negotiatedProtocol = version
+            return
+        }
     }
 
     /// `refusedByServer` is false when the caller signed in or out during
@@ -1673,8 +1709,12 @@ actor ClientCore {
         do {
             response = try Responses.loginRegister(body[...])
             try session.bind(response.session)
+            let version = response.serverProtocolVersion.negotiated
+            if version != .minimum {
+                try await negotiateBinding(clientID: session.clientID, bound: response.session, started: started, initial: version, deadline: deadline)
+            }
         } catch {
-            resetSession()
+            if started == lineage { resetSession() }
             throw error
         }
         // Nothing synced or routed before the bind belongs to this session.
@@ -1720,6 +1760,7 @@ actor ClientCore {
     /// which only their own session can replay.
     private func resetSession() {
         session.reset()
+        negotiatedProtocol = .minimum
         retainedWrites.releaseAll()
         endSessionScope()
     }

@@ -36,6 +36,38 @@ __all__ = [
     "Checkpoint",
     "ClientInfo",
     "ClientInfoDetails",
+    "ClusterActivationBlocker",
+    "ClusterActivationBlockerReason",
+    "ClusterActivationStatus",
+    "ClusterCommittedRole",
+    "ClusterGroupActivation",
+    "ClusterGroupMovePhase",
+    "ClusterGroupMovement",
+    "ClusterGroupProgress",
+    "ClusterIdentity",
+    "ClusterMember",
+    "ClusterMemberIntent",
+    "ClusterMembers",
+    "ClusterMetadata",
+    "ClusterMetadataTransition",
+    "ClusterMutation",
+    "ClusterNode",
+    "ClusterNodeEndpoint",
+    "ClusterNodeRole",
+    "ClusterNodeStatus",
+    "ClusterNodeStop",
+    "ClusterObservation",
+    "ClusterObserverRole",
+    "ClusterOperation",
+    "ClusterOperationBlocker",
+    "ClusterOperationChoice",
+    "ClusterOperationKind",
+    "ClusterOperationSelector",
+    "ClusterOperationState",
+    "ClusterPlacementPhase",
+    "ClusterPlacementStatus",
+    "ClusterReachability",
+    "ClusterStoreBlocker",
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
@@ -59,7 +91,9 @@ __all__ = [
     "IggyError",
     "IggyExpiry",
     "IggyProducer",
+    "JoinGrantSecret",
     "MaxTopicSize",
+    "MemberObservation",
     "MetadataChangeCursor",
     "MetadataChangeGroup",
     "MetadataChangeKind",
@@ -105,6 +139,7 @@ __all__ = [
     "PartitionContext",
     "PartitionReader",
     "PartitionResizePolicy",
+    "PartitionStoreBlocker",
     "Partitioning",
     "PartitionsPage",
     "PendingOperationError",
@@ -140,6 +175,7 @@ __all__ = [
     "TopicPermissions",
     "TopicType",
     "TopicsPage",
+    "TransportEndpoints",
     "UserHeaders",
     "UserInfo",
     "UserInfoDetails",
@@ -149,7 +185,9 @@ __all__ = [
     "WebSocketConfig",
     "WebSocketFramingConfig",
     "WebSocketReconnectionConfig",
+    "derive_join_grant_verifier",
     "encryption_key_fingerprint",
+    "generate_cluster_request_id",
 ]
 
 @typing.final
@@ -497,6 +535,1106 @@ class ClientInfoDetails:
         `__eq__`, so `==` between groups from two reads is `False`. Compare
         their ids instead.
         """
+
+@typing.final
+class ClusterActivationBlocker:
+    r"""
+    Participant and group that release activation is waiting on.
+    """
+    @property
+    def reason(self) -> ClusterActivationBlockerReason:
+        r"""
+        Evidence still required from this participant.
+        """
+    @property
+    def namespace(self) -> builtins.int:
+        r"""
+        Namespace of the group awaiting evidence.
+        """
+    @property
+    def incarnation(self) -> builtins.int:
+        r"""
+        Incarnation of the group in the frozen inventory.
+        """
+    @property
+    def configuration_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch captured for the group.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Slot of the participant whose evidence is missing.
+        """
+    @property
+    def storage_incarnation(self) -> builtins.str:
+        r"""
+        Disk bound to that participant as 32 lowercase hex characters.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterActivationBlockerReason:
+    r"""
+    Evidence still required from a participant for release activation.
+    """
+
+    Readiness: typing.ClassVar[ClusterActivationBlockerReason]
+    r"""
+    Participant has not confirmed readiness yet.
+    """
+    DurableCrossing: typing.ClassVar[ClusterActivationBlockerReason]
+    r"""
+    Participant has not reported a durable barrier crossing yet.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterActivationStatus:
+    r"""
+    Progress and history capacity for a release activation operation.
+    """
+    @property
+    def source_level(self) -> builtins.int:
+        r"""
+        Release level at the start of the operation.
+        """
+    @property
+    def target_level(self) -> builtins.int:
+        r"""
+        Release level the operation will publish.
+        """
+    @property
+    def groups_total(self) -> builtins.int:
+        r"""
+        Total groups in the frozen inventory.
+        """
+    @property
+    def groups_crossed(self) -> builtins.int:
+        r"""
+        Groups where every participant has crossed the barrier.
+        """
+    @property
+    def used_entries(self) -> builtins.int:
+        r"""
+        Activation history entries already occupied.
+        """
+    @property
+    def reserved_entries(self) -> builtins.int:
+        r"""
+        Entries reserved for outstanding activation work.
+        """
+    @property
+    def remaining_entries(self) -> builtins.int:
+        r"""
+        History entries still available.
+        """
+    @property
+    def used_bytes(self) -> builtins.int:
+        r"""
+        Upper bound on bytes occupied by activation history.
+        """
+    @property
+    def reserved_bytes(self) -> builtins.int:
+        r"""
+        Upper bound on bytes reserved for outstanding work.
+        """
+    @property
+    def remaining_bytes(self) -> builtins.int:
+        r"""
+        Available history capacity in bytes.
+        """
+    @property
+    def blocker(self) -> ClusterActivationBlocker | None:
+        r"""
+        Outstanding participant blocker, if any.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterCommittedRole:
+    r"""
+    Committed metadata group membership of a cluster node. `str()` returns `"none"`, `"voter"`, or `"learner"`.
+    """
+
+    None_: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Not a committed member. `str()` returns `"none"`.
+    """
+    Voter: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Committed as a voter.
+    """
+    Learner: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Committed as a learner.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupActivation:
+    r"""
+    Durable release activation progress for one frozen partition group.
+    """
+    @property
+    def barrier_op(self) -> builtins.int:
+        r"""
+        Group barrier op, or 0 until a barrier is recorded.
+        """
+    @property
+    def crossed(self) -> builtins.bool:
+        r"""
+        Whether every frozen participant has crossed the barrier.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupMovePhase:
+    r"""
+    Phase of one group move or metadata voter transition.
+    """
+
+    Planned: typing.ClassVar[ClusterGroupMovePhase]
+    Staging: typing.ClassVar[ClusterGroupMovePhase]
+    CutCommitted: typing.ClassVar[ClusterGroupMovePhase]
+    Confirmed: typing.ClassVar[ClusterGroupMovePhase]
+    Completed: typing.ClassVar[ClusterGroupMovePhase]
+    Abandoned: typing.ClassVar[ClusterGroupMovePhase]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupMovement:
+    r"""
+    Move state of one partition group.
+    """
+    @property
+    def phase(self) -> ClusterGroupMovePhase:
+        r"""
+        Step the move is on.
+        """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Move operation id, or 0 before the move starts.
+        """
+    @property
+    def target_epoch(self) -> builtins.int:
+        r"""
+        Target configuration epoch, or 0 before the move starts.
+        """
+    @property
+    def primary_node(self) -> builtins.int | None:
+        r"""
+        Target node slot that leads first, or `None` before the move starts.
+        """
+    @property
+    def cut_op(self) -> builtins.int:
+        r"""
+        Last op of the source configuration, 0 before cut commits.
+        """
+    @property
+    def confirm_op(self) -> builtins.int:
+        r"""
+        First op of the target configuration, 0 before confirmation.
+        """
+    @property
+    def witnesses_needed(self) -> builtins.int:
+        r"""
+        Target witnesses required for the next step.
+        """
+    @property
+    def store_blocker(self) -> ClusterStoreBlocker | None:
+        r"""
+        Store check blocker holding the move back, if any.
+        """
+    @property
+    def target_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Target node slots in ascending order.
+        """
+    @property
+    def witnesses_present(self) -> builtins.list[builtins.int]:
+        r"""
+        Target nodes that acknowledged or were waived.
+        """
+    @property
+    def missing_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Target nodes still missing for the next step.
+        """
+    @property
+    def released_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Source-only nodes that released their copy.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupProgress:
+    r"""
+    Progress of one partition group within a `ClusterOperation`.
+    """
+    @property
+    def namespace(self) -> builtins.int:
+        r"""
+        Packed stream, topic and partition key of the group.
+        """
+    @property
+    def created_revision(self) -> builtins.int:
+        r"""
+        Metadata creation revision of the partition.
+        """
+    @property
+    def view(self) -> builtins.int:
+        r"""
+        View led by the reporting partition primary.
+        """
+    @property
+    def commit(self) -> builtins.int:
+        r"""
+        Commit op reported by the partition primary.
+        """
+    @property
+    def age(self) -> builtins.int:
+        r"""
+        Report age in microseconds.
+        """
+    @property
+    def stale(self) -> builtins.bool:
+        r"""
+        Whether the report is past the metadata primary's stale cutoff.
+        """
+    @property
+    def movement(self) -> ClusterGroupMovement | None:
+        r"""
+        Group movement state, if any.
+        """
+    @property
+    def activation(self) -> ClusterGroupActivation | None:
+        r"""
+        Release activation barrier progress, if the group is in the activation inventory.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterIdentity:
+    r"""
+    Stable cluster identity returned by `IggyClient.get_cluster_identity`.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Configured `cluster.name` of the answering node.
+        """
+    @property
+    def geo_origin(self) -> builtins.str | None:
+        r"""
+        Configured `geo.origin` of the answering node, or `None` when unset.
+        """
+    @property
+    def cluster_uid(self) -> builtins.str | None:
+        r"""
+        Cluster uid as 32 lowercase hex characters, or `None` before op 1 commits.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMember:
+    r"""
+    One member in a `ClusterMembers` page.
+    """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Node slot in `0..32`.
+        """
+    @property
+    def endpoint(self) -> ClusterNodeEndpoint:
+        r"""
+        Network addresses of the node.
+        """
+    @property
+    def rack(self) -> builtins.str | None:
+        r"""
+        Rack name of the node, or `None`.
+        """
+    @property
+    def intent(self) -> ClusterMemberIntent:
+        r"""
+        Intended metadata group membership.
+        """
+    @property
+    def committed_role(self) -> ClusterCommittedRole:
+        r"""
+        Committed metadata group membership.
+        """
+    @property
+    def storage_incarnation(self) -> builtins.str:
+        r"""
+        Bound disk incarnation as 32 lowercase hex characters (`00...00` when unbound).
+        """
+    @property
+    def observation(self) -> MemberObservation:
+        r"""
+        What the observer saw of this node.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMemberIntent:
+    r"""
+    Intended metadata group membership of a cluster node.
+    """
+
+    Voter: typing.ClassVar[ClusterMemberIntent]
+    r"""
+    Voting member of the metadata group.
+    """
+    Learner: typing.ClassVar[ClusterMemberIntent]
+    r"""
+    Nonvoting learner of the metadata group.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMembers:
+    r"""
+    One page of cluster members returned by `IggyClient.get_cluster_members_page`.
+    """
+    @property
+    def cluster_id(self) -> builtins.str:
+        r"""
+        Cluster id as 32 lowercase hex characters, used as the domain for join grant verifiers.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Membership revision to pass as `expected_revision` in subsequent mutations.
+        """
+    @property
+    def observation(self) -> ClusterObservation:
+        r"""
+        Observation metadata for this read.
+        """
+    @property
+    def active_operation(self) -> builtins.int | None:
+        r"""
+        Active cluster operation id, if any.
+        """
+    @property
+    def members(self) -> builtins.list[ClusterMember]:
+        r"""
+        Members on this page, in node id order.
+        """
+    @property
+    def next(self) -> builtins.str | None:
+        r"""
+        Cursor for the next page, or `None` on the last page.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMetadata:
+    r"""
+    Metadata of all nodes in the cluster, as `IggyClient.get_cluster_metadata` returns it.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Name of the cluster.
+        """
+    @property
+    def nodes(self) -> builtins.list[ClusterNode]:
+        r"""
+        Nodes in the cluster with their client transport endpoints.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMetadataTransition:
+    r"""
+    Progress of a metadata voter transition.
+    """
+    @property
+    def phase(self) -> ClusterGroupMovePhase:
+        r"""
+        Staging, cut committed, or confirmed phase.
+        """
+    @property
+    def target_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch installed by the transition.
+        """
+    @property
+    def primary_node(self) -> builtins.int:
+        r"""
+        Target voter leading the new configuration first.
+        """
+    @property
+    def cut_op(self) -> builtins.int:
+        r"""
+        Last op of the source configuration, 0 before cut commits.
+        """
+    @property
+    def confirm_op(self) -> builtins.int:
+        r"""
+        First op of the target configuration, 0 before confirmation.
+        """
+    @property
+    def source_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Voters before the transition, in ascending order.
+        """
+    @property
+    def target_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Voters after the transition, in ascending order.
+        """
+    @property
+    def staged_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Promoted nodes that stored authorization.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMutation:
+    r"""
+    Result of a committed cluster scaling mutation.
+    """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Operation id started or referenced by the mutation.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Membership revision after the mutation.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Node slot of the operation.
+        """
+    @property
+    def existing(self) -> builtins.bool:
+        r"""
+        `True` when this was an idempotent retry of an already-applied request.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNode:
+    r"""
+    One node of `ClusterMetadata`: its replica id, client address, endpoints, role and health.
+    """
+    @property
+    def replica_id(self) -> builtins.int:
+        r"""
+        Configured VSR replica id of the node.
+        """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Node name.
+        """
+    @property
+    def ip(self) -> builtins.str:
+        r"""
+        Host that clients connect to.
+        """
+    @property
+    def endpoints(self) -> TransportEndpoints:
+        r"""
+        Client transport ports.
+        """
+    @property
+    def role(self) -> ClusterNodeRole:
+        r"""
+        Leader or follower role.
+        """
+    @property
+    def status(self) -> ClusterNodeStatus:
+        r"""
+        Reported node health.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeEndpoint:
+    r"""
+    Addresses of a cluster node. A port of 0 is not served.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Node name, 1 to 255 bytes.
+        """
+    @property
+    def ip(self) -> builtins.str:
+        r"""
+        Replica plane address as a literal IP string.
+        """
+    @property
+    def tcp(self) -> builtins.int:
+        r"""
+        TCP client port.
+        """
+    @property
+    def quic(self) -> builtins.int:
+        r"""
+        QUIC client port.
+        """
+    @property
+    def http(self) -> builtins.int:
+        r"""
+        HTTP client port.
+        """
+    @property
+    def websocket(self) -> builtins.int:
+        r"""
+        WebSocket client port.
+        """
+    @property
+    def replica(self) -> builtins.int:
+        r"""
+        Replica plane port.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        name: builtins.str,
+        ip: builtins.str,
+        tcp: builtins.int = 0,
+        quic: builtins.int = 0,
+        http: builtins.int = 0,
+        websocket: builtins.int = 0,
+        replica: builtins.int = 0,
+    ) -> ClusterNodeEndpoint: ...
+    def replica_endpoint(self) -> builtins.str | None:
+        r"""
+        Canonical `ip:replica` socket address, or `None` if `ip` is not a literal IP or `replica` is 0.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeRole:
+    r"""
+    Role of a node in cluster metadata. `str()` returns the lowercase wire name.
+    """
+
+    Leader: typing.ClassVar[ClusterNodeRole]
+    r"""
+    Primary leader node.
+    """
+    Follower: typing.ClassVar[ClusterNodeRole]
+    r"""
+    Secondary follower node.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeStatus:
+    r"""
+    Health status of a node in cluster metadata. `str()` returns the lowercase wire name.
+    """
+
+    Healthy: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is healthy and responsive.
+    """
+    Starting: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is starting up.
+    """
+    Stopping: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is shutting down.
+    """
+    Unreachable: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is unreachable.
+    """
+    Maintenance: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is in maintenance mode.
+    """
+    Unknown: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node status is unknown.
+    """
+    def __str__(self) -> builtins.str: ...
+
+class ClusterNodeStop:
+    r"""
+    Whether a node may stop: durable `Removed` or live `Assessed`.
+    """
+    @property
+    def kind(self) -> builtins.str:
+        r"""
+        Discriminator tag: `"removed"` or `"assessed"`.
+        """
+    @typing.final
+    class Removed(ClusterNodeStop):
+        r"""
+        The node left every group; its disk incarnation is released.
+        """
+
+        __match_args__ = (
+            "node_id",
+            "incarnation",
+            "decided_op",
+        )
+        @property
+        def node_id(self) -> builtins.int: ...
+        @property
+        def incarnation(self) -> builtins.str: ...
+        @property
+        def decided_op(self) -> builtins.int: ...
+        def __new__(
+            cls,
+            node_id: builtins.int,
+            incarnation: builtins.str,
+            decided_op: builtins.int,
+        ) -> ClusterNodeStop.Removed: ...
+
+    @typing.final
+    class Assessed(ClusterNodeStop):
+        r"""
+        Live maintenance assessment valid only for the read's observation.
+        """
+
+        __match_args__ = (
+            "node_id",
+            "safe",
+            "primaries",
+            "revision",
+        )
+        @property
+        def node_id(self) -> builtins.int: ...
+        @property
+        def safe(self) -> builtins.bool: ...
+        @property
+        def primaries(self) -> builtins.int: ...
+        @property
+        def revision(self) -> builtins.int: ...
+        def __new__(
+            cls,
+            node_id: builtins.int,
+            safe: builtins.bool,
+            primaries: builtins.int,
+            revision: builtins.int,
+        ) -> ClusterNodeStop.Assessed: ...
+
+@typing.final
+class ClusterObservation:
+    r"""
+    Who made the observations of a read, in which view, and when.
+    """
+    @property
+    def observer(self) -> builtins.int:
+        r"""
+        Node slot of the observer.
+        """
+    @property
+    def observer_role(self) -> ClusterObserverRole:
+        r"""
+        Metadata role of the observer.
+        """
+    @property
+    def metadata_view(self) -> builtins.int:
+        r"""
+        Metadata view in which the observations were made.
+        """
+    @property
+    def configuration_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch of the metadata group known to the observer.
+        """
+    @property
+    def served_at(self) -> builtins.int:
+        r"""
+        Observer wall-clock time in Unix microseconds, for display only.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterObserverRole:
+    r"""
+    Metadata role of the node that produced a cluster observation.
+    """
+
+    Unknown: typing.ClassVar[ClusterObserverRole]
+    r"""
+    The observer reports no metadata role.
+    """
+    Primary: typing.ClassVar[ClusterObserverRole]
+    r"""
+    The metadata primary, the only observer with fresh peer evidence.
+    """
+    Backup: typing.ClassVar[ClusterObserverRole]
+    r"""
+    A metadata backup.
+    """
+    Learner: typing.ClassVar[ClusterObserverRole]
+    r"""
+    A metadata learner.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperation:
+    r"""
+    One cluster operation with its durable record, observation, and one page of group progress.
+    """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Numeric operation id.
+        """
+    @property
+    def request_id(self) -> builtins.str:
+        r"""
+        Request id as 32 lowercase hex characters.
+        """
+    @property
+    def kind(self) -> ClusterOperationKind:
+        r"""
+        Operation kind.
+        """
+    @property
+    def state(self) -> ClusterOperationState:
+        r"""
+        Operation lifecycle state.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Current membership revision.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Primary or subject node slot of the operation.
+        """
+    @property
+    def created_at(self) -> builtins.int:
+        r"""
+        Prepare timestamp of the starting commit in Unix microseconds.
+        """
+    @property
+    def expires_at(self) -> builtins.int:
+        r"""
+        Admission grant expiry in Unix microseconds, or 0 for non-admission operations.
+        """
+    @property
+    def updated_op(self) -> builtins.int:
+        r"""
+        Metadata op of the operation's last change.
+        """
+    @property
+    def bound_incarnation(self) -> builtins.str:
+        r"""
+        Disk bound by the operation as 32 lowercase hex characters (`00...00` until bound).
+        """
+    @property
+    def blocker(self) -> ClusterOperationBlocker:
+        r"""
+        First condition blocking the operation.
+        """
+    @property
+    def observation(self) -> ClusterObservation:
+        r"""
+        Observation metadata for this read.
+        """
+    @property
+    def placement(self) -> ClusterPlacementStatus | None:
+        r"""
+        Placement status for evacuation, redistribution, replacement, or maintenance operations.
+        """
+    @property
+    def metadata(self) -> ClusterMetadataTransition | None:
+        r"""
+        Metadata voter transition status for metadata membership operations.
+        """
+    @property
+    def activation(self) -> ClusterActivationStatus | None:
+        r"""
+        Release activation progress for release activation operations.
+        """
+    @property
+    def groups(self) -> builtins.list[ClusterGroupProgress]:
+        r"""
+        One page of partition group progress in ascending namespace order.
+        """
+    @property
+    def next(self) -> builtins.str | None:
+        r"""
+        Cursor for the next page of groups, or `None` on the last page.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationBlocker:
+    r"""
+    First condition a cluster operation is waiting on. `str()` returns the snake_case wire name.
+    """
+
+    None_: typing.ClassVar[ClusterOperationBlocker]
+    r"""
+    Nothing blocks the operation. `str()` returns `"none"`.
+    """
+    AwaitingJoiner: typing.ClassVar[ClusterOperationBlocker]
+    Expired: typing.ClassVar[ClusterOperationBlocker]
+    NoEligibleDestination: typing.ClassVar[ClusterOperationBlocker]
+    FailureBudget: typing.ClassVar[ClusterOperationBlocker]
+    GroupBusy: typing.ClassVar[ClusterOperationBlocker]
+    AwaitingMetadataMembership: typing.ClassVar[ClusterOperationBlocker]
+    AwaitingMoves: typing.ClassVar[ClusterOperationBlocker]
+    StorageUnknown: typing.ClassVar[ClusterOperationBlocker]
+    HistoryFull: typing.ClassVar[ClusterOperationBlocker]
+    PrimaryDuties: typing.ClassVar[ClusterOperationBlocker]
+    UnavailableVoter: typing.ClassVar[ClusterOperationBlocker]
+    RackLoss: typing.ClassVar[ClusterOperationBlocker]
+    UniqueRepairSource: typing.ClassVar[ClusterOperationBlocker]
+    StoreDuty: typing.ClassVar[ClusterOperationBlocker]
+    ConfigurationEpochExhausted: typing.ClassVar[ClusterOperationBlocker]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationChoice:
+    r"""
+    Action available to an operator for a blocked placement operation.
+    """
+
+    Cancel: typing.ClassVar[ClusterOperationChoice]
+    Wait: typing.ClassVar[ClusterOperationChoice]
+    AddNode: typing.ClassVar[ClusterOperationChoice]
+    RestoreNode: typing.ClassVar[ClusterOperationChoice]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationKind:
+    r"""
+    What a cluster operation does.
+    """
+
+    Admission: typing.ClassVar[ClusterOperationKind]
+    PartitionMove: typing.ClassVar[ClusterOperationKind]
+    Evacuation: typing.ClassVar[ClusterOperationKind]
+    Redistribution: typing.ClassVar[ClusterOperationKind]
+    Replacement: typing.ClassVar[ClusterOperationKind]
+    Maintenance: typing.ClassVar[ClusterOperationKind]
+    MetadataMembership: typing.ClassVar[ClusterOperationKind]
+    ReleaseActivation: typing.ClassVar[ClusterOperationKind]
+    def __str__(self) -> builtins.str: ...
+
+class ClusterOperationSelector:
+    r"""
+    Selector for `IggyClient.get_cluster_operation`.
+    """
+    @typing.final
+    class Active(ClusterOperationSelector):
+        r"""
+        The currently active operation.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> ClusterOperationSelector.Active: ...
+        def __len__(self) -> builtins.int: ...
+        def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+    @typing.final
+    class Operation(ClusterOperationSelector):
+        r"""
+        The operation with this numeric id.
+        """
+
+        __match_args__ = ("operation_id",)
+        @property
+        def operation_id(self) -> builtins.int: ...
+        def __new__(
+            cls, operation_id: builtins.int
+        ) -> ClusterOperationSelector.Operation: ...
+
+    @typing.final
+    class Request(ClusterOperationSelector):
+        r"""
+        The operation started by this 32-hex-character request id.
+        """
+
+        __match_args__ = ("request_id",)
+        @property
+        def request_id(self) -> builtins.str: ...
+        def __new__(
+            cls, request_id: builtins.str
+        ) -> ClusterOperationSelector.Request: ...
+
+    ...
+
+@typing.final
+class ClusterOperationState:
+    r"""
+    Lifecycle state of a cluster operation.
+    """
+
+    Pending: typing.ClassVar[ClusterOperationState]
+    Bound: typing.ClassVar[ClusterOperationState]
+    Cancelled: typing.ClassVar[ClusterOperationState]
+    Expired: typing.ClassVar[ClusterOperationState]
+    InProgress: typing.ClassVar[ClusterOperationState]
+    Completed: typing.ClassVar[ClusterOperationState]
+    Abandoned: typing.ClassVar[ClusterOperationState]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterPlacementPhase:
+    r"""
+    Current step of a placement operation.
+    """
+
+    AwaitingMetadataMembership: typing.ClassVar[ClusterPlacementPhase]
+    Moving: typing.ClassVar[ClusterPlacementPhase]
+    Completed: typing.ClassVar[ClusterPlacementPhase]
+    Cancelled: typing.ClassVar[ClusterPlacementPhase]
+    Maintaining: typing.ClassVar[ClusterPlacementPhase]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterPlacementStatus:
+    r"""
+    Status of an evacuation, redistribution, replacement, or maintenance operation.
+    """
+    @property
+    def phase(self) -> ClusterPlacementPhase:
+        r"""
+        Current placement phase.
+        """
+    @property
+    def operation_revision(self) -> builtins.int:
+        r"""
+        Metadata op of the record's last change.
+        """
+    @property
+    def groups_remaining(self) -> builtins.int:
+        r"""
+        Groups still holding a copy to move.
+        """
+    @property
+    def moves_in_flight(self) -> builtins.int:
+        r"""
+        Moves currently in flight.
+        """
+    @property
+    def moves_started(self) -> builtins.int:
+        r"""
+        Total moves started.
+        """
+    @property
+    def moves_completed(self) -> builtins.int:
+        r"""
+        Started moves that completed.
+        """
+    @property
+    def moves_abandoned(self) -> builtins.int:
+        r"""
+        Started moves abandoned because their partition was deleted.
+        """
+    @property
+    def last_progress_op(self) -> builtins.int:
+        r"""
+        Metadata op of the last progress step.
+        """
+    @property
+    def blocked_group(self) -> builtins.int | None:
+        r"""
+        Namespace of the blocked group, if any.
+        """
+    @property
+    def blocked_node(self) -> builtins.int | None:
+        r"""
+        Node slot named by the blocker, if any.
+        """
+    @property
+    def choices(self) -> builtins.list[ClusterOperationChoice]:
+        r"""
+        Operator choices for the current blocker.
+        """
+    @property
+    def cancellable(self) -> builtins.bool:
+        r"""
+        Whether cancelling still stops unstarted work.
+        """
+    @property
+    def stop(self) -> ClusterNodeStop | None:
+        r"""
+        Stop verdict for the node, if available.
+        """
+    @property
+    def subject_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Node slots acted on, in ascending order.
+        """
+    @property
+    def awaiting_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Metadata voters awaited by the operation.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterReachability:
+    r"""
+    Whether the observer heard from a node in its current metadata view.
+    """
+
+    Unknown: typing.ClassVar[ClusterReachability]
+    r"""
+    No fresh evidence in the observed metadata view.
+    """
+    Reachable: typing.ClassVar[ClusterReachability]
+    r"""
+    Fresh evidence in the observed metadata view.
+    """
+    Unreachable: typing.ClassVar[ClusterReachability]
+    r"""
+    Observer cannot reach the node.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterStoreBlocker:
+    r"""
+    Failed partition store check blocking a group move.
+    """
+    @property
+    def node(self) -> builtins.int:
+        r"""
+        Node slot that reported the store blocker.
+        """
+    @property
+    def reason(self) -> PartitionStoreBlocker:
+        r"""
+        Reason the store check failed.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class CommitAfter:
@@ -1540,6 +2678,350 @@ class IggyClient:
         Raises:
             IggyError: If the user lacks the permission, the server refuses
                 the origin, or the request fails.
+        """
+    def get_cluster_metadata(self) -> collections.abc.Awaitable[ClusterMetadata]:
+        r"""
+        Get cluster metadata including node replica ids, endpoints, roles, and statuses.
+
+        Requires authentication.
+
+        Returns:
+            An awaitable that resolves to `ClusterMetadata`.
+
+        Raises:
+            IggyError: If the request fails.
+        """
+    def get_cluster_identity(self) -> collections.abc.Awaitable[ClusterIdentity]:
+        r"""
+        Get the stable identity of the cluster: its name, geo origin, and `cluster_uid`.
+
+        Requires authentication, and no special permission.
+
+        Returns:
+            An awaitable that resolves to `ClusterIdentity`.
+
+        Raises:
+            IggyError: If the request fails.
+        """
+    def get_cluster_members_page(
+        self,
+        after: builtins.str | None = None,
+        limit: builtins.int | None = None,
+        descending: builtins.bool = False,
+        *,
+        cursor: builtins.str | None = None,
+        order: PageOrder | None = None,
+    ) -> collections.abc.Awaitable[ClusterMembers]:
+        r"""
+        Read one page of cluster members in node id order with observer evidence.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            after: Cursor from a previous page's `next` attribute, or `None` for the first page.
+            limit: Maximum members per page, or `None` for the server default.
+            descending: Walk in descending node id order when `True`.
+            cursor: Alias for `after`. Do not pass both.
+
+        Returns:
+            An awaitable that resolves to `ClusterMembers`.
+
+        Raises:
+            ValueError: If both `after` and `cursor` are provided.
+            IggyError: If the query is invalid or the request fails.
+        """
+    def get_cluster_operation(
+        self,
+        selector_kind: ClusterOperationSelector | builtins.str | None = None,
+        operation_id: builtins.int | None = None,
+        request_id: builtins.str | None = None,
+        after: builtins.str | None = None,
+        limit: builtins.int | None = None,
+        *,
+        cursor: builtins.str | None = None,
+        order: PageOrder | None = None,
+        descending: builtins.bool = False,
+    ) -> collections.abc.Awaitable[ClusterOperation]:
+        r"""
+        Read one cluster operation with one page of its partition group progress.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            selector_kind: `"active"`, `"operation"`, `"request"`, a `ClusterOperationSelector`,
+                or `None` (inferred from `operation_id`/`request_id`, defaulting to `"active"`).
+            operation_id: Numeric operation id when selecting by operation.
+            request_id: 32-hex-character request id when selecting by request.
+            after: Cursor from a previous operation page's `next` attribute, or `None`.
+            limit: Maximum group progress entries per page, or `None` for the server default.
+            cursor: Alias for `after`. Do not pass both.
+
+        Returns:
+            An awaitable that resolves to `ClusterOperation`.
+
+        Raises:
+            ValueError: If the selector arguments or `request_id` are invalid.
+            IggyError: If the query is invalid or the request fails.
+        """
+    def admit_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        endpoint: ClusterNodeEndpoint,
+        grant_verifier: builtins.str,
+        expires_at_us: builtins.int,
+        requested_slot: builtins.int | None = None,
+        rack: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
+
+        Requires root or the global `manage_servers` permission. Reuse `request_id`
+        and `expected_revision` on uncertain retries.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            endpoint: Joining node addresses as `ClusterNodeEndpoint`.
+            grant_verifier: 64-hex-character BLAKE3 verifier derived from `JoinGrantSecret`.
+            expires_at_us: Grant expiry timestamp in Unix microseconds.
+            requested_slot: Optional node slot in `0..32`; `None` picks the lowest free slot.
+            rack: Optional rack label for the node.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
+            IggyError: If the server refuses the admission or the request fails.
+        """
+    def cancel_cluster_admission(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        operation_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Cancel a pending or expired admission, or stop a placement or maintenance operation.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            operation_id: Numeric id of the operation to cancel.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` is invalid.
+            IggyError: If the server refuses the cancellation or the request fails.
+        """
+    def move_cluster_partition(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        stream_id: builtins.int,
+        topic_id: builtins.int,
+        partition_id: builtins.int,
+        target_nodes: typing.Sequence[builtins.int],
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Move one partition's consensus group to an ordered list of target nodes.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `target_nodes` is preserved verbatim.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            stream_id: Numeric stream id.
+            topic_id: Numeric topic id.
+            partition_id: Numeric partition id.
+            target_nodes: Ordered target node slots in `0..32`.
+            primary_node: Target node slot that leads the target configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or any node slot is invalid.
+            IggyError: If the server refuses the move or the request fails.
+        """
+    def evacuate_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Evacuate every partition copy off `node_id` and retire it.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            node_id: Node slot in `0..32` to evacuate.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or `node_id` is invalid.
+            IggyError: If the server refuses the evacuation or the request fails.
+        """
+    def redistribute_cluster_nodes(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_ids: typing.Sequence[builtins.int],
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Redistribute partition copies onto the given node slots.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `node_ids` is preserved verbatim.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            node_ids: Node slots in `0..32` receiving copies (strictly ascending for server validation).
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or any node slot is invalid.
+            IggyError: If the server refuses the redistribution or the request fails.
+        """
+    def replace_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+        spare_node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Replace `node_id` with an empty admitted spare node `spare_node_id`.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            node_id: Node slot in `0..32` to replace.
+            spare_node_id: Empty spare node slot in `0..32`.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or either node slot is invalid.
+            IggyError: If the server refuses the replacement or the request fails.
+        """
+    def maintain_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Open a maintenance window on `node_id` to drain its primary duties.
+
+        Requires root or the global `manage_servers` permission. Cancel the
+        resulting operation to close the maintenance window.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            node_id: Node slot in `0..32` to place into maintenance.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or `node_id` is invalid.
+            IggyError: If the server refuses maintenance or the request fails.
+        """
+    def promote_metadata_voters(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        nodes: typing.Sequence[builtins.int],
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Promote bound learner nodes to voting members of the metadata group.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `nodes` is preserved verbatim.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            nodes: Ordered learner node slots in `0..32` to promote.
+            primary_node: Voter slot in `0..32` that leads the new configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or any node slot is invalid.
+            IggyError: If the server refuses the promotion or the request fails.
+        """
+    def remove_metadata_voter(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node: builtins.int,
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Remove one voter from the metadata group while keeping it a cluster member.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            node: Voter node slot in `0..32` to remove.
+            primary_node: Remaining voter slot in `0..32` that leads the new configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` or either node slot is invalid.
+            IggyError: If the server refuses the removal or the request fails.
+        """
+    def activate_release(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        source_level: builtins.int,
+        target_level: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Start a coordinated release activation from `source_level` to `target_level`.
+
+        Requires root or the global `manage_servers` permission. Reuse `request_id`
+        and `expected_revision` on uncertain retries.
+
+        Args:
+            request_id: Nonzero 32-hex-character request id.
+            expected_revision: Membership revision from `get_cluster_members_page`.
+            source_level: Expected current release level.
+            target_level: Release level to publish once every group crosses its barrier.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            ValueError: If `request_id` is invalid.
+            IggyError: If the server refuses the activation or the request fails.
         """
     def describe_options(
         self, scope: builtins.str
@@ -3141,6 +4623,44 @@ class IggyProducer:
         self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]: ...
 
+@typing.final
+class JoinGrantSecret:
+    r"""
+    Secret minted by an operator for a single node admission.
+
+    The raw secret is redacted in `repr()` and `str()`. Derive the cluster-bound
+    verifier with `verifier(cluster_id)` before sending an admission request.
+    """
+    @classmethod
+    def generate(cls) -> JoinGrantSecret:
+        r"""
+        Generate a fresh 32-byte join grant secret from the system CSPRNG.
+        """
+    @classmethod
+    def from_hex(cls, secret_hex: builtins.str) -> JoinGrantSecret:
+        r"""
+        Parse a join grant secret from exactly 64 hex characters.
+        """
+    @classmethod
+    def from_bytes(cls, secret_bytes: builtins.bytes) -> JoinGrantSecret:
+        r"""
+        Construct a join grant secret from exactly 32 raw bytes.
+        """
+    def verifier(self, cluster_id: builtins.str) -> builtins.str:
+        r"""
+        Derive the 64-character lowercase hex BLAKE3 verifier bound to `cluster_id`.
+        """
+    def expose_hex(self) -> builtins.str:
+        r"""
+        Return the 64-character lowercase hex secret to hand once to the joining node.
+        """
+    def expose_bytes(self) -> builtins.bytes:
+        r"""
+        Return the 32 raw secret bytes to hand once to the joining node.
+        """
+    def __repr__(self) -> builtins.str: ...
+    def __str__(self) -> builtins.str: ...
+
 class MaxTopicSize:
     r"""
     The maximum size of a topic.
@@ -3188,6 +4708,29 @@ class MaxTopicSize:
         def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
 
     ...
+
+@typing.final
+class MemberObservation:
+    r"""
+    What the observer saw of one cluster node in the read's metadata view.
+    """
+    @property
+    def reachability(self) -> ClusterReachability:
+        r"""
+        Reachability of the node in the observed metadata view.
+        """
+    @property
+    def ready(self) -> builtins.bool:
+        r"""
+        Whether the node is ready to take partition primaries.
+        """
+    @property
+    def answer_age(self) -> builtins.int | None:
+        r"""
+        Microseconds since the node last answered, or `None` without an answer.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class MetadataChangeCursor:
@@ -4659,6 +6202,40 @@ class PartitionResizePolicy:
     r"""
     The partition set is fixed at topic creation.
     """
+
+class PartitionStoreBlocker:
+    r"""
+    Reason a partition store check could not complete.
+    """
+    @property
+    def kind(self) -> builtins.str:
+        r"""
+        Wire tag name: `"unverified_root"` or `"unreadable_segment"`.
+        """
+    def __str__(self) -> builtins.str: ...
+    @typing.final
+    class UnverifiedRoot(PartitionStoreBlocker):
+        r"""
+        Node has yet to verify the store root.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> PartitionStoreBlocker.UnverifiedRoot: ...
+        def __len__(self) -> builtins.int: ...
+        def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+    @typing.final
+    class UnreadableSegment(PartitionStoreBlocker):
+        r"""
+        Segment required for the move could not be read.
+        """
+
+        __match_args__ = ("start_offset",)
+        @property
+        def start_offset(self) -> builtins.int: ...
+        def __new__(
+            cls, start_offset: builtins.int
+        ) -> PartitionStoreBlocker.UnreadableSegment: ...
 
 @typing.final
 class Partitioning:
@@ -6507,6 +8084,41 @@ class TopicsPage:
         """
 
 @typing.final
+class TransportEndpoints:
+    r"""
+    Client transport ports of a cluster node. A port of 0 is not served.
+    """
+    @property
+    def tcp(self) -> builtins.int:
+        r"""
+        TCP client port.
+        """
+    @property
+    def quic(self) -> builtins.int:
+        r"""
+        QUIC client port.
+        """
+    @property
+    def http(self) -> builtins.int:
+        r"""
+        HTTP client port.
+        """
+    @property
+    def websocket(self) -> builtins.int:
+        r"""
+        WebSocket client port.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        tcp: builtins.int = 0,
+        quic: builtins.int = 0,
+        http: builtins.int = 0,
+        websocket: builtins.int = 0,
+    ) -> TransportEndpoints: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class UserHeaders(dict):
     r"""
     User headers dictionary returned by `ReceiveMessage.user_headers`.
@@ -6849,6 +8461,16 @@ class WebSocketReconnectionConfig:
         """
     def __repr__(self) -> builtins.str: ...
 
+def derive_join_grant_verifier(
+    cluster_id: builtins.str, secret_hex: builtins.str
+) -> builtins.str:
+    r"""
+    Derive a 64-character lowercase hex join grant verifier for `cluster_id` and `secret_hex`.
+
+    Uses BLAKE3 key derivation with context `"apache.iggy join grant v1"` over
+    `cluster_id_le_bytes || secret_bytes`. Error messages never include the secret.
+    """
+
 def encryption_key_fingerprint(key: builtins.bytes | builtins.str) -> builtins.str:
     r"""
     Fingerprint of a stream encryption key: the first 8 bytes of SHA-256 over
@@ -6864,6 +8486,11 @@ def encryption_key_fingerprint(key: builtins.bytes | builtins.str) -> builtins.s
         ValueError: If `key` is not exactly 32 bytes or their canonical base64
             text. The message never contains the key.
         TypeError: If `key` is neither `bytes` nor `str`.
+    """
+
+def generate_cluster_request_id() -> builtins.str:
+    r"""
+    Generate a fresh nonzero 128-bit cluster request id as 32 lowercase hex characters.
     """
 
 class Durability(str, enum.Enum):  # noqa: UP042

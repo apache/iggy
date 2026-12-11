@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::common_move::{admitted, create_topic, expect_messages, expect_offset, send};
-use super::metadata_membership::{await_voters, bind_learner, logged_in};
+use super::metadata_membership::{await_voters, bind_learner, logged_in, promote};
 use super::replication_factor::root_client;
 use iggy::prelude::*;
 use integration::harness::TestHarness;
@@ -196,6 +196,137 @@ async fn given_three_voters_when_growing_to_five_replacing_and_shrinking_back_sh
     let after = MESSAGES_BEFORE + MESSAGES_BETWEEN..total;
     send_and_expect(harness, &reader, &directories, &stream, &topic, after).await;
     expect_offset(&reader, &consumer, (&stream, &topic), 0, STORED_OFFSET).await;
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_valid_evacuation_when_capacity_disappears_should_retain_progress_and_resume(
+    harness: &mut TestHarness,
+) {
+    const LEAVING: u8 = 2;
+    const DESTINATION: u8 = 3;
+    const GROUPS: u32 = 12;
+    let client = root_client(harness, 0).await;
+    let (stream_id, topic_id) = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(GROUPS),
+            replication_factor: Some(3),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream_id).expect("stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    for partition in 0..GROUPS {
+        send(&client, &stream, &topic, partition, 0..1).await;
+    }
+    bind_learner(harness, &client, DESTINATION).await;
+    promote(&client, &[DESTINATION], 0).await;
+    await_voters(&client, &[0, 1, 2, DESTINATION]).await;
+    let evacuation = start_operation(&client, |request_id, expected_revision| {
+        ClusterAction::Evacuate(EvacuateClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(LEAVING),
+        })
+    })
+    .await;
+    let progress = await_operation(&client, evacuation.operation_id, |state| {
+        state.moves_completed > 0
+    })
+    .await;
+    let completed = progress
+        .placement
+        .expect("evacuation status")
+        .moves_completed;
+    assert!(completed < u64::from(GROUPS));
+    let request_id = ClusterRequestId::generate().expect("maintenance request id");
+    let window = admitted(&client, OPERATION_BUDGET, |expected_revision| {
+        let client = &client;
+        async move {
+            client
+                .maintain_cluster_node(&MaintainClusterNode {
+                    request_id,
+                    expected_revision,
+                    node_id: node_id(DESTINATION),
+                })
+                .await
+        }
+    })
+    .await;
+    let blocked = await_operation(&client, evacuation.operation_id, |state| {
+        state.moves_in_flight == 0 && state.blocked_group.is_some()
+    })
+    .await;
+    assert_eq!(
+        blocked.blocker,
+        ClusterOperationBlocker::NoEligibleDestination
+    );
+    assert_eq!(blocked.state, ClusterOperationState::InProgress);
+    let status = blocked.placement.expect("blocked evacuation");
+    assert!(status.moves_completed >= completed);
+    assert_eq!(status.moves_started, status.moves_completed);
+    assert!(status.groups_remaining > 0);
+    assert_eq!(
+        status.groups_remaining + status.moves_completed,
+        u64::from(GROUPS)
+    );
+    assert!(status.stop.is_none());
+    let partial = client
+        .get_topic(&stream, &topic)
+        .await
+        .expect("topic")
+        .expect("present");
+    let transferred = partial
+        .partitions
+        .iter()
+        .filter(|partition| {
+            partition.members.contains(&DESTINATION) && !partition.members.contains(&LEAVING)
+        })
+        .count();
+    assert_eq!(
+        u64::try_from(transferred).expect("group count"),
+        status.moves_completed
+    );
+    let request_id = ClusterRequestId::generate().expect("cancellation request id");
+    let _closed = admitted(&client, OPERATION_BUDGET, |expected_revision| {
+        let client = &client;
+        async move {
+            client
+                .cancel_cluster_admission(&CancelClusterAdmission {
+                    request_id,
+                    expected_revision,
+                    operation_id: window.operation_id,
+                })
+                .await
+        }
+    })
+    .await;
+    let finished = finish(&client, evacuation.operation_id).await;
+    assert_removed(&finished, LEAVING);
+    let final_status = finished.placement.expect("completed evacuation");
+    assert_eq!(final_status.moves_started, u64::from(GROUPS));
+    assert_eq!(final_status.moves_completed, u64::from(GROUPS));
+    assert_eq!(final_status.moves_abandoned, 0);
+    assert_eq!(final_status.groups_remaining, 0);
+    harness
+        .stop_node(usize::from(LEAVING))
+        .expect("stop removed node");
+    let reader = root_client(harness, usize::from(DESTINATION)).await;
+    for partition in 0..GROUPS {
+        send(&reader, &stream, &topic, partition, 1..2).await;
+        expect_messages(&reader, &stream, &topic, partition, 2).await;
+    }
 }
 
 pub(super) enum ClusterAction {

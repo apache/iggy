@@ -50,6 +50,7 @@ import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -93,7 +94,6 @@ final class PollRouter {
     private static final int DEFERRED_MAX_BYTES_OFFSET = Long.BYTES + Integer.BYTES;
     private static final int DEFERRED_TIMEOUT_OFFSET = Long.BYTES + 2 * Integer.BYTES;
 
-    private static final int MAX_ROUTES = 4096;
     private static final int MAX_CONNECTIONS = 256;
     private static final int MAX_PENDING_POLLS = 4096;
     private static final long RETRY_INTERVAL_MILLIS = 50;
@@ -103,7 +103,7 @@ final class PollRouter {
     private final Supplier<AsyncTcpConnection> coordinator;
     private final Function<ConnectionInfo, AsyncTcpConnection> connectData;
     private final Duration pollTimeout;
-    private final Map<TargetKey, Route> routes = new LinkedHashMap<>(16, 0.75f, true);
+    private final PartitionRoutes routes = new PartitionRoutes();
     private Supplier<ConnectionInfo> coordinatorEndpoint;
     private ConnectionInfo configuredEndpoint;
     private int activeDials;
@@ -169,6 +169,10 @@ final class PollRouter {
                 PartitionContext.EMPTY,
                 0,
                 false,
+                -1,
+                BigInteger.ZERO,
+                0,
+                0,
                 0,
                 false,
                 null);
@@ -501,7 +505,7 @@ final class PollRouter {
             TargetKey key = TargetKey.of(target(topic, partition));
             Route previous = routes.get(key);
             if (previous != null) {
-                routes.put(key, previous.markedStale(previous.view, previous.endpoint));
+                routes.markStale(key, previous, false, previous.endpoint);
             }
         }
     }
@@ -551,7 +555,7 @@ final class PollRouter {
             prefix.writeBytes(topicBytes);
             TargetKey key = TargetKey.of(ByteBufUtil.getBytes(prefix));
             partitionCounts.remove(key);
-            routes.keySet().removeIf(route -> route.startsWith(key));
+            routes.invalidateTopic(key);
         } finally {
             topicBytes.release();
             prefix.release();
@@ -1133,22 +1137,18 @@ final class PollRouter {
         boolean lostLink = connectionFailed(error);
         if (server != null && server.getRawErrorCode() == IggyErrorCode.HISTORY_UNAVAILABLE.getCode()) {
             TargetKey topic = poll.key.topic();
-            routes.keySet().removeIf(route -> route.startsWith(topic));
+            routes.invalidateTopic(topic);
             partitionCounts.remove(topic);
         } else if (isNotAccepted(error) || notPrimary || lostLink) {
             Route previous = routes.get(poll.key);
             if (previous != null) {
-                routes.put(
-                        poll.key,
-                        previous.markedStale(
-                                notPrimary && poll.dataSent
-                                        ? Math.max(previous.view, Math.min(0xffff_ffffL, poll.route.view + 1))
-                                        : previous.view,
-                                poll.backupMiss
-                                        ? metadataPrimary
-                                        : notPrimary && poll.dataSent
-                                                ? previous.endpoint
-                                                : lostLink ? nextReplica(previous.endpoint) : previous.hint));
+                Route refused = poll.dataSent && poll.route != null ? poll.route : previous;
+                ConnectionInfo hint = poll.backupMiss
+                        ? metadataPrimary
+                        : notPrimary && poll.dataSent
+                                ? refused.endpoint
+                                : lostLink ? nextReplica(refused.endpoint) : previous.hint;
+                routes.markStale(poll.key, refused, notPrimary && poll.dataSent, hint);
             }
         }
     }
@@ -1207,6 +1207,7 @@ final class PollRouter {
                 return CompletableFuture.completedFuture(cached);
             }
         }
+        long generation = parent.sessionOwner().generation();
         CompletableFuture<Void> roster = rosterSize == 0
                 ? refreshRoster(parent, poll.deadline).exceptionallyCompose(error -> {
                     poll.terminalRoutingRefusal = true;
@@ -1214,29 +1215,39 @@ final class PollRouter {
                 })
                 : CompletableFuture.completedFuture(null);
         return roster.thenCompose(ignored -> lookupConnection(poll, cached))
-                .thenCompose(source -> confirmNamespaceMiss(
-                        source,
-                        poll,
-                        source.sendRouted(
-                                CommandCode.Messages.GET_PARTITION_ROUTE.getValue(),
-                                Unpooled.wrappedBuffer(poll.routingBody),
-                                0,
-                                poll.deadline,
-                                new AsyncTcpConnection.TransientFailoverState())))
-                .thenCompose(response -> {
-                    PartitionRoute decoded;
-                    try {
-                        decoded = PartitionRoute.decode(response);
-                    } finally {
-                        response.release();
-                    }
+                .thenCompose(source -> lookupRoute(source, poll))
+                .thenCompose(decoded -> {
                     CompletableFuture<Void> known;
                     synchronized (this) {
                         known = replicas.containsKey(decoded.primaryReplica()) || connectData == null
                                 ? CompletableFuture.completedFuture(null)
                                 : refreshRoster(parent, poll.deadline);
                     }
-                    return known.thenApply(ignored -> cacheRoute(parent, poll, decoded));
+                    return known.thenApply(ignored -> cacheRoute(parent, poll, decoded, generation));
+                });
+    }
+
+    private CompletableFuture<PartitionRoute> lookupRoute(AsyncTcpConnection source, Poll poll) {
+        poll.lookupSource = source;
+        poll.lookupFence = routes.lookupFence();
+        boolean byEpoch = (source.protocolVersion() & VsrRequestEncoder.ROUTES_BY_EPOCH) != 0;
+        var command =
+                byEpoch ? CommandCode.Messages.GET_PARTITION_EPOCH_ROUTE : CommandCode.Messages.GET_PARTITION_ROUTE;
+        return confirmNamespaceMiss(
+                        source,
+                        poll,
+                        source.sendRouted(
+                                command.getValue(),
+                                Unpooled.wrappedBuffer(poll.routingBody),
+                                0,
+                                poll.deadline,
+                                new AsyncTcpConnection.TransientFailoverState()))
+                .thenApply(response -> {
+                    try {
+                        return PartitionRoute.decode(response, byEpoch);
+                    } finally {
+                        response.release();
+                    }
                 });
     }
 
@@ -1391,7 +1402,8 @@ final class PollRouter {
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
-    private synchronized Route cacheRoute(AsyncTcpConnection parent, Poll poll, PartitionRoute decoded) {
+    private synchronized Route cacheRoute(
+            AsyncTcpConnection parent, Poll poll, PartitionRoute decoded, long generation) {
         ConnectionInfo endpoint = replicas.get(decoded.primaryReplica());
         if (decoded.partitionsCount() == 0) {
             throw new IggyMalformedResponseException("Partition route contains no partitions");
@@ -1400,7 +1412,10 @@ final class PollRouter {
             poll.terminalRoutingRefusal = true;
             throw notAccepted();
         }
-        long generation = parent.sessionOwner().generation();
+        if (generation != parent.sessionOwner().generation()
+                || Long.compareUnsigned(decoded.metadataOp().longValue(), parent.metadataWatermark()) < 0) {
+            throw notAccepted();
+        }
         long[] identity = parent.sessionIdentity();
         Attachment attachment = new Attachment(
                 identity[0], identity[1], identity[2], decoded.metadataOp().longValue());
@@ -1414,28 +1429,22 @@ final class PollRouter {
                 decoded.context(),
                 decoded.partitionsCount(),
                 rosterSize <= 1 || connectData == null,
+                decoded.primaryReplica(),
+                decoded.configurationEpoch(),
                 decoded.view(),
+                decoded.view(),
+                0,
                 false,
                 null);
-        Route previous = routes.get(poll.key);
-        if (previous != null
-                && previous.context.incarnation().equals(decoded.incarnation())
-                && (decoded.view() < previous.view
-                        || decoded.metadataOp().compareTo(previous.context.metadataOp()) < 0)) {
-            throw notAccepted();
-        }
-        if (routes.size() >= MAX_ROUTES && !routes.containsKey(poll.key)) {
-            var oldest = routes.keySet().iterator();
-            TargetKey evicted = oldest.next();
-            oldest.remove();
-            partitionCounts.remove(evicted.topic());
-        }
         if (parent.sessionOwner() != coordinator.get().sessionOwner()
                 || parent.sessionOwner().generation() != generation) {
             throw notAccepted();
         }
         poll.lookupVisited.clear();
-        routes.put(poll.key, route);
+        Slot slot = connections.get(endpoint);
+        boolean direct = (slot != null && slot.connection == poll.lookupSource)
+                || (rosterSize == 1 && endpoint != null && poll.lookupSource == coordinator.get());
+        routes.put(poll.key, route, partitionCounts, poll.lookupFence, direct);
         partitionCounts.put(poll.key.topic(), decoded.partitionsCount());
         return route;
     }
@@ -1727,6 +1736,8 @@ final class PollRouter {
         private long lifecycleRetryMillis = RETRY_INTERVAL_MILLIS;
         private IggyServerException lifecycleRefusal;
         private Route route;
+        private long lookupFence;
+        private AsyncTcpConnection lookupSource;
         private final Set<ConnectionInfo> lookupVisited = new HashSet<>();
         private AsyncTcpConnection.TransientFailoverState state;
 
@@ -1915,7 +1926,7 @@ final class PollRouter {
         }
     }
 
-    private record Route(
+    record Route(
             ConnectionInfo endpoint,
             Attachment attachment,
             AsyncTcpConnection parent,
@@ -1924,14 +1935,23 @@ final class PollRouter {
             PartitionContext context,
             long partitionsCount,
             boolean local,
+            int primaryReplica,
+            BigInteger epoch,
             long view,
+            long minimumView,
+            long refusedAt,
             boolean stale,
             ConnectionInfo hint) {
+        int comparePosition(Route other) {
+            int order = epoch.compareTo(other.epoch);
+            return order != 0 ? order : Long.compare(view, other.view);
+        }
+
         /**
          * This route, to be looked up again before its next use. The lookup asks {@code lookupHint} first, and an answer
          * of the same incarnation with a view below {@code floorView} does not replace the route.
          */
-        Route markedStale(long floorView, ConnectionInfo lookupHint) {
+        Route markedStale(long floorView, long refusal, ConnectionInfo lookupHint) {
             return new Route(
                     endpoint,
                     attachment,
@@ -1941,7 +1961,11 @@ final class PollRouter {
                     context,
                     partitionsCount,
                     local,
+                    primaryReplica,
+                    epoch,
+                    view,
                     floorView,
+                    refusal,
                     true,
                     lookupHint);
         }

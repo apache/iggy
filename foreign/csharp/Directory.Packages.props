@@ -24,7 +24,7 @@ under the License.
     </PropertyGroup>
     <ItemGroup>
         <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.0" />
-        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
+        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
         <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
         <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.12.0" />
         <PackageVersion Include="Microsoft.Testing.Extensions.Retry" Version="2.5.3" />
@@ -33,6 +33,7 @@ under the License.
         <PackageVersion Include="Reqnroll.xunit.v3" Version="3.3.4" />
         <PackageVersion Include="Shouldly" Version="4.3.0" />
         <PackageVersion Include="System.IO.Hashing" Version="10.0.0" />
+        <PackageVersion Include="System.Text.Json" Version="10.0.16" />
         <PackageVersion Include="Testcontainers" Version="4.17.0" />
         <PackageVersion Include="TUnit" Version="1.90.2" />
         <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1">

@@ -186,6 +186,104 @@ void IggyBlockingClient::Shutdown() {
     RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->shutdown(error_info); });
 }
 
+std::string GenerateClusterRequestId() {
+    return RethrowAsIggyException([] { return std::string(ffi::generate_cluster_request_id()); });
+}
+
+std::string GenerateJoinGrantSecret() {
+    return RethrowAsIggyException([] { return std::string(ffi::generate_join_grant_secret()); });
+}
+
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, std::string_view secret) {
+    return RethrowAsIggyException([&] {
+        return std::string(ffi::derive_join_grant_verifier(rust::Str(cluster_id.data(), cluster_id.size()),
+                                                           rust::Str(secret.data(), secret.size())));
+    });
+}
+
+ClusterIdentity IggyBlockingClient::GetClusterIdentity() {
+    return RethrowAsIggyException(
+        [&](ffi::ErrorInfo &info) { return ClusterIdentity::FromFfi(Handle()->get_cluster_identity(info)); });
+}
+
+ClusterMetadata IggyBlockingClient::GetClusterMetadata() {
+    return RethrowAsIggyException(
+        [&](ffi::ErrorInfo &info) { return ClusterMetadata::FromFfi(Handle()->get_cluster_metadata(info)); });
+}
+
+ClusterMembers IggyBlockingClient::GetClusterMembersPage(const PageQuery &query) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMembers::FromFfi(Handle()->get_cluster_members_page(query.ToFfi(), info));
+    });
+}
+
+ClusterOperation IggyBlockingClient::GetClusterOperation(const ClusterOperationSelector &selector,
+                                                         const PageQuery &query) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterOperation::FromFfi(Handle()->get_cluster_operation(selector.ToFfi(), query.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::AdmitClusterNode(const iggy::AdmitClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->admit_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::CancelClusterAdmission(const iggy::CancelClusterAdmission &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->cancel_cluster_admission(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::MoveClusterPartition(const iggy::MoveClusterPartition &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->move_cluster_partition(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::EvacuateClusterNode(const iggy::EvacuateClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->evacuate_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::RedistributeClusterNodes(const iggy::RedistributeClusterNodes &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->redistribute_cluster_nodes(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::ReplaceClusterNode(const iggy::ReplaceClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->replace_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::MaintainClusterNode(const iggy::MaintainClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->maintain_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::PromoteMetadataVoters(const iggy::PromoteMetadataVoters &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->promote_metadata_voters(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::RemoveMetadataVoter(const iggy::RemoveMetadataVoter &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->remove_metadata_voter(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::ActivateRelease(const iggy::ActivateRelease &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->activate_release(request.ToFfi(), info));
+    });
+}
+
 ConnectionInfo IggyBlockingClient::GetConnectionInfo() {
     return RethrowAsIggyException([this] { return ConnectionInfo::FromFfi(Handle()->get_connection_info()); });
 }

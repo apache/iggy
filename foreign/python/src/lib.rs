@@ -17,6 +17,7 @@
 
 pub mod client;
 mod client_info;
+mod cluster;
 mod config;
 mod consumer;
 mod durability;
@@ -45,6 +46,18 @@ use client::{
     ConnectionInfo, IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError,
 };
 use client_info::{ClientInfo, ClientInfoDetails, ConsumerGroupInfo};
+use cluster::{
+    ClusterActivationBlocker, ClusterActivationBlockerReason, ClusterActivationStatus,
+    ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase, ClusterGroupMovement,
+    ClusterGroupProgress, ClusterIdentity, ClusterMember, ClusterMemberIntent, ClusterMembers,
+    ClusterMetadata, ClusterMetadataTransition, ClusterMutation, ClusterNode, ClusterNodeEndpoint,
+    ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
+    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
+    ClusterReachability, ClusterStoreBlocker, JoinGrantSecret, MemberObservation,
+    PartitionStoreBlocker, TransportEndpoints, derive_join_grant_verifier,
+    generate_cluster_request_id,
+};
 use config::{
     AutoLogin, HttpConfig, PendingOperationsConfig, QuicConfig, QuicReconnectionConfig, TcpConfig,
     TcpReconnectionConfig, WebSocketConfig, WebSocketFramingConfig, WebSocketReconnectionConfig,
@@ -222,5 +235,43 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ClientInfo>()?;
     m.add_class::<ClientInfoDetails>()?;
     m.add_class::<ConsumerGroupInfo>()?;
+    m.add_class::<TransportEndpoints>()?;
+    m.add_class::<ClusterNodeRole>()?;
+    m.add_class::<ClusterNodeStatus>()?;
+    m.add_class::<ClusterNode>()?;
+    m.add_class::<ClusterMetadata>()?;
+    m.add_class::<ClusterIdentity>()?;
+    m.add_class::<ClusterObserverRole>()?;
+    m.add_class::<ClusterMemberIntent>()?;
+    m.add_class::<ClusterCommittedRole>()?;
+    m.add_class::<ClusterReachability>()?;
+    m.add_class::<ClusterObservation>()?;
+    m.add_class::<ClusterNodeEndpoint>()?;
+    m.add_class::<MemberObservation>()?;
+    m.add_class::<ClusterMember>()?;
+    m.add_class::<ClusterMembers>()?;
+    m.add_class::<ClusterOperationSelector>()?;
+    m.add_class::<ClusterOperationKind>()?;
+    m.add_class::<ClusterOperationState>()?;
+    m.add_class::<ClusterPlacementPhase>()?;
+    m.add_class::<ClusterGroupMovePhase>()?;
+    m.add_class::<ClusterOperationChoice>()?;
+    m.add_class::<ClusterOperationBlocker>()?;
+    m.add_class::<ClusterActivationBlockerReason>()?;
+    m.add_class::<ClusterActivationBlocker>()?;
+    m.add_class::<ClusterActivationStatus>()?;
+    m.add_class::<ClusterGroupActivation>()?;
+    m.add_class::<PartitionStoreBlocker>()?;
+    m.add_class::<ClusterStoreBlocker>()?;
+    m.add_class::<ClusterGroupMovement>()?;
+    m.add_class::<ClusterGroupProgress>()?;
+    m.add_class::<ClusterNodeStop>()?;
+    m.add_class::<ClusterPlacementStatus>()?;
+    m.add_class::<ClusterMetadataTransition>()?;
+    m.add_class::<ClusterOperation>()?;
+    m.add_class::<ClusterMutation>()?;
+    m.add_class::<JoinGrantSecret>()?;
+    m.add_function(wrap_pyfunction!(derive_join_grant_verifier, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_cluster_request_id, m)?)?;
     Ok(())
 }

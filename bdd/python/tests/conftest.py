@@ -75,6 +75,7 @@ def pytest_configure(config: pytest.Config) -> None:
     not the rootdir config, so markers declared there would never load.
     """
     for marker in (
+        "cluster-scaling: shared cluster scaling scenarios",
         "basic-messaging: shared basic messaging scenarios",
         "raw-command: shared raw command scenarios",
         "session-contract: shared session contract scenarios",
@@ -108,6 +109,11 @@ def required_env(name: str) -> str:
 def root_credentials() -> tuple[str, str]:
     """Root username and password the server was started with."""
     return required_env("IGGY_ROOT_USERNAME"), required_env("IGGY_ROOT_PASSWORD")
+
+
+@pytest.fixture(scope="session")
+def leader_address() -> str:
+    return required_env("IGGY_TCP_ADDRESS_LEADER")
 
 
 @pytest.fixture(scope="session")

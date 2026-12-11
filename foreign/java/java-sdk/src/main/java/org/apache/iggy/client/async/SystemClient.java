@@ -20,13 +20,19 @@
 package org.apache.iggy.client.async;
 
 import org.apache.iggy.cluster.ClusterIdentity;
+import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.system.Stats;
 
 import java.util.List;
@@ -126,4 +132,28 @@ public interface SystemClient {
      * @return A CompletableFuture that completes when ping succeeds
      */
     CompletableFuture<String> ping();
+
+    CompletableFuture<ClusterMembers> getClusterMembersPage(PageQuery query);
+
+    CompletableFuture<ClusterOperation> getClusterOperation(ClusterOperationSelector selector, PageQuery query);
+
+    CompletableFuture<ClusterMutation> admitClusterNode(ClusterRequest.AdmitClusterNode request);
+
+    CompletableFuture<ClusterMutation> cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request);
+
+    CompletableFuture<ClusterMutation> moveClusterPartition(ClusterRequest.MoveClusterPartition request);
+
+    CompletableFuture<ClusterMutation> evacuateClusterNode(ClusterRequest.EvacuateClusterNode request);
+
+    CompletableFuture<ClusterMutation> redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request);
+
+    CompletableFuture<ClusterMutation> replaceClusterNode(ClusterRequest.ReplaceClusterNode request);
+
+    CompletableFuture<ClusterMutation> maintainClusterNode(ClusterRequest.MaintainClusterNode request);
+
+    CompletableFuture<ClusterMutation> promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request);
+
+    CompletableFuture<ClusterMutation> removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request);
+
+    CompletableFuture<ClusterMutation> activateRelease(ClusterRequest.ActivateRelease request);
 }

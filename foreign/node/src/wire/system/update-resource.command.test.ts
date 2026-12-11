@@ -46,7 +46,7 @@ import { VsrSession } from '../vsr/index.js';
 import {
   Operation, isInternal, isKnownOperation, operationForCode, requestOperation
 } from '../vsr/operation.js';
-import { IGGY_PROTOCOL_VERSION } from '../vsr/register.js';
+import { IGGY_PROTOCOL_VERSION, PLACEMENT_STATUS_PROTOCOL } from '../vsr/register.js';
 import { validateReplyForRequest } from '../vsr/reply.js';
 import { DESCRIBE_OPTIONS, OptionsScope, type OptionSpec } from './describe-options.command.js';
 import { UPDATE_RESOURCE } from './update-resource.command.js';
@@ -675,7 +675,8 @@ describe('given shared vectors when encoding should match server contract', () =
   });
 
   it('mirrors command codes, operations, scopes and the protocol version', () => {
-    assert.equal(IGGY_PROTOCOL_VERSION, constants.protocol_version.packed);
+    assert.equal(PLACEMENT_STATUS_PROTOCOL, constants.protocol_version.packed);
+    assert.ok(IGGY_PROTOCOL_VERSION >= constants.protocol_version.packed);
     assert.equal(translateErrorCode(constants.error_codes.cannot_modify_root_user), 'Cannot modify root user');
     assert.deepEqual(
       { topic: OptionsScope.Topic, stream: OptionsScope.Stream, user: OptionsScope.User },

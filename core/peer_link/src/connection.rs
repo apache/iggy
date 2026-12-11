@@ -26,13 +26,13 @@ use compio::runtime::JoinHandle;
 use futures::channel::oneshot;
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, PING_CODE};
 use iggy_binary_protocol::consensus::{Command, HEADER_SIZE};
-use iggy_binary_protocol::requests::system::bind_session::BindSessionRequest;
+use iggy_binary_protocol::requests::system::bind_session::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::responses::messages::fetch_messages::{
     FETCH_SECTION_HEADER_SIZE, FETCH_SECTIONS_COUNT_SIZE, FetchMessagesResponse,
     FetchMessagesSectionHeader,
 };
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
-use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION;
+use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION_MIN;
 use iggy_binary_protocol::{
     ClientVersionInfo, PartitionContext, RequestHeader, STATUS_OK, WireDecode, WireName,
 };
@@ -125,7 +125,10 @@ impl Connection {
             LinkError::Unreachable
         })?;
         let bound = loop {
-            let identity = session.borrow().identity();
+            let (fence, identity) = {
+                let session = session.borrow();
+                (session.fence(), session.identity())
+            };
             let Some(identity) = identity else {
                 break register(&mut read, &mut write, settings, &session).await?;
             };
@@ -138,11 +141,11 @@ impl Connection {
                 // a new one on this connection.
                 Err(
                     LinkError::Permission(IggyError::Unauthenticated) | LinkError::NotCommitted,
-                ) => session.borrow_mut().reset(identity.session)?,
+                ) => session.borrow_mut().reset(fence, identity.session)?,
                 Err(LinkError::Transient(IggyError::TransientNotAccepted))
                     if session.borrow_mut().note_bind_behind() =>
                 {
-                    session.borrow_mut().reset(identity.session)?;
+                    session.borrow_mut().reset(fence, identity.session)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -181,6 +184,11 @@ impl Connection {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.shared.closed.borrow().is_some()
+    }
+
+    pub(crate) fn close(&self) {
+        self.shared.close(&LinkError::ConnectionLost);
+        self.outbound.close();
     }
 
     /// The session this connection is bound to.
@@ -360,7 +368,10 @@ async fn read_reply(read: &mut ReadHalf, shared: &Shared) -> Result<(), LinkErro
     if head.command == Command::Eviction {
         let error = eviction_error(buffer.as_slice());
         warn!(address = %shared.address, %error, "the peer ended the session");
-        shared.session.borrow_mut().reset(shared.bound.session)?;
+        shared
+            .session
+            .borrow_mut()
+            .reset(shared.bound.fence, shared.bound.session)?;
         return Err(error.into());
     }
     if let Some(commit) = head.metadata_commit() {
@@ -494,16 +505,23 @@ async fn register(
     settings: &PeerLinkSettings,
     session: &RefCell<Session>,
 ) -> Result<Bound, LinkError> {
-    let (client_id, bind_secret, identifier) = {
+    let (fence, declared, client_id, bind_secret, identifier, metadata_watermark) = {
         let session = session.borrow();
         (
+            session.fence(),
+            session.protocol(),
             session.client_id(),
             session.bind_secret(),
             session.register_identifier(),
+            session.metadata_watermark(),
         )
     };
-    let (code, payload) = sign_in_request(&settings.credentials, version_info()?, bind_secret)
-        .map_err(SettingsError::Credentials)?;
+    let (code, payload) = sign_in_request(
+        &settings.credentials,
+        version_info(declared)?,
+        bind_secret.clone(),
+    )
+    .map_err(SettingsError::Credentials)?;
     let mut frame = payload_frame(&payload);
     let mut header = RequestHeader::for_request(code, client_id, REGISTER_REQUEST_ID, 0, &payload)
         .map_err(LinkError::InvalidRequest)?;
@@ -519,12 +537,28 @@ async fn register(
                 if registered.session == 0 {
                     return Err(LinkError::malformed("the peer registered session zero"));
                 }
-                let bound = Bound {
-                    session: registered.session,
-                    user_id: registered.user_id,
-                };
-                session.borrow_mut().bind(bound);
-                return Ok(bound);
+                let negotiated = Session::server_protocol(registered.server_protocol_version);
+                if negotiated != declared {
+                    let identity = SessionIdentity {
+                        client_id,
+                        session: registered.session,
+                        metadata_watermark,
+                    };
+                    let request_id = session.borrow_mut().next_request_id();
+                    let _: LoginRegisterResponse = send_bind(
+                        read,
+                        write,
+                        identity,
+                        bind_secret.clone(),
+                        negotiated,
+                        request_id,
+                    )
+                    .await?;
+                }
+                return session
+                    .borrow_mut()
+                    .bind_at(fence, registered.session, registered.user_id, negotiated)
+                    .ok_or(LinkError::SessionChanged);
             }
             // Not committed, so the same registration goes again and still
             // registers one session.
@@ -544,17 +578,65 @@ async fn bind(
     write: &mut WriteHalf,
     session: &RefCell<Session>,
 ) -> Result<Bound, LinkError> {
-    let (identity, bound, request, request_id) = {
+    let (fence, declared, identity, bound, bind_secret, request_id) = {
         let mut session = session.borrow_mut();
         let (Some(identity), Some(bound)) = (session.identity(), session.bound()) else {
             return Err(LinkError::Permission(IggyError::Unauthenticated));
         };
-        let request = BindSessionRequest {
-            version_info: version_info()?,
+        (
+            session.fence(),
+            session.protocol(),
             identity,
-            bind_secret: session.bind_secret(),
-        };
-        (identity, bound, request, session.next_request_id())
+            bound,
+            session.bind_secret(),
+            session.next_request_id(),
+        )
+    };
+    let reply = match send_bind(
+        read,
+        write,
+        identity,
+        bind_secret.clone(),
+        declared,
+        request_id,
+    )
+    .await
+    {
+        Err(LinkError::Rejected(IggyError::IncompatibleProtocolVersion(..)))
+            if declared != IGGY_PROTOCOL_VERSION_MIN =>
+        {
+            session
+                .borrow_mut()
+                .record_protocol_at(fence, IGGY_PROTOCOL_VERSION_MIN);
+            return Err(LinkError::ConnectionLost);
+        }
+        result => result?,
+    };
+    let negotiated = Session::server_protocol(reply.server_protocol_version);
+    if negotiated != declared {
+        let request_id = session.borrow_mut().next_request_id();
+        let _: LoginRegisterResponse =
+            send_bind(read, write, identity, bind_secret, negotiated, request_id).await?;
+        session.borrow_mut().record_protocol_at(fence, negotiated);
+    }
+    Ok(Bound {
+        protocol: negotiated,
+        ..bound
+    })
+}
+
+async fn send_bind(
+    read: &mut ReadHalf,
+    write: &mut WriteHalf,
+    identity: SessionIdentity,
+    bind_secret: iggy_binary_protocol::requests::users::login_register::BindSecret,
+    protocol_version: u32,
+    request_id: u64,
+) -> Result<LoginRegisterResponse, LinkError> {
+    let request = BindSessionRequest {
+        version_info: version_info(protocol_version)?,
+        identity,
+        bind_secret,
     };
     let mut frame = request_frame(&request);
     let header = RequestHeader::for_request(
@@ -567,8 +649,7 @@ async fn bind(
     .map_err(LinkError::InvalidRequest)?;
     stamp_header(&mut frame, &header);
     let payload = exchange(read, write, Vec::from(frame), request_id).await?;
-    decode_session_binding(&identity, &payload)?;
-    Ok(bound)
+    Ok(decode_session_binding(&identity, &payload)?)
 }
 
 /// One request and its reply on a connection that no task reads yet.
@@ -602,9 +683,9 @@ async fn exchange(
     }
 }
 
-fn version_info() -> Result<ClientVersionInfo, LinkError> {
+fn version_info(protocol_version: u32) -> Result<ClientVersionInfo, LinkError> {
     Ok(ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version,
         sdk_name: WireName::new(CLIENT_NAME)?,
         sdk_version: WireName::new(env!("CARGO_PKG_VERSION"))?,
     })

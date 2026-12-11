@@ -1431,7 +1431,10 @@ impl OperationDriver {
         deadline: Instant,
     ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let body = GetPartitionRouteRequest::try_from(key)?.to_bytes();
-        let hinted = self.routes().ask_first(key);
+        let (hinted, refusal) = {
+            let routes = self.routes();
+            (routes.ask_first(key), routes.refusal(key))
+        };
         let metadata_primary = self.links.metadata_primary();
         let first = hinted.or(metadata_primary);
         let mut replicas = self.links.ready_replicas();
@@ -1470,7 +1473,17 @@ impl OperationDriver {
             match answer {
                 Ok(answer) if answer.incarnation == 0 => {}
                 Ok(answer) => {
-                    let merged = self.routes().merge(key, answer, fence);
+                    let confirmation = refusal.filter(|_| {
+                        !legacy
+                            && replica == answer.primary_replica
+                            && self.session.fence() == fence
+                            && answer.metadata_op >= self.session.metadata_watermark()
+                            && self
+                                .links
+                                .link(Target::Replica(replica))
+                                .is_ok_and(|current| Arc::ptr_eq(&current, &link))
+                    });
+                    let merged = self.routes().merge_lookup(key, answer, fence, confirmation);
                     if let Some(route) = merged {
                         return Ok(route);
                     }

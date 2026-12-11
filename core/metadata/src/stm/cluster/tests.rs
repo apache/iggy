@@ -1901,6 +1901,258 @@ fn given_a_cut_view_when_picking_the_target_view_should_take_the_first_view_the_
     assert_eq!(target_view_after(u32::MAX - 1, &[0, 1, 3], 3), None);
 }
 
+#[test]
+fn given_a_maintained_or_evacuating_node_when_moving_partition_onto_it_should_refuse() {
+    let mut inner = movable();
+    let maintain = resolved_request(
+        20,
+        inner.cluster.revision,
+        WireClusterAction::MaintainNode { node: 3 },
+    );
+    reply(&apply_at(&mut inner, &maintain, client(20)));
+    let before = inner.cluster.clone();
+    // Adding maintained node 3 to target must be refused.
+    assert_refused(
+        &move_partition(&mut inner, 21, 0, &[0, 1, 3], 0),
+        ManageClusterResult::OperationActive,
+    );
+    assert_eq!(inner.cluster, before);
+    // Designating a maintained existing member as primary must be refused.
+    let maintain_member = resolved_request(
+        22,
+        inner.cluster.revision,
+        WireClusterAction::MaintainNode { node: 2 },
+    );
+    reply(&apply_at(&mut inner, &maintain_member, client(22)));
+    assert_refused(
+        &move_partition(&mut inner, 23, 0, &[2, 1, 0], 2),
+        ManageClusterResult::OperationActive,
+    );
+    // Moving OFF maintained node 2 onto eligible node 3 after cancelling 3's maintenance succeeds.
+    let cancel_req = cancel(24, inner.cluster.revision, 20);
+    reply(&apply_at(&mut inner, &cancel_req, client(24)));
+    reply(&move_partition(&mut inner, 25, 0, &[0, 1, 3], 3));
+    // Evacuating node 1 also blocks new moves targeting it.
+    let evacuate = resolved_request(
+        26,
+        inner.cluster.revision,
+        WireClusterAction::EvacuateNode { node: 1 },
+    );
+    reply(&apply_at(&mut inner, &evacuate, client(26)));
+    assert_refused(
+        &move_partition(&mut inner, 27, 1, &[0, 1, 3], 1),
+        ManageClusterResult::OperationActive,
+    );
+}
+
+#[test]
+fn given_reordered_voters_when_confirming_should_keep_target_order_and_release_no_source() {
+    let mut inner = movable();
+    let target = [2, 0, 1];
+    let request = movement(20, inner.cluster.revision, 0, &target, 2);
+    reply(&apply_at(&mut inner, &request, client(20)));
+    let changed = movement(20, inner.cluster.revision, 0, &[0, 2, 1], 2);
+    assert_refused(
+        &apply_at(&mut inner, &changed, client(21)),
+        ManageClusterResult::RequestMismatch,
+    );
+    assert_eq!(report(&mut inner, cut(90, 5), 22).code, 0);
+    assert_eq!(report(&mut inner, confirm(91, 0b101), 23).code, 0);
+    let installed = partition(&inner, 0).configuration(3).unwrap();
+    assert_eq!(installed.members().nodes(), &target);
+    assert_eq!(installed.incarnations(), disks(&[0x12, 0x10, 0x11]));
+    assert_eq!(partition(&inner, 0).view_floor(), 6);
+    let moved = &inner.cluster.moves[&20];
+    assert_eq!(moved.phase, MovePhase::Completed);
+    assert_eq!(moved.source_only_nodes(), 0);
+    assert_eq!(moved.released_nodes, 0);
+    inner.cluster.validate().unwrap();
+}
+
+#[test]
+fn given_disjoint_voters_when_confirming_a_move_should_publish_in_order_and_hold_sources_until_every_target_acks()
+ {
+    let promoted: Vec<_> = (3..=6).chain(25..=31).collect();
+    let mut base = with_bound_slots(promoted.iter().copied().skip(1));
+    let disk = |node: u8| 0x10 + u128::from(node);
+    let staged: Vec<_> = promoted.iter().map(|&node| (node, disk(node))).collect();
+    reply(&promote(&mut base, 100, &promoted, 0));
+    publish(&mut base, 100, &staged, 0);
+    for (factor, writes, elections, witnesses) in [
+        (1_u8, 1, 1, 1),
+        (2, 2, 2, 2),
+        (3, 2, 2, 2),
+        (4, 2, 3, 3),
+        (5, 3, 3, 3),
+        (7, 3, 5, 4),
+    ] {
+        assert_eq!(consensus::quorum_replication(factor), writes);
+        assert_eq!(consensus::quorum_view_change(factor), elections);
+        let mut inner = base.clone();
+        let source: Vec<_> = (0..factor).collect();
+        let target: Vec<_> = (0..factor).map(|index| 31 - index).collect();
+        let partition_disks = |nodes: &[u8]| {
+            nodes
+                .iter()
+                .map(|&node| StorageIncarnation::from(disk(node)))
+                .collect::<Vec<_>>()
+        };
+        let current = partition_mut(&mut inner, 0);
+        current.members = Some(ReplicaSet::new(&source).unwrap());
+        current.configuration_epoch = 1;
+        current.incarnations = partition_disks(&source);
+        inner.placement_index = PlacementIndex::build(&inner.items);
+        reply(&move_partition(&mut inner, 110, 0, &target, 31));
+        let namespace = IggyNamespace::new(0, 0, 0).inner();
+        let boundary = ReportClusterTransitionRequest::CutCommitted {
+            operation_id: 110,
+            namespace,
+            partition_incarnation: PARTITION_INCARNATION,
+            source_epoch: 1,
+            cut_op: 90,
+            cut_checksum: 0x1234,
+            cut_view: 5,
+        };
+        assert_eq!(report(&mut inner, boundary, 111).code, 0);
+        let ack = |node| ReportClusterTransitionRequest::Confirmed {
+            operation_id: 110,
+            namespace,
+            partition_incarnation: PARTITION_INCARNATION,
+            target_epoch: 2,
+            confirm_op: 91,
+            acked_nodes: node_mask(&[node]),
+        };
+        let release = |node, incarnation| ReportClusterTransitionRequest::Released {
+            operation_id: 110,
+            node,
+            incarnation,
+        };
+        assert_refused(
+            &report(&mut inner, ack(0), 112),
+            ReportClusterTransitionResult::InvalidCommand,
+        );
+        for (index, &node) in target.iter().enumerate() {
+            let count = index + 1;
+            let op = 113 + 2 * u64::try_from(index).unwrap();
+            assert_eq!(report(&mut inner, ack(node), op).code, 0);
+            let status = group_movement(&inner.cluster.moves[&110]);
+            assert_eq!(status.witnesses_needed, factor);
+            assert_eq!(status.witnesses_present, node_mask(&target[..count]));
+            assert_eq!(status.missing_nodes, node_mask(&target[count..]));
+            let configuration = partition(&inner, 0).configuration(3).unwrap();
+            let installed = if count < witnesses { &source } else { &target };
+            assert_eq!(configuration.members().nodes(), installed);
+            assert_eq!(configuration.incarnations(), partition_disks(installed));
+            if count < target.len() {
+                let before = inner.cluster.clone();
+                assert_refused(
+                    &report(&mut inner, release(0, disk(0)), op + 1),
+                    ReportClusterTransitionResult::TransitionOutOfOrder,
+                );
+                assert_eq!(inner.cluster, before);
+            }
+        }
+        assert_refused(
+            &report(&mut inner, release(0, disk(31)), 130),
+            ReportClusterTransitionResult::TransitionMismatch,
+        );
+        for &node in &source {
+            assert_eq!(
+                report(&mut inner, release(node, disk(node)), 131 + u64::from(node)).code,
+                0
+            );
+            assert_eq!(
+                partition(&inner, 0).transition.is_none(),
+                node + 1 == factor
+            );
+        }
+        assert_eq!(inner.cluster.moves[&110].phase, MovePhase::Completed);
+        inner.cluster.validate().unwrap();
+    }
+}
+
+#[test]
+fn given_all_slots_bound_when_reusing_slot_31_should_fence_the_previous_disk_and_preserve_promotion_order()
+ {
+    let mut inner = with_bound_slots(4..=31);
+    let full = inner.cluster.clone();
+    let request = admission_from(100, full.revision, None, "10.1.0.32");
+    assert_refused(
+        &apply_at(&mut inner, &request, client(100)),
+        ManageClusterResult::NodeConflict,
+    );
+    assert_eq!(inner.cluster, full);
+    let release = resolved_request(
+        101,
+        full.revision,
+        WireClusterAction::EvacuateNode { node: 31 },
+    );
+    reply(&apply_at(&mut inner, &release, client(101)));
+    inner
+        .advance_placement(101, 101, WirePlacementStep::Settle, 102, START_US)
+        .unwrap();
+    let request = admission_from(103, inner.cluster.revision, None, "10.1.0.32");
+    assert_eq!(
+        reply(&apply_at(&mut inner, &request, client(103))).node_id,
+        31
+    );
+    for operation in [82, 103] {
+        assert_refused(
+            &inner
+                .cluster
+                .bind(&bind(operation, 0x2f), &server(104), at(START_US)),
+            BindClusterNodeResult::AdmissionRefused,
+        );
+    }
+    reply(
+        &inner
+            .cluster
+            .bind(&bind(103, 0x100), &server(105), at(START_US)),
+    );
+    reply(&promote(&mut inner, 106, &[31, 19, 3], 31));
+    publish(&mut inner, 106, &[(31, 0x100), (19, 0x23), (3, 0x13)], 0);
+    let installed = inner.cluster.metadata_configuration.as_ref().unwrap();
+    assert_eq!(installed.members, [0, 1, 2, 31, 19, 3]);
+    assert_eq!(
+        installed.incarnations,
+        disks(&[0x10, 0x11, 0x12, 0x100, 0x23, 0x13])
+    );
+    inner.cluster.validate().unwrap();
+}
+
+#[test]
+fn given_the_last_metadata_epoch_when_promoting_or_removing_should_refuse_without_changing_the_voters()
+ {
+    let mut inner = movable();
+    bound_learner(&mut inner, 20, 31, 0x2f, "10.1.0.31");
+    inner.cluster.metadata_configuration.as_mut().unwrap().epoch = u64::MAX - 1;
+    let before = inner.cluster.clone();
+    assert_refused(
+        &promote(&mut inner, 22, &[31], 0),
+        ManageClusterResult::ConfigurationEpochExhausted,
+    );
+    assert_eq!(inner.cluster, before);
+    assert_refused(
+        &remove_voter(&mut inner, 23, 3, 0),
+        ManageClusterResult::ConfigurationEpochExhausted,
+    );
+    assert_eq!(inner.cluster, before);
+}
+
+fn with_bound_slots(slots: impl Iterator<Item = u8>) -> StreamsInner {
+    let mut inner = learner_fixture();
+    for slot in slots {
+        bound_learner(
+            &mut inner,
+            20 + 2 * u64::from(slot),
+            slot,
+            0x10 + u128::from(slot),
+            &format!("10.1.0.{slot}"),
+        );
+    }
+    inner
+}
+
 pub fn resolved_request(
     request_id: u128,
     expected_revision: u64,

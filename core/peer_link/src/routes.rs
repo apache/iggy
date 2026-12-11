@@ -16,8 +16,10 @@
 // under the License.
 
 use iggy_binary_protocol::WireIdentifier;
-use iggy_binary_protocol::responses::messages::partition_route::PartitionRouteResponse;
-use std::collections::HashMap;
+use iggy_binary_protocol::responses::messages::partition_route::{
+    PartitionEpochRouteResponse, PartitionRouteResponse,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 /// Routes the cache keeps. A link that reads more partitions asks again for
@@ -47,6 +49,8 @@ impl Hash for PartitionKey {
 pub struct PartitionRoute {
     /// Changes when the partition is deleted and created again.
     pub incarnation: u64,
+    /// Configuration epoch of the partition's voter set.
+    pub configuration_epoch: u64,
     pub metadata_op: u64,
     pub view: u32,
     pub partitions_count: u32,
@@ -57,6 +61,20 @@ impl From<PartitionRouteResponse> for PartitionRoute {
     fn from(response: PartitionRouteResponse) -> Self {
         Self {
             incarnation: response.incarnation,
+            configuration_epoch: 0,
+            metadata_op: response.metadata_op,
+            view: response.view,
+            partitions_count: response.partitions_count,
+            primary_replica: response.primary_replica,
+        }
+    }
+}
+
+impl From<PartitionEpochRouteResponse> for PartitionRoute {
+    fn from(response: PartitionEpochRouteResponse) -> Self {
+        Self {
+            incarnation: response.incarnation,
+            configuration_epoch: response.configuration_epoch,
             metadata_op: response.metadata_op,
             view: response.view,
             partitions_count: response.partitions_count,
@@ -74,94 +92,153 @@ pub struct LookupHint {
     pub(crate) ask_last: Option<u8>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Entry {
-    route: Option<PartitionRoute>,
+    route: PartitionRoute,
+    fence: u64,
     stale: bool,
-    /// Answers from a view below this one name the primary that already
-    /// refused.
-    floor: u32,
+    /// Answers from an `(epoch, view)` below this one name a configuration or
+    /// view that a refusal or newer lookup already ruled out.
+    floor: (u64, u32),
+    refusal: Option<u64>,
     hint: LookupHint,
+    lookup: u64,
+}
+
+impl Entry {
+    const fn is_usable(&self, fence: u64, watermark: u64) -> bool {
+        !self.stale && self.fence == fence && self.route.metadata_op >= watermark
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct RouteCache {
     entries: HashMap<PartitionKey, Entry>,
+    by_lookup: BTreeMap<u64, PartitionKey>,
+    next_lookup: u64,
 }
 
 impl RouteCache {
-    /// The route to use without asking.
-    pub(crate) fn fresh(&self, key: &PartitionKey) -> Option<PartitionRoute> {
+    /// The route to use without asking, fenced by session and metadata watermark.
+    pub(crate) fn fresh(
+        &self,
+        key: &PartitionKey,
+        fence: u64,
+        watermark: u64,
+    ) -> Option<PartitionRoute> {
         self.entries
             .get(key)
-            .filter(|entry| !entry.stale)
-            .and_then(|entry| entry.route)
+            .filter(|entry| entry.is_usable(fence, watermark))
+            .map(|entry| entry.route)
     }
 
-    pub(crate) fn hint(&self, key: &PartitionKey) -> LookupHint {
-        self.entries.get(key).map_or_default(|entry| entry.hint)
+    pub(crate) fn hint(&self, key: &PartitionKey, fence: u64) -> LookupHint {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.fence == fence)
+            .map_or_default(|entry| entry.hint)
+    }
+
+    pub(crate) fn confirmation(
+        &self,
+        key: &PartitionKey,
+        fence: u64,
+        source: Option<u8>,
+    ) -> Option<u64> {
+        let entry = self.entries.get(key)?;
+        (entry.fence == fence && source == Some(entry.route.primary_replica))
+            .then_some(entry.refusal)
+            .flatten()
     }
 
     /// Takes the answer of a node. Returns the route to use, or `None` when
-    /// the answer is older than what a refusal already ruled out.
+    /// the answer is older than what a refusal or prior lookup already proved.
     pub(crate) fn merge(
         &mut self,
         key: &PartitionKey,
-        answer: PartitionRoute,
+        fence: u64,
+        mut answer: PartitionRoute,
+        confirmation: Option<u64>,
     ) -> Option<PartitionRoute> {
-        if !self.entries.contains_key(key) {
-            if self.entries.len() >= MAX_CACHED_ROUTES
-                && let Some(evicted) = self.entries.keys().next().cloned()
+        if let Some(existing) = self.entries.get(key)
+            && existing.fence == fence
+        {
+            let cached = existing.route;
+            if answer.incarnation == cached.incarnation {
+                let answer_order = (answer.configuration_epoch, answer.view);
+                let cached_order = (cached.configuration_epoch, cached.view);
+                if answer_order < cached_order
+                    || (answer_order == cached_order
+                        && answer.primary_replica != cached.primary_replica)
+                {
+                    return None;
+                }
+                if answer_order < existing.floor
+                    && !(answer.configuration_epoch != 0
+                        && answer_order == cached_order
+                        && confirmation.is_some()
+                        && confirmation == existing.refusal
+                        && answer.metadata_op >= cached.metadata_op)
+                {
+                    return None;
+                }
+                if answer.metadata_op < cached.metadata_op {
+                    answer.metadata_op = cached.metadata_op;
+                    answer.partitions_count = cached.partitions_count;
+                }
+            } else if answer.incarnation < cached.incarnation
+                || answer.metadata_op < cached.metadata_op
             {
-                self.entries.remove(&evicted);
+                return None;
             }
-            self.entries.insert(key.clone(), Entry::default());
         }
-        let entry = self.entries.get_mut(key)?;
-        let recreated = entry
-            .route
-            .is_some_and(|route| answer.incarnation > route.incarnation);
-        if !recreated && answer.view < entry.floor {
-            return None;
+
+        if !self.entries.contains_key(key) && self.entries.len() >= MAX_CACHED_ROUTES {
+            self.evict_oldest();
         }
-        if entry.route.is_some_and(|route| {
-            (answer.incarnation, answer.view) < (route.incarnation, route.view)
-        }) {
-            return None;
+        if let Some(old) = self.entries.get(key) {
+            self.by_lookup.remove(&old.lookup);
         }
-        *entry = Entry {
-            route: Some(answer),
-            stale: false,
-            floor: if recreated { 0 } else { entry.floor },
-            hint: LookupHint::default(),
-        };
+        let lookup = self.next_lookup;
+        self.next_lookup = self.next_lookup.saturating_add(1);
+        self.by_lookup.insert(lookup, key.clone());
+        self.entries.insert(
+            key.clone(),
+            Entry {
+                route: answer,
+                fence,
+                stale: false,
+                floor: (answer.configuration_epoch, answer.view),
+                refusal: None,
+                hint: LookupHint::default(),
+                lookup,
+            },
+        );
         Some(answer)
     }
 
     /// `replica` refused as not primary, so the primary moved in a later
-    /// view than the one the cache holds.
-    pub(crate) fn not_primary(&mut self, key: &PartitionKey, replica: u8) {
+    /// view or epoch than the one the cache holds.
+    pub(crate) fn not_primary(&mut self, key: &PartitionKey, fence: u64, replica: u8) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
-        if let Some(route) = entry.route
-            && route.primary_replica == replica
-        {
-            entry.floor = entry.floor.max(route.view.saturating_add(1));
+        if entry.fence != fence {
+            return;
         }
-        entry.stale = true;
-        entry.hint = LookupHint {
-            ask_first: Some(replica),
-            ask_last: None,
-        };
+        let incarnation = entry.route.incarnation;
+        self.mark_siblings_stale(fence, incarnation, key.partition_id, Some(replica));
     }
 
     /// `replica` did not answer. Another node may know a new primary, or the
     /// same one may come back.
-    pub(crate) fn failed(&mut self, key: &PartitionKey, replica: u8) {
+    pub(crate) fn failed(&mut self, key: &PartitionKey, fence: u64, replica: u8) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
+        if entry.fence != fence {
+            return;
+        }
         entry.stale = true;
         entry.hint = LookupHint {
             ask_first: None,
@@ -169,9 +246,57 @@ impl RouteCache {
         };
     }
 
-    /// The partition has another history than the cached one.
-    pub(crate) fn invalidate(&mut self, key: &PartitionKey) {
-        self.entries.remove(key);
+    /// The partition has another history or may have moved; force a fresh
+    /// lookup without discarding the `(epoch, view)` floor.
+    pub(crate) fn invalidate(&mut self, key: &PartitionKey, fence: u64) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.fence != fence {
+            return;
+        }
+        let incarnation = entry.route.incarnation;
+        entry.stale = true;
+        entry.hint = LookupHint::default();
+        self.mark_siblings_stale(fence, incarnation, key.partition_id, None);
+    }
+
+    fn mark_siblings_stale(
+        &mut self,
+        fence: u64,
+        incarnation: u64,
+        partition_id: u32,
+        ask_first: Option<u8>,
+    ) {
+        let refusal = self.next_lookup;
+        self.next_lookup = self.next_lookup.saturating_add(1);
+        for (other_key, other) in &mut self.entries {
+            if other.fence == fence
+                && other.route.incarnation == incarnation
+                && other_key.partition_id == partition_id
+            {
+                other.stale = true;
+                if let Some(replica) = ask_first {
+                    if other.route.primary_replica == replica {
+                        other.floor = (
+                            other.route.configuration_epoch,
+                            other.route.view.saturating_add(1),
+                        );
+                        other.refusal = Some(refusal);
+                    }
+                    other.hint = LookupHint {
+                        ask_first: Some(replica),
+                        ask_last: None,
+                    };
+                }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, oldest_key)) = self.by_lookup.pop_first() {
+            self.entries.remove(&oldest_key);
+        }
     }
 }
 
@@ -187,9 +312,23 @@ mod tests {
         }
     }
 
-    const fn route(incarnation: u64, view: u32, primary_replica: u8) -> PartitionRoute {
+    fn numeric_key(partition_id: u32) -> PartitionKey {
+        PartitionKey {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::numeric(2),
+            partition_id,
+        }
+    }
+
+    const fn route(
+        incarnation: u64,
+        configuration_epoch: u64,
+        view: u32,
+        primary_replica: u8,
+    ) -> PartitionRoute {
         PartitionRoute {
             incarnation,
+            configuration_epoch,
             metadata_op: 9,
             view,
             partitions_count: 3,
@@ -200,67 +339,174 @@ mod tests {
     #[test]
     fn given_a_merged_route_when_asked_should_be_fresh_for_its_partition_only() {
         let mut cache = RouteCache::default();
-        assert_eq!(cache.merge(&key(0), route(5, 2, 1)), Some(route(5, 2, 1)));
-        assert_eq!(cache.fresh(&key(0)), Some(route(5, 2, 1)));
-        assert_eq!(cache.fresh(&key(1)), None);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 0, 2, 1), None),
+            Some(route(5, 0, 2, 1))
+        );
+        assert_eq!(cache.fresh(&key(0), 1, 9), Some(route(5, 0, 2, 1)));
+        assert_eq!(cache.fresh(&key(0), 1, 10), None);
+        assert_eq!(cache.fresh(&key(0), 2, 0), None);
+        assert_eq!(cache.fresh(&key(1), 1, 0), None);
     }
 
     #[test]
     fn given_a_not_primary_refusal_when_the_old_view_answers_should_reject_it() {
         let mut cache = RouteCache::default();
-        cache.merge(&key(0), route(5, 2, 1));
-        cache.not_primary(&key(0), 1);
-        assert_eq!(cache.fresh(&key(0)), None);
-        assert_eq!(cache.hint(&key(0)).ask_first, Some(1));
-        assert_eq!(cache.merge(&key(0), route(5, 2, 1)), None);
-        assert_eq!(cache.merge(&key(0), route(5, 3, 2)), Some(route(5, 3, 2)));
-        assert_eq!(cache.fresh(&key(0)), Some(route(5, 3, 2)));
-        assert_eq!(cache.hint(&key(0)), LookupHint::default());
+        cache.merge(&key(0), 1, route(5, 0, 2, 1), None);
+        cache.not_primary(&key(0), 1, 1);
+        assert_eq!(cache.fresh(&key(0), 1, 0), None);
+        assert_eq!(cache.hint(&key(0), 1).ask_first, Some(1));
+        assert_eq!(cache.merge(&key(0), 1, route(5, 0, 2, 1), None), None);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 0, 3, 2), None),
+            Some(route(5, 0, 3, 2))
+        );
+        assert_eq!(cache.fresh(&key(0), 1, 0), Some(route(5, 0, 3, 2)));
+        assert_eq!(cache.hint(&key(0), 1), LookupHint::default());
+    }
+
+    #[test]
+    fn given_a_moved_primary_when_it_refuses_before_staging_finishes_should_require_fresh_confirmation()
+     {
+        let mut cache = RouteCache::default();
+        let key = key(0);
+        let moved = route(1, 1, 2, 3);
+        cache.merge(&key, 1, moved, None);
+        let before = cache.confirmation(&key, 1, Some(3));
+        cache.not_primary(&key, 1, 3);
+        assert_eq!(cache.merge(&key, 1, moved, before), None);
+        assert_eq!(cache.confirmation(&key, 1, Some(0)), None);
+        assert_eq!(cache.confirmation(&key, 2, Some(3)), None);
+        let interrupted = cache.confirmation(&key, 1, Some(3));
+        cache.not_primary(&key, 1, 3);
+        assert_eq!(cache.merge(&key, 1, moved, interrupted), None);
+        let direct = cache.confirmation(&key, 1, Some(3));
+        for stale in [
+            route(1, 0, 99, 3),
+            route(1, 1, 1, 3),
+            route(1, 1, 2, 0),
+            PartitionRoute {
+                metadata_op: 8,
+                ..moved
+            },
+        ] {
+            assert_eq!(cache.merge(&key, 1, stale, direct), None);
+        }
+        assert_eq!(cache.merge(&key, 1, moved, direct), Some(moved));
+        assert_eq!(cache.fresh(&key, 1, 9), Some(moved));
+    }
+
+    #[test]
+    fn given_a_newer_epoch_with_a_lower_view_when_merged_should_accept_and_reject_old_high_view() {
+        let mut cache = RouteCache::default();
+        cache.merge(&key(0), 1, route(5, 0, 12, 0), None);
+        cache.not_primary(&key(0), 1, 0);
+        // New epoch starts at view 0 < old view 12.
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 1, 0, 3), None),
+            Some(route(5, 1, 0, 3))
+        );
+        // Delayed answer from the sealed source in epoch 0 with a higher view must not regress it.
+        assert_eq!(cache.merge(&key(0), 1, route(5, 0, 99, 0), None), None);
+        assert_eq!(cache.fresh(&key(0), 1, 0), Some(route(5, 1, 0, 3)));
+    }
+
+    #[test]
+    fn given_an_equal_epoch_and_view_with_conflicting_primary_when_merged_should_reject_it() {
+        let mut cache = RouteCache::default();
+        cache.merge(&key(0), 1, route(5, 2, 4, 1), None);
+        assert_eq!(cache.merge(&key(0), 1, route(5, 2, 4, 2), None), None);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 2, 4, 1), None),
+            Some(route(5, 2, 4, 1))
+        );
     }
 
     #[test]
     fn given_a_refusal_by_another_replica_when_the_same_view_answers_should_take_it() {
         let mut cache = RouteCache::default();
-        cache.merge(&key(0), route(5, 2, 1));
-        cache.not_primary(&key(0), 0);
-        assert_eq!(cache.merge(&key(0), route(5, 2, 1)), Some(route(5, 2, 1)));
+        cache.merge(&key(0), 1, route(5, 0, 2, 1), None);
+        cache.not_primary(&key(0), 1, 0);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 0, 2, 1), None),
+            Some(route(5, 0, 2, 1))
+        );
     }
 
     #[test]
     fn given_a_failed_primary_when_asked_should_be_stale_and_ask_it_last() {
         let mut cache = RouteCache::default();
-        cache.merge(&key(0), route(5, 2, 1));
-        cache.failed(&key(0), 1);
-        assert_eq!(cache.fresh(&key(0)), None);
-        assert_eq!(cache.hint(&key(0)).ask_last, Some(1));
-        assert_eq!(cache.merge(&key(0), route(5, 2, 1)), Some(route(5, 2, 1)));
+        cache.merge(&key(0), 1, route(5, 0, 2, 1), None);
+        cache.failed(&key(0), 1, 1);
+        assert_eq!(cache.fresh(&key(0), 1, 0), None);
+        assert_eq!(cache.hint(&key(0), 1).ask_last, Some(1));
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 0, 2, 1), None),
+            Some(route(5, 0, 2, 1))
+        );
     }
 
     #[test]
     fn given_an_older_answer_when_merged_should_keep_the_newer_route() {
         let mut cache = RouteCache::default();
-        cache.merge(&key(0), route(5, 4, 2));
-        assert_eq!(cache.merge(&key(0), route(5, 3, 1)), None);
-        assert_eq!(cache.merge(&key(0), route(4, 9, 1)), None);
-        assert_eq!(cache.fresh(&key(0)), Some(route(5, 4, 2)));
+        cache.merge(&key(0), 1, route(5, 0, 4, 2), None);
+        assert_eq!(cache.merge(&key(0), 1, route(5, 0, 3, 1), None), None);
+        assert_eq!(cache.merge(&key(0), 1, route(4, 9, 9, 1), None), None);
+        assert_eq!(cache.fresh(&key(0), 1, 0), Some(route(5, 0, 4, 2)));
     }
 
     #[test]
-    fn given_a_recreated_partition_when_merged_should_drop_the_view_floor() {
+    fn given_invalidate_when_stale_answer_arrives_should_preserve_floor() {
         let mut cache = RouteCache::default();
-        cache.merge(&key(0), route(5, 7, 1));
-        cache.not_primary(&key(0), 1);
-        assert_eq!(cache.merge(&key(0), route(6, 0, 0)), Some(route(6, 0, 0)));
-        cache.invalidate(&key(0));
-        assert_eq!(cache.fresh(&key(0)), None);
+        cache.merge(&key(0), 1, route(5, 1, 4, 2), None);
+        cache.invalidate(&key(0), 1);
+        assert_eq!(cache.fresh(&key(0), 1, 0), None);
+        assert_eq!(cache.merge(&key(0), 1, route(5, 0, 99, 0), None), None);
+        assert_eq!(cache.merge(&key(0), 1, route(5, 1, 3, 1), None), None);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(5, 1, 4, 2), None),
+            Some(route(5, 1, 4, 2))
+        );
     }
 
     #[test]
-    fn given_a_full_cache_when_another_route_is_merged_should_stay_bounded() {
+    fn given_a_recreated_partition_when_merged_should_drop_the_epoch_floor_if_metadata_advanced() {
+        let mut cache = RouteCache::default();
+        cache.merge(&key(0), 1, route(5, 3, 7, 1), None);
+        cache.not_primary(&key(0), 1, 1);
+        let stale_meta = PartitionRoute {
+            metadata_op: 8,
+            ..route(6, 0, 0, 0)
+        };
+        assert_eq!(cache.merge(&key(0), 1, stale_meta, None), None);
+        assert_eq!(
+            cache.merge(&key(0), 1, route(6, 0, 0, 0), None),
+            Some(route(6, 0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn given_name_and_numeric_aliases_when_not_primary_should_stale_both() {
+        let mut cache = RouteCache::default();
+        cache.merge(&key(0), 1, route(5, 1, 2, 1), None);
+        cache.merge(&numeric_key(0), 1, route(5, 1, 2, 1), None);
+        cache.not_primary(&key(0), 1, 1);
+        assert_eq!(cache.fresh(&key(0), 1, 0), None);
+        assert_eq!(cache.fresh(&numeric_key(0), 1, 0), None);
+    }
+
+    #[test]
+    fn given_a_full_cache_when_another_route_is_merged_should_evict_oldest() {
         let mut cache = RouteCache::default();
         for partition_id in 0..=u32::try_from(MAX_CACHED_ROUTES).unwrap() {
-            cache.merge(&key(partition_id), route(1, 1, 0));
+            cache.merge(&key(partition_id), 1, route(1, 0, 1, 0), None);
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_ROUTES);
+        assert_eq!(cache.fresh(&key(0), 1, 0), None);
+        assert!(
+            cache
+                .fresh(&key(u32::try_from(MAX_CACHED_ROUTES).unwrap()), 1, 0)
+                .is_some()
+        );
     }
 }

@@ -49,6 +49,11 @@ final class TargetKey {
         return new TargetKey(target, length - Integer.BYTES);
     }
 
+    boolean samePartition(TargetKey other) {
+        return Arrays.equals(
+                target, length - Integer.BYTES, length, other.target, other.length - Integer.BYTES, other.length);
+    }
+
     boolean startsWith(TargetKey prefix) {
         return length >= prefix.length && Arrays.equals(target, 0, prefix.length, prefix.target, 0, prefix.length);
     }

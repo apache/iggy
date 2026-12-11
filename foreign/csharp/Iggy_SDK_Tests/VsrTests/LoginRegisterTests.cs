@@ -27,7 +27,7 @@ public sealed class LoginRegisterTests
 {
     private static int AssertVersionInfo(byte[] body)
     {
-        Assert.Equal(LoginRegister.PROTOCOL_VERSION, BinaryPrimitives.ReadUInt32LittleEndian(body));
+        Assert.Equal(LoginRegister.PROTOCOL_VERSION_MIN, BinaryPrimitives.ReadUInt32LittleEndian(body));
         var position = 4;
         position += AssertName(body, position, LoginRegister.SDK_NAME);
         position += AssertName(body, position, SdkVersion.Value);

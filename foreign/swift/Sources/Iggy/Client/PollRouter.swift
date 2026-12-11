@@ -166,9 +166,23 @@ final class PollRouter: Sendable {
         /// watermark a data connection binds at.
         let consumerSession: Responses.SessionIdentity
         let context: PartitionContext
-        let view: UInt32
-        var minimumView: UInt32 = 0
+        let version: (epoch: UInt64, view: UInt32)
+        var floor: Responses.PartitionRoute
+        var refusedAt: UInt64 = 0
+        var sequence: UInt64 = 0
+        var stale = false
         var askFirst: UInt8?
+
+        func accepts(_ response: Responses.PartitionRoute, from source: UInt8?, started: UInt64) -> Bool {
+            let candidate = (response.configurationEpoch, response.view)
+            let minimum = (floor.configurationEpoch, floor.view)
+            guard started >= refusedAt, response.context.metadataOp >= floor.context.metadataOp, candidate >= minimum else {
+                return false
+            }
+            if candidate != minimum { return true }
+            return response.primaryReplica == floor.primaryReplica
+                && (refusedAt == 0 || (response.configurationEpoch != 0 && source == floor.primaryReplica))
+        }
     }
 
     /// The one data connection to a primary.
@@ -242,6 +256,7 @@ final class PollRouter: Sendable {
         /// next lookup reads the roster again.
         var metadataPrimary: UInt8?
         var routes: [RouteKey: Route] = [:]
+        var sequence: UInt64 = 0
         var slots: [String: Slot] = [:]
         // A session reset must not release progress still held by an older call.
         var progressLanes: [ProgressKey: ProgressLane] = [:]
@@ -565,10 +580,14 @@ final class PollRouter: Sendable {
         let clustered = try await isClustered(coordinator, lineage: lineage, deadline: deadline)
         let watermark = await coordinator.metadataWatermark
         let fence = state.withLockedValue { $0.fence }
-        return try await lookUp(
-            key, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage, coordinator: coordinator, deadline: deadline
-        )
-        .context
+        let answer = try await lookUp(
+            key, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage, coordinator: coordinator, deadline: deadline)
+        let current = await coordinator.metadataWatermark
+        try state.withLockedValue { try Self.checkFence(fence, in: $0) }
+        guard answer.route.context.metadataOp >= current else {
+            throw IggyError(.transientNotAccepted, context: "send route predates the metadata watermark")
+        }
+        return answer.route.context
     }
 
     /// Sends a batch under `context` over the coordinator, which carries
@@ -991,14 +1010,34 @@ final class PollRouter: Sendable {
         _ connection: any IggyConnection, to identity: Responses.SessionIdentity, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
     ) async throws {
-        let payload = try Requests.bindSession(
-            clientID: identity.clientID, session: identity.session, metadataWatermark: identity.metadataWatermark,
-            bindSecret: await coordinator.bindSecret)
-        var replay = Replay()
-        let body = try await exchange(
-            on: connection, code: CommandCode.bindSession.rawValue, body: .fixed(payload), context: .empty, identity: identity, lineage: lineage,
-            coordinator: coordinator, deadline: deadline, replay: &replay)
-        let bound = try Responses.loginRegister(body[...])
+        let secret = await coordinator.bindSecret
+        var version = await coordinator.negotiatedProtocol
+        var probe = true
+        let bound: Responses.LoginRegister
+        while true {
+            let payload = try Requests.bindSession(
+                clientID: identity.clientID, session: identity.session, metadataWatermark: identity.metadataWatermark,
+                bindSecret: secret, version: version)
+            var replay = Replay()
+            let body: [UInt8]
+            do {
+                body = try await exchange(
+                    on: connection, code: CommandCode.bindSession.rawValue, body: .fixed(payload), context: .empty, identity: identity, lineage: lineage,
+                    coordinator: coordinator, deadline: deadline, replay: &replay)
+            } catch let error as IggyError where error.code == .incompatibleProtocolVersion && version != .minimum {
+                version = .minimum
+                probe = false
+                continue
+            }
+            let response = try Responses.loginRegister(body[...])
+            if probe && version != response.serverProtocolVersion.negotiated {
+                version = response.serverProtocolVersion.negotiated
+                probe = false
+                continue
+            }
+            bound = response
+            break
+        }
         if bound.session == 0 {
             throw IggyError(.invalidSession, context: "the server bound session 0")
         }
@@ -1127,28 +1166,47 @@ final class PollRouter: Sendable {
         _ key: RouteKey, clustered: Bool, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
     ) async throws -> Route {
         let watermark = await coordinator.metadataWatermark
-        let (fence, cached) = state.withLockedValue { ($0.fence, $0.routes[key]) }
-        if let cached, cached.fence == fence, cached.askFirst == nil, cached.view >= cached.minimumView, cached.context.metadataOp >= watermark {
+        let (fence, cached, started) = state.withLockedValue { ($0.fence, $0.routes[key], $0.sequence) }
+        if let cached, cached.fence == fence, !cached.stale, cached.askFirst == nil, cached.refusedAt == 0, cached.context.metadataOp >= watermark {
             return cached
         }
-        let response = try await lookUp(
+        let (response, source) = try await lookUp(
             key, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage, coordinator: coordinator, deadline: deadline, preferred: cached)
         guard let session = await coordinator.sessionIdentity(at: response.context.metadataOp) else {
             throw IggyError(.transientNotAccepted, context: "no session is bound to route partition \(key.partitionID)")
         }
-        var route = Route(fence: fence, primaryReplica: response.primaryReplica, consumerSession: session, context: response.context, view: response.view)
+        let version = (epoch: response.configurationEpoch, view: response.view)
+        var route = Route(
+            fence: fence, primaryReplica: response.primaryReplica, consumerSession: session, context: response.context, version: version, floor: response)
         try await validate(route, coordinator: coordinator)
         try state.withLockedValue { state in
             try Self.checkFence(route.fence, in: state)
-            for (alias, known) in state.routes where alias.partitionID == key.partitionID && known.context.incarnation == route.context.incarnation {
-                route.minimumView = max(route.minimumView, known.minimumView)
+            if let previous = state.routes[key],
+                route.context.incarnation < previous.context.incarnation || route.context.metadataOp < previous.context.metadataOp
+            {
+                throw IggyError(.transientNotAccepted, context: "the partition route predates the cached history")
             }
-            guard route.view >= route.minimumView else {
-                throw IggyError(.transientNotAccepted, context: "the partition route predates a primary refusal")
+            let aliases = Self.aliases(of: route, partitionID: key.partitionID, in: state)
+            for alias in aliases {
+                guard let known = state.routes[alias], known.accepts(response, from: source, started: started) else {
+                    throw IggyError(.transientNotAccepted, context: "stale or conflicting partition route")
+                }
             }
-            if state.routes.count >= Self.maxCachedRoutes {
-                state.routes.removeAll()
+            for alias in aliases {
+                if var known = state.routes[alias] {
+                    known.floor = response
+                    known.refusedAt = 0
+                    known.stale = known.stale || known.version < version
+                    state.routes[alias] = known
+                }
             }
+            if state.routes.count >= Self.maxCachedRoutes, state.routes[key] == nil,
+                let oldest = state.routes.min(by: { $0.value.sequence < $1.value.sequence })
+            {
+                state.routes.removeValue(forKey: oldest.key)
+            }
+            state.sequence &+= 1
+            route.sequence = state.sequence
             state.routes[key] = route
         }
         return route
@@ -1159,7 +1217,25 @@ final class PollRouter: Sendable {
     private func lookUp(
         _ key: RouteKey, clustered: Bool, fence: UInt128Value, watermark: UInt64, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant, preferred: Route? = nil
-    ) async throws -> Responses.PartitionRoute {
+    ) async throws -> (route: Responses.PartitionRoute, source: UInt8?) {
+        let code = await coordinator.negotiatedProtocol.routeCommand
+        do {
+            return try await resolve(
+                key, code: code, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage, coordinator: coordinator,
+                deadline: deadline, preferred: preferred)
+        } catch let error as IggyError where error.code == .epochRoutesRequired && code == .getPartitionRoute {
+            try await coordinator.refreshProtocol(lineage: lineage, deadline: deadline)
+            guard await coordinator.negotiatedProtocol.routeCommand == .getPartitionEpochRoute else { throw error }
+            return try await resolve(
+                key, code: .getPartitionEpochRoute, clustered: clustered, fence: fence, watermark: watermark, lineage: lineage,
+                coordinator: coordinator, deadline: deadline, preferred: preferred)
+        }
+    }
+
+    private func resolve(
+        _ key: RouteKey, code: CommandCode, clustered: Bool, fence: UInt128Value, watermark: UInt64, lineage: UInt64, coordinator: ClientCore,
+        deadline: ContinuousClock.Instant, preferred: Route?
+    ) async throws -> (route: Responses.PartitionRoute, source: UInt8?) {
         let payload = try Requests.partitionRoute(streamID: key.stream, topicID: key.topic, partitionID: key.partitionID)
         let context = ClientCore.readContext(watermark)
         if clustered, let preferred, let replica = preferred.askFirst,
@@ -1167,12 +1243,15 @@ final class PollRouter: Sendable {
         {
             do {
                 let body = try await exchange(
-                    onReplica: replica, code: CommandCode.getPartitionRoute.rawValue, payload: payload, context: context,
+                    onReplica: replica, code: code.rawValue, payload: payload, context: context,
                     identity: identity, lineage: lineage, fence: fence, coordinator: coordinator, deadline: deadline,
                     dialDeadline: min(deadline, .now + ClientCore.failoverDialTimeout))
-                let response = try Responses.partitionRoute(body[...])
-                if response.context.incarnation != preferred.context.incarnation || response.view >= preferred.minimumView {
-                    return response
+                let response = try Responses.partitionRoute(body[...], byEpoch: code == .getPartitionEpochRoute)
+                if response.context.incarnation > preferred.context.incarnation
+                    || response.context.incarnation == preferred.context.incarnation
+                        && preferred.accepts(response, from: replica, started: preferred.refusedAt)
+                {
+                    return (response, replica)
                 }
             } catch let unsent as UnsentRequest {
                 throw unsent.refusal
@@ -1184,9 +1263,9 @@ final class PollRouter: Sendable {
         }
         let body =
             clustered
-            ? try await lookUpInCluster(payload, context: context, fence: fence, lineage: lineage, coordinator: coordinator, deadline: deadline)
-            : try await control(.getPartitionRoute, payload, context: context, lineage: lineage, coordinator: coordinator, deadline: deadline)
-        return try Responses.partitionRoute(body[...])
+            ? try await lookUpInCluster(payload, code: code, context: context, fence: fence, lineage: lineage, coordinator: coordinator, deadline: deadline)
+            : try await control(code, payload, context: context, lineage: lineage, coordinator: coordinator, deadline: deadline)
+        return (try Responses.partitionRoute(body[...], byEpoch: code == .getPartitionEpochRoute), nil)
     }
 
     /// Looks up a route on the metadata primary, whose miss is final: over
@@ -1200,7 +1279,7 @@ final class PollRouter: Sendable {
     /// or a budget that ran out, is kept, and the refusal routes the lookup
     /// again.
     private func lookUpInCluster(
-        _ payload: [UInt8], context: PartitionContext, fence: UInt128Value, lineage: UInt64, coordinator: ClientCore,
+        _ payload: [UInt8], code: CommandCode, context: PartitionContext, fence: UInt128Value, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
     ) async throws -> [UInt8] {
         if state.withLockedValue({ $0.metadataPrimary == nil }) {
@@ -1208,7 +1287,7 @@ final class PollRouter: Sendable {
         }
         if let pinned = await coordinatorAtMetadataPrimary(coordinator) {
             do {
-                return try await control(.getPartitionRoute, payload, context: context, lineage: lineage, coordinator: coordinator, deadline: deadline)
+                return try await control(code, payload, context: context, lineage: lineage, coordinator: coordinator, deadline: deadline)
             } catch let error as IggyError where error.isNamespaceMiss {
                 throw await coordinatorMiss(error, pinned: pinned, lineage: lineage, coordinator: coordinator, deadline: deadline)
             }
@@ -1221,7 +1300,7 @@ final class PollRouter: Sendable {
                 // The coordinator is queued behind this dial, so a metadata
                 // primary that drops it must not spend the whole budget.
                 return try await exchange(
-                    onReplica: metadataPrimary, code: CommandCode.getPartitionRoute.rawValue, payload: payload, context: context,
+                    onReplica: metadataPrimary, code: code.rawValue, payload: payload, context: context,
                     identity: identity, lineage: lineage, fence: fence, coordinator: coordinator, deadline: deadline,
                     dialDeadline: min(deadline, .now + ClientCore.failoverDialTimeout))
             } catch let unsent as UnsentRequest {
@@ -1239,7 +1318,7 @@ final class PollRouter: Sendable {
             }
         }
         do {
-            return try await control(.getPartitionRoute, payload, context: context, lineage: lineage, coordinator: coordinator, deadline: deadline)
+            return try await control(code, payload, context: context, lineage: lineage, coordinator: coordinator, deadline: deadline)
         } catch let error as IggyError where error.isNamespaceMiss {
             throw IggyError(.transientNotAccepted, context: "the coordinator answered the route lookup in place of the metadata primary: \(error)")
         }
@@ -1358,14 +1437,26 @@ final class PollRouter: Sendable {
     }
 
     private func removeRoute(_ key: RouteKey) {
-        _ = state.withLockedValue { $0.routes.removeValue(forKey: key) }
+        state.withLockedValue { state in
+            guard let route = state.routes[key] else { return }
+            for alias in Self.aliases(of: route, partitionID: key.partitionID, in: state) {
+                state.routes[alias]?.stale = true
+                if state.routes[alias]?.refusedAt == 0 {
+                    state.routes[alias]?.askFirst = nil
+                }
+            }
+        }
     }
 
     private func markNotPrimary(_ route: Route, partitionID: UInt32) {
         state.withLockedValue { state in
+            guard state.fence == route.fence else { return }
+            state.sequence &+= 1
             for key in Self.aliases(of: route, partitionID: partitionID, in: state) {
-                let floor = max(state.routes[key]?.minimumView ?? 0, route.view == .max ? .max : route.view + 1)
-                state.routes[key]?.minimumView = floor
+                guard let known = state.routes[key], (known.floor.configurationEpoch, known.floor.view) == route.version,
+                    known.floor.primaryReplica == route.primaryReplica
+                else { continue }
+                state.routes[key]?.refusedAt = state.sequence
                 state.routes[key]?.askFirst = route.primaryReplica
             }
         }

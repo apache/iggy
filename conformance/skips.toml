@@ -51,10 +51,3 @@ operation = 2
 answer = { error = { code = 1009 } }
 issue = "https://github.com/apache/iggy/issues/5134"
 reason = "GetStream returns ErrStreamIdNotFound (1009) for a missing stream, where Rust and Java return no stream"
-
-[[skip]]
-sdk = "python"
-test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
-capability = "cluster_metadata"
-issue = "https://github.com/apache/iggy/issues/5120"
-reason = "The Python SDK has no get_cluster_metadata"

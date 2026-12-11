@@ -161,6 +161,21 @@ services:
   java-bdd:
     <<: *cluster-bdd-deps
 
+  python-bdd:
+    <<: *cluster-bdd-deps
+
+  node-bdd:
+    <<: *cluster-bdd-deps
+
+  cpp-bdd:
+    <<: *cluster-bdd-deps
+
+  php-bdd:
+    <<: *cluster-bdd-deps
+
+  swift-bdd:
+    <<: *cluster-bdd-deps
+
 networks:
   iggy-bdd-network:
     driver: bridge

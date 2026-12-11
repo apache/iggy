@@ -29,6 +29,7 @@ repositories {
 
 dependencies {
     testImplementation("org.apache.iggy:iggy")
+    testCompileOnly(libs.jackson.databind)
     testImplementation("io.cucumber:cucumber-java:8.1.0")
     testImplementation("io.cucumber:cucumber-junit-platform-engine:8.1.0")
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")

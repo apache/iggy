@@ -45,6 +45,7 @@ export type CommandResponse = {
   length: number,
   /** Response payload data */
   data: Buffer,
+  protocolVersion?: number,
   /** Local recovery metadata for uncertain sections. The wire bytes stay unchanged. */
   fetchProgress?: { operationId: bigint, partitions: ReadonlySet<number> }
 };
@@ -128,6 +129,7 @@ export type RawClient = {
    * client keeps the outcome that it proves.
    */
   abandonOperation?: (operationId: bigint) => void,
+  partitionCount?: (streamId: Id, topicId: Id, options: SendCommandOptions) => Promise<number>,
   /**
    * Groups partitions of a topic by their primary, from the cached routes,
    * so a partition reader can keep one fetch in flight per group.

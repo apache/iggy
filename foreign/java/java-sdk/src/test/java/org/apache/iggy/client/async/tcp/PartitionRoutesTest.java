@@ -1,0 +1,108 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package org.apache.iggy.client.async.tcp;
+
+import org.apache.iggy.client.ConnectionInfo;
+import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.partition.PartitionContext;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigInteger;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PartitionRoutesTest {
+    private static final TargetKey NUMERIC = TargetKey.of(new byte[] {1, 0, 0, 0, 0});
+    private static final TargetKey NAME = TargetKey.of(new byte[] {2, 0, 0, 0, 0});
+
+    @Test
+    void rejectsConflictingPrimariesAndOldEpochsAcrossAliases() {
+        PartitionRoutes routes = new PartitionRoutes();
+        Map<TargetKey, Long> counts = new HashMap<>();
+        var original = route(2, 33, 1);
+        routes.put(NUMERIC, original, counts, 0, false);
+        assertThatThrownBy(() -> routes.put(NAME, route(2, 33, 2), counts, 0, false))
+                .isInstanceOf(IggyServerException.class);
+        routes.markStale(NUMERIC, original, true, original.endpoint());
+        routes.invalidateTopic(NUMERIC.topic());
+        assertThatThrownBy(() -> routes.put(NAME, original, counts, 0, false)).isInstanceOf(IggyServerException.class);
+        var moved = route(3, 0, 2);
+        routes.put(NAME, moved, counts, 0, false);
+        assertThat(routes.get(NUMERIC).stale()).isTrue();
+        assertThatThrownBy(() -> routes.put(NUMERIC, route(2, 100, 1), counts, 0, false))
+                .isInstanceOf(IggyServerException.class);
+        routes.markStale(NUMERIC, original, true, original.endpoint());
+        assertThat(routes.get(NAME).stale()).isFalse();
+    }
+
+    @Test
+    void reconfirmsOnlyTheMovedTupleReportedDirectlyAfterRefusal() {
+        PartitionRoutes routes = new PartitionRoutes();
+        Map<TargetKey, Long> counts = new HashMap<>();
+        var moved = route(1, 2, 3, 21);
+        routes.put(NUMERIC, moved, counts, 0, false);
+        long earlier = routes.lookupFence();
+        routes.markStale(NUMERIC, moved, true, moved.endpoint());
+        long current = routes.lookupFence();
+        var refreshed = route(1, 2, 3, 24);
+        assertThatThrownBy(() -> routes.put(NAME, refreshed, counts, current, false))
+                .isInstanceOf(IggyServerException.class);
+        assertThatThrownBy(() -> routes.put(NAME, refreshed, counts, earlier, true))
+                .isInstanceOf(IggyServerException.class);
+        assertThatThrownBy(() -> routes.put(NAME, route(1, 2, 3, 20), counts, current, true))
+                .isInstanceOf(IggyServerException.class);
+        assertThatThrownBy(() -> routes.put(NAME, route(1, 2, 2, 24), counts, current, true))
+                .isInstanceOf(IggyServerException.class);
+        routes.put(NAME, refreshed, counts, current, true);
+        assertThat(routes.get(NAME).stale()).isFalse();
+        var staticRoute = route(0, 0, 1);
+        routes.clear();
+        routes.put(NUMERIC, staticRoute, counts, current, true);
+        routes.markStale(NUMERIC, staticRoute, true, staticRoute.endpoint());
+        assertThatThrownBy(() -> routes.put(NAME, staticRoute, counts, routes.lookupFence(), true))
+                .isInstanceOf(IggyServerException.class);
+    }
+
+    private static PollRouter.Route route(long epoch, long view, int primary) {
+        return route(epoch, view, primary, 10);
+    }
+
+    private static PollRouter.Route route(long epoch, long view, int primary, long metadataOp) {
+        return new PollRouter.Route(
+                new ConnectionInfo("127.0.0.1", 8090 + primary),
+                null,
+                null,
+                1,
+                new byte[32],
+                new PartitionContext(BigInteger.ONE, BigInteger.ZERO, BigInteger.valueOf(metadataOp)),
+                1,
+                false,
+                primary,
+                BigInteger.valueOf(epoch),
+                view,
+                view,
+                0,
+                false,
+                null);
+    }
+}

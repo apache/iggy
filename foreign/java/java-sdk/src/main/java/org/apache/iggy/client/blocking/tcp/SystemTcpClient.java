@@ -21,13 +21,19 @@ package org.apache.iggy.client.blocking.tcp;
 
 import org.apache.iggy.client.blocking.SystemClient;
 import org.apache.iggy.cluster.ClusterIdentity;
+import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.system.Stats;
 
 import java.util.List;
@@ -88,5 +94,65 @@ final class SystemTcpClient implements SystemClient {
     @Override
     public String ping() {
         return FutureUtil.resolve(delegate.ping());
+    }
+
+    @Override
+    public ClusterMembers getClusterMembersPage(PageQuery query) {
+        return FutureUtil.resolve(delegate.getClusterMembersPage(query));
+    }
+
+    @Override
+    public ClusterOperation getClusterOperation(ClusterOperationSelector selector, PageQuery query) {
+        return FutureUtil.resolve(delegate.getClusterOperation(selector, query));
+    }
+
+    @Override
+    public ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request) {
+        return FutureUtil.resolve(delegate.admitClusterNode(request));
+    }
+
+    @Override
+    public ClusterMutation cancelClusterAdmission(ClusterRequest.CancelClusterAdmission request) {
+        return FutureUtil.resolve(delegate.cancelClusterAdmission(request));
+    }
+
+    @Override
+    public ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request) {
+        return FutureUtil.resolve(delegate.moveClusterPartition(request));
+    }
+
+    @Override
+    public ClusterMutation evacuateClusterNode(ClusterRequest.EvacuateClusterNode request) {
+        return FutureUtil.resolve(delegate.evacuateClusterNode(request));
+    }
+
+    @Override
+    public ClusterMutation redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request) {
+        return FutureUtil.resolve(delegate.redistributeClusterNodes(request));
+    }
+
+    @Override
+    public ClusterMutation replaceClusterNode(ClusterRequest.ReplaceClusterNode request) {
+        return FutureUtil.resolve(delegate.replaceClusterNode(request));
+    }
+
+    @Override
+    public ClusterMutation maintainClusterNode(ClusterRequest.MaintainClusterNode request) {
+        return FutureUtil.resolve(delegate.maintainClusterNode(request));
+    }
+
+    @Override
+    public ClusterMutation promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request) {
+        return FutureUtil.resolve(delegate.promoteMetadataVoters(request));
+    }
+
+    @Override
+    public ClusterMutation removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request) {
+        return FutureUtil.resolve(delegate.removeMetadataVoter(request));
+    }
+
+    @Override
+    public ClusterMutation activateRelease(ClusterRequest.ActivateRelease request) {
+        return FutureUtil.resolve(delegate.activateRelease(request));
     }
 }

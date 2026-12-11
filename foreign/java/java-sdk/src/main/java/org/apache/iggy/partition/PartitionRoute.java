@@ -26,15 +26,31 @@ import java.math.BigInteger;
 
 /** A partition primary and history observed at a committed metadata frontier. */
 public record PartitionRoute(
-        BigInteger incarnation, BigInteger metadataOp, long view, long partitionsCount, int primaryReplica) {
+        BigInteger incarnation,
+        BigInteger configurationEpoch,
+        BigInteger metadataOp,
+        long view,
+        long partitionsCount,
+        int primaryReplica) {
     public static final int ENCODED_SIZE = 25;
 
+    public PartitionRoute(
+            BigInteger incarnation, BigInteger metadataOp, long view, long partitionsCount, int primaryReplica) {
+        this(incarnation, BigInteger.ZERO, metadataOp, view, partitionsCount, primaryReplica);
+    }
+
     public static PartitionRoute decode(ByteBuf response) {
-        if (response.readableBytes() != ENCODED_SIZE) {
-            throw new IggyMalformedResponseException("Partition route must contain exactly " + ENCODED_SIZE + " bytes");
+        return decode(response, false);
+    }
+
+    public static PartitionRoute decode(ByteBuf response, boolean byEpoch) {
+        int size = ENCODED_SIZE + (byEpoch ? Long.BYTES : 0);
+        if (response.readableBytes() != size) {
+            throw new IggyMalformedResponseException("Partition route must contain exactly " + size + " bytes");
         }
         return new PartitionRoute(
                 new BigInteger(Long.toUnsignedString(response.readLongLE())),
+                byEpoch ? new BigInteger(Long.toUnsignedString(response.readLongLE())) : BigInteger.ZERO,
                 new BigInteger(Long.toUnsignedString(response.readLongLE())),
                 response.readUnsignedIntLE(),
                 response.readUnsignedIntLE(),

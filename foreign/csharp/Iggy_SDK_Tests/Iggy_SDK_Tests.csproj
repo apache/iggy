@@ -34,6 +34,7 @@ under the License.
         <PackageReference Include="Microsoft.NET.Test.Sdk" />
         <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
         <PackageReference Include="Moq" />
+        <PackageReference Include="System.Text.Json" PrivateAssets="all" Condition="'$(TargetFramework)' == 'net8.0'" />
         <PackageReference Include="Testcontainers" />
         <PackageReference Include="xunit.runner.visualstudio">
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -49,6 +50,9 @@ under the License.
     </ItemGroup>
 
     <ItemGroup>
+        <None Include="../../../core/common/fixtures/cluster_scaling.json" Link="Fixtures/cluster_scaling.json">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </None>
         <None Include="Fixtures/resource_options.json">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </None>

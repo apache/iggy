@@ -1148,6 +1148,11 @@ impl ClusterState {
         if target_members.member(movement.primary_node).is_none() {
             return Err(ManageClusterResult::MovePrimaryNotInTarget);
         }
+        let excluded = self.leaving_nodes() | self.maintained_nodes();
+        let incoming = node_mask(&movement.target_nodes) & !node_mask(&subject.source.members);
+        if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
+            return Err(ManageClusterResult::OperationActive);
+        }
         let incarnations = movement
             .target_nodes
             .iter()

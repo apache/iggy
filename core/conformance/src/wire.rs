@@ -59,20 +59,70 @@ pub const METADATA_FIELDS: [&str; 12] = [
     "user_created_at",
 ];
 
+/// The u64 fields of the cluster scaling forms (`ClusterMembers`,
+/// `ClusterOperation`, `ClusterMutation`). `u128` fields (`cluster_id`,
+/// `request_id`, `storage_incarnation`, `bound_incarnation`, and
+/// `placement.stop.incarnation`) already serialize as 32 hex characters.
+pub const CLUSTER_SCALING_FIELDS: [&str; 35] = [
+    "active_operation",
+    "age",
+    "answer_age",
+    "barrier_op",
+    "blocked_group",
+    "commit",
+    "configuration_epoch",
+    "confirm_op",
+    "created_at",
+    "created_revision",
+    "cut_op",
+    "decided_op",
+    "expires_at",
+    "groups_crossed",
+    "groups_remaining",
+    "groups_total",
+    "incarnation",
+    "last_progress_op",
+    "moves_abandoned",
+    "moves_completed",
+    "moves_started",
+    "namespace",
+    "operation_id",
+    "operation_revision",
+    "remaining_bytes",
+    "remaining_entries",
+    "reserved_bytes",
+    "reserved_entries",
+    "revision",
+    "served_at",
+    "start_offset",
+    "target_epoch",
+    "updated_op",
+    "used_bytes",
+    "used_entries",
+];
+
 /// The u64 arguments of the methods in `api.rs`. `message_expiry` and
 /// `max_topic_size` also take a keyword, which stays as it is.
-pub const ARGUMENT_FIELDS: [&str; 7] = [
+pub const ARGUMENT_FIELDS: [&str; 10] = [
     "deadline_ms",
+    "expected_revision",
+    "expires_at_us",
     "max_topic_size",
     "max_wait_ms",
     "message_expiry",
     "offset",
+    "operation",
     "operation_id",
     "timestamp",
 ];
 
 /// Maps whose keys a user picks, so a key there never names a u64 field.
 const USER_MAPS: [&str; 2] = ["headers", "options"];
+
+/// Paths whose field name matches a u64 field elsewhere but holds 32-hex text.
+/// `ClusterNodeStop::Removed::incarnation` is a `StorageIncarnation` while
+/// `ClusterActivationBlocker::incarnation` is a `u64`.
+const HEX_FIELD_PATHS: [&str; 1] = [".placement.stop.incarnation"];
 
 /// Turns every number at one of `fields` into decimal text, as an agent
 /// writes it.
@@ -137,7 +187,7 @@ fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), W
                     continue;
                 }
                 let at = format!("{path}.{key}");
-                if fields.contains(&key.as_str()) {
+                if fields.contains(&key.as_str()) && !HEX_FIELD_PATHS.contains(&at.as_str()) {
                     match field {
                         Value::String(text) => {
                             let WireU64(number) =
@@ -315,5 +365,52 @@ mod tests {
         );
         assert!(serde_json::from_value::<WireU64>(json!(-1)).is_err());
         assert!(serde_json::from_value::<WireU64>(json!("007")).is_err());
+    }
+
+    #[test]
+    fn given_cluster_scaling_incarnation_paths_when_converting_should_distinguish_u64_from_hex() {
+        let mut value = json!({
+            "placement": {
+                "stop": {
+                    "kind": "removed",
+                    "node_id": 2,
+                    "incarnation": "fedcba98765432100123456789abcdef",
+                    "decided_op": 9_223_372_036_854_775_813_u64,
+                }
+            },
+            "activation": {
+                "blocker": {
+                    "incarnation": 9_007_199_254_740_993_u64,
+                    "namespace": 42_u64,
+                    "configuration_epoch": 3_u64,
+                }
+            }
+        });
+        to_text(&mut value, &CLUSTER_SCALING_FIELDS);
+        assert_eq!(
+            value["placement"]["stop"]["incarnation"],
+            json!("fedcba98765432100123456789abcdef")
+        );
+        assert_eq!(
+            value["placement"]["stop"]["decided_op"],
+            json!("9223372036854775813")
+        );
+        assert_eq!(
+            value["activation"]["blocker"]["incarnation"],
+            json!("9007199254740993")
+        );
+        to_numbers(&mut value, &CLUSTER_SCALING_FIELDS).unwrap();
+        assert_eq!(
+            value["placement"]["stop"]["incarnation"],
+            json!("fedcba98765432100123456789abcdef")
+        );
+        assert_eq!(
+            value["placement"]["stop"]["decided_op"],
+            json!(9_223_372_036_854_775_813_u64)
+        );
+        assert_eq!(
+            value["activation"]["blocker"]["incarnation"],
+            json!(9_007_199_254_740_993_u64)
+        );
     }
 }

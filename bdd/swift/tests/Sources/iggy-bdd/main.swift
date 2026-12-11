@@ -23,6 +23,7 @@ import Foundation
 // defaults to the repository's bdd/scenarios.
 let features: [(name: String, register: (inout StepRegistry) -> Void)] = [
     ("basic_messaging", BasicMessagingSteps.register),
+    ("cluster_scaling", ClusterScalingSteps.register),
     ("raw_command", RawCommandSteps.register),
     ("session_contract", SessionContractSteps.register),
     ("stream_options", ResourceOptionsSteps.register),

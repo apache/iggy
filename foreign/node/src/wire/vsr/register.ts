@@ -29,12 +29,51 @@ export const BIND_SECRET_BYTES = 32;
 export const SESSION_IDENTITY_BYTES = 32;
 
 /**
+ * Oldest packed protocol semver this port negotiates with, `pack(0, 12, 3)`.
+ */
+export const IGGY_PROTOCOL_VERSION_MIN = (0 << 20) | (12 << 10) | 3;
+
+/**
+ * First client protocol that can represent placement operation status and
+ * epoch-aware partition routes, `pack(0, 12, 4)`.
+ */
+export const PLACEMENT_STATUS_PROTOCOL = (0 << 20) | (12 << 10) | 4;
+
+/**
+ * First client protocol that can represent release activation status,
+ * `pack(0, 12, 5)`.
+ */
+export const RELEASE_ACTIVATION_PROTOCOL = (0 << 20) | (12 << 10) | 5;
+
+/**
  * Packed protocol semver of the wire contract this port implements,
- * `pack(0, 12, 4)` per `core/binary_protocol/src/version.rs`. Update with the
+ * `pack(0, 12, 5)` per `core/binary_protocol/src/version.rs`. Update with the
  * Rust constant during stable release preparation. Edge builds sharing this
  * number are not guaranteed to have compatible layouts.
  */
-export const IGGY_PROTOCOL_VERSION = (0 << 20) | (12 << 10) | 4;
+export const IGGY_PROTOCOL_VERSION = (0 << 20) | (12 << 10) | 5;
+
+/**
+ * Client-to-server capability bit set in the packed version sent at login and
+ * `BindSession` when the client routes partitions with configuration epochs
+ * through `GetPartitionEpochRoute` (110).
+ */
+export const ROUTES_BY_EPOCH = 1 << 30;
+
+/**
+ * Picks the protocol version this client binds after learning the server's
+ * advertised protocol version. Servers below 0.12.4 stay on 0.12.3 static
+ * routes; servers at 0.12.4 or higher negotiate `min(server, 0.12.5)` with
+ * `ROUTES_BY_EPOCH`.
+ */
+export const negotiatedProtocolVersion = (serverProtocolVersion: number): number => {
+  const version = serverProtocolVersion < IGGY_PROTOCOL_VERSION
+    ? serverProtocolVersion
+    : IGGY_PROTOCOL_VERSION;
+  return version < PLACEMENT_STATUS_PROTOCOL
+    ? IGGY_PROTOCOL_VERSION_MIN
+    : (version | ROUTES_BY_EPOCH) >>> 0;
+};
 
 const SDK_NAME = 'node-sdk';
 
@@ -45,9 +84,12 @@ const wireName = (value: string): Buffer => {
   return Buffer.concat([Buffer.from([bytes.length]), bytes]);
 };
 
-const versionInfo = (sdkVersion: string): Buffer => {
+const versionInfo = (
+  sdkVersion: string,
+  protocolVersion = IGGY_PROTOCOL_VERSION
+): Buffer => {
   const version = Buffer.alloc(4);
-  version.writeUInt32LE(IGGY_PROTOCOL_VERSION);
+  version.writeUInt32LE(protocolVersion >>> 0);
   return Buffer.concat([version, wireName(SDK_NAME), wireName(sdkVersion)]);
 };
 
@@ -60,14 +102,15 @@ export const serializeLoginRegister = (
   username: string,
   password: string,
   sdkVersion: string,
-  bindSecret: Buffer
+  bindSecret: Buffer,
+  protocolVersion = IGGY_PROTOCOL_VERSION
 ): Buffer => {
   validateBindSecret(bindSecret);
   const passwordBytes = Buffer.from(password, 'utf8');
   if (passwordBytes.length > 255)
     throw new Error('password exceeds the u8 length prefix');
   return Buffer.concat([
-    versionInfo(sdkVersion),
+    versionInfo(sdkVersion, protocolVersion),
     bindSecret,
     wireName(username),
     Buffer.from([passwordBytes.length]),
@@ -80,14 +123,15 @@ export const serializeLoginRegister = (
 export const serializeLoginRegisterWithPat = (
   token: string,
   sdkVersion: string,
-  bindSecret: Buffer
+  bindSecret: Buffer,
+  protocolVersion = IGGY_PROTOCOL_VERSION
 ): Buffer => {
   validateBindSecret(bindSecret);
   const tokenBytes = Buffer.from(token, 'utf8');
   if (tokenBytes.length > 255)
     throw new Error('token exceeds the u8 length prefix');
   return Buffer.concat([
-    versionInfo(sdkVersion),
+    versionInfo(sdkVersion, protocolVersion),
     bindSecret,
     Buffer.from([tokenBytes.length]),
     tokenBytes,
@@ -98,12 +142,13 @@ export const serializeLoginRegisterWithPat = (
 export const serializeBindSession = (
   identity: Buffer,
   sdkVersion: string,
-  bindSecret: Buffer
+  bindSecret: Buffer,
+  protocolVersion = IGGY_PROTOCOL_VERSION
 ): Buffer => {
   if (identity.length !== SESSION_IDENTITY_BYTES)
     throw new RangeError('session identity must be 32 bytes');
   validateBindSecret(bindSecret);
-  return Buffer.concat([versionInfo(sdkVersion), identity, bindSecret]);
+  return Buffer.concat([versionInfo(sdkVersion, protocolVersion), identity, bindSecret]);
 };
 
 const validateBindSecret = (secret: Buffer): void => {

@@ -301,7 +301,7 @@ const base64 = (value: string): Buffer => {
   return bytes;
 };
 
-const boolean = (value: unknown): boolean => {
+export const boolean = (value: unknown): boolean => {
   if (typeof value !== 'boolean') throw new Failure(`expected true or false: ${show(value)}`);
   return value;
 };

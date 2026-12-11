@@ -1,0 +1,702 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::{RUNTIME, client::Client, ffi};
+use iggy::prelude::*;
+use iggy_common::Page;
+use std::future::Future;
+use std::str::FromStr;
+
+pub fn generate_cluster_request_id() -> Result<String, String> {
+    ClusterRequestId::generate()
+        .map(|id| id.to_string())
+        .map_err(|error| error.to_string())
+}
+
+pub fn generate_join_grant_secret() -> Result<String, String> {
+    JoinGrantSecret::generate()
+        .map(|secret| secret.expose_hex())
+        .map_err(|error| error.to_string())
+}
+
+pub fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<String, String> {
+    if cluster_id.len() != 32 || !cluster_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(IggyError::InvalidFormat.to_string());
+    }
+    let id = u128::from_str_radix(cluster_id, 16).map_err(|error| error.to_string())?;
+    let secret = JoinGrantSecret::from_str(secret).map_err(|error| error.to_string())?;
+    let verifier = secret.verifier(id);
+    Ok(verifier
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn optional<T>(mut values: Vec<T>) -> Result<Option<T>, IggyError> {
+    if values.len() > 1 {
+        return Err(IggyError::InvalidCommand);
+    }
+    Ok(values.pop())
+}
+
+fn execute<T>(
+    info: &mut ffi::ErrorInfo,
+    call: impl Future<Output = Result<T, IggyError>>,
+) -> Result<T, String> {
+    *info = ffi::ErrorInfo::default();
+    RUNTIME
+        .block_on(call)
+        .inspect_err(|error| info.record(error))
+        .map_err(|error| error.to_string())
+}
+
+impl Client {
+    pub fn get_cluster_members_page(
+        &self,
+        query: ffi::PageQuery,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMembers, String> {
+        execute(info, async {
+            let query = PageQuery::try_from(query)?;
+            self.inner
+                .get_cluster_members_page(&query)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn get_cluster_operation(
+        &self,
+        selector: ffi::ClusterOperationSelector,
+        query: ffi::PageQuery,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterOperation, String> {
+        execute(info, async {
+            let query = PageQuery::try_from(query)?;
+            let selector = match selector.kind.as_str() {
+                "active" => ClusterOperationSelector::Active,
+                "operation" => ClusterOperationSelector::Operation(selector.operation_id),
+                "request" => ClusterOperationSelector::Request(selector.request_id.parse()?),
+                _ => return Err(IggyError::InvalidCommand),
+            };
+            self.inner
+                .get_cluster_operation(selector, &query)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn admit_cluster_node(
+        &self,
+        request: ffi::AdmitClusterNode,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = AdmitClusterNode {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                requested_slot: optional(request.requested_slot)?
+                    .map(ClusterNodeId::try_from)
+                    .transpose()?,
+                endpoint: request.endpoint.into(),
+                rack: optional(request.rack)?,
+                grant_verifier: serde_json::from_value(serde_json::Value::String(
+                    request.grant_verifier,
+                ))
+                .map_err(|_| IggyError::InvalidFormat)?,
+                expires_at: request.expires_at.into(),
+            };
+            self.inner
+                .admit_cluster_node(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn cancel_cluster_admission(
+        &self,
+        request: ffi::CancelClusterAdmission,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = CancelClusterAdmission {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                operation_id: request.operation_id,
+            };
+            self.inner
+                .cancel_cluster_admission(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn move_cluster_partition(
+        &self,
+        request: ffi::MoveClusterPartition,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = MoveClusterPartition {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                stream_id: request.stream_id,
+                topic_id: request.topic_id,
+                partition_id: request.partition_id,
+                target_nodes: request
+                    .target_nodes
+                    .into_iter()
+                    .map(ClusterNodeId::try_from)
+                    .collect::<Result<_, _>>()?,
+                primary_node: ClusterNodeId::try_from(request.primary_node)?,
+            };
+            self.inner
+                .move_cluster_partition(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn evacuate_cluster_node(
+        &self,
+        request: ffi::EvacuateClusterNode,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = EvacuateClusterNode {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                node_id: ClusterNodeId::try_from(request.node_id)?,
+            };
+            self.inner
+                .evacuate_cluster_node(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn redistribute_cluster_nodes(
+        &self,
+        request: ffi::RedistributeClusterNodes,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = RedistributeClusterNodes {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                node_ids: request
+                    .node_ids
+                    .into_iter()
+                    .map(ClusterNodeId::try_from)
+                    .collect::<Result<_, _>>()?,
+            };
+            self.inner
+                .redistribute_cluster_nodes(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn replace_cluster_node(
+        &self,
+        request: ffi::ReplaceClusterNode,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = ReplaceClusterNode {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                node_id: ClusterNodeId::try_from(request.node_id)?,
+                spare_node_id: ClusterNodeId::try_from(request.spare_node_id)?,
+            };
+            self.inner
+                .replace_cluster_node(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn maintain_cluster_node(
+        &self,
+        request: ffi::MaintainClusterNode,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = MaintainClusterNode {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                node_id: ClusterNodeId::try_from(request.node_id)?,
+            };
+            self.inner
+                .maintain_cluster_node(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn promote_metadata_voters(
+        &self,
+        request: ffi::PromoteMetadataVoters,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = PromoteMetadataVoters {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                nodes: request
+                    .nodes
+                    .into_iter()
+                    .map(ClusterNodeId::try_from)
+                    .collect::<Result<_, _>>()?,
+                primary_node: ClusterNodeId::try_from(request.primary_node)?,
+            };
+            self.inner
+                .promote_metadata_voters(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn remove_metadata_voter(
+        &self,
+        request: ffi::RemoveMetadataVoter,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = RemoveMetadataVoter {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                node: ClusterNodeId::try_from(request.node)?,
+                primary_node: ClusterNodeId::try_from(request.primary_node)?,
+            };
+            self.inner
+                .remove_metadata_voter(&request)
+                .await
+                .map(Into::into)
+        })
+    }
+
+    pub fn activate_release(
+        &self,
+        request: ffi::ActivateRelease,
+        info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMutation, String> {
+        execute(info, async {
+            let request = ActivateRelease {
+                request_id: request.request_id.parse()?,
+                expected_revision: request.expected_revision,
+                source_level: request.source_level,
+                target_level: request.target_level,
+            };
+            self.inner.activate_release(&request).await.map(Into::into)
+        })
+    }
+}
+
+impl From<ffi::ClusterNodeEndpoint> for ClusterNodeEndpoint {
+    fn from(value: ffi::ClusterNodeEndpoint) -> Self {
+        Self {
+            name: value.name,
+            ip: value.ip,
+            tcp: value.tcp,
+            quic: value.quic,
+            http: value.http,
+            websocket: value.websocket,
+            replica: value.replica,
+        }
+    }
+}
+
+impl From<ClusterNodeStop> for ffi::ClusterNodeStop {
+    fn from(value: ClusterNodeStop) -> Self {
+        match value {
+            ClusterNodeStop::Removed {
+                node_id,
+                incarnation,
+                decided_op,
+            } => Self {
+                kind: "removed".to_owned(),
+                node_id: node_id.get(),
+                incarnation: incarnation.to_string(),
+                decided_op,
+                safe: false,
+                primaries: 0,
+                revision: 0,
+            },
+            ClusterNodeStop::Assessed {
+                node_id,
+                safe,
+                primaries,
+                revision,
+            } => Self {
+                kind: "assessed".to_owned(),
+                node_id: node_id.get(),
+                incarnation: String::new(),
+                decided_op: 0,
+                safe,
+                primaries,
+                revision,
+            },
+        }
+    }
+}
+
+impl From<ClusterStoreBlocker> for ffi::ClusterStoreBlocker {
+    fn from(value: ClusterStoreBlocker) -> Self {
+        let (reason, start_offset) = match value.reason {
+            PartitionStoreBlocker::UnverifiedRoot => ("unverified_root", vec![]),
+            PartitionStoreBlocker::UnreadableSegment { start_offset } => {
+                ("unreadable_segment", vec![start_offset])
+            }
+        };
+        Self {
+            node: value.node.get(),
+            reason: reason.to_owned(),
+            start_offset,
+        }
+    }
+}
+
+impl From<ClusterNodeEndpoint> for ffi::ClusterNodeEndpoint {
+    fn from(value: ClusterNodeEndpoint) -> Self {
+        Self {
+            name: value.name,
+            ip: value.ip,
+            tcp: value.tcp,
+            quic: value.quic,
+            http: value.http,
+            websocket: value.websocket,
+            replica: value.replica,
+        }
+    }
+}
+
+impl From<ClusterObservation> for ffi::ClusterObservation {
+    fn from(value: ClusterObservation) -> Self {
+        Self {
+            observer: value.observer.get(),
+            observer_role: value.observer_role.to_string(),
+            metadata_view: value.metadata_view,
+            configuration_epoch: value.configuration_epoch,
+            served_at: value.served_at.as_micros(),
+        }
+    }
+}
+
+impl From<MemberObservation> for ffi::MemberObservation {
+    fn from(value: MemberObservation) -> Self {
+        Self {
+            reachability: value.reachability.to_string(),
+            ready: value.ready,
+            answer_age: value
+                .answer_age
+                .into_iter()
+                .map(|item| item.as_micros())
+                .collect(),
+        }
+    }
+}
+
+impl From<ClusterMember> for ffi::ClusterMember {
+    fn from(value: ClusterMember) -> Self {
+        Self {
+            node_id: value.node_id.get(),
+            endpoint: value.endpoint.into(),
+            rack: value.rack.into_iter().collect(),
+            intent: value.intent.to_string(),
+            committed_role: value.committed_role.to_string(),
+            storage_incarnation: value.storage_incarnation.to_string(),
+            observation: value.observation.into(),
+        }
+    }
+}
+
+impl From<Page<ClusterMember>> for ffi::ClusterMemberPage {
+    fn from(value: Page<ClusterMember>) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            next: value
+                .next
+                .into_iter()
+                .map(|cursor| cursor.to_string())
+                .collect(),
+        }
+    }
+}
+
+impl From<ClusterMembers> for ffi::ClusterMembers {
+    fn from(value: ClusterMembers) -> Self {
+        Self {
+            cluster_id: format!("{:032x}", value.cluster_id),
+            revision: value.revision,
+            observation: value.observation.into(),
+            active_operation: value.active_operation.into_iter().collect(),
+            members: value.members.into(),
+        }
+    }
+}
+
+impl From<ClusterActivationBlocker> for ffi::ClusterActivationBlocker {
+    fn from(value: ClusterActivationBlocker) -> Self {
+        Self {
+            reason: match value.reason {
+                ClusterActivationBlockerReason::Readiness => "readiness",
+                ClusterActivationBlockerReason::DurableCrossing => "durable_crossing",
+            }
+            .to_owned(),
+            namespace_id: value.namespace,
+            incarnation: value.incarnation,
+            configuration_epoch: value.configuration_epoch,
+            node_id: value.node_id.get(),
+            storage_incarnation: value.storage_incarnation.to_string(),
+        }
+    }
+}
+
+impl From<ClusterActivationStatus> for ffi::ClusterActivationStatus {
+    fn from(value: ClusterActivationStatus) -> Self {
+        Self {
+            source_level: value.source_level,
+            target_level: value.target_level,
+            groups_total: value.groups_total,
+            groups_crossed: value.groups_crossed,
+            used_entries: value.used_entries,
+            reserved_entries: value.reserved_entries,
+            remaining_entries: value.remaining_entries,
+            used_bytes: value.used_bytes,
+            reserved_bytes: value.reserved_bytes,
+            remaining_bytes: value.remaining_bytes,
+            blocker: value.blocker.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<ClusterPlacementStatus> for ffi::ClusterPlacementStatus {
+    fn from(value: ClusterPlacementStatus) -> Self {
+        Self {
+            phase: value.phase.to_string(),
+            operation_revision: value.operation_revision,
+            subject_nodes: value
+                .subject_nodes
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            awaiting_voters: value
+                .awaiting_voters
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            groups_remaining: value.groups_remaining,
+            moves_in_flight: value.moves_in_flight,
+            moves_started: value.moves_started,
+            moves_completed: value.moves_completed,
+            moves_abandoned: value.moves_abandoned,
+            last_progress_op: value.last_progress_op,
+            blocked_group: value.blocked_group.into_iter().collect(),
+            blocked_node: value
+                .blocked_node
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            choices: value
+                .choices
+                .into_iter()
+                .map(|item| item.to_string())
+                .collect(),
+            cancellable: value.cancellable,
+            stop: value.stop.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<ClusterMetadataTransition> for ffi::ClusterMetadataTransition {
+    fn from(value: ClusterMetadataTransition) -> Self {
+        Self {
+            phase: value.phase.to_string(),
+            target_epoch: value.target_epoch,
+            source_voters: value
+                .source_voters
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            target_voters: value
+                .target_voters
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            primary_node: value.primary_node.get(),
+            staged_nodes: value
+                .staged_nodes
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            cut_op: value.cut_op,
+            confirm_op: value.confirm_op,
+        }
+    }
+}
+
+impl From<ClusterGroupMovement> for ffi::ClusterGroupMovement {
+    fn from(value: ClusterGroupMovement) -> Self {
+        Self {
+            phase: value.phase.to_string(),
+            operation_id: value.operation_id,
+            target_epoch: value.target_epoch,
+            target_nodes: value
+                .target_nodes
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            primary_node: value
+                .primary_node
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            cut_op: value.cut_op,
+            confirm_op: value.confirm_op,
+            witnesses_needed: value.witnesses_needed,
+            witnesses_present: value
+                .witnesses_present
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            missing_nodes: value
+                .missing_nodes
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            released_nodes: value
+                .released_nodes
+                .into_iter()
+                .map(ClusterNodeId::get)
+                .collect(),
+            store_blocker: value.store_blocker.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<ClusterGroupActivation> for ffi::ClusterGroupActivation {
+    fn from(value: ClusterGroupActivation) -> Self {
+        Self {
+            barrier_op: value.barrier_op,
+            crossed: value.crossed,
+        }
+    }
+}
+
+impl From<ClusterGroupProgress> for ffi::ClusterGroupProgress {
+    fn from(value: ClusterGroupProgress) -> Self {
+        Self {
+            namespace_id: value.namespace,
+            created_revision: value.created_revision,
+            view: value.view,
+            commit: value.commit,
+            age: value.age.as_micros(),
+            stale: value.stale,
+            movement: value.movement.into_iter().map(Into::into).collect(),
+            activation: value.activation.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<Page<ClusterGroupProgress>> for ffi::ClusterGroupPage {
+    fn from(value: Page<ClusterGroupProgress>) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            next: value
+                .next
+                .into_iter()
+                .map(|cursor| cursor.to_string())
+                .collect(),
+        }
+    }
+}
+
+impl From<ClusterOperation> for ffi::ClusterOperation {
+    fn from(value: ClusterOperation) -> Self {
+        Self {
+            operation_id: value.operation_id,
+            request_id: value.request_id.to_string(),
+            kind: value.kind.to_string(),
+            state: value.state.to_string(),
+            revision: value.revision,
+            node_id: value.node_id.get(),
+            created_at: value.created_at.as_micros(),
+            expires_at: value.expires_at.as_micros(),
+            updated_op: value.updated_op,
+            bound_incarnation: value.bound_incarnation.to_string(),
+            blocker: value.blocker.to_string(),
+            observation: value.observation.into(),
+            placement: value.placement.into_iter().map(Into::into).collect(),
+            metadata: value.metadata.into_iter().map(Into::into).collect(),
+            activation: value.activation.into_iter().map(Into::into).collect(),
+            groups: value.groups.into(),
+        }
+    }
+}
+
+impl From<ClusterMutation> for ffi::ClusterMutation {
+    fn from(value: ClusterMutation) -> Self {
+        Self {
+            operation_id: value.operation_id,
+            revision: value.revision,
+            node_id: value.node_id.get(),
+            existing: value.existing,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_vectors_keep_grants_and_full_width_fields() {
+        let shared = include_str!("../../../core/common/fixtures/cluster_scaling.json");
+        assert_eq!(
+            include_str!("../tests/fixtures/cluster_scaling.json"),
+            shared
+        );
+        let fixture: serde_json::Value = serde_json::from_str(shared).unwrap();
+        let grants = &fixture["join_grant"];
+        for case in grants["cases"].as_array().unwrap() {
+            assert_eq!(
+                derive_join_grant_verifier(
+                    case["cluster_id_hex"].as_str().unwrap(),
+                    grants["secret_hex"].as_str().unwrap()
+                )
+                .unwrap(),
+                case["verifier_hex"]
+            );
+        }
+        let members = ffi::ClusterMembers::from(
+            serde_json::from_value::<ClusterMembers>(fixture["members"]["http_json"].clone())
+                .unwrap(),
+        );
+        assert_eq!(members.members.items[1].node_id, 31);
+        assert_eq!(members.active_operation, [9_007_199_254_740_994]);
+        let operation = ffi::ClusterOperation::from(
+            serde_json::from_value::<ClusterOperation>(
+                fixture["operations"]["activation_nonempty_http_json"].clone(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(operation.groups.items.len(), 2);
+        assert_eq!(operation.activation[0].blocker.len(), 1);
+    }
+}

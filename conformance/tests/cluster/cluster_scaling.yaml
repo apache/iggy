@@ -1,0 +1,398 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  Horizontal scaling membership reads, maintenance lifecycle, voter and partition move refusals,
+  and epoch-aware partition route negotiation.
+run_on:
+  - topology: cluster
+    capabilities: [cluster_scaling]
+
+tests:
+  - description: Read cluster identity and paginate cluster members in ascending and descending order.
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: client0
+        name: get_cluster_identity
+        expect_result:
+          name: {$$type: string}
+          cluster_uid: {$$type: string}
+      - object: client0
+        name: get_cluster_members_page
+        eventually: 15s
+        expect_result:
+          cluster_id: {$$capture: cluster_id}
+          revision: {$$gte: 0}
+          active_operation: null
+          observation:
+            observer: 0
+            observer_role: primary
+          members:
+            next: {$$exists: false}
+            items:
+              - node_id: 0
+                intent: voter
+                committed_role: voter
+                storage_incarnation: {$$not: "00000000000000000000000000000000"}
+              - node_id: 1
+                intent: voter
+                committed_role: voter
+                storage_incarnation: {$$not: "00000000000000000000000000000000"}
+      - object: client0
+        name: get_cluster_members_page
+        arguments: {limit: 1}
+        expect_result:
+          cluster_id: {$$ref: cluster_id}
+          members:
+            items:
+              - node_id: 0
+            next: {$$capture: next_cursor}
+      - object: client0
+        name: get_cluster_members_page
+        arguments: {limit: 1, cursor: {$$ref: next_cursor}}
+        expect_result:
+          cluster_id: {$$ref: cluster_id}
+          members:
+            items:
+              - node_id: 1
+            next: {$$exists: false}
+      - object: client0
+        name: get_cluster_members_page
+        arguments: {descending: true}
+        expect_result:
+          cluster_id: {$$ref: cluster_id}
+          members:
+            items:
+              - node_id: 1
+              - node_id: 0
+            next: {$$exists: false}
+
+  - description: Open, replay, inspect and cancel a maintenance window.
+    create_entities:
+      - client: {id: client0, node: leader}
+      - client: {id: client1, node: follower}
+    operations:
+      - object: client0
+        name: get_cluster_members_page
+        expect_result:
+          revision: {$$capture: rev0}
+      - object: client0
+        name: maintain_cluster_node
+        arguments:
+          request_id: "11111111111111111111111111111101"
+          expected_revision: {$$ref: rev0}
+          node_id: 1
+        expect_result:
+          operation_id: {$$capture: op_id}
+          revision: {$$capture: rev1}
+          node_id: 1
+          existing: false
+      - object: client0
+        name: maintain_cluster_node
+        arguments:
+          request_id: "11111111111111111111111111111101"
+          expected_revision: {$$ref: rev0}
+          node_id: 1
+        expect_result:
+          operation_id: {$$ref: op_id}
+          revision: {$$ref: rev1}
+          node_id: 1
+          existing: true
+      - object: client0
+        name: maintain_cluster_node
+        arguments:
+          request_id: "11111111111111111111111111111101"
+          expected_revision: {$$ref: rev0}
+          node_id: 0
+        expect_error: {name: cluster_request_mismatch}
+      - object: client0
+        name: maintain_cluster_node
+        arguments:
+          request_id: "11111111111111111111111111111102"
+          expected_revision: {$$ref: rev0}
+          node_id: 1
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: get_cluster_operation
+        arguments: {selector: active}
+        expect_result:
+          operation_id: {$$ref: op_id}
+          request_id: "11111111111111111111111111111101"
+          kind: maintenance
+          state: in_progress
+          node_id: 1
+          placement:
+            phase: maintaining
+            cancellable: true
+            subject_nodes: [1]
+      - object: client0
+        name: get_cluster_operation
+        arguments:
+          selector: {operation: {$$ref: op_id}}
+        expect_result:
+          operation_id: {$$ref: op_id}
+          kind: maintenance
+          state: in_progress
+          node_id: 1
+      - object: client1
+        name: get_cluster_operation
+        arguments:
+          selector: {request: "11111111111111111111111111111101"}
+        expect_result:
+          operation_id: {$$ref: op_id}
+          kind: maintenance
+          state: in_progress
+          node_id: 1
+      - object: client0
+        name: cancel_cluster_admission
+        arguments:
+          request_id: "11111111111111111111111111111103"
+          expected_revision: {$$ref: rev1}
+          operation_id: {$$ref: op_id}
+        expect_result:
+          operation_id: {$$ref: op_id}
+          revision: {$$capture: rev2}
+          node_id: 1
+          existing: false
+      - object: client0
+        name: get_cluster_operation
+        arguments:
+          selector: {operation: {$$ref: op_id}}
+        expect_result:
+          operation_id: {$$ref: op_id}
+          state: cancelled
+          placement:
+            phase: cancelled
+            cancellable: false
+      - object: client0
+        name: cancel_cluster_admission
+        arguments:
+          request_id: "11111111111111111111111111111104"
+          expected_revision: {$$ref: rev2}
+          operation_id: {$$ref: op_id}
+        expect_error: {name: cluster_operation_finished}
+
+  - description: Refuse conflicting voter promotion and unknown voter removal.
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: client0
+        name: get_cluster_members_page
+        expect_result:
+          revision: {$$capture: rev}
+      - object: client0
+        name: promote_metadata_voters
+        arguments:
+          request_id: "22222222222222222222222222222201"
+          expected_revision: {$$ref: rev}
+          nodes: [1]
+          primary_node: 0
+        expect_error: {name: cluster_node_conflict}
+      - object: client0
+        name: remove_metadata_voter
+        arguments:
+          request_id: "22222222222222222222222222222202"
+          expected_revision: {$$ref: rev}
+          node: 9
+          primary_node: 0
+        expect_error: {name: cluster_not_metadata_voter}
+
+  - description: Refuse partition moves with a stale revision or invalid target.
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: admin
+        name: create_stream
+        arguments: {name: move-refusals}
+        expect_result: {id: {$$capture: stream_id}}
+      - object: admin
+        name: create_topic
+        arguments:
+          stream_id: {$$ref: stream_id}
+          name: events
+          partitions_count: 1
+          message_expiry: never
+        expect_result: {id: {$$capture: topic_id}}
+      - object: client0
+        name: get_cluster_members_page
+        expect_result:
+          revision: {$$capture: rev0}
+      - object: client0
+        name: maintain_cluster_node
+        arguments:
+          request_id: "33333333333333333333333333333301"
+          expected_revision: {$$ref: rev0}
+          node_id: 1
+        expect_result:
+          operation_id: {$$capture: op_id}
+          revision: {$$capture: rev1}
+      - object: client0
+        name: cancel_cluster_admission
+        arguments:
+          request_id: "33333333333333333333333333333302"
+          expected_revision: {$$ref: rev1}
+          operation_id: {$$ref: op_id}
+        expect_result:
+          revision: {$$capture: rev2}
+      - object: client0
+        name: move_cluster_partition
+        arguments:
+          request_id: "33333333333333333333333333333303"
+          expected_revision: {$$ref: rev0}
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 0
+          target_nodes: [0, 1]
+          primary_node: 0
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: move_cluster_partition
+        arguments:
+          request_id: "33333333333333333333333333333304"
+          expected_revision: {$$ref: rev2}
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 0
+          target_nodes: [0, 1]
+          primary_node: 0
+        expect_error: {name: cluster_move_target_unchanged}
+      - object: client0
+        name: move_cluster_partition
+        arguments:
+          request_id: "33333333333333333333333333333305"
+          expected_revision: {$$ref: rev2}
+          stream_id: {$$ref: stream_id}
+          topic_id: {$$ref: topic_id}
+          partition_id: 0
+          target_nodes: [0, 2]
+          primary_node: 1
+        expect_error: {name: cluster_move_primary_not_in_target}
+
+  - description: Capable clients advertise ROUTES_BY_EPOCH and resolve routes with partition.epoch_route.
+    run_on:
+      - topology: cluster
+        transports: [tcp]
+        capabilities: [cluster_scaling]
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: admin
+        name: create_stream
+        arguments: {name: epoch-routes}
+      - object: admin
+        name: create_topic
+        arguments:
+          stream_id: epoch-routes
+          name: events
+          partitions_count: 1
+          message_expiry: never
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: epoch-routes
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{id: "1", payload: routed}]
+    expect_frames:
+      - client: "@leader"
+        commands: [user.login_register]
+        direction: request
+        frames:
+          - {outcome: forwarded, routes_by_epoch: false}
+      - client: "@leader"
+        commands: [session.bind]
+        direction: request
+        frames:
+          - {outcome: forwarded, routes_by_epoch: true}
+      - client: ["@leader", "@follower"]
+        commands: [partition.route]
+        direction: request
+        frames: []
+      - client: ["@leader", "@follower"]
+        commands: [partition.epoch_route]
+        direction: request
+        frames:
+          - {code: 110, command: partition.epoch_route, outcome: forwarded}
+    outcome:
+      - name: poll_messages
+        arguments:
+          stream_id: epoch-routes
+          topic_id: events
+          partition_id: 0
+          strategy: first
+          count: 10
+        expect_result:
+          count: 1
+          messages: [{offset: 0, id: "1", payload: routed}]
+
+  - description: Refuse admission, placement and activation at a stale full-width revision.
+    create_entities:
+      - client: {id: client0, node: leader}
+    operations:
+      - object: client0
+        name: get_cluster_members_page
+        expect_result:
+          revision: {$$capture: current}
+          active_operation: null
+      - object: client0
+        name: admit_cluster_node
+        arguments:
+          request_id: "fedcba98765432100123456789abcdef"
+          expected_revision: 18446744073709551615
+          requested_slot: 31
+          endpoint: {name: candidate, ip: "127.0.0.1", tcp: 8090, replica: 8191}
+          rack: rack-a
+          grant_verifier: "88337b5d9c76bc67c9f36e80581ca157ee962004979b35ff7c58f4cf83a73ad1"
+          expires_at_us: 9007199254740993
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: evacuate_cluster_node
+        arguments:
+          request_id: "44444444444444444444444444444402"
+          expected_revision: 18446744073709551615
+          node_id: 1
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: redistribute_cluster_nodes
+        arguments:
+          request_id: "44444444444444444444444444444403"
+          expected_revision: 18446744073709551615
+          node_ids: [0, 1]
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: replace_cluster_node
+        arguments:
+          request_id: "44444444444444444444444444444404"
+          expected_revision: 18446744073709551615
+          node_id: 1
+          spare_node_id: 31
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: activate_release
+        arguments:
+          request_id: "44444444444444444444444444444405"
+          expected_revision: 18446744073709551615
+          source_level: 1
+          target_level: 2
+        expect_error: {name: cluster_revision_changed}
+      - object: client0
+        name: get_cluster_members_page
+        expect_result:
+          revision: {$$ref: current}
+          active_operation: null

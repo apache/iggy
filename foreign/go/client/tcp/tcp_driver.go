@@ -35,6 +35,10 @@ func (e *completedResultError) Error() string { return e.err.Error() }
 func (e *completedResultError) Unwrap() error { return e.err }
 
 func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8) ([]byte, error) {
+	return c.driveWithProtocol(ctx, code, query, frame, exact, replica, nil)
+}
+
+func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8, replyProtocol *uint32) ([]byte, error) {
 	ctx, cancel := c.operationContext(ctx)
 	defer cancel()
 	epoch := c.callEpoch(ctx)
@@ -207,6 +211,7 @@ func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, fra
 			operation = &pendingOperation{id: vsr.StampedRequestID(frozen), code: code, query: append([]byte(nil), query...), fence: fence, frame: newOperationFrame(frozen, nil), replica: replica}
 		}
 		operation.budget = budget
+		operation.replyProtocol = replyProtocol
 		operation.frame.uncancellable = committing
 		if committing && !c.startCommit() {
 			return nil, ierror.ErrClientShutdown
@@ -523,6 +528,9 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			}
 			c.refreshMembership(operation.code, operation.frame.data[vsr.HeaderSize:])
 			c.refreshAssignment(operation, &reply.header, outcome.Body)
+			if operation.replyProtocol != nil {
+				*operation.replyProtocol = link.protocolAt(operation.fence)
+			}
 			return outcome.Body, nil
 		}
 		if committing {

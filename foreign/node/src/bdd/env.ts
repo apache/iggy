@@ -35,6 +35,8 @@ const getAddress = (name: string): [string, number] => {
 
 export const getServerAddress = (): [string, number] => getAddress('IGGY_TCP_ADDRESS');
 
+export const getLeaderAddress = (): [string, number] => getAddress('IGGY_TCP_ADDRESS_LEADER');
+
 export const getNoQuorumAddress = (): [string, number] => getAddress('IGGY_TCP_ADDRESS_NO_QUORUM');
 
 export const getRootCredentials = () => ({

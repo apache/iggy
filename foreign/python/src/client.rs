@@ -36,6 +36,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::client_info::{ClientInfo as PyClientInfo, ClientInfoDetails as PyClientInfoDetails};
+use crate::cluster::{
+    ClusterIdentity as PyClusterIdentity, ClusterMembers as PyClusterMembers,
+    ClusterMetadata as PyClusterMetadata, ClusterMutation as PyClusterMutation,
+    ClusterNodeEndpoint as PyClusterNodeEndpoint, ClusterOperation as PyClusterOperation,
+    build_activate_release, build_admit_cluster_node, build_cancel_cluster_admission,
+    build_evacuate_cluster_node, build_maintain_cluster_node, build_move_cluster_partition,
+    build_promote_metadata_voters, build_redistribute_cluster_nodes, build_remove_metadata_voter,
+    build_replace_cluster_node, resolve_operation_selector, resolve_page_cursor,
+};
 use crate::config::PyClientConfig;
 use crate::consumer::{
     Consumer as PyConsumer, ConsumerGroup as PyConsumerGroup,
@@ -341,6 +350,18 @@ fn to_value_error<E: Display>(error: E) -> PyErr {
     PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
 }
 
+fn cluster_mutation(
+    py: Python<'_>,
+    mutation: impl Future<Output = Result<ClusterMutation, IggyError>> + Send + 'static,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        mutation
+            .await
+            .map(PyClusterMutation::from)
+            .map_err(to_runtime_error)
+    })
+}
+
 fn reset_keys(reset: Option<Vec<OptionKey>>) -> BTreeSet<RustOptionKey> {
     reset
         .into_iter()
@@ -643,6 +664,510 @@ impl IggyClient {
                 .await
                 .map_err(to_runtime_error)
         })
+    }
+
+    /// Get cluster metadata including node replica ids, endpoints, roles, and statuses.
+    ///
+    /// Requires authentication.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMetadata`.
+    ///
+    /// Raises:
+    ///     IggyError: If the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMetadata]", imports=("collections.abc")))]
+    fn get_cluster_metadata<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let metadata = inner
+                .get_cluster_metadata()
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(PyClusterMetadata::from(metadata))
+        })
+    }
+
+    /// Get the stable identity of the cluster: its name, geo origin, and `cluster_uid`.
+    ///
+    /// Requires authentication, and no special permission.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterIdentity`.
+    ///
+    /// Raises:
+    ///     IggyError: If the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterIdentity]", imports=("collections.abc")))]
+    fn get_cluster_identity<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let identity = inner
+                .get_cluster_identity()
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(PyClusterIdentity::from_parts(
+                identity.name,
+                identity.geo_origin,
+                identity.cluster_uid.map(|uid| uid.to_string()),
+            ))
+        })
+    }
+
+    /// Read one page of cluster members in node id order with observer evidence.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     after: Cursor from a previous page's `next` attribute, or `None` for the first page.
+    ///     limit: Maximum members per page, or `None` for the server default.
+    ///     descending: Walk in descending node id order when `True`.
+    ///     cursor: Alias for `after`. Do not pass both.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMembers`.
+    ///
+    /// Raises:
+    ///     ValueError: If both `after` and `cursor` are provided.
+    ///     IggyError: If the query is invalid or the request fails.
+    #[pyo3(signature = (after=None, limit=None, descending=false, *, cursor=None, order=None))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMembers]", imports=("collections.abc")))]
+    fn get_cluster_members_page<'a>(
+        &self,
+        py: Python<'a>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] after: Option<&str>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
+        descending: bool,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
+        #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let page_cursor = resolve_page_cursor(after, cursor)?;
+        let query = validated_page_query(order, descending, limit, page_cursor)?;
+        let inner = self.inner.clone();
+
+        future_into_py(py, async move {
+            let members = inner
+                .get_cluster_members_page(&query)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(PyClusterMembers::from(members))
+        })
+    }
+
+    /// Read one cluster operation with one page of its partition group progress.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     selector_kind: `"active"`, `"operation"`, `"request"`, a `ClusterOperationSelector`,
+    ///         or `None` (inferred from `operation_id`/`request_id`, defaulting to `"active"`).
+    ///     operation_id: Numeric operation id when selecting by operation.
+    ///     request_id: 32-hex-character request id when selecting by request.
+    ///     after: Cursor from a previous operation page's `next` attribute, or `None`.
+    ///     limit: Maximum group progress entries per page, or `None` for the server default.
+    ///     cursor: Alias for `after`. Do not pass both.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterOperation`.
+    ///
+    /// Raises:
+    ///     ValueError: If the selector arguments or `request_id` are invalid.
+    ///     IggyError: If the query is invalid or the request fails.
+    #[pyo3(signature = (selector_kind=None, operation_id=None, request_id=None, after=None, limit=None, *, cursor=None, order=None, descending=false))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterOperation]", imports=("collections.abc")))]
+    #[allow(clippy::too_many_arguments)]
+    fn get_cluster_operation<'a>(
+        &self,
+        py: Python<'a>,
+        #[gen_stub(override_type(type_repr = "ClusterOperationSelector | builtins.str | None"))]
+        selector_kind: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] operation_id: Option<u64>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] request_id: Option<&str>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] after: Option<&str>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
+        #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
+        descending: bool,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let selector = resolve_operation_selector(selector_kind, operation_id, request_id)?;
+        let page_cursor = resolve_page_cursor(after, cursor)?;
+        let query = validated_page_query(order, descending, limit, page_cursor)?;
+        let inner = self.inner.clone();
+
+        future_into_py(py, async move {
+            let operation = inner
+                .get_cluster_operation(selector, &query)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(PyClusterOperation::from(operation))
+        })
+    }
+
+    /// Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
+    ///
+    /// Requires root or the global `manage_servers` permission. Reuse `request_id`
+    /// and `expected_revision` on uncertain retries.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     endpoint: Joining node addresses as `ClusterNodeEndpoint`.
+    ///     grant_verifier: 64-hex-character BLAKE3 verifier derived from `JoinGrantSecret`.
+    ///     expires_at_us: Grant expiry timestamp in Unix microseconds.
+    ///     requested_slot: Optional node slot in `0..32`; `None` picks the lowest free slot.
+    ///     rack: Optional rack label for the node.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id`, `grant_verifier`, or `requested_slot` is invalid.
+    ///     IggyError: If the server refuses the admission or the request fails.
+    #[pyo3(signature = (request_id, expected_revision, endpoint, grant_verifier, expires_at_us, requested_slot=None, rack=None))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    #[allow(clippy::too_many_arguments)]
+    fn admit_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        endpoint: &PyClusterNodeEndpoint,
+        grant_verifier: &str,
+        expires_at_us: u64,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] requested_slot: Option<u8>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] rack: Option<String>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let admission = build_admit_cluster_node(
+            request_id,
+            expected_revision,
+            endpoint,
+            grant_verifier,
+            expires_at_us,
+            requested_slot,
+            rack,
+        )?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.admit_cluster_node(&admission).await },
+        )
+    }
+
+    /// Cancel a pending or expired admission, or stop a placement or maintenance operation.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     operation_id: Numeric id of the operation to cancel.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` is invalid.
+    ///     IggyError: If the server refuses the cancellation or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn cancel_cluster_admission<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        operation_id: u64,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let cancellation =
+            build_cancel_cluster_admission(request_id, expected_revision, operation_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move {
+            inner.cancel_cluster_admission(&cancellation).await
+        })
+    }
+
+    /// Move one partition's consensus group to an ordered list of target nodes.
+    ///
+    /// Requires root or the global `manage_servers` permission. The order of
+    /// `target_nodes` is preserved verbatim.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     stream_id: Numeric stream id.
+    ///     topic_id: Numeric topic id.
+    ///     partition_id: Numeric partition id.
+    ///     target_nodes: Ordered target node slots in `0..32`.
+    ///     primary_node: Target node slot that leads the target configuration first.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or any node slot is invalid.
+    ///     IggyError: If the server refuses the move or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    #[allow(clippy::too_many_arguments)]
+    fn move_cluster_partition<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        stream_id: u32,
+        topic_id: u32,
+        partition_id: u32,
+        target_nodes: Vec<u8>,
+        primary_node: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let movement = build_move_cluster_partition(
+            request_id,
+            expected_revision,
+            stream_id,
+            topic_id,
+            partition_id,
+            target_nodes,
+            primary_node,
+        )?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.move_cluster_partition(&movement).await },
+        )
+    }
+
+    /// Evacuate every partition copy off `node_id` and retire it.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     node_id: Node slot in `0..32` to evacuate.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or `node_id` is invalid.
+    ///     IggyError: If the server refuses the evacuation or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn evacuate_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_id: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let evacuation = build_evacuate_cluster_node(request_id, expected_revision, node_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.evacuate_cluster_node(&evacuation).await },
+        )
+    }
+
+    /// Redistribute partition copies onto the given node slots.
+    ///
+    /// Requires root or the global `manage_servers` permission. The order of
+    /// `node_ids` is preserved verbatim.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     node_ids: Node slots in `0..32` receiving copies (strictly ascending for server validation).
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or any node slot is invalid.
+    ///     IggyError: If the server refuses the redistribution or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn redistribute_cluster_nodes<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_ids: Vec<u8>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let redistribution =
+            build_redistribute_cluster_nodes(request_id, expected_revision, node_ids)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move {
+            inner.redistribute_cluster_nodes(&redistribution).await
+        })
+    }
+
+    /// Replace `node_id` with an empty admitted spare node `spare_node_id`.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     node_id: Node slot in `0..32` to replace.
+    ///     spare_node_id: Empty spare node slot in `0..32`.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or either node slot is invalid.
+    ///     IggyError: If the server refuses the replacement or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn replace_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_id: u8,
+        spare_node_id: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let replacement =
+            build_replace_cluster_node(request_id, expected_revision, node_id, spare_node_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.replace_cluster_node(&replacement).await },
+        )
+    }
+
+    /// Open a maintenance window on `node_id` to drain its primary duties.
+    ///
+    /// Requires root or the global `manage_servers` permission. Cancel the
+    /// resulting operation to close the maintenance window.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     node_id: Node slot in `0..32` to place into maintenance.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or `node_id` is invalid.
+    ///     IggyError: If the server refuses maintenance or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn maintain_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_id: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let maintenance = build_maintain_cluster_node(request_id, expected_revision, node_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move {
+            inner.maintain_cluster_node(&maintenance).await
+        })
+    }
+
+    /// Promote bound learner nodes to voting members of the metadata group.
+    ///
+    /// Requires root or the global `manage_servers` permission. The order of
+    /// `nodes` is preserved verbatim.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     nodes: Ordered learner node slots in `0..32` to promote.
+    ///     primary_node: Voter slot in `0..32` that leads the new configuration first.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or any node slot is invalid.
+    ///     IggyError: If the server refuses the promotion or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn promote_metadata_voters<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        nodes: Vec<u8>,
+        primary_node: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let request =
+            build_promote_metadata_voters(request_id, expected_revision, nodes, primary_node)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.promote_metadata_voters(&request).await },
+        )
+    }
+
+    /// Remove one voter from the metadata group while keeping it a cluster member.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     node: Voter node slot in `0..32` to remove.
+    ///     primary_node: Remaining voter slot in `0..32` that leads the new configuration first.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` or either node slot is invalid.
+    ///     IggyError: If the server refuses the removal or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn remove_metadata_voter<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node: u8,
+        primary_node: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let request =
+            build_remove_metadata_voter(request_id, expected_revision, node, primary_node)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.remove_metadata_voter(&request).await },
+        )
+    }
+
+    /// Start a coordinated release activation from `source_level` to `target_level`.
+    ///
+    /// Requires root or the global `manage_servers` permission. Reuse `request_id`
+    /// and `expected_revision` on uncertain retries.
+    ///
+    /// Args:
+    ///     request_id: Nonzero 32-hex-character request id.
+    ///     expected_revision: Membership revision from `get_cluster_members_page`.
+    ///     source_level: Expected current release level.
+    ///     target_level: Release level to publish once every group crosses its barrier.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     ValueError: If `request_id` is invalid.
+    ///     IggyError: If the server refuses the activation or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn activate_release<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        source_level: u32,
+        target_level: u32,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let request =
+            build_activate_release(request_id, expected_revision, source_level, target_level)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move { inner.activate_release(&request).await })
     }
 
     /// Describe the option catalog for a resource scope.

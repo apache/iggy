@@ -1,0 +1,196 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+package org.apache.iggy.client.blocking.http;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.Unpooled;
+import org.apache.iggy.RustSources;
+import org.apache.iggy.cluster.ClusterMembers;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterNodeEndpoint;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
+import org.apache.iggy.cluster.ClusterRequestId;
+import org.apache.iggy.cluster.ClusterUid;
+import org.apache.iggy.cluster.JoinGrant;
+import org.apache.iggy.exception.IggyMalformedResponseException;
+import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.partition.PartitionRoute;
+import org.apache.iggy.serde.ClusterDeserializer;
+import org.apache.iggy.serde.ClusterSerializer;
+import org.apache.iggy.system.PageQuery;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+
+import java.io.IOException;
+import java.math.BigInteger;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.function.Function;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class ClusterScalingTest {
+    private static final ClusterRequestId REQUEST = ClusterRequestId.parse("fedcba98765432100123456789abcdef");
+    private static final BigInteger REVISION = BigInteger.ONE.shiftLeft(53).add(BigInteger.ONE);
+    private static final BigInteger HIGH = BigInteger.ONE.shiftLeft(63);
+    private static final PageQuery FIRST = PageQuery.builder().build();
+    private static JsonNode fixture;
+
+    @BeforeAll
+    static void load() throws IOException {
+        fixture = ObjectMapperFactory.getInstance()
+                .readTree(RustSources.read("core/common/fixtures/cluster_scaling.json"));
+    }
+
+    @Test
+    void derivesGrantVerifiersFromBothClusterIds() {
+        var grants = fixture.get("join_grant");
+        byte[] secret = HexFormat.of().parseHex(grants.get("secret_hex").asString());
+        for (var vector : grants.get("cases")) {
+            var id = ClusterUid.parse(vector.get("cluster_id_hex").asString());
+            assertThat(JoinGrant.deriveJoinGrantVerifier(id, secret))
+                    .isEqualTo(vector.get("verifier_hex").asString());
+        }
+    }
+
+    @Test
+    void preservesEpochAndMetadataInBothRouteLayouts() {
+        var routes = fixture.get("routes");
+        var legacy = read(routes.get("legacy_105_hex"), PartitionRoute::decode);
+        var epoch = read(routes.get("epoch_110_hex"), data -> PartitionRoute.decode(data, true));
+        assertThat(legacy.metadataOp()).isEqualTo(HIGH);
+        assertThat(epoch.incarnation()).isEqualTo(REVISION);
+        assertThat(epoch.configurationEpoch())
+                .isEqualTo(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE));
+        assertThat(epoch.metadataOp()).isEqualTo(HIGH);
+        assertThat(epoch.primaryReplica()).isEqualTo(31);
+        assertThatThrownBy(() -> read(routes.get("epoch_110_hex"), PartitionRoute::decode))
+                .isInstanceOf(IggyMalformedResponseException.class);
+    }
+
+    @Test
+    void preservesMemberObservationsAndSelectors() {
+        var members = fixture.get("members");
+        assertHex(ClusterSerializer.members(FIRST), members.get("request_hex"));
+        var result = read(members.get("response_hex"), ClusterDeserializer::members);
+        assertThat(result)
+                .isEqualTo(
+                        ObjectMapperFactory.getInstance().treeToValue(members.get("http_json"), ClusterMembers.class));
+        var selectors = fixture.get("operations").get("selectors");
+        assertHex(
+                ClusterSerializer.operation(new ClusterOperationSelector.Active(), FIRST), selectors.get("active_hex"));
+        assertHex(
+                ClusterSerializer.operation(new ClusterOperationSelector.Operation(REVISION), FIRST),
+                selectors.get("operation_hex"));
+        assertHex(
+                ClusterSerializer.operation(new ClusterOperationSelector.Request(REQUEST), FIRST),
+                selectors.get("request_hex"));
+    }
+
+    @Test
+    void readsOnlyTheNegotiatedLayoutAndMatchesHttp() {
+        var operations = fixture.get("operations");
+        for (String key : operations.propertyNames()) {
+            if (!key.endsWith("_hex")) {
+                continue;
+            }
+            String name = key.substring(0, key.indexOf("_0_12_"));
+            int version = key.contains("0_12_3") ? 12291 : key.contains("0_12_4") ? 12292 : 12293;
+            var expected = ObjectMapperFactory.getInstance()
+                    .treeToValue(operations.get(name + "_http_json"), ClusterOperation.class);
+            var decoded = read(operations.get(key), data -> ClusterDeserializer.operation(data, version | (1 << 30)));
+            assertThat(decoded).as(key).isEqualTo(expected);
+        }
+        assertThatThrownBy(() -> read(
+                        operations.get("activation_nonempty_0_12_5_hex"),
+                        data -> ClusterDeserializer.operation(data, 12292)))
+                .isInstanceOf(IggyMalformedResponseException.class);
+        assertThatThrownBy(() -> read(
+                        operations.get("evacuation_removed_0_12_4_hex"),
+                        data -> ClusterDeserializer.operation(data, 12291)))
+                .isInstanceOf(IggyMalformedResponseException.class);
+    }
+
+    @Test
+    void encodesEveryClusterActionAndRefusesInvalidNodeAndRequestIds() {
+        var endpoint = new ClusterNodeEndpoint("joiner-31", "10.0.0.31", 8090, 8080, 3000, 8092, 8091);
+        String verifier = fixture.get("join_grant")
+                .get("cases")
+                .get(1)
+                .get("verifier_hex")
+                .asString();
+        mutation(
+                "admit",
+                new ClusterRequest.AdmitClusterNode(
+                        REQUEST,
+                        REVISION,
+                        Optional.of(31),
+                        endpoint,
+                        Optional.of("rack-z"),
+                        verifier,
+                        BigInteger.valueOf(1_700_000_060_000_000L)));
+        mutation("cancel", new ClusterRequest.CancelClusterAdmission(REQUEST, REVISION, HIGH));
+        mutation(
+                "move_partition",
+                new ClusterRequest.MoveClusterPartition(REQUEST, REVISION, 3, 4, 5, List.of(31, 1, 2), 31));
+        mutation("evacuate", new ClusterRequest.EvacuateClusterNode(REQUEST, REVISION, 2));
+        mutation("redistribute", new ClusterRequest.RedistributeClusterNodes(REQUEST, REVISION, List.of(3, 31)));
+        mutation("replace", new ClusterRequest.ReplaceClusterNode(REQUEST, REVISION, 2, 31));
+        mutation("maintain", new ClusterRequest.MaintainClusterNode(REQUEST, REVISION, 1));
+        mutation("promote_voters", new ClusterRequest.PromoteMetadataVoters(REQUEST, REVISION, List.of(31, 4), 31));
+        mutation("remove_voter", new ClusterRequest.RemoveMetadataVoter(REQUEST, REVISION, 2, 0));
+        mutation("activate_release", new ClusterRequest.ActivateRelease(REQUEST, REVISION, 1, 2));
+        var response = fixture.get("mutations");
+        var mutation = read(response.get("response_hex"), ClusterDeserializer::mutation);
+        assertThat(mutation)
+                .isEqualTo(ObjectMapperFactory.getInstance()
+                        .treeToValue(response.get("response_http_json"), ClusterMutation.class));
+        assertThatThrownBy(() -> new ClusterRequestId(BigInteger.ZERO)).isInstanceOf(IggyServerException.class);
+        assertThatThrownBy(() -> new ClusterRequest.MaintainClusterNode(REQUEST, REVISION, 32))
+                .isInstanceOf(IggyServerException.class);
+    }
+
+    private static void mutation(String name, ClusterRequest request) {
+        assertHex(ClusterSerializer.mutation(request), fixture.get("mutations").get(name + "_hex"));
+    }
+
+    private static void assertHex(ByteBuf data, JsonNode expected) {
+        try {
+            assertThat(ByteBufUtil.hexDump(data)).isEqualTo(expected.asString());
+        } finally {
+            data.release();
+        }
+    }
+
+    private static <T> T read(JsonNode hex, Function<ByteBuf, T> decode) {
+        var data = Unpooled.wrappedBuffer(HexFormat.of().parseHex(hex.asString()));
+        try {
+            return decode.apply(data);
+        } finally {
+            data.release();
+        }
+    }
+}

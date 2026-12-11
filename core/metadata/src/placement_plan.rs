@@ -35,8 +35,7 @@ use iggy_binary_protocol::responses::cluster::{
     WireGroupMovement, WireMetadataTransitionStatus, WireNodeStop, WirePlacementStatus,
 };
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
+use std::collections::BTreeMap;
 
 const SLOTS: usize = CLUSTER_NODE_SLOTS as usize;
 
@@ -73,6 +72,10 @@ pub enum PlacementPlan {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlacementWalk {
     cursor: Option<GroupPosition>,
+    feasibility_key: Option<(u64, u64, u32, u64)>,
+    feasible: bool,
+    /// Where an in-progress bounded final-layout feasibility scan resumes.
+    feasibility_cursor: Option<GroupPosition>,
 }
 
 /// What holds a placement operation or the stop of a node: the reason, and
@@ -209,43 +212,68 @@ fn assess_stop(
             Some(node),
         ));
     }
-    let voters = nodes_of(inner.cluster.metadata_voters(static_roster));
-    let up_after_stop = context.available & !planned & !node_mask(&[node]);
-    if voters.contains(&node)
-        && let Some(missing) = election_shortfall(&voters, up_after_stop)
+    let voters = inner.cluster.metadata_voters(static_roster);
+    let node_bit = node_mask(&[node]);
+    let up_after_stop = context.available & !planned & !node_bit;
+    if voters & node_bit != 0
+        && let Some(missing) = election_shortfall_mask(voters, up_after_stop)
     {
         return assessment(stop_blocker(missing, node, METADATA_GROUP));
     }
-    for group in inner.placement_groups(static_roster) {
-        if !group.members.contains(&node) {
-            continue;
+    for movement in inner
+        .cluster
+        .moves
+        .values()
+        .filter(|movement| movement.is_active())
+    {
+        if movement.target.members.contains(&node) {
+            let reason = if movement.primary_node == node {
+                WireClusterBlocker::PrimaryDuties
+            } else {
+                WireClusterBlocker::GroupBusy
+            };
+            return assessment(blocked(reason, Some(movement.namespace), Some(node)));
         }
-        let namespace = group.namespace.inner();
-        if group.members.len() == 1 {
-            return assessment(blocked(
+    }
+    let up = context.available & !planned;
+    let group_blocker = |namespace, members: u32| {
+        if members & node_bit == 0 {
+            return None;
+        }
+        if members.is_power_of_two() {
+            return Some(blocked(
                 WireClusterBlocker::UniqueRepairSource,
                 Some(namespace),
                 Some(node),
             ));
         }
-        if let Some(missing) = election_shortfall(&group.members, up_after_stop) {
-            return assessment(stop_blocker(missing, node, namespace));
+        if let Some(missing) = election_shortfall_mask(members, up_after_stop) {
+            return Some(stop_blocker(missing, node, namespace));
         }
-        let up = context.available & !planned;
-        if spans_racks(&group.members, up, &context.racks)
-            && !spans_racks(&group.members, up & !node_mask(&[node]), &context.racks)
+        if spans_racks_mask(members, up, &context.racks)
+            && !spans_racks_mask(members, up_after_stop, &context.racks)
         {
-            return assessment(blocked(
+            return Some(blocked(
                 WireClusterBlocker::RackLoss,
                 Some(namespace),
                 Some(node),
             ));
         }
-    }
-    StopAssessment {
-        primaries,
-        blocker: None,
-    }
+        None
+    };
+    let blocked_layout = inner.stores_node(node, static_roster)
+        && inner
+            .placement_index
+            .layouts(static_roster)
+            .any(|mask| group_blocker(0, mask).is_some());
+    let blocker = if blocked_layout {
+        inner
+            .placement_groups_after(static_roster, None)
+            .find_map(|(namespace, members)| group_blocker(namespace, members))
+    } else {
+        None
+    };
+    StopAssessment { primaries, blocker }
 }
 
 /// The status of `record`. Without a context, as on a node that is not the
@@ -377,38 +405,76 @@ pub fn placement_groups_page(
     after: Option<u64>,
     limit: usize,
 ) -> (Vec<(u64, WireGroupMovement)>, Option<u64>) {
-    let mut groups: BTreeMap<u64, WireGroupMovement> = record
+    let mut inflight: Vec<(u64, WireGroupMovement)> = record
         .inflight
         .iter()
         .filter_map(|operation_id| inner.cluster.moves.get(operation_id))
+        .filter(|movement| after.is_none_or(|cursor| movement.namespace > cursor))
         .map(|movement| (movement.namespace, group_movement(movement)))
         .collect();
-    if record.is_active()
-        && let Some(node) = record.kind.leaving_node()
-    {
-        for group in inner.placement_groups(record.static_roster) {
-            if group.members.contains(&node) {
-                let _: &mut WireGroupMovement =
-                    groups
-                        .entry(group.namespace.inner())
-                        .or_insert(WireGroupMovement {
-                            phase: WireGroupMovePhase::Planned,
-                            ..WireGroupMovement::NONE
-                        });
-            }
-        }
+    inflight.sort_by_key(|(namespace, _)| *namespace);
+    if limit == 0 {
+        return (Vec::new(), None);
     }
-    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
-    let mut walk = groups.range((start, Bound::Unbounded));
-    let page: Vec<(u64, WireGroupMovement)> = walk
-        .by_ref()
-        .take(limit)
-        .map(|(namespace, movement)| (*namespace, *movement))
-        .collect();
-    let next = walk
-        .next()
-        .and_then(|_| page.last().map(|(namespace, _)| *namespace));
+    let Some(leaving) = record
+        .is_active()
+        .then(|| record.kind.leaving_node())
+        .flatten()
+    else {
+        let has_more = inflight.len() > limit;
+        inflight.truncate(limit);
+        let next = has_more
+            .then(|| inflight.last().map(|(namespace, _)| *namespace))
+            .flatten();
+        return (inflight, next);
+    };
+    let leaving_bit = node_mask(&[leaving]);
+    let mut planned = inner
+        .placement_groups_after(record.static_roster, after)
+        .filter(move |(_, members)| members & leaving_bit != 0)
+        .map(|(namespace, _)| {
+            (
+                namespace,
+                WireGroupMovement {
+                    phase: WireGroupMovePhase::Planned,
+                    ..WireGroupMovement::NONE
+                },
+            )
+        })
+        .peekable();
+    let mut inflight_iter = inflight.into_iter().peekable();
+    let mut page = Vec::with_capacity(limit.min(128));
+    let mut has_more = false;
+    while let Some(entry) = next_merged_group(&mut inflight_iter, &mut planned) {
+        if page.len() == limit {
+            has_more = true;
+            break;
+        }
+        page.push(entry);
+    }
+    let next = has_more
+        .then(|| page.last().map(|(namespace, _)| *namespace))
+        .flatten();
     (page, next)
+}
+
+fn next_merged_group(
+    inflight: &mut std::iter::Peekable<std::vec::IntoIter<(u64, WireGroupMovement)>>,
+    planned: &mut std::iter::Peekable<impl Iterator<Item = (u64, WireGroupMovement)>>,
+) -> Option<(u64, WireGroupMovement)> {
+    match (inflight.peek(), planned.peek()) {
+        (Some(&(left_ns, _)), Some(&(right_ns, _))) => match left_ns.cmp(&right_ns) {
+            std::cmp::Ordering::Less => inflight.next(),
+            std::cmp::Ordering::Equal => {
+                let _: Option<(u64, WireGroupMovement)> = planned.next();
+                inflight.next()
+            }
+            std::cmp::Ordering::Greater => planned.next(),
+        },
+        (Some(_), None) => inflight.next(),
+        (None, Some(_)) => planned.next(),
+        (None, None) => None,
+    }
 }
 
 /// Where the move of one group stands, for a status page.
@@ -491,6 +557,38 @@ fn plan_move(
     let reserved = reserved_copies(inner);
     let excluded = inner.cluster.leaving_nodes() | inner.cluster.maintained_nodes();
     let eligible = inner.cluster.storage_nodes(record.static_roster) & !excluded;
+    if let Some(leaving) = record.kind.leaving_node() {
+        let leaving_copies = copies
+            .get(usize::from(leaving))
+            .copied()
+            .unwrap_or_default();
+        let feasibility_key = (
+            inner.cluster.revision,
+            inner.namespace_revision,
+            eligible,
+            leaving_copies,
+        );
+        if walk.feasibility_key != Some(feasibility_key) {
+            walk.feasibility_key = Some(feasibility_key);
+            walk.feasibility_cursor = None;
+            walk.feasible = false;
+        }
+        if !walk.feasible {
+            match check_final_layout_feasibility(
+                inner,
+                record,
+                leaving,
+                eligible,
+                &context.racks,
+                walk,
+                limit,
+            ) {
+                Feasibility::Feasible => walk.feasible = true,
+                Feasibility::Walking => return PlacementPlan::Walking,
+                Feasibility::Blocked(blocker) => return PlacementPlan::Blocked(blocker),
+            }
+        }
+    }
     let load = |node: u8| {
         let index = usize::from(node);
         copies.get(index).copied().unwrap_or_default()
@@ -510,7 +608,7 @@ fn plan_move(
         else {
             continue;
         };
-        match group_step(&group, from, candidates, context, &load) {
+        match group_step(&group, from, candidates, excluded, context, &load) {
             Ok(step) => return PlacementPlan::Step(step),
             Err(blocker) => {
                 let _: &mut PlacementBlocker = first_blocker.get_or_insert(blocker);
@@ -533,12 +631,90 @@ fn plan_move(
     )
 }
 
+enum Feasibility {
+    Feasible,
+    Walking,
+    Blocked(PlacementBlocker),
+}
+
+/// Bounded final-layout feasibility scan before dispatching moves off a
+/// leaving node. Rejects permanently impossible placements (e.g. an RF3 group
+/// on a 3-node cluster) before any irreversible move starts, and revalidates
+/// whenever the cluster revision, eligible destinations, or leaving copy count
+/// changes.
+fn check_final_layout_feasibility(
+    inner: &StreamsInner,
+    record: &PlacementRecord,
+    leaving: u8,
+    eligible: u32,
+    racks: &[Option<u32>],
+    walk: &mut PlacementWalk,
+    limit: usize,
+) -> Feasibility {
+    let target_pool = match &record.kind {
+        PlacementKind::Evacuate { .. } => eligible,
+        PlacementKind::Replace { spare, .. } => eligible & node_mask(&[*spare]),
+        PlacementKind::Redistribute { .. } | PlacementKind::Maintain { .. } => {
+            return Feasibility::Feasible;
+        }
+    };
+    let leaving_bit = node_mask(&[leaving]);
+    let mut layouts = inner.placement_index.layouts(record.static_roster);
+    if walk.feasibility_cursor.is_none()
+        && layouts.len() < limit
+        && layouts.all(|members| {
+            if members & leaving_bit == 0 {
+                return true;
+            }
+            let candidates = target_pool & !members;
+            if candidates == 0 || racks.iter().all(Option::is_none) {
+                return candidates != 0;
+            }
+            let voters = nodes_of(members);
+            (0..CLUSTER_NODE_SLOTS).any(|to| {
+                candidates & node_mask(&[to]) != 0 && keeps_rack_spread(&voters, leaving, to, racks)
+            })
+        })
+    {
+        return Feasibility::Feasible;
+    }
+    let groups = inner.placement_groups_from(
+        record.static_roster,
+        walk.feasibility_cursor.unwrap_or_default(),
+    );
+    for (visited, (next, group)) in groups.enumerate() {
+        if visited == limit {
+            return Feasibility::Walking;
+        }
+        walk.feasibility_cursor = Some(next);
+        if !group.members.contains(&leaving) {
+            continue;
+        }
+        let candidates = target_pool & !node_mask(&group.members);
+        let has_valid_destination = (0..CLUSTER_NODE_SLOTS).any(|to| {
+            candidates & node_mask(&[to]) != 0
+                && keeps_rack_spread(&group.members, leaving, to, racks)
+        });
+        if !has_valid_destination {
+            walk.feasibility_cursor = None;
+            return Feasibility::Blocked(blocked(
+                WireClusterBlocker::NoEligibleDestination,
+                Some(group.namespace.inner()),
+                Some(leaving),
+            ));
+        }
+    }
+    walk.feasibility_cursor = None;
+    Feasibility::Feasible
+}
+
 /// The move of `from`'s copy of `group` to the best of `candidates`, or
 /// what holds it.
 fn group_step(
     group: &PlacementGroup,
     from: u8,
     candidates: Vec<u8>,
+    excluded: u32,
     context: &PlacementContext,
     load: &impl Fn(u8) -> u64,
 ) -> Result<WirePlacementStep, PlacementBlocker> {
@@ -619,7 +795,7 @@ fn group_step(
     let primary = remaining
         .iter()
         .copied()
-        .filter(|member| context.available & node_mask(&[*member]) != 0)
+        .filter(|member| (context.available & !excluded) & node_mask(&[*member]) != 0)
         .min_by_key(|member| (primaries_of(*member), *member))
         .unwrap_or(to);
     Ok(WirePlacementStep::Move {
@@ -710,22 +886,32 @@ fn keeps_rack_spread(members: &[u8], from: u8, to: u8, racks: &[Option<u32>]) ->
     after.0 >= before.0 && (!before.1 || after.1)
 }
 
-/// Whether the up members of `members` sit on more than one rack, so one
+/// Whether the up members of `members_mask` sit on more than one rack, so one
 /// rack failing leaves a copy.
-fn spans_racks(members: &[u8], up: u32, racks: &[Option<u32>]) -> bool {
-    members
-        .iter()
-        .filter(|node| up & node_mask(&[**node]) != 0)
-        .filter_map(|node| rack_of(racks, *node))
-        .collect::<BTreeSet<u32>>()
-        .len()
-        > 1
+fn spans_racks_mask(members_mask: u32, up: u32, racks: &[Option<u32>]) -> bool {
+    let mut first_rack: Option<u32> = None;
+    let mut bits = members_mask & up;
+    while bits != 0 {
+        let node = u8::try_from(bits.trailing_zeros()).unwrap_or(NO_NODE);
+        bits &= bits - 1;
+        if let Some(rack) = rack_of(racks, node) {
+            match first_rack {
+                None => first_rack = Some(rack),
+                Some(first) if first != rack => return true,
+                Some(_) => {}
+            }
+        }
+    }
+    false
 }
 
 /// The members outside `up` when fewer than a view-change quorum, the largest one, are up.
 fn election_shortfall(members: &[u8], up: u32) -> Option<u32> {
-    let group = node_mask(members);
-    let quorum = quorum_view_change(u8::try_from(members.len()).unwrap_or(u8::MAX));
+    election_shortfall_mask(node_mask(members), up)
+}
+
+fn election_shortfall_mask(group: u32, up: u32) -> Option<u32> {
+    let quorum = quorum_view_change(u8::try_from(group.count_ones()).unwrap_or(u8::MAX));
     (((group & up).count_ones() as usize) < quorum).then_some(group & !up)
 }
 
@@ -783,11 +969,14 @@ mod tests {
         move_partition, partition_mut, reply, resolved_request, stored_move,
     };
     use crate::stm::result::ManageClusterResult;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use crate::stm::store_duties::StoreClaim;
+    use crate::stm::stream::PlacementIndex;
     use consensus::ReplicaSet;
     use iggy_binary_protocol::requests::cluster::WireClusterAction;
     use iggy_common::StorageIncarnation;
     use server_common::sharding::IggyNamespace;
+    use std::collections::BTreeSet;
 
     #[test]
     fn given_an_evacuation_when_planning_should_move_the_first_group_to_the_least_loaded_node() {
@@ -969,6 +1158,7 @@ mod tests {
             ))
         );
         partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[2]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
         assert_eq!(
             assess(&inner, 0, &context(0b1111)),
             Some(blocked(
@@ -1106,16 +1296,19 @@ mod tests {
             }
         };
         let mut walk = PlacementWalk::default();
+        // Bounded feasibility scan visits 1 group per slice before dispatching.
+        assert_eq!(slice(&inner, &mut walk), None);
         assert_eq!(slice(&inner, &mut walk), Some(namespace(0)));
         assert_eq!(slice(&inner, &mut walk), Some(namespace(1)));
         assert_eq!(slice(&inner, &mut walk), None);
-        assert_eq!(walk, PlacementWalk::default());
+        assert!(walk.cursor.is_none());
         assert_eq!(slice(&inner, &mut walk), Some(namespace(0)));
 
         partition_mut(&mut inner, 0).transition = Some(99);
         let mut walk = PlacementWalk::default();
         assert_eq!(slice(&inner, &mut walk), None);
-        assert_ne!(walk, PlacementWalk::default());
+        assert_eq!(slice(&inner, &mut walk), None);
+        assert!(walk.cursor.is_some());
         assert_eq!(slice(&inner, &mut walk), Some(namespace(1)));
     }
 
@@ -1206,6 +1399,235 @@ mod tests {
             ManageClusterResult::ConfigurationEpochExhausted,
         );
         reply(&move_partition(&mut inner, 3_002, 1, &[0, 1, 3], 3));
+    }
+
+    #[test]
+    fn given_an_impossible_mixed_rf_evacuation_when_planning_should_block_before_the_first_move() {
+        let mut inner = movable();
+        // Remove node 3 so only three voters [0, 1, 2] hold storage.
+        inner.cluster.admissions.clear();
+        inner.cluster.metadata_configuration = None;
+        // Partition 0 is RF1 on [0], partition 1 is RF3 on [0, 1, 2].
+        partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[0]).unwrap());
+        partition_mut(&mut inner, 1).members = Some(ReplicaSet::new(&[0, 1, 2]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
+
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 0 });
+        let record = inner.cluster.placement(20).unwrap().clone();
+        assert_eq!(
+            plan(&inner, &record, &context(0b0111)),
+            PlacementPlan::Blocked(blocked(
+                WireClusterBlocker::NoEligibleDestination,
+                Some(namespace(1)),
+                Some(0),
+            )),
+            "must surface the RF3 blocker before dispatching the RF1 move"
+        );
+        assert_eq!(record.moves_started, 0);
+
+        // Apply-time revalidation also refuses a stale Move step for partition 0.
+        let stale_step = iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: 20,
+            expected_revision: record.revision,
+            step: WirePlacementStep::Move {
+                namespace: namespace(0),
+                partition_incarnation: 1,
+                from: 0,
+                to: 1,
+                primary: 1,
+            },
+        };
+        assert_refused(
+            &crate::stm::cluster::tests::report(&mut inner, stale_step, 21),
+            crate::stm::result::ReportClusterTransitionResult::PlacementRefused,
+        );
+    }
+
+    #[test]
+    fn given_capacity_changes_between_slices_when_planning_should_recheck_the_first_group() {
+        let mut inner = movable();
+        partition_mut(&mut inner, 1).members = Some(ReplicaSet::new(&[0]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 0 });
+        let mut walk = PlacementWalk::default();
+        let slice = |inner: &StreamsInner, walk: &mut PlacementWalk| {
+            let record = inner.cluster.placement(20).unwrap();
+            plan_slice(inner, record, &context(0b1111), walk, 1)
+        };
+        assert_eq!(slice(&inner, &mut walk), PlacementPlan::Walking);
+        start(&mut inner, 21, WireClusterAction::MaintainNode { node: 3 });
+        assert_eq!(
+            slice(&inner, &mut walk),
+            PlacementPlan::Blocked(blocked(
+                WireClusterBlocker::NoEligibleDestination,
+                Some(namespace(0)),
+                Some(0),
+            ))
+        );
+        inner.cluster.cancel_placement(21, 22).unwrap();
+        assert_eq!(slice(&inner, &mut walk), PlacementPlan::Walking);
+        assert!(matches!(slice(&inner, &mut walk), PlacementPlan::Step(_)));
+    }
+
+    #[test]
+    fn given_a_large_catalog_with_one_layout_when_planning_should_fit_one_slice_and_seek_the_last_page()
+     {
+        const GROUPS: usize = 65_536;
+        let mut inner = movable();
+        let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
+        let first = topic.partitions[0].clone();
+        topic.partitions = (0..GROUPS)
+            .map(|id| {
+                let mut partition = first.clone();
+                partition.id = id;
+                partition.consensus_group_id = namespace(id);
+                partition
+            })
+            .collect();
+        inner.placement_index = PlacementIndex::build(&inner.items);
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
+        let record = inner.cluster.placement(20).unwrap();
+        let ready = context(0b1111);
+        assert_eq!(inner.placement_index.layouts(STATIC_ROSTER).len(), 1);
+        let mut walk = PlacementWalk::default();
+        assert!(matches!(
+            plan_slice(&inner, record, &ready, &mut walk, 2),
+            PlacementPlan::Step(WirePlacementStep::Move { namespace: group, .. }) if group == namespace(0)
+        ));
+        assert_eq!(
+            assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+            None
+        );
+        let (page, cursor) = placement_groups_page(&inner, record, Some(namespace(GROUPS - 3)), 1);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, namespace(GROUPS - 2));
+        assert_eq!(cursor, Some(namespace(GROUPS - 2)));
+        let (last, end) = placement_groups_page(&inner, record, cursor, 1);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].0, namespace(GROUPS - 1));
+        assert_eq!(end, None);
+    }
+
+    #[test]
+    fn given_a_valid_evacuation_losing_capacity_in_flight_when_replanning_should_block_and_recover()
+    {
+        let mut inner = movable();
+        partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[0]).unwrap());
+        partition_mut(&mut inner, 1).members = Some(ReplicaSet::new(&[0, 1, 2]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
+
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 0 });
+        let record = inner.cluster.placement(20).unwrap().clone();
+        assert!(
+            matches!(
+                plan(&inner, &record, &context(0b1111)),
+                PlacementPlan::Step(_)
+            ),
+            "with node 3 eligible, the initial plan is feasible"
+        );
+        // Simulate partition 0 already moved off node 0, then node 3 enters maintenance.
+        partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[1]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
+        inner.cluster.placements.get_mut(&20).unwrap().moves_started = 1;
+        inner
+            .cluster
+            .placements
+            .get_mut(&20)
+            .unwrap()
+            .moves_completed = 1;
+        start(&mut inner, 21, WireClusterAction::MaintainNode { node: 3 });
+
+        let record = inner.cluster.placement(20).unwrap().clone();
+        assert_eq!(
+            plan(&inner, &record, &context(0b1111)),
+            PlacementPlan::Blocked(blocked(
+                WireClusterBlocker::NoEligibleDestination,
+                Some(namespace(1)),
+                Some(0),
+            ))
+        );
+        // Cancelling maintenance restores eligibility and resumes planning.
+        inner.cluster.cancel_placement(21, 22).unwrap();
+        let record = inner.cluster.placement(20).unwrap().clone();
+        assert!(matches!(
+            plan(&inner, &record, &context(0b1111)),
+            PlacementPlan::Step(WirePlacementStep::Move {
+                namespace: ns,
+                from: 0,
+                to: 3,
+                ..
+            }) if ns == namespace(1)
+        ));
+    }
+
+    #[test]
+    fn given_a_maintained_node_and_evacuation_when_picking_primary_should_not_pick_maintained_node()
+    {
+        let mut inner = movable();
+        partition_mut(&mut inner, 0).members = Some(ReplicaSet::new(&[0, 1]).unwrap());
+        partition_mut(&mut inner, 1).members = Some(ReplicaSet::new(&[0, 1]).unwrap());
+        inner.placement_index = PlacementIndex::build(&inner.items);
+
+        start(&mut inner, 20, WireClusterAction::MaintainNode { node: 1 });
+        start(&mut inner, 21, WireClusterAction::EvacuateNode { node: 0 });
+        let record = inner.cluster.placement(21).unwrap().clone();
+        let mut ctx = context(0b1111);
+        ctx.primaries = [
+            0, 0, 10, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        let PlacementPlan::Step(WirePlacementStep::Move { primary, to, .. }) =
+            plan(&inner, &record, &ctx)
+        else {
+            panic!("expected a move step");
+        };
+        assert_ne!(primary, 1, "maintained node must not be chosen as primary");
+        assert_eq!(primary, to);
+    }
+
+    #[test]
+    fn given_an_in_flight_move_targeting_maintained_node_when_assessing_stop_should_refuse() {
+        let mut inner = movable();
+        // Partition 0 is on [0, 1, 2]; move it onto [0, 1, 3] BEFORE maintenance opens on node 3.
+        reply(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
+        start(&mut inner, 21, WireClusterAction::MaintainNode { node: 3 });
+
+        let assessed = assess_stop(&inner, 3, STATIC_ROSTER, 0, &context(0b1111));
+        assert_eq!(
+            assessed.blocker,
+            Some(blocked(
+                WireClusterBlocker::PrimaryDuties,
+                Some(namespace(0)),
+                Some(3),
+            ))
+        );
+    }
+
+    #[test]
+    fn given_evacuation_with_inflight_and_planned_groups_when_paging_should_merge_lazily() {
+        let mut inner = movable();
+        start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 2 });
+        reply(&move_partition(&mut inner, 21, 0, &[0, 1, 3], 3));
+        inner
+            .cluster
+            .placements
+            .get_mut(&20)
+            .unwrap()
+            .inflight
+            .insert(21);
+        let record = inner.cluster.placement(20).unwrap();
+
+        let (first, cursor) = placement_groups_page(&inner, record, None, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, namespace(0));
+        assert_eq!(first[0].1.phase, WireGroupMovePhase::Staging);
+        assert_eq!(cursor, Some(namespace(0)));
+
+        let (second, next) = placement_groups_page(&inner, record, cursor, 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, namespace(1));
+        assert_eq!(second[0].1.phase, WireGroupMovePhase::Planned);
+        assert_eq!(next, None);
     }
 
     fn start(inner: &mut StreamsInner, op: u64, action: WireClusterAction) {

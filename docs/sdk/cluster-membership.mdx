@@ -3,11 +3,11 @@ title: Cluster Membership
 description: "Read the cluster's nodes and operations, admit a node as a learner, change the metadata voters and retry a membership change safely."
 ---
 
-The cluster membership reads and changes need root or the global `manage_servers` permission. In this release only the Rust SDK exposes them.
+Sign in as root or as a user with the global `manage_servers` permission to read or change cluster membership. The server checks the current user's permissions on each call, including retries. The [SDK methods](#sdk-methods) below use the same request IDs, revisions and operation IDs.
 
 ## Read members and operations
 
-`get_cluster_members_page` returns one page of the cluster's nodes in node id order. Each node carries three separate records: the membership it is meant to have (`intent`), the membership the metadata group committed (`committed_role`), and what the answering node observed of it (`observation`).
+`get_cluster_members_page` returns one page of nodes in node ID order. Each entry gives the intended membership (`intent`), the role the metadata group committed (`committed_role`) and the answering node's view of the member (`observation`). A nonzero `storage_incarnation` identifies the disk bound to a static or admitted slot.
 
 The page header names the observer, its metadata role, the view, the configuration epoch and when it answered. An admitted learner reports its role as `learner`. The primary can report fresh peer observations. A backup or learner reports only its own reachability. Missing or stale peer evidence reads as unknown.
 
@@ -15,11 +15,13 @@ Once metadata voter membership changes, code 12 lists the committed voters. A pr
 
 `get_cluster_operation` returns one operation with one page of the group progress the observer holds. Select the operation in progress, an operation by id, or the operation a request started. The reply names the first thing the operation waits for and never contains a grant, verifier or secret. A pending admission waits only for its joining node.
 
-Both reads page in id order with [`PageQuery`](/docs/sdk/introduction). Read the next page with `PageQuery::next` until the page has no `next`. `get_cluster_operation` refuses a descending page.
+Both reads default to ascending ID order and 100 items per page. Choose a limit from 1 to 1,000. Members also support descending order. Group progress always uses ascending namespace order. Pass the page's `next` value as the next query's cursor, keeping the other options unchanged. Stop when `next` is absent, even if an earlier page was short. In Rust, [`PageQuery::next`](/docs/sdk/introduction) checks for a repeated cursor. In Python, use the result's `next` attribute and the `after` argument.
+
+The members header's `active_operation` and the active selector use the same priority at a given revision. They select release activation first, then admission, a metadata voter change, the oldest active placement or the oldest active move. To follow one operation across pages, select it by ID. If the revision changes while you read pages, refresh the membership view before deciding whether to make a change.
 
 ## Admit a node
 
-A node absent from the static roster joins as a nonvoting learner:
+A node absent from the static roster joins as a nonvoting learner. In Rust, read the current revision and derive the grant verifier before submitting the admission.
 
 ```rust
 let members = client.get_cluster_members_page(&PageQuery::default()).await?;
@@ -48,7 +50,7 @@ let committed = client.admit_cluster_node(&admission).await?;
 // `cluster.join.secret` = `secret.expose_hex()`.
 ```
 
-The joining node presents the secret to an authenticated seed. Enable cluster TLS to encrypt it in transit. The cluster stores only its verifier. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the joiner's configuration.
+Keep the original 32-byte secret and request together until the join is resolved. Send only the verifier to the admission API. Give the joining node the secret as 64 hex digits and keep both values out of logs. The joining node presents the secret to an authenticated seed. Enable cluster TLS to encrypt it in transit. The cluster stores only its verifier. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the joiner's configuration.
 
 The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterInvalidAdmissionExpiry` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
 
@@ -58,11 +60,11 @@ The cluster keeps up to 1024 admission operations. When an admission finds no ro
 
 ## Change the metadata voters
 
-A bound learner follows the metadata group without voting in it. Two operations change who votes:
+A bound learner follows the metadata group without voting in it. Promote learners in the order they should join the voter set.
 
-| Operation | Method | HTTP route | What it does |
+| Operation | Rust and Python method | HTTP route | What it does |
 | --- | --- | --- | --- |
-| Promotion | `promote_metadata_voters` | `POST /cluster/metadata/voters` | Makes bound learners voters, after the voters the group has. |
+| Promotion | `promote_metadata_voters` | `POST /cluster/metadata/voters` | Appends bound learners to the current voter set. |
 | Removal | `remove_metadata_voter` | `POST /cluster/metadata/voters/remove` | Takes one voter out of the group. The node stays a member of the cluster. |
 
 Both name `primary_node`, the voter that leads the new configuration first, and both carry a request identity and an expected revision like every membership change. One change of the metadata voters runs at a time, and a second one fails with `ClusterOperationActive`.
@@ -75,7 +77,7 @@ The first change also fails with `ClusterNodeStorageUnknown` until every static 
 
 The operation's `metadata` field holds the phase (`staging`, `cut_committed` or `confirmed`), the voters before and after, the target primary and the promoted nodes that staged. The operation is `in_progress` until the metadata group confirms the target configuration and `completed` after. A node's `committed_role` shows the result.
 
-Scaling follows a fixed order. To scale out, admit the node as a learner, promote it to a metadata voter, then move partitions onto it with a [redistribution](/docs/sdk/cluster-placement). A partition move cuts over to a node only once it votes in the metadata group. To scale in, evacuate the node, which moves every copy off it, then remove it from the metadata voters last.
+To scale out, admit the node and wait for it to bind its disk. Promote it explicitly or let [redistribution](/docs/sdk/cluster-placement) promote it before moving partitions. To scale in, evacuate the node. Evacuation moves its copies and removes its metadata vote last. Wait for the removal receipt before releasing the disk.
 
 ## Activate a release level
 
@@ -97,18 +99,46 @@ An inventory too large to fit returns `ClusterHistoryFull` before activation sta
 
 ## Retry a membership change
 
-Every change carries a request identity and an expected revision. Keep the `AdmitClusterNode` or `CancelClusterAdmission` value and send it again unchanged after a timeout, a reconnect or a new login: the cluster checks the request identity before the revision and returns the operation the first attempt started, with `existing` set. That reply does not say whether the operation is still pending, so read it with `get_cluster_operation` to see whether it was bound, cancelled or expired since.
+Generate a nonzero 128-bit request ID once for each change. Save the ID, the observed membership revision and all arguments before sending. If the reply is lost, look up the operation by its original request ID or send the exact same request again, including after a reconnect or a new login. Keep the original revision on a retry. While the request identity is retained, a replay returns the same operation ID with `existing` set. Read the operation by that ID to see its current state.
 
-Sending the same identity with other parameters fails with `ClusterRequestMismatch`. A new request against a revision that moved fails with `ClusterRevisionChanged`: read the members again and decide anew. A caller that lost the reply entirely finds its operation with `ClusterOperationSelector::Request`.
+A cancellation is a separate change. Give it a new request ID, the current revision and the operation ID to cancel. Keep the cancellation request unchanged if its reply is lost. Cluster operation IDs and session-local IDs for uncertain data writes belong to separate APIs.
 
-A retry is answered from the request identity until its operation is dropped to make room, which happens only after the grant expired. A retry after that fails with `ClusterRevisionChanged`. Against the current revision, a dropped admission fails with `ClusterOperationActive` while another admission is pending and with `ClusterInvalidAdmissionExpiry` for its expired grant otherwise, and a dropped cancellation fails with `ClusterOperationNotFound`. A retry never admits the node again.
+Sending the same identity with different action parameters fails with `ClusterRequestMismatch` (15001). A new request against a stale revision fails with `ClusterRevisionChanged` (15000). Read the members again before deciding whether to start a new operation.
+
+An admission can be dropped from history after its grant expires. A retry after that fails with `ClusterRevisionChanged`. Against the current revision, a dropped admission fails with `ClusterOperationActive` while another admission is pending and with `ClusterInvalidAdmissionExpiry` for its expired grant otherwise, and a dropped cancellation fails with `ClusterOperationNotFound`. A retry never admits the node again.
 
 ## SDK methods
 
-| SDK | Methods |
-| --- | --- |
-| Rust | `get_cluster_members_page`, `get_cluster_operation`, `admit_cluster_node`, `cancel_cluster_admission`, `promote_metadata_voters`, `remove_metadata_voter`, `activate_release`, and the placement methods of [Cluster Placement](/docs/sdk/cluster-placement) |
+Use the following names on your authenticated client. The table groups SDKs that use the same method names. For the other five changes, see [Cluster Placement](/docs/sdk/cluster-placement#sdk-methods).
 
-The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters` and `POST /cluster/metadata/voters/remove`.
+| Action | Rust, Python | Node.js, Java, PHP, Swift | Go, C++ | C# |
+| --- | --- | --- | --- | --- |
+| Read members | `get_cluster_members_page` | `getClusterMembersPage` | `GetClusterMembersPage` | `GetClusterMembersPageAsync` |
+| Read status | `get_cluster_operation` | `getClusterOperation` | `GetClusterOperation` | `GetClusterOperationAsync` |
+| Admit | `admit_cluster_node` | `admitClusterNode` | `AdmitClusterNode` | `AdmitClusterNodeAsync` |
+| Cancel | `cancel_cluster_admission` | `cancelClusterAdmission` | `CancelClusterAdmission` | `CancelClusterAdmissionAsync` |
+| Promote | `promote_metadata_voters` | `promoteMetadataVoters` | `PromoteMetadataVoters` | `PromoteMetadataVotersAsync` |
+| Remove vote | `remove_metadata_voter` | `removeMetadataVoter` | `RemoveMetadataVoter` | `RemoveMetadataVoterAsync` |
+| Activate | `activate_release` | `activateRelease` | `ActivateRelease` | `ActivateReleaseAsync` |
 
-Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The Rust HTTP client adds it to both reads.
+For admission, derive the verifier from a fresh secret and the `cluster_id` on the members page. The `cluster_uid` from the identity read identifies the metadata change log and can differ from the ID used for admission. The last column shows how to select the original request when you need to recover its operation ID.
+
+| SDK | Request ID | Secret and verifier | Request selector |
+| --- | --- | --- | --- |
+| Rust | `ClusterRequestId::generate()?` | `JoinGrantSecret::generate()?`, then `secret.verifier(cluster_id)` | `ClusterOperationSelector::Request(request_id)` |
+| Python | `generate_cluster_request_id()` | `JoinGrantSecret.generate()`, then `secret.verifier(cluster_id)` | `request_id=request_id` |
+| Node.js | `generateClusterRequestId()` | `generateJoinGrantSecret()`, then `deriveJoinGrantVerifier(clusterId, secret)` | `{ selector: { request: requestId } }` |
+| Go | `iggcon.NewClusterRequestID()` | `iggcon.NewJoinGrantSecret()`, then `secret.Verifier(clusterID)` | `iggcon.ClusterOperationSelector{RequestID: &requestID}` |
+| Java | `ClusterRequestId.generate()` | `JoinGrant.generateSecret()`, then `JoinGrant.deriveJoinGrantVerifier(clusterId, secret)` | `new ClusterOperationSelector.Request(requestId)` |
+| C# | `ClusterRequest.NewRequestId()` | `JoinGrant.GenerateSecret()`, then `JoinGrant.DeriveJoinGrantVerifier(clusterId, secret)` | `new ClusterOperationSelector.Request(requestId)` |
+| C++ | `iggy::GenerateClusterRequestId()` | `iggy::GenerateJoinGrantSecret()`, then `iggy::DeriveJoinGrantVerifier(cluster_id, secret)` | `iggy::ClusterOperationSelector{"request", 0, request_id}` |
+| PHP | `Client::generateClusterRequestId()` | `Client::generateJoinGrantSecret()`, then `Client::deriveJoinGrantVerifier($cluster_id, $secret)` | `['request' => $request_id]` |
+| Swift | `UInt128Value.random()` | `JoinGrant.generateSecret()`, then `try JoinGrant.deriveJoinGrantVerifier(clusterID: clusterID, secret: secret)` | `.request(requestID)` |
+
+Rust, Python, C++ and PHP expose the methods over TCP, QUIC, WebSocket and HTTP. Use the async client in Python, `iggy::IggyBlockingClient` in C++ and `Iggy\Client` in PHP. C# supports TCP and HTTP. In Java, call `client.system()` on the blocking TCP or HTTP client or on the asynchronous TCP client. Go, Node.js and Swift use TCP. Go takes a context first. In Node.js, call the methods on `client.cluster`.
+
+Keep revisions and operation IDs at their full unsigned 64-bit width. Java uses `BigInteger`, Node.js uses `bigint` and PHP returns decimal strings. The HTTP API uses JSON integers for those fields and 32 hexadecimal digits for request, cluster and disk IDs.
+
+The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}`, `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`, `POST /cluster/metadata/voters`, `POST /cluster/metadata/voters/remove` and `POST /cluster/activations`.
+
+Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The SDK HTTP clients add it to both reads.

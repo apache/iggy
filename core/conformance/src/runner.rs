@@ -619,6 +619,19 @@ impl Runner {
             | Method::GetMetadataChanges
             | Method::GetConnectionInfo
             | Method::GetClusterMetadata
+            | Method::GetClusterIdentity
+            | Method::GetClusterMembersPage
+            | Method::GetClusterOperation
+            | Method::AdmitClusterNode
+            | Method::CancelClusterAdmission
+            | Method::MoveClusterPartition
+            | Method::EvacuateClusterNode
+            | Method::RedistributeClusterNodes
+            | Method::ReplaceClusterNode
+            | Method::MaintainClusterNode
+            | Method::PromoteMetadataVoters
+            | Method::RemoveMetadataVoter
+            | Method::ActivateRelease
             | Method::Next => return,
         };
         match reply {
@@ -693,6 +706,19 @@ impl Runner {
             | Method::GetMetadataChanges
             | Method::GetConnectionInfo
             | Method::GetClusterMetadata
+            | Method::GetClusterIdentity
+            | Method::GetClusterMembersPage
+            | Method::GetClusterOperation
+            | Method::AdmitClusterNode
+            | Method::CancelClusterAdmission
+            | Method::MoveClusterPartition
+            | Method::EvacuateClusterNode
+            | Method::RedistributeClusterNodes
+            | Method::ReplaceClusterNode
+            | Method::MaintainClusterNode
+            | Method::PromoteMetadataVoters
+            | Method::RemoveMetadataVoter
+            | Method::ActivateRelease
             | Method::Next => return,
         };
         if !matches!(reply, Reply::Result(_)) {

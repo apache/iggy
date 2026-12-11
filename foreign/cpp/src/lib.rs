@@ -16,6 +16,10 @@
 // under the License.
 
 mod client;
+mod cluster;
+use cluster::{
+    derive_join_grant_verifier, generate_cluster_request_id, generate_join_grant_secret,
+};
 mod consumer;
 mod identifier;
 mod messages;
@@ -633,6 +637,261 @@ mod ffi {
         quic: u16,
         http: u16,
         websocket: u16,
+    }
+
+    struct ClusterNodeEndpoint {
+        name: String,
+        ip: String,
+        tcp: u16,
+        quic: u16,
+        http: u16,
+        websocket: u16,
+        replica: u16,
+    }
+
+    struct ClusterObservation {
+        observer: u8,
+        observer_role: String,
+        metadata_view: u32,
+        configuration_epoch: u64,
+        served_at: u64,
+    }
+
+    struct MemberObservation {
+        reachability: String,
+        ready: bool,
+        answer_age: Vec<u64>,
+    }
+
+    struct ClusterMember {
+        node_id: u8,
+        endpoint: ClusterNodeEndpoint,
+        rack: Vec<String>,
+        intent: String,
+        committed_role: String,
+        storage_incarnation: String,
+        observation: MemberObservation,
+    }
+
+    struct ClusterMemberPage {
+        items: Vec<ClusterMember>,
+        next: Vec<String>,
+    }
+
+    struct ClusterMembers {
+        cluster_id: String,
+        revision: u64,
+        observation: ClusterObservation,
+        active_operation: Vec<u64>,
+        members: ClusterMemberPage,
+    }
+
+    struct ClusterActivationBlocker {
+        reason: String,
+        namespace_id: u64,
+        incarnation: u64,
+        configuration_epoch: u64,
+        node_id: u8,
+        storage_incarnation: String,
+    }
+
+    struct ClusterActivationStatus {
+        source_level: u32,
+        target_level: u32,
+        groups_total: u64,
+        groups_crossed: u64,
+        used_entries: u64,
+        reserved_entries: u64,
+        remaining_entries: u64,
+        used_bytes: u64,
+        reserved_bytes: u64,
+        remaining_bytes: u64,
+        blocker: Vec<ClusterActivationBlocker>,
+    }
+
+    struct ClusterNodeStop {
+        kind: String,
+        node_id: u8,
+        incarnation: String,
+        decided_op: u64,
+        safe: bool,
+        primaries: u32,
+        revision: u64,
+    }
+
+    struct ClusterPlacementStatus {
+        phase: String,
+        operation_revision: u64,
+        subject_nodes: Vec<u8>,
+        awaiting_voters: Vec<u8>,
+        groups_remaining: u64,
+        moves_in_flight: u32,
+        moves_started: u64,
+        moves_completed: u64,
+        moves_abandoned: u64,
+        last_progress_op: u64,
+        blocked_group: Vec<u64>,
+        blocked_node: Vec<u8>,
+        choices: Vec<String>,
+        cancellable: bool,
+        stop: Vec<ClusterNodeStop>,
+    }
+
+    struct ClusterMetadataTransition {
+        phase: String,
+        target_epoch: u64,
+        source_voters: Vec<u8>,
+        target_voters: Vec<u8>,
+        primary_node: u8,
+        staged_nodes: Vec<u8>,
+        cut_op: u64,
+        confirm_op: u64,
+    }
+
+    struct ClusterStoreBlocker {
+        node: u8,
+        reason: String,
+        start_offset: Vec<u64>,
+    }
+
+    struct ClusterGroupMovement {
+        phase: String,
+        operation_id: u64,
+        target_epoch: u64,
+        target_nodes: Vec<u8>,
+        primary_node: Vec<u8>,
+        cut_op: u64,
+        confirm_op: u64,
+        witnesses_needed: u8,
+        witnesses_present: Vec<u8>,
+        missing_nodes: Vec<u8>,
+        released_nodes: Vec<u8>,
+        store_blocker: Vec<ClusterStoreBlocker>,
+    }
+
+    struct ClusterGroupActivation {
+        barrier_op: u64,
+        crossed: bool,
+    }
+
+    struct ClusterGroupProgress {
+        namespace_id: u64,
+        created_revision: u64,
+        view: u32,
+        commit: u64,
+        age: u64,
+        stale: bool,
+        movement: Vec<ClusterGroupMovement>,
+        activation: Vec<ClusterGroupActivation>,
+    }
+
+    struct ClusterGroupPage {
+        items: Vec<ClusterGroupProgress>,
+        next: Vec<String>,
+    }
+
+    struct ClusterOperation {
+        operation_id: u64,
+        request_id: String,
+        kind: String,
+        state: String,
+        revision: u64,
+        node_id: u8,
+        created_at: u64,
+        expires_at: u64,
+        updated_op: u64,
+        bound_incarnation: String,
+        blocker: String,
+        observation: ClusterObservation,
+        placement: Vec<ClusterPlacementStatus>,
+        metadata: Vec<ClusterMetadataTransition>,
+        activation: Vec<ClusterActivationStatus>,
+        groups: ClusterGroupPage,
+    }
+
+    struct ClusterMutation {
+        operation_id: u64,
+        revision: u64,
+        node_id: u8,
+        existing: bool,
+    }
+
+    struct ClusterOperationSelector {
+        kind: String,
+        operation_id: u64,
+        request_id: String,
+    }
+
+    struct AdmitClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        requested_slot: Vec<u8>,
+        endpoint: ClusterNodeEndpoint,
+        rack: Vec<String>,
+        grant_verifier: String,
+        expires_at: u64,
+    }
+
+    struct CancelClusterAdmission {
+        request_id: String,
+        expected_revision: u64,
+        operation_id: u64,
+    }
+
+    struct MoveClusterPartition {
+        request_id: String,
+        expected_revision: u64,
+        stream_id: u32,
+        topic_id: u32,
+        partition_id: u32,
+        target_nodes: Vec<u8>,
+        primary_node: u8,
+    }
+
+    struct EvacuateClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+    }
+
+    struct RedistributeClusterNodes {
+        request_id: String,
+        expected_revision: u64,
+        node_ids: Vec<u8>,
+    }
+
+    struct ReplaceClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+        spare_node_id: u8,
+    }
+
+    struct MaintainClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+    }
+
+    struct PromoteMetadataVoters {
+        request_id: String,
+        expected_revision: u64,
+        nodes: Vec<u8>,
+        primary_node: u8,
+    }
+
+    struct RemoveMetadataVoter {
+        request_id: String,
+        expected_revision: u64,
+        node: u8,
+        primary_node: u8,
+    }
+
+    struct ActivateRelease {
+        request_id: String,
+        expected_revision: u64,
+        source_level: u32,
+        target_level: u32,
     }
 
     struct ClusterNode {
@@ -1674,6 +1933,70 @@ mod ffi {
             new_password: String,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        fn generate_cluster_request_id() -> Result<String>;
+        fn generate_join_grant_secret() -> Result<String>;
+        fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<String>;
+        fn get_cluster_members_page(
+            self: &Client,
+            query: PageQuery,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMembers>;
+        fn get_cluster_operation(
+            self: &Client,
+            selector: ClusterOperationSelector,
+            query: PageQuery,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterOperation>;
+        fn admit_cluster_node(
+            self: &Client,
+            request: AdmitClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn cancel_cluster_admission(
+            self: &Client,
+            request: CancelClusterAdmission,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn move_cluster_partition(
+            self: &Client,
+            request: MoveClusterPartition,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn evacuate_cluster_node(
+            self: &Client,
+            request: EvacuateClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn redistribute_cluster_nodes(
+            self: &Client,
+            request: RedistributeClusterNodes,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn replace_cluster_node(
+            self: &Client,
+            request: ReplaceClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn maintain_cluster_node(
+            self: &Client,
+            request: MaintainClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn promote_metadata_voters(
+            self: &Client,
+            request: PromoteMetadataVoters,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn remove_metadata_voter(
+            self: &Client,
+            request: RemoveMetadataVoter,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn activate_release(
+            self: &Client,
+            request: ActivateRelease,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
         fn get_cluster_metadata(
             self: &Client,
             error_info: &mut ErrorInfo,

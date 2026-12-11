@@ -39,7 +39,10 @@ public interface CommandCode {
         GET_CLUSTER_IDENTITY(19),
         GET_ME(20),
         GET_CLIENT(21),
-        GET_ALL_CLIENTS(22);
+        GET_ALL_CLIENTS(22),
+        GET_CLUSTER_MEMBERS(700),
+        GET_CLUSTER_OPERATION(701),
+        MANAGE_CLUSTER(702);
 
         private final int value;
 

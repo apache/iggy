@@ -42,6 +42,11 @@ harness = false
 required-features = ["bdd"]
 
 [[test]]
+name = "cluster_scaling"
+harness = false
+required-features = ["bdd"]
+
+[[test]]
 name = "leader_redirection"
 harness = false
 required-features = ["bdd"]

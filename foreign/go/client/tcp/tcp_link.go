@@ -45,6 +45,7 @@ type linkPending struct{ reply chan linkReply }
 
 type tcpLink struct {
 	boundFence uint64
+	protocol   uint32
 	bindGate   chan struct{}
 	conn       net.Conn
 	endpoint   string
@@ -303,9 +304,7 @@ func (l *tcpLink) readLoop() {
 }
 
 func (l *tcpLink) markBound(fence uint64) {
-	l.mu.Lock()
-	l.boundFence = fence
-	l.mu.Unlock()
+	l.bindProtocol(fence, vsr.ProtocolVersionMin)
 }
 
 // isBound reports whether the link carries the session of fence. A link binds
@@ -315,4 +314,20 @@ func (l *tcpLink) isBound(fence uint64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.boundFence == fence
+}
+
+func (l *tcpLink) bindProtocol(fence uint64, protocol uint32) {
+	l.mu.Lock()
+	l.boundFence = fence
+	l.protocol = protocol
+	l.mu.Unlock()
+}
+
+func (l *tcpLink) protocolAt(fence uint64) uint32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.boundFence != fence {
+		return 0
+	}
+	return l.protocol
 }

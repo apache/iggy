@@ -79,6 +79,8 @@ internal sealed class VsrConnection : IDisposable
     private bool _waitingForActiveDeadlines;
     private Exception? _failure;
 
+    internal uint Protocol { get; set; } = LoginRegister.PROTOCOL_VERSION_MIN;
+
     internal Task Closed => _closed.Task;
     internal bool IsReady => Failure is null && !_closed.Task.IsCompleted;
     internal Exception? Failure => Volatile.Read(ref _failure);
@@ -458,6 +460,10 @@ internal sealed class VsrConnection : IDisposable
                             var commit = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET));
                             response = new SyncConsumerGroupReply(response, () => _observeMetadataCommit?.Invoke(commit));
                         }
+                        if (request.Code == CommandCodes.GET_CLUSTER_OPERATION_CODE)
+                        {
+                            response = new ClusterOperationReply(response, Protocol);
+                        }
                         result = VsrAttempt.Ok(response, committed);
                     }
                     catch (IggyInvalidStatusCodeException error)
@@ -594,6 +600,15 @@ internal sealed class VsrConnection : IDisposable
             _onDropped(this);
         }
     }
+}
+
+internal sealed class ClusterOperationReply(IMemoryOwner<byte> reply, uint protocol) : IMemoryOwner<byte>
+{
+    public Memory<byte> Memory => reply.Memory;
+
+    internal uint Protocol => protocol;
+
+    public void Dispose() => reply.Dispose();
 }
 
 /// <summary>A correlated attempt outcome. Committed is independent of a successful weak acknowledgement.</summary>

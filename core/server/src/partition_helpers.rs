@@ -1900,11 +1900,15 @@ pub async fn build_partition_fresh(
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
+    let staging_learner = placement.stages(self_replica_id);
     let first_initialization =
         partition_needs_initialization(config, namespace, created_revision).await?;
     // The initialization record went with the storage, so this build cannot be
     // told from a first one. A sole member would restart the log at offset 0.
-    let lost_with_storage = first_initialization
+    // An incoming staging learner receives its state via transfer from the
+    // current owner, so it has not lost a copy even on a newer disk.
+    let lost_with_storage = !staging_learner
+        && first_initialization
         && dates.missing_copy_needs_recovery(created_op, created_at_us, replica_count);
     if replica_count == 1 && lost_with_storage {
         return Err(ServerError::PartitionLostWithStorage {
@@ -1926,19 +1930,20 @@ pub async fn build_partition_fresh(
              of it: waiting for a member that kept its history"
         );
     }
-    // A first copy of a group past epoch 0 joins history the group already
-    // committed, so it waits for a member that holds it like a lost copy does.
-    let joins_history = first_initialization
-        && (placement.committed.epoch() != ConfigurationEpoch::STATIC
-            || placement.stages(self_replica_id));
+    // A first copy of a group past epoch 0, or a staging learner returning to
+    // a previously released slot, joins history the group already committed, so
+    // it waits for a member that holds it like a lost copy does.
+    let joins_history = staging_learner
+        || (first_initialization && placement.committed.epoch() != ConfigurationEpoch::STATIC);
     let awaits_history = lost_with_storage || joins_history;
     let history_pending =
         mark_history_pending(config, namespace, created_revision, awaits_history).await?;
-    let history_gone = history_pending && dates.copy_predates_disk(created_op, created_at_us);
+    let history_gone =
+        history_pending && !staging_learner && dates.copy_predates_disk(created_op, created_at_us);
 
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
     let restarted = replica_count > 1 && (!first_initialization || awaits_history);
-    if replica_count == 1 && !first_initialization {
+    if replica_count == 1 && !first_initialization && !staging_learner {
         let directory = Path::new(&partition_dir).join(format!("prepares-{created_revision}"));
         if !journal::PartitionPrepareJournal::has_published_frontier(&directory)
             .await

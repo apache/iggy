@@ -147,11 +147,7 @@ public sealed partial class TcpMessageStream
                         {
                             throw error;
                         }
-                        using var response = binding.Response!;
-                        if (LoginRegister.Deserialize(response.Memory.Span).Session != snapshot.SessionId)
-                        {
-                            throw VsrError.Exception(VsrError.SESSION_MISMATCH, "BindSession changed the session epoch.");
-                        }
+                        binding.Response!.Dispose();
                     }
                     finally
                     {

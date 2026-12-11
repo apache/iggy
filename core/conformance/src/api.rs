@@ -31,7 +31,8 @@ use crate::matcher;
 use crate::protocol::EntityKind;
 use crate::wire::{self, WireU64};
 use iggy_common::{
-    HeaderKind, HeaderValue, MetadataChangeGroup, MetadataChanges, resource_options_json,
+    ClusterIdentity, ClusterMembers, ClusterMutation, ClusterOperation, HeaderKind, HeaderValue,
+    MetadataChangeGroup, MetadataChanges, resource_options_json,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,19 @@ pub enum Method {
     GetMetadataChanges,
     GetConnectionInfo,
     GetClusterMetadata,
+    GetClusterIdentity,
+    GetClusterMembersPage,
+    GetClusterOperation,
+    AdmitClusterNode,
+    CancelClusterAdmission,
+    MoveClusterPartition,
+    EvacuateClusterNode,
+    RedistributeClusterNodes,
+    ReplaceClusterNode,
+    MaintainClusterNode,
+    PromoteMetadataVoters,
+    RemoveMetadataVoter,
+    ActivateRelease,
     /// The next batch of a reader, or the next message of a consumer.
     Next,
 }
@@ -153,7 +167,20 @@ impl Method {
             | Self::DeleteUser
             | Self::GetMetadataChanges
             | Self::GetConnectionInfo
-            | Self::GetClusterMetadata => &[EntityKind::Client],
+            | Self::GetClusterMetadata
+            | Self::GetClusterIdentity
+            | Self::GetClusterMembersPage
+            | Self::GetClusterOperation
+            | Self::AdmitClusterNode
+            | Self::CancelClusterAdmission
+            | Self::MoveClusterPartition
+            | Self::EvacuateClusterNode
+            | Self::RedistributeClusterNodes
+            | Self::ReplaceClusterNode
+            | Self::MaintainClusterNode
+            | Self::PromoteMetadataVoters
+            | Self::RemoveMetadataVoter
+            | Self::ActivateRelease => &[EntityKind::Client],
         }
     }
 
@@ -195,6 +222,19 @@ impl Method {
             | Self::GetMetadataChanges
             | Self::GetConnectionInfo
             | Self::GetClusterMetadata
+            | Self::GetClusterIdentity
+            | Self::GetClusterMembersPage
+            | Self::GetClusterOperation
+            | Self::AdmitClusterNode
+            | Self::CancelClusterAdmission
+            | Self::MoveClusterPartition
+            | Self::EvacuateClusterNode
+            | Self::RedistributeClusterNodes
+            | Self::ReplaceClusterNode
+            | Self::MaintainClusterNode
+            | Self::PromoteMetadataVoters
+            | Self::RemoveMetadataVoter
+            | Self::ActivateRelease
             | Self::Next => None,
         }
     }
@@ -214,6 +254,19 @@ impl Method {
             Self::GetMetadataChanges => Some("metadata_changes"),
             Self::GetConnectionInfo => Some("connection_info"),
             Self::GetClusterMetadata => Some("cluster_metadata"),
+            Self::GetClusterIdentity
+            | Self::GetClusterMembersPage
+            | Self::GetClusterOperation
+            | Self::AdmitClusterNode
+            | Self::CancelClusterAdmission
+            | Self::MoveClusterPartition
+            | Self::EvacuateClusterNode
+            | Self::RedistributeClusterNodes
+            | Self::ReplaceClusterNode
+            | Self::MaintainClusterNode
+            | Self::PromoteMetadataVoters
+            | Self::RemoveMetadataVoter
+            | Self::ActivateRelease => Some("cluster_scaling"),
             Self::Connect
             | Self::Disconnect
             | Self::Ping
@@ -254,7 +307,20 @@ impl Method {
             | Self::LogoutUser
             | Self::GetStreams
             | Self::GetConnectionInfo
-            | Self::GetClusterMetadata => decode_args::<NoArgs>(args),
+            | Self::GetClusterMetadata
+            | Self::GetClusterIdentity => decode_args::<NoArgs>(args),
+            Self::GetClusterMembersPage => decode_args::<PageQueryArgs>(args),
+            Self::GetClusterOperation => decode_args::<GetClusterOperationArgs>(args),
+            Self::AdmitClusterNode => decode_args::<AdmitClusterNodeArgs>(args),
+            Self::CancelClusterAdmission => decode_args::<CancelClusterAdmissionArgs>(args),
+            Self::MoveClusterPartition => decode_args::<MoveClusterPartitionArgs>(args),
+            Self::EvacuateClusterNode => decode_args::<EvacuateClusterNodeArgs>(args),
+            Self::RedistributeClusterNodes => decode_args::<RedistributeClusterNodesArgs>(args),
+            Self::ReplaceClusterNode => decode_args::<ReplaceClusterNodeArgs>(args),
+            Self::MaintainClusterNode => decode_args::<MaintainClusterNodeArgs>(args),
+            Self::PromoteMetadataVoters => decode_args::<PromoteMetadataVotersArgs>(args),
+            Self::RemoveMetadataVoter => decode_args::<RemoveMetadataVoterArgs>(args),
+            Self::ActivateRelease => decode_args::<ActivateReleaseArgs>(args),
             Self::BuildConsumer => decode_args::<BuildConsumerArgs>(args),
             Self::SendBinaryRequest => decode_args::<BinaryRequestArgs>(args),
             Self::SendBinaryRequestToReplica => decode_args::<BinaryRequestToReplicaArgs>(args),
@@ -304,6 +370,9 @@ impl Method {
                 | Self::GetMetadataChanges
                 | Self::GetConnectionInfo
                 | Self::GetClusterMetadata
+                | Self::GetClusterIdentity
+                | Self::GetClusterMembersPage
+                | Self::GetClusterOperation
         )
     }
 
@@ -312,6 +381,19 @@ impl Method {
     pub const fn result_fields(self) -> &'static [&'static str] {
         match self {
             Self::GetMetadataChanges => &wire::METADATA_FIELDS,
+            Self::GetClusterIdentity
+            | Self::GetClusterMembersPage
+            | Self::GetClusterOperation
+            | Self::AdmitClusterNode
+            | Self::CancelClusterAdmission
+            | Self::MoveClusterPartition
+            | Self::EvacuateClusterNode
+            | Self::RedistributeClusterNodes
+            | Self::ReplaceClusterNode
+            | Self::MaintainClusterNode
+            | Self::PromoteMetadataVoters
+            | Self::RemoveMetadataVoter
+            | Self::ActivateRelease => &wire::CLUSTER_SCALING_FIELDS,
             Self::Connect
             | Self::Disconnect
             | Self::Ping
@@ -368,6 +450,19 @@ impl Method {
             Self::GetMetadataChanges => round_trip::<MetadataChanges>(result),
             Self::GetConnectionInfo => decode_result::<ConnectionInfoResult>(result),
             Self::GetClusterMetadata => decode_result::<ClusterMetadataResult>(result),
+            Self::GetClusterIdentity => round_trip::<ClusterIdentity>(result),
+            Self::GetClusterMembersPage => round_trip::<ClusterMembers>(result),
+            Self::GetClusterOperation => round_trip::<ClusterOperation>(result),
+            Self::AdmitClusterNode
+            | Self::CancelClusterAdmission
+            | Self::MoveClusterPartition
+            | Self::EvacuateClusterNode
+            | Self::RedistributeClusterNodes
+            | Self::ReplaceClusterNode
+            | Self::MaintainClusterNode
+            | Self::PromoteMetadataVoters
+            | Self::RemoveMetadataVoter
+            | Self::ActivateRelease => round_trip::<ClusterMutation>(result),
             Self::LoginUser => decode_result::<IdentityResult>(result),
             Self::GetStream => decode_result::<Option<StreamDetailsResult>>(result),
             Self::GetStreams => decode_result::<Vec<StreamResult>>(result),
@@ -873,6 +968,154 @@ pub struct AbandonOperationArgs {
     pub operation_id: WireU64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageOrderArg {
+    #[default]
+    Id,
+    Created,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageQueryArgs {
+    #[serde(default)]
+    pub order: PageOrderArg,
+    #[serde(default)]
+    pub descending: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// `active`, `{operation: id}` or `{request: 32-hex request id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterOperationSelectorArg {
+    Active,
+    Operation(WireU64),
+    Request(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetClusterOperationArgs {
+    pub selector: ClusterOperationSelectorArg,
+    #[serde(default)]
+    pub order: PageOrderArg,
+    #[serde(default)]
+    pub descending: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterNodeEndpointArg {
+    pub name: String,
+    pub ip: String,
+    #[serde(default)]
+    pub tcp: u16,
+    #[serde(default)]
+    pub quic: u16,
+    #[serde(default)]
+    pub http: u16,
+    #[serde(default)]
+    pub websocket: u16,
+    pub replica: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmitClusterNodeArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub requested_slot: Option<u8>,
+    pub endpoint: ClusterNodeEndpointArg,
+    pub rack: Option<String>,
+    pub grant_verifier: String,
+    pub expires_at_us: WireU64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelClusterAdmissionArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub operation_id: WireU64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveClusterPartitionArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub stream_id: u32,
+    pub topic_id: u32,
+    pub partition_id: u32,
+    pub target_nodes: Vec<u8>,
+    pub primary_node: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvacuateClusterNodeArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub node_id: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedistributeClusterNodesArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub node_ids: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceClusterNodeArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub node_id: u8,
+    pub spare_node_id: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintainClusterNodeArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub node_id: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteMetadataVotersArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub nodes: Vec<u8>,
+    pub primary_node: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveMetadataVoterArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub node: u8,
+    pub primary_node: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivateReleaseArgs {
+    pub request_id: String,
+    pub expected_revision: WireU64,
+    pub source_level: u32,
+    pub target_level: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1291,127 @@ mod tests {
             Value::Object(map) => map.values().any(|item| has_number_above(item, limit)),
             Value::Null | Value::Bool(_) | Value::String(_) => false,
         }
+    }
+
+    #[test]
+    fn given_cluster_scaling_fixtures_when_converting_wire_text_should_keep_every_bit() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../common/fixtures/cluster_scaling.json"))
+                .unwrap();
+        let cases = [
+            (
+                Method::GetClusterMembersPage,
+                &fixture["members"]["http_json"],
+            ),
+            (
+                Method::MaintainClusterNode,
+                &fixture["mutations"]["response_http_json"],
+            ),
+            (
+                Method::GetClusterOperation,
+                &fixture["operations"]["admission_http_json"],
+            ),
+            (
+                Method::GetClusterOperation,
+                &fixture["operations"]["evacuation_removed_http_json"],
+            ),
+            (
+                Method::GetClusterOperation,
+                &fixture["operations"]["maintenance_assessed_http_json"],
+            ),
+            (
+                Method::GetClusterOperation,
+                &fixture["operations"]["metadata_transition_http_json"],
+            ),
+            (
+                Method::GetClusterOperation,
+                &fixture["operations"]["activation_nonempty_http_json"],
+            ),
+        ];
+        for (method, numbers) in cases {
+            let mut text = numbers.clone();
+            wire::to_text(&mut text, method.result_fields());
+            assert!(
+                !has_number_above(&text, 1 << 53),
+                "{}: a u64 stayed a number: {text}",
+                method.name()
+            );
+            let mut back = text;
+            wire::to_numbers(&mut back, method.result_fields()).unwrap();
+            assert_eq!(&back, numbers, "{}", method.name());
+            method.check_result(EntityKind::Client, &back).unwrap();
+        }
+    }
+
+    #[test]
+    fn given_cluster_scaling_methods_when_checking_args_should_enforce_strict_schemas() {
+        let scaling_methods = [
+            "get_cluster_identity",
+            "get_cluster_members_page",
+            "get_cluster_operation",
+            "admit_cluster_node",
+            "cancel_cluster_admission",
+            "move_cluster_partition",
+            "evacuate_cluster_node",
+            "redistribute_cluster_nodes",
+            "replace_cluster_node",
+            "maintain_cluster_node",
+            "promote_metadata_voters",
+            "remove_metadata_voter",
+            "activate_release",
+        ];
+        for name in scaling_methods {
+            let method = Method::from_str(name).unwrap();
+            assert_eq!(method.name(), name);
+            assert_eq!(
+                method.capability(EntityKind::Client),
+                Some("cluster_scaling")
+            );
+        }
+        assert!(Method::GetClusterMembersPage.check_args(&json!({})).is_ok());
+        assert!(
+            Method::GetClusterMembersPage
+                .check_args(&json!({"descending": true, "limit": 1}))
+                .is_ok()
+        );
+        assert!(
+            Method::GetClusterMembersPage
+                .check_args(&json!({"unknown": 1}))
+                .is_err()
+        );
+        for selector in [
+            json!("active"),
+            json!({"operation": 7}),
+            json!({"request": "0102030405060708090a0b0c0d0e0f10"}),
+        ] {
+            assert!(
+                Method::GetClusterOperation
+                    .check_args(&json!({"selector": selector}))
+                    .is_ok()
+            );
+        }
+        assert!(
+            Method::AdmitClusterNode
+                .check_args(&json!({
+                    "request_id": "0102030405060708090a0b0c0d0e0f10",
+                    "expected_revision": 1,
+                    "requested_slot": 2,
+                    "endpoint": {"name": "node-2", "ip": "127.0.0.1", "tcp": 8093, "replica": 8193},
+                    "rack": "rack-a",
+                    "grant_verifier": "0000000000000000000000000000000000000000000000000000000000000001",
+                    "expires_at_us": 1_700_000_060_000_000_u64
+                }))
+                .is_ok()
+        );
+        assert!(
+            Method::ActivateRelease
+                .check_args(&json!({
+                    "request_id": "0102030405060708090a0b0c0d0e0f10",
+                    "expected_revision": 2,
+                    "source_level": 1,
+                    "target_level": 2
+                }))
+                .is_ok()
+        );
     }
 }

@@ -53,6 +53,17 @@ func TestFeatures(t *testing.T) {
 			},
 		})
 	}
+	if feature == "all" || feature == "cluster_scaling" {
+		suites = append(suites, godog.TestSuite{
+			ScenarioInitializer: initClusterScalingScenario,
+			Options: &godog.Options{
+				Format:   "pretty",
+				Paths:    []string{"../../scenarios/cluster_scaling.feature"},
+				Strict:   true,
+				TestingT: t,
+			},
+		})
+	}
 	if feature == "all" || feature == "raw_command" {
 		suites = append(suites, godog.TestSuite{
 			ScenarioInitializer: initRawCommandScenario,

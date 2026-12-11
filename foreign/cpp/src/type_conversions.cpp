@@ -121,6 +121,436 @@ rust::Vec<std::uint8_t> TextToFfiBytes(const std::string &text) {
 
 }  // namespace
 
+ClusterIdentity ClusterIdentity::FromFfi(ffi::ClusterIdentity value) {
+    ClusterIdentity result{};
+    result.name = std::string(value.name);
+    if (value.has_geo_origin)
+        result.geo_origin = std::string(value.geo_origin);
+    if (value.has_cluster_uid)
+        result.cluster_uid = absl::MakeUint128(value.cluster_uid_hi, value.cluster_uid_lo);
+    return result;
+}
+
+ClusterMetadata ClusterMetadata::FromFfi(ffi::ClusterMetadata value) {
+    ClusterMetadata result{};
+    result.name = std::string(value.name);
+    result.nodes.reserve(value.nodes.size());
+    for (const auto &node : value.nodes) {
+        result.nodes.push_back({node.replica_id, std::string(node.name), std::string(node.ip), node.endpoints.tcp,
+                                node.endpoints.quic, node.endpoints.http, node.endpoints.websocket,
+                                std::string(node.role), std::string(node.status)});
+    }
+    return result;
+}
+
+ClusterNodeEndpoint ClusterNodeEndpoint::FromFfi(ffi::ClusterNodeEndpoint value) {
+    ClusterNodeEndpoint result{};
+    result.name      = std::string(value.name);
+    result.ip        = std::string(value.ip);
+    result.tcp       = value.tcp;
+    result.quic      = value.quic;
+    result.http      = value.http;
+    result.websocket = value.websocket;
+    result.replica   = value.replica;
+    return result;
+}
+
+ClusterObservation ClusterObservation::FromFfi(ffi::ClusterObservation value) {
+    ClusterObservation result{};
+    result.observer            = value.observer;
+    result.observer_role       = std::string(value.observer_role);
+    result.metadata_view       = value.metadata_view;
+    result.configuration_epoch = value.configuration_epoch;
+    result.served_at           = value.served_at;
+    return result;
+}
+
+MemberObservation MemberObservation::FromFfi(ffi::MemberObservation value) {
+    MemberObservation result{};
+    result.reachability = std::string(value.reachability);
+    result.ready        = value.ready;
+    if (!value.answer_age.empty()) {
+        result.answer_age = value.answer_age[0];
+    }
+    return result;
+}
+
+ClusterMember ClusterMember::FromFfi(ffi::ClusterMember value) {
+    ClusterMember result{};
+    result.node_id  = value.node_id;
+    result.endpoint = ClusterNodeEndpoint::FromFfi(std::move(value.endpoint));
+    if (!value.rack.empty()) {
+        result.rack = std::string(value.rack[0]);
+    }
+    result.intent              = std::string(value.intent);
+    result.committed_role      = std::string(value.committed_role);
+    result.storage_incarnation = std::string(value.storage_incarnation);
+    result.observation         = MemberObservation::FromFfi(std::move(value.observation));
+    return result;
+}
+
+ClusterMemberPage ClusterMemberPage::FromFfi(ffi::ClusterMemberPage value) {
+    ClusterMemberPage result{};
+    result.items.reserve(value.items.size());
+    for (auto &item : value.items) {
+        result.items.push_back(ClusterMember::FromFfi(std::move(item)));
+    }
+    if (!value.next.empty()) {
+        result.next = std::string(value.next[0]);
+    }
+    return result;
+}
+
+ClusterMembers ClusterMembers::FromFfi(ffi::ClusterMembers value) {
+    ClusterMembers result{};
+    result.cluster_id  = std::string(value.cluster_id);
+    result.revision    = value.revision;
+    result.observation = ClusterObservation::FromFfi(std::move(value.observation));
+    if (!value.active_operation.empty()) {
+        result.active_operation = value.active_operation[0];
+    }
+    result.members = ClusterMemberPage::FromFfi(std::move(value.members));
+    return result;
+}
+
+ClusterActivationBlocker ClusterActivationBlocker::FromFfi(ffi::ClusterActivationBlocker value) {
+    ClusterActivationBlocker result{};
+    result.reason              = std::string(value.reason);
+    result.namespace_id        = value.namespace_id;
+    result.incarnation         = value.incarnation;
+    result.configuration_epoch = value.configuration_epoch;
+    result.node_id             = value.node_id;
+    result.storage_incarnation = std::string(value.storage_incarnation);
+    return result;
+}
+
+ClusterActivationStatus ClusterActivationStatus::FromFfi(ffi::ClusterActivationStatus value) {
+    ClusterActivationStatus result{};
+    result.source_level      = value.source_level;
+    result.target_level      = value.target_level;
+    result.groups_total      = value.groups_total;
+    result.groups_crossed    = value.groups_crossed;
+    result.used_entries      = value.used_entries;
+    result.reserved_entries  = value.reserved_entries;
+    result.remaining_entries = value.remaining_entries;
+    result.used_bytes        = value.used_bytes;
+    result.reserved_bytes    = value.reserved_bytes;
+    result.remaining_bytes   = value.remaining_bytes;
+    if (!value.blocker.empty()) {
+        result.blocker = ClusterActivationBlocker::FromFfi(std::move(value.blocker[0]));
+    }
+    return result;
+}
+
+ClusterNodeStop ClusterNodeStop::FromFfi(ffi::ClusterNodeStop value) {
+    ClusterNodeStop result{};
+    result.kind        = std::string(value.kind);
+    result.node_id     = value.node_id;
+    result.incarnation = std::string(value.incarnation);
+    result.decided_op  = value.decided_op;
+    result.safe        = value.safe;
+    result.primaries   = value.primaries;
+    result.revision    = value.revision;
+    return result;
+}
+
+ClusterPlacementStatus ClusterPlacementStatus::FromFfi(ffi::ClusterPlacementStatus value) {
+    ClusterPlacementStatus result{};
+    result.phase              = std::string(value.phase);
+    result.operation_revision = value.operation_revision;
+    result.subject_nodes.reserve(value.subject_nodes.size());
+    for (auto &item : value.subject_nodes) {
+        result.subject_nodes.push_back(item);
+    }
+    result.awaiting_voters.reserve(value.awaiting_voters.size());
+    for (auto &item : value.awaiting_voters) {
+        result.awaiting_voters.push_back(item);
+    }
+    result.groups_remaining = value.groups_remaining;
+    result.moves_in_flight  = value.moves_in_flight;
+    result.moves_started    = value.moves_started;
+    result.moves_completed  = value.moves_completed;
+    result.moves_abandoned  = value.moves_abandoned;
+    result.last_progress_op = value.last_progress_op;
+    if (!value.blocked_group.empty()) {
+        result.blocked_group = value.blocked_group[0];
+    }
+    if (!value.blocked_node.empty()) {
+        result.blocked_node = value.blocked_node[0];
+    }
+    result.choices.reserve(value.choices.size());
+    for (auto &item : value.choices) {
+        result.choices.push_back(std::string(item));
+    }
+    result.cancellable = value.cancellable;
+    if (!value.stop.empty()) {
+        result.stop = ClusterNodeStop::FromFfi(std::move(value.stop[0]));
+    }
+    return result;
+}
+
+ClusterMetadataTransition ClusterMetadataTransition::FromFfi(ffi::ClusterMetadataTransition value) {
+    ClusterMetadataTransition result{};
+    result.phase        = std::string(value.phase);
+    result.target_epoch = value.target_epoch;
+    result.source_voters.reserve(value.source_voters.size());
+    for (auto &item : value.source_voters) {
+        result.source_voters.push_back(item);
+    }
+    result.target_voters.reserve(value.target_voters.size());
+    for (auto &item : value.target_voters) {
+        result.target_voters.push_back(item);
+    }
+    result.primary_node = value.primary_node;
+    result.staged_nodes.reserve(value.staged_nodes.size());
+    for (auto &item : value.staged_nodes) {
+        result.staged_nodes.push_back(item);
+    }
+    result.cut_op     = value.cut_op;
+    result.confirm_op = value.confirm_op;
+    return result;
+}
+
+ClusterStoreBlocker ClusterStoreBlocker::FromFfi(ffi::ClusterStoreBlocker value) {
+    ClusterStoreBlocker result{};
+    result.node   = value.node;
+    result.reason = std::string(value.reason);
+    if (!value.start_offset.empty()) {
+        result.start_offset = value.start_offset[0];
+    }
+    return result;
+}
+
+ClusterGroupMovement ClusterGroupMovement::FromFfi(ffi::ClusterGroupMovement value) {
+    ClusterGroupMovement result{};
+    result.phase        = std::string(value.phase);
+    result.operation_id = value.operation_id;
+    result.target_epoch = value.target_epoch;
+    result.target_nodes.reserve(value.target_nodes.size());
+    for (auto &item : value.target_nodes) {
+        result.target_nodes.push_back(item);
+    }
+    if (!value.primary_node.empty()) {
+        result.primary_node = value.primary_node[0];
+    }
+    result.cut_op           = value.cut_op;
+    result.confirm_op       = value.confirm_op;
+    result.witnesses_needed = value.witnesses_needed;
+    result.witnesses_present.reserve(value.witnesses_present.size());
+    for (auto &item : value.witnesses_present) {
+        result.witnesses_present.push_back(item);
+    }
+    result.missing_nodes.reserve(value.missing_nodes.size());
+    for (auto &item : value.missing_nodes) {
+        result.missing_nodes.push_back(item);
+    }
+    result.released_nodes.reserve(value.released_nodes.size());
+    for (auto &item : value.released_nodes) {
+        result.released_nodes.push_back(item);
+    }
+    if (!value.store_blocker.empty()) {
+        result.store_blocker = ClusterStoreBlocker::FromFfi(std::move(value.store_blocker[0]));
+    }
+    return result;
+}
+
+ClusterGroupActivation ClusterGroupActivation::FromFfi(ffi::ClusterGroupActivation value) {
+    ClusterGroupActivation result{};
+    result.barrier_op = value.barrier_op;
+    result.crossed    = value.crossed;
+    return result;
+}
+
+ClusterGroupProgress ClusterGroupProgress::FromFfi(ffi::ClusterGroupProgress value) {
+    ClusterGroupProgress result{};
+    result.namespace_id     = value.namespace_id;
+    result.created_revision = value.created_revision;
+    result.view             = value.view;
+    result.commit           = value.commit;
+    result.age              = value.age;
+    result.stale            = value.stale;
+    if (!value.movement.empty()) {
+        result.movement = ClusterGroupMovement::FromFfi(std::move(value.movement[0]));
+    }
+    if (!value.activation.empty()) {
+        result.activation = ClusterGroupActivation::FromFfi(std::move(value.activation[0]));
+    }
+    return result;
+}
+
+ClusterGroupPage ClusterGroupPage::FromFfi(ffi::ClusterGroupPage value) {
+    ClusterGroupPage result{};
+    result.items.reserve(value.items.size());
+    for (auto &item : value.items) {
+        result.items.push_back(ClusterGroupProgress::FromFfi(std::move(item)));
+    }
+    if (!value.next.empty()) {
+        result.next = std::string(value.next[0]);
+    }
+    return result;
+}
+
+ClusterOperation ClusterOperation::FromFfi(ffi::ClusterOperation value) {
+    ClusterOperation result{};
+    result.operation_id      = value.operation_id;
+    result.request_id        = std::string(value.request_id);
+    result.kind              = std::string(value.kind);
+    result.state             = std::string(value.state);
+    result.revision          = value.revision;
+    result.node_id           = value.node_id;
+    result.created_at        = value.created_at;
+    result.expires_at        = value.expires_at;
+    result.updated_op        = value.updated_op;
+    result.bound_incarnation = std::string(value.bound_incarnation);
+    result.blocker           = std::string(value.blocker);
+    result.observation       = ClusterObservation::FromFfi(std::move(value.observation));
+    if (!value.placement.empty()) {
+        result.placement = ClusterPlacementStatus::FromFfi(std::move(value.placement[0]));
+    }
+    if (!value.metadata.empty()) {
+        result.metadata = ClusterMetadataTransition::FromFfi(std::move(value.metadata[0]));
+    }
+    if (!value.activation.empty()) {
+        result.activation = ClusterActivationStatus::FromFfi(std::move(value.activation[0]));
+    }
+    result.groups = ClusterGroupPage::FromFfi(std::move(value.groups));
+    return result;
+}
+
+ClusterMutation ClusterMutation::FromFfi(ffi::ClusterMutation value) {
+    ClusterMutation result{};
+    result.operation_id = value.operation_id;
+    result.revision     = value.revision;
+    result.node_id      = value.node_id;
+    result.existing     = value.existing;
+    return result;
+}
+
+ffi::AdmitClusterNode AdmitClusterNode::ToFfi() const {
+    ffi::AdmitClusterNode result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    if (requested_slot) {
+        result.requested_slot.push_back(*requested_slot);
+    }
+    result.endpoint = endpoint.ToFfi();
+    if (rack) {
+        result.rack.push_back(rust::String(*rack));
+    }
+    result.grant_verifier = rust::String(grant_verifier);
+    result.expires_at     = expires_at;
+    return result;
+}
+
+ffi::CancelClusterAdmission CancelClusterAdmission::ToFfi() const {
+    ffi::CancelClusterAdmission result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.operation_id      = operation_id;
+    return result;
+}
+
+ffi::MoveClusterPartition MoveClusterPartition::ToFfi() const {
+    ffi::MoveClusterPartition result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.stream_id         = stream_id;
+    result.topic_id          = topic_id;
+    result.partition_id      = partition_id;
+    result.target_nodes.reserve(target_nodes.size());
+    for (const auto item : target_nodes) {
+        result.target_nodes.push_back(item);
+    }
+    result.primary_node = primary_node;
+    return result;
+}
+
+ffi::EvacuateClusterNode EvacuateClusterNode::ToFfi() const {
+    ffi::EvacuateClusterNode result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.node_id           = node_id;
+    return result;
+}
+
+ffi::RedistributeClusterNodes RedistributeClusterNodes::ToFfi() const {
+    ffi::RedistributeClusterNodes result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.node_ids.reserve(node_ids.size());
+    for (const auto item : node_ids) {
+        result.node_ids.push_back(item);
+    }
+    return result;
+}
+
+ffi::ReplaceClusterNode ReplaceClusterNode::ToFfi() const {
+    ffi::ReplaceClusterNode result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.node_id           = node_id;
+    result.spare_node_id     = spare_node_id;
+    return result;
+}
+
+ffi::MaintainClusterNode MaintainClusterNode::ToFfi() const {
+    ffi::MaintainClusterNode result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.node_id           = node_id;
+    return result;
+}
+
+ffi::PromoteMetadataVoters PromoteMetadataVoters::ToFfi() const {
+    ffi::PromoteMetadataVoters result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.nodes.reserve(nodes.size());
+    for (const auto item : nodes) {
+        result.nodes.push_back(item);
+    }
+    result.primary_node = primary_node;
+    return result;
+}
+
+ffi::RemoveMetadataVoter RemoveMetadataVoter::ToFfi() const {
+    ffi::RemoveMetadataVoter result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.node              = node;
+    result.primary_node      = primary_node;
+    return result;
+}
+
+ffi::ActivateRelease ActivateRelease::ToFfi() const {
+    ffi::ActivateRelease result{};
+    result.request_id        = rust::String(request_id);
+    result.expected_revision = expected_revision;
+    result.source_level      = source_level;
+    result.target_level      = target_level;
+    return result;
+}
+
+ffi::ClusterOperationSelector ClusterOperationSelector::ToFfi() const {
+    ffi::ClusterOperationSelector result{};
+    result.kind         = rust::String(kind);
+    result.operation_id = operation_id;
+    result.request_id   = rust::String(request_id);
+    return result;
+}
+
+ffi::ClusterNodeEndpoint ClusterNodeEndpoint::ToFfi() const {
+    ffi::ClusterNodeEndpoint result{};
+    result.name      = rust::String(name);
+    result.ip        = rust::String(ip);
+    result.tcp       = tcp;
+    result.quic      = quic;
+    result.http      = http;
+    result.websocket = websocket;
+    result.replica   = replica;
+    return result;
+}
+
 ConnectionInfo ConnectionInfo::FromFfi(ffi::ConnectionInfo info) {
     return ConnectionInfo(std::string(info.protocol), std::string(info.server_address));
 }

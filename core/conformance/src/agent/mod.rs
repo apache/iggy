@@ -30,8 +30,9 @@ use crate::protocol::{
 };
 use crate::sync::Unpoisoned;
 use iggy::prelude::{
-    Client, ClientWrapper, Identifier, IggyClient, IggyConsumer, IggyError, PartitionReader,
-    StreamClient, TcpClient, TcpClientConfig, UserClient,
+    Client, ClientWrapper, HttpClient, HttpClientConfig, Identifier, IggyClient, IggyConsumer,
+    IggyError, PartitionReader, QuicClient, QuicClientConfig, StreamClient, TcpClient,
+    TcpClientConfig, UserClient, WebSocketClient, WebSocketClientConfig,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 const SDK_VERSION: &str = env!("IGGY_SDK_VERSION");
 
 /// What this agent implements beyond the methods every agent has.
-const CAPABILITIES: [&str; 11] = [
+const CAPABILITIES: [&str; 12] = [
     "reader",
     "consumer",
     "resolve_operation",
@@ -57,6 +58,7 @@ const CAPABILITIES: [&str; 11] = [
     "metadata_changes",
     "connection_info",
     "cluster_metadata",
+    "cluster_scaling",
     "wire_operation_ids",
 ];
 
@@ -135,7 +137,12 @@ fn hello() -> Hello {
         sdk: "rust".to_owned(),
         sdk_version: SDK_VERSION.to_owned(),
         protocol: PROTOCOL_VERSION,
-        transports: vec![Transport::Tcp],
+        transports: vec![
+            Transport::Tcp,
+            Transport::Http,
+            Transport::Quic,
+            Transport::Websocket,
+        ],
         capabilities: CAPABILITIES.iter().map(|name| (*name).to_owned()).collect(),
     }
 }
@@ -249,9 +256,6 @@ impl RustAgent {
             Ok(args) => args,
             Err(error) => return Reply::Failure(format!("create arguments: {error}")),
         };
-        if args.transport != Transport::Tcp {
-            return Reply::Unsupported(format!("the {:?} transport", args.transport));
-        }
         match connect(args).await {
             Ok(client) => {
                 let _previous = self.state.clients.locked().insert(entity, Arc::new(client));
@@ -381,12 +385,42 @@ async fn shut_down(entity: &str, consumer: &Mutex<IggyConsumer>) {
 }
 
 async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
-    let config = TcpClientConfig {
-        server_address: args.address,
-        ..TcpClientConfig::default()
+    let wrapper = match args.transport {
+        Transport::Tcp => {
+            let config = TcpClientConfig {
+                server_address: args.address,
+                ..TcpClientConfig::default()
+            };
+            ClientWrapper::Tcp(TcpClient::create(Arc::new(config))?)
+        }
+        Transport::Http => {
+            let api_url = if args.address.contains("://") {
+                args.address
+            } else {
+                format!("http://{}", args.address)
+            };
+            let config = HttpClientConfig {
+                api_url,
+                ..HttpClientConfig::default()
+            };
+            ClientWrapper::Http(HttpClient::create(Arc::new(config))?)
+        }
+        Transport::Quic => {
+            let config = QuicClientConfig {
+                server_address: args.address,
+                ..QuicClientConfig::default()
+            };
+            ClientWrapper::Quic(QuicClient::create(Arc::new(config))?)
+        }
+        Transport::Websocket => {
+            let config = WebSocketClientConfig {
+                server_address: args.address,
+                ..WebSocketClientConfig::default()
+            };
+            ClientWrapper::WebSocket(WebSocketClient::create(Arc::new(config))?)
+        }
     };
-    let tcp = TcpClient::create(Arc::new(config))?;
-    let client = IggyClient::create(ClientWrapper::Tcp(tcp), None, None);
+    let client = IggyClient::create(wrapper, None, None);
     client.connect().await?;
     if let Some(credentials) = args.login {
         let _identity = client

@@ -29,7 +29,7 @@ import {
 } from './client.operation.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT, PING } from '../wire/index.js';
 import { GET_CLUSTER_METADATA } from '../wire/cluster/get-cluster-metadata.command.js';
-import { deserializePartitionRoute, type PartitionRoute } from '../wire/partition/partition-route.js';
+import { compareEpochView, deserializePartitionEpochRoute, deserializePartitionRoute, type PartitionRoute } from '../wire/partition/partition-route.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { serializeIdentifier, type Id } from '../wire/identifier.utils.js';
@@ -53,9 +53,10 @@ import {
 } from '../wire/vsr/header.js';
 import { Operation, isMetadata, operationForCode } from '../wire/vsr/operation.js';
 import {
-  decodeVsrResponse, prepareVsrCommand, readRegisteredSession,
+  decodeVsrResponse, prepareVsrCommand, readRegisteredResponse,
   readWireName, VsrEvictionError, VsrSession
 } from '../wire/vsr/index.js';
+import { IGGY_PROTOCOL_VERSION_MIN, negotiatedProtocolVersion, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
 import { validateReplyForRequest } from '../wire/vsr/reply.js';
 import { debug } from './client.debug.js';
 
@@ -99,6 +100,8 @@ const REPLICA_REFUSED_CODES = new Set<number>([
   COMMAND_CODE.FetchMessages,
   COMMAND_CODE.GetOffset,
 ]);
+const EPOCH_ROUTES_REQUIRED = 98;
+const INCOMPATIBLE_PROTOCOL_VERSION = 14003;
 const INVALID_SESSION_BINDING = 14004;
 const ROUTE_NAMESPACE_MISSING = new Set([1009, 1010, 2010, 2011, 3007]);
 const POLL_OPTIONS_SIZE = 9 + 4 + 1;
@@ -124,7 +127,8 @@ const READ_COMMANDS = new Set<number>([
   COMMAND_CODE.Ping, COMMAND_CODE.GetStats, COMMAND_CODE.GetClusterMetadata, COMMAND_CODE.GetClusterIdentity,
   COMMAND_CODE.DescribeOptions, COMMAND_CODE.GetMetadataChanges, COMMAND_CODE.GetMe,
   COMMAND_CODE.GetClient, COMMAND_CODE.GetClients, COMMAND_CODE.GetUser, COMMAND_CODE.GetUsers,
-  COMMAND_CODE.GetAccessTokens, COMMAND_CODE.GetPartitionRoute, COMMAND_CODE.GetOffset,
+  COMMAND_CODE.GetAccessTokens, COMMAND_CODE.GetPartitionRoute, COMMAND_CODE.GetPartitionEpochRoute, COMMAND_CODE.GetOffset,
+  COMMAND_CODE.GetClusterMembers, COMMAND_CODE.GetClusterOperation,
   COMMAND_CODE.GetStream, COMMAND_CODE.GetStreams, COMMAND_CODE.GetTopic,
   COMMAND_CODE.GetTopics, COMMAND_CODE.GetPartitions, COMMAND_CODE.GetGroup, COMMAND_CODE.GetGroups,
   COMMAND_CODE.SyncGroup,
@@ -150,7 +154,9 @@ type ReplicaSlot = {
 type CachedRoute = {
   route: PartitionRoute,
   group: string,
-  minimumView: number,
+  minimum: PartitionRoute,
+  refusedAt?: number,
+  generation: number,
   stale: boolean
 };
 type Attempt = {
@@ -186,6 +192,7 @@ export class CommandResponseStream extends EventEmitter {
   private readonly vsrSession = new VsrSession();
   private readonly lanes: MutationLanes;
   private readonly replicas = new Map<number, ReplicaSlot>();
+  private readonly linkProtocols = new WeakMap<IggyConnection, number>();
   private readonly partitionRoutes = new Map<string, CachedRoute>();
   private readonly deferredRequests = new PermitPool(MAX_DEFERRED_REQUESTS);
   private readonly changed = new ChangeSignal();
@@ -222,6 +229,7 @@ export class CommandResponseStream extends EventEmitter {
   /** The assignment that the last sync of each group in this session returned, by the body of the sync. */
   private readonly groupAssignments = new Map<string, Buffer>();
   private routingGeneration = 0;
+  private routeRefusals = 0;
   private activeDials = 0;
   private pendingSubmissions = 0;
   private heartbeatIntervalHandler?: NodeJS.Timeout;
@@ -290,6 +298,17 @@ export class CommandResponseStream extends EventEmitter {
     } finally {
       release();
     }
+  }
+
+  async partitionCount(streamId: Id, topicId: Id, options: SendCommandOptions): Promise<number> {
+    const command = COMMAND_CODE.SendMessages;
+    const lineage = options.lineage ?? this.lineage;
+    const deadline = options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
+    const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    await this.ready(command, lineage, deadline, signal);
+    const topic = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]);
+    const [entry] = await this.routesOf(command, topic, [uint32ToBuf(0)], deadline, signal, lineage, true);
+    return entry.route.partitionsCount;
   }
 
   /**
@@ -532,6 +551,7 @@ export class CommandResponseStream extends EventEmitter {
           ? AbortSignal.any([sessionSignal, operation.lifetime.signal]) : sessionSignal;
         let attempt: Attempt;
         let exchanged = false;
+        let lookupFence = 0;
         try {
           if (refresh && target)
             selected = await this.routeFor(target, deadline, attemptSignal, generation, true);
@@ -544,6 +564,7 @@ export class CommandResponseStream extends EventEmitter {
               ? await this.replicaLink(command, options.replica, deadline, attemptSignal)
               : await this.readyLink(deadline, attemptSignal, safeRead ? previousLink : undefined);
           previousLink = link;
+          lookupFence = this.routeRefusals;
           this.ensureGeneration(generation, command);
           attempt = await this.exchange(link, command, () => {
             this.ensureGeneration(generation, command);
@@ -617,8 +638,8 @@ export class CommandResponseStream extends EventEmitter {
         if (!attempt.error) {
           if (operation?.uncertain && !attempt.committed)
             throw new OperationUncertainError(operation.id, new Error('reply does not prove the retained result'));
-          if (command === COMMAND_CODE.GetPartitionRoute &&
-              !this.rememberRoute({ query: body, key: body.toString('hex') }, attempt.response!)) {
+          if (isRouteCommand(command) &&
+              !this.rememberRoute({ query: body, key: body.toString('hex') }, attempt.response!, command, generation, previousLink!, lookupFence)) {
             retryDelay = await backOff(retryDelay, deadline, signal);
             continue;
           }
@@ -688,7 +709,7 @@ export class CommandResponseStream extends EventEmitter {
           lifecycleDelay = Math.min(lifecycleDelay * 2, MAX_LIFECYCLE_INTERVAL_MS);
           continue;
         } else if (code !== undefined && ROUTE_NAMESPACE_MISSING.has(code) && attempt.started &&
-            (selected || command === COMMAND_CODE.GetPartitionRoute) &&
+            (selected || isRouteCommand(command)) &&
             !(await this.isMetadataPrimary(previousLink!, generation, deadline, attemptSignal))) {
           // A backup can lag the metadata create that the metadata primary
           // committed. A partition call retries with a new route, and a route
@@ -824,7 +845,7 @@ export class CommandResponseStream extends EventEmitter {
    * `readiness_groups` in core/sdk/src/driver.rs does.
    */
   private async routesOf(command: number, topic: Buffer, targets: Buffer[], deadline: number,
-    signal: AbortSignal, lineage: number): Promise<CachedRoute[]> {
+    signal: AbortSignal, lineage: number, force = false): Promise<CachedRoute[]> {
     let generation = this.routingGeneration;
     for (;;) {
       this.ensureLineage(lineage, command);
@@ -842,7 +863,7 @@ export class CommandResponseStream extends EventEmitter {
           while (next < targets.length && !failed) {
             const index = next++;
             try {
-              routes[index] = await this.routeFor(readinessTarget(topic, targets[index]), deadline, sessionSignal, generation);
+              routes[index] = await this.routeFor(readinessTarget(topic, targets[index]), deadline, sessionSignal, generation, force);
             } catch (error) {
               failed = true;
               throw error;
@@ -882,6 +903,8 @@ export class CommandResponseStream extends EventEmitter {
     try {
       validateReplyForRequest(attempt.response, request!, command);
       const response = decodeVsrResponse(attempt.response, command);
+      if (command === COMMAND_CODE.GetClusterOperation)
+        response.protocolVersion = this.linkProtocols.get(link) ?? IGGY_PROTOCOL_VERSION_MIN;
       if (generation === this.routingGeneration) this.observeMetadata(attempt.response,
         command === COMMAND_CODE.SyncGroup && this.rememberAssignment(request!, response.data));
       return { response, raw: attempt.response, committed: hasCommittedResult(attempt.response), started: attempt.started };
@@ -923,7 +946,7 @@ export class CommandResponseStream extends EventEmitter {
   private async routeFor(target: PartitionTarget, deadline: number, signal: AbortSignal,
     generation: number, force = false): Promise<CachedRoute> {
     const cached = this.partitionRoutes.get(target.key);
-    if (!force && cached && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark)
+    if (!force && cached && cached.generation === generation && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark)
       return cached;
     let lastRefusal: ResponseError | undefined;
     let refreshedRoster = false;
@@ -945,17 +968,26 @@ export class CommandResponseStream extends EventEmitter {
       visited.add(link);
       previous = link;
       try {
-        const attempt = await this.exchange(link, COMMAND_CODE.GetPartitionRoute,
-          () => this.vsrSession.encode(COMMAND_CODE.GetPartitionRoute, target.query,
+        const lookupFence = this.routeRefusals;
+        const version = this.linkProtocols.get(link) ?? IGGY_PROTOCOL_VERSION_MIN;
+        const command = version & ROUTES_BY_EPOCH ? COMMAND_CODE.GetPartitionEpochRoute : COMMAND_CODE.GetPartitionRoute;
+        const attempt = await this.exchange(link, command,
+          () => this.vsrSession.encode(command, target.query,
             { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
+        if (command === COMMAND_CODE.GetPartitionRoute && attempt.error instanceof ResponseError &&
+            attempt.error.errorCode === EPOCH_ROUTES_REQUIRED) {
+          await this.bindSession(link, generation, deadline, signal);
+          if ((this.linkProtocols.get(link)! & ROUTES_BY_EPOCH) !== 0) continue;
+        }
         if (attempt.error) throw attempt.error;
-        this.ensureGeneration(generation, COMMAND_CODE.GetPartitionRoute);
-        const entry = this.rememberRoute(target, attempt.response!);
+        const entry = this.rememberRoute(target, attempt.response!, command, generation, link, lookupFence);
         if (entry) {
           if (!this.replicas.has(entry.route.primaryReplica) && !refreshedRoster) {
             refreshedRoster = true;
             await this.refreshRoster(deadline, signal);
           }
+          this.ensureGeneration(generation, command);
+          if (entry.stale || entry.route.context.metadataOp < this.metadataWatermark) continue;
           if (this.replicas.has(entry.route.primaryReplica)) return entry;
           const error = responseError(COMMAND_CODE.GetPartitionRoute, TRANSIENT_NOT_ACCEPTED);
           error.fromServer = true;
@@ -1007,26 +1039,41 @@ export class CommandResponseStream extends EventEmitter {
     return replica !== undefined && replica === this.metadataReplica;
   }
 
-  private rememberRoute(target: PartitionTarget, response: CommandResponse): CachedRoute | undefined {
-    const route = deserializePartitionRoute(response.data);
+  private rememberRoute(target: PartitionTarget, response: CommandResponse, command: number,
+    generation: number, source: IggyConnection, lookupFence: number): CachedRoute | undefined {
+    this.ensureGeneration(generation, command);
+    const route = command === COMMAND_CODE.GetPartitionEpochRoute
+      ? deserializePartitionEpochRoute(response.data) : deserializePartitionRoute(response.data);
     const group = groupKey(route.context, target);
     const cached = this.partitionRoutes.get(target.key);
-    if (cached && cached.group !== group && route.context.metadataOp < cached.route.context.metadataOp)
+    if (route.context.metadataOp < this.metadataWatermark ||
+        (cached && (route.context.incarnation < cached.route.context.incarnation ||
+          (cached.group !== group && route.context.metadataOp < cached.route.context.metadataOp))))
       return undefined;
-    let minimumView = cached?.group === group ? cached.minimumView : 0;
+    const receivedMetadata = route.context.metadataOp;
     for (const alias of this.partitionRoutes.values()) {
-      if (alias.group !== group) continue;
-      minimumView = Math.max(minimumView, alias.minimumView, alias.route.view);
-      if (alias.route.view === route.view && alias.route.primaryReplica !== route.primaryReplica)
-        minimumView = Math.max(minimumView, route.view + 1);
+      if (alias.group !== group || alias.generation !== generation) continue;
+      const minimum = alias.minimum;
+      const order = compareEpochView(route.configurationEpoch, route.view, minimum.configurationEpoch, minimum.view);
+      if (order < 0 || (order === 0 && route.primaryReplica !== minimum.primaryReplica)) return undefined;
+      if (order === 0 && alias.refusedAt !== undefined) {
+        const primary = this.replicas.get(route.primaryReplica);
+        if (route.configurationEpoch === 0n || lookupFence < alias.refusedAt ||
+            receivedMetadata < minimum.context.metadataOp || !primary?.attached || primary.connection !== source)
+          return undefined;
+      }
+      if (route.context.metadataOp < minimum.context.metadataOp) {
+        route.context = minimum.context;
+        route.partitionsCount = minimum.partitionsCount;
+      }
     }
-    if (route.context.metadataOp < this.metadataWatermark || route.view < minimumView)
-      return undefined;
-    const entry = { route, group, minimumView: route.view, stale: false };
+    const entry = { route, group, generation, minimum: route, stale: false };
     for (const alias of this.partitionRoutes.values()) {
-      if (alias.group !== group) continue;
-      alias.minimumView = Math.max(alias.minimumView, route.view);
-      if (alias.route.view < route.view) alias.stale = true;
+      if (alias.group !== group || alias.generation !== generation) continue;
+      alias.minimum = route;
+      alias.refusedAt = undefined;
+      if (compareEpochView(alias.route.configurationEpoch, alias.route.view, route.configurationEpoch, route.view) < 0)
+        alias.stale = true;
     }
     this.partitionRoutes.delete(target.key);
     if (this.partitionRoutes.size >= MAX_PARTITION_ROUTES)
@@ -1037,11 +1084,13 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private invalidateRoute(refused: CachedRoute, advanceView: boolean): void {
-    const floor = refused.route.view + (advanceView ? 1 : 0);
+    const refusal = advanceView ? ++this.routeRefusals : undefined;
     for (const route of this.partitionRoutes.values()) {
-      if (route.group !== refused.group || route.route.view > refused.route.view) continue;
+      if (route.generation !== refused.generation || route.group !== refused.group ||
+          compareEpochView(route.minimum.configurationEpoch, route.minimum.view,
+            refused.route.configurationEpoch, refused.route.view) > 0) continue;
       route.stale = true;
-      route.minimumView = Math.max(route.minimumView, floor);
+      if (refusal !== undefined) route.refusedAt = refusal;
     }
   }
 
@@ -1191,13 +1240,7 @@ export class CommandResponseStream extends EventEmitter {
             this.activeDials -= 1;
             permit = false;
             this.changed.pulse();
-            const body = this.vsrSession.resumePayload(this.metadataWatermark);
-            if (!body) throw responseError(COMMAND_CODE.BindSession, UNAUTHENTICATED);
-            const response = await this.control(connection, COMMAND_CODE.BindSession, body,
-              Date.now() + OPERATION_TIMEOUT_MS, signal);
-            this.ensureGeneration(slot.generation, COMMAND_CODE.BindSession);
-            if (readRegisteredSession(response) !== this.vsrSession.sessionId)
-              throw responseError(COMMAND_CODE.BindSession, INVALID_SESSION_BINDING);
+            await this.bindSession(connection, slot.generation, Date.now() + OPERATION_TIMEOUT_MS, signal);
             slot.attached = true;
             failures = 0;
             this.changed.pulse();
@@ -1284,14 +1327,8 @@ export class CommandResponseStream extends EventEmitter {
               await link.connect(ownerSignal);
               accepted = dialed = true;
               this.bootstrapFailure = undefined;
-              if (this.isAuthenticated) {
-                const body = this.vsrSession.resumePayload(this.metadataWatermark);
-                if (!body) throw responseError(COMMAND_CODE.BindSession, UNAUTHENTICATED);
-                const response = await this.control(link, COMMAND_CODE.BindSession, body,
-                  Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
-                if (readRegisteredSession(response) !== this.vsrSession.sessionId)
-                  throw responseError(COMMAND_CODE.BindSession, INVALID_SESSION_BINDING);
-              }
+              if (this.isAuthenticated)
+                await this.bindSession(link, generation, Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
               return link;
             } catch (error) {
               link._destroy();
@@ -1329,6 +1366,40 @@ export class CommandResponseStream extends EventEmitter {
     return pending;
   }
 
+  private async bindSession(link: IggyConnection, generation: number, deadline: number,
+    signal: AbortSignal, registeredVersion?: number): Promise<void> {
+    const bind = async (version: number) => {
+      this.ensureGeneration(generation, COMMAND_CODE.BindSession);
+      const body = this.vsrSession.resumePayload(this.metadataWatermark, version);
+      if (!body) throw responseError(COMMAND_CODE.BindSession, UNAUTHENTICATED);
+      const reply = readRegisteredResponse(await this.control(link, COMMAND_CODE.BindSession, body, deadline, signal));
+      this.ensureGeneration(generation, COMMAND_CODE.BindSession);
+      if (reply.session !== this.vsrSession.sessionId)
+        throw responseError(COMMAND_CODE.BindSession, INVALID_SESSION_BINDING);
+      return negotiatedProtocolVersion(reply.serverProtocolVersion);
+    };
+    let declared = registeredVersion ?? this.vsrSession.protocolVersion;
+    try {
+      if (registeredVersion === undefined) {
+        const negotiated = await bind(declared);
+        if (negotiated !== declared) {
+          declared = negotiated;
+          await bind(declared);
+        }
+      } else if (declared !== IGGY_PROTOCOL_VERSION_MIN) {
+        await bind(declared);
+      }
+    } catch (error) {
+      if (!(error instanceof ResponseError) || error.errorCode !== INCOMPATIBLE_PROTOCOL_VERSION ||
+          declared === IGGY_PROTOCOL_VERSION_MIN) throw error;
+      declared = IGGY_PROTOCOL_VERSION_MIN;
+      await bind(declared);
+    }
+    this.ensureGeneration(generation, COMMAND_CODE.BindSession);
+    this.linkProtocols.set(link, declared);
+    this.vsrSession.setProtocolVersion(declared);
+  }
+
   private async login(command: number, body: Buffer, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse> {
     this.ensureLineage(lineage, command);
     signal.throwIfAborted();
@@ -1351,8 +1422,13 @@ export class CommandResponseStream extends EventEmitter {
       this.ensureLineage(lineage, command);
       this.ensureGeneration(generation, command);
       if (!attempt.error) {
-        this.vsrSession.bind(readRegisteredSession(attempt.response!));
-        this.userId = attempt.response!.data.readUInt32LE(0);
+        const registered = readRegisteredResponse(attempt.response!);
+        this.vsrSession.bind(registered.session);
+        await this.bindSession(link, generation, deadline, sessionSignal,
+          negotiatedProtocolVersion(registered.serverProtocolVersion));
+        this.ensureLineage(lineage, command);
+        this.ensureGeneration(generation, command);
+        this.userId = registered.userId;
         this.isAuthenticated = true;
         this.heartbeat(this.options.heartbeatInterval);
         await this.refreshRoster(deadline, sessionSignal);
@@ -1685,6 +1761,8 @@ export function getRawClient(options: ClientConfigOrString): RawClient {
   return new CommandResponseStream(options);
 }
 
+const isRouteCommand = (command: number): boolean =>
+  command === COMMAND_CODE.GetPartitionRoute || command === COMMAND_CODE.GetPartitionEpochRoute;
 const isLoginCommand = (command: number): boolean =>
   command === COMMAND_CODE.LoginUser || command === COMMAND_CODE.LoginWithAccessToken;
 const isTransient = (code: number): boolean =>

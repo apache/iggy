@@ -21,6 +21,7 @@ fn main() {
         .compile("iggy-cpp-bridge");
 
     println!("cargo:rerun-if-changed=src/client.rs");
+    println!("cargo:rerun-if-changed=src/cluster.rs");
     println!("cargo:rerun-if-changed=src/consumer.rs");
     println!("cargo:rerun-if-changed=src/identifier.rs");
     println!("cargo:rerun-if-changed=src/lib.rs");

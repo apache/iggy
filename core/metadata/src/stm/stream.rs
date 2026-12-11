@@ -19,7 +19,7 @@
 //! groups, with the pending deletes, the shadow and cluster state, and the
 //! segment list that share its snapshot.
 
-use crate::stm::cluster::ClusterState;
+use crate::stm::cluster::{ClusterState, node_mask};
 use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_configuration};
 
 use crate::stm::consumer_group::{
@@ -412,12 +412,13 @@ pub(crate) struct PlacementIndex {
     pub(crate) created_primaries: BTreeMap<u8, u64>,
     /// Partitions with a member list, once for every node storing them.
     pub(crate) stored_replicas: BTreeMap<u8, u64>,
+    member_masks: BTreeMap<u32, u64>,
     /// Every committed partition.
     pub(crate) partitions: usize,
 }
 
 impl PlacementIndex {
-    fn build(items: &IdSlab<Arc<Stream>>) -> Self {
+    pub(crate) fn build(items: &IdSlab<Arc<Stream>>) -> Self {
         let mut index = Self::default();
         for partition in items
             .iter()
@@ -429,8 +430,22 @@ impl PlacementIndex {
         index
     }
 
+    pub(crate) fn layouts(&self, static_roster: u32) -> impl ExactSizeIterator<Item = u32> {
+        self.member_masks
+            .keys()
+            .map(move |&mask| if mask == 0 { static_roster } else { mask })
+    }
+
     fn insert(&mut self, partition: &Partition) {
         self.partitions += 1;
+        *self
+            .member_masks
+            .entry(
+                partition
+                    .members
+                    .map_or(0, |members| node_mask(members.nodes())),
+            )
+            .or_default() += 1;
         let Some(members) = partition.members else {
             *self
                 .created_views
@@ -456,6 +471,12 @@ impl PlacementIndex {
             }
         }
         self.partitions = self.partitions.saturating_sub(1);
+        decrement(
+            &mut self.member_masks,
+            &partition
+                .members
+                .map_or(0, |members| node_mask(members.nodes())),
+        );
         let Some(members) = partition.members else {
             decrement(&mut self.created_views, &partition.view_floor());
             return;
@@ -478,7 +499,7 @@ pub(crate) struct CatalogCounts {
 }
 
 impl CatalogCounts {
-    fn build(items: &IdSlab<Arc<Stream>>) -> Self {
+    pub(crate) fn build(items: &IdSlab<Arc<Stream>>) -> Self {
         let mut counts = Self::default();
         for (_, topic) in items.iter().flat_map(|(_, stream)| stream.topics.iter()) {
             counts.topics += 1;

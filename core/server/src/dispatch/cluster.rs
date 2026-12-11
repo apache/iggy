@@ -374,7 +374,11 @@ fn members_response(
             } else {
                 WireCommittedRole::None
             },
-            u128::from(StorageIncarnation::UNBOUND),
+            u128::from(
+                cluster
+                    .static_binding(member.node_id)
+                    .unwrap_or(StorageIncarnation::UNBOUND),
+            ),
             evidence,
         )?);
     }
@@ -422,9 +426,8 @@ fn members_response(
         cluster_id: evidence.cluster_id,
         revision: cluster.revision,
         observation: observation(evidence, now_us),
-        active_operation: cluster
-            .active_operation(now_us)
-            .map_or(0, |admission| admission.operation_id),
+        active_operation: select_operation(cluster, WireClusterOperationSelector::Active, now_us)
+            .map_or(0, SelectedOperation::operation_id),
         members: PageResponse { items, next },
     })
 }
@@ -436,6 +439,18 @@ enum SelectedOperation<'a> {
     Placement(&'a PlacementRecord),
     Metadata(&'a MetadataTransitionRecord),
     Activation(&'a ActivationOperation),
+}
+
+impl SelectedOperation<'_> {
+    const fn operation_id(self) -> u64 {
+        match self {
+            Self::Admission(admission) => admission.operation_id,
+            Self::Move(movement) => movement.operation_id,
+            Self::Placement(record) => record.operation_id,
+            Self::Metadata(record) => record.operation_id,
+            Self::Activation(record) => record.generation,
+        }
+    }
 }
 
 /// One cluster operation with one page of its group progress in ascending
@@ -793,9 +808,10 @@ fn operation_groups(
     }
 }
 
-/// The admission in progress, else the metadata voter change in progress,
-/// else the oldest placement in progress, else the oldest move in progress,
-/// or the operation an id or a request names.
+/// The release activation in progress, else the admission in progress, else
+/// the metadata voter change in progress, else the oldest placement in
+/// progress, else the oldest move in progress, or the operation an id or a
+/// request names.
 fn select_operation(
     cluster: &ClusterState,
     selector: WireClusterOperationSelector,
@@ -1455,5 +1471,59 @@ mod tests {
             read(&inner, WireClusterOperationSelector::Active),
             Err(IggyError::ClusterOperationNotFound)
         ));
+    }
+
+    #[test]
+    fn given_bound_static_disks_and_active_non_admission_op_when_listing_members_should_match_committed_state()
+     {
+        let mut inner = StreamsInner::new();
+        inner.cluster.revision = 40;
+        inner
+            .cluster
+            .static_bindings
+            .insert(0, StorageIncarnation::from(0x1010));
+        inner
+            .cluster
+            .static_bindings
+            .insert(1, StorageIncarnation::from(0x2020));
+        let record = MetadataTransitionRecord {
+            operation_id: 40,
+            request_id: 6,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: [0x1010u128, 0x2020, 0x3030, 0x4040]
+                    .map(StorageIncarnation::from)
+                    .to_vec(),
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Authorized,
+            created_at_us: NOW_US,
+            updated_op: 40,
+        };
+        inner.cluster.metadata_transitions.insert(40, record);
+        let now = Instant::now();
+        let evidence = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Primary, &[], now);
+        let response = members_response(
+            &roster(),
+            &inner.cluster,
+            &evidence,
+            &GetClusterMembersRequest {
+                page: WirePageQuery::default(),
+            },
+            NOW_US,
+        )
+        .unwrap();
+
+        assert_eq!(response.active_operation, 40);
+        assert_eq!(response.members.items[0].storage_incarnation, 0x1010);
+        assert_eq!(response.members.items[1].storage_incarnation, 0x2020);
+        assert_eq!(response.members.items[2].storage_incarnation, 0);
     }
 }
