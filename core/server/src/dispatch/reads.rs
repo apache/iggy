@@ -199,7 +199,7 @@ const _: () = assert!(
 /// Minted once per process into the shared [`AppliedFrontier`], because a peer
 /// shard's read gate has neither consensus nor the cluster config.
 #[must_use]
-pub fn read_frontier_budget(config: &ServerConfig) -> Duration {
+pub const fn read_frontier_budget(config: &ServerConfig) -> Duration {
     commit_broadcasts(config, READ_FRONTIER_BROADCASTS)
 }
 
@@ -211,7 +211,7 @@ pub fn partition_frontier_budget(config: &ServerConfig) -> Duration {
     commit_broadcasts(config, PARTITION_FRONTIER_BROADCASTS).min(PARTITION_FRONTIER_WAIT_MAX)
 }
 
-fn commit_broadcasts(config: &ServerConfig, count: u32) -> Duration {
+const fn commit_broadcasts(config: &ServerConfig, count: u32) -> Duration {
     config
         .cluster
         .commit_busy_heartbeat_interval

@@ -29,12 +29,12 @@ use crate::error::IggyError;
 // for now only those, in the future will add snappy, lz4, zstd (same as in confluent kafka) in addition to that
 // we should consider brotli as well.
 /// Supported compression algorithms
-#[derive(Debug, Default, PartialEq, Clone, Copy)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub enum CompressionAlgorithm {
-    // No compression
+    /// No compression.
     #[default]
     None,
-    // Gzip compression algorithm
+    /// Gzip compression.
     Gzip,
 }
 
@@ -43,25 +43,32 @@ impl FromStr for CompressionAlgorithm {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "gzip" => Ok(CompressionAlgorithm::Gzip),
-            "none" => Ok(CompressionAlgorithm::None),
+            "gzip" => Ok(Self::Gzip),
+            "none" => Ok(Self::None),
             _ => Err(format!("Unknown compression type: {s}")),
         }
     }
 }
 
 impl CompressionAlgorithm {
-    pub fn as_code(&self) -> u8 {
+    /// The algorithm's code on the wire: 1 none, 2 gzip.
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
         match self {
-            CompressionAlgorithm::None => 1,
-            CompressionAlgorithm::Gzip => 2,
+            Self::None => 1,
+            Self::Gzip => 2,
         }
     }
 
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    /// The algorithm with the wire code `code`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidCommand` for a code other than 1 or 2.
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
-            1 => Ok(CompressionAlgorithm::None),
-            2 => Ok(CompressionAlgorithm::Gzip),
+            1 => Ok(Self::None),
+            2 => Ok(Self::Gzip),
             _ => Err(IggyError::InvalidCommand),
         }
     }
@@ -70,8 +77,8 @@ impl CompressionAlgorithm {
 impl Display for CompressionAlgorithm {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            CompressionAlgorithm::None => write!(f, "none"),
-            CompressionAlgorithm::Gzip => write!(f, "gzip"),
+            Self::None => write!(f, "none"),
+            Self::Gzip => write!(f, "gzip"),
         }
     }
 }
@@ -82,8 +89,8 @@ impl Serialize for CompressionAlgorithm {
         S: Serializer,
     {
         match self {
-            CompressionAlgorithm::None => serializer.serialize_str("none"),
-            CompressionAlgorithm::Gzip => serializer.serialize_str("gzip"),
+            Self::None => serializer.serialize_str("none"),
+            Self::Gzip => serializer.serialize_str("gzip"),
         }
     }
 }
@@ -123,6 +130,10 @@ impl<'de> Deserialize<'de> for CompressionAlgorithm {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use super::*;
 

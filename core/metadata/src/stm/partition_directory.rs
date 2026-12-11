@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The newest status report of each partition, as this node heard it. The
+//! metadata primary collects the reports and hands them out again, so every
+//! node can answer for partitions it does not store.
+
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, HashMap};
@@ -54,7 +58,10 @@ struct Recorded {
 pub struct ReportProgress {
     /// With its in-sync nodes narrowed like every other read.
     pub report: PartitionStatusEntry,
+    /// When this node received the report.
     pub received_at: Instant,
+    /// Marked stale by [`PartitionDirectory::expire_and_get`], so `report`
+    /// lists no member in sync until a newer report arrives.
     pub stale: bool,
 }
 
@@ -72,14 +79,14 @@ impl Changes {
     fn mark(&mut self, namespace: u64) {
         self.last += 1;
         if let Some(previous) = self.by_namespace.insert(namespace, self.last) {
-            self.by_seq.remove(&previous);
+            let _: Option<u64> = self.by_seq.remove(&previous);
         }
-        self.by_seq.insert(self.last, namespace);
+        let _: Option<u64> = self.by_seq.insert(self.last, namespace);
     }
 
     fn forget(&mut self, namespace: u64) {
         if let Some(seq) = self.by_namespace.remove(&namespace) {
-            self.by_seq.remove(&seq);
+            let _: Option<u64> = self.by_seq.remove(&seq);
         }
     }
 }
@@ -154,7 +161,7 @@ impl PartitionDirectory {
                             report.in_sync_nodes,
                         )
                 });
-                entries.insert(
+                let _: Option<Recorded> = entries.insert(
                     report.namespace,
                     Recorded {
                         report,
@@ -264,13 +271,6 @@ impl PartitionDirectory {
         Some(status)
     }
 
-    /// Up to `limit` reports in namespace order after `after`, wrapping to the
-    /// start, so repeated calls cycle through every partition.
-    #[must_use]
-    pub fn batch(&self, after: Option<u64>, limit: usize) -> Vec<PartitionStatusEntry> {
-        self.scan(after, limit, usize::MAX, |_| true).0
-    }
-
     /// Up to `limit` reports `include` accepts, visiting at most `scan_max`
     /// reports in namespace order after `after` and wrapping to the start once.
     /// Returns them with the last report visited, the next call's `after`.
@@ -352,7 +352,7 @@ impl PartitionDirectory {
         }
         let mut changes = self.changes();
         for namespace in rejected {
-            entries.remove(&namespace);
+            let _: Option<Recorded> = entries.remove(&namespace);
             changes.forget(namespace);
         }
         drop(changes);
@@ -374,6 +374,12 @@ impl PartitionDirectory {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -557,10 +563,11 @@ mod tests {
                 .map(|entry| entry.namespace)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(namespaces(directory.batch(None, 2)), [1, 2]);
-        assert_eq!(namespaces(directory.batch(Some(2), 2)), [3, 4]);
-        assert_eq!(namespaces(directory.batch(Some(4), 2)), [5, 1]);
-        assert_eq!(namespaces(directory.batch(Some(5), 10)), [1, 2, 3, 4, 5]);
+        let batch = |after, limit| directory.scan(after, limit, usize::MAX, |_| true).0;
+        assert_eq!(namespaces(batch(None, 2)), [1, 2]);
+        assert_eq!(namespaces(batch(Some(2), 2)), [3, 4]);
+        assert_eq!(namespaces(batch(Some(4), 2)), [5, 1]);
+        assert_eq!(namespaces(batch(Some(5), 10)), [1, 2, 3, 4, 5]);
     }
 
     /// A retired report must take its change along, or the change log grows
@@ -595,7 +602,10 @@ mod tests {
                 .map(|entry| entry.namespace)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(namespaces(directory.batch(None, 10)), [1, 3, 5]);
+        assert_eq!(
+            namespaces(directory.scan(None, 10, usize::MAX, |_| true).0),
+            [1, 3, 5]
+        );
         assert_eq!(
             directory.scan(Some(1), 1, 10, |entry| entry.namespace != 3),
             (vec![report(5, 1, 0)], Some(5)),

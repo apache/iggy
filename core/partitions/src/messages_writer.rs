@@ -31,6 +31,8 @@ use std::{
 };
 use tracing::error;
 
+/// Writes the message batches of one segment to its `.log` file and tracks
+/// the bytes it holds.
 #[derive(Debug)]
 pub struct MessagesWriter {
     file_path: String,
@@ -57,12 +59,9 @@ impl MessagesWriter {
         file_exists: bool,
         preallocate_size: Option<IggyByteSize>,
     ) -> Result<Self, IggyError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true);
-        if !file_exists {
-            opts.create(true);
-        }
-        let file = opts
+        let file = OpenOptions::new()
+            .write(true)
+            .create(!file_exists)
             .open(file_path)
             .await
             .note_descriptor_exhaustion(|| format!("opening {file_path}"))
@@ -128,7 +127,7 @@ impl MessagesWriter {
             .iter()
             .try_fold(0_u64, |size, buffer| size.checked_add(buffer.len() as u64))
             .ok_or(IggyError::CannotWriteToFile)?;
-        position
+        let _: u64 = position
             .checked_add(messages_size)
             .ok_or(IggyError::CannotWriteToFile)?;
 
@@ -156,7 +155,7 @@ impl MessagesWriter {
     /// out of the save so the segment and index cursors advance together, only
     /// once both halves have succeeded.
     pub(crate) fn advance(&self, bytes: u64) {
-        self.messages_size_bytes.fetch_add(bytes, Ordering::Release);
+        let _: u64 = self.messages_size_bytes.fetch_add(bytes, Ordering::Release);
     }
 
     pub(crate) fn position(&self) -> u64 {
@@ -164,7 +163,7 @@ impl MessagesWriter {
     }
 
     #[must_use]
-    pub fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
         self.file_path.clone()
     }
 

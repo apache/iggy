@@ -255,7 +255,7 @@ impl TryFrom<&Identifier> for WireIdentifier {
 }
 
 impl PageInput {
-    fn new(stream_id: Option<Identifier>, topic_id: Option<Identifier>) -> Self {
+    const fn new(stream_id: Option<Identifier>, topic_id: Option<Identifier>) -> Self {
         Self {
             stream_id,
             topic_id,
@@ -486,12 +486,35 @@ fn opaque_cursor_vectors() -> Vec<CursorVector> {
 }
 
 fn request_vectors() -> FixtureResult<Vec<RequestVector>> {
-    let stream_id = || Some(Identifier::Numeric(7));
-    let stream_name = || Some(Identifier::Named("orders".to_owned()));
-    let topic_id = || Some(Identifier::Numeric(3));
-    let topic_name = || Some(Identifier::Named("events".to_owned()));
+    top_level_request_cases()
+        .into_iter()
+        .chain(nested_request_cases())
+        .map(|(case, command, input)| {
+            let request_hex = hex::encode(input.request_bytes(command)?);
+            let http_query = input
+                .query()
+                .http_query_pairs()
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect();
+            Ok(RequestVector {
+                case: case.to_owned(),
+                command,
+                input,
+                request_hex,
+                http_query,
+            })
+        })
+        .collect()
+}
+
+/// Name, command and page input of one request.
+type RequestCase = (&'static str, ListCommand, PageInput);
+
+/// Requests of the lists without a parent: streams and users.
+fn top_level_request_cases() -> [RequestCase; 9] {
     let no_parent = || PageInput::new(None, None);
-    let cases = [
+    [
         ("streams_first_page", ListCommand::Streams, no_parent()),
         (
             "streams_whole_list_walk",
@@ -564,6 +587,16 @@ fn request_vectors() -> FixtureResult<Vec<RequestVector>> {
                 ..no_parent()
             },
         ),
+    ]
+}
+
+/// Requests of the lists under a stream or a topic.
+fn nested_request_cases() -> [RequestCase; 7] {
+    let stream_id = || Some(Identifier::Numeric(7));
+    let stream_name = || Some(Identifier::Named("orders".to_owned()));
+    let topic_id = || Some(Identifier::Numeric(3));
+    let topic_name = || Some(Identifier::Named("events".to_owned()));
+    [
         (
             "topics_numeric_stream_first_page",
             ListCommand::Topics,
@@ -626,26 +659,7 @@ fn request_vectors() -> FixtureResult<Vec<RequestVector>> {
                 ..PageInput::new(stream_name(), topic_name())
             },
         ),
-    ];
-    cases
-        .into_iter()
-        .map(|(case, command, input)| {
-            let request_hex = hex::encode(input.request_bytes(command)?);
-            let http_query = input
-                .query()
-                .http_query_pairs()
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value))
-                .collect();
-            Ok(RequestVector {
-                case: case.to_owned(),
-                command,
-                input,
-                request_hex,
-                http_query,
-            })
-        })
-        .collect()
+    ]
 }
 
 fn response_vectors() -> FixtureResult<Vec<ResponseVector>> {

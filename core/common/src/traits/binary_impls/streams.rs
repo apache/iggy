@@ -21,6 +21,7 @@ use crate::{
     BinaryClient, Identifier, IggyError, NamedPageQuery, Page, Stream, StreamClient,
     StreamCreateOptions, StreamDetails, StreamUpdateOptions,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -111,11 +112,12 @@ impl<B: BinaryClient> StreamClient for B {
     async fn delete_stream(&self, stream_id: &Identifier) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let wire_id = identifier_to_wire(stream_id)?;
-        self.send_raw_with_response(
-            DELETE_STREAM_CODE,
-            DeleteStreamRequest { stream_id: wire_id }.to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                DELETE_STREAM_CODE,
+                DeleteStreamRequest { stream_id: wire_id }.to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 }

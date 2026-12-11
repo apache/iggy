@@ -19,6 +19,8 @@ use crate::prelude::{IggyDuration, IggyError, PollOptions};
 use crate::stream_builder::{IggyConsumerConfig, IggyProducerConfig};
 use bon::Builder;
 
+/// The settings of a consumer and a producer of one stream and topic, which
+/// [`IggyStream`](crate::stream_builder::IggyStream) builds.
 #[derive(Builder, Default, Debug, Clone)]
 pub struct IggyStreamConfig {
     consumer_config: IggyConsumerConfig,
@@ -36,7 +38,11 @@ impl IggyStreamConfig {
     /// Returns:
     /// A new `IggyStreamConfig`.
     ///
-    pub fn new(consumer_config: IggyConsumerConfig, producer_config: IggyProducerConfig) -> Self {
+    #[must_use]
+    pub const fn new(
+        consumer_config: IggyConsumerConfig,
+        producer_config: IggyProducerConfig,
+    ) -> Self {
         Self {
             consumer_config,
             producer_config,
@@ -58,6 +64,10 @@ impl IggyStreamConfig {
     /// Returns:
     /// A new `IggyStreamConfig`.
     ///
+    /// # Errors
+    ///
+    /// The error of [`Identifier::named`](crate::prelude::Identifier::named) when `stream` or
+    /// `topic` is not a valid name.
     pub fn from_stream_topic(
         stream: &str,
         topic: &str,
@@ -76,11 +86,15 @@ impl IggyStreamConfig {
         })
     }
 
-    pub fn consumer_config(&self) -> &IggyConsumerConfig {
+    /// The settings of the consumer.
+    #[must_use]
+    pub const fn consumer_config(&self) -> &IggyConsumerConfig {
         &self.consumer_config
     }
 
-    pub fn producer_config(&self) -> &IggyProducerConfig {
+    /// The settings of the producer.
+    #[must_use]
+    pub const fn producer_config(&self) -> &IggyProducerConfig {
         &self.producer_config
     }
 }

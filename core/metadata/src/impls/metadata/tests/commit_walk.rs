@@ -28,7 +28,6 @@ struct StallBus {
 }
 
 // Cell fields make the futures !Send; fine on the single-threaded shard.
-#[allow(clippy::future_not_send)]
 impl MessageBus for StallBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -42,6 +41,10 @@ impl MessageBus for StallBus {
         }
         Ok(())
     }
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the stub stalls only client sends and accepts every replica send at once"
+    )]
     async fn send_to_replica(
         &self,
         _replica: u8,
@@ -530,7 +533,10 @@ struct ReplicaSendSpyBus {
     replica_sends: RefCell<Vec<(u8, Frozen<MESSAGE_ALIGN>)>>,
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy records replica sends in memory and never waits"
+)]
 impl MessageBus for ReplicaSendSpyBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -1533,7 +1539,6 @@ async fn given_a_submit_inside_its_append_when_a_view_is_adopted_meanwhile_shoul
 
 /// The primary of a three-replica group at view 0, on a bus that records its
 /// sends, with a session for each of `clients` and checkpoints armed.
-#[allow(clippy::future_not_send)]
 async fn primary_on_spy_bus(
     clients: impl IntoIterator<Item = u128>,
 ) -> (
@@ -1574,7 +1579,6 @@ async fn primary_on_spy_bus(
 
 /// Commits `request` as the next op of that primary: its own ack and the
 /// ack of backup 1 make the quorum.
-#[allow(clippy::future_not_send)]
 async fn commit_on_spy_bus_primary(
     metadata: &IggyMetadata<VsrConsensus<ReplicaSendSpyBus>, PrepareJournal, (), TestMux>,
     request: Message<RoutedRequestHeader>,

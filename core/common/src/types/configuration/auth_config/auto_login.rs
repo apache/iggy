@@ -17,8 +17,11 @@
 
 use crate::Credentials;
 
+/// Whether a client logs in by itself after it connects.
 #[derive(Debug, Clone)]
 pub enum AutoLogin {
+    /// The caller logs in.
     Disabled,
+    /// The client logs in with these credentials when it connects.
     Enabled(Credentials),
 }

@@ -18,8 +18,13 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
+    /// Checks that `user_id` may read the stream: the global `read_streams` or
+    /// `manage_streams` grant, or the stream `read_stream` or `manage_stream`
+    /// grant.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` read the stream.
     pub fn get_stream(&self, user_id: u32, stream_id: usize) -> Result<(), IggyError> {
         self.read_grants(user_id, stream_id)
             .reads_stream()
@@ -27,6 +32,11 @@ impl Permissioner {
             .ok_or(IggyError::Unauthorized)
     }
 
+    /// Checks that `user_id` may create a stream: the global `manage_streams`
+    /// grant.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` lacks the global `manage_streams` grant.
     pub fn create_stream(&self, user_id: u32) -> Result<(), IggyError> {
         if let Some(global_permissions) = self.users_permissions.get(&user_id)
             && global_permissions.manage_streams
@@ -37,10 +47,20 @@ impl Permissioner {
         Err(IggyError::Unauthorized)
     }
 
+    /// Checks that `user_id` may update the stream: the global
+    /// `manage_streams` or the stream `manage_stream` grant.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the stream.
     pub fn update_stream(&self, user_id: u32, stream_id: usize) -> Result<(), IggyError> {
         self.manage_stream(user_id, stream_id)
     }
 
+    /// Checks that `user_id` may delete the stream: the global
+    /// `manage_streams` or the stream `manage_stream` grant.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` manage the stream.
     pub fn delete_stream(&self, user_id: u32, stream_id: usize) -> Result<(), IggyError> {
         self.manage_stream(user_id, stream_id)
     }

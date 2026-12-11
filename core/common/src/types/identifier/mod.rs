@@ -75,7 +75,10 @@ impl Validatable<IggyError> for Identifier {
             return Err(IggyError::InvalidIdentifier);
         }
 
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the constructors bound the value to 255 bytes, a hand-built longer value wraps here"
+        )]
         if self.length != self.value.len() as u8 {
             return Err(IggyError::InvalidIdentifier);
         }
@@ -90,6 +93,11 @@ impl Validatable<IggyError> for Identifier {
 
 impl Identifier {
     /// Returns the numeric value of the identifier.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` when the identifier is not numeric or its value is
+    /// not 4 bytes.
     pub fn get_u32_value(&self) -> Result<u32, IggyError> {
         if self.kind != IdKind::Numeric {
             return Err(IggyError::InvalidIdentifier);
@@ -105,11 +113,19 @@ impl Identifier {
     }
 
     /// Returns the string value of the identifier.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` when the identifier is not a string.
     pub fn get_string_value(&self) -> Result<String, IggyError> {
         self.get_cow_str_value().map(|cow| cow.to_string())
     }
 
     /// Returns the `Cow<str>` value of the identifier.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` when the identifier is not a string.
     pub fn get_cow_str_value(&self) -> Result<Cow<'_, str>, IggyError> {
         if self.kind != IdKind::String {
             return Err(IggyError::InvalidIdentifier);
@@ -119,11 +135,22 @@ impl Identifier {
     }
 
     /// Returns the string representation of the identifier.
+    #[must_use]
     pub fn as_string(&self) -> String {
         self.as_cow_str().to_string()
     }
 
-    // Returns the Cow<str> representation of the identifier.
+    /// Returns the `Cow<str>` representation of the identifier.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a numeric identifier whose `length` or value is not 4
+    /// bytes, such as one that serde read, since serde skips `length`.
+    #[must_use]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the public signature has no error path, and the constructors make a numeric identifier 4 bytes long"
+    )]
     pub fn as_cow_str(&self) -> Cow<'_, str> {
         match self.kind {
             IdKind::Numeric => Cow::Owned(self.get_u32_value().unwrap().to_string()),
@@ -132,7 +159,8 @@ impl Identifier {
     }
 
     /// Creates a new identifier from the given identifier.
-    pub fn from_identifier(identifier: &Identifier) -> Self {
+    #[must_use]
+    pub fn from_identifier(identifier: &Self) -> Self {
         Self {
             kind: identifier.kind,
             length: identifier.length,
@@ -141,22 +169,29 @@ impl Identifier {
     }
 
     /// Creates a new identifier from the given string value, either numeric or string.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` when the value is empty or longer than 255 bytes.
     pub fn from_str_value(value: &str) -> Result<Self, IggyError> {
         let length = value.len();
         if length == 0 || length > 255 {
             return Err(IggyError::InvalidIdentifier);
         }
 
-        match value.parse::<u32>() {
-            Ok(id) => Identifier::numeric(id),
-            Err(_) => Identifier::named(value),
-        }
+        value
+            .parse::<u32>()
+            .map_or_else(|_| Self::named(value), Self::numeric)
     }
 
     /// Creates a new identifier from the given numeric value.
     ///
     /// Zero is a valid id: consumer groups are 0-based, and server-side slab
     /// keys start at 0 (`Identifier::numeric(slab_key)` must never fail).
+    ///
+    /// # Errors
+    ///
+    /// None: every `u32` is a valid numeric identifier.
     pub fn numeric(value: u32) -> Result<Self, IggyError> {
         Ok(Self {
             kind: IdKind::Numeric,
@@ -166,21 +201,29 @@ impl Identifier {
     }
 
     /// Creates a new identifier from the given string value.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` when the value is empty or longer than 255 bytes.
     pub fn named(value: &str) -> Result<Self, IggyError> {
-        let length = value.len();
-        if length == 0 || length > 255 {
+        let length = u8::try_from(value.len()).map_err(|_| IggyError::InvalidIdentifier)?;
+        if length == 0 {
             return Err(IggyError::InvalidIdentifier);
         }
 
         Ok(Self {
             kind: IdKind::String,
-            #[allow(clippy::cast_possible_truncation)]
-            length: length as u8,
+            length,
             value: value.as_bytes().to_vec(),
         })
     }
 
     /// Creates identifier from raw bytes
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` when the bytes are short, name no kind, or hold
+    /// no valid identifier.
     pub fn from_raw_bytes(bytes: &[u8]) -> Result<Self, IggyError> {
         let kind = IdKind::from_code(*bytes.first().ok_or(IggyError::InvalidIdentifier)?)?;
         let length = *bytes.get(1).ok_or(IggyError::InvalidIdentifier)?;
@@ -189,7 +232,7 @@ impl Identifier {
             .ok_or(IggyError::InvalidIdentifier)?
             .to_vec();
 
-        let identifier = Identifier {
+        let identifier = Self {
             kind,
             length,
             value,
@@ -199,6 +242,7 @@ impl Identifier {
     }
 
     /// Maximum size of the Identifier struct
+    #[must_use]
     pub const fn maximum_byte_size() -> usize {
         2 + 255
     }
@@ -212,18 +256,23 @@ impl Sizeable for Identifier {
 
 impl IdKind {
     /// Returns the code of the identifier kind.
-    pub fn as_code(&self) -> u8 {
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
         match self {
-            IdKind::Numeric => 1,
-            IdKind::String => 2,
+            Self::Numeric => 1,
+            Self::String => 2,
         }
     }
 
     /// Returns the identifier kind from the code.
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidIdentifier` for a code other than 1 or 2.
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
-            1 => Ok(IdKind::Numeric),
-            2 => Ok(IdKind::String),
+            1 => Ok(Self::Numeric),
+            2 => Ok(Self::String),
             _ => Err(IggyError::InvalidIdentifier),
         }
     }
@@ -233,8 +282,8 @@ impl FromStr for IdKind {
     type Err = IggyError;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         match input {
-            "n" | "numeric" => Ok(IdKind::Numeric),
-            "s" | "string" => Ok(IdKind::String),
+            "n" | "numeric" => Ok(Self::Numeric),
+            "s" | "string" => Ok(Self::String),
             _ => Err(IggyError::InvalidIdentifier),
         }
     }
@@ -244,10 +293,10 @@ impl FromStr for Identifier {
     type Err = IggyError;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         if let Ok(value) = input.parse::<u32>() {
-            return Identifier::numeric(value);
+            return Self::numeric(value);
         }
 
-        let identifier = Identifier::named(input)?;
+        let identifier = Self::named(input)?;
         identifier.validate()?;
         Ok(identifier)
     }
@@ -256,25 +305,29 @@ impl FromStr for Identifier {
 impl TryFrom<u32> for Identifier {
     type Error = IggyError;
     fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Identifier::numeric(value)
+        Self::numeric(value)
     }
 }
 
 impl TryFrom<String> for Identifier {
     type Error = IggyError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Identifier::from_str(&value)
+        Self::from_str(&value)
     }
 }
 
 impl TryFrom<&str> for Identifier {
     type Error = IggyError;
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Identifier::from_str(value)
+        Self::from_str(value)
     }
 }
 
 impl Display for Identifier {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the constructors make a numeric value 4 bytes long, a hand-built value of another size panics here"
+    )]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind {
             IdKind::Numeric => write!(
@@ -290,8 +343,8 @@ impl Display for Identifier {
 impl Display for IdKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            IdKind::Numeric => write!(f, "numeric"),
-            IdKind::String => write!(f, "string"),
+            Self::Numeric => write!(f, "numeric"),
+            Self::String => write!(f, "string"),
         }
     }
 }
@@ -299,7 +352,7 @@ impl Display for IdKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::HashSet;
     use std::hash::{BuildHasher, RandomState};
 
     #[test]
@@ -323,7 +376,7 @@ mod tests {
     #[test]
     fn malformed_identifier_should_miss_a_map_without_panicking() {
         let id = Identifier::numeric(7).unwrap();
-        let map = HashMap::from([(id.clone(), ())]);
+        let set = HashSet::from([id.clone()]);
         // serde skips the length, so it reads back as 0.
         let read_back: Identifier =
             serde_json::from_str(&serde_json::to_string(&id).unwrap()).unwrap();
@@ -334,7 +387,7 @@ mod tests {
         };
         for malformed in [read_back, short] {
             assert!(malformed.validate().is_err(), "{malformed:?}");
-            assert!(!map.contains_key(&malformed), "{malformed:?}");
+            assert!(!set.contains(&malformed), "{malformed:?}");
         }
     }
 

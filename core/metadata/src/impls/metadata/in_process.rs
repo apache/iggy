@@ -31,8 +31,9 @@ use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
 use consensus::Sequencer;
 use consensus::{
     Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
-    Project, RESERVED_CLIENT_ID, VsrConsensus, build_eviction_message,
-    build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
+    Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
+    build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
+    register_preflight, request_preflight,
 };
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 
@@ -82,7 +83,11 @@ where
     ///
     /// # Panics
     /// If called with client zero or outside the metadata consensus shard.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 routes here, and shard 0 always owns the metadata consensus. A \
+                  register is a client operation, so its prepare projection cannot fail"
+    )]
     pub async fn submit_register_in_process(
         &self,
         client_id: u128,
@@ -224,6 +229,57 @@ where
         }
         outcome
     }
+    /// Run the admission preflight of a client request on the primary: a
+    /// register goes through the register gate, every other request through
+    /// the dedup and session check. The outcome (dedup, eviction send, cached
+    /// reply replay) is applied on the consensus plane. Returns whether the
+    /// request may be prepared. `on_request` calls it on arrival, and
+    /// `drain_request_queue_into_prepares` again when it promotes a queued
+    /// request.
+    pub(super) async fn preflight_request(
+        &self,
+        consensus: &VsrConsensus<B>,
+        message: &Message<RoutedRequestHeader>,
+    ) -> bool {
+        let client_id = message.header().client;
+        let session = message.header().session;
+        let request = message.header().request;
+        let request_checksum = message.header().request_checksum;
+        let operation = message.header().operation;
+        let user_id = message.header().user_id;
+        let outcome = if operation == Operation::Register {
+            register_preflight(
+                consensus,
+                &self.client_table,
+                client_id,
+                user_id,
+                message.body(),
+                request_checksum,
+                |credential| {
+                    self.accepts_registration_proof(
+                        user_id,
+                        credential,
+                        consensus.clock_realtime_micros(),
+                    )
+                },
+            )
+        } else {
+            request_preflight(
+                consensus,
+                &self.client_table,
+                client_id,
+                session,
+                request,
+                operation,
+            )
+        };
+        apply_preflight_consensus_plane(
+            consensus,
+            self.fence_lifecycle_preflight(outcome, message),
+            client_id,
+        )
+        .await
+    }
 
     /// Turn a non-`Dispatch` [`PreflightOutcome`] into the answer the home
     /// shard writes to the originating socket, or `None` to dispatch.
@@ -296,7 +352,11 @@ where
     /// Panics when called with the reserved client id `0`, on a non-consensus
     /// metadata shard, or if the prepare gate flips between validation and
     /// local dispatch.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 routes here, and shard 0 always owns the metadata consensus. A \
+                  logout is a client operation, so its prepare projection cannot fail"
+    )]
     pub async fn submit_logout_in_process(
         &self,
         client_id: u128,
@@ -415,7 +475,11 @@ where
     ///
     /// # Panics
     /// Requires metadata shard 0 and a nonzero client id.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "session expiry runs only on shard 0, and shard 0 always owns the metadata \
+                  consensus"
+    )]
     pub async fn submit_expired_logout_in_process(
         &self,
         client_id: u128,
@@ -474,7 +538,6 @@ where
     ///
     /// # Errors
     /// Returns an admission or consensus error before finalization commits.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_session_finalization(
         &self,
         retired_through: u64,
@@ -547,7 +610,6 @@ where
     /// # Panics
     /// On a shard without consensus (only shard 0 owns the metadata consensus
     /// group); callers must route here only on shard 0.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_complete_revocation_in_process(
         &self,
         request: CompleteConsumerGroupRevocationRequest,
@@ -573,7 +635,6 @@ where
     /// # Errors
     /// Returns the same leadership, pipeline and cancellation errors as
     /// [`Self::submit_complete_revocation_in_process`].
-    #[allow(clippy::future_not_send)]
     pub async fn submit_complete_lifecycle_in_process(
         &self,
         request: crate::stm::lifecycle::CompleteLifecycleRequest,
@@ -589,7 +650,11 @@ where
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::expect_used,
+        reason = "only shard 0 routes partition completions here, and shard 0 always owns the \
+                  metadata consensus"
+    )]
     async fn submit_partition_completion(
         &self,
         operation: Operation,
@@ -663,7 +728,6 @@ where
     ///
     /// # Errors
     /// Returns a submission error if this replica cannot commit the initial root user.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_root_user_in_process(
         &self,
         request: &CreateUserRequest,
@@ -720,7 +784,6 @@ where
     ///
     /// # Panics
     /// If the prepare gate flips between validation and dispatch.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_delete_personal_access_token_in_process(
         &self,
         user_id: UserId,
@@ -753,7 +816,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_rewrap_stream_keys_in_process(
         &self,
         request: RewrapStreamKeysRequest,
@@ -777,7 +839,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit or its reply cannot be read.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_bind_node_in_process(
         &self,
         operation_id: u64,
@@ -806,7 +867,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_report_cluster_transition_in_process(
         &self,
         request: &ReportClusterTransitionRequest,
@@ -838,7 +898,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_truncate_partition_in_process(
         &self,
         request: &TruncatePartitionRequest,
@@ -849,7 +908,6 @@ where
         Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
-    #[allow(clippy::future_not_send)]
     async fn submit_internal_operation(
         &self,
         operation: Operation,
@@ -963,7 +1021,6 @@ where
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
     /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
     /// dropped before commit.
-    #[allow(clippy::future_not_send)]
     pub async fn submit_shadow_topic_in_process(
         &self,
         mut request: ShadowTopicRequest,
@@ -1043,7 +1100,15 @@ where
                     &create.request.stream_id,
                     &create.request.topic_id,
                 )?,
-            _ => return Ok(()),
+            ShadowTopicRequest::CreateStream { .. }
+            | ShadowTopicRequest::RenameStream { .. }
+            | ShadowTopicRequest::RemoveStream { .. }
+            | ShadowTopicRequest::DetachTopic { .. }
+            | ShadowTopicRequest::RemoveTopic { .. }
+            | ShadowTopicRequest::RestoreStream { .. }
+            | ShadowTopicRequest::SetReadCache { .. }
+            | ShadowTopicRequest::FollowSuccessor { .. }
+            | ShadowTopicRequest::SetGeoMode { .. } => return Ok(()),
         };
         let members = replication_factor.map_or(0, usize::from);
         let partitions_count = request
