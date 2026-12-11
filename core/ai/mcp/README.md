@@ -117,7 +117,7 @@ Each tool checks these MCP permissions before forwarding the request. The broker
 
 `poll_messages` stores the consumer offset when `auto_commit = true` or `strategy = "next"`. The `next` strategy enables auto-commit even when `auto_commit` is omitted or false.
 
-The offset tools and auto-committing `poll_messages` need only `read`, like the broker, which asks only for poll permission. They act on the server's own consumer (`iggy.consumer`, default `iggy-mcp`), so an agent can only move that consumer's offsets. Don't give `iggy.consumer` the same name as an application's consumer: with `read` alone, the MCP server can move that application's offsets.
+The offset tools and auto-committing `poll_messages` need only `read`, like the broker, which asks only for poll permission. They act on the server's own consumer (`iggy.consumer`, default `iggy-mcp`), so an agent can only move that consumer's offsets. Don't give `iggy.consumer` the same name or ID as an application's consumer: with `read` alone, the MCP server can move that application's offsets. A numeric value is a consumer ID, so `7` and `007` share offsets.
 
 The administration tools `get_personal_access_tokens`, `create_personal_access_token`, `delete_personal_access_token`, `get_users`, `get_user`, `create_user`, `update_user`, `delete_user`, `update_permissions`, `change_password` and `snapshot` also require `admin`, which is off by default. They let an agent mint credentials, lock out users or read server diagnostics, so enable `admin` only for a server whose agents administer Iggy.
 
@@ -143,8 +143,8 @@ uncertain, the operation remains available for another resolve.
 `abandon_operation` explicitly releases local recovery state. It does not undo
 the write or establish whether it committed. Retrying the business action after
 abandoning it can duplicate an earlier effect. Both tools take
-`{"operation_id": "123"}` and require any MCP permission, including `read`, since
-a read-only server can start offset writes and committing polls. A process
+`{"operation_id": "123"}` and require at least one of the `read`, `create`,
+`update` or `delete` MCP permissions; `admin` alone is not enough. A process
 restart loses this local recovery state.
 
 A poll with auto-commit (`auto_commit = true` or `strategy = "next"`) stores the
