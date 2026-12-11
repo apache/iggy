@@ -39,7 +39,7 @@ spec:
   {{- if .Values.server.strategy }}
   strategy:
     {{- toYaml .Values.server.strategy | nindent 4 }}
-  {{- else if .Values.server.hostNetwork }}
+  {{- else if or .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" .) }}
   strategy:
     type: Recreate
   {{- end }}
@@ -83,6 +83,10 @@ spec:
   {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+  {{- with .Values.server.initContainers }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+  {{- end }}
       containers:
         - name: {{ .Chart.Name }}
           securityContext:
@@ -176,6 +180,9 @@ spec:
             - name: iggy-server-data
               mountPath: /app/local_data
               subPath: {{ ternary "root" (printf "%s/root" .Values.server.persistence.subPath) (empty .Values.server.persistence.subPath) }}
+  {{- with .Values.server.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+  {{- end }}
 
           startupProbe:
             httpGet:
@@ -212,6 +219,9 @@ spec:
             claimName: {{ if .Values.server.persistence.existingClaim }}{{ .Values.server.persistence.existingClaim }}{{- else }}{{ template "iggy.fullname" . }}{{- end }}
   {{- else }}
           emptyDir: {}
+  {{- end }}
+  {{- with .Values.server.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
   {{- end }}
 {{- end }}
 {{ if .Values.ui.enabled }}

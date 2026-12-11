@@ -26,6 +26,7 @@ use iggy_common::{
 use std::collections::BTreeMap;
 use tracing::{Level, event};
 
+/// Creates a topic in a stream.
 pub struct CreateTopicCmd {
     stream_id: Identifier,
     name: String,
@@ -37,7 +38,15 @@ pub struct CreateTopicCmd {
 }
 
 impl CreateTopicCmd {
-    #[allow(clippy::too_many_arguments)]
+    /// Creates the command for the topic `name` in stream `stream_id`.
+    ///
+    /// Default compression, server-default expiry and server-default size are omitted.
+    /// The command sends both durability values and the options from `--set`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor of the published library, and a params struct would change its signature"
+    )]
+    #[must_use]
     pub fn new(
         stream_id: Identifier,
         partitions_count: u32,
@@ -80,7 +89,7 @@ impl CliCommand for CreateTopicCmd {
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        client
+        let topic = client
             .create_topic(&self.stream_id, &self.name, &self.options)
             .await
             .with_context(|| {
@@ -91,8 +100,9 @@ impl CliCommand for CreateTopicCmd {
             })?;
 
         event!(target: PRINT_TARGET, Level::INFO,
-            "Topic with name: {}, partitions count: {}, compression algorithm: {}, message expiry: {}, max topic size: {} created in stream with ID: {}",
+            "Topic with name: {}, ID: {}, partitions count: {}, compression algorithm: {}, message expiry: {}, max topic size: {} created in stream with ID: {}",
             self.name,
+            topic.id,
             self.partitions_count,
             self.compression_algorithm,
             self.message_expiry,

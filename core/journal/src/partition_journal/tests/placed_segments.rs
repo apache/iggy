@@ -1,0 +1,246 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+/// A message prepare whose batch of `count` messages from `offset` is
+/// placed in the object store, as a partition that places its batches
+/// replicates it: a zero body checksum and the placed batch as the body.
+fn placed_prepare(op: u64, parent: u128, offset: u64, count: u32) -> Message<PrepareHeader> {
+    let blob = vec![u8::try_from(op).unwrap(); 4096];
+    let mut batch = BatchHeader::new(42, 0, (BATCH_HEADER_SIZE + blob.len()) as u64, count);
+    batch.base_offset = offset;
+    batch.base_timestamp = 1_000 + op;
+    let placed = PlacedBatch::new(batch, Placement::of(u128::from(op), op * 4096, &blob, 0));
+    let template = sized_prepare(op, parent, size_of::<PrepareHeader>() + PLACED_BATCH_SIZE);
+    let mut bytes = Owned::copy_from_slice(template.as_slice());
+    placed.encode_into(&mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..]);
+    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
+    );
+    header.checksum_body = 0;
+    header.checksum = header.identity_checksum();
+    Message::try_from(bytes).unwrap()
+}
+
+async fn placed_journal(partition: &Path) -> PartitionPrepareJournal {
+    let mut journal = PartitionPrepareJournal::open(&partition.join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_placed_segment_storage(SegmentPosition::default(), PLACED_SEGMENT_BYTES, None)
+        .await
+        .unwrap();
+    journal
+}
+
+/// Room for three placed batches, so the fourth starts a segment.
+const PLACED_SEGMENT_BYTES: u64 = 3 * PLACED_BATCH_SIZE as u64;
+
+#[compio::test]
+async fn given_placed_segments_when_appending_should_write_each_placed_batch_and_roll_by_its_own_size()
+ {
+    let partition = tempdir().unwrap();
+    let mut journal = placed_journal(partition.path()).await;
+    let mut parent = 0;
+    let mut prepares = Vec::new();
+    for op in 1..=4 {
+        // Two messages a batch, so offsets run ahead of ops.
+        let prepare = placed_prepare(op, parent, (op - 1) * 2, 2);
+        parent = prepare.header().checksum;
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+        prepares.push(prepare);
+    }
+
+    assert_eq!(journal.segments_placed(), Some(true));
+    assert_eq!(segment_starts(&journal), [0, 6]);
+    assert_eq!(
+        std::fs::metadata(partition.path().join("00000000000000000000.log"))
+            .unwrap()
+            .len(),
+        PLACED_SEGMENT_BYTES
+    );
+    let references: Vec<_> = journal
+        .written_segment_references(0)
+        .map(|(_, reference)| (reference.position, reference.length))
+        .collect();
+    let placed = PLACED_BATCH_SIZE as u64;
+    assert_eq!(
+        references,
+        [
+            (0, placed),
+            (placed, placed),
+            (2 * placed, placed),
+            (0, placed)
+        ]
+    );
+    for (recovered, appended) in journal.prepares().await.unwrap().iter().zip(&prepares) {
+        assert_eq!(recovered.as_slice(), appended.as_slice());
+    }
+}
+
+#[compio::test]
+async fn given_placed_segments_when_reopened_should_keep_the_layout_and_the_prepares() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = placed_journal(partition.path()).await;
+    let first = placed_prepare(1, 0, 0, 2);
+    let second = placed_prepare(2, first.header().checksum, 2, 1);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+
+    assert_eq!(journal.segments_placed(), Some(true));
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered[0].as_slice(), first.as_slice());
+    assert_eq!(recovered[1].as_slice(), second.as_slice());
+    let third = placed_prepare(3, second.header().checksum, 3, 1);
+    journal.append(third.into_frozen()).await.unwrap();
+    // The layout is durable, so the other one is refused.
+    assert!(
+        journal
+            .enable_segment_storage(SegmentPosition::default(), PLACED_SEGMENT_BYTES, None)
+            .await
+            .is_err()
+    );
+}
+
+#[compio::test]
+async fn given_a_prepare_of_the_other_kind_when_appending_should_refuse_it() {
+    let partition = tempdir().unwrap();
+    let mut placed = placed_journal(partition.path()).await;
+    let whole = segment_prepare(1, 0, 0, BATCH_HEADER_SIZE + 64);
+
+    assert!(placed.append(whole.into_frozen()).await.is_err());
+
+    let partition = tempdir().unwrap();
+    let mut batches = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    batches
+        .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
+        .await
+        .unwrap();
+    assert_eq!(batches.segments_placed(), Some(false));
+
+    assert!(
+        batches
+            .append(placed_prepare(1, 0, 0, 1).into_frozen())
+            .await
+            .is_err()
+    );
+}
+
+#[compio::test]
+async fn given_no_segment_storage_when_installing_placed_segments_should_take_placed_batches() {
+    let partition = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+
+    journal
+        .reset_with_segment_checkpoint(
+            0,
+            None,
+            None,
+            SegmentPosition::default(),
+            PLACED_SEGMENT_BYTES,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(journal.segments_placed(), Some(true));
+    let other_layout = journal
+        .reset_with_segment_checkpoint(
+            0,
+            None,
+            None,
+            SegmentPosition::default(),
+            PLACED_SEGMENT_BYTES,
+            None,
+            false,
+        )
+        .await;
+    assert!(other_layout.is_err());
+    journal
+        .append(placed_prepare(1, 0, 0, 2).into_frozen())
+        .await
+        .unwrap();
+}
+
+#[compio::test]
+async fn given_a_damaged_placed_batch_in_its_segment_when_reading_it_back_should_refuse_it() {
+    let partition = tempdir().unwrap();
+    let mut journal = placed_journal(partition.path()).await;
+    journal
+        .append(placed_prepare(1, 0, 0, 1).into_frozen())
+        .await
+        .unwrap();
+    let segment = partition.path().join("00000000000000000000.log");
+    let mut bytes = std::fs::read(&segment).unwrap();
+    // Inside the placement: the position of the blob in its object.
+    bytes[BATCH_HEADER_SIZE + 16] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+
+    assert!(journal.prepares().await.is_err());
+}
+
+/// A view change discards what did not commit. The bytes a discarded
+/// placed batch wrote into its segment go with it, and the batches that
+/// replace it take its offsets.
+#[compio::test]
+async fn given_uncommitted_placed_batches_when_truncated_should_cut_them_from_the_segment_and_take_replacements()
+ {
+    let partition = tempdir().unwrap();
+    let segment = partition.path().join("00000000000000000000.log");
+    let mut journal = placed_journal(partition.path()).await;
+    let first = placed_prepare(1, 0, 0, 1);
+    let second = placed_prepare(2, first.header().checksum, 1, 1);
+    let third = placed_prepare(3, second.header().checksum, 2, 1);
+    for prepare in [&first, &second, &third] {
+        journal.append(prepare.clone().into_frozen()).await.unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(&segment).unwrap().len(),
+        PLACED_SEGMENT_BYTES
+    );
+
+    journal.truncate_from(2).await.unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&segment).unwrap().len(),
+        PLACED_BATCH_SIZE as u64
+    );
+    // Two messages in the replacement, so it is another batch at offset 1.
+    let replacement = placed_prepare(2, first.header().checksum, 1, 2);
+    journal
+        .append(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].as_slice(), first.as_slice());
+    assert_eq!(recovered[1].as_slice(), replacement.as_slice());
+    let next = placed_prepare(3, replacement.header().checksum, 3, 1);
+    journal.append(next.into_frozen()).await.unwrap();
+}

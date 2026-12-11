@@ -56,9 +56,9 @@ under the License.
     <div class="flex flex-col gap-4 items-center justify-center p-2">
       <span>Are you sure? </span>
       <div class="flex flex-row gap-2">
-        <Button variant="text" type="button" onclick={() => (isTooltipOpen = false)} size="sm"
-          >No</Button
-        >
+        <Button variant="text" type="button" onclick={() => (isTooltipOpen = false)} size="sm">
+          No
+        </Button>
         <Button
           variant="containedRed"
           type="submit"

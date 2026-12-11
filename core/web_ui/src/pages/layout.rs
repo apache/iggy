@@ -15,21 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use dioxus::core::spawn_forever;
+use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 
-use crate::components::{api_client, use_session};
+use crate::components::{OpenModals, api_client, use_session};
 use crate::{LOGO, Route};
+
+use super::topic::UnconfirmedPartitions;
 
 /// Shell for every signed-in page. Without a session it redirects to sign-in.
 #[component]
 pub fn DashboardLayout() -> Element {
     let mut session = use_session();
     let navigator = navigator();
+    let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
+    let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
 
-    use_effect(move || {
+    let _: Effect = use_effect(move || {
         if session.read().is_none() {
-            navigator.replace(Route::SignIn {});
+            let _: Option<_> = navigator.replace(Route::SignIn {});
         }
     });
 
@@ -47,8 +51,8 @@ pub fn DashboardLayout() -> Element {
         // Logout does not revoke the bearer, so the token stays valid on the
         // server until `expiry` whether or not this call succeeds. The layout
         // unmounts once the session is gone, so the task must outlive it.
-        spawn_forever(async move {
-            let _ = client.logout().await;
+        let _: Task = spawn_forever(async move {
+            let _: Option<()> = client.logout().await.ok();
         });
     };
 
@@ -64,10 +68,14 @@ pub fn DashboardLayout() -> Element {
 
     rsx! {
         div { class: "dashboard",
-            aside { class: "sidebar",
+            // Inert under a dialog, so the keyboard cannot reach a link or
+            // Sign out and unmount a form while its request runs.
+            aside { class: "sidebar", inert: if open_modals() > 0 { "true" },
                 img { class: "sidebar-logo", src: LOGO, alt: "Apache Iggy" }
                 nav {
+                    Link { class: "nav-link", active_class: "active", to: Route::Overview {}, "Overview" }
                     Link { class: "nav-link", active_class: "active", to: Route::Streams {}, "Streams" }
+                    Link { class: "nav-link", active_class: "active", to: Route::Users {}, "Users" }
                 }
                 div { class: "sidebar-footer",
                     span { class: "muted", "{username}" }

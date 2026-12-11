@@ -25,6 +25,7 @@ use tracing::warn;
 
 use crate::bridge::error::BridgeError;
 use crate::bridge::nodes::KnownNodes;
+use crate::bridge::sign_ins::SignIns;
 use crate::bridge::topic_map::{TopicMapping, validate_identifier_name};
 use crate::bridge::topic_settings::TopicDefaults;
 use crate::env::parse_bool;
@@ -46,6 +47,11 @@ pub const DEFAULT_FETCH_SLOTS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 /// Most read slots. Each opens an Iggy session at startup, and Iggy holds 8192 for every client
 /// of the cluster, so a typo cannot take them or the memory of their clients.
 pub const MAX_FETCH_SLOTS: usize = 256;
+/// Record waits that the gateway holds in Iggy at once, when `IGGY_KAFKA_RECORD_WAITS` is unset.
+pub const DEFAULT_RECORD_WAITS: usize = 32;
+/// Most record waits. They share one Iggy client, which sends at most 64 waits at once, and Iggy
+/// holds 64 waits of one session by default (`deferred_poll_max_pending_per_session`).
+pub const MAX_RECORD_WAITS: usize = 64;
 
 /// How the gateway reaches Iggy: the bridge's own clients and the SASL credential check alike.
 ///
@@ -171,16 +177,25 @@ pub struct IggyBridgeConfig {
     /// [`MAX_FETCH_SLOTS`], which [`IggyBridge::connect`](crate::bridge::IggyBridge::connect)
     /// checks too.
     pub fetch_slots: NonZeroUsize,
+    /// Waits in Iggy for the next record of the topics that Fetches wait on, all on one Iggy
+    /// client. They count against Iggy's quota of deferred polls, which native long polls share.
+    /// 0 turns them off. At most [`MAX_RECORD_WAITS`], which
+    /// [`IggyBridge::connect`](crate::bridge::IggyBridge::connect) checks too.
+    pub record_waits: usize,
     /// Transport security of every client the bridge opens.
     pub tls: IggyTls,
     pub produce_sessions: ProduceSessionLimits,
     /// Pass the producer of an idempotent Kafka batch to Iggy, so the partition writes the batch
-    /// once. Off by default, because released consumers cannot read such batches. When off, a
-    /// retry of an idempotent producer can write its records twice.
+    /// once. On by default. Iggy clients from before the 0.10.0 release cannot poll such batches.
+    /// When off, a retry of an idempotent producer can write its records twice, or after later
+    /// ones.
     pub idempotent_producers: bool,
     /// The nodes of the last roster the bridge read, which each new client dials after `address`.
     /// No variable sets it: the bridge fills it, and every clone of this config shares it.
     pub nodes: KnownNodes,
+    /// The gate of the sign-ins of the bridge's clients. [`SignIns`] names the two that skip it.
+    /// No variable sets it, and every clone of this config shares it.
+    pub sign_ins: SignIns,
     /// Settings of the topics the gateway creates, where the request names none.
     pub topic_defaults: TopicDefaults,
 }
@@ -205,12 +220,14 @@ impl IggyBridgeConfig {
         "IGGY_KAFKA_IGGY_TLS_DOMAIN",
         "IGGY_KAFKA_IGGY_TLS_CA_FILE",
         "IGGY_KAFKA_FETCH_SLOTS",
+        "IGGY_KAFKA_RECORD_WAITS",
         "IGGY_KAFKA_PRODUCE_SESSIONS",
         "IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS",
         "IGGY_KAFKA_IDEMPOTENT_PRODUCERS",
         "IGGY_KAFKA_TOPIC_RETENTION_MS",
         "IGGY_KAFKA_TOPIC_RETENTION_BYTES",
         "IGGY_KAFKA_TOPIC_DURABILITY",
+        "IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC",
     ];
 
     /// Builds config from `IGGY_KAFKA_*` env vars, defaulting to the Iggy server's own
@@ -237,7 +254,7 @@ impl IggyBridgeConfig {
     /// `IGGY_KAFKA_IGGY_USERNAME` is set but empty, or if `IGGY_KAFKA_TOPIC_MAP_PATH` is set but
     /// the file is missing, fails to parse, or fails validation (e.g. a malformed mapping key or
     /// an empty `default_stream`), or if `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE`,
-    /// `IGGY_KAFKA_FETCH_SLOTS`, `IGGY_KAFKA_PRODUCE_SESSIONS`,
+    /// `IGGY_KAFKA_FETCH_SLOTS`, `IGGY_KAFKA_RECORD_WAITS`, `IGGY_KAFKA_PRODUCE_SESSIONS`,
     /// `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS`, `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` or one of
     /// [`TopicDefaults::KNOWN_ENV_VARS`] does not parse.
     pub fn from_env() -> Result<Self, BridgeError> {
@@ -257,7 +274,8 @@ impl IggyBridgeConfig {
             BridgeError::InvalidConfig(
                 "IGGY_KAFKA_IGGY_PASSWORD must be set: the iggy-server root password is the \
                  operator's own unless started with --with-default-root-credentials, so there is \
-                 no safe default to fall back to"
+                 no safe default to fall back to. To run without Iggy, in stub mode, set \
+                 IGGY_KAFKA_BRIDGE_ENABLED=false"
                     .to_string(),
             )
         })?;
@@ -292,6 +310,17 @@ impl IggyBridgeConfig {
                 stream_env.unwrap_or_else(|| "kafka".to_string()),
                 std::collections::HashMap::new(),
             )?
+        };
+
+        // Off by default: each commit then costs one more write to Iggy.
+        let topic_mapping = match std::env::var("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC") {
+            Ok(raw)
+                if parse_bool("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC", &raw)
+                    .map_err(BridgeError::InvalidConfig)? =>
+            {
+                topic_mapping.with_consumer_offsets()?
+            }
+            _ => topic_mapping,
         };
 
         let max_message_size = match std::env::var("IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE") {
@@ -329,7 +358,7 @@ impl IggyBridgeConfig {
         let idempotent_producers = match std::env::var("IGGY_KAFKA_IDEMPOTENT_PRODUCERS") {
             Ok(raw) => parse_bool("IGGY_KAFKA_IDEMPOTENT_PRODUCERS", &raw)
                 .map_err(BridgeError::InvalidConfig)?,
-            Err(_) => false,
+            Err(_) => true,
         };
         let topic_defaults = TopicDefaults::from_env().map_err(BridgeError::InvalidConfig)?;
 
@@ -340,13 +369,35 @@ impl IggyBridgeConfig {
             topic_mapping,
             max_message_size,
             fetch_slots,
+            record_waits: record_waits_from_env()?,
             tls,
             produce_sessions,
             idempotent_producers,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults,
         })
     }
+}
+
+/// `IGGY_KAFKA_RECORD_WAITS`, or [`DEFAULT_RECORD_WAITS`] when it is unset.
+fn record_waits_from_env() -> Result<usize, BridgeError> {
+    // With 0, every waiting Fetch keeps to its probe rounds.
+    std::env::var("IGGY_KAFKA_RECORD_WAITS").map_or_else(
+        |_| Ok(DEFAULT_RECORD_WAITS),
+        |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|waits| *waits <= MAX_RECORD_WAITS)
+                .ok_or_else(|| {
+                    BridgeError::InvalidConfig(format!(
+                        "IGGY_KAFKA_RECORD_WAITS '{value}' is not a count from 0 to \
+                         {MAX_RECORD_WAITS}, for example 32"
+                    ))
+                })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -389,10 +440,12 @@ mod tests {
                 .expect("valid mapping for this test's fixture data"),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             fetch_slots: DEFAULT_FETCH_SLOTS,
+            record_waits: DEFAULT_RECORD_WAITS,
             tls: IggyTls::default(),
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
             topic_defaults: TopicDefaults::default(),
         }
     }
@@ -432,6 +485,7 @@ mod tests {
             std::env::remove_var("IGGY_KAFKA_IGGY_TLS_DOMAIN");
             std::env::remove_var("IGGY_KAFKA_IGGY_TLS_CA_FILE");
             std::env::remove_var("IGGY_KAFKA_FETCH_SLOTS");
+            std::env::remove_var("IGGY_KAFKA_RECORD_WAITS");
             std::env::remove_var("IGGY_KAFKA_PRODUCE_SESSIONS");
             std::env::remove_var("IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS");
         }
@@ -443,6 +497,7 @@ mod tests {
         let config = result.expect("valid config from documented defaults alone");
         assert_eq!(config.max_message_size, DEFAULT_MAX_MESSAGE_SIZE);
         assert_eq!(config.fetch_slots, DEFAULT_FETCH_SLOTS);
+        assert_eq!(config.record_waits, DEFAULT_RECORD_WAITS);
         assert!(
             !config.tls.enabled,
             "the Iggy hop is in the clear unless switched on"
@@ -528,6 +583,49 @@ mod tests {
 
     #[test]
     #[serial]
+    fn from_env_reads_the_record_wait_count() {
+        // Safety: process-wide, not per-variable - see the note on
+        // from_env_uses_documented_defaults_when_only_password_is_set above.
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_PASSWORD", "iggy");
+            std::env::set_var("IGGY_KAFKA_RECORD_WAITS", "0");
+        }
+        let off = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_RECORD_WAITS", MAX_RECORD_WAITS.to_string());
+        }
+        let most = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var(
+                "IGGY_KAFKA_RECORD_WAITS",
+                (MAX_RECORD_WAITS + 1).to_string(),
+            );
+        }
+        let too_many = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_RECORD_WAITS", "some");
+        }
+        let garbage = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::remove_var("IGGY_KAFKA_IGGY_PASSWORD");
+            std::env::remove_var("IGGY_KAFKA_RECORD_WAITS");
+        }
+
+        assert_eq!(off.unwrap().record_waits, 0, "0 turns record waits off");
+        assert_eq!(most.unwrap().record_waits, MAX_RECORD_WAITS);
+        for refused in [too_many, garbage] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(BridgeError::InvalidConfig(message)) if message.contains("IGGY_KAFKA_RECORD_WAITS")
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
     fn from_env_reads_the_produce_session_limits() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -574,9 +672,9 @@ mod tests {
         }
         let unset = IggyBridgeConfig::from_env();
         unsafe {
-            std::env::set_var("IGGY_KAFKA_IDEMPOTENT_PRODUCERS", "true");
+            std::env::set_var("IGGY_KAFKA_IDEMPOTENT_PRODUCERS", "false");
         }
-        let on = IggyBridgeConfig::from_env();
+        let off = IggyBridgeConfig::from_env();
         unsafe {
             std::env::set_var("IGGY_KAFKA_IDEMPOTENT_PRODUCERS", "yes");
         }
@@ -586,8 +684,8 @@ mod tests {
             std::env::remove_var("IGGY_KAFKA_IDEMPOTENT_PRODUCERS");
         }
 
-        assert!(!unset.unwrap().idempotent_producers, "off by default");
-        assert!(on.unwrap().idempotent_producers);
+        assert!(unset.unwrap().idempotent_producers, "on by default");
+        assert!(!off.unwrap().idempotent_producers);
         assert!(matches!(garbage, Err(BridgeError::InvalidConfig(_))));
     }
 

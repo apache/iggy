@@ -21,13 +21,25 @@ use thiserror::Error;
 /// host's size cap, or a body that `kafka_protocol` or the bounds guard refuses.
 #[derive(Debug, Error)]
 pub enum KafkaWireError {
+    /// A field declares more bytes than the frame has left. The bounds guard returns it, and a
+    /// host does for a frame shorter than a request header.
     #[error("buffer underflow: needed {needed} bytes, remaining {remaining}")]
-    BufferUnderflow { needed: usize, remaining: usize },
+    BufferUnderflow {
+        /// Bytes the field needs.
+        needed: usize,
+        /// Bytes left in the frame.
+        remaining: usize,
+    },
+    /// A frame length prefix of zero or below, which no Kafka request has.
     #[error("invalid frame length: {0}")]
     InvalidFrameLength(i32),
+    /// A frame or a field above a size cap: the host's frame cap, or the bounds guard's cap on a
+    /// SASL token.
     #[error("request exceeds max frame size ({max_bytes} bytes): {actual_bytes} bytes")]
     FrameTooLarge {
+        /// The cap, in bytes.
         max_bytes: usize,
+        /// The size that passed it, in bytes.
         actual_bytes: usize,
     },
     /// Metadata's per-topic `name` is nullable on the wire (v10+ allows topic-id-only lookups),
@@ -40,4 +52,6 @@ pub enum KafkaWireError {
     Malformed(String),
 }
 
+/// A result that fails with [`KafkaWireError`]. The record conversion of [`crate::records`] and
+/// the SASL parser of [`crate::sasl`] have their own errors.
 pub type Result<T> = std::result::Result<T, KafkaWireError>;

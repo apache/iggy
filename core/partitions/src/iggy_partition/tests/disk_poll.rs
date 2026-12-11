@@ -16,6 +16,10 @@
 // under the License.
 
 use super::*;
+use crate::poll_plan::PollTier;
+use crate::remote_segments::IndexFetchFence;
+use iggy_binary_protocol::batch::BatchHeader;
+use iggy_common::{IggyTimestamp, PollingStrategy};
 
 /// Fail-closed disk read: an unreadable EARLIER segment must stop the walk
 /// (return `Faulted`) rather than skip forward and serve a LATER segment's
@@ -58,8 +62,15 @@ async fn read_disk_faults_closed_when_earlier_segment_unreadable() {
     // open exhausts retries -> the walk must fault-close before segment two.
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![
             DiskSegment {
@@ -67,12 +78,14 @@ async fn read_disk_faults_closed_when_earlier_segment_unreadable() {
                 persisted: 512,
                 read_state: SealedSegmentHandle::default(),
                 sealed: false,
+                source: SegmentSource::Local,
             },
             DiskSegment {
                 start_offset: 5,
                 persisted: later_len,
                 read_state: SealedSegmentHandle::default(),
                 sealed: false,
+                source: SegmentSource::Local,
             },
         ],
         start_position: 0,
@@ -134,14 +147,22 @@ async fn read_disk_serves_a_batch_wider_than_the_sized_chunk() {
     // the batch waiting at offset 0.
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: Some(1),
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: record_len,
             read_state: SealedSegmentHandle::default(),
             sealed: false,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -222,8 +243,15 @@ async fn read_disk_faults_closed_when_earlier_segment_corrupt() {
 
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![
             DiskSegment {
@@ -231,12 +259,14 @@ async fn read_disk_faults_closed_when_earlier_segment_corrupt() {
                 persisted: corrupt_len,
                 read_state: SealedSegmentHandle::default(),
                 sealed: false,
+                source: SegmentSource::Local,
             },
             DiskSegment {
                 start_offset: 5,
                 persisted: later_len,
                 read_state: SealedSegmentHandle::default(),
                 sealed: false,
+                source: SegmentSource::Local,
             },
         ],
         start_position: 0,
@@ -300,14 +330,22 @@ async fn read_disk_faults_closed_on_batch_checksum_mismatch() {
 
     let plan = |validate_checksum| DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir.clone()),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: record_len,
             read_state: SealedSegmentHandle::default(),
             sealed: false,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -340,13 +378,21 @@ async fn read_disk_faults_closed_on_batch_checksum_mismatch() {
 fn file_less_plan(persisted: u64) -> DiskReadPlan {
     DiskReadPlan {
         partition_dir: PartitionDirResolution::NoFiles,
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted,
             read_state: SealedSegmentHandle::default(),
             sealed: false,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -401,13 +447,21 @@ async fn read_disk_faults_closed_when_file_less_partition_flushed() {
 async fn read_disk_faults_closed_when_partition_dir_unresolvable() {
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Unresolvable,
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: 512,
             read_state: SealedSegmentHandle::default(),
             sealed: false,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -471,14 +525,22 @@ async fn read_disk_caches_and_reuses_sealed_segment_fd() {
 
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir.clone()),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: record_len,
             read_state: Rc::clone(&handle),
             sealed: true,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -506,14 +568,22 @@ async fn read_disk_caches_and_reuses_sealed_segment_fd() {
 
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir.clone()),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: record_len,
             read_state: Rc::clone(&handle),
             sealed: true,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -570,14 +640,22 @@ async fn read_disk_does_not_retain_fd_for_untracked_handle() {
     let handle = SealedSegmentHandle::default();
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir.clone()),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: record_len,
             read_state: Rc::clone(&handle),
             sealed: true,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -658,14 +736,22 @@ async fn read_disk_reloads_sealed_index_to_skip_scan() {
     let handle = SealedSegmentHandle::default();
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir.clone()),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: log_len,
             read_state: Rc::clone(&handle),
             sealed: true,
+            source: SegmentSource::Local,
         }],
         // Byte 0, exactly what disk_poll_start returns for a sealed segment
         // whose resident index was dropped.
@@ -735,12 +821,14 @@ async fn read_disk_resolves_oversized_index_without_materializing() {
     }
 
     // Every entry below the target points at byte 0 (the poison prefix),
-    // so only an exact lower-bound hit on the last entry reads the batch.
+    // so only an exact lower-bound hit on the last entry reads the batch. That
+    // entry names the batch, as a written index does.
+    let timestamp = BatchHeader::decode(&batch).unwrap().base_timestamp;
     let mut index_bytes =
         Vec::with_capacity(usize::try_from(entry_count * index_size).expect("fits in usize"));
     for entry in 0..entry_count {
         index_bytes.extend_from_slice(&entry.to_le_bytes());
-        index_bytes.extend_from_slice(&entry.to_le_bytes());
+        index_bytes.extend_from_slice(&timestamp.to_le_bytes());
         let position = if entry == target_offset {
             prefix_len
         } else {
@@ -761,14 +849,22 @@ async fn read_disk_resolves_oversized_index_without_materializing() {
     let handle = SealedSegmentHandle::default();
     let plan = DiskReadPlan {
         partition_dir: PartitionDirResolution::Resolved(partition_dir.clone()),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
             persisted: log_len,
             read_state: Rc::clone(&handle),
             sealed: true,
+            source: SegmentSource::Local,
         }],
         start_position: 0,
         start_index_offset: None,
@@ -791,4 +887,188 @@ async fn read_disk_resolves_oversized_index_without_materializing() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn given_ordered_segments_when_locating_an_offset_should_pick_the_last_that_starts_at_or_below_it()
+{
+    let segments =
+        [10, 20, 30].map(|start_offset| Segment::new(start_offset, IggyByteSize::default()));
+
+    let located =
+        [0, 10, 19, 20, 29, 30, u64::MAX].map(|offset| segment_holding(&segments, offset));
+
+    assert_eq!(located, [0, 0, 0, 1, 1, 2, 2]);
+    assert_eq!(segment_holding(&[], 7), 0);
+}
+
+/// A frame with a 0-byte payload ends where its header ends, so the walk
+/// over a segment must serve it, and the frame after it, from that point.
+#[compio::test]
+async fn given_empty_payloads_on_disk_when_polling_should_serve_each_frame() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let partition_dir = dir.path().to_string_lossy().into_owned();
+
+    let mut batch = IggyMessages::with_capacity(2);
+    for payload in [Bytes::new(), Bytes::from_static(b"after")] {
+        batch.push(IggyMessage {
+            header: IggyMessageHeader {
+                payload_length: u32::try_from(payload.len()).unwrap(),
+                ..Default::default()
+            },
+            payload,
+            user_headers: None,
+        });
+    }
+    let mut owned =
+        SendMessagesOwned::from_messages(namespace, &batch).expect("build send_messages batch");
+    owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
+    let mut record = vec![0u8; COMMAND_HEADER_SIZE + owned.blob.len()];
+    owned.header.encode_into(&mut record[..COMMAND_HEADER_SIZE]);
+    record[COMMAND_HEADER_SIZE..].copy_from_slice(&owned.blob);
+    let record_len = record.len() as u64;
+    {
+        let path = format!("{partition_dir}/{:0>20}.log", 0u64);
+        let mut file = compio::fs::File::create(&path)
+            .await
+            .expect("create segment file");
+        let (written, _) = file.write_all_at(record, 0).await.into();
+        written.expect("write segment record");
+        file.sync_all().await.expect("flush segment file");
+    }
+
+    let plan = DiskReadPlan {
+        partition_dir: PartitionDirResolution::Resolved(partition_dir),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
+        bytes_per_message: None,
+        widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
+        validate_checksum: true,
+        segments: vec![DiskSegment {
+            start_offset: 0,
+            persisted: record_len,
+            read_state: SealedSegmentHandle::default(),
+            sealed: false,
+            source: SegmentSource::Local,
+        }],
+        start_position: 0,
+        start_index_offset: None,
+        namespace_raw: namespace.inner(),
+    };
+
+    let outcome = plan
+        .read_disk(MessageLookup::Offset {
+            offset: 0,
+            count: 2,
+            ceiling: u64::MAX,
+        })
+        .await;
+
+    let DiskReadOutcome::Matched {
+        fragments, matched, ..
+    } = outcome
+    else {
+        panic!("a segment holding an empty payload must be served");
+    };
+    assert_eq!(matched, 2);
+    let served: Vec<u8> = fragments
+        .iter()
+        .flat_map(|fragment| fragment.as_slice().iter().copied())
+        .collect();
+    let decoded = decode_batch_slice(&served).expect("the served bytes are a whole batch");
+    let payloads: Vec<&[u8]> = decoded.iter().map(|message| message.payload).collect();
+    assert_eq!(payloads, [b"".as_slice(), b"after".as_slice()]);
+    assert_eq!(decoded.iter().next().unwrap().header.payload_length, 0);
+}
+
+#[compio::test]
+async fn given_a_local_index_entry_that_names_a_later_batch_when_polling_should_refuse_it() {
+    let (directory, mut partition) = Box::pin(partition_with_sealed_segments(&segment_records(
+        RECEIVER_OPS,
+    )))
+    .await;
+    let log = std::fs::read(directory.path().join(format!("{:020}.log", 0))).unwrap();
+    let first = BatchHeader::decode(&log).unwrap();
+    let second_position = first.total_size() as u64;
+    let second = BatchHeader::decode(&log[usize::try_from(second_position).unwrap()..]).unwrap();
+    assert_eq!((first.base_offset, second.base_offset), (0, 1));
+
+    // Damage after boot: each entry starts the walk at the second batch for a
+    // poll that the first batch answers.
+    let wrong_offset = IggyIndex::new(first.base_offset, first.base_timestamp, second_position);
+    let wrong_timestamp = IggyIndex::new(second.base_offset, 0, second_position);
+    let polls = [
+        (wrong_offset, PollingStrategy::offset(0)),
+        (
+            wrong_timestamp,
+            PollingStrategy::timestamp(IggyTimestamp::from(0)),
+        ),
+    ];
+    for (entry, strategy) in polls {
+        damage_index(directory.path(), &mut partition, 0, &entry);
+        assert_polls_refused(&mut partition, strategy).await;
+    }
+}
+
+#[compio::test]
+async fn given_a_local_index_entry_past_its_segment_when_nothing_follows_should_refuse_the_poll() {
+    let (directory, mut partition) = Box::pin(partition_with_sealed_segments(&segment_records(
+        2 * BATCHES_PER_SEGMENT,
+    )))
+    .await;
+    let start_offset = BATCHES_PER_SEGMENT;
+    assert_eq!(partition.log.segments()[1].start_offset, start_offset);
+    // With later bytes, the walk would compare the entry with their first
+    // batch and fail the poll there.
+    assert_eq!(partition.log.active_segment().size, IggyByteSize::default());
+    let segment_end = std::fs::metadata(directory.path().join(format!("{start_offset:020}.log")))
+        .unwrap()
+        .len();
+
+    for position in [segment_end, u64::MAX] {
+        let entry = IggyIndex::new(start_offset, 0, position);
+        damage_index(directory.path(), &mut partition, start_offset, &entry);
+        assert_polls_refused(&mut partition, PollingStrategy::offset(start_offset)).await;
+    }
+}
+
+/// Make `entry` the only one in the index of the sealed segment at
+/// `start_offset`, and have the next poll read it.
+fn damage_index(
+    directory: &Path,
+    partition: &mut IggyPartition<IggyMessageBus>,
+    start_offset: u64,
+    entry: &IggyIndex,
+) {
+    std::fs::write(
+        directory.join(format!("{start_offset:020}.index")),
+        IggyIndexCache::serialize(entry),
+    )
+    .unwrap();
+    partition.log.invalidate_sealed_read_state();
+}
+
+async fn assert_polls_refused(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    strategy: PollingStrategy,
+) {
+    // The second poll resolves the entry from the index the first kept.
+    for _ in 0..2 {
+        let args = PollingArgs::new(strategy, 10, false);
+        let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+        assert!(matches!(plan.tier, PollTier::Disk { .. }));
+        let result = plan.execute().await;
+        assert_eq!(result.message_count, 0);
+        assert_eq!(result.read_error, Some(IggyError::CannotReadMessage));
+        assert_eq!(
+            partition.complete_poll(result).err(),
+            Some(IggyError::CannotReadMessage)
+        );
+    }
 }

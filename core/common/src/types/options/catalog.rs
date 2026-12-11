@@ -18,19 +18,21 @@
 use super::codec::{OptionValueCodec, invalid};
 use super::key::OptionKey;
 use super::{
-    DEFAULT_MAX_TOPIC_SIZE, DEFAULT_MESSAGE_EXPIRY, DEFAULT_MESSAGES_REQUIRED_TO_SAVE,
-    DEFAULT_PREALLOCATE_SEGMENTS, DEFAULT_SEGMENT_SIZE, DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
-    Durability, MAX_MESSAGES_REQUIRED_TO_SAVE, MAX_PREALLOCATED_TOPIC_BYTES,
-    MAX_REPLICATION_FACTOR, MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE, MAX_TOPIC_SEGMENT_SIZE,
-    MIN_TOPIC_SEGMENT_SIZE, OptionValue, OptionsScope, PartitionResizePolicy, ResourceOptions,
-    erase_options,
+    DEFAULT_LOCAL_RETENTION_AGE, DEFAULT_LOCAL_RETENTION_SIZE, DEFAULT_MAX_TOPIC_SIZE,
+    DEFAULT_MESSAGE_EXPIRY, DEFAULT_MESSAGES_REQUIRED_TO_SAVE, DEFAULT_PREALLOCATE_SEGMENTS,
+    DEFAULT_SEGMENT_MAX_AGE, DEFAULT_SEGMENT_SIZE, DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
+    DEFAULT_TIERED_STORAGE, Durability, GeoMode, MAX_MESSAGES_REQUIRED_TO_SAVE,
+    MAX_PREALLOCATED_TOPIC_BYTES, MAX_REPLICATION_FACTOR, MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
+    MAX_TOPIC_SEGMENT_SIZE, MIN_SEGMENT_MAX_AGE, MIN_TOPIC_SEGMENT_SIZE, OptionValue, OptionsScope,
+    PartitionResizePolicy, READ_AHEAD_CACHE_SHARE, ResourceOptions, TOPIC_READ_AHEAD_MIN,
+    TOPIC_READ_CACHE_SIZE_MIN, TopicCreateOptions, TopicResolvedOptions, TopicType, erase_options,
 };
 use crate::http::users::defaults::{MAX_USERNAME_LENGTH, MIN_USERNAME_LENGTH};
 use crate::types::compression::compression_algorithm::CompressionAlgorithm;
 use crate::types::message::{HeaderKey, HeaderKind, HeaderValue};
 use crate::utils::stream_key::{StreamEncryptionKey, StreamKeyOrigin, WrapSet};
 use crate::wire_conversions::options_block_size;
-use crate::{IggyByteSize, IggyError, IggyExpiry, MaxTopicSize, UserStatus};
+use crate::{IggyByteSize, IggyDuration, IggyError, IggyExpiry, MaxTopicSize, UserStatus};
 use iggy_binary_protocol::{WireHeaderKind, WireOptions, WireUserHeaderEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +70,7 @@ const TOPIC_ONLY: &[OptionsScope] = &[OptionsScope::Topic];
 const USER_ONLY: &[OptionsScope] = &[OptionsScope::User];
 
 /// Every option key, indexed by its `OptionKey` discriminant.
-pub static CATALOG: [OptionDescriptor; 20] = [
+pub static CATALOG: [OptionDescriptor; 35] = [
     OptionDescriptor {
         key: OptionKey::Name,
         scopes: STREAM_AND_TOPIC,
@@ -220,8 +222,9 @@ pub static CATALOG: [OptionDescriptor; 20] = [
         critical: false,
         description: || {
             "Immutable after creation: mutable permits partition addition/deletion without a \
-             bounded cutover or per-key ordering across layouts; fixed rejects both. Retention \
-             and topic deletion remain destructive."
+             bounded cutover or per-key ordering across layouts; fixed rejects both. A geo \
+             topic always has grow_only, which permits addition and rejects deletion, and \
+             only a geo topic can have it. Retention and topic deletion remain destructive."
                 .to_owned()
         },
     },
@@ -381,6 +384,294 @@ pub static CATALOG: [OptionDescriptor; 20] = [
         },
     },
     OptionDescriptor {
+        key: OptionKey::SegmentMaxAge,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::CreateOnly,
+        default: OptionDefault::Const(|| Ok(HeaderValue::from(DEFAULT_SEGMENT_MAX_AGE))),
+        visibility: OptionVisibility::Public,
+        // A node that ignored it would roll segments at different batches
+        // from its peers.
+        critical: true,
+        description: || {
+            format!(
+                "Start a new segment once a batch is stamped this long after the active \
+                 segment's first batch, in microseconds or a humantime string (e.g. 1h); at \
+                 least {} minutes, or never. Bounds how long a slow partition's active segment \
+                 stays unsealed, so retention and tiering reach it. A fully idle partition \
+                 stays open. Refused together with preallocate_segments",
+                MIN_SEGMENT_MAX_AGE / 60_000_000
+            )
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::TieredStorage,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Bool,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::EnableOnly,
+        default: OptionDefault::Const(|| Ok(HeaderValue::from(DEFAULT_TIERED_STORAGE))),
+        visibility: OptionVisibility::Public,
+        // A node that ignored it would keep reading segments that its peers
+        // moved to the object store.
+        critical: true,
+        description: || {
+            "Move sealed segments to the object store and keep only the local retention on \
+             disk. An update can turn it on and never off, because the removed local \
+             segments cannot come back. Needs an object store on every node of the cluster: \
+             while one is not ready, turning it on is refused"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::LocalRetentionAge,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::Const(|| Ok(HeaderValue::from(DEFAULT_LOCAL_RETENTION_AGE))),
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "How long a tiered topic keeps an uploaded segment on local disk, in microseconds              or a humantime string (e.g. 6h), or never. A value above a finite message_expiry              is refused, and the default yields to a shorter message_expiry. No effect              without tiered_storage"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::LocalRetentionSize,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::Const(|| Ok(HeaderValue::from(DEFAULT_LOCAL_RETENTION_SIZE))),
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "Topic-wide cap on the uploaded segments a tiered topic keeps on local disk, split              across all partitions, in bytes or a byte-size string (e.g. 10 GiB), or              unlimited. A value above a finite max_topic_size is refused. No effect without              tiered_storage"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::TopicType,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::String,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::CreateOnly,
+        default: OptionDefault::Const(|| TopicType::default().encode()),
+        visibility: OptionVisibility::Public,
+        // A node that ignored it would serve a geo topic as a normal one.
+        critical: true,
+        description: || {
+            "normal or geo, fixed at creation. A geo topic's messages also become readable in \
+             the other datacenters through the object store, and its geo_mode says how they \
+             get there. Geo needs an object store on every node of the cluster: while one is \
+             not ready, it is refused. A geo topic refuses tiered_storage and an encrypted \
+             stream, keeps its name and options, and can add partitions but never delete \
+             one"
+            .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::GeoMode,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::String,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::CreateOnly,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        // A node that ignored it would write a geo topic's batches the other
+        // way from its peers.
+        critical: true,
+        description: || {
+            "How a geo topic writes its messages: geo uploads a batch to the object store \
+             before it commits, geo_tiered replicates it first and uploads sealed segments \
+             later. Only on a geo topic, where it defaults to geo. Not available yet: \
+             geo_tiered is refused"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::FreshUploadInterval,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        // Unset, each node applies its own server setting of the same name.
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        // It paces work that each node does on its own, so a node that
+        // ignored it would only apply its server setting.
+        critical: false,
+        description: || {
+            "The longest time a send waits for the upload of its fresh object to start, in \
+             microseconds or a humantime string (e.g. 50ms), up to 10 s. One object carries \
+             the sends of every partition a shard leads, so a send also goes with an \
+             earlier upload that a shorter interval of another topic starts. Overrides \
+             [tiered_storage] fresh_upload_interval. Only on a geo topic, where an update \
+             can change it but not reset it. Unset, each node applies its server setting of \
+             the same name"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::ConsumerOffsetUploadInterval,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "The shortest time between two uploads of the positions that the offsets its \
+             consumer groups store themselves wait for, in microseconds or a humantime \
+             string, up to 1 s. 0 or disabled answers such a store at its local commit. \
+             Overrides [geo] consumer_offset_upload_interval. Only on a geo topic, where an \
+             update can change it but not reset it. Unset, each node applies its server \
+             setting of the same name"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::PositionsPublishInterval,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "How often a node uploads the changed positions of its consumer groups, which \
+             carry the commits of polls with auto_commit, in microseconds or a humantime \
+             string, longer than zero. Overrides [geo] positions_publish_interval. Only on \
+             a geo topic, where an update can change it but not reset it. Unset, each node \
+             applies its server setting of the same name"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::TombstoneGrace,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "How long the tombstone and the objects of the deleted topic stay in the object \
+             store, in microseconds or a humantime string, longer than zero. Overrides \
+             [geo] tombstone_grace. Only on a geo topic, where an update can change it but \
+             not reset it. Unset, each node applies its server setting of the same name"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::PositionsResumeTimeout,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "How long, after a node starts, the group polls of its partitions wait for the \
+             positions of the geo peers, in microseconds or a humantime string. Overrides \
+             [geo] positions_resume_timeout. Only on a geo topic, where an update can \
+             change it but not reset it. Unset, each node applies its server setting of the \
+             same name"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::LongTermRewriteMaxInterval,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            "The longest wait between two rewrites of the committed messages of a partition \
+             into long-term segments, in microseconds or a humantime string, at least 1 s. \
+             A quiet partition waits the longest, so its shadow topics in other datacenters \
+             are about this far behind. Overrides [geo] long_term_rewrite_max_interval. \
+             Only on a geo topic, where an update can change it but not reset it. Unset, \
+             each node applies its server setting of the same name"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::ReadCacheSize,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        // Unset, each node applies its own server setting of the same name.
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        // It bounds what each node keeps in its own memory, so a node that
+        // ignored it would only apply its server setting.
+        critical: false,
+        description: || {
+            format!(
+                "The memory that each node keeps for what the reads of the topic fetch from the \
+                 object store, divided between the topic's partitions, in bytes or a byte-size \
+                 string (e.g. 16 MiB). 0 keeps nothing that they fetch, otherwise at least {} \
+                 KiB. The share of a partition is a limit within the read cache of its shard, \
+                 not a reservation, and a share below {} blocks of the node's \
+                 read_cache_block_size keeps nothing. Overrides [tiered_storage] \
+                 read_cache_size. An update can change it but not reset it. Unset, each node \
+                 applies its server setting of the same name, and only the read cache of the \
+                 shard bounds a partition",
+                TOPIC_READ_CACHE_SIZE_MIN / 1024,
+                READ_AHEAD_CACHE_SHARE
+            )
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::ReadAhead,
+        scopes: TOPIC_ONLY,
+        kind: HeaderKind::Uint64,
+        storage: OptionStorage::Map,
+        mutability: OptionMutability::Updatable,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::Public,
+        critical: false,
+        description: || {
+            format!(
+                "The most bytes that readahead fetches from the object store in front of a \
+                 sequential reader of the topic, in bytes or a byte-size string (e.g. 1 MiB). \
+                 0 turns readahead off, otherwise at least {} KiB, and at most one part in {} \
+                 of a positive read_cache_size that the topic sets. A partition reads ahead at most one \
+                 part in {} of its share of read_cache_size. Overrides [tiered_storage] \
+                 read_ahead. An update can change it but not reset it. Unset, each node \
+                 applies its server setting of the same name",
+                TOPIC_READ_AHEAD_MIN / 1024,
+                READ_AHEAD_CACHE_SHARE,
+                READ_AHEAD_CACHE_SHARE
+            )
+        },
+    },
+    OptionDescriptor {
+        key: OptionKey::ShadowOrigin,
+        scopes: STREAM_ONLY,
+        kind: HeaderKind::String,
+        storage: OptionStorage::Computed,
+        mutability: OptionMutability::ReadOnly,
+        default: OptionDefault::None,
+        visibility: OptionVisibility::ReadOnly,
+        critical: false,
+        description: || {
+            "The geo origin of a shadow stream: the datacenter whose geo topics it serves,              read-only. Absent on every other stream"
+                .to_owned()
+        },
+    },
+    OptionDescriptor {
         key: OptionKey::CriticalKeys,
         scopes: ALL_SCOPES,
         kind: HeaderKind::String,
@@ -427,6 +718,8 @@ pub enum OptionStorage {
 pub enum OptionMutability {
     CreateOnly,
     Updatable,
+    /// A boolean that a create sets either way and an update only turns on.
+    EnableOnly,
     ReadOnly,
 }
 
@@ -548,14 +841,18 @@ impl OptionDescriptor {
 
     #[must_use]
     pub fn is_updatable(&self) -> bool {
-        self.mutability == OptionMutability::Updatable
+        matches!(
+            self.mutability,
+            OptionMutability::Updatable | OptionMutability::EnableOnly
+        )
     }
 
     /// An update may reset only a mutable map key with a default. A default
-    /// alone does not make a create-only setting resettable.
+    /// alone does not make a create-only setting resettable, and a reset of
+    /// an enable-only key would turn it off.
     #[must_use]
     pub fn is_resettable(&self) -> bool {
-        self.is_updatable()
+        self.mutability == OptionMutability::Updatable
             && self.storage == OptionStorage::Map
             && matches!(self.default, OptionDefault::Const(_))
     }
@@ -613,6 +910,11 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 /// The catalog default of every map key in `scope` that `explicit` does not
 /// set, as derived entries, so a create stores a concrete value for each.
 ///
+/// A geo topic's values differ from the catalog's: its partition resize
+/// policy is `grow_only`, it has the `geo` mode unless `explicit` names one, and its mode
+/// can fix both of [`Durability::KEYS`], which [`drop_options_fixed_by_type`]
+/// removed from `explicit`.
+///
 /// # Errors
 ///
 /// Propagates a default that does not fit a header value, which the catalog
@@ -622,6 +924,16 @@ pub fn derived_defaults(
     explicit: &ResourceOptions,
 ) -> Result<ResourceOptions, IggyError> {
     let mut derived = ResourceOptions::new();
+    let topic = if scope == OptionsScope::Topic {
+        TopicCreateOptions::from_resource_options(explicit)
+    } else {
+        TopicCreateOptions::default()
+    };
+    let geo = topic.is_geo();
+    let fixed_durability = topic
+        .fixed_durability()
+        .map(|durability| durability.encode())
+        .transpose()?;
     for descriptor in
         descriptors_for(scope).filter(|descriptor| descriptor.storage == OptionStorage::Map)
     {
@@ -629,11 +941,74 @@ pub fn derived_defaults(
         if explicit.contains_key(&key) {
             continue;
         }
-        if let Some(default) = descriptor.default_value()? {
+        let default = match descriptor.key {
+            OptionKey::PartitionResizePolicy if geo => {
+                Some(PartitionResizePolicy::GrowOnly.encode()?)
+            }
+            key if fixed_durability.is_some() && Durability::KEYS.contains(&key) => {
+                fixed_durability.clone()
+            }
+            OptionKey::GeoMode if geo => Some(GeoMode::Geo.encode()?),
+            _ => descriptor.default_value()?,
+        };
+        if let Some(default) = default {
             derived.insert(key, OptionValue::derived(default));
         }
     }
     Ok(derived)
+}
+
+/// Remove from a topic create's explicit block the keys that the topic's type
+/// and mode fix, so [`derived_defaults`] stores their fixed values as derived.
+/// Returns whether it removed any.
+///
+/// A geo topic in the `geo` mode has no durability choice, for its messages
+/// or its consumer offsets. Every client sends both keys on a create,
+/// `replicated` unless told otherwise, so they are ignored rather than
+/// refused.
+pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
+    if TopicCreateOptions::from_resource_options(explicit)
+        .fixed_durability()
+        .is_none()
+    {
+        return false;
+    }
+    let mut dropped = false;
+    for key in Durability::KEYS {
+        dropped |= explicit.remove(&HeaderKey::from(key)).is_some();
+    }
+    dropped
+}
+
+/// Resolve a topic's stored options, after storing the durability that its
+/// mode fixes, if it fixes one, as the derived entry of each of
+/// [`Durability::KEYS`], which its partitions and every read of it take.
+///
+/// A topic created before its mode fixed them holds another value in a
+/// snapshot or in the log, so this runs whenever a topic's options are
+/// loaded, not only on a create. `shadow` is the mode of the peer's topic
+/// for a topic of a shadow stream, which is stored as a normal topic.
+#[must_use]
+pub fn store_fixed_durability(
+    options: &mut ResourceOptions,
+    shadow: Option<GeoMode>,
+) -> TopicResolvedOptions {
+    let mut resolved = TopicResolvedOptions::from(&*options);
+    let Some(durability) = shadow
+        .or(resolved.geo_mode)
+        .and_then(GeoMode::fixed_durability)
+    else {
+        return resolved;
+    };
+    for key in Durability::KEYS {
+        options.insert(
+            HeaderKey::from(key),
+            OptionValue::derived(HeaderValue::from(durability)),
+        );
+    }
+    resolved.runtime.durability = durability;
+    resolved.runtime.consumer_offset_durability = durability;
+    resolved
 }
 
 /// Validate and canonicalize a create or update options block.
@@ -645,15 +1020,24 @@ pub fn derived_defaults(
 ///    name, an update with nothing to change, a reset on a create.
 /// 2. `UnsupportedOptionKey`: a key outside the catalog or outside `scope`.
 /// 3. `ReadOnlyOption`: an internal or read-only key.
-/// 4. `OptionNotUpdatable`: a create-only key in an update's set or reset.
+/// 4. `OptionNotUpdatable`: a create-only key in an update's set or reset, an
+///    enable-only key that an update resets or sets to false, or any key of an
+///    update to a geo topic other than its durations and its read cache
+///    settings, as it keeps its name and its other options. The geo rule runs
+///    only when `context` holds the topic's stored options.
 /// 5. `OptionNotResettable`: a reset of a column or of a key without default.
 /// 6. Value errors: a column inside a create block is `InvalidOptionValue`,
 ///    column values keep their own errors, other keys `InvalidOptionValue`,
 ///    except a well-formed `replication_factor` out of range, which is
-///    `InvalidReplicationFactor`.
+///    `InvalidReplicationFactor`. A duration of a geo topic in an update to a
+///    normal topic is `InvalidOptionValue`, when `context` holds the stored
+///    options.
 /// 7. `InvalidCommand`: an update that changes nothing once its zero
 ///    sentinels are dropped.
 /// 8. `OptionsBlockTooLarge`: the resulting map exceeds the block limits.
+///
+/// A topic create's explicit block loses the keys its type fixes: see
+/// [`drop_options_fixed_by_type`].
 ///
 /// # Errors
 ///
@@ -712,6 +1096,23 @@ pub fn admit(
     {
         return Err(IggyError::OptionNotUpdatable(key.to_string()));
     }
+    // Only a caller that read the stored map knows the topic is geo. Apply
+    // refuses the patch again for a caller that did not.
+    let stored_geo = (operation == OptionOperation::Update && scope == OptionsScope::Topic)
+        .then_some(context.current.as_ref())
+        .flatten()
+        .map(|current| TopicCreateOptions::from_resource_options(current).is_geo());
+    if stored_geo == Some(true)
+        && let Some(key) = all_keys().find(|key| !key.is_geo_updatable())
+    {
+        return Err(IggyError::OptionNotUpdatable(key.to_string()));
+    }
+    if let Some(key) = reset_keys
+        .iter()
+        .find(|key| key.descriptor().mutability == OptionMutability::EnableOnly)
+    {
+        return Err(IggyError::OptionNotUpdatable(key.to_string()));
+    }
     if let Some(key) = reset_keys
         .iter()
         .find(|key| !key.descriptor().is_resettable())
@@ -734,10 +1135,18 @@ pub fn admit(
     for (key, entry) in set_keys.iter().zip(&entries) {
         let decoded = match key.descriptor().storage {
             OptionStorage::Column => decode_column(scope, *key, entry, &mut columns),
-            OptionStorage::Map => canonical_value(*key, entry).map(|value| {
-                if let Some(value) = value {
-                    explicit.insert(HeaderKey::from(*key), OptionValue::explicit(value));
+            OptionStorage::Map => canonical_value(*key, entry).and_then(|value| {
+                let Some(value) = value else {
+                    return Ok(());
+                };
+                if operation == OptionOperation::Update
+                    && key.descriptor().mutability == OptionMutability::EnableOnly
+                    && value.as_bool().is_ok_and(|enabled| !enabled)
+                {
+                    return Err(IggyError::OptionNotUpdatable(key.to_string()));
                 }
+                explicit.insert(HeaderKey::from(*key), OptionValue::explicit(value));
+                Ok(())
             }),
             OptionStorage::Computed => Err(IggyError::ReadOnlyOption(key.to_string())),
         };
@@ -746,12 +1155,21 @@ pub fn admit(
             return Err(error);
         }
     }
+    if stored_geo == Some(false)
+        && let Some(key) = set_keys.iter().find(|key| key.is_geo_duration())
+    {
+        erase_options(explicit);
+        return Err(invalid(*key));
+    }
     if operation == OptionOperation::Update
         && explicit.is_empty()
         && reset_keys.is_empty()
         && columns == OptionColumns::default()
     {
         return Err(IggyError::InvalidCommand);
+    }
+    if operation == OptionOperation::Create && scope == OptionsScope::Topic {
+        drop_options_fixed_by_type(&mut explicit);
     }
     if let Err(error) = check_block_size(context.current.as_ref(), &reset_keys, &explicit) {
         erase_options(explicit);
@@ -763,6 +1181,27 @@ pub fn admit(
         reset: reset_keys,
         columns,
     })
+}
+
+impl AdmittedOptions {
+    /// The map `current` becomes once this update applies: each reset key at
+    /// its catalog default, each set key at its admitted value. For rules
+    /// that span keys, which need the values this update leaves alone.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a default that does not fit a header value, which the
+    /// catalog tests rule out.
+    pub fn patched(&self, current: &ResourceOptions) -> Result<ResourceOptions, IggyError> {
+        let mut patched = current.clone();
+        for key in &self.reset {
+            if let Some(default) = key.descriptor().default_value()? {
+                patched.insert(HeaderKey::from(*key), OptionValue::derived(default));
+            }
+        }
+        patched.extend(self.explicit.clone());
+        Ok(patched)
+    }
 }
 
 /// The canonical value of one map key, or `None` for a zero sentinel that
@@ -779,14 +1218,14 @@ pub fn canonical_value(
 ) -> Result<Option<HeaderValue>, IggyError> {
     let value = match key {
         OptionKey::CompressionAlgorithm => CompressionAlgorithm::decode(key, entry)?.encode()?,
-        OptionKey::MessageExpiry => {
+        OptionKey::MessageExpiry | OptionKey::SegmentMaxAge | OptionKey::LocalRetentionAge => {
             let expiry = IggyExpiry::decode(key, entry)?;
             if expiry == IggyExpiry::ServerDefault {
                 return Ok(None);
             }
             expiry.encode()?
         }
-        OptionKey::MaxTopicSize => {
+        OptionKey::MaxTopicSize | OptionKey::LocalRetentionSize => {
             let size = MaxTopicSize::decode(key, entry)?;
             if size == MaxTopicSize::ServerDefault {
                 return Ok(None);
@@ -807,7 +1246,21 @@ pub fn canonical_value(
         OptionKey::MessagesRequiredToSave | OptionKey::ReplicationFactor => {
             u32::decode(key, entry)?.encode()?
         }
-        OptionKey::PreallocateSegments => bool::decode(key, entry)?.encode()?,
+        OptionKey::PreallocateSegments | OptionKey::TieredStorage => {
+            bool::decode(key, entry)?.encode()?
+        }
+        OptionKey::TopicType => TopicType::decode(key, entry)?.encode()?,
+        OptionKey::GeoMode => GeoMode::decode(key, entry)?.encode()?,
+        OptionKey::FreshUploadInterval
+        | OptionKey::ConsumerOffsetUploadInterval
+        | OptionKey::PositionsPublishInterval
+        | OptionKey::TombstoneGrace
+        | OptionKey::PositionsResumeTimeout
+        | OptionKey::LongTermRewriteMaxInterval => IggyDuration::decode(key, entry)?.encode()?,
+        // Zero is a value here, the setting turned off, not a sentinel.
+        OptionKey::ReadCacheSize | OptionKey::ReadAhead => {
+            IggyByteSize::decode(key, entry)?.encode()?
+        }
         OptionKey::EncryptionKey => {
             HeaderValue::try_from(stream_key_from_entry(entry)?.as_bytes().as_slice())?
         }
@@ -818,6 +1271,7 @@ pub fn canonical_value(
         | OptionKey::EncryptionKeySource
         | OptionKey::EncryptionKeyFingerprint
         | OptionKey::EncryptionKekFingerprint
+        | OptionKey::ShadowOrigin
         | OptionKey::CriticalKeys => return Err(invalid(key)),
     };
     Ok(Some(value))
@@ -839,6 +1293,53 @@ pub fn stream_key_from_entry(
             .parse(),
         _ => Err(IggyError::InvalidEncryptionKey),
     }
+}
+
+/// Add the origin of a shadow stream to the options that a read of it
+/// returns, as a derived entry.
+///
+/// # Errors
+///
+/// `InvalidFormat` when `origin` is no header value, which no origin that
+/// the server accepts is.
+pub fn project_shadow_origin(public: &mut ResourceOptions, origin: &str) -> Result<(), IggyError> {
+    public.insert(
+        HeaderKey::from(OptionKey::ShadowOrigin),
+        OptionValue::derived(HeaderValue::try_from(origin)?),
+    );
+    Ok(())
+}
+
+/// Report a topic of a shadow stream as the geo topic it shadows, with the
+/// peer's `geo_mode` and the `grow_only` policy of every geo topic, as
+/// derived entries. The topic is stored as a normal
+/// topic, so this cluster runs none of a geo topic's write path for it.
+///
+/// The durability that the mode fixes is not added here: the stored options
+/// hold it (see [`store_fixed_durability`]), so a read reports the value the
+/// topic's partitions run with.
+///
+/// # Errors
+///
+/// `InvalidFormat` when a value does not encode, which no topic type or mode
+/// does.
+pub fn project_shadow_topic(
+    public: &mut ResourceOptions,
+    geo_mode: GeoMode,
+) -> Result<(), IggyError> {
+    public.insert(
+        HeaderKey::from(OptionKey::TopicType),
+        OptionValue::derived(TopicType::Geo.encode()?),
+    );
+    public.insert(
+        HeaderKey::from(OptionKey::GeoMode),
+        OptionValue::derived(geo_mode.encode()?),
+    );
+    public.insert(
+        HeaderKey::from(OptionKey::PartitionResizePolicy),
+        OptionValue::derived(PartitionResizePolicy::GrowOnly.encode()?),
+    );
+    Ok(())
 }
 
 /// The options a read returns: public map keys by provenance, unknown keys
@@ -1080,783 +1581,4 @@ fn key_preview(key: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::{OptionsProvenance, topic_option_keys};
-    use super::*;
-    use crate::wire_conversions::resource_options_to_wire;
-    use std::str::FromStr;
-    use strum::IntoEnumIterator;
-
-    #[test]
-    fn given_catalog_when_listing_keys_should_never_name_the_reset_field() {
-        assert!(
-            OptionKey::iter().all(|key| key.to_string() != crate::RESET_FIELD),
-            "an option named `reset` would collide with the HTTP update body"
-        );
-    }
-
-    #[test]
-    fn given_secret_catalog_key_when_describing_should_be_create_only() {
-        // No update path wraps a secret, so an updatable one would be stored in
-        // the clear.
-        for descriptor in CATALOG
-            .iter()
-            .filter(|descriptor| descriptor.visibility == OptionVisibility::Secret)
-        {
-            assert_eq!(
-                descriptor.mutability,
-                OptionMutability::CreateOnly,
-                "{} is a secret",
-                descriptor.key
-            );
-        }
-    }
-
-    #[test]
-    fn given_catalog_when_iterating_should_have_unique_scoped_descriptors() {
-        assert_eq!(CATALOG.len(), OptionKey::iter().count());
-        for (index, key) in OptionKey::iter().enumerate() {
-            let descriptor = key.descriptor();
-            assert_eq!(descriptor.key, key, "catalog row {index} out of order");
-            assert!(!descriptor.scopes.is_empty(), "{key} has no scope");
-            assert!(
-                !(descriptor.description)().is_empty(),
-                "{key} has no description"
-            );
-            if let Some(default) = descriptor.default_value().expect("default encodes") {
-                assert_eq!(default.kind(), descriptor.kind, "{key} default kind");
-            }
-            match descriptor.visibility {
-                OptionVisibility::ReadOnly => {
-                    assert_eq!(descriptor.storage, OptionStorage::Computed, "{key}");
-                }
-                OptionVisibility::Public
-                | OptionVisibility::Secret
-                | OptionVisibility::Internal => {
-                    assert_ne!(descriptor.storage, OptionStorage::Computed, "{key}");
-                }
-            }
-            let header = HeaderKey::from(key);
-            assert_eq!(OptionKey::try_from(&header), Ok(key));
-            assert_eq!(OptionKey::from_str(&key.to_string()), Ok(key));
-        }
-        for (constant, key) in [
-            (
-                topic_option_keys::COMPRESSION_ALGORITHM,
-                OptionKey::CompressionAlgorithm,
-            ),
-            (topic_option_keys::MESSAGE_EXPIRY, OptionKey::MessageExpiry),
-            (topic_option_keys::MAX_TOPIC_SIZE, OptionKey::MaxTopicSize),
-            (topic_option_keys::SEGMENT_SIZE, OptionKey::SegmentSize),
-            (topic_option_keys::DURABILITY, OptionKey::Durability),
-            (
-                topic_option_keys::CONSUMER_OFFSET_DURABILITY,
-                OptionKey::ConsumerOffsetDurability,
-            ),
-            (
-                topic_option_keys::PARTITION_RESIZE_POLICY,
-                OptionKey::PartitionResizePolicy,
-            ),
-            (
-                topic_option_keys::MESSAGES_REQUIRED_TO_SAVE,
-                OptionKey::MessagesRequiredToSave,
-            ),
-            (
-                topic_option_keys::SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
-                OptionKey::SizeOfMessagesRequiredToSave,
-            ),
-            (
-                topic_option_keys::PREALLOCATE_SEGMENTS,
-                OptionKey::PreallocateSegments,
-            ),
-            (
-                topic_option_keys::REPLICATION_FACTOR,
-                OptionKey::ReplicationFactor,
-            ),
-        ] {
-            assert_eq!(constant, key.to_string());
-        }
-        let resettable: Vec<OptionKey> = OptionKey::iter()
-            .filter(|key| key.descriptor().is_resettable())
-            .collect();
-        assert_eq!(
-            resettable,
-            [OptionKey::MessageExpiry, OptionKey::MaxTopicSize]
-        );
-    }
-
-    #[test]
-    fn given_canonical_and_text_values_when_decoding_should_match_typed_values() {
-        let cases: Vec<(OptionKey, HeaderValue, HeaderValue)> = vec![
-            (
-                OptionKey::CompressionAlgorithm,
-                HeaderValue::from(2u8),
-                HeaderValue::try_from("gzip").unwrap(),
-            ),
-            (
-                OptionKey::CompressionAlgorithm,
-                HeaderValue::try_from("gzip").unwrap(),
-                HeaderValue::try_from("gzip").unwrap(),
-            ),
-            (
-                OptionKey::MessageExpiry,
-                HeaderValue::try_from("5s").unwrap(),
-                HeaderValue::from(5_000_000u64),
-            ),
-            (
-                OptionKey::MessageExpiry,
-                HeaderValue::try_from("18446744073709551614").unwrap(),
-                HeaderValue::from(u64::MAX - 1),
-            ),
-            (
-                OptionKey::MaxTopicSize,
-                HeaderValue::try_from("2 GiB").unwrap(),
-                HeaderValue::from(2u64 * 1024 * 1024 * 1024),
-            ),
-            (
-                OptionKey::SegmentSize,
-                HeaderValue::try_from("128MiB").unwrap(),
-                HeaderValue::from(134_217_728u64),
-            ),
-            (
-                OptionKey::Durability,
-                HeaderValue::try_from("persisted").unwrap(),
-                HeaderValue::try_from("persisted").unwrap(),
-            ),
-            (
-                OptionKey::ConsumerOffsetDurability,
-                HeaderValue::try_from("replicated").unwrap(),
-                HeaderValue::try_from("replicated").unwrap(),
-            ),
-            (
-                OptionKey::PartitionResizePolicy,
-                HeaderValue::try_from("fixed").unwrap(),
-                HeaderValue::try_from("fixed").unwrap(),
-            ),
-            (
-                OptionKey::MessagesRequiredToSave,
-                HeaderValue::try_from("64").unwrap(),
-                HeaderValue::from(64u32),
-            ),
-            (
-                OptionKey::MessagesRequiredToSave,
-                HeaderValue::from(64u32),
-                HeaderValue::from(64u32),
-            ),
-            (
-                OptionKey::SizeOfMessagesRequiredToSave,
-                HeaderValue::try_from("4KiB").unwrap(),
-                HeaderValue::from(4096u64),
-            ),
-            (
-                OptionKey::PreallocateSegments,
-                HeaderValue::try_from("true").unwrap(),
-                HeaderValue::from(true),
-            ),
-            (
-                OptionKey::PreallocateSegments,
-                HeaderValue::from(false),
-                HeaderValue::from(false),
-            ),
-        ];
-        for (key, input, expected) in cases {
-            let canonical = canonical_value(key, &entry(key, &input))
-                .unwrap_or_else(|error| panic!("{key} {input:?}: {error}"))
-                .expect("not a sentinel");
-            assert_eq!(canonical, expected, "{key}");
-        }
-        let invalid_cases: Vec<(OptionKey, HeaderValue)> = vec![
-            (OptionKey::CompressionAlgorithm, HeaderValue::from(9u8)),
-            (OptionKey::MessageExpiry, HeaderValue::from(7u32)),
-            (
-                OptionKey::MessageExpiry,
-                HeaderValue::try_from("99999999999999999999").unwrap(),
-            ),
-            (OptionKey::MessagesRequiredToSave, HeaderValue::from(0u32)),
-            (OptionKey::MessagesRequiredToSave, HeaderValue::from(7u64)),
-            (
-                OptionKey::MessagesRequiredToSave,
-                HeaderValue::from(MAX_MESSAGES_REQUIRED_TO_SAVE + 1),
-            ),
-            (
-                OptionKey::SizeOfMessagesRequiredToSave,
-                HeaderValue::from(MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE + 1),
-            ),
-            (OptionKey::PreallocateSegments, HeaderValue::from(2u8)),
-            (
-                OptionKey::Durability,
-                HeaderValue::try_from("eventually").unwrap(),
-            ),
-        ];
-        for (key, input) in invalid_cases {
-            assert_eq!(
-                canonical_value(key, &entry(key, &input)),
-                Err(IggyError::InvalidOptionValue(key.to_string())),
-                "{key} {input:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn given_replication_factor_when_decoding_should_accept_only_supported_group_sizes() {
-        let key = OptionKey::ReplicationFactor;
-        for (input, expected) in [
-            (HeaderValue::from(1u32), 1u32),
-            (HeaderValue::try_from("3").unwrap(), 3),
-            (
-                HeaderValue::from(MAX_REPLICATION_FACTOR),
-                MAX_REPLICATION_FACTOR,
-            ),
-        ] {
-            assert_eq!(
-                canonical_value(key, &entry(key, &input)),
-                Ok(Some(HeaderValue::from(expected))),
-                "{input:?}"
-            );
-        }
-        for input in [
-            HeaderValue::from(0u32),
-            HeaderValue::from(MAX_REPLICATION_FACTOR + 1),
-            HeaderValue::try_from("0").unwrap(),
-        ] {
-            assert_eq!(
-                canonical_value(key, &entry(key, &input)),
-                Err(IggyError::InvalidReplicationFactor),
-                "{input:?}"
-            );
-        }
-        assert_eq!(
-            canonical_value(key, &entry(key, &HeaderValue::try_from("three").unwrap())),
-            Err(IggyError::InvalidOptionValue(key.to_string()))
-        );
-    }
-
-    #[test]
-    fn given_create_only_option_when_resetting_should_reject_not_updatable() {
-        for key in [OptionKey::SegmentSize, OptionKey::Durability] {
-            assert_eq!(
-                admit(
-                    OptionsScope::Topic,
-                    OptionOperation::Update,
-                    &WireOptions::empty(),
-                    &[key.to_string()],
-                    &OptionAdmissionContext::default(),
-                ),
-                Err(IggyError::OptionNotUpdatable(key.to_string()))
-            );
-        }
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &WireOptions::empty(),
-                &[OptionKey::Name.to_string()],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::OptionNotResettable(OptionKey::Name.to_string()))
-        );
-        let admitted = admit(
-            OptionsScope::Topic,
-            OptionOperation::Update,
-            &WireOptions::empty(),
-            &[OptionKey::MaxTopicSize.to_string()],
-            &OptionAdmissionContext::default(),
-        )
-        .expect("a mutable key with a default resets");
-        assert_eq!(admitted.reset, [OptionKey::MaxTopicSize]);
-        for scope in [OptionsScope::Stream, OptionsScope::User] {
-            for key in descriptors_for(scope).map(|descriptor| descriptor.key) {
-                assert!(
-                    admit(
-                        scope,
-                        OptionOperation::Update,
-                        &WireOptions::empty(),
-                        &[key.to_string()],
-                        &OptionAdmissionContext::default(),
-                    )
-                    .is_err(),
-                    "{key} must not reset in {scope}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn given_fixed_create_columns_when_repeated_in_options_should_reject() {
-        assert_eq!(
-            admit(
-                OptionsScope::Stream,
-                OptionOperation::Create,
-                &block(&[(OptionKey::Name, HeaderValue::try_from("shadow").unwrap())]),
-                &[],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::InvalidOptionValue(OptionKey::Name.to_string()))
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::User,
-                OptionOperation::Create,
-                &block(&[(OptionKey::Status, HeaderValue::try_from("active").unwrap())]),
-                &[],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::InvalidOptionValue(OptionKey::Status.to_string()))
-        );
-        let admitted = admit(
-            OptionsScope::User,
-            OptionOperation::Update,
-            &block(&[
-                (
-                    OptionKey::Status,
-                    HeaderValue::try_from("inactive").unwrap(),
-                ),
-                (
-                    OptionKey::Username,
-                    HeaderValue::try_from("renamed").unwrap(),
-                ),
-            ]),
-            &[],
-            &OptionAdmissionContext::default(),
-        )
-        .expect("columns patch through an update");
-        assert_eq!(admitted.columns.status, Some(UserStatus::Inactive));
-        assert_eq!(admitted.columns.username.as_deref(), Some("renamed"));
-        assert!(admitted.explicit.is_empty());
-        assert_eq!(
-            admit(
-                OptionsScope::User,
-                OptionOperation::Update,
-                &block(&[(OptionKey::Username, HeaderValue::try_from("ab").unwrap())]),
-                &[],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::InvalidUsername)
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &block(&[(OptionKey::Name, HeaderValue::from(7u32))]),
-                &[],
-                &OptionAdmissionContext::default(),
-            ),
-            Err(IggyError::InvalidTopicName)
-        );
-    }
-
-    #[test]
-    fn given_update_of_only_zero_sentinels_when_admitting_should_refuse_it_as_empty() {
-        for entries in [
-            vec![(OptionKey::MessageExpiry, HeaderValue::from(0u64))],
-            vec![
-                (OptionKey::MaxTopicSize, HeaderValue::from(0u64)),
-                (OptionKey::MessageExpiry, HeaderValue::from(0u64)),
-            ],
-        ] {
-            assert_eq!(
-                admit(
-                    OptionsScope::Topic,
-                    OptionOperation::Update,
-                    &block(&entries),
-                    &[],
-                    &OptionAdmissionContext::default(),
-                )
-                .err(),
-                Some(IggyError::InvalidCommand),
-                "{entries:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn given_topic_sentinels_when_canonicalizing_should_preserve_existing_provenance_rules() {
-        let admitted = admit(
-            OptionsScope::Topic,
-            OptionOperation::Update,
-            &block(&[
-                (OptionKey::MessageExpiry, HeaderValue::from(0u64)),
-                (OptionKey::MaxTopicSize, HeaderValue::from(0u64)),
-                (OptionKey::Name, HeaderValue::try_from("orders").unwrap()),
-            ]),
-            &[],
-            &OptionAdmissionContext::default(),
-        )
-        .expect("zero sentinels next to a rename are accepted");
-        assert!(
-            admitted.explicit.is_empty(),
-            "a zero sentinel leaves the stored value and its provenance alone"
-        );
-        let admitted = admit(
-            OptionsScope::Topic,
-            OptionOperation::Update,
-            &block(&[(
-                OptionKey::MessageExpiry,
-                HeaderValue::try_from("1 day").unwrap(),
-            )]),
-            &[OptionKey::MaxTopicSize.to_string()],
-            &OptionAdmissionContext::default(),
-        )
-        .expect("set and reset");
-        assert_eq!(
-            admitted.explicit[&HeaderKey::from(OptionKey::MessageExpiry)],
-            OptionValue::explicit(HeaderValue::from(86_400_000_000u64))
-        );
-        assert_eq!(admitted.reset, [OptionKey::MaxTopicSize]);
-    }
-
-    #[test]
-    fn given_oversized_patch_result_when_admitting_should_reject_without_mutation() {
-        let mut current = ResourceOptions::new();
-        for index in 0..iggy_binary_protocol::MAX_OPTIONS {
-            current.insert(
-                HeaderKey::try_from(format!("future_key_{index:05}").as_str()).unwrap(),
-                OptionValue::explicit(HeaderValue::from(1u8)),
-            );
-        }
-        let context = OptionAdmissionContext {
-            current: Some(current.clone()),
-            ..OptionAdmissionContext::default()
-        };
-        assert!(matches!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &block(&[(OptionKey::MessageExpiry, HeaderValue::from(9u64))]),
-                &[],
-                &context,
-            ),
-            Err(IggyError::OptionsBlockTooLarge(_))
-        ));
-        assert_eq!(context.current, Some(current));
-    }
-
-    #[test]
-    fn given_patch_result_at_the_byte_cap_when_admitting_should_admit_it_but_not_one_byte_more() {
-        let filler_key = |index: usize| {
-            HeaderKey::try_from(format!("future_key_{index:05}").as_str()).expect("valid key")
-        };
-        let filler_value =
-            |length: usize| HeaderValue::try_from(vec![1u8; length].as_slice()).expect("fits");
-        let mut current = ResourceOptions::new();
-        for key in [OptionKey::MessageExpiry, OptionKey::MaxTopicSize] {
-            current.insert(
-                HeaderKey::from(key),
-                OptionValue::explicit(HeaderValue::from(1u8)),
-            );
-        }
-        for index in 0..355 {
-            current.insert(filler_key(index), OptionValue::explicit(filler_value(255)));
-        }
-        let patch = block(&[(OptionKey::MessageExpiry, HeaderValue::from(9u64))]);
-        let reset = [OptionKey::MaxTopicSize.to_string()];
-        let mut resulting = current.clone();
-        resulting.insert(
-            HeaderKey::from(OptionKey::MessageExpiry),
-            OptionValue::explicit(HeaderValue::from(9u64)),
-        );
-        resulting.insert(
-            HeaderKey::from(OptionKey::MaxTopicSize),
-            OptionValue::derived(
-                OptionKey::MaxTopicSize
-                    .descriptor()
-                    .default_value()
-                    .expect("default encodes")
-                    .expect("has a default"),
-            ),
-        );
-        let resulting_size = resource_options_to_wire(&resulting, OptionsProvenance::All)
-            .expect("under the cap")
-            .as_bytes()
-            .len();
-        // The last entry's kinds, lengths and 16-byte key.
-        let free = iggy_binary_protocol::MAX_OPTIONS_BYTES - resulting_size - 26;
-        assert!(
-            (1..255).contains(&free),
-            "the last value fits a header value"
-        );
-        let admit_with_last_value = |length: usize| {
-            let mut current = current.clone();
-            current.insert(filler_key(355), OptionValue::explicit(filler_value(length)));
-            let context = OptionAdmissionContext {
-                current: Some(current),
-                ..OptionAdmissionContext::default()
-            };
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &patch,
-                &reset,
-                &context,
-            )
-        };
-
-        assert!(admit_with_last_value(free).is_ok(), "exactly at the cap");
-        assert!(matches!(
-            admit_with_last_value(free + 1),
-            Err(IggyError::OptionsBlockTooLarge(_))
-        ));
-    }
-
-    #[test]
-    fn given_unknown_critical_option_when_projecting_should_refuse_without_echoing_value() {
-        let mut stored = ResourceOptions::new();
-        stored.insert(
-            HeaderKey::try_from("future_secret").unwrap(),
-            OptionValue::explicit(HeaderValue::try_from("do-not-echo").unwrap()),
-        );
-        stored.insert(
-            HeaderKey::from(OptionKey::CriticalKeys),
-            OptionValue::derived(HeaderValue::try_from("future_secret").unwrap()),
-        );
-        assert_eq!(
-            public_options(OptionsScope::Stream, &stored),
-            Err(IggyError::UnsupportedCriticalOption(
-                "future_secret".to_owned()
-            ))
-        );
-
-        let mut stored = ResourceOptions::new();
-        stored.insert(
-            HeaderKey::try_from("future_tuning").unwrap(),
-            OptionValue::explicit(HeaderValue::from(5u64)),
-        );
-        stored.insert(
-            HeaderKey::from(OptionKey::MessageExpiry),
-            OptionValue::derived(HeaderValue::from(9u64)),
-        );
-        let public = public_options(OptionsScope::Stream, &stored)
-            .expect("non-critical unknown keys round-trip");
-        assert_eq!(
-            public[&HeaderKey::try_from("future_tuning").unwrap()],
-            OptionValue::explicit(HeaderValue::from(5u64))
-        );
-        assert_eq!(
-            public[&HeaderKey::from(OptionKey::EncryptionKeySource)],
-            OptionValue::derived(HeaderValue::try_from("none").unwrap())
-        );
-        assert!(!public.contains_key(&HeaderKey::from(OptionKey::EncryptionKeyFingerprint)));
-        assert!(!public.contains_key(&HeaderKey::from(OptionKey::EncryptionKekFingerprint)));
-    }
-
-    #[test]
-    fn given_wrap_set_when_projecting_stream_should_report_origin_and_both_fingerprints() {
-        let context = crate::ServerKeyContext::from_config(
-            "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=",
-            &[],
-            true,
-        )
-        .unwrap();
-        let key = StreamEncryptionKey::try_from([5u8; 32].as_slice()).unwrap();
-        for (origin, source) in [
-            (StreamKeyOrigin::Client, "stream"),
-            (StreamKeyOrigin::Server, "server"),
-        ] {
-            let set = WrapSet::from(context.wrap(&key, origin).unwrap());
-            let mut stored = ResourceOptions::new();
-            stored.insert(
-                HeaderKey::from(OptionKey::EncryptionKeyWrapped),
-                OptionValue::explicit(HeaderValue::try_from(set.as_ref()).unwrap()),
-            );
-            stored.insert(
-                HeaderKey::from(OptionKey::CriticalKeys),
-                OptionValue::explicit(
-                    critical_keys_marker(&[OptionKey::EncryptionKeyWrapped]).unwrap(),
-                ),
-            );
-            let public = public_options(OptionsScope::Stream, &stored).unwrap();
-            let text = |key: OptionKey| {
-                public[&HeaderKey::from(key)]
-                    .value
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            };
-            assert_eq!(text(OptionKey::EncryptionKeySource), source);
-            assert_eq!(text(OptionKey::EncryptionKeyFingerprint), key.fingerprint());
-            assert_eq!(
-                text(OptionKey::EncryptionKekFingerprint),
-                context.kek_fingerprint().unwrap()
-            );
-            assert!(!public.contains_key(&HeaderKey::from(OptionKey::EncryptionKeyWrapped)));
-            assert!(!public.contains_key(&HeaderKey::from(OptionKey::CriticalKeys)));
-        }
-    }
-
-    #[test]
-    fn given_malformed_critical_marker_when_resolving_should_mark_unavailable() {
-        let wrapped = crate::ServerKeyContext::from_config(
-            "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=",
-            &[],
-            false,
-        )
-        .unwrap()
-        .wrap(
-            &StreamEncryptionKey::try_from([5u8; 32].as_slice()).unwrap(),
-            StreamKeyOrigin::Client,
-        )
-        .unwrap();
-        let with_wrapped = |marker: Option<&str>| {
-            let mut stored = ResourceOptions::new();
-            stored.insert(
-                HeaderKey::from(OptionKey::EncryptionKeyWrapped),
-                OptionValue::derived(HeaderValue::try_from(wrapped.as_ref()).unwrap()),
-            );
-            if let Some(marker) = marker {
-                stored.insert(
-                    HeaderKey::from(OptionKey::CriticalKeys),
-                    OptionValue::derived(HeaderValue::try_from(marker).unwrap()),
-                );
-            }
-            stored
-        };
-        assert_eq!(
-            check_critical_options(&with_wrapped(Some("encryption_key_wrapped"))),
-            Ok(())
-        );
-        assert_eq!(check_critical_options(&with_wrapped(None)), Ok(()));
-        for marker in [
-            "encryption_key_wrapped,encryption_key_wrapped",
-            "encryption_key_wrapped,",
-            "Encryption_key_wrapped",
-            "zz_unknown,encryption_key_wrapped",
-            "encryption_key_wrapped,message_expiry",
-        ] {
-            assert!(
-                check_critical_options(&with_wrapped(Some(marker))).is_err(),
-                "{marker} must be refused"
-            );
-        }
-        let mut stored = with_wrapped(Some("encryption_key_wrapped"));
-        stored.insert(
-            HeaderKey::from(OptionKey::EncryptionKeyWrapped),
-            OptionValue::derived(HeaderValue::try_from([2u8; 78].as_slice()).unwrap()),
-        );
-        assert!(check_critical_options(&stored).is_err());
-        let mut topic = ResourceOptions::new();
-        topic.insert(
-            HeaderKey::from(OptionKey::SegmentSize),
-            OptionValue::derived(HeaderValue::from(DEFAULT_SEGMENT_SIZE)),
-        );
-        assert_eq!(check_critical_options(&topic), Ok(()));
-        assert_eq!(
-            critical_keys_marker(&[OptionKey::EncryptionKeyWrapped])
-                .unwrap()
-                .as_bytes(),
-            b"encryption_key_wrapped"
-        );
-    }
-
-    #[test]
-    fn given_admitted_stream_key_when_debugging_should_redact_it() {
-        let key = HeaderValue::try_from([7u8; 32].as_slice()).unwrap();
-        let admitted = admit(
-            OptionsScope::Stream,
-            OptionOperation::Create,
-            &block(&[(OptionKey::EncryptionKey, key)]),
-            &[],
-            &OptionAdmissionContext::default(),
-        )
-        .expect("a 32-byte key is admitted");
-        let rendered = format!("{admitted:?}");
-        assert!(!rendered.contains("7, 7"), "{rendered}");
-        assert!(rendered.contains("<redacted>"), "{rendered}");
-    }
-
-    #[test]
-    fn given_invalid_requests_when_admitting_should_report_categories_in_order() {
-        let context = OptionAdmissionContext::default();
-        let set_and_reset = admit(
-            OptionsScope::Topic,
-            OptionOperation::Update,
-            &block(&[(OptionKey::MessageExpiry, HeaderValue::from(9u64))]),
-            &[OptionKey::MessageExpiry.to_string()],
-            &context,
-        );
-        assert_eq!(set_and_reset, Err(IggyError::InvalidCommand));
-        assert_eq!(
-            admit(
-                OptionsScope::Topic,
-                OptionOperation::Update,
-                &WireOptions::empty(),
-                &[],
-                &context
-            ),
-            Err(IggyError::InvalidCommand)
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::Stream,
-                OptionOperation::Update,
-                &block(&[(OptionKey::MessageExpiry, HeaderValue::from(9u64))]),
-                &[],
-                &context
-            ),
-            Err(IggyError::UnsupportedOptionKey(
-                OptionKey::MessageExpiry.to_string()
-            ))
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::Stream,
-                OptionOperation::Create,
-                &block(&[(
-                    OptionKey::EncryptionKeyWrapped,
-                    HeaderValue::try_from([1u8; 77].as_slice()).unwrap()
-                )]),
-                &[],
-                &context
-            ),
-            Err(IggyError::ReadOnlyOption(
-                OptionKey::EncryptionKeyWrapped.to_string()
-            ))
-        );
-        assert_eq!(
-            admit(
-                OptionsScope::Stream,
-                OptionOperation::Update,
-                &block(&[(
-                    OptionKey::EncryptionKey,
-                    HeaderValue::try_from([1u8; 32].as_slice()).unwrap()
-                )]),
-                &[],
-                &context
-            ),
-            Err(IggyError::OptionNotUpdatable(
-                OptionKey::EncryptionKey.to_string()
-            ))
-        );
-        let created = admit(
-            OptionsScope::Stream,
-            OptionOperation::Create,
-            &block(&[(
-                OptionKey::EncryptionKey,
-                HeaderValue::try_from("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap(),
-            )]),
-            &[],
-            &context,
-        )
-        .expect("a canonical base64 stream key is admitted");
-        let stored = &created.explicit[&HeaderKey::from(OptionKey::EncryptionKey)];
-        assert_eq!(stored.value.kind(), HeaderKind::Raw);
-        assert_eq!(stored.value.as_bytes(), (0u8..32).collect::<Vec<_>>());
-    }
-
-    fn entry<'a>(key: OptionKey, value: &'a HeaderValue) -> WireUserHeaderEntry<'a> {
-        let name: &'static str = key.into();
-        WireUserHeaderEntry {
-            key_kind: WireHeaderKind(HeaderKind::String.as_code()),
-            key: name.as_bytes(),
-            value_kind: WireHeaderKind(value.kind().as_code()),
-            value: value.as_bytes(),
-        }
-    }
-
-    fn block(entries: &[(OptionKey, HeaderValue)]) -> WireOptions {
-        let options: ResourceOptions = entries
-            .iter()
-            .map(|(key, value)| (HeaderKey::from(*key), OptionValue::explicit(value.clone())))
-            .collect();
-        resource_options_to_wire(&options, OptionsProvenance::All).expect("encodes")
-    }
-}
+mod tests;

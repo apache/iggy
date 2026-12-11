@@ -220,6 +220,27 @@ pub enum IggyError {
     /// counts per partition, so `Balanced` and a messages key cannot pick one.
     #[error("A producer batch must name its partition")]
     ProducerPartitionRequired = 95,
+    /// The object store refused a read of tiered data for a reason that a
+    /// retry does not change: rejected credentials, an archived or missing
+    /// object, a malformed response, or a bucket that another cluster owns.
+    /// Clients must not send the request again.
+    #[error("Tiered data cannot be read from the object store; a retry does not help")]
+    TieredReadFailed = 96,
+    /// The reply frame of `GetClients` or of a metadata read is larger than
+    /// the reply cap of a client, so the server sent this error in its place.
+    /// The metadata reads are those of streams, topics, partitions, consumer
+    /// groups, users, options, stats and cluster metadata. The connection
+    /// stays open. A paged read returns the same data in smaller replies.
+    #[error("The reply is larger than the reply size limit")]
+    ReplyTooLarge = 97,
+    /// Sign in with epoch-aware routing to access a partition whose voters changed.
+    #[error("The partition moved to another voter set, so this client must route by epoch")]
+    EpochRoutesRequired = 98,
+    /// The reply needs fields that the binary protocol of this connection
+    /// cannot carry, such as a cluster operation other than an admission read
+    /// with protocol 0.12.3. A client on a newer protocol reads it.
+    #[error("The reply needs a newer binary protocol than this connection negotiated")]
+    ReplyNeedsNewerProtocol = 99,
     #[error("Client with ID: {0} was not found.")]
     ClientNotFound(u32) = 100,
     #[error("Invalid client ID")]
@@ -290,6 +311,8 @@ pub enum IggyError {
     InvalidTopicSize(MaxTopicSize, IggyByteSize) = 1019,
     #[error("Too many streams")]
     TooManyStreams = 1020,
+    #[error("The stream is a shadow of another cluster's stream and takes no writes")]
+    ShadowStreamReadOnly = 1021,
     #[error("Cannot create topics directory for stream with ID: {0}, Path: {1}")]
     CannotCreateTopicsDirectory(Identifier, String) = 2000,
     #[error("Failed to create directory for topic with ID: {0} for stream with ID: {1}, Path: {2}")]
@@ -435,14 +458,21 @@ pub enum IggyError {
     InvalidHeaderValue = 4019,
     #[error("Cannot read message length")]
     CannotReadMessageLength = 4020,
-    #[error("Cannot save messages to segment")]
+    /// The poll decoders raise it for a message record that does not decode:
+    /// a batch or message header is malformed, or the parts of a record run
+    /// past the bytes that hold it.
+    #[error("Cannot read message payload")]
     CannotReadMessagePayload = 4021,
     #[error("Too big message payload")]
     TooBigMessagePayload = 4022,
     #[error("Too many messages")]
     TooManyMessages = 4023,
+    /// Obsolete: nothing raises it, because an empty payload is valid.
     #[error("Empty message payload")]
     EmptyMessagePayload = 4024,
+    /// Obsolete: nothing raises it. An empty payload is valid, and the poll
+    /// decoders raise [`Self::CannotReadMessagePayload`] for a record that
+    /// does not decode.
     #[error("Invalid message payload length")]
     InvalidMessagePayloadLength = 4025,
     #[error("Cannot read message checksum")]
@@ -673,6 +703,71 @@ pub enum IggyError {
     /// replacement. Only explicit abandonment frees progress.
     #[error("Read {0} has unknown progress, explicit abandonment is required")]
     FetchProgressUncertain(u64) = 14010,
+
+    #[error("Cluster membership changed since the revision the request expected")]
+    ClusterRevisionChanged = 15000,
+    #[error("Cluster request identity was used with other parameters")]
+    ClusterRequestMismatch = 15001,
+    #[error("Another cluster operation is in progress")]
+    ClusterOperationActive = 15002,
+    #[error("Cluster operation not found")]
+    ClusterOperationNotFound = 15003,
+    #[error(
+        "Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+    )]
+    ClusterNodeConflict = 15004,
+    #[error("Cluster operation history is full")]
+    ClusterHistoryFull = 15005,
+    #[error("Joining a cluster requires replica authentication")]
+    ClusterJoinRequiresAuth = 15006,
+    #[error("Cluster admission refused")]
+    ClusterAdmissionRefused = 15007,
+    #[error("Cluster admission expiry is outside the allowed TTL window")]
+    ClusterInvalidAdmissionExpiry = 15008,
+    #[error("Partition move target is the partition's current voter set")]
+    ClusterMoveTargetUnchanged = 15009,
+    #[error("Partition move primary is not one of its target nodes")]
+    ClusterMovePrimaryNotInTarget = 15010,
+    #[error("Cluster node has no known storage incarnation")]
+    ClusterNodeStorageUnknown = 15011,
+    #[error("Partition configuration epoch cannot advance")]
+    ClusterConfigurationEpochExhausted = 15012,
+    #[error("Static cluster node slot is bound to another disk")]
+    ClusterStaticDiskConflict = 15013,
+    #[error("Cluster transition report contradicts its operation")]
+    ClusterTransitionMismatch = 15014,
+    #[error("Cluster transition report precedes the step it follows")]
+    ClusterTransitionOutOfOrder = 15015,
+    #[error("Cluster placement step was planned against an older operation revision")]
+    ClusterPlacementStale = 15030,
+    #[error("Cluster node is not a member of the cluster")]
+    ClusterNodeUnknown = 15031,
+    #[error("Cluster placement step breaks a placement rule")]
+    ClusterPlacementRefused = 15032,
+    #[error("Cluster spare node already stores partition copies")]
+    ClusterSpareInUse = 15033,
+    #[error("Cluster operation already finished")]
+    ClusterOperationFinished = 15034,
+    #[error("Cluster node is not a voter of the metadata group")]
+    ClusterNotMetadataVoter = 15040,
+    #[error("Cluster node is not a bound learner of the metadata group")]
+    ClusterNotBoundLearner = 15041,
+    #[error("Metadata group cannot lose its last voter")]
+    ClusterMetadataGroupTooSmall = 15042,
+    #[error("Metadata group primary is not one of its target voters")]
+    ClusterMetadataPrimaryNotInTarget = 15043,
+    #[error("Partition move target is not yet a voter of the metadata group")]
+    ClusterMoveTargetNotMetadataVoter = 15044,
+    #[error("Cluster node still stores partition copies")]
+    ClusterNodeHoldsCopies = 15045,
+    #[error(
+        "Cluster node has no replica certificate pin, which this cluster requires of every voter"
+    )]
+    ClusterVoterCertificateUnpinned = 15046,
+    #[error("Cluster node claims the store root until the claim moves to a successor")]
+    ClusterStoreClaimHeld = 15051,
+    #[error("Cluster node has store objects that it has not settled or handed to a successor")]
+    ClusterStoreObjectsHeld = 15052,
 }
 
 impl IggyError {

@@ -30,7 +30,7 @@ use crate::{
         },
         producing_consumer::BenchmarkProducingConsumer,
     },
-    utils::finish_condition::BenchmarkFinishCondition,
+    utils::{finish_condition::BenchmarkFinishCondition, warmup::BenchmarkWarmup},
 };
 use bench_report::{
     benchmark_kind::BenchmarkKind, individual_metrics::BenchmarkIndividualMetrics,
@@ -43,36 +43,61 @@ pub enum TypedBenchmarkProducingConsumer {
     High(Box<BenchmarkProducingConsumer<HighLevelProducerClient, HighLevelConsumerClient>>),
     Low(Box<BenchmarkProducingConsumer<LowLevelProducerClient, LowLevelConsumerClient>>),
 }
+
+/// The arguments of [`TypedBenchmarkProducingConsumer::new`].
+pub struct ProducingConsumerParams {
+    pub use_high_level_api: bool,
+    pub client_factory: Arc<dyn ClientFactory>,
+    pub benchmark_kind: BenchmarkKind,
+    pub actor_id: u32,
+    pub consumer_group_id: Option<u32>,
+    pub stream_id: String,
+    pub partitions_count: u32,
+    pub messages_per_batch: BenchmarkNumericParameter,
+    pub message_size: BenchmarkNumericParameter,
+    pub send_finish_condition: Arc<BenchmarkFinishCondition>,
+    pub poll_finish_condition: Arc<BenchmarkFinishCondition>,
+    pub warmup: BenchmarkWarmup,
+    pub sampling_time: IggyDuration,
+    pub moving_average_window: u32,
+    pub limit_bytes_per_second: Option<IggyByteSize>,
+    pub polling_kind: PollingKind,
+    pub poll_options: PollOptions,
+    pub origin_timestamp_latency_calculation: bool,
+    pub pretty: bool,
+}
+
 impl TypedBenchmarkProducingConsumer {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        use_high_level_api: bool,
-        client_factory: Arc<dyn ClientFactory>,
-        benchmark_kind: BenchmarkKind,
-        actor_id: u32,
-        consumer_group_id: Option<u32>,
-        stream_id: String,
-        partitions_count: u32,
-        messages_per_batch: BenchmarkNumericParameter,
-        message_size: BenchmarkNumericParameter,
-        send_finish_condition: Arc<BenchmarkFinishCondition>,
-        poll_finish_condition: Arc<BenchmarkFinishCondition>,
-        warmup_time: IggyDuration,
-        sampling_time: IggyDuration,
-        moving_average_window: u32,
-        limit_bytes_per_second: Option<IggyByteSize>,
-        polling_kind: PollingKind,
-        poll_options: PollOptions,
-        origin_timestamp_latency_calculation: bool,
-        pretty: bool,
-    ) -> Self {
+    pub fn new(params: ProducingConsumerParams) -> Self {
+        let ProducingConsumerParams {
+            use_high_level_api,
+            client_factory,
+            benchmark_kind,
+            actor_id,
+            consumer_group_id,
+            stream_id,
+            partitions_count,
+            messages_per_batch,
+            message_size,
+            send_finish_condition,
+            poll_finish_condition,
+            warmup,
+            sampling_time,
+            moving_average_window,
+            limit_bytes_per_second,
+            polling_kind,
+            poll_options,
+            origin_timestamp_latency_calculation,
+            pretty,
+        } = params;
+
         let producer_config = BenchmarkProducerConfig {
             producer_id: actor_id,
             stream_id: stream_id.clone(),
             partitions: partitions_count,
             messages_per_batch,
             message_size,
-            warmup_time,
+            warmup,
             pretty,
         };
 
@@ -81,7 +106,7 @@ impl TypedBenchmarkProducingConsumer {
             consumer_group_id,
             stream_id,
             messages_per_batch,
-            warmup_time,
+            warmup,
             polling_kind,
             poll_options,
             origin_timestamp_latency_calculation,
@@ -92,7 +117,7 @@ impl TypedBenchmarkProducingConsumer {
             let producer =
                 HighLevelProducerClient::new(client_factory.clone(), producer_config.clone());
             let consumer = HighLevelConsumerClient::new(client_factory, consumer_config.clone());
-            Self::High(Box::new(BenchmarkProducingConsumer::new(
+            Self::High(Box::new(BenchmarkProducingConsumer {
                 producer,
                 consumer,
                 benchmark_kind,
@@ -103,12 +128,12 @@ impl TypedBenchmarkProducingConsumer {
                 limit_bytes_per_second,
                 producer_config,
                 consumer_config,
-            )))
+            }))
         } else {
             let producer =
                 LowLevelProducerClient::new(client_factory.clone(), producer_config.clone());
             let consumer = LowLevelConsumerClient::new(client_factory, consumer_config.clone());
-            Self::Low(Box::new(BenchmarkProducingConsumer::new(
+            Self::Low(Box::new(BenchmarkProducingConsumer {
                 producer,
                 consumer,
                 benchmark_kind,
@@ -119,7 +144,7 @@ impl TypedBenchmarkProducingConsumer {
                 limit_bytes_per_second,
                 producer_config,
                 consumer_config,
-            )))
+            }))
         }
     }
 

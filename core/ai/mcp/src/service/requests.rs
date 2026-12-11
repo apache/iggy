@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::struct_field_names,
+    reason = "the field names are the argument names of the MCP tools"
+)]
+
 use std::collections::{BTreeMap, HashMap};
 
 use iggy::prelude;
@@ -27,6 +32,45 @@ pub struct RetainedOperation {
         description = "operation_id from an uncertain or blocked tool error, as a decimal string"
     )]
     pub operation_id: String,
+}
+
+/// The page parameters of the list tools.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct PageParams {
+    #[schemars(
+        description = "page parameter: most items of the page (optional, 1 to 1000, defaults to 100). \
+                       With limit or cursor, a list tool returns one page"
+    )]
+    pub limit: Option<u32>,
+
+    #[schemars(
+        description = "page parameter: the next value of a page, to read the page after it (optional). \
+                       Give the same other parameters as for that page. The last page has no next"
+    )]
+    pub cursor: Option<String>,
+
+    #[schemars(
+        description = "page parameter: order of the items (optional, one of 'id', 'created'; defaults to 'id'). \
+                       Partitions and consumer groups come in id order for both, because their ids follow creation"
+    )]
+    pub order: Option<String>,
+
+    #[schemars(description = "page parameter: descending order (optional, defaults to false)")]
+    pub descending: Option<bool>,
+}
+
+/// The page parameters of the lists of named entities. A list tool that gets
+/// neither `limit` nor `cursor` returns the whole list, in the order and with
+/// the name filter of the other parameters.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct NamedPageParams {
+    #[serde(flatten)]
+    pub page: PageParams,
+
+    #[schemars(
+        description = "page parameter: only the items whose name holds this text (optional, case-sensitive)"
+    )]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -66,6 +110,9 @@ pub struct DeleteStream {
 pub struct GetTopics {
     #[schemars(description = "stream identifier (name or number)")]
     pub stream_id: String,
+
+    #[serde(flatten)]
+    pub page: NamedPageParams,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -85,7 +132,9 @@ pub struct CreateTopic {
     #[schemars(description = "name (required, must be unique)")]
     pub name: String,
 
-    #[schemars(description = "partitions count (required, must be greater than 0)")]
+    #[schemars(
+        description = "partitions count (required, zero creates a topic with no partitions. Add partitions before sending messages)"
+    )]
     pub partitions_count: u32,
 
     #[schemars(description = "compression algorithm (optional, can be one of 'none', 'gzip')")]
@@ -145,6 +194,18 @@ pub struct DeleteTopic {
 
     #[schemars(description = "topic identifier (name or number)")]
     pub topic_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetPartitions {
+    #[schemars(description = "stream identifier (name or number)")]
+    pub stream_id: String,
+
+    #[schemars(description = "topic identifier (name or number)")]
+    pub topic_id: String,
+
+    #[serde(flatten)]
+    pub page: PageParams,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -257,7 +318,9 @@ pub struct Message {
     #[schemars(description = "message identifier (optional, number)")]
     pub id: Option<u128>,
 
-    #[schemars(description = "message payload as a UTF-8 string")]
+    #[schemars(
+        description = "message payload as a UTF-8 string, which poll_messages returns base64 encoded"
+    )]
     pub payload: String,
 }
 
@@ -295,6 +358,9 @@ pub struct GetConsumerGroups {
 
     #[schemars(description = "topic identifier (name or number)")]
     pub topic_id: String,
+
+    #[serde(flatten)]
+    pub page: NamedPageParams,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -389,10 +455,10 @@ pub struct CreateUser {
     #[schemars(description = "password")]
     pub password: String,
 
-    #[schemars(description = "active (optional)")]
+    #[schemars(description = "whether the user can sign in (optional, defaults to true)")]
     pub active: Option<bool>,
 
-    #[schemars(description = "permissions (optional)")]
+    #[schemars(description = "permissions (optional, a flag left out is false)")]
     pub permissions: Option<Permissions>,
 }
 
@@ -426,7 +492,9 @@ pub struct UpdatePermissions {
     #[schemars(description = "user identifier (name or number)")]
     pub user_id: String,
 
-    #[schemars(description = "permissions (optional)")]
+    #[schemars(
+        description = "the complete new permissions, which replace the current ones. A flag left out is false, and leaving permissions out removes all of them (optional)"
+    )]
     pub permissions: Option<Permissions>,
 }
 
@@ -459,55 +527,55 @@ pub struct Permissions {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GlobalPermissions {
-    #[schemars(description = "manage servers (optional)")]
+    #[schemars(description = "manage servers (optional, defaults to false)")]
     pub manage_servers: Option<bool>,
 
-    #[schemars(description = "read servers (optional)")]
+    #[schemars(description = "read servers (optional, defaults to false)")]
     pub read_servers: Option<bool>,
 
-    #[schemars(description = "manage users (optional)")]
+    #[schemars(description = "manage users (optional, defaults to false)")]
     pub manage_users: Option<bool>,
 
-    #[schemars(description = "read users (optional)")]
+    #[schemars(description = "read users (optional, defaults to false)")]
     pub read_users: Option<bool>,
 
-    #[schemars(description = "manage streams (optional)")]
+    #[schemars(description = "manage streams (optional, defaults to false)")]
     pub manage_streams: Option<bool>,
 
-    #[schemars(description = "read streams (optional)")]
+    #[schemars(description = "read streams (optional, defaults to false)")]
     pub read_streams: Option<bool>,
 
-    #[schemars(description = "manage topics (optional)")]
+    #[schemars(description = "manage topics (optional, defaults to false)")]
     pub manage_topics: Option<bool>,
 
-    #[schemars(description = "read topics (optional)")]
+    #[schemars(description = "read topics (optional, defaults to false)")]
     pub read_topics: Option<bool>,
 
-    #[schemars(description = "poll messages (optional)")]
+    #[schemars(description = "poll messages (optional, defaults to false)")]
     pub poll_messages: Option<bool>,
 
-    #[schemars(description = "send messages (optional)")]
+    #[schemars(description = "send messages (optional, defaults to false)")]
     pub send_messages: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StreamPermissions {
-    #[schemars(description = "manage stream (optional)")]
+    #[schemars(description = "manage stream (optional, defaults to false)")]
     pub manage_stream: Option<bool>,
 
-    #[schemars(description = "read stream (optional)")]
+    #[schemars(description = "read stream (optional, defaults to false)")]
     pub read_stream: Option<bool>,
 
-    #[schemars(description = "manage topics (optional)")]
+    #[schemars(description = "manage topics (optional, defaults to false)")]
     pub manage_topics: Option<bool>,
 
-    #[schemars(description = "read topics (optional)")]
+    #[schemars(description = "read topics (optional, defaults to false)")]
     pub read_topics: Option<bool>,
 
-    #[schemars(description = "poll messages (optional)")]
+    #[schemars(description = "poll messages (optional, defaults to false)")]
     pub poll_messages: Option<bool>,
 
-    #[schemars(description = "send messages (optional)")]
+    #[schemars(description = "send messages (optional, defaults to false)")]
     pub send_messages: Option<bool>,
 
     #[schemars(description = "topics permissions (optional)")]
@@ -516,26 +584,23 @@ pub struct StreamPermissions {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TopicPermissions {
-    #[schemars(description = "manage topic (optional)")]
+    #[schemars(description = "manage topic (optional, defaults to false)")]
     pub manage_topic: Option<bool>,
 
-    #[schemars(description = "read topic (optional)")]
+    #[schemars(description = "read topic (optional, defaults to false)")]
     pub read_topic: Option<bool>,
 
-    #[schemars(description = "poll messages (optional)")]
+    #[schemars(description = "poll messages (optional, defaults to false)")]
     pub poll_messages: Option<bool>,
 
-    #[schemars(description = "send messages (optional)")]
+    #[schemars(description = "send messages (optional, defaults to false)")]
     pub send_messages: Option<bool>,
 }
 
 impl From<Permissions> for prelude::Permissions {
     fn from(permissions: Permissions) -> Self {
-        prelude::Permissions {
-            global: permissions
-                .global
-                .map(|global| global.into())
-                .unwrap_or_default(),
+        Self {
+            global: permissions.global.map_or_default(std::convert::Into::into),
             streams: permissions.streams.map(|streams| {
                 streams
                     .into_iter()
@@ -548,7 +613,7 @@ impl From<Permissions> for prelude::Permissions {
 
 impl From<GlobalPermissions> for prelude::GlobalPermissions {
     fn from(permissions: GlobalPermissions) -> Self {
-        prelude::GlobalPermissions {
+        Self {
             manage_servers: permissions.manage_servers.unwrap_or_default(),
             read_servers: permissions.read_servers.unwrap_or_default(),
             manage_users: permissions.manage_users.unwrap_or_default(),
@@ -565,7 +630,7 @@ impl From<GlobalPermissions> for prelude::GlobalPermissions {
 
 impl From<StreamPermissions> for prelude::StreamPermissions {
     fn from(permissions: StreamPermissions) -> Self {
-        prelude::StreamPermissions {
+        Self {
             manage_stream: permissions.manage_stream.unwrap_or_default(),
             read_stream: permissions.read_stream.unwrap_or_default(),
             manage_topics: permissions.manage_topics.unwrap_or_default(),
@@ -584,7 +649,7 @@ impl From<StreamPermissions> for prelude::StreamPermissions {
 
 impl From<TopicPermissions> for prelude::TopicPermissions {
     fn from(permissions: TopicPermissions) -> Self {
-        prelude::TopicPermissions {
+        Self {
             manage_topic: permissions.manage_topic.unwrap_or_default(),
             read_topic: permissions.read_topic.unwrap_or_default(),
             poll_messages: permissions.poll_messages.unwrap_or_default(),
@@ -596,7 +661,9 @@ impl From<TopicPermissions> for prelude::TopicPermissions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::handler::server::common::schema_for_type;
     use rmcp::schemars::schema_for;
+    use std::collections::BTreeSet;
 
     #[test]
     fn given_stream_tool_schema_when_describing_should_exclude_encryption_key() {
@@ -627,6 +694,66 @@ mod tests {
             serde_json::from_str(r#"{"stream_id":"orders","name":"orders-v2"}"#)
                 .expect("a rename still parses");
         assert_eq!(rename.name.as_deref(), Some("orders-v2"));
+    }
+
+    #[test]
+    fn given_list_tool_schemas_when_describing_should_hold_optional_page_parameters_at_the_top() {
+        const PAGE: [&str; 4] = ["limit", "cursor", "order", "descending"];
+        for (tool, schema, ids, named) in [
+            (
+                "get_streams",
+                schema_for_type::<NamedPageParams>(),
+                &[][..],
+                true,
+            ),
+            (
+                "get_topics",
+                schema_for_type::<GetTopics>(),
+                &["stream_id"][..],
+                true,
+            ),
+            (
+                "get_consumer_groups",
+                schema_for_type::<GetConsumerGroups>(),
+                &["stream_id", "topic_id"][..],
+                true,
+            ),
+            (
+                "get_partitions",
+                schema_for_type::<GetPartitions>(),
+                &["stream_id", "topic_id"][..],
+                false,
+            ),
+        ] {
+            let properties: BTreeSet<&str> = schema
+                .get("properties")
+                .and_then(|properties| properties.as_object())
+                .expect("object schema")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mut expected: BTreeSet<&str> = ids.iter().chain(&PAGE).copied().collect();
+            if named {
+                let _: bool = expected.insert("name");
+            }
+            assert_eq!(properties, expected, "{tool}");
+
+            let required: BTreeSet<&str> = schema
+                .get("required")
+                .and_then(|required| required.as_array())
+                .map_or_default(|required| required.iter().filter_map(|id| id.as_str()).collect());
+            assert_eq!(required, ids.iter().copied().collect(), "{tool}");
+
+            let description = schema
+                .get("description")
+                .and_then(|description| description.as_str())
+                .unwrap_or_default();
+            assert_eq!(
+                description.contains("whole list"),
+                named,
+                "{tool}: only a list of named entities is whole without page parameters"
+            );
+        }
     }
 
     #[test]

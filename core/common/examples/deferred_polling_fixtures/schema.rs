@@ -379,6 +379,8 @@ fn commit_outcomes() -> CommitOutcomes {
         IggyError::InvalidOffset(0),
         IggyError::ConsumerGroupPartitionNotOwned(0, 0),
         IggyError::ShardCommunicationError,
+        IggyError::TieredReadFailed,
+        IggyError::CannotReadMessage,
     ];
     let vectors = |scope: CommitErrorScope| {
         errors

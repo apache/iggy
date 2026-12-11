@@ -51,10 +51,14 @@ internal static class VsrError
     internal const int LIFECYCLE_BUSY = 88;
     internal const int NOT_PRIMARY = 89;
     internal const int DEFERRED_POLL_CAPACITY_EXCEEDED = 90;
+    internal const int TIERED_READ_FAILED = 96;
+    internal const int REPLY_TOO_LARGE = 97;
+    internal const int EPOCH_ROUTES_REQUIRED = 98;
     internal const int EMPTY_RESPONSE = 304;
     internal const int STREAM_ID_NOT_FOUND = 1009;
     internal const int STREAM_NAME_NOT_FOUND = 1010;
     internal const int INVALID_STREAM_NAME = 1013;
+    internal const int SHADOW_STREAM_READ_ONLY = 1021;
     internal const int TOPIC_ID_NOT_FOUND = 2010;
     internal const int TOPIC_NAME_NOT_FOUND = 2011;
     internal const int INVALID_TOPIC_NAME = 2014;
@@ -64,6 +68,7 @@ internal static class VsrError
     internal const int CONSUMER_GROUP_PARTITION_NOT_OWNED = 5009;
     internal const int TOO_MANY_CONSUMER_GROUPS = 5010;
     internal const int INVALID_MESSAGES_COUNT = 4009;
+    internal const int CANNOT_READ_MESSAGE = 4011;
     internal const int UNSUPPORTED_OPTION_KEY = 4041;
     internal const int INVALID_OFFSET = 4100;
     internal const int OPTION_NOT_UPDATABLE = 4103;
@@ -90,12 +95,12 @@ internal static class VsrError
     /// </summary>
     internal static IggyInvalidStatusCodeException FromServer(int code, string message)
     {
-        return new IggyInvalidStatusCodeException(code, message, true);
+        return new IggyInvalidStatusCodeException(code, code == EPOCH_ROUTES_REQUIRED ? "The partition moved to another voter set and requires epoch-aware routing." : message, true);
     }
 
     /// <summary>A verdict the server reported in the result section of a reply.</summary>
     internal static IggyInvalidStatusCodeException FromResultSection(int code, string message)
     {
-        return new IggyInvalidStatusCodeException(code, message, true) { FromResultSection = true };
+        return new IggyInvalidStatusCodeException(code, code == EPOCH_ROUTES_REQUIRED ? "The partition moved to another voter set and requires epoch-aware routing." : message, true) { FromResultSection = true };
     }
 }

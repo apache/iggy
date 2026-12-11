@@ -41,25 +41,25 @@ runs:
 
     - name: Restore dependencies
       run: |
-        dotnet restore foreign/csharp/Iggy_SDK.sln
-        dotnet restore examples/csharp/Iggy_SDK.Examples.sln
+        dotnet restore foreign/csharp/Iggy_SDK.slnx
+        dotnet restore examples/csharp/Iggy_SDK.Examples.slnx
       shell: bash
 
     - name: Build
       run: |
-        dotnet build foreign/csharp/Iggy_SDK.sln --no-restore
-        dotnet build examples/csharp/Iggy_SDK.Examples.sln --no-restore
+        dotnet build foreign/csharp/Iggy_SDK.slnx --no-restore
+        dotnet build examples/csharp/Iggy_SDK.Examples.slnx --no-restore
       shell: bash
 
     - name: Lint (Code Analysis)
       if: inputs.task == 'lint'
       run: |
         # Run code analysis
-        dotnet build foreign/csharp/Iggy_SDK.sln --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
-        dotnet build examples/csharp/Iggy_SDK.Examples.sln --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
+        dotnet build foreign/csharp/Iggy_SDK.slnx --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
+        dotnet build examples/csharp/Iggy_SDK.Examples.slnx --no-restore /p:EnforceCodeStyleInBuild=true /p:TreatWarningsAsErrors=false
 
-        dotnet format examples/csharp/Iggy_SDK.Examples.sln --verify-no-changes --verbosity diagnostic
-        dotnet format foreign/csharp/Iggy_SDK.sln --verify-no-changes --verbosity diagnostic
+        dotnet format examples/csharp/Iggy_SDK.Examples.slnx --verify-no-changes --verbosity diagnostic
+        dotnet format foreign/csharp/Iggy_SDK.slnx --verify-no-changes --verbosity diagnostic
 
       shell: bash
 
@@ -89,6 +89,7 @@ runs:
           -t iggy-server:test \
           --build-arg PREBUILT_IGGY_SERVER=target/debug/iggy-server \
           --build-arg PREBUILT_IGGY_CLI=target/debug/iggy \
+          --build-arg LICENSE_STAGE=license-skip \
           .
         echo "docker_image=iggy-server:test" >> "$GITHUB_OUTPUT"
 
@@ -133,7 +134,7 @@ runs:
       working-directory: foreign/csharp
       run: |
         # Build in Release mode
-        dotnet build Iggy_SDK.sln -c Release --no-restore
+        dotnet build Iggy_SDK.slnx -c Release --no-restore
 
         # List build output
         echo "Build output:"

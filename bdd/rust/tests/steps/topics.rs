@@ -46,7 +46,7 @@ pub async fn when_create_topic(
 }
 
 #[then("the topic should be created successfully")]
-pub async fn then_topic_created_successfully(world: &mut GlobalContext) {
+pub fn then_topic_created_successfully(world: &mut GlobalContext) {
     assert!(
         world.last_topic_id.is_some(),
         "Topic should have been created"
@@ -54,7 +54,7 @@ pub async fn then_topic_created_successfully(world: &mut GlobalContext) {
 }
 
 #[then(regex = r"^the topic should have name (.+)$")]
-pub async fn then_topic_has_name(world: &mut GlobalContext, expected_name: String) {
+pub fn then_topic_has_name(world: &mut GlobalContext, expected_name: String) {
     let topic_name = world.last_topic_name.as_ref().expect("Topic should exist");
     assert_eq!(
         topic_name, &expected_name,
@@ -63,7 +63,7 @@ pub async fn then_topic_has_name(world: &mut GlobalContext, expected_name: Strin
 }
 
 #[then(regex = r"^the topic should have (\d+) partitions$")]
-pub async fn then_topic_has_partitions(world: &mut GlobalContext, expected_partitions: u32) {
+pub fn then_topic_has_partitions(world: &mut GlobalContext, expected_partitions: u32) {
     let topic_partitions = world.last_topic_partitions.expect("Topic should exist");
     assert_eq!(
         topic_partitions, expected_partitions,

@@ -38,7 +38,8 @@
 //! component (each must be < 1024):
 //!
 //! ```text
-//! bits 31..30  reserved (zero)
+//! bit  31      reserved (zero)
+//! bit  30      ROUTES_BY_EPOCH, client to server only
 //! bits 29..20  major
 //! bits 19..10  minor
 //! bits  9..0   patch
@@ -47,6 +48,14 @@
 //!
 //! Integer order equals semver order. Every component participates in the
 //! compatibility check; a patch increment does not imply wire compatibility.
+//!
+//! A client sets bit 30 in the version it sends at login and at `BindSession`
+//! when it reads partition routes with their configuration epoch through
+//! `GetPartitionEpochRoute` (110). The gate ignores the bit, and the server
+//! records it for the connection. A partition whose voter set moved, or is
+//! moving, answers `EpochRoutesRequired` (98) to every partition request of a
+//! connection without it and to every `GetPartitionRoute` (105). A partition
+//! that never moved serves every client as before. A server never sets the bit.
 //!
 //! ## `ClientVersionInfo` body prefix
 //!
@@ -96,6 +105,10 @@ use bytes::{BufMut, BytesMut};
 
 /// Bits per packed semver component (each must be < 1024).
 const COMPONENT_BITS: u32 = 10;
+
+/// Set by a client in the packed version it sends when it reads partition
+/// routes with their configuration epoch. See the module docs.
+pub const ROUTES_BY_EPOCH: u32 = 1 << 30;
 const COMPONENT_MAX: u32 = (1 << COMPONENT_BITS) - 1;
 const PATCH_MASK: u32 = COMPONENT_MAX;
 
@@ -110,19 +123,75 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Version 0.12.1 replaces `WaitForMessages` (107) with `FetchMessages` (109).
 /// Version 0.12.2 gives each `GetTopic` partition its `members` and
 /// `in_sync_members` node lists, so a partition record is no longer 64 bytes.
+/// Version 0.12.3 adds a required page block to `GetStreams`, `GetTopics`,
+/// `GetConsumerGroups` and `GetUsers`, answers each of them with one page, and
+/// adds `GetPartitions` (404).
+/// Version 0.12.4 adds epoch-aware routes and placement operation status.
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 2);
+pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 
 /// Revision of what replicas send each other, which clients never see.
 ///
-/// Peers refuse each other at the replica handshake unless it matches, so bump
-/// it whenever a build stops decoding what another build sends. Revision 1 adds
-/// partition member lists, partition status bodies on metadata probes and
+/// Bump this revision when replicas can no longer read each other's frames or state transfer artifacts, including metadata snapshots, client tables, state manifests and partition transfers. The same rule applies to incompatible changes to the HTTP relay between nodes or configuration defaults required for interoperability. If a shared setting supports both releases, pin it on every node before upgrading the first binary and switch to the new default only after the last node rejoins. For a metadata journal capacity increase, raise the backups first and the metadata primary last.
+///
+/// Revision 1 adds partition member lists, partition status bodies on metadata probes and
 /// replies, retirement debt on session finalization and the paid-through mark
-/// on session retirement.
-pub const REPLICA_WIRE_REVISION: u32 = 1;
+/// on session retirement. Revision 2 batches `Commit` and `CommitReply`
+/// frames, one entry per group. Revision 3 retires ended sessions in batches:
+/// retirement reports and session finalization carry a walk watermark instead
+/// of one session and a namespace revision. Revision 4 binds sessions to the
+/// credential that opened them: `Register` carries an access revision and a
+/// token id, a password change carries the revision it verified, and the client
+/// table transfer carries each session's token. Revision 5 lets a `ReplicaHello`
+/// carry, as its body, the identities of the releases its sender lists as
+/// compatible. An earlier build ignores that body, so it must never match a
+/// listed identity. Revision 6 adds a `ShadowTopic` kind that sets the read
+/// cache options of a shadow topic, lets an update of a geo topic set
+/// `read_cache_size` and `read_ahead`, refuses at commit a topic update that
+/// leaves that pair invalid, stores persisted durability for the consumer
+/// offsets of geo and shadow topics, and sends in a partition state transfer
+/// every segment of the stored front as its chain record alone, even while
+/// its `.log` is still on the sender's disk. An earlier build cannot decode
+/// the new kind, and it reaches other verdicts and stores other options for
+/// the same metadata operations. Revision 7 adds the replicated
+/// `RollSegment` operation, which an earlier build cannot decode or dispatch.
+/// Revision 8 adds the metadata operations
+/// `ManageClusterResolved` (77) and `BindClusterNode` (78) and writes the
+/// cluster admission records into the metadata snapshot, format 22. Join links use preamble
+/// version 2. Admitted nodes use `DirectoryBinding` and handshake status 10 (`JoinRequiresAuth`). It adds
+/// the storage recovery probe and reply, `PrepareProgress` kinds 2 and 3, and
+/// sets bit 1 of the `DoViewChange` flags, `FLAG_LOG_SCANNED`, on every vote
+/// built from a journal. Every `DoViewChange` and recovery frame carries its
+/// sender's per-boot incarnation at bytes 160 and 192, and a recovery reply
+/// flags a copy this disk never built, a copy possibly lost on an earlier disk,
+/// and a sender that cannot serve its history yet. A receiver counts a
+/// `DoViewChange` only from the incarnation it registered for the sender.
+/// Its bits 2 and 3 distinguish the two kinds of missing copies. A
+/// `CommitReply` entry flags at byte 29 a sender in storage recovery and one
+/// that voted in a higher view and so acknowledges nothing in its own. Bit 2 marks a
+/// departing voter that still answers heartbeats but cannot accept handoff. An
+/// earlier build cannot decode these operations, read the snapshot or accept
+/// the recovery kinds, and it rejects such a vote. Revision 9 adds the
+/// `ShadowTopic` kind that adds partitions to a shadow topic, lets a geo
+/// topic take new partitions under its policy `grow_only`, and gives the
+/// partitions added to a geo or shadow topic the topic's created revision.
+/// An earlier build cannot decode the new kind, refuses the growth of a geo
+/// topic and stamps those partitions with another revision. Revision 10 raises
+/// the metadata snapshot to format 23, whose streams section can list segment
+/// files, and a state transfer ships each listed file as an artifact of kind 5.
+/// An earlier build reads no such snapshot and no such artifact. Revision 10
+/// still reads a snapshot of format 21 or 22.
+/// Revision 12 binds each replica header to a configuration epoch at bytes 120 to 128.
+/// `Commit` and `CommitReply` entries carry their own epoch and occupy 48 and 40 bytes.
+/// The prepare identity excludes the epoch so transferred history keeps its checksums.
+/// Snapshot format 24 records disk bindings, group membership and transitions. Operation 79
+/// reports progress. Partition status entries occupy 68 bytes with the epoch at bytes 16 to 24.
+/// HTTP relay requests and redirections also identify the configuration epoch.
+/// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
+/// Revision 11 is reserved for another wire change, so this one follows 10.
+pub const REPLICA_WIRE_REVISION: u32 = 12;
 
 /// Oldest protocol version this build accepts at login.
 ///
@@ -134,8 +203,10 @@ pub const REPLICA_WIRE_REVISION: u32 = 1;
 /// released protocols has been verified. Decide the range per stable release.
 ///
 /// Version 0.12.0 clients can send the retired `WaitForMessages` (107) command,
-/// and 0.12.1 clients read every `GetTopic` partition as a 64-byte record.
-pub const IGGY_PROTOCOL_VERSION_MIN: u32 = pack_protocol_version(0, 12, 2);
+/// 0.12.1 clients read every `GetTopic` partition as a 64-byte record, and
+/// 0.12.2 clients send the list commands without a page block and read each
+/// list whole.
+pub const IGGY_PROTOCOL_VERSION_MIN: u32 = pack_protocol_version(0, 12, 3);
 const _: () =
     assert!(IGGY_PROTOCOL_VERSION_MIN > 0 && IGGY_PROTOCOL_VERSION_MIN <= IGGY_PROTOCOL_VERSION);
 
@@ -143,9 +214,18 @@ const _: () =
 ///
 /// Packed component order preserves semver ordering, so plain integer
 /// comparisons enforce both inclusive bounds, including patch versions.
+/// [`ROUTES_BY_EPOCH`] is a capability, not part of the version.
 #[must_use]
 pub const fn is_protocol_compatible(client: u32) -> bool {
-    client >= IGGY_PROTOCOL_VERSION_MIN && client <= IGGY_PROTOCOL_VERSION
+    let version = client & !ROUTES_BY_EPOCH;
+    version >= IGGY_PROTOCOL_VERSION_MIN && version <= IGGY_PROTOCOL_VERSION
+}
+
+/// Whether a client that sent `client` reads partition routes with their
+/// configuration epoch.
+#[must_use]
+pub const fn routes_by_epoch(client: u32) -> bool {
+    client & ROUTES_BY_EPOCH != 0
 }
 
 /// Pack semver components: `major << 20 | minor << 10 | patch`.
@@ -190,6 +270,8 @@ impl std::fmt::Display for ProtocolVersion {
 /// parse and gate on it regardless of how the rest of the body evolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientVersionInfo {
+    /// Wire version that the client implements, packed by [`pack_protocol_version`]. The login
+    /// gate admits it when [`is_protocol_compatible`] holds.
     pub protocol_version: u32,
     /// SDK identifier, e.g. `rust-sdk`, `go-sdk`.
     pub sdk_name: WireName,
@@ -283,8 +365,10 @@ mod tests {
         assert!(!is_protocol_compatible(pack_protocol_version(0, 11, 1)));
         assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 0)));
         assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 1)));
-        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 2)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 3)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 2)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 3)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 5)));
     }
 
     #[test]
@@ -294,8 +378,8 @@ mod tests {
     }
 
     #[test]
-    fn min_requires_the_partition_member_protocol() {
-        assert_eq!(IGGY_PROTOCOL_VERSION_MIN, pack_protocol_version(0, 12, 2));
+    fn min_requires_the_page_block_protocol() {
+        assert_eq!(IGGY_PROTOCOL_VERSION_MIN, pack_protocol_version(0, 12, 3));
     }
 
     #[test]
@@ -308,6 +392,21 @@ mod tests {
         );
         assert!(!is_protocol_compatible(IGGY_PROTOCOL_VERSION_MIN - 1));
         assert!(!is_protocol_compatible(u32::MAX));
+    }
+
+    #[test]
+    fn given_routes_by_epoch_bit_when_gating_should_ignore_it_and_report_the_capability() {
+        let capable = IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH;
+        assert!(is_protocol_compatible(capable));
+        assert!(routes_by_epoch(capable));
+        assert!(!routes_by_epoch(IGGY_PROTOCOL_VERSION));
+        assert!(!is_protocol_compatible(
+            pack_protocol_version(0, 12, 2) | ROUTES_BY_EPOCH
+        ));
+        assert!(
+            !is_protocol_compatible(IGGY_PROTOCOL_VERSION | 1 << 31),
+            "bit 31 stays reserved"
+        );
     }
 
     #[test]

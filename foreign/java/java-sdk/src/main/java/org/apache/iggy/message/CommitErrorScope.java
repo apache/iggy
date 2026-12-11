@@ -35,8 +35,11 @@ public enum CommitErrorScope {
     public boolean provesNothingStored(long status) {
         return switch (IggyErrorCode.fromCode((int) status)) {
             // The server refuses a first message larger than the byte limit before it stores an offset, and a read
-            // that needs a new offset key above the limit returns no messages.
-            case TRANSIENT_NOT_ACCEPTED,
+            // that needs a new offset key above the limit, that the object store refused or that found damaged data
+            // returns no messages.
+            case TIERED_READ_FAILED,
+                    CANNOT_READ_MESSAGE,
+                    TRANSIENT_NOT_ACCEPTED,
                     INVALID_SIZE_BYTES,
                     HISTORY_UNAVAILABLE,
                     NOT_PRIMARY,

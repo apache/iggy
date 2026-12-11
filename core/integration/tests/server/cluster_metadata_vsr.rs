@@ -23,12 +23,11 @@
 //! client must see the selector address in binary metadata, HTTP metadata,
 //! and the 307 leader-redirect `Location` - never the decoy selector on a
 //! foreign network. Every selector here advertises `localhost`: it is the
-//! one hostname the leader-aware SDK client's address comparison rewrites to
-//! `127.0.0.1`, so any other value makes that client redial the advertised
-//! host on every fresh connect - including the harness readiness probe,
-//! which would wedge startup on an unresolvable name. A non-`localhost`
-//! hostname selector therefore cannot run end to end until the SDK-side
-//! comparison is fixed; that flow is pinned at unit level instead
+//! one hostname that resolves on every test machine, and the leader-aware
+//! SDK client resolves and dials the advertised host on every fresh connect,
+//! including the harness readiness probe, which would wedge startup on an
+//! unresolvable name. A non-`localhost` hostname selector therefore cannot
+//! run end to end here; that flow is pinned at unit level instead
 //! (`cluster_meta.rs`, `cluster.rs`).
 
 use std::time::Instant;
@@ -102,11 +101,10 @@ const LOOPBACK_CIDR: &str = "127.0.0.0/8";
 
 /// Selector marker: distinct from the harness roster ip (`127.0.0.1`), so it
 /// appears in metadata or a redirect only when the selector path ran - yet it
-/// still resolves, which matters because the leader-aware SDK client redials
-/// whatever address metadata advertises. Note `localhost` is also the one
-/// hostname that client's `is_same_address` check rewrites to `127.0.0.1`,
-/// so binary-transport tests must use it; the raw-hostname flow is pinned by
-/// the HTTP-only [`HOSTNAME_SELECTOR_ADDRESS`] test instead.
+/// still resolves, which matters because the leader-aware SDK client resolves
+/// and dials whatever address metadata advertises. `localhost` is the one
+/// hostname that resolves on every test machine without DNS setup, so
+/// binary-transport tests must use it.
 const SELECTOR_ADDRESS: &str = "localhost";
 
 /// Decoy selector on a network no test client connects from: its address in

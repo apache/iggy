@@ -20,6 +20,7 @@ use nix::{
     sched::{CpuSet, sched_getaffinity},
     unistd::Pid,
 };
+use std::num::NonZero;
 use std::thread::available_parallelism;
 
 /// CPUs the calling process is currently allowed to run on, ascending.
@@ -29,6 +30,7 @@ use std::thread::available_parallelism;
 /// `0..n` would silently violate: `sched_setaffinity` to a core outside the
 /// allowed set fails with `EINVAL`. Falls back to `0..available_parallelism()`
 /// where the affinity mask is unavailable (non-Linux).
+#[must_use]
 pub fn allowed_cpus() -> Vec<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -42,7 +44,7 @@ pub fn allowed_cpus() -> Vec<usize> {
         }
     }
 
-    let fallback = available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let fallback = available_parallelism().map_or(1, NonZero::get);
     (0..fallback).collect()
 }
 
@@ -53,7 +55,7 @@ mod tests {
     #[test]
     fn allowed_cpus_is_non_empty_and_ascending() {
         let allowed = allowed_cpus();
-        assert!(!allowed.is_empty());
+        assert_ne!(allowed, [] as [usize; 0]);
         assert!(allowed.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

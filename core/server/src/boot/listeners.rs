@@ -159,7 +159,11 @@ pub(in crate::boot) async fn start_tcp_runtime(
     let http = http.map(http::PreparedHttp::bind).transpose()?;
     bound.http = http.as_ref().map(|http| http.bound_addr);
     roster.bound_ports.publish(TransportPorts::from(&bound));
-    write_current_config(config, Some(topology.self_replica_id), &bound).await?;
+    let roster_id = topology
+        .admission
+        .is_none()
+        .then_some(topology.self_replica_id);
+    write_current_config(config, roster_id, &bound).await?;
 
     if let Some(http) = http {
         http::start(
@@ -469,9 +473,8 @@ pub(in crate::boot) fn make_shard_zero_client_accept_fns(
         let Some(permit) = tcp_connections.try_acquire() else {
             return;
         };
-        match tcp_coord.delegate_client(stream, permit) {
-            Ok(client_id) => info!(client_id, "TCP client delegated"),
-            Err(error) => warn!(error = ?error, "delegate_client failed; dropping TCP client"),
+        if let Err(error) = tcp_coord.delegate_client(stream, permit) {
+            warn!(error = ?error, "delegate_client failed; dropping TCP client");
         }
     });
 
@@ -481,16 +484,15 @@ pub(in crate::boot) fn make_shard_zero_client_accept_fns(
         let Some(permit) = ws_connections.try_acquire() else {
             return;
         };
-        match ws_coord.delegate_ws_client(stream, permit) {
-            Ok(client_id) => info!(client_id, "WS client delegated"),
-            Err(error) => warn!(error = ?error, "delegate_ws_client failed; dropping WS client"),
+        if let Err(error) = ws_coord.delegate_ws_client(stream, permit) {
+            warn!(error = ?error, "delegate_ws_client failed; dropping WS client");
         }
     });
 
     // QUIC terminates locally on shard 0 but mints its client
     // ids through the coordinator's `client_seq`, the same counter the
     // delegated TCP/WS/TCP-TLS/WSS paths use. A separate counter here would let a
-    // shard-0-local id collide with a delegated id that round-robined to
+    // shard-0-local id collide with an id delegated to
     // shard 0 (both encode target shard 0) in shard 0's connection
     // registry.
     let quic_coord = Rc::clone(&coord);
@@ -505,11 +507,8 @@ pub(in crate::boot) fn make_shard_zero_client_accept_fns(
         let Some(permit) = tcp_tls_connections.try_acquire() else {
             return;
         };
-        match tcp_tls_coord.delegate_tcp_tls_client(stream, tls_config, permit) {
-            Ok(client_id) => info!(client_id, "TCP-TLS client delegated"),
-            Err(error) => {
-                warn!(error = ?error, "delegate_tcp_tls_client failed; dropping TCP-TLS client");
-            }
+        if let Err(error) = tcp_tls_coord.delegate_tcp_tls_client(stream, tls_config, permit) {
+            warn!(error = ?error, "delegate_tcp_tls_client failed; dropping TCP-TLS client");
         }
     });
 
@@ -519,9 +518,8 @@ pub(in crate::boot) fn make_shard_zero_client_accept_fns(
         let Some(permit) = wss_connections.try_acquire() else {
             return;
         };
-        match wss_coord.delegate_wss_client(stream, tls_config, permit) {
-            Ok(client_id) => info!(client_id, "WSS client delegated"),
-            Err(error) => warn!(error = ?error, "delegate_wss_client failed; dropping WSS client"),
+        if let Err(error) = wss_coord.delegate_wss_client(stream, tls_config, permit) {
+            warn!(error = ?error, "delegate_wss_client failed; dropping WSS client");
         }
     });
 

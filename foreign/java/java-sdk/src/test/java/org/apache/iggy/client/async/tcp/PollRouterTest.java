@@ -604,7 +604,7 @@ class PollRouterTest {
             await(() -> primary.sentContexts.size() == DEFERRED_POLL_CAPACITY + 1, "the queued fetch", TIMEOUT);
             fetched.complete(Unpooled.buffer().writeIntLE(0));
             fetch.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS).release();
-            assertThat(payload.refCnt()).isZero();
+            await(() -> payload.refCnt() == 0, "the release of the fetch payload", TIMEOUT);
         } finally {
             router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
@@ -639,7 +639,7 @@ class PollRouterTest {
 
             assertServerError(queued, AsyncTcpConnection.TRANSIENT_NOT_ACCEPTED);
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
-            assertThat(payload.refCnt()).isZero();
+            await(() -> payload.refCnt() == 0, "the release of the expired poll payload", TIMEOUT);
         } finally {
             router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
@@ -898,6 +898,30 @@ class PollRouterTest {
                 assertThat(coordinator.routes).isEqualTo(1);
             }
             assertThat(payload.refCnt()).isZero();
+        } finally {
+            router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldReturnATieredReadFailureWithoutSendingThePollAgain(boolean deferred) throws Exception {
+        IoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        ManualTimers timers = new ManualTimers();
+        Coordinator coordinator = new Coordinator(group, timers);
+        Primary primary = new Primary(group);
+        PollRouter router = new PollRouter(() -> coordinator, endpoint -> primary);
+        try {
+            ByteBuf first = routedPoll(router, pollPayload(), deferred).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            first.release();
+            int code = IggyErrorCode.TIERED_READ_FAILED.getCode();
+            primary.replies.add(CompletableFuture.failedFuture(IggyServerException.fromTcpResponse(code, new byte[0])));
+            timers.delaysMillis.clear();
+            assertServerError(routedPoll(router, pollPayload(), deferred), code);
+            assertThat(primary.sentContexts).hasSize(2);
+            assertThat(timers.delaysMillis).allMatch(delay -> delay > 1000L);
         } finally {
             router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);

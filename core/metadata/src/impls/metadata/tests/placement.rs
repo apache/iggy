@@ -1,0 +1,922 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::admission::primary_with_clients;
+use super::topic_options::update_resource_request;
+use super::*;
+
+pub(super) fn placement_request(
+    client: u128,
+    name: &str,
+    count: u32,
+) -> Message<RoutedRequestHeader> {
+    create_topic_request_with_count(client, 0, WireIdentifier::numeric(0), name, count)
+}
+
+fn assigned_views(prepare: &Message<PrepareHeader>) -> Vec<u32> {
+    PersistedCreateTopicRequest::decode_from(prepare.body())
+        .unwrap()
+        .partitions
+        .into_iter()
+        .map(|partition| partition.initial_view)
+        .collect()
+}
+
+#[test]
+fn given_a_backup_that_appended_a_shadow_growth_when_it_admits_a_create_should_not_reuse_its_group_ids()
+ {
+    let backup = placement_metadata();
+    let consensus = backup.consensus.as_ref().unwrap();
+    let growth = ShadowTopicRequest::AddPartitions {
+        target: ShadowTopicTarget {
+            stream_id: 1,
+            source: ShadowStream {
+                origin: "dc-b".to_owned(),
+                cluster_uid: 0x0b,
+                stream_id: 7,
+            },
+            topic_id: 3,
+            created_revision: 41,
+        },
+        partition_count: 3,
+        create: Box::new(PersistedCreatePartitionsRequest {
+            request: WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(3),
+                partitions_count: 1,
+            },
+            partitions: vec![CreatedPartitionAssignment {
+                partition_id: 0,
+                consensus_group_id: 7,
+                initial_view: 0,
+                members: Vec::new(),
+            }],
+        }),
+    };
+    let header = RoutedRequestHeader {
+        client: message_bus::server_internal_client_id(server_common::sharding::METADATA_GROUP),
+        group: server_common::sharding::METADATA_GROUP,
+        ..RoutedRequestHeader::default()
+    };
+    let prepare = build_prepare_message(
+        consensus,
+        &header,
+        Operation::ShadowTopic,
+        &growth.to_bytes(),
+    );
+
+    backup.observe_prepare_runtime_state(&prepare);
+
+    assert_eq!(backup.allocator.highest(), 7);
+    let next = backup
+        .prepare_request(placement_request(1, "next", 1))
+        .unwrap();
+    let assignments = PersistedCreateTopicRequest::decode_from(next.body())
+        .unwrap()
+        .partitions;
+    assert_eq!(assignments[0].consensus_group_id, 8);
+}
+
+#[test]
+fn given_a_configured_default_factor_when_admitting_a_create_without_one_should_place_that_many_members()
+ {
+    for (configured, expected) in [(None, 3), (Some(2), 2), (Some(5), 3)] {
+        let metadata = placement_metadata();
+        metadata.set_default_replication_factor(configured);
+        assert_eq!(metadata.default_replication_factor(3), expected);
+        let prepare = metadata
+            .prepare_request(placement_request(1, "topic", 2))
+            .unwrap();
+        let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+        assert!(
+            request
+                .partitions
+                .iter()
+                .all(|partition| partition.members.len() == usize::from(expected)),
+            "configured {configured:?}"
+        );
+    }
+}
+
+/// Nodes 0 and 1 share a rack, so each partition with two copies keeps one
+/// in node 2, the only node of the other rack, to survive the loss of either.
+#[test]
+fn given_named_racks_when_admitting_a_create_should_put_a_copy_in_each_rack() {
+    const PARTITIONS: u32 = 3;
+    const LONE_RACK_NODE: u8 = 2;
+    let metadata = placement_metadata();
+    let rack = |name: &str| Some(name.to_owned());
+    metadata.set_node_racks(&[rack("a"), rack("a"), rack("b")]);
+    metadata.set_default_replication_factor(Some(2));
+
+    let prepare = metadata
+        .prepare_request(placement_request(1, "topic", PARTITIONS))
+        .unwrap();
+
+    let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+    assert_eq!(request.partitions.len(), PARTITIONS as usize);
+    for partition in &request.partitions {
+        assert_eq!(partition.members.len(), 2);
+        assert!(
+            partition.members.contains(&LONE_RACK_NODE),
+            "members {:?}",
+            partition.members
+        );
+    }
+}
+
+#[test]
+fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
+    let metadata = placement_metadata();
+    metadata.observe_replica_readiness(&[false, true, true]);
+    let first = metadata
+        .prepare_request(placement_request(1, "first", 4))
+        .unwrap();
+    assert_eq!(assigned_views(&first), [1, 2, 1, 2]);
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &first);
+    let second = metadata
+        .prepare_request(placement_request(2, "second", 2))
+        .unwrap();
+    assert_eq!(assigned_views(&second), [1, 2]);
+    metadata.observe_replica_readiness(&[true; 3]);
+    let returned = metadata
+        .prepare_request(placement_request(3, "returned", 2))
+        .unwrap();
+    assert_eq!(assigned_views(&returned), [0, 0]);
+}
+
+#[test]
+fn given_pending_placement_when_admitting_another_batch_should_spread_before_wal_append() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let first = metadata
+        .prepare_request(placement_request(1, "first", 4))
+        .unwrap();
+    assert_eq!(assigned_views(&first), [0, 1, 2, 0]);
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    let second = metadata
+        .prepare_request(placement_request(2, "second", 2))
+        .unwrap();
+    assert_eq!(
+        assigned_views(&second),
+        [1, 2],
+        "admitted assignments reserve load before append can yield"
+    );
+    assert!(metadata.journal.is_none());
+}
+
+#[test]
+fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_factor_after_growth()
+ {
+    for (mut inner, expected_members) in [(learner_fixture(), 0), (movable(), 3)] {
+        let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+        let extension = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+        };
+        metadata.allocator.observe(2);
+        let prepare = metadata
+            .prepare_request(pat_request(
+                2,
+                1,
+                Operation::CreatePartitions,
+                &extension.to_bytes(),
+            ))
+            .expect("prepare extension");
+        let assignments = PersistedCreatePartitionsRequest::decode_from(prepare.body())
+            .expect("assigned extension");
+        assert_eq!(assignments.partitions[0].members.len(), expected_members);
+        assert_eq!(
+            assignments.apply(&mut inner, IggyTimestamp::from(20)).code,
+            0
+        );
+        let stored = inner.items[0].topics[0].partitions[2].members;
+        assert_eq!(
+            stored.map_or(0, |members| usize::from(members.len())),
+            expected_members
+        );
+    }
+}
+
+#[test]
+fn given_a_pending_create_topic_when_admitting_create_partitions_should_refuse_transiently() {
+    let add_partitions = || {
+        let body = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::named("pending").unwrap(),
+            partitions_count: 1,
+        }
+        .to_bytes();
+        pat_request(2, 1, Operation::CreatePartitions, &body)
+    };
+    let metadata = placement_metadata();
+    assert!(
+        metadata.prepare_request(add_partitions()).is_ok(),
+        "a topic nobody is creating is apply's TopicNotFound"
+    );
+
+    let metadata = placement_metadata();
+    let create = metadata
+        .prepare_request(placement_request(1, "pending", 2))
+        .unwrap();
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &create);
+    assert!(matches!(
+        metadata.prepare_request(add_partitions()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+}
+
+#[test]
+fn given_rolled_back_placement_when_admitting_another_batch_should_release_reservations() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let first = metadata
+        .prepare_request(placement_request(1, "first", 2))
+        .unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(first.header()),
+        PrepareRollback::Unwound
+    );
+    let second = metadata
+        .prepare_request(placement_request(2, "second", 1))
+        .unwrap();
+    assert_eq!(assigned_views(&second), [0]);
+    assert!(
+        !metadata.placement.borrow().contains(first.header()),
+        "a create that left the pipeline must not keep its reservation"
+    );
+}
+
+#[test]
+fn given_rejected_create_when_committed_should_release_its_placement_reservations() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let first = metadata
+        .prepare_request(placement_request(1, "missing-stream", 2))
+        .unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    consensus.with_pipeline_mut(|pipeline| {
+        pipeline.pop().unwrap();
+    });
+    let op = first.header().op;
+    let reply = metadata.apply_prepare(first);
+    assert_ne!(iggy_binary_protocol::result_code(reply.body()), Some(0));
+    consensus.advance_commit_max(op);
+    consensus.advance_commit_min(op);
+    let second = metadata
+        .prepare_request(placement_request(2, "next", 1))
+        .unwrap();
+    assert_eq!(
+        assigned_views(&second),
+        [0],
+        "a committed rejection leaves no partition load"
+    );
+}
+
+#[test]
+fn given_committed_create_when_admitting_another_should_count_it_once() {
+    let mut metadata = placement_metadata();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (stream_with_one_partition().into(), ()),
+    )));
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let first = metadata
+        .prepare_request(placement_request(1, "new-topic", 2))
+        .unwrap();
+    assert_eq!(assigned_views(&first), [1, 2]);
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    consensus.with_pipeline_mut(|pipeline| {
+        pipeline.pop().unwrap();
+    });
+    let op = first.header().op;
+    let reply = metadata.apply_prepare(first);
+    assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
+    consensus.advance_commit_max(op);
+    consensus.advance_commit_min(op);
+    let second = metadata
+        .prepare_request(placement_request(2, "next", 1))
+        .unwrap();
+    assert_eq!(assigned_views(&second), [0]);
+}
+
+/// `create` as the metadata primary fills it in for a restore of a
+/// topic, under the default frame limit.
+fn assigned(
+    metadata: &IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>,
+    create: PersistedCreateTopicRequest,
+) -> Result<PersistedCreateTopicRequest, IggyError> {
+    let mut request = ShadowTopicRequest::RestoreTopic {
+        target: ShadowTopicTarget {
+            stream_id: 0,
+            source: ShadowStream {
+                origin: "dc-a".to_owned(),
+                cluster_uid: 1,
+                stream_id: 0,
+            },
+            topic_id: 0,
+            created_revision: 1,
+        },
+        create: Box::new(create),
+    };
+    metadata.assign_shadow_partitions(&mut request, 64 * 1024 * 1024)?;
+    let ShadowTopicRequest::RestoreTopic { create, .. } = request else {
+        unreachable!()
+    };
+    Ok(*create)
+}
+
+#[test]
+fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within_the_cap() {
+    let mut metadata = placement_metadata();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (stream_with_one_partition().into(), ()),
+    )));
+    let adoption = |partitions_count| PersistedCreateTopicRequest {
+        request: WireCreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count,
+            name: WireName::new("payments").unwrap(),
+            options: WireOptions::empty(),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: Vec::new(),
+    };
+
+    let create = assigned(&metadata, adoption(2)).unwrap();
+    let ids: Vec<u32> = create
+        .partitions
+        .iter()
+        .map(|partition| partition.partition_id)
+        .collect();
+    assert_eq!(ids, [0, 1]);
+    assert_ne!(
+        create.partitions[0].consensus_group_id,
+        create.partitions[1].consensus_group_id
+    );
+    assert!(
+        PersistedCreateTopicRequest::decode_from(&create.to_bytes()).is_ok(),
+        "the assigned create encodes as a topic create does"
+    );
+
+    metadata.set_partitions_max(2);
+    assert!(matches!(
+        assigned(&metadata, adoption(2)),
+        Err(IggyError::PartitionsLimitReached)
+    ));
+}
+
+#[test]
+fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persisted_as_derived() {
+    let mut metadata = placement_metadata();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (stream_with_one_partition().into(), ()),
+    )));
+    let create = |options: &TopicCreateOptions| PersistedCreateTopicRequest {
+        request: WireCreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new("payments").unwrap(),
+            options: options.to_wire().unwrap(),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: Vec::new(),
+    };
+    let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
+    let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());
+
+    let restored = assigned(
+        &metadata,
+        create(&TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            geo_mode: Some(GeoMode::Geo),
+            ..TopicCreateOptions::default()
+        }),
+    )
+    .unwrap();
+    let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
+    let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
+    for key in Durability::KEYS {
+        let key = HeaderKey::from(key);
+        assert!(!explicit.contains_key(&key), "{key:?}");
+        assert_eq!(derived.get(&key), Some(&persisted), "{key:?}");
+    }
+
+    // A shadow adoption is stored as a normal topic and keeps its block.
+    let adopted = assigned(&metadata, create(&TopicCreateOptions::default())).unwrap();
+    let explicit = resource_options_from_wire(&adopted.request.options, true).unwrap();
+    for key in Durability::KEYS {
+        let key = HeaderKey::from(key);
+        assert_eq!(explicit.get(&key), Some(&replicated), "{key:?}");
+    }
+}
+
+#[test]
+fn given_unrelated_metadata_inflight_when_over_cap_create_is_invalid_should_defer_it() {
+    let mut metadata = placement_metadata();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (stream_with_one_partition().into(), ()),
+    )));
+    metadata.set_partitions_max(1);
+    assert!(matches!(
+        metadata.admit_partitions(&placement_request(1, "over-cap", 1)),
+        Err(IggyError::PartitionsLimitReached)
+    ));
+    let mut invalid = placement_request(1, "over-cap", 1);
+    let mut request = WireCreateTopicRequest::decode_from(invalid.body()).unwrap();
+    request.stream_id = WireIdentifier::numeric(99);
+    let body = request.to_bytes();
+    invalid.as_mut_slice()[size_of::<RoutedRequestHeader>()..].copy_from_slice(&body);
+    assert!(metadata.admit_partitions(&invalid).is_ok());
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let body = CreateStreamRequest {
+        name: WireName::new("unrelated").unwrap(),
+        options: WireOptions::empty(),
+    }
+    .to_bytes();
+    let mut pending = Message::<PrepareHeader>::new(size_of::<PrepareHeader>() + body.len());
+    pending.as_mut_slice()[size_of::<PrepareHeader>()..].copy_from_slice(&body);
+    let pending = pending.transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::CreateStream;
+        header.op = 1;
+        header.group = server_common::sharding::METADATA_GROUP;
+        header.size = u32::try_from(size_of::<PrepareHeader>() + body.len()).unwrap();
+    });
+    consensus.pipeline_message(PlaneKind::Metadata, &pending);
+    consensus.sequencer().set_sequence(pending.header().op);
+    assert!(matches!(
+        metadata.admit_partitions(&placement_request(1, "over-cap", 1)),
+        Err(IggyError::PartitionsLimitReached)
+    ));
+    assert!(
+        matches!(
+            metadata.admit_partitions(&invalid),
+            Err(IggyError::TransientNotAccepted)
+        ),
+        "an unrelated prepared mutation currently defers the missing-stream result"
+    );
+}
+
+#[test]
+fn given_missing_pipeline_entry_when_creating_should_refuse_without_allocating() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    assert!(matches!(
+        metadata.prepare_request(placement_request(1, "missing", 2)),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    consensus.sequencer().set_sequence(0);
+    let first = metadata
+        .prepare_request(placement_request(1, "ready", 1))
+        .unwrap();
+    let assignments = PersistedCreateTopicRequest::decode_from(first.body())
+        .unwrap()
+        .partitions;
+    assert_eq!(
+        assignments[0].consensus_group_id, 1,
+        "refusal cannot consume group ids"
+    );
+    assert_eq!(assignments[0].initial_view, 0);
+}
+
+#[test]
+fn given_unknown_session_when_creating_should_not_allocate_groups() {
+    let metadata = placement_metadata();
+    assert!(matches!(
+        metadata.prepare_request(placement_request(99, "unauthorized", 2)),
+        Err(IggyError::Unauthenticated)
+    ));
+    let first = metadata
+        .prepare_request(placement_request(1, "authorized", 1))
+        .unwrap();
+    assert_eq!(
+        PersistedCreateTopicRequest::decode_from(first.body())
+            .unwrap()
+            .partitions[0]
+            .consensus_group_id,
+        1
+    );
+}
+
+#[test]
+fn given_partition_observations_when_creating_should_keep_highest_matching_incarnation() {
+    let mut metadata = placement_metadata();
+    let streams = stream_with_one_partition_in_view(2);
+    let revision = streams
+        .items
+        .get(0)
+        .unwrap()
+        .topics
+        .get(0)
+        .unwrap()
+        .partitions[0]
+        .created_revision;
+    let mut recreated = streams.clone();
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (streams.into(), ()),
+    )));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    metadata.observe_partition_views(&[
+        PartitionPlacementView {
+            namespace,
+            created_revision: revision,
+            configuration_epoch: 0,
+            view: 6,
+        },
+        PartitionPlacementView {
+            namespace,
+            created_revision: revision,
+            configuration_epoch: 0,
+            view: 4,
+        },
+        PartitionPlacementView {
+            namespace,
+            created_revision: revision - 1,
+            configuration_epoch: 0,
+            view: 100,
+        },
+        PartitionPlacementView {
+            namespace,
+            created_revision: revision + 1,
+            configuration_epoch: 0,
+            view: 101,
+        },
+    ]);
+    let first = metadata
+        .prepare_request(placement_request(1, "observed", 1))
+        .unwrap();
+    assert_eq!(
+        assigned_views(&first),
+        [1],
+        "view 6 keeps load on replica 0 despite older reports"
+    );
+    metadata.observe_partition_views(&[]);
+    let unchanged = metadata
+        .prepare_request(placement_request(2, "missing-report", 1))
+        .unwrap();
+    assert_eq!(assigned_views(&unchanged), [1]);
+
+    assert_eq!(
+        apply_with_lifecycle_completion(
+            &DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+            },
+            &mut recreated,
+            IggyTimestamp::now(),
+        )
+        .code,
+        0
+    );
+    create_topic_in_view(&mut recreated, 2);
+    metadata.mux_stm = Rc::new(TestMux::new((
+        users_with_topic_manager(),
+        (recreated.into(), ()),
+    )));
+    metadata.observe_partition_views(&[PartitionPlacementView {
+        namespace,
+        created_revision: revision,
+        configuration_epoch: 0,
+        view: 102,
+    }]);
+    let next = metadata
+        .prepare_request(placement_request(3, "recreated", 1))
+        .unwrap();
+    assert_eq!(
+        assigned_views(&next),
+        [0],
+        "recreation falls back to its own committed view 2"
+    );
+    metadata.mux_stm = Rc::new(TestMux::default());
+    let empty = metadata
+        .prepare_request(placement_request(3, "deleted", 1))
+        .unwrap();
+    assert_eq!(assigned_views(&empty), [0]);
+}
+
+#[compio::test]
+async fn given_inherited_create_when_summary_missing_should_refuse_then_restore_from_wal() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+        .await
+        .unwrap();
+    let old_primary = placement_metadata();
+    let inherited = old_primary
+        .prepare_request(placement_request(1, "inherited", 2))
+        .unwrap();
+    journal.handle().append(inherited.clone()).await.unwrap();
+    let mut metadata = placement_metadata();
+    metadata.journal = Some(journal);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &inherited);
+    assert!(matches!(
+        metadata.prepare_request(placement_request(2, "waiting", 1)),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    let reply = metadata
+        .submit_request_in_process(placement_request(2, "waiting", 1))
+        .await
+        .unwrap()
+        .try_into_typed::<ReplyHeader>()
+        .unwrap();
+    assert_eq!(
+        iggy_binary_protocol::result_code(reply.body()),
+        Some(IggyError::TransientNotAccepted.as_code())
+    );
+    assert!(!reply.header().has_committed_result());
+    metadata.refresh_placement().await;
+    let next = metadata
+        .prepare_request(placement_request(2, "ready", 1))
+        .unwrap();
+    let assignments = PersistedCreateTopicRequest::decode_from(next.body())
+        .unwrap()
+        .partitions;
+    assert_eq!(assignments[0].initial_view, 2);
+    assert_eq!(
+        assignments[0].consensus_group_id, 3,
+        "inherited ids must seed the allocator before admission"
+    );
+}
+
+#[compio::test]
+async fn given_missing_placement_summary_when_wire_or_queue_submits_should_reply_58_without_eviction()
+ {
+    let old_primary = placement_metadata();
+    let inherited = old_primary
+        .prepare_request(placement_request(1, "inherited", 2))
+        .unwrap();
+    let metadata = placement_metadata_with_bus(ClientSendSpyBus::default());
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &inherited);
+    metadata.on_request(placement_request(2, "wire", 1)).await;
+    {
+        let replies = consensus.message_bus().client_replies.borrow();
+        assert_eq!(replies.len(), 1);
+        let frame = replies[0].first();
+        let header =
+            bytemuck::checked::from_bytes::<ReplyHeader>(&frame[..size_of::<ReplyHeader>()]);
+        assert_eq!(header.command, Command::Reply);
+        assert!(!header.has_committed_result());
+        assert_eq!(
+            iggy_binary_protocol::result_code(&frame[size_of::<ReplyHeader>()..]),
+            Some(IggyError::TransientNotAccepted.as_code())
+        );
+    }
+    let (queued, receiver) =
+        consensus::RequestEntry::with_subscriber(placement_request(3, "queued", 1));
+    assert!(consensus.push_queued_request(queued).is_ok());
+    metadata.drain_request_queue_into_prepares().await;
+    let reply = receiver.await.unwrap();
+    assert_eq!(
+        iggy_binary_protocol::result_code(reply.body()),
+        Some(IggyError::TransientNotAccepted.as_code())
+    );
+    assert!(!reply.header().has_committed_result());
+    assert_eq!(metadata.allocator.highest(), 0);
+    assert_eq!(
+        resolve_acting_user_id(Operation::CreateTopic, 2, &metadata.client_table).unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        resolve_acting_user_id(Operation::CreateTopic, 3, &metadata.client_table).unwrap(),
+        Some(0)
+    );
+}
+
+/// A body the primary cannot decode is no admission refusal: a result code
+/// would only make the client resend it, so the client is evicted.
+#[compio::test]
+async fn given_an_undecodable_request_when_received_should_evict_the_client() {
+    const CLIENT: u128 = 1;
+    let metadata = placement_metadata_with_bus(ClientSendSpyBus::default());
+
+    metadata
+        .on_request(update_resource_request(CLIENT, &[u8::MAX]))
+        .await;
+    let relayed = metadata
+        .submit_request_in_process(update_resource_request(CLIENT + 1, &[u8::MAX]))
+        .await
+        .unwrap();
+    assert_eq!(
+        relayed.header().command,
+        Command::Eviction,
+        "a relayed request gets the eviction for its home shard to send"
+    );
+    // Queued requests are projected only at promotion.
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let queued = consensus::RequestEntry::new(update_resource_request(CLIENT + 2, &[u8::MAX]));
+    assert!(consensus.push_queued_request(queued).is_ok());
+    metadata.drain_request_queue_into_prepares().await;
+
+    let bus = consensus.message_bus();
+    let commands: Vec<Command> = bus
+        .client_replies
+        .borrow()
+        .iter()
+        .map(|reply| {
+            let frame = reply.first();
+            bytemuck::checked::from_bytes::<GenericHeader>(&frame[..size_of::<GenericHeader>()])
+                .command
+        })
+        .collect();
+    assert_eq!(commands, [Command::Eviction, Command::Eviction]);
+    assert_eq!(*bus.client_sends.borrow(), [CLIENT, CLIENT + 2]);
+    assert_eq!(consensus.pipeline_len(), 0);
+}
+
+#[compio::test]
+async fn given_wrong_canonical_wal_body_when_refreshing_placement_should_keep_admission_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+        .await
+        .unwrap();
+    let source = placement_metadata();
+    let expected = source
+        .prepare_request(placement_request(1, "expected", 2))
+        .unwrap();
+    let different = source
+        .prepare_request(placement_request(2, "different", 1))
+        .unwrap();
+    assert_eq!(expected.header().op, different.header().op);
+    assert_ne!(expected.header().checksum, different.header().checksum);
+    journal.handle().append(different).await.unwrap();
+    let mut metadata = placement_metadata();
+    metadata.journal = Some(journal);
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &expected);
+    metadata.refresh_placement().await;
+    assert!(matches!(
+        metadata.prepare_request(placement_request(3, "blocked", 1)),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    assert_eq!(
+        metadata.allocator.highest(),
+        0,
+        "an op-only WAL match must not supply assignment ids"
+    );
+}
+
+#[compio::test]
+async fn given_replaced_pipeline_create_when_refreshing_should_discard_old_summary() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut metadata = placement_metadata();
+    metadata.journal = Some(
+        PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+            .await
+            .unwrap(),
+    );
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let old = metadata
+        .prepare_request(placement_request(1, "old", 2))
+        .unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &old);
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(old.header()),
+        PrepareRollback::Unwound
+    );
+    let source = placement_metadata();
+    let replacement = source
+        .prepare_request(placement_request(2, "replacement", 1))
+        .unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &replacement);
+    metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .append(replacement)
+        .await
+        .unwrap();
+    assert!(matches!(
+        metadata.prepare_request(placement_request(3, "blocked", 1)),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    metadata.refresh_placement().await;
+    let next = metadata
+        .prepare_request(placement_request(3, "ready", 1))
+        .unwrap();
+    assert_eq!(
+        assigned_views(&next),
+        [1],
+        "only the replacement's one assignment remains reserved"
+    );
+}
+
+#[test]
+fn prepare_request_stamps_create_topic_from_client_table_not_wire() {
+    // `CreateTopic` is the projection that reaches `build_prepare_message`
+    // through the post-stamp `header` copy, so the built prepare must carry
+    // the ClientTable identity, not the (bogus) wire value. This pins the
+    // stamp-then-re-read ordering: a hoist would ship the untrusted wire
+    // value.
+    const CLIENT: u128 = 1;
+    const SESSION: u64 = 10;
+    const ACTING_USER: u32 = 7;
+    const WIRE_USER: u32 = 999;
+    let plane = metadata_plane();
+    plane
+        .client_table
+        .borrow_mut()
+        .commit_register(
+            CLIENT,
+            ACTING_USER,
+            [0x5a; 32],
+            register_reply(CLIENT, SESSION),
+        )
+        .unwrap();
+
+    let prepare = plane
+        .prepare_request(create_topic_request(CLIENT, WIRE_USER))
+        .expect("CreateTopic is client-allowed");
+    assert_eq!(
+        prepare.header().operation,
+        Operation::CreateTopicWithAssignments,
+        "CreateTopic projects to the enriched form"
+    );
+    assert_eq!(
+        prepare.header().user_id,
+        ACTING_USER,
+        "prepare must carry the ClientTable identity, not the wire value"
+    );
+}
+
+#[test]
+fn prepare_request_stamps_create_topic_message_expiry_default() {
+    // A `CreateTopic` without an explicit `message_expiry` option must be
+    // resolved at primary admission to the build default, riding the
+    // derived block, so the replicated prepare -- and thus every
+    // replica's commit -- holds a concrete expiry.
+    const CLIENT: u128 = 1;
+    const SESSION: u64 = 10;
+    const ACTING_USER: u32 = 7;
+    let plane = metadata_plane();
+    plane
+        .client_table
+        .borrow_mut()
+        .commit_register(
+            CLIENT,
+            ACTING_USER,
+            [0x5a; 32],
+            register_reply(CLIENT, SESSION),
+        )
+        .unwrap();
+
+    // `create_topic_request` builds the body with no options at all.
+    let prepare = plane
+        .prepare_request(create_topic_request(CLIENT, ACTING_USER))
+        .expect("CreateTopic is client-allowed");
+    let body = &prepare.as_slice()[size_of::<PrepareHeader>()..prepare.header().size as usize];
+    let persisted = PersistedCreateTopicRequest::decode_from(body)
+        .expect("create topic with assignments prepare must decode");
+    assert!(
+        persisted.request.options.is_empty(),
+        "a client that sent no options gets an empty explicit block"
+    );
+    let derived = iggy_common::TopicCreateOptions::parse(&persisted.derived_options)
+        .expect("derived block parses against the catalog");
+    assert_eq!(
+        derived.message_expiry,
+        Some(iggy_common::IggyExpiry::from(
+            iggy_common::DEFAULT_MESSAGE_EXPIRY
+        )),
+        "ServerDefault expiry must be resolved into the derived block at admission"
+    );
+    assert_eq!(
+        persisted.partitions.len(),
+        1,
+        "absent partitions_count defaults to one partition"
+    );
+}

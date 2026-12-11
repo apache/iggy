@@ -59,7 +59,6 @@ use tracing::{debug, error, info};
 /// # Errors
 ///
 /// Returns [`IggyError::CannotBindToSocket`] if the bind fails.
-#[allow(clippy::future_not_send)]
 pub fn bind(
     addr: SocketAddr,
     server_config: ServerConfig,
@@ -80,9 +79,15 @@ pub fn bind(
         .map_err(|e| IggyError::IoError(e.to_string()))?;
 
     let std_socket: std::net::UdpSocket = socket.into();
-    let socket = UdpSocket::from_std(std_socket).map_err(|e| IggyError::IoError(e.to_string()))?;
-    let endpoint = Endpoint::new(socket, EndpointConfig::default(), Some(server_config), None)
-        .map_err(|e| IggyError::IoError(e.to_string()))?;
+    let udp_socket =
+        UdpSocket::from_std(std_socket).map_err(|e| IggyError::IoError(e.to_string()))?;
+    let endpoint = Endpoint::new(
+        udp_socket,
+        EndpointConfig::default(),
+        Some(server_config),
+        None,
+    )
+    .map_err(|e| IggyError::IoError(e.to_string()))?;
     let actual = endpoint
         .local_addr()
         .map_err(|e| IggyError::IoError(e.to_string()))?;
@@ -112,7 +117,6 @@ pub fn bind(
 /// `handshake_grace` bounds the wall-clock time each spawned handshake
 /// task may take to reach the ready-for-traffic state. Threaded from
 /// `MessageBusConfig::handshake_grace` by the bootstrap caller.
-#[allow(clippy::future_not_send)]
 pub async fn run(
     endpoint: Endpoint,
     token: ShutdownToken,

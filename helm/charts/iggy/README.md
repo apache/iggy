@@ -2,7 +2,7 @@
 
 A Helm chart for Apache Iggy server and web-ui
 
-![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.9.0-edge.6](https://img.shields.io/badge/AppVersion-0.9.0--edge.6-informational?style=flat-square)
+![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.0](https://img.shields.io/badge/AppVersion-0.10.0-informational?style=flat-square)
 
 ## Prerequisites
 
@@ -73,6 +73,13 @@ helm install iggy ./helm/charts/iggy \
   --set server.persistence.size=50Gi
 ```
 
+With persistence on, the chart uses the `Recreate` strategy. A rolling update
+starts the replacement server while the outgoing one is still running on the
+same volume, which loses messages. Charts before 0.8.0 used a rolling update
+here, so an existing release moves from `RollingUpdate` to `Recreate` on its
+first upgrade. On Helm 4, run that one upgrade with
+`helm upgrade --server-side=false`, as described under [Upgrades](#upgrades).
+
 ### With Custom Values File
 
 ```bash
@@ -82,6 +89,57 @@ helm install iggy ./helm/charts/iggy -f custom-values.yaml
 If Prometheus Operator is installed and you want monitoring, set
 `server.serviceMonitor.enabled=true` in `custom-values.yaml` or pass it on the
 command line with `--set server.serviceMonitor.enabled=true`.
+
+### With a Private CA
+
+The server image trusts the public CAs of its `ca-certificates` package. To
+reach an object store behind a private CA, such as MinIO, put the CA in a
+ConfigMap, mount it with `server.extraVolumes` and `server.extraVolumeMounts`,
+and point `SSL_CERT_FILE` at it in `server.env`.
+
+This needs a server image that ships both the CA bundle and the object store
+client. The chart's default image, `apache/iggy:0.10.0`, has neither, so set
+`server.image.tag` to a later build, such as `edge`, until a release ships
+both. The values below do that:
+
+```bash
+kubectl create configmap private-ca --from-file=ca.crt=./ca.crt
+```
+
+```yaml
+server:
+  image:
+    tag: edge
+  extraVolumes:
+    - name: private-ca
+      configMap:
+        name: private-ca
+  extraVolumeMounts:
+    - name: private-ca
+      mountPath: /etc/iggy/ca
+      readOnly: true
+  # This list replaces the default server.env, so it repeats the default
+  # listener addresses. Without them the server binds to loopback and the
+  # kubelet cannot reach its probes.
+  env:
+    - name: RUST_LOG
+      value: info
+    - name: IGGY_HTTP_ADDRESS
+      value: "0.0.0.0:3000"
+    - name: IGGY_TCP_ADDRESS
+      value: "0.0.0.0:8090"
+    - name: IGGY_QUIC_ADDRESS
+      value: "0.0.0.0:8080"
+    - name: IGGY_WEBSOCKET_ADDRESS
+      value: "0.0.0.0:8092"
+    - name: SSL_CERT_FILE
+      value: /etc/iggy/ca/ca.crt
+```
+
+`SSL_CERT_FILE` replaces the system bundle, so the server then trusts only
+that file. To trust the public CAs as well, build a bundle of both in a
+`server.initContainers` entry that writes to an `emptyDir` volume, and mount
+that volume instead.
 
 ## Cluster Mode
 
@@ -196,7 +254,33 @@ stored values.
   authenticated handshake or be rejected. The key is at least 32 bytes of
   CSPRNG output. Turning it on or off is a coordinated restart of the whole
   cluster: a node that authenticates cannot talk to one that does not.
-* **`server.encryption`** encrypts data at rest with AES-256-GCM under a 32-byte base64 key that every node must hold. A node holding a different key cannot read what its peers wrote. The pinned image uses the legacy `[system.encryption]` layout, encrypts message payloads and state commands under that key, and leaves data unencrypted with `enabled` false. Server builds using `[encryption]`, selected with `server.encryption.configVersion=flat`, give every encrypted stream its own key, stored wrapped under a key derived from the configured one. With `enabled` true, streams created without their own key get a generated one. With `enabled` false and a key set, only streams created with their own key are encrypted. A stream created unencrypted stays unencrypted. A standalone node that cannot open a stored stream key refuses to boot, while a cluster node starts and serves that stream once a wrap it can open has committed. To rotate the server key on such a build, set the new key, put the retiring ones in `server.encryption.previousKeys` (or under `existingSecret.previousKeysKey` in the existing Secret), and follow the procedure in the [server README](https://github.com/apache/iggy/blob/master/core/server/README.md#stream-encryption). The retiring keys reach the server through the Secret, like the key itself. Phase 2 empties `previousKeys` and sets `IGGY_ENCRYPTION_RETIRED_KEK_FINGERPRINTS` to the old key's fingerprint as a JSON array through `server.env`. Once every stream has dropped the old wrap, clear `IGGY_ENCRYPTION_RETIRED_KEK_FINGERPRINTS` from `server.env` on every node. A stream holds at most three wraps, so retire an old fingerprint before adding a fourth key. Fingerprints are not secret, so that entry is a plain value. The chart selects the legacy layout for released images through `0.9.0-edge.7`, including its pinned image. Other image tags require an explicit `flat` or `legacy` layout.
+* **`server.encryption`** encrypts data at rest with AES-256-GCM under a
+  32-byte base64 key that every node must hold. A node holding a different key
+  cannot read what its peers wrote. The chart selects the legacy
+  `[system.encryption]` configuration for versioned images through
+  `0.9.0-edge.7`, and the flat `[encryption]` configuration for later ones,
+  including its pinned image. Custom tags require an explicit `flat` or
+  `legacy` layout. Both layouts encrypt message payloads and state commands
+  under that key and leave data unencrypted with `enabled` false. Server
+  builds from `0.9.1-edge.2`, with the flat layout, give every encrypted
+  stream its own key, stored wrapped under a key derived from the configured
+  one. With `enabled` true, streams created without their own key get a
+  generated one. With `enabled` false and a key set, only streams created with
+  their own key are encrypted. A stream created unencrypted stays unencrypted.
+  A standalone node that cannot open a stored stream key refuses to boot, while
+  a cluster node starts and serves that stream once a wrap it can open has
+  committed. To rotate the server key on such a build, set the new key, put
+  the retiring ones in `server.encryption.previousKeys` (or under
+  `existingSecret.previousKeysKey` in the existing Secret), and follow the
+  procedure in the [server README](https://github.com/apache/iggy/blob/master/core/server/README.md#stream-encryption).
+  The retiring keys reach the server through the Secret, like the key itself.
+  Phase 2 empties `previousKeys` and sets
+  `IGGY_ENCRYPTION_RETIRED_KEK_FINGERPRINTS` to the old key's fingerprint as a
+  JSON array through `server.env`. Once every stream has dropped the old wrap,
+  clear `IGGY_ENCRYPTION_RETIRED_KEK_FINGERPRINTS` from `server.env` on every
+  node. A stream holds at most three wraps, so retire an old fingerprint before
+  adding a fourth key. Fingerprints are not secret, so that entry is a plain
+  value.
 * **`server.jwt`** makes HTTP bearer tokens valid on every node and survive a
   restart. With `cluster.auth` enabled the server already derives a cluster-wide
   key from the replica PSK, so setting the JWT secrets is an alternative to that
@@ -225,6 +309,43 @@ subpath with no lock between them, which corrupts the data directory while
 `helm --wait` still reports success. The chart ships no HorizontalPodAutoscaler
 for the same reason. Cluster size is a roster decision, so add a node to
 `server.cluster.nodes` and install another release instead.
+
+## Upgrading from chart 0.7
+
+Chart 0.8 moves the default image from `0.9.0-edge.6` to the `0.10.0` release.
+
+* **Data does not carry over.** `0.10.0` refuses to start on a data directory
+  written by an earlier server, including `0.9.0` and its edge builds, with
+  `storage at local_data does not match this build's storage format; startup
+  refused without modifying data. No in-place upgrade is supported`. A release
+  with persistence on needs a new, empty volume for `0.10.0`, so install
+  `0.10.0` as a new release with its own volume. Move the
+  streams, topics, users and consumer offsets you need across by recreating
+  them and replaying the messages, and give topics that used
+  `enforce_fsync=true` explicit durability when you recreate them. If an
+  upgrade is attempted on the old volume, the server leaves it unchanged, so
+  `helm rollback` to the previous revision brings the release back with its
+  data.
+* **`IGGY_SYSTEM_*` variables in `server.env`.** `0.10.0` refuses to start on
+  variables from the old config layout. Rename `IGGY_SYSTEM_PATH`,
+  `IGGY_SYSTEM_RUNTIME_*`, `IGGY_SYSTEM_LOGGING_*`,
+  `IGGY_SYSTEM_ENCRYPTION_*`, `IGGY_SYSTEM_PARTITION_*`,
+  `IGGY_SYSTEM_SHARDING_*` and `IGGY_SYSTEM_MEMORY_POOL_*` by dropping
+  `SYSTEM_`, for example `IGGY_SYSTEM_SHARDING_CPU_ALLOCATION` to
+  `IGGY_SHARDING_CPU_ALLOCATION`. Remove any other `IGGY_SYSTEM_*`,
+  `IGGY_STREAM_*`, `IGGY_TOPIC_*`, `IGGY_EXTRA_*` and `IGGY_PARTITION_PATH`
+  variables. `IGGY_PARTITION_CONSUMER_OFFSET_ENFORCE_FSYNC` is replaced by the
+  `consumer_offset_durability` topic option, and
+  `IGGY_CONSUMER_GROUP_SESSION_TIMEOUT` by 1.2 times
+  `IGGY_HEARTBEAT_INTERVAL`.
+* **Update strategy.** With persistence on, the Deployment moves from
+  `RollingUpdate` to `Recreate`. On Helm 4, run the upgrade or rollback that
+  changes it with `--server-side=false`, as described under
+  [Upgrades](#upgrades).
+* **Encryption key rotation.** `server.encryption.previousKeys` and
+  `existingSecret.previousKeysKey` need server `0.9.1-edge.2` or later. The
+  chart rejects inline previous keys on an older image and leaves
+  `IGGY_ENCRYPTION_PREVIOUS_KEYS` out of its environment.
 
 ## Upgrading from chart 0.6
 
@@ -366,13 +487,10 @@ Ensure the server binds to `0.0.0.0` instead of `127.0.0.1`. This is configured 
 
 A wildcard bind says which interfaces accept connections, not where clients
 reach the pod, so the server also needs the address to publish in cluster
-metadata. Server builds that carry the setting refuse to start without it.
-`0.9.0-edge.6`, the image this chart pins, predates it:
-that build logs `IGGY_NODE_ADVERTISED_ADDRESS` as an unknown variable and
-publishes the bind address, so the chart's default stays inert until the pinned
-image moves past it. Either way the chart sets `IGGY_NODE_ADVERTISED_ADDRESS` to
-the in-cluster Service DNS name; override it with `server.advertisedAddress`
-when clients arrive through a LoadBalancer or an Ingress.
+metadata, and refuses to start without it. The chart sets
+`IGGY_NODE_ADVERTISED_ADDRESS` to the in-cluster Service DNS name; override it
+with `server.advertisedAddress` when clients arrive through a LoadBalancer or an
+Ingress.
 
 In cluster mode the server ignores the variable altogether and publishes each
 node's roster `ip`, or its `advertisedAddress` when the entry carries one, so
@@ -485,7 +603,7 @@ pre-commit install
 | podSecurityContext | object | `{"seccompProfile":{"type":"Unconfined"}}` | Pod security context (server uses io_uring, requires unconfined seccomp) |
 | resources | object | `{}` | Resource limits and requests for server |
 | securityContext | object | `{"capabilities":{"add":["IPC_LOCK"]}}` | Container security context (server requires IPC_LOCK for io_uring) |
-| server | object | `{"advertisedAddress":"","affinity":{},"cluster":{"auth":{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""},"enabled":false,"name":"iggy-cluster","nodes":[],"requireHostNetwork":true,"selfReplicaId":0},"enabled":true,"encryption":{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]},"env":[{"name":"RUST_LOG","value":"info"},{"name":"IGGY_HTTP_ADDRESS","value":"0.0.0.0:3000"},{"name":"IGGY_TCP_ADDRESS","value":"0.0.0.0:8090"},{"name":"IGGY_QUIC_ADDRESS","value":"0.0.0.0:8080"},{"name":"IGGY_WEBSOCKET_ADDRESS","value":"0.0.0.0:8092"}],"extraArgs":[],"hostNetwork":false,"image":{"pullPolicy":"Always","repository":"apache/iggy","tag":""},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"jwt":{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}},"nodeSelector":{},"persistence":{"accessMode":"ReadWriteOnce","annotations":{},"enabled":false,"existingClaim":"","size":"8Gi","storageClass":""},"ports":{"http":3000,"quic":8080,"tcp":8090,"websocket":8092},"replicaCount":1,"service":{"port":3000,"type":"ClusterIP"},"serviceMonitor":{"additionalLabels":{},"authorization":{},"enabled":false,"honorLabels":false,"interval":"30s","namespace":"","path":"/metrics","scrapeTimeout":"10s"},"strategy":{},"tolerations":[],"users":{"root":{"createSecret":true,"existingSecret":{"name":"","passwordKey":"password","usernameKey":"username"},"password":"changeit","username":"iggy"}}}` | Iggy server configuration |
+| server | object | `{"advertisedAddress":"","affinity":{},"cluster":{"auth":{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""},"enabled":false,"name":"iggy-cluster","nodes":[],"requireHostNetwork":true,"selfReplicaId":0},"enabled":true,"encryption":{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]},"env":[{"name":"RUST_LOG","value":"info"},{"name":"IGGY_HTTP_ADDRESS","value":"0.0.0.0:3000"},{"name":"IGGY_TCP_ADDRESS","value":"0.0.0.0:8090"},{"name":"IGGY_QUIC_ADDRESS","value":"0.0.0.0:8080"},{"name":"IGGY_WEBSOCKET_ADDRESS","value":"0.0.0.0:8092"}],"extraArgs":[],"extraVolumeMounts":[],"extraVolumes":[],"hostNetwork":false,"image":{"pullPolicy":"Always","repository":"apache/iggy","tag":""},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"initContainers":[],"jwt":{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}},"nodeSelector":{},"persistence":{"accessMode":"ReadWriteOnce","annotations":{},"enabled":false,"existingClaim":"","size":"8Gi","storageClass":""},"ports":{"http":3000,"quic":8080,"tcp":8090,"websocket":8092},"replicaCount":1,"service":{"port":3000,"type":"ClusterIP"},"serviceMonitor":{"additionalLabels":{},"authorization":{},"enabled":false,"honorLabels":false,"interval":"30s","namespace":"","path":"/metrics","scrapeTimeout":"10s"},"strategy":{},"tolerations":[],"users":{"root":{"createSecret":true,"existingSecret":{"name":"","passwordKey":"password","usernameKey":"username"},"password":"changeit","username":"iggy"}}}` | Iggy server configuration |
 | server.advertisedAddress | string | `""` | Client-facing address published in cluster metadata. Declaring `IGGY_NODE_ADVERTISED_ADDRESS` in `server.env` instead also works, but setting both is refused at render time. Empty falls back to the in-cluster Service DNS name. Ignored in cluster mode, where the address comes from the node's roster entry, so setting both is refused there too. |
 | server.affinity | object | `{}` | Affinity rules for server pods |
 | server.cluster.auth | object | `{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""}` | Replica-to-replica authentication on the consensus port. When enabled every peer must complete an authenticated handshake or be rejected, and a shared secret becomes mandatory. Enabling it on a running cluster is a coordinated-restart change, not a rolling one. |
@@ -501,16 +619,18 @@ pre-commit install
 | server.cluster.requireHostNetwork | bool | `true` | Refuse to render a cluster node without `server.hostNetwork`. The replica listener binds the roster `ip` verbatim, which no pod owns on the cluster network, so the pod would die at boot with `CannotBindToSocket`. Set this to false only when the roster `ip` is an address the pod itself holds. |
 | server.cluster.selfReplicaId | int | `0` | Which `nodes` entry this release runs, matched against `replicaId`. |
 | server.enabled | bool | `true` | Enable the Iggy server deployment |
-| server.encryption | object | `{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]}` | Server-side encryption of message data at rest, using AES-256-GCM. Server builds using the `flat` layout give every encrypted stream its own key, stored wrapped under a key derived from this one. Every node of a cluster must hold the identical key, or it cannot read data another node wrote. |
-| server.encryption.configVersion | string | `"auto"` | Encryption config layout: `auto` selects `legacy` for released image versions through 0.9.0-edge.7. Set `flat` for newer server builds, or `legacy` for custom builds that still use `[system.encryption]`. |
-| server.encryption.enabled | bool | `false` | Enable encryption at rest. With the `flat` layout, streams created without their own key get a generated one, and a key set while this is false still accepts streams created with their own key. |
+| server.encryption | object | `{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]}` | Server-side encryption of message data at rest, using AES-256-GCM. Server builds from 0.9.1-edge.2 give every encrypted stream its own key, stored wrapped under a key derived from this one. Every node of a cluster must hold the identical key, or it cannot read data another node wrote. |
+| server.encryption.configVersion | string | `"auto"` | Encryption config layout: `auto` selects `legacy` for released image versions through 0.9.0-edge.7 and `flat` for later ones. Set `flat` or `legacy` explicitly for custom tags. |
+| server.encryption.enabled | bool | `false` | Enable encryption at rest. On server builds with per-stream keys, streams created without their own key get a generated one, and a key set while this is false still accepts streams created with their own key. |
 | server.encryption.existingSecret.key | string | `"encryptionKey"` | Key inside that Secret |
 | server.encryption.existingSecret.name | string | `""` | Name of an existing Secret holding the encryption key |
 | server.encryption.existingSecret.previousKeysKey | string | `"encryptionPreviousKeys"` | Optional key inside that Secret holding the retiring keys, one bare key or a JSON array of at most two. Read with the `flat` layout only. |
 | server.encryption.key | string | `""` | 32-byte key, base64 encoded. Ignored when `existingSecret.name` is set. Prefer `existingSecret` outside development: a value here is stored in the Helm release and readable by anyone who can read it. |
-| server.encryption.previousKeys | list | `[]` | Retiring keys, at most two, base64 encoded, that still unwrap stream keys while a rotation is in flight. Needs the `flat` layout. Stored in the generated Secret. Ignored when `existingSecret.name` is set. Leave empty outside a rotation. |
+| server.encryption.previousKeys | list | `[]` | Retiring keys, at most two, base64 encoded, that still unwrap stream keys while a rotation is in flight. Needs a server build from 0.9.1-edge.2 and the `flat` layout. Stored in the generated Secret. Ignored when `existingSecret.name` is set. Leave empty outside a rotation. |
 | server.env | list | `[{"name":"RUST_LOG","value":"info"},{"name":"IGGY_HTTP_ADDRESS","value":"0.0.0.0:3000"},{"name":"IGGY_TCP_ADDRESS","value":"0.0.0.0:8090"},{"name":"IGGY_QUIC_ADDRESS","value":"0.0.0.0:8080"},{"name":"IGGY_WEBSOCKET_ADDRESS","value":"0.0.0.0:8092"}]` | Environment variables for the server container |
 | server.extraArgs | list | `[]` | Extra command-line arguments appended to the server entrypoint, e.g. `["--with-default-root-credentials"]` for a throwaway development install. `--replica-id` is not one of them: the chart passes it already whenever `cluster.enabled` is set. |
+| server.extraVolumeMounts | list | `[]` | Extra volume mounts for the server container, as Kubernetes `VolumeMount` objects. Each one names a volume from `extraVolumes`. |
+| server.extraVolumes | list | `[]` | Extra volumes for the server pod, as Kubernetes `Volume` objects, for example a ConfigMap or Secret that holds a CA bundle. To trust a private CA, mount the bundle with `extraVolumeMounts` and point `SSL_CERT_FILE` in `env` at it. |
 | server.hostNetwork | bool | `false` | Run the server pod in the host network namespace. Required for cluster mode, where the replica listener binds the roster IP verbatim. |
 | server.image.pullPolicy | string | `"Always"` | Image pull policy |
 | server.image.repository | string | `"apache/iggy"` | Server image repository |
@@ -520,6 +640,7 @@ pre-commit install
 | server.ingress.enabled | bool | `false` | Enable ingress for the server |
 | server.ingress.hosts | list | `[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}]` | Ingress hosts configuration |
 | server.ingress.tls | list | `[]` | Ingress TLS configuration |
+| server.initContainers | list | `[]` | Init containers for the server pod, as Kubernetes `Container` objects. They run to completion before the server starts and can mount `extraVolumes`, for example to build a CA bundle. |
 | server.jwt | object | `{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}}` | Secrets used to sign and validate HTTP bearer tokens. Left unset, each node generates a random secret on every start, which invalidates tokens across restarts and keeps them node-local. Setting the identical secret on every node makes bearers valid cluster-wide and activates follower to primary HTTP forwarding; `cluster.auth.enabled` derives the same thing from the replica PSK, so it is an alternative rather than an addition. |
 | server.jwt.decodingSecret | string | `""` | Decoding secret. Ignored when `existingSecret.name` is set. |
 | server.jwt.encodingSecret | string | `""` | Encoding secret. Ignored when `existingSecret.name` is set. |
@@ -548,7 +669,7 @@ pre-commit install
 | server.serviceMonitor.namespace | string | `""` | Namespace to deploy the ServiceMonitor |
 | server.serviceMonitor.path | string | `"/metrics"` | Path to scrape metrics from |
 | server.serviceMonitor.scrapeTimeout | string | `"10s"` | Timeout for scrape metrics request |
-| server.strategy | object | `{}` | Deployment update strategy. Empty lets the chart choose: `Recreate` when `hostNetwork` is set, because a rolling update would wait forever for a replacement pod that cannot bind host ports the outgoing pod still holds, and the Kubernetes default otherwise. |
+| server.strategy | object | `{}` | Deployment update strategy. Empty lets the chart choose: `Recreate` when `hostNetwork` is set, because a rolling update would wait forever for a replacement pod that cannot bind host ports the outgoing pod still holds; `Recreate` when persistence is enabled, because a rolling update starts the replacement server while the outgoing one is still running on the volume; `Recreate` when a volume from `extraVolumes` is mounted writable by the server or an init container, for the same reason, since `IGGY_PATH` can put the data directory there. Every volume source counts except `configMap`, `secret`, `downwardAPI`, `projected`, `image`, `emptyDir`, `ephemeral` and `gitRepo`, which cannot carry data from one pod to the next, and a source or mount with `readOnly: true` does not count. The Kubernetes default applies otherwise. |
 | server.tolerations | list | `[]` | Tolerations for server pods |
 | server.users.root.createSecret | bool | `true` | Create a secret for the root user credentials |
 | server.users.root.existingSecret.name | string | `""` | Name of existing secret for root credentials |

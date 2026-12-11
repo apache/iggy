@@ -18,17 +18,33 @@
 use super::command::Command;
 use thiserror::Error;
 
+/// Why a consensus header or frame was refused.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ConsensusError {
+    /// The `command` byte is not one that the typed header accepts.
     #[error("invalid command: expected {expected:?}, found {found:?}")]
-    InvalidCommand { expected: Command, found: Command },
+    InvalidCommand {
+        /// The command that the typed header accepts.
+        expected: Command,
+        /// The command that the frame carries.
+        found: Command,
+    },
 
+    /// The `size` field is not the frame length that the header requires.
     #[error("invalid size: expected {expected:?}, found {found:?}")]
-    InvalidSize { expected: u32, found: u32 },
+    InvalidSize {
+        /// The frame length in bytes that the header requires.
+        expected: u32,
+        /// The frame length in bytes that the frame carries.
+        found: u32,
+    },
 
+    /// A checksum does not match. No decoder in this crate returns it.
     #[error("invalid checksum")]
     InvalidChecksum,
 
+    /// The frame seal does not match the header bytes, see
+    /// [`ConsensusHeader::verify_frame`](super::ConsensusHeader::verify_frame).
     #[error(
         "{command:?}: header checksum {found:#034x} does not cover the frame (expected \
          {expected:#034x}){}",
@@ -41,41 +57,51 @@ pub enum ConsensusError {
         }
     )]
     FrameChecksumMismatch {
+        /// The command of the refused frame.
         command: Command,
+        /// The seal computed over the received header bytes.
         expected: u128,
+        /// The seal that the frame carries. Zero from a peer that predates the frame seal.
         found: u128,
     },
 
+    /// The frame belongs to another cluster. No decoder in this crate returns it.
     #[error("invalid cluster ID")]
     InvalidCluster,
 
+    /// A header field breaks a rule of its command. The text names the field and the rule.
     #[error("invalid field: {0}")]
     InvalidField(String),
 
     // -- Reserved for future consensus validation --
     // These variants exist in the original iggy_common implementation
     // and will be used when the consensus crate migrates to this crate.
+    /// A prepare with a nonzero `parent_padding`. Not returned yet.
     #[error("parent_padding must be 0")]
     PrepareParentPaddingNonZero,
 
+    /// A prepare with a nonzero `request_checksum_padding`. Not returned yet.
     #[error("request_checksum_padding must be 0")]
     PrepareRequestChecksumPaddingNonZero,
 
+    /// A [`CommitHeader`](super::CommitHeader) whose command is not `Commit`.
     #[error("command must be Commit")]
     CommitInvalidCommand,
 
-    #[error("size must be 256, found {0}")]
-    CommitInvalidSize(u32),
-
+    /// A [`ReplyHeader`](super::ReplyHeader) whose command is not `Reply`.
     #[error("command must be Reply")]
     ReplyInvalidCommand,
 
+    /// A reply with a nonzero `request_checksum_padding`. Not returned yet.
     #[error("request_checksum_padding must be 0")]
     ReplyRequestChecksumPaddingNonZero,
 
+    /// A reply with a nonzero `context_padding`. Not returned yet.
     #[error("context_padding must be 0")]
     ReplyContextPaddingNonZero,
 
+    /// The header bytes hold a value that a field type does not accept, such as an unknown
+    /// `command` byte.
     #[error("invalid bit pattern in header (enum discriminant out of range)")]
     InvalidBitPattern,
 
@@ -86,12 +112,17 @@ pub enum ConsensusError {
     // "Likely", not asserted: replica frames authenticate the byte (frame seal
     // or prepare identity) before this is raised, but a client `Request` has
     // neither checksum, so its byte stays unverifiable.
+    /// The `operation` byte names an operation that this build does not define.
     #[error(
         "operation {operation:#04x} is not known to this build; the sender likely runs \
          another release"
     )]
-    UnsupportedOperation { operation: u8 },
+    UnsupportedOperation {
+        /// The raw `operation` byte.
+        operation: u8,
+    },
 
+    /// A client-bound command (`Reply` or `Eviction`) arrived on the inbound path.
     #[error("client-bound command {0:?} cannot be dispatched on inbound path")]
     ClientBoundCommand(Command),
 }

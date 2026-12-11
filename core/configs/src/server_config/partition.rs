@@ -41,10 +41,12 @@
 use super::COMPONENT;
 use crate::ConfigurationError;
 use crate::common::validators::SEGMENT_MAX_SIZE_BYTES;
-use configs::ConfigEnv;
-use iggy_common::{IggyByteSize, Validatable};
+use configs::{ConfigEnv, DisplayFromStrOrNumber};
+use iggy_common::{IggyByteSize, IggyDuration, Validatable};
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 /// Mirrors `consensus::PIPELINE_PREPARE_QUEUE_MAX`.
 pub const DEFAULT_PARTITION_PREPARE_QUEUE_DEPTH: usize = 32;
@@ -63,12 +65,14 @@ pub const DEFAULT_PARTITION_PREPARE_QUEUE_DEPTH: usize = 32;
 /// batches) still holds and is looser, so the wire is what decides.
 pub const MAX_PARTITION_PREPARE_QUEUE_DEPTH: usize = 127;
 
-/// Most one segment can overshoot its size cap: rotation checks the cap AFTER
-/// appending, so a sealed segment runs up to one maximum batch past the
-/// per-topic `segment_size`, whose own ceiling is the compile-time
-/// [`SEGMENT_MAX_SIZE_BYTES`]. Tracks the shipped
-/// `message_bus.max_message_size`, which is what actually bounds an appendable
-/// batch.
+/// Most one segment can overshoot its size cap.
+///
+/// Rotation checks the cap AFTER appending, so a sealed segment runs up to one
+/// maximum batch past the per-topic `segment_size`, whose own ceiling is the
+/// compile-time [`SEGMENT_MAX_SIZE_BYTES`].
+///
+/// Tracks the shipped `message_bus.max_message_size`, which is what actually
+/// bounds an appendable batch.
 ///
 /// Mirrors `shard::SEGMENT_SIZE_OVERSHOOT_BYTES`, which the serving side uses as
 /// the floor of its admission divisor.
@@ -85,11 +89,13 @@ pub const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 pub const DEFAULT_TRANSFER_ARTIFACT_BYTES_MAX: u64 =
     SEGMENT_MAX_SIZE_BYTES + SEGMENT_SIZE_OVERSHOOT_BYTES;
 
-/// Mirrors the free const `shard::SERVED_SEGMENT_CACHE_BYTES_DEFAULT`: room for
-/// [`CONCURRENT_SERVED_SEGMENTS`] served segments at the size a SEALED one
-/// actually reaches, which is the artifact ceiling above, not the configured
-/// segment target. Sized off the target instead, two admitted pulls would not
-/// both fit and would evict each other on every chunk.
+/// Room for [`CONCURRENT_SERVED_SEGMENTS`] served segments at the size a
+/// SEALED one actually reaches.
+///
+/// That size is the artifact ceiling above, not the configured segment
+/// target. Sized off the target instead, two admitted pulls would not both
+/// fit and would evict each other on every chunk. Mirrors the free const
+/// `shard::SERVED_SEGMENT_CACHE_BYTES_DEFAULT`.
 pub const DEFAULT_TRANSFER_SERVED_CACHE_BYTES_MAX: u64 =
     CONCURRENT_SERVED_SEGMENTS * DEFAULT_TRANSFER_ARTIFACT_BYTES_MAX;
 
@@ -109,7 +115,11 @@ pub const DEFAULT_OFFSET_RESERVATION_LEASE: u32 = 64 * 1024;
 
 /// Serde fallback for a `[partition]` table that omits
 /// `offset_reservation_lease`.
-fn default_offset_reservation_lease() -> NonZeroU32 {
+#[expect(
+    clippy::expect_used,
+    reason = "DEFAULT_OFFSET_RESERVATION_LEASE is a nonzero literal"
+)]
+const fn default_offset_reservation_lease() -> NonZeroU32 {
     NonZeroU32::new(DEFAULT_OFFSET_RESERVATION_LEASE)
         .expect("DEFAULT_OFFSET_RESERVATION_LEASE is a nonzero literal")
 }
@@ -117,10 +127,12 @@ fn default_offset_reservation_lease() -> NonZeroU32 {
 /// Mirrors `partitions::EVICTED_RING_CAPACITY`.
 pub const DEFAULT_EVICTED_RING_CAPACITY: usize = 65536;
 
-/// Upper bound on `evicted_ring_capacity`. The ring exists per multi-replica
-/// partition, and each retained entry pins a full committed batch until the
-/// byte cap releases it to its segment, so worst-case pinned memory scales
-/// with the partition count. A typo guard, not a sizing endorsement.
+/// Upper bound on `evicted_ring_capacity`.
+///
+/// The ring exists per multi-replica partition, and each retained entry pins a
+/// full committed batch until the byte cap releases it to its segment, so
+/// worst-case pinned memory scales with the partition count. A typo guard, not
+/// a sizing endorsement.
 pub const MAX_EVICTED_RING_CAPACITY: usize = 65536;
 
 /// Mirrors `partitions::EVICTED_RING_BYTES_MAX`.
@@ -129,6 +141,34 @@ pub const DEFAULT_EVICTED_RING_BYTES_MAX: u64 = 64 * 1024 * 1024;
 /// Upper bound on `evicted_ring_bytes_max`, per partition. Whichever ring cap
 /// trips first evicts; this byte ceiling is the second typo guard.
 pub const MAX_EVICTED_RING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Shipped default for [`PartitionConfig::journal_memory_node_bytes_max`].
+pub const DEFAULT_JOURNAL_MEMORY_NODE_BYTES_MAX: u64 = 8 * 1024 * 1024 * 1024;
+
+fn default_journal_memory_node_bytes_max() -> IggyByteSize {
+    IggyByteSize::from(DEFAULT_JOURNAL_MEMORY_NODE_BYTES_MAX)
+}
+
+/// Shipped default for [`PartitionConfig::checkpoint_idle_delay`].
+pub const DEFAULT_CHECKPOINT_IDLE_DELAY: Duration = Duration::from_secs(30);
+
+/// Shipped default for [`PartitionConfig::checkpoint_max_delay`].
+pub const DEFAULT_CHECKPOINT_MAX_DELAY: Duration = Duration::from_mins(5);
+
+fn default_checkpoint_idle_delay() -> IggyDuration {
+    IggyDuration::new(DEFAULT_CHECKPOINT_IDLE_DELAY)
+}
+
+fn default_checkpoint_max_delay() -> IggyDuration {
+    IggyDuration::new(DEFAULT_CHECKPOINT_MAX_DELAY)
+}
+
+/// Shipped default for [`PartitionConfig::wal_reload_node_bytes_max`].
+pub const DEFAULT_WAL_RELOAD_NODE_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+fn default_wal_reload_node_bytes_max() -> IggyByteSize {
+    IggyByteSize::from(DEFAULT_WAL_RELOAD_NODE_BYTES_MAX)
+}
 
 /// Shipped default for [`PartitionConfig::dedup_clients_max`]; pinned against
 /// the runtime constant by a bootstrap assert.
@@ -152,12 +192,16 @@ pub const PARTITION_CONSUMER_OFFSETS_DEFAULT: usize = 4096;
 /// over-limit state while the shipped default remains much smaller.
 pub const PARTITION_CONSUMER_OFFSETS_CEILING: usize = 1 << 18;
 
-fn default_consumer_offsets_max() -> usize {
+const fn default_consumer_offsets_max() -> usize {
     PARTITION_CONSUMER_OFFSETS_DEFAULT
 }
 
+/// Default of `partition.wal_bytes_max`, 256 MiB.
 pub const DEFAULT_PARTITION_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
+/// Smallest `partition.wal_bytes_max`: room for the retained commit-point
+/// prepare and one successor of the largest size, 64 MiB plus 4 KiB each.
 pub const MIN_PARTITION_WAL_BYTES_MAX: u64 = 2 * (64 * 1024 * 1024 + 4096);
+/// Largest `partition.wal_bytes_max`, 4 GiB.
 pub const MAX_PARTITION_WAL_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
 
 fn default_wal_bytes_max() -> IggyByteSize {
@@ -173,11 +217,12 @@ fn default_repair_memory_bytes_max() -> IggyByteSize {
 /// barrier it is meant to amortize.
 pub const MAX_PARTITION_WAL_GROUP_COMMIT_DELAY_MICROS: u64 = 10_000;
 
-fn default_wal_group_commit_delay_micros() -> u64 {
+const fn default_wal_group_commit_delay_micros() -> u64 {
     0
 }
 
 /// Capacity tunables for the per-partition consensus plane.
+#[serde_as]
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct PartitionConfig {
     /// Active WAL and pending prepare budget per persisted partition.
@@ -210,6 +255,8 @@ pub struct PartitionConfig {
     #[serde(default = "default_wal_group_commit_delay_micros")]
     #[config_env(leaf)]
     pub wal_group_commit_delay_micros: u64,
+    /// Verify the checksum of batches read from segment storage. A batch that
+    /// fails the check is reported, not served.
     #[serde(default = "default_validate_checksum")]
     pub validate_checksum: bool,
     /// Depth of a partition's prepare queue: how many uncommitted produce /
@@ -275,6 +322,46 @@ pub struct PartitionConfig {
     #[config_env(leaf)]
     pub evicted_ring_bytes_max: IggyByteSize,
 
+    /// Node-wide budget for the journal memory of all partitions: the
+    /// resident ops that wait for their flush, the evicted rings, and the
+    /// held state machine commands, each at its allocated size. Split evenly
+    /// across the shards that own partitions, because a shard can shed only
+    /// its own partitions ([`Self::journal_memory_shard_bytes_max`]). Past its
+    /// share a shard releases ring batches to their segments, asks flushes
+    /// through the commit point, and for what no flush covers drops the oldest
+    /// ring entries and releases checkpointed commands. Every ring keeps its
+    /// newest entry. Must be > 0, and must leave each shard at least 1 byte.
+    #[serde(default = "default_journal_memory_node_bytes_max")]
+    #[config_env(leaf)]
+    pub journal_memory_node_bytes_max: IggyByteSize,
+
+    /// A partition with an op above its WAL checkpoint comes due for a
+    /// checkpoint this long after its last op, or at
+    /// [`Self::checkpoint_max_delay`] after its first op since its last
+    /// checkpoint, whichever comes first. A boot then loads the ops above the
+    /// checkpoint only. Must be > 0 and at most the max delay.
+    #[serde(default = "default_checkpoint_idle_delay")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub checkpoint_idle_delay: IggyDuration,
+
+    /// The longest a partition that never goes quiet waits for a checkpoint
+    /// after its first op since its last one. Must be > 0.
+    #[serde(default = "default_checkpoint_max_delay")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[config_env(leaf)]
+    pub checkpoint_max_delay: IggyDuration,
+
+    /// Node-wide cap on the partition WAL bytes above the checkpoints, which
+    /// a boot loads into memory again. Split evenly across the shards that own
+    /// partitions ([`Self::wal_reload_shard_bytes_max`]). Past its share a
+    /// shard queues checkpoints for the partitions whose first op since their
+    /// checkpoint is oldest, until the queued bytes cover the excess. Must be > 0, and
+    /// must leave each shard at least 1 byte.
+    #[serde(default = "default_wal_reload_node_bytes_max")]
+    #[config_env(leaf)]
+    pub wal_reload_node_bytes_max: IggyByteSize,
+
     /// Byte budget for segment payloads a SERVING shard keeps resident to
     /// answer state-transfer chunk requests, per shard (so the process-wide
     /// bound is this times the shard count).
@@ -299,6 +386,14 @@ pub struct PartitionConfig {
 
 impl Validatable<ConfigurationError> for PartitionConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_wal_and_queues()?;
+        self.validate_memory_budgets()
+    }
+}
+
+impl PartitionConfig {
+    /// The WAL, the prepare queue and the per-partition client tables.
+    fn validate_wal_and_queues(&self) -> Result<(), ConfigurationError> {
         let repair_bytes = self.repair_memory_bytes_max.as_bytes_u64();
         if repair_bytes == 0 || usize::try_from(repair_bytes).is_err() {
             eprintln!("{COMPONENT} partition.repair_memory_bytes_max must fit in usize and be > 0");
@@ -362,6 +457,12 @@ impl Validatable<ConfigurationError> for PartitionConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
+
+    /// The evicted ring, the state-transfer budgets, the node-wide memory
+    /// budgets and the checkpoint delays.
+    fn validate_memory_budgets(&self) -> Result<(), ConfigurationError> {
         if self.evicted_ring_capacity == 0 {
             eprintln!("{COMPONENT} partition.evicted_ring_capacity must be > 0");
             return Err(ConfigurationError::InvalidConfigurationValue);
@@ -404,7 +505,45 @@ impl Validatable<ConfigurationError> for PartitionConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        if self.journal_memory_node_bytes_max.as_bytes_u64() == 0 {
+            eprintln!("{COMPONENT} partition.journal_memory_node_bytes_max must be > 0");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.checkpoint_max_delay.is_zero() {
+            eprintln!("{COMPONENT} partition.checkpoint_max_delay must be > 0");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.checkpoint_idle_delay.is_zero()
+            || self.checkpoint_idle_delay.get_duration() > self.checkpoint_max_delay.get_duration()
+        {
+            eprintln!(
+                "{COMPONENT} partition.checkpoint_idle_delay ({}) must be > 0 and at most \
+                 partition.checkpoint_max_delay ({})",
+                self.checkpoint_idle_delay, self.checkpoint_max_delay
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.wal_reload_node_bytes_max.as_bytes_u64() == 0 {
+            eprintln!("{COMPONENT} partition.wal_reload_node_bytes_max must be > 0");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
         Ok(())
+    }
+}
+
+impl PartitionConfig {
+    /// The part of [`Self::journal_memory_node_bytes_max`] that each of
+    /// `shards` shards sheds its rings against.
+    #[must_use]
+    pub fn journal_memory_shard_bytes_max(&self, shards: u16) -> u64 {
+        self.journal_memory_node_bytes_max.as_bytes_u64() / u64::from(shards).max(1)
+    }
+
+    /// The part of [`Self::wal_reload_node_bytes_max`] that each of `shards`
+    /// shards queues checkpoints against.
+    #[must_use]
+    pub fn wal_reload_shard_bytes_max(&self, shards: u16) -> u64 {
+        self.wal_reload_node_bytes_max.as_bytes_u64() / u64::from(shards).max(1)
     }
 }
 
@@ -662,6 +801,140 @@ mod tests {
             ..PartitionConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn given_checkpoint_delays_when_loading_config_should_default_when_omitted_and_reject_bad_pairs()
+     {
+        let omitted: PartitionConfig = serde_json::from_str(&partial_table(None)).unwrap();
+        assert_eq!(
+            omitted.checkpoint_idle_delay.get_duration(),
+            DEFAULT_CHECKPOINT_IDLE_DELAY,
+            "older configuration files use the shipped idle delay"
+        );
+        assert_eq!(
+            omitted.checkpoint_max_delay.get_duration(),
+            DEFAULT_CHECKPOINT_MAX_DELAY,
+            "older configuration files use the shipped max delay"
+        );
+        let names = crate::server_config::server::ServerConfig::all_env_var_names();
+        for name in [
+            "IGGY_PARTITION_CHECKPOINT_IDLE_DELAY",
+            "IGGY_PARTITION_CHECKPOINT_MAX_DELAY",
+        ] {
+            assert!(names.contains(&name), "missing {name}");
+        }
+        let shipped = PartitionConfig::default();
+        assert_eq!(
+            (
+                shipped.checkpoint_idle_delay.get_duration(),
+                shipped.checkpoint_max_delay.get_duration()
+            ),
+            (DEFAULT_CHECKPOINT_IDLE_DELAY, DEFAULT_CHECKPOINT_MAX_DELAY),
+            "config.toml and the serde defaults ship the same delays"
+        );
+
+        let parsed: PartitionConfig = serde_json::from_str(&partial_table(None).replace(
+            r#""prepare_queue_depth": 32,"#,
+            r#""prepare_queue_depth": 32, "checkpoint_idle_delay": "2 s", "checkpoint_max_delay": "1 min","#,
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed.checkpoint_idle_delay.get_duration(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            parsed.checkpoint_max_delay.get_duration(),
+            Duration::from_secs(60)
+        );
+        assert!(parsed.validate().is_ok());
+
+        let delays = |idle: &str, max: &str| PartitionConfig {
+            checkpoint_idle_delay: idle.parse().unwrap(),
+            checkpoint_max_delay: max.parse().unwrap(),
+            ..PartitionConfig::default()
+        };
+        assert!(delays("5 min", "5 min").validate().is_ok(), "equal delays");
+        assert!(delays("0", "5 min").validate().is_err(), "zero idle delay");
+        assert!(
+            delays("disabled", "5 min").validate().is_err(),
+            "disabled idle delay"
+        );
+        assert!(delays("30 s", "0").validate().is_err(), "zero max delay");
+        assert!(
+            delays("6 min", "5 min").validate().is_err(),
+            "idle above max"
+        );
+    }
+
+    #[test]
+    fn given_a_node_ring_budget_when_loading_config_should_default_when_omitted_and_reject_zero() {
+        let omitted: PartitionConfig = serde_json::from_str(&partial_table(None)).unwrap();
+        assert_eq!(
+            omitted.journal_memory_node_bytes_max.as_bytes_u64(),
+            DEFAULT_JOURNAL_MEMORY_NODE_BYTES_MAX,
+            "older configuration files use the shipped node-wide budget"
+        );
+        assert_eq!(
+            PartitionConfig::default()
+                .journal_memory_node_bytes_max
+                .as_bytes_u64(),
+            DEFAULT_JOURNAL_MEMORY_NODE_BYTES_MAX,
+            "config.toml and the serde default ship the same budget"
+        );
+        let config = PartitionConfig {
+            journal_memory_node_bytes_max: IggyByteSize::from(0_u64),
+            ..PartitionConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn given_a_node_reload_budget_when_loading_config_should_default_split_and_reject_zero() {
+        const NODE_BYTES: u64 = 1024;
+        let omitted: PartitionConfig = serde_json::from_str(&partial_table(None)).unwrap();
+        assert_eq!(
+            omitted.wal_reload_node_bytes_max.as_bytes_u64(),
+            DEFAULT_WAL_RELOAD_NODE_BYTES_MAX,
+            "older configuration files use the shipped reload budget"
+        );
+        assert_eq!(
+            PartitionConfig::default()
+                .wal_reload_node_bytes_max
+                .as_bytes_u64(),
+            DEFAULT_WAL_RELOAD_NODE_BYTES_MAX,
+            "config.toml and the serde default ship the same budget"
+        );
+        assert!(
+            crate::server_config::server::ServerConfig::all_env_var_names()
+                .contains(&"IGGY_PARTITION_WAL_RELOAD_NODE_BYTES_MAX")
+        );
+        let config = |bytes: u64| PartitionConfig {
+            wal_reload_node_bytes_max: IggyByteSize::from(bytes),
+            ..PartitionConfig::default()
+        };
+        assert!(config(0).validate().is_err());
+        assert_eq!(
+            config(NODE_BYTES).wal_reload_shard_bytes_max(4),
+            NODE_BYTES / 4
+        );
+        assert_eq!(config(NODE_BYTES).wal_reload_shard_bytes_max(2048), 0);
+    }
+
+    #[test]
+    fn given_a_node_ring_budget_when_split_should_give_each_shard_an_equal_share() {
+        const NODE_BYTES: u64 = 1024;
+        let config = PartitionConfig {
+            journal_memory_node_bytes_max: IggyByteSize::from(NODE_BYTES),
+            ..PartitionConfig::default()
+        };
+        assert_eq!(config.journal_memory_shard_bytes_max(1), NODE_BYTES);
+        assert_eq!(config.journal_memory_shard_bytes_max(4), NODE_BYTES / 4);
+        assert_eq!(
+            config.journal_memory_shard_bytes_max(2048),
+            0,
+            "more shards than bytes leaves a share of nothing"
+        );
     }
 
     #[test]

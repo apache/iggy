@@ -78,7 +78,7 @@ const CONVERSION_MARKER: &str = "partition repair floor unreachable; converting 
 /// A wiped member whose storage began more than the storage-epoch skew after
 /// the partition was created joins awaiting a transfer instead of repairing.
 const LOST_STORAGE_MARKER: &str = "waiting for a member that kept its history";
-const INSTALL_MARKER: &str = "partition state transfer installed";
+pub(super) const INSTALL_MARKER: &str = "partition state transfer installed";
 const INSTALL_FAILED_MARKER: &str = "partition state transfer install failed";
 /// The `OfferErasesHeldOps` reason, logged inside an [`INSTALL_FAILED_MARKER`]
 /// line.
@@ -86,13 +86,13 @@ const HELD_OPS_INSTALL_MARKER: &str = "would erase held ops";
 /// Logged once per transfer, at the last byte of the last artifact. The
 /// descriptor-time "serving" line only proves a request ARRIVED; this proves the
 /// pull ran.
-const FULLY_SERVED_MARKER: &str = "partition state transfer fully served";
+pub(super) const FULLY_SERVED_MARKER: &str = "partition state transfer fully served";
 const ABANDON_MARKER: &str =
     "partition state transfer stalled past its retry budget; abandoning with a backed-off re-arm";
 /// The second route off a dead transfer peer. A replica parked in
 /// `AwaitingTarget` re-arms the moment it adopts a StartView, and with the
 /// stock config that beats the stall budget every time: the budget needs six
-/// rounds of `repair_retry_interval` (~6s) while `heartbeat_timeout` elects
+/// rounds of `repair_retry_interval` (~6s) while `commit_busy_heartbeat_timeout` elects
 /// the new primary in 5s. Both routes prove the same thing - the replica did
 /// not retry into the corpse - so a spec that pins one is asserting on
 /// scheduler luck.
@@ -307,6 +307,61 @@ async fn given_evicted_ring_wider_than_repair_chunk_when_node_restarts_with_data
     restart_lagging_node_and_await_install(harness).await;
 }
 
+/// A replica that awaits a transfer acknowledges nothing, and a pair commits
+/// nothing without it. With nothing committed, only a transfer of the empty
+/// state ends that wait.
+#[iggy_harness(cluster_nodes = 2, server(sharding.cpu_allocation = "0..1"))]
+async fn given_a_pair_with_nothing_committed_when_one_replica_loses_its_partition_should_install_an_empty_transfer_and_commit_a_send(
+    harness: &mut TestHarness,
+) {
+    const WIPED_NODE: usize = 1;
+    let client = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a root client to the node");
+    seed_topic(&client, None, None).await;
+    drop(client);
+    sleep(Duration::from_secs(1)).await;
+
+    harness.stop_node(WIPED_NODE).expect("stop node 1");
+    let segment = walk(&harness.node(WIPED_NODE).data_path(), &mut |path| {
+        is_segment_log(path)
+    })
+    .expect("node 1 holds the first segment of the partition");
+    // The node keeps its record of the partition, so it returns as a member
+    // that lost its history and awaits a transfer.
+    std::fs::remove_dir_all(segment.parent().expect("partition directory"))
+        .expect("remove the partition directory of node 1");
+    harness.restart_node(WIPED_NODE).expect("restart node 1");
+
+    await_marker(harness, WIPED_NODE, INSTALL_MARKER).await;
+    let deadline = Instant::now() + TRANSFER_BUDGET;
+    loop {
+        if let Some(client) = connect_any(harness, &[0, WIPED_NODE]).await {
+            let mut messages =
+                vec![IggyMessage::from_str("after-the-empty-transfer").expect("message")];
+            if client
+                .send_messages(
+                    &Identifier::named(STREAM_NAME).expect("stream identifier"),
+                    &Identifier::named(TOPIC_NAME).expect("topic identifier"),
+                    &Partitioning::partition_id(PARTITION_ID),
+                    &mut messages,
+                )
+                .await
+                .is_ok()
+                && poll_count(&client, 1).await == Ok(1)
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no send committed on the pair after node 1 installed the empty transfer"
+        );
+        sleep(MARKER_POLL).await;
+    }
+}
+
 #[iggy_harness(
     cluster_nodes = 5,
     server(
@@ -387,8 +442,8 @@ async fn given_transfer_peer_dies_when_stalled_should_leave_dead_peer_and_recove
     let abandons_before_kill = harness.node(2).stdout_occurrences(ABANDON_MARKER);
     let rearms_before_kill = harness.node(2).stdout_occurrences(REARM_ON_VIEW_MARKER);
     harness
-        .stop_node(0)
-        .expect("stop the serving peer (node 0)");
+        .kill_node(0)
+        .expect("kill the serving peer during the transfer");
 
     // The pull was in flight against a peer that is gone, so node 2 must leave
     // the dead session by one of the two routes off it, whichever fires first.
@@ -1308,7 +1363,7 @@ async fn await_marker_any(harness: &TestHarness, nodes: &[usize], marker: &str) 
     }
 }
 
-async fn await_marker(harness: &TestHarness, node: usize, marker: &str) {
+pub(super) async fn await_marker(harness: &TestHarness, node: usize, marker: &str) {
     let deadline = Instant::now() + TRANSFER_BUDGET;
     while !harness.node(node).stdout_contains(marker) {
         assert!(

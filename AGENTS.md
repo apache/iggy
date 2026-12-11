@@ -74,6 +74,7 @@ cargo test -p <crate>                                      # step 4
 ./scripts/ci/python-sdk-version-sync.sh
 ./scripts/ci/uv-lock-check.sh
 ./scripts/ci/binary-artifacts.sh --check
+./scripts/ci/file-length.sh --check
 ./scripts/ci/third-party-licenses.sh --validate --manifest <path>
 
 # Run things
@@ -110,6 +111,7 @@ iggy/
 │   └── metadata, partitions, server_common, configs_derive, clock, tools
 ├── foreign/              Java / .NET / Python / Go / C++ / Node.js / Swift SDKs
 ├── bdd/                  Cross-language BDD (Gherkin)
+├── docs/                 Docs pages (MDX) of iggy.apache.org/docs
 ├── examples/             Per-SDK runnable examples
 ├── helm/                 Helm charts
 ├── web/                  Web UI
@@ -127,6 +129,7 @@ iggy/
 | Integration tests     | `core/integration/tests/`                |
 | Cross-SDK BDD         | `bdd/`                                   |
 | Benchmark suite       | `core/bench/`                            |
+| Docs pages            | `docs/`                                  |
 
 ## Skills
 
@@ -143,6 +146,7 @@ suggest `/team-review <target>` in Claude Code or `$team-review <target>`
 in Codex.
 
 - [team-review](.claude/skills/team-review/SKILL.md) - four expert review of a PR, branch, or ref range
+- [fix-review-comments](.claude/skills/fix-review-comments/SKILL.md) - walk through a PR's review comments one at a time, fixes run in background agents
 
 `team-review` reads its [execution instructions](.claude/skills/team-review/references/execution.md)
 for target preparation and client-specific agent tools. Run
@@ -220,7 +224,7 @@ cargo test -p integration -- mcp::should_list_tools
 - **`test_logs/` grows quickly.** Wipe between major refactors.
 - **Miri only covers `binary_protocol` + `consensus`.** Cannot emulate `io_uring` syscalls. do not try to expand Miri to crates that pull `compio`.
 - **Integration crate has no `--test` target.** Filter by test path inside the single `mod.rs` binary.
-- **The integration harness runs prebuilt binaries and never builds them.** `Command::cargo_bin` only resolves a path, so a stale `iggy-server` or `iggy-mcp` is used silently. CI restores revision-checked artifacts from the runtime and Rust test builds; a local run does not build them, and a stale binary fails in ways that look like the change under test. Rebuild after anything that touches a launched binary or its config.
+- **The integration harness runs prebuilt binaries and never builds them.** `cargo_bin_path` only resolves a path, so a stale `iggy-server` or `iggy-mcp` is used silently. CI restores revision-checked artifacts from the runtime and Rust test builds; a local run does not build them, and a stale binary fails in ways that look like the change under test. Rebuild after anything that touches a launched binary or its config.
 
 ## Local state directories
 
@@ -236,7 +240,11 @@ Created by server or tests. Gitignored. Safe to delete to reset:
 - Conventional commits with scope: `feat(server): ...`. Subject <= 72 chars. Allowed types/scopes enforced by `.github/workflows/pr-title.yml`.
 - Body: why before what. No bullet lists of files changed.
 - Co-authored-by trailer when applicable.
+- A user-facing change updates `docs/` in the same PR, for example a new config key, CLI argument or SDK method. The connectors docs live in apache/iggy-connectors. See the Docs section of CONTRIBUTING.md.
 - Workspace + SDK versions sync via `scripts/extract-version.sh` and `scripts/ci/{sync-rust,python-sdk}-version{,-sync}.sh`.
+- When changing replica messages, state transfer formats or replicated behavior, check the bump rules for `REPLICA_WIRE_REVISION` in `core/binary_protocol/src/version.rs`. Keep the metadata and partition transfer format tests in step with the wire revision.
+- Before each stable server release, review `RELEASE_COMPATIBILITY` in `core/server/src/release_compatibility.rs`. Use the exact version from `core/server/Cargo.toml`. List a release only after verifying mixed-version operation in both directions, including state transfer, replicated operations, storage, HTTP relay and peer-dependent configuration defaults. Every pair in a compatible group needs a direct entry.
+- Freeze each stable release's row in `PUBLISHED`, including an empty list. Record the literal protocol, replica wire revision, storage marker and metadata transfer formats from that release. Preserve published rows and records across release branches and master. Reconcile sibling branches before adding a pair. Run `cargo test -p server --lib release_compatibility` when reviewing the table.
 - Crate publish chain verified by `scripts/verify-crates-publish.sh` against `cargo-http-registry`.
 - Third-party license enumeration: `scripts/ci/third-party-licenses.sh` (ASF policy).
 

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! `Display` impls of the shared sections, used to print the loaded config.
+
 use super::server::{
     ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, MessagesMaintenanceConfig,
     TelemetryConfig, TelemetryLogsConfig, TelemetryTracesConfig,
@@ -72,8 +74,8 @@ impl Display for HttpMetricsConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ enabled: {}, endpoint: {} }}",
-            self.enabled, self.endpoint
+            "{{ enabled: {}, endpoint: {}, topic_gauges: {} }}",
+            self.enabled, self.endpoint, self.topic_gauges
         )
     }
 }

@@ -273,6 +273,19 @@ pub struct Finished {
 
 /// Runs `args` in `image` until the client exits, at most `limit`. Blocks the calling thread.
 pub fn run_to_end(image: &str, args: &[String], limit: Duration) -> Finished {
+    run_mounted_to_end(image, args, &[], limit)
+}
+
+/// [`run_to_end`] with each `(host, container)` directory of `mounts` mounted read-only.
+pub fn run_mounted_to_end(
+    image: &str,
+    args: &[String],
+    mounts: &[(&str, &str)],
+    limit: Duration,
+) -> Finished {
+    let volumes = mounts
+        .iter()
+        .flat_map(|(host, container)| ["-v".to_string(), format!("{host}:{container}:ro")]);
     let output = Command::new("timeout")
         .args(["--kill-after=10s", &format!("{}s", limit.as_secs())])
         .args([
@@ -283,8 +296,9 @@ pub fn run_to_end(image: &str, args: &[String], limit: Duration) -> Finished {
             "never",
             "--network",
             "host",
-            image,
         ])
+        .args(volumes)
+        .arg(image)
         .args(args)
         .output()
         .expect("run a client container");

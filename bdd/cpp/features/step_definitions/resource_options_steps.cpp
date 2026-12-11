@@ -93,11 +93,11 @@ iggy::Identifier TopicIdentifier(const bdd::GlobalContext &context) {
 }
 
 iggy::StreamDetails FetchStream(bdd::GlobalContext &context) {
-    return bdd::sdk_client(context).GetStream(StreamIdentifier(context));
+    return bdd::sdk_client(context).GetStream(StreamIdentifier(context)).value();
 }
 
 iggy::TopicDetails FetchTopic(bdd::GlobalContext &context) {
-    return bdd::sdk_client(context).GetTopic(StreamIdentifier(context), TopicIdentifier(context));
+    return bdd::sdk_client(context).GetTopic(StreamIdentifier(context), TopicIdentifier(context)).value();
 }
 
 iggy::UserInfoDetails FetchUser(bdd::GlobalContext &context) {

@@ -61,6 +61,7 @@ use crate::coordinator::partition::{LoadError, PartitionLog, Stop, Stopped, TAIL
 use crate::coordinator::record::{Announcement, Body, CommittedOffset};
 use crate::coordinator::replay::{GroupOffsets, PartitionState, TopicPartition};
 use crate::group::{GroupCoordinator, GroupHome, GroupRemoval, GroupSnapshot};
+use crate::observability::CoordinatorCensus;
 use crate::protocol::api::{ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_NOT_COORDINATOR};
 
 /// Partitions of the coordinator log.
@@ -274,6 +275,8 @@ pub struct Coordination {
     /// Each expired group whose deletion in Iggy failed, and since when.
     failing: Mutex<HashMap<String, Instant>>,
     holds: ExpiryHolds,
+    /// When the lease loop last read this gateway's share of the partitions from Iggy.
+    lease_read: Mutex<Instant>,
     cancel: CancellationToken,
 }
 
@@ -413,6 +416,7 @@ impl Coordination {
             expiring: tokio::sync::Mutex::new(()),
             failing: Mutex::new(HashMap::new()),
             holds: ExpiryHolds::default(),
+            lease_read: Mutex::new(Instant::now()),
             cancel,
         });
         groups.set_home(Arc::clone(&this) as Arc<dyn GroupHome>);
@@ -507,6 +511,22 @@ impl Coordination {
                  FindCoordinator answers COORDINATOR_NOT_AVAILABLE (15) for them until this \
                  gateway restarts with a list that names it"
             );
+        }
+    }
+
+    /// The partitions this gateway serves, and the age of its lease, for the metrics.
+    #[must_use]
+    pub fn census(&self) -> CoordinatorCensus {
+        let mut served: Vec<u32> = self.served().keys().copied().collect();
+        served.sort_unstable();
+        let lease_read = *self
+            .lease_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        CoordinatorCensus {
+            served,
+            partitions: PARTITIONS,
+            lease_age: lease_read.elapsed(),
         }
     }
 
@@ -717,11 +737,11 @@ impl Coordination {
                     };
                     match read {
                         Ok(Some(assigned)) => {
-                            last_read = Instant::now();
+                            last_read = self.read_lease_now();
                             self.reconcile(&assigned);
                         }
                         Ok(None) => {
-                            last_read = Instant::now();
+                            last_read = self.read_lease_now();
                             self.release_all(Stop::Released).await;
                             if self.leasing.is_cancelled() {
                                 return;
@@ -1280,7 +1300,7 @@ impl Coordination {
         // deadline, so no commit lands while a deletion can.
         let calls = OffsetCalls::new(deadline).keeping(deletion);
         let failed = self.delete_in_iggy(&in_iggy, listing, &calls).await;
-        let mut drops: HashMap<u32, (&PartitionLog, Vec<Body>)> = HashMap::new();
+        let mut drops: HashMap<u32, (&PartitionLog, Vec<&str>)> = HashMap::new();
         let mut kept_in_iggy = 0_usize;
         for expiry in still
             .into_iter()
@@ -1292,9 +1312,7 @@ impl Coordination {
                 .entry(expiry.log.partition)
                 .or_insert_with(|| (expiry.log.as_ref(), Vec::new()))
                 .1
-                .push(Body::GroupOffsetsExpired {
-                    group_id: expiry.group_id.clone(),
-                });
+                .push(expiry.group_id.as_str());
         }
         if kept_in_iggy > 0 {
             warn!(
@@ -1305,9 +1323,17 @@ impl Coordination {
             );
         }
         // Still fenced by `calls`, so no commit lands between the deletion in Iggy and the one in
-        // the log.
-        for (log, bodies) in drops.into_values() {
-            append_drops(log, bodies, "expired offsets").await;
+        // the log, and none queues in `__consumer_offsets` before the group's deletion.
+        for (log, groups) in drops.into_values() {
+            let bodies = groups
+                .iter()
+                .map(|group_id| Body::GroupOffsetsExpired {
+                    group_id: (*group_id).to_owned(),
+                })
+                .collect();
+            let dropped = append_drops(log, bodies, "expired offsets").await;
+            self.bridge
+                .append_group_deletions(groups[..dropped].iter().copied());
         }
     }
 
@@ -1430,13 +1456,14 @@ impl Coordination {
             self.remember_deletion(&deleted);
             let logs: Vec<Arc<PartitionLog>> = self.served().values().cloned().collect();
             for log in logs {
-                if let Err(error) = forget_topic(&log, &deleted).await {
-                    warn!(
+                match forget_topic(&log, &deleted).await {
+                    Ok(removed) => self.bridge.append_topic_deletion(&deleted.name, &removed),
+                    Err(error) => warn!(
                         partition = log.partition,
                         topic = deleted.name,
                         error,
                         "could not remove a deleted topic's offsets from the coordinator log; the next sweep tries again"
-                    );
+                    ),
                 }
             }
         }
@@ -1496,13 +1523,14 @@ impl Coordination {
     /// Removes from `log` the offsets of each topic Iggy deleted within [`DELETION_MEMORY`].
     async fn forget_recent_deletions(&self, log: &PartitionLog) {
         for deleted in self.recent_deletions() {
-            if let Err(error) = forget_topic(log, &deleted).await {
-                debug!(
+            match forget_topic(log, &deleted).await {
+                Ok(removed) => self.bridge.append_topic_deletion(&deleted.name, &removed),
+                Err(error) => debug!(
                     partition = log.partition,
                     topic = deleted.name,
                     error,
                     "could not remove a deleted topic's offsets from the coordinator log"
-                );
+                ),
             }
         }
     }
@@ -1515,6 +1543,16 @@ impl Coordination {
             .filter(|(at, _)| at.elapsed() < DELETION_MEMORY)
             .map(|(_, deleted)| deleted.clone())
             .collect()
+    }
+
+    /// Notes that the lease loop read the lease now, and returns now.
+    fn read_lease_now(&self) -> Instant {
+        let now = Instant::now();
+        *self
+            .lease_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = now;
+        now
     }
 
     fn served(&self) -> std::sync::RwLockReadGuard<'_, HashMap<u32, Arc<PartitionLog>>> {
@@ -1579,18 +1617,23 @@ async fn warn_when_lost(lost: impl Future<Output = ()>, cancel: CancellationToke
 }
 
 /// Appends `bodies`, records that drop groups or their offsets, a bounded number at a time.
-async fn append_drops(log: &PartitionLog, mut bodies: Vec<Body>, what: &str) {
-    while !bodies.is_empty() {
-        let rest = bodies.split_off(bodies.len().min(DROPS_PER_APPEND));
-        if let Err(error) = log.append(bodies).await {
+/// Returns how many it appended: the first ones, up to the append that failed.
+async fn append_drops(log: &PartitionLog, bodies: Vec<Body>, what: &str) -> usize {
+    let mut appended = 0;
+    let mut bodies = bodies.into_iter().peekable();
+    while bodies.peek().is_some() {
+        let chunk: Vec<Body> = bodies.by_ref().take(DROPS_PER_APPEND).collect();
+        let count = chunk.len();
+        if let Err(error) = log.append(chunk).await {
             debug!(
                 partition = log.partition,
                 error, what, "could not drop from the log"
             );
-            return;
+            break;
         }
-        bodies = rest;
+        appended += count;
     }
+    appended
 }
 
 /// Whether `state` holds the state of `group_id`, or an offset of it.
@@ -1602,23 +1645,38 @@ fn logs_group(state: &PartitionState, group_id: &str) -> bool {
             .is_some_and(|offsets| offsets.entries.values().any(Option::is_some))
 }
 
-/// Removes from `log` the offsets that `deleted` takes, when it holds any.
+/// Removes from `log` the offsets that `deleted` takes, when it holds any. Returns the group and
+/// partition of each committed offset it removed.
 ///
 /// # Errors
 ///
 /// The Kafka code of the failed append.
-async fn forget_topic(log: &PartitionLog, deleted: &DeletedTopic) -> Result<(), i16> {
-    let holds = log
-        .with_state(|state| state.holds_topic(&deleted.name, deleted.incarnation))
+async fn forget_topic(
+    log: &PartitionLog,
+    deleted: &DeletedTopic,
+) -> Result<Vec<(String, i32)>, i16> {
+    let (holds, removed) = log
+        .with_state(|state| {
+            let removed = state
+                .topic_offsets(&deleted.name, deleted.incarnation)
+                .into_iter()
+                .map(|(group, partition)| (group.to_owned(), partition))
+                .collect::<Vec<_>>();
+            (
+                state.holds_topic(&deleted.name, deleted.incarnation),
+                removed,
+            )
+        })
         .await;
     if !holds {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let body = Body::TopicOffsetsDeleted {
         topic: deleted.name.clone(),
         incarnation: deleted.incarnation,
     };
-    log.append(vec![body]).await.map(drop)
+    log.append(vec![body]).await?;
+    Ok(removed)
 }
 
 #[async_trait]

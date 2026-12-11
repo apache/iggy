@@ -22,7 +22,7 @@ use cucumber::{given, then, when};
 use iggy::prelude::{Identifier, StreamClient, UserClient};
 
 #[given("I have a cluster node that cannot reach quorum")]
-pub async fn given_node_without_quorum(world: &mut GlobalContext) {
+pub fn given_node_without_quorum(world: &mut GlobalContext) {
     world.server_addr = Some(no_quorum_address());
 }
 
@@ -55,7 +55,7 @@ pub async fn when_sign_in_to_node(world: &mut GlobalContext) {
 }
 
 #[then(regex = r"^the call should fail with error code (\d+)$")]
-pub async fn then_call_fails_with_code(world: &mut GlobalContext, code: u32) {
+pub fn then_call_fails_with_code(world: &mut GlobalContext, code: u32) {
     let error = world
         .last_call_result
         .take()

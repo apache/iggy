@@ -40,9 +40,9 @@ pub enum ClusterNodesValue {
 impl ClusterNodesValue {
     pub fn variants(&self) -> Vec<Option<usize>> {
         match self {
-            ClusterNodesValue::None => vec![None],
-            ClusterNodesValue::Single(n) => vec![Some(*n)],
-            ClusterNodesValue::Matrix(v) => v.iter().map(|n| Some(*n)).collect(),
+            Self::None => vec![None],
+            Self::Single(n) => vec![Some(*n)],
+            Self::Matrix(v) => v.iter().map(|n| Some(*n)).collect(),
         }
     }
 }
@@ -117,62 +117,56 @@ pub enum Transport {
 }
 
 impl Transport {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Transport::Tcp => "tcp",
-            Transport::TcpTlsSelfSigned => "tcp_tls_self_signed",
-            Transport::TcpTlsGenerated => "tcp_tls_generated",
-            Transport::Http => "http",
-            Transport::Quic => "quic",
-            Transport::WebSocket => "websocket",
-            Transport::WebSocketTlsSelfSigned => "websocket_tls_self_signed",
-            Transport::WebSocketTlsGenerated => "websocket_tls_generated",
+            Self::Tcp => "tcp",
+            Self::TcpTlsSelfSigned => "tcp_tls_self_signed",
+            Self::TcpTlsGenerated => "tcp_tls_generated",
+            Self::Http => "http",
+            Self::Quic => "quic",
+            Self::WebSocket => "websocket",
+            Self::WebSocketTlsSelfSigned => "websocket_tls_self_signed",
+            Self::WebSocketTlsGenerated => "websocket_tls_generated",
         }
     }
 
-    pub fn variant_ident(&self) -> Ident {
+    pub fn variant_ident(self) -> Ident {
         let name = match self {
-            Transport::Tcp | Transport::TcpTlsSelfSigned | Transport::TcpTlsGenerated => "Tcp",
-            Transport::Http => "Http",
-            Transport::Quic => "Quic",
-            Transport::WebSocket
-            | Transport::WebSocketTlsSelfSigned
-            | Transport::WebSocketTlsGenerated => "WebSocket",
+            Self::Tcp | Self::TcpTlsSelfSigned | Self::TcpTlsGenerated => "Tcp",
+            Self::Http => "Http",
+            Self::Quic => "Quic",
+            Self::WebSocket | Self::WebSocketTlsSelfSigned | Self::WebSocketTlsGenerated => {
+                "WebSocket"
+            }
         };
         Ident::new(name, Span::call_site())
     }
 
-    pub fn client_config_method(&self) -> &'static str {
+    pub const fn client_config_method(self) -> &'static str {
         match self {
-            Transport::Tcp | Transport::TcpTlsSelfSigned | Transport::TcpTlsGenerated => "root_tcp",
-            Transport::Http => "root_http",
-            Transport::Quic => "root_quic",
-            Transport::WebSocket
-            | Transport::WebSocketTlsSelfSigned
-            | Transport::WebSocketTlsGenerated => "root_websocket",
+            Self::Tcp | Self::TcpTlsSelfSigned | Self::TcpTlsGenerated => "root_tcp",
+            Self::Http => "root_http",
+            Self::Quic => "root_quic",
+            Self::WebSocket | Self::WebSocketTlsSelfSigned | Self::WebSocketTlsGenerated => {
+                "root_websocket"
+            }
         }
     }
 
     /// Returns the TLS mode if this transport uses TLS.
-    pub fn tls_mode(&self) -> Option<TlsMode> {
+    pub const fn tls_mode(self) -> Option<TlsMode> {
         match self {
-            Transport::TcpTlsSelfSigned | Transport::WebSocketTlsSelfSigned => {
-                Some(TlsMode::SelfSigned)
-            }
-            Transport::TcpTlsGenerated | Transport::WebSocketTlsGenerated => {
-                Some(TlsMode::Generated)
-            }
-            _ => None,
+            Self::TcpTlsSelfSigned | Self::WebSocketTlsSelfSigned => Some(TlsMode::SelfSigned),
+            Self::TcpTlsGenerated | Self::WebSocketTlsGenerated => Some(TlsMode::Generated),
+            Self::Tcp | Self::Http | Self::Quic | Self::WebSocket => None,
         }
     }
 
     /// Returns true if this transport uses WebSocket protocol.
-    pub fn is_websocket(&self) -> bool {
+    pub const fn is_websocket(self) -> bool {
         matches!(
             self,
-            Transport::WebSocket
-                | Transport::WebSocketTlsSelfSigned
-                | Transport::WebSocketTlsGenerated
+            Self::WebSocket | Self::WebSocketTlsSelfSigned | Self::WebSocketTlsGenerated
         )
     }
 }
@@ -238,16 +232,16 @@ pub enum ConfigValue {
 impl ConfigValue {
     pub fn variants(&self) -> Vec<Option<&str>> {
         match self {
-            ConfigValue::Unset => vec![None],
-            ConfigValue::Static(s) => vec![Some(s.as_str())],
-            ConfigValue::Matrix(v) => v.iter().map(|s| Some(s.as_str())).collect(),
+            Self::Unset => vec![None],
+            Self::Static(s) => vec![Some(s.as_str())],
+            Self::Matrix(v) => v.iter().map(|s| Some(s.as_str())).collect(),
         }
     }
 }
 
 impl Parse for IggyTestAttrs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let mut attrs = IggyTestAttrs::default();
+        let mut attrs = Self::default();
 
         if input.is_empty() {
             attrs.transports.push(Transport::Tcp);
@@ -304,33 +298,33 @@ impl Parse for AttrItem {
 
         match ident_str.as_str() {
             "test_client_transport" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 let transports = parse_transport_value(input)?;
-                Ok(AttrItem::Transport(transports))
+                Ok(Self::Transport(transports))
             }
             "cluster_nodes" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 let cluster = parse_cluster_nodes_value(input)?;
-                Ok(AttrItem::ClusterNodes(cluster))
+                Ok(Self::ClusterNodes(cluster))
             }
             "server" => {
                 let content;
                 parenthesized!(content in input);
                 let server = parse_server_attrs(&content)?;
-                Ok(AttrItem::Server(Box::new(server)))
+                Ok(Self::Server(Box::new(server)))
             }
             "seed" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 let path: syn::Path = input.parse()?;
-                Ok(AttrItem::Seed(path))
+                Ok(Self::Seed(path))
             }
             "jwks_server" => {
                 let content;
                 parenthesized!(content in input);
                 let jwks = parse_jwks_attrs(&content)?;
-                Ok(AttrItem::JwksServer(jwks))
+                Ok(Self::JwksServer(jwks))
             }
-            "manual_start" => Ok(AttrItem::ManualStart),
+            "manual_start" => Ok(Self::ManualStart),
             _ => Err(syn::Error::new(
                 ident.span(),
                 format!("unknown attribute: {ident_str}"),
@@ -344,10 +338,10 @@ fn parse_transport_value(input: ParseStream) -> syn::Result<Vec<Transport>> {
         let content;
         bracketed!(content in input);
         let idents: Punctuated<Ident, Token![,]> = Punctuated::parse_terminated(&content)?;
-        idents.into_iter().map(parse_transport_ident).collect()
+        idents.iter().map(parse_transport_ident).collect()
     } else {
         let ident: Ident = input.parse()?;
-        Ok(vec![parse_transport_ident(ident)?])
+        Ok(vec![parse_transport_ident(&ident)?])
     }
 }
 
@@ -368,7 +362,7 @@ fn parse_cluster_nodes_value(input: ParseStream) -> syn::Result<ClusterNodesValu
     }
 }
 
-fn parse_transport_ident(ident: Ident) -> syn::Result<Transport> {
+fn parse_transport_ident(ident: &Ident) -> syn::Result<Transport> {
     match ident.to_string().as_str() {
         "Tcp" => Ok(Transport::Tcp),
         "TcpTlsSelfSigned" => Ok(Transport::TcpTlsSelfSigned),
@@ -392,7 +386,7 @@ fn parse_config_key(input: ParseStream) -> syn::Result<(String, Span)> {
     let mut path = first.to_string();
 
     while input.peek(Token![.]) {
-        input.parse::<Token![.]>()?;
+        let _: Token![.] = input.parse()?;
         let next: Ident = input.parse()?;
         path.push('.');
         path.push_str(&next.to_string());
@@ -439,25 +433,25 @@ fn parse_server_attrs(input: ParseStream) -> syn::Result<ServerAttrs> {
                 server.connectors_runtime = Some(parse_connectors_runtime_attrs(&content)?);
             }
             "tls" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 server.tls = Some(parse_tls_value(input, span)?);
             }
             "websocket_tls" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 server.websocket_tls = Some(parse_tls_value(input, span)?);
             }
             "config_path" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 let lit: LitStr = input.parse()?;
                 server.config_path = Some(lit.value());
             }
             "executable_path" => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 let lit: LitStr = input.parse()?;
                 server.executable_path = Some(lit.value());
             }
             _ => {
-                input.parse::<Token![=]>()?;
+                let _: Token![=] = input.parse()?;
                 let value = parse_config_value(input)?;
                 server
                     .config_overrides
@@ -466,7 +460,7 @@ fn parse_server_attrs(input: ParseStream) -> syn::Result<ServerAttrs> {
         }
 
         if !input.is_empty() {
-            input.parse::<Token![,]>()?;
+            let _: Token![,] = input.parse()?;
         }
     }
 
@@ -548,10 +542,10 @@ struct KeyValueAttrItem {
 impl Parse for KeyValueAttrItem {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let ident: Ident = input.parse()?;
-        input.parse::<Token![=]>()?;
+        let _: Token![=] = input.parse()?;
         let lit: LitStr = input.parse()?;
 
-        Ok(KeyValueAttrItem {
+        Ok(Self {
             key: ident.to_string(),
             value: lit.value(),
         })
@@ -567,9 +561,9 @@ enum ArrayLiteral {
 impl Parse for ArrayLiteral {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         if input.peek(LitStr) {
-            Ok(ArrayLiteral::Str(input.parse()?))
+            Ok(Self::Str(input.parse()?))
         } else if input.peek(syn::LitInt) {
-            Ok(ArrayLiteral::Int(input.parse()?))
+            Ok(Self::Int(input.parse()?))
         } else {
             Err(input.error("expected string or integer literal"))
         }
@@ -579,8 +573,8 @@ impl Parse for ArrayLiteral {
 impl ArrayLiteral {
     fn to_string_value(&self) -> String {
         match self {
-            ArrayLiteral::Str(s) => s.value(),
-            ArrayLiteral::Int(i) => i.base10_digits().to_string(),
+            Self::Str(s) => s.value(),
+            Self::Int(i) => i.base10_digits().to_string(),
         }
     }
 }

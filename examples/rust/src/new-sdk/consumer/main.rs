@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Polls order envelopes with the high-level `IggyConsumer`, as a single
+//! consumer or in a consumer group (`--consumer-kind`). Run `new-sdk-producer`
+//! to send them. `--help` lists the flags.
+
 use futures_util::StreamExt;
 use iggy::prelude::*;
 use iggy_examples::shared::args::Args;
@@ -30,11 +34,15 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry};
 
 #[tokio::main]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`consume_messages` polls with `consumer` up to the last line of `main`"
+)]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("new-sdk-consumer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     info!(
         "New SDK consumer has started, selected transport: {}",
@@ -70,7 +78,7 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub async fn consume_messages(
+async fn consume_messages(
     args: &Args,
     client: &IggyClient,
     consumer: &mut IggyConsumer,
@@ -82,7 +90,7 @@ pub async fn consume_messages(
         args.consumer_id, args.stream_id, args.topic_id, args.partition_id
     );
 
-    let total_messages_to_consume = args.message_batches_limit * args.messages_per_batch as u64;
+    let total_messages_to_consume = args.message_batches_limit * u64::from(args.messages_per_batch);
 
     while let Some(message) = consumer.next().await {
         if let Ok(message) = message {
@@ -111,7 +119,8 @@ pub async fn consume_messages(
 
 /// The consumer stops a partition after a read with an unknown outcome, a message that does not
 /// decode, or a new partition history, and retries any other error by itself. Without a seek, a
-/// run on one partition would stall.
+/// run on one partition would stall. It also stops a partition after refusals in a row that a
+/// retry does not change. A seek would meet the same refusal, so this example ends with it.
 async fn resume_partition(
     client: &IggyClient,
     consumer: &mut IggyConsumer,
@@ -120,6 +129,13 @@ async fn resume_partition(
     let Some(partition_id) = error.partition_id else {
         return Ok(());
     };
+    // A report of lost messages stops nothing, and a seek would drop the batch that follows it.
+    if error.lost.is_some() {
+        return Ok(());
+    }
+    if error.is_lasting_refusal() {
+        return Err(error.error);
+    }
     let start = match (error.error, error.skip) {
         (
             IggyError::FetchProgressUncertain(operation)

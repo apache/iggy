@@ -113,6 +113,15 @@ impl FetchPool {
     pub(super) async fn close(&self) -> Result<(), BridgeError> {
         LazyClient::close_all(&self.all).await
     }
+
+    /// The slots held now, and how many there are.
+    fn usage(&self) -> (usize, usize) {
+        let slots = self.all.len();
+        (
+            slots.saturating_sub(self.permits.available_permits()),
+            slots,
+        )
+    }
 }
 
 /// An Iggy client that connects at its first call, so a bridge that never needs it opens no
@@ -309,6 +318,22 @@ pub struct PartitionProbe {
     pub average_size: u64,
     /// 0 when retention removed every message, or when the server has no stats for the partition.
     pub messages_count: u64,
+    /// The history of the partition that Iggy read. It changes when the topic is deleted and
+    /// made again under the same name. See `PartitionContext::incarnation`.
+    pub incarnation: u64,
+}
+
+/// The end of a partition that a record wait saw in Iggy, before a probe shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenEnd {
+    pub partition: u32,
+    /// The offset after the last record of the partition.
+    pub end: u64,
+    /// The history of the partition that served the wait. The end applies only to a probe of the
+    /// same history.
+    pub incarnation: u64,
+    /// The stored bytes of the record that the wait read.
+    pub record_size: u64,
 }
 
 impl PartitionProbe {
@@ -333,6 +358,7 @@ impl From<&Partition> for PartitionProbe {
                 .checked_div(partition.messages_count)
                 .unwrap_or(0),
             messages_count: partition.messages_count,
+            incarnation: partition.context.incarnation,
         }
     }
 }
@@ -357,6 +383,45 @@ impl TopicProbe {
     pub fn partitions_count(&self) -> u32 {
         u32::try_from(self.partitions.len()).unwrap_or(u32::MAX)
     }
+
+    /// This probe with the high watermark of each partition in `ends` raised to its end there,
+    /// for records that the probe does not show yet. `None` if no end is past the probe, and then
+    /// nothing is copied.
+    ///
+    /// An end applies only to a partition of the same history. The records past the probe count
+    /// at the size of the record that the wait read, as the next probe would count them. So a
+    /// raise of a raised probe weighs each newly seen record in.
+    #[must_use]
+    pub fn with_ends(&self, ends: &[SeenEnd]) -> Option<Self> {
+        let mut raised: Option<Self> = None;
+        for seen in ends {
+            let Ok(index) = self
+                .partitions
+                .binary_search_by_key(&seen.partition, |&(id, _)| id)
+            else {
+                continue;
+            };
+            let probe = self.partitions[index].1;
+            let same_history = seen.incarnation == probe.incarnation;
+            if !same_history || seen.end <= probe.high_watermark {
+                continue;
+            }
+            let added = seen.end - probe.high_watermark;
+            let messages_count = probe.messages_count.saturating_add(added);
+            let bytes = probe
+                .messages_count
+                .saturating_mul(probe.average_size)
+                .saturating_add(added.saturating_mul(seen.record_size.max(1)));
+            let partitions = &mut raised.get_or_insert_with(|| self.clone()).partitions;
+            partitions[index].1 = PartitionProbe {
+                high_watermark: seen.end,
+                average_size: (bytes / messages_count).max(1),
+                messages_count,
+                incarnation: probe.incarnation,
+            };
+        }
+        raised
+    }
 }
 
 impl FromIterator<(u32, PartitionProbe)> for TopicProbe {
@@ -378,6 +443,12 @@ impl IggyBridge {
             tracing::debug!(%error, "a Fetch read slot could not connect to Iggy");
         }
         Some(slot)
+    }
+
+    /// The Fetch read slots held now, and how many there are (`IGGY_KAFKA_FETCH_SLOTS`).
+    #[must_use]
+    pub fn fetch_slot_use(&self) -> (usize, usize) {
+        self.fetch_pool.usage()
     }
 
     /// Probes every partition of the topic `kafka_topic` maps to, with one `get_topic` call, or
@@ -524,6 +595,101 @@ mod tests {
             .build()
             .expect("building a client dials nothing");
         Arc::new(client)
+    }
+
+    fn probe_of(high_watermark: u64, average_size: u64, messages_count: u64) -> PartitionProbe {
+        PartitionProbe {
+            high_watermark,
+            average_size,
+            messages_count,
+            incarnation: 0,
+        }
+    }
+
+    fn seen(partition: u32, end: u64) -> SeenEnd {
+        SeenEnd {
+            partition,
+            end,
+            incarnation: 0,
+            record_size: 40,
+        }
+    }
+
+    #[test]
+    fn given_ends_past_the_probe_should_raise_only_those_partitions() {
+        let probe: TopicProbe = [(0, probe_of(5, 100, 5)), (1, probe_of(7, 100, 7))]
+            .into_iter()
+            .collect();
+        let raised = probe
+            .with_ends(&[seen(0, 9), seen(1, 7), seen(2, 4)])
+            .expect("partition 0 is past the probe");
+        // Five messages of 100 bytes, and four new ones of 40.
+        assert_eq!(raised.get(0), Some(probe_of(9, 73, 9)));
+        assert_eq!(raised.get(1), Some(probe_of(7, 100, 7)), "not past it");
+        assert_eq!(raised.get(2), None, "no such partition");
+        assert_eq!(
+            probe.with_ends(&[seen(1, 6)]),
+            None,
+            "nothing past the probe"
+        );
+    }
+
+    #[test]
+    fn given_an_end_past_an_empty_partition_should_hold_a_message_of_the_size_read() {
+        let probe: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
+        let raised = probe.with_ends(&[seen(0, 1)]).expect("past the probe");
+        assert_eq!(raised.get(0), Some(probe_of(1, 40, 1)));
+    }
+
+    #[test]
+    fn given_a_larger_record_past_a_raised_probe_should_weigh_it_in() {
+        // A 64-byte record on an empty partition, then one of 4 KiB before the next probe.
+        let empty: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
+        let first = empty
+            .with_ends(&[SeenEnd {
+                record_size: 64,
+                ..seen(0, 1)
+            }])
+            .expect("past the probe");
+        let second = first
+            .with_ends(&[SeenEnd {
+                record_size: 4096,
+                ..seen(0, 2)
+            }])
+            .expect("past the raised probe");
+        assert_eq!(
+            second.get(0),
+            Some(probe_of(2, 2080, 2)),
+            "4160 bytes in all"
+        );
+    }
+
+    #[test]
+    fn given_an_end_of_another_history_should_leave_the_probe_alone() {
+        // The topic was deleted and made again under the same name.
+        let probe: TopicProbe = std::iter::once((0, probe_of(1, 100, 1))).collect();
+        let old = SeenEnd {
+            incarnation: 7,
+            ..seen(0, 50)
+        };
+        assert_eq!(probe.with_ends(&[old]), None);
+    }
+
+    #[tokio::test]
+    async fn given_a_held_fetch_slot_should_count_it_as_used() {
+        let bridge = IggyBridge::offline();
+        bridge.hold_fetch_clients(&unconnected()).await;
+        let slots = bridge.fetch_slot_use().1;
+
+        let slot = bridge
+            .fetch_slot(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("a free slot");
+        assert_eq!(bridge.fetch_slot_use(), (1, slots));
+        assert_eq!(slots, crate::bridge::DEFAULT_FETCH_SLOTS.get());
+
+        drop(slot);
+        assert_eq!(bridge.fetch_slot_use(), (0, slots));
     }
 
     fn config() -> IggyBridgeConfig {
@@ -768,11 +934,24 @@ mod tests {
     }
 
     #[test]
+    fn given_a_partition_history_when_probed_should_keep_it() {
+        let partition = Partition {
+            context: iggy::prelude::PartitionContext {
+                incarnation: 7,
+                ..iggy::prelude::PartitionContext::default()
+            },
+            ..partition(4, 5, 500)
+        };
+        assert_eq!(PartitionProbe::from(&partition).incarnation, 7);
+    }
+
+    #[test]
     fn given_partitions_in_any_order_when_looked_up_should_find_each_by_id() {
         let probe = |high_watermark| PartitionProbe {
             high_watermark,
             average_size: 1,
             messages_count: high_watermark,
+            incarnation: 0,
         };
         let topic: TopicProbe = [(2, probe(20)), (0, probe(0)), (5, probe(50))]
             .into_iter()

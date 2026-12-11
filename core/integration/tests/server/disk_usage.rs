@@ -54,9 +54,9 @@ const MESSAGES_PER_BATCH: usize = 4;
 
 /// 18 MiB of bodies in 72 prepares. Every prepare adds a 4 KiB WAL record, so
 /// the WAL grows by 288 KiB. The checkpoint trigger counts each prepare whole
-/// and padded, about 18.3 MiB over the burst, against half the 256 MiB WAL
-/// budget, so a checkpoint stays out of reach and the counter never sees the
-/// frees one makes.
+/// and padded, about 18.3 MiB over the burst, against a mark of at least 3/8
+/// of the 256 MiB WAL budget, 96 MiB, so a checkpoint stays out of reach and
+/// the counter never sees the frees one makes.
 const BATCHES: usize = 72;
 
 /// What the write sites rightly leave out: the end of every segment and index

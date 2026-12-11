@@ -20,7 +20,7 @@
 //! Mirrors the runtime `core::message_bus::config::MessageBusConfig`,
 //! using configs-crate idioms:
 //!
-//! - `Duration` -> [`IggyDuration`] (DisplayFromStr-serde, `"5 s"` syntax)
+//! - `Duration` -> [`IggyDuration`] (`DisplayFromStrOrNumber`, `"5 s"` syntax)
 //! - `usize` / `u32` -> kept as the underlying integer type
 //!
 //! Transport-section concerns the bus does NOT own:
@@ -44,7 +44,7 @@
 //!
 //! Client sockets get no TCP keepalive: SDK clients manage their own
 //! keepalive policy. Replica sockets get keepalive probes, and on Linux
-//! `cluster.heartbeat_timeout` bounds how long they may go unanswered.
+//! `cluster.commit_busy_heartbeat_timeout` bounds how long they may go unanswered.
 //! No keepalive knobs live in this section.
 //!
 //! Construction of the runtime type from this struct happens in the
@@ -54,10 +54,10 @@
 use super::COMPONENT;
 use super::defaults::SERVER_CONFIG;
 use crate::ConfigurationError;
-use configs::ConfigEnv;
+use configs::{ConfigEnv, DisplayFromStrOrNumber};
 use iggy_common::{IggyByteSize, IggyDuration, MAX_MESSAGE_SIZE_UPPER_BYTES, Validatable};
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, serde_as};
+use serde_with::serde_as;
 
 /// Hard upper bound on [`MessageBusConfig::max_batch`], in iovecs.
 ///
@@ -123,7 +123,7 @@ pub struct MessageBusConfig {
     /// How long a reply waits for room in a full client queue before the
     /// connection is closed.
     #[serde(default = "default_client_write_stall_timeout")]
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]
     pub client_write_stall_timeout: IggyDuration,
 
@@ -137,13 +137,13 @@ pub struct MessageBusConfig {
     /// `peer_id > self_id`. Also bounds each dial, so a peer that drops
     /// SYNs cannot stall the sweep.
     #[config_env(leaf)]
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
     pub reconnect_period: IggyDuration,
 
     /// Timeout for per-peer close drain (flush writer, tear down
     /// reader) before force-cancellation.
     #[config_env(leaf)]
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
     pub close_peer_timeout: IggyDuration,
 
     /// Wall-clock bound on a single `stream.shutdown()` (or
@@ -152,7 +152,7 @@ pub struct MessageBusConfig {
     /// (which bounds the registry-level drain over both reader and
     /// writer joins).
     #[config_env(leaf)]
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
     pub close_grace: IggyDuration,
 
     /// Wall-clock bound on a single connection's handshake phase: the
@@ -169,7 +169,7 @@ pub struct MessageBusConfig {
     /// redial, so a value below [`Self::reconnect_period`] lets them form
     /// only when all of them connect in one sweep.
     #[config_env(leaf)]
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde_as(as = "DisplayFromStrOrNumber")]
     pub handshake_grace: IggyDuration,
 
     /// Node-wide cap on open client sockets: TCP, TCP-TLS, WS, WSS, HTTP and
@@ -263,10 +263,19 @@ impl Validatable<ConfigurationError> for MessageBusConfig {
 }
 
 /// Zero fails validation, so the value comes from the embedded `config.toml`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_client_queue_capacity() -> usize {
     SERVER_CONFIG.message_bus.client_queue_capacity as usize
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_client_write_stall_timeout() -> IggyDuration {
     SERVER_CONFIG
         .message_bus
@@ -275,6 +284,10 @@ fn default_client_write_stall_timeout() -> IggyDuration {
         .expect("message_bus.client_write_stall_timeout is a duration")
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_client_request_queue_bytes_max() -> IggyByteSize {
     SERVER_CONFIG
         .message_bus
@@ -285,6 +298,10 @@ fn default_client_request_queue_bytes_max() -> IggyByteSize {
 
 /// [`IggyByteSize`]'s own `Default` is 0 bytes, which turns the read-ahead
 /// buffer off, so the value comes from the embedded `config.toml`.
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_replica_read_buffer_size() -> IggyByteSize {
     SERVER_CONFIG
         .message_bus
@@ -294,6 +311,10 @@ fn default_replica_read_buffer_size() -> IggyByteSize {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

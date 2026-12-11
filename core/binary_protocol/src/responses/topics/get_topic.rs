@@ -18,7 +18,7 @@
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le};
 use crate::primitives::partition_history::PartitionContext;
-use crate::responses::streams::get_stream::TopicHeader;
+use crate::responses::streams::get_stream::TopicResponse;
 use bytes::{BufMut, BytesMut};
 
 /// Partition details within a `GetTopic` response.
@@ -31,12 +31,19 @@ use bytes::{BufMut, BytesMut};
 /// Each node list is a `u8` count followed by that many `u8` node ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionResponse {
+    /// Partition id within the topic.
     pub id: u32,
+    /// Creation time of the partition in microseconds.
     pub created_at: u64,
+    /// Number of segments. A partition without storage yet reads as one empty segment.
     pub segments_count: u32,
+    /// Offset of the newest message of the partition.
     pub current_offset: u64,
+    /// Size in bytes of the stored messages. A node-local counter, not a consistent read.
     pub size_bytes: u64,
+    /// Number of stored messages. A node-local counter, not a consistent read.
     pub messages_count: u64,
+    /// Context of the partition incarnation that requests route with.
     pub context: PartitionContext,
     /// Node ids that store the partition, in member order.
     pub members: Vec<u8>,
@@ -124,13 +131,15 @@ impl WireDecode for PartitionResponse {
 ///
 /// Wire format:
 /// ```text
-/// [TopicHeader][PartitionResponse]*
+/// [TopicResponse][PartitionResponse]*
 /// ```
 ///
 /// The number of partitions must match `topic.partitions_count`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetTopicResponse {
-    pub topic: TopicHeader,
+    /// The topic. The decoder reads `partitions_count` partitions after it.
+    pub topic: TopicResponse,
+    /// Partitions of the topic.
     pub partitions: Vec<PartitionResponse>,
 }
 
@@ -154,7 +163,7 @@ impl WireEncode for GetTopicResponse {
 
 impl WireDecode for GetTopicResponse {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
-        let (topic, mut pos) = TopicHeader::decode(buf)?;
+        let (topic, mut pos) = TopicResponse::decode(buf)?;
         // Count-driven so the element stays delimited even when embedded in a
         // larger payload; the header's variable-length options blocks removed
         // the old "everything after the header is partitions" property.
@@ -178,8 +187,8 @@ mod tests {
     use crate::{WireName, WireOptions};
     use std::fmt::Write;
 
-    fn sample_topic(partitions_count: u32) -> TopicHeader {
-        TopicHeader {
+    fn sample_topic(partitions_count: u32) -> TopicResponse {
+        TopicResponse {
             id: 1,
             created_at: 1_710_000_000_000,
             partitions_count,
@@ -226,9 +235,9 @@ mod tests {
         let hex = "01000000004cf1238e01000002000000630000000000000000040000000000006400000000000000\
                    17000000000000000000000000000000650000000000000003010304020104";
         let bytes = sample_partition(1).to_bytes();
-        let encoded = bytes.iter().fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
+        let encoded = bytes.iter().fold(String::new(), |mut out, byte| {
+            write!(out, "{byte:02x}").unwrap();
+            out
         });
         assert_eq!(encoded, hex);
     }

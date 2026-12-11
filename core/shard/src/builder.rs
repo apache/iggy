@@ -18,7 +18,7 @@
 //! One-stop construction for an [`IggyShard`] plus, on shard 0 only, its
 //! associated [`ShardZeroCoordinator`].
 //!
-//! The coordinator owns shard-0's round-robin state for client
+//! The coordinator uses the shared shard counts for client
 //! placement. Replica links go to the owner shard that the link
 //! placement names. Cluster-wide `replica_id -> owning_shard` routing
 //! flows through the cluster-shared [`message_bus::ReplicaOwnerTable`],
@@ -73,6 +73,7 @@ where
     shards_table: T,
     partition_consensus: PartitionConsensusConfig<B>,
     coord_config: CoordinatorConfig,
+    skip_shard_zero_for_partitions: bool,
     metrics: ShardMetrics,
 }
 
@@ -101,6 +102,7 @@ where
         shards_table: T,
         partition_consensus: PartitionConsensusConfig<B>,
         coord_config: CoordinatorConfig,
+        skip_shard_zero_for_partitions: bool,
         metrics: ShardMetrics,
     ) -> Self {
         Self {
@@ -117,6 +119,7 @@ where
             shards_table,
             partition_consensus,
             coord_config,
+            skip_shard_zero_for_partitions,
             metrics,
         }
     }
@@ -232,6 +235,7 @@ where
             self.shards_table,
             self.partition_consensus,
             coordinator,
+            self.skip_shard_zero_for_partitions,
             self.metrics,
         )?;
 

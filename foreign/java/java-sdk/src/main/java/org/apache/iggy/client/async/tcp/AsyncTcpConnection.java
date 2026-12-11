@@ -66,8 +66,8 @@ import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLException;
 import java.io.File;
+import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -135,6 +135,7 @@ public class AsyncTcpConnection {
     private final VsrRequestEncoder vsrEncoder;
     private final ConsensusSession consensusSession;
     private volatile boolean sharedSession;
+    private volatile InetSocketAddress reachedAddress;
     private final TransientFailoverHandler transientFailoverHandler;
     private final IntConsumer sessionResetListener;
     private final BiConsumer<AsyncTcpConnection, Throwable> connectionFailureListener;
@@ -238,7 +239,8 @@ public class AsyncTcpConnection {
                         consensusSession,
                         maxVsrFrameSize,
                         this::onSessionEvicted,
-                        channels::add),
+                        channels::add,
+                        address -> reachedAddress = address),
                 ChannelHealthChecker.ACTIVE,
                 FixedChannelPool.AcquireTimeoutAction.FAIL,
                 poolConfig.getAcquireTimeoutMillis(),
@@ -375,6 +377,10 @@ public class AsyncTcpConnection {
         return consensusSession.owner();
     }
 
+    long operationDeadline() {
+        return System.nanoTime() + requestTimeoutNanos;
+    }
+
     long metadataWatermark() {
         return consensusSession.metadataWatermark();
     }
@@ -410,6 +416,11 @@ public class AsyncTcpConnection {
         return authenticated;
     }
 
+    /** The address that the last channel of this connection connected to, kept after the channel closes. */
+    Optional<InetSocketAddress> reachedAddress() {
+        return Optional.ofNullable(reachedAddress);
+    }
+
     /** Whether a channel of this connection is open. The group drops a channel once it closes. */
     boolean hasOpenChannel() {
         return !channels.isEmpty();
@@ -423,21 +434,6 @@ public class AsyncTcpConnection {
                     throw new IggyEmptyResponseException(commandCode.toString());
                 }
                 return func.apply(response);
-            } finally {
-                response.release();
-            }
-        });
-    }
-
-    public <T> CompletableFuture<List<T>> exchangeForList(
-            CommandCode commandCode, ByteBuf payload, Function<ByteBuf, T> func) {
-        return mapResponse(send(commandCode, payload), response -> {
-            try {
-                var result = new ArrayList<T>();
-                while (response.isReadable()) {
-                    result.add(func.apply(response));
-                }
-                return result;
             } finally {
                 response.release();
             }
@@ -511,7 +507,7 @@ public class AsyncTcpConnection {
             long requestDeadlineNanos,
             TransientFailoverState failoverState,
             long requiredSessionGeneration) {
-        long deadline = requestDeadlineNanos == 0 ? System.nanoTime() + requestTimeoutNanos : requestDeadlineNanos;
+        long deadline = requestDeadlineNanos == 0 ? operationDeadline() : requestDeadlineNanos;
         if (isLoginCode(commandCode) && authenticated) {
             return logoutThenLogin(commandCode, payload, deadline);
         }

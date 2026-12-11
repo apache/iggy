@@ -28,6 +28,7 @@ use futures_util::future::BoxFuture;
 use iggy_binary_protocol::consensus::{Command, EvictionReason, HEADER_SIZE, RequestHeader};
 use iggy_common::IggyError;
 use quinn::{Connection, ReadToEndError, VarInt, WriteError};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error};
@@ -47,6 +48,10 @@ pub(crate) struct QuicLink {
 impl QuicLink {
     pub(crate) fn no_session_eviction(&self) -> bool {
         self.no_session_eviction.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn peer(&self) -> SocketAddr {
+        self.connection.remote_address()
     }
 
     pub(crate) fn new(connection: Connection, response_buffer_size: usize) -> Self {

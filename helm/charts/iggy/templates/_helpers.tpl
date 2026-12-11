@@ -240,6 +240,43 @@ set for a feature that is switched on and no existing Secret was named for it.
 {{- end }}
 
 {{/*
+True when a volume from server.extraVolumes could hold the data directory and is
+mounted writable by the server or an init container. IGGY_PATH can move the
+data directory onto such a volume, and a rolling update would then start the
+replacement server on it while the outgoing one still writes there, so it needs
+Recreate as much as the built-in persistence does.
+
+The rule lists the sources that cannot carry data from one pod to the next
+rather than the ones that can, so a shared source the chart has never heard of
+(nfs, hostPath, csi and the rest) gets Recreate without a chart change. The
+kubelet mounts configMap, secret, downwardAPI and projected read-only, image is
+read-only too, and emptyDir, ephemeral and gitRepo live and die with the pod. A
+volume that names no source is an emptyDir. A source that sets readOnly cannot
+be written through any of its mounts.
+*/}}
+{{- define "iggy.mountsWritableDataVolume" -}}
+  {{- $server := .Values.server }}
+  {{- $notData := list "configMap" "secret" "downwardAPI" "projected" "image" "emptyDir" "ephemeral" "gitRepo" }}
+  {{- $mounts := $server.extraVolumeMounts | default list }}
+  {{- range $server.initContainers }}
+    {{- $mounts = concat $mounts (.volumeMounts | default list) }}
+  {{- end }}
+  {{- $writable := false }}
+  {{- range $volume := $server.extraVolumes }}
+    {{- range $kind, $source := omit $volume "name" }}
+      {{- if not (or (has $kind $notData) (and (kindIs "map" $source) (get $source "readOnly"))) }}
+        {{- range $mounts }}
+          {{- if and (eq .name $volume.name) (not .readOnly) }}
+            {{- $writable = true }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- if $writable }}true{{ end }}
+{{- end }}
+
+{{/*
 Validate the secret configuration. The server enforces all of this at boot, so
 catching it during render only saves a scheduling round trip, but a cluster
 whose PSK differs between nodes fails as a handshake rejection rather than as
@@ -317,10 +354,15 @@ Secret owns it.
   {{- $generated := include "iggy.secretName" . }}
   {{- if or $server.encryption.enabled $server.encryption.key $server.encryption.existingSecret.name }}
     {{- $configVersion := $server.encryption.configVersion | default "auto" }}
+    {{- $imageTag := $server.image.tag | default .Chart.AppVersion }}
+    {{- $versioned := regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+([+-].*)?$" $imageTag }}
+    {{- /* Key rotation arrived in 0.9.1-edge.2; earlier flat builds reject IGGY_ENCRYPTION_PREVIOUS_KEYS. */}}
+    {{- $rotation := not (and $versioned (semverCompare "<0.9.1-edge.2" $imageTag)) }}
     {{- if eq $configVersion "auto" }}
-      {{- $imageTag := $server.image.tag | default .Chart.AppVersion }}
-      {{- if and (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+([+-].*)?$" $imageTag) (semverCompare "<=0.9.0-edge.7" $imageTag) }}
+      {{- if and $versioned (semverCompare "<=0.9.0-edge.7" $imageTag) }}
         {{- $configVersion = "legacy" }}
+      {{- else if $versioned }}
+        {{- $configVersion = "flat" }}
       {{- else }}
         {{- fail "Cannot determine the encryption config layout for this server image. Set server.encryption.configVersion to flat for builds using [encryption], or legacy for builds using [system.encryption]." }}
       {{- end }}
@@ -342,8 +384,11 @@ Secret owns it.
       {{- if eq $configVersion "legacy" }}
         {{- fail "server.encryption.previousKeys needs a server build using [encryption]. The legacy [system.encryption] layout has no key rotation. Set server.encryption.configVersion to flat for such a build." }}
       {{- end }}
+      {{- if not $rotation }}
+        {{- fail (printf "server.encryption.previousKeys needs server 0.9.1-edge.2 or later, which added key rotation. Image %s rejects IGGY_ENCRYPTION_PREVIOUS_KEYS." $imageTag) }}
+      {{- end }}
     {{- end }}
-    {{- if and (eq $configVersion "flat") (or $server.encryption.previousKeys $server.encryption.existingSecret.name) }}
+    {{- if and (eq $configVersion "flat") $rotation (or $server.encryption.previousKeys $server.encryption.existingSecret.name) }}
 - name: IGGY_ENCRYPTION_PREVIOUS_KEYS
   valueFrom:
     secretKeyRef:

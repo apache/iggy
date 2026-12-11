@@ -26,7 +26,7 @@
 //!   with the transient "metadata prepare queue is full")
 //! - `journal_slots` -> `journal::prepare_journal::DEFAULT_SLOT_COUNT`
 //!   (the WAL's in-memory index; committed-but-unsnapshotted headroom
-//!   between forced checkpoints)
+//!   between checkpoints)
 //! - `clients_table_max` -> `consensus::CLIENTS_TABLE_MAX` (the VSR
 //!   client-table slot count; independent of the two above). The
 //!   HTTP session cap tracks it at half.
@@ -36,10 +36,13 @@
 //!   (records the metadata change log retains per retention class)
 //!
 //! The first two interlock through the forced-checkpoint margin
-//! (`max(64, prepare_queue_depth)` at bootstrap): while a checkpoint
-//! runs, up to a full prepare queue of already-pipelined ops appends
-//! into that margin, and `validate` keeps `journal_slots` far enough
-//! above it that checkpoints stay rare instead of back-to-back.
+//! (`max(64, prepare_queue_depth)` at bootstrap). A background checkpoint
+//! starts once half of `journal_slots` committed past the last one; the
+//! margin is the fallback that waits for it, or checkpoints inline, when
+//! appends outrun it. After a failed checkpoint up to a full prepare queue
+//! of already-pipelined ops appends into the margin, and `validate` keeps
+//! `journal_slots` far enough above it that the background checkpoint
+//! starts first.
 //!
 //! The defaults are duplicated literals rather than imports so
 //! `core/configs` does not grow build-time edges onto `core/consensus`
@@ -59,7 +62,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_METADATA_PREPARE_QUEUE_DEPTH: usize = 32;
 
 /// Mirrors `journal::prepare_journal::DEFAULT_SLOT_COUNT`.
-pub const DEFAULT_METADATA_JOURNAL_SLOTS: usize = 1024;
+pub const DEFAULT_METADATA_JOURNAL_SLOTS: usize = 65_536;
 
 /// Floor of the forced-checkpoint margin
 /// (`metadata::SnapshotCoordinator::CHECKPOINT_MARGIN`); the effective
@@ -89,10 +92,11 @@ pub const DEFAULT_METADATA_CLIENTS_TABLE_MAX: usize = 8192;
 /// register no sessions at all.
 pub const MIN_METADATA_CLIENTS_TABLE_MAX: usize = 2;
 
-/// Upper bound on `clients_table_max`. Every slot is preallocated for the
-/// table's whole lifetime whether or not it holds a live client, so this caps
-/// fixed per-shard table memory; 8x the default is far past any real client
-/// population and a likely unit typo.
+/// Upper bound on `clients_table_max`.
+///
+/// Every slot is preallocated for the table's whole lifetime whether or not it
+/// holds a live client, so this caps fixed per-shard table memory; 8x the
+/// default is far past any real client population and a likely unit typo.
 pub const MAX_METADATA_CLIENTS_TABLE_MAX: usize = 1 << 16;
 
 /// Mirrors `metadata::change_log::DEFAULT_RESOURCE_CAPACITY`, the records of
@@ -116,11 +120,14 @@ pub struct MetadataConfig {
     pub prepare_queue_depth: usize,
 
     /// Size of the metadata WAL's in-memory index, in slots (one
-    /// committed-but-unsnapshotted op per slot). Headroom between forced
-    /// checkpoints; more slots = rarer checkpoints, more memory, larger
-    /// per-checkpoint WAL rewrites. Reducing this for an existing data directory
-    /// is refused at boot when the live WAL suffix cannot fit without collisions;
-    /// restore the previous value to recover.
+    /// committed-but-unsnapshotted op per slot). A background checkpoint
+    /// starts once half of them committed past the last one, and the
+    /// forced-checkpoint margin is the fallback when it does not finish in
+    /// time. More slots = rarer checkpoints and more time for each, more
+    /// memory, a longer replay at boot. Reducing this for an existing data
+    /// directory is refused at boot when the live WAL suffix cannot fit
+    /// without collisions; restore the previous value to recover. An older
+    /// server with a smaller default counts as a reduction.
     pub journal_slots: usize,
 
     /// Initial capacity of the metadata session registry, shared by binary
@@ -132,8 +139,8 @@ pub struct MetadataConfig {
     /// committed registry limit.
     pub clients_table_max: usize,
 
-    /// Cap on the partitions of all streams and topics. A CreateTopic or
-    /// CreatePartitions that would exceed it is rejected with
+    /// Cap on the partitions of all streams and topics. A `CreateTopic` or
+    /// `CreatePartitions` that would exceed it is rejected with
     /// `PartitionsLimitReached` before it enters consensus. Zero is no cap.
     ///
     /// The metadata primary checks it with its own value, so every node needs
@@ -193,8 +200,9 @@ impl Validatable<ConfigurationError> for MetadataConfig {
         }
         // The journal must comfortably out-size the checkpoint margin:
         // at `journal_slots == margin` every single prepare would force a
-        // checkpoint, and below it the journal could wrap. 4x keeps
-        // checkpoints amortized over at least 3/4 of the journal.
+        // checkpoint, and below it the journal could wrap. 4x starts the
+        // background checkpoint, at half the journal, a full margin before
+        // the forced one.
         let min_slots = 4 * self.checkpoint_margin();
         if self.journal_slots < min_slots {
             eprintln!(
@@ -239,10 +247,20 @@ impl Validatable<ConfigurationError> for MetadataConfig {
 }
 
 /// Zero fails validation, so the value comes from the embedded `config.toml`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_change_log_resource_capacity() -> usize {
     SERVER_CONFIG.metadata.change_log_resource_capacity as usize
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_change_log_activity_capacity() -> usize {
     SERVER_CONFIG.metadata.change_log_activity_capacity as usize
 }
@@ -348,6 +366,14 @@ mod tests {
         assert_eq!(
             MetadataConfig::default().clients_table_max,
             DEFAULT_METADATA_CLIENTS_TABLE_MAX
+        );
+    }
+
+    #[test]
+    fn embedded_default_matches_canonical_journal_slots() {
+        assert_eq!(
+            MetadataConfig::default().journal_slots,
+            DEFAULT_METADATA_JOURNAL_SLOTS
         );
     }
 

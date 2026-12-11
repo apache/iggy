@@ -22,6 +22,7 @@ components:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "clippy.toml"
       - ".cargo/**"
 
   # crates.io publish chain verification. Runs scripts/verify-crates-publish.sh,
@@ -95,14 +96,14 @@ components:
     paths:
       - "core/binary_protocol/**"
 
-  # Miri (UB detector) on unsafe-heavy crates that don't pull tokio/compio.
-  # Scoped to `iggy_binary_protocol` (heavy unsafe in `consensus/iobuf.rs`:
-  # ref-counted CoW buffer, manual atomics, pointer arithmetic) plus the
-  # `consensus` crate (zero unsafe but exercises binary_protocol's unsafe
-  # via integration). Other crates (journal, metadata, partitions, common)
-  # instantiate compio, which uses io_uring syscalls Miri cannot emulate.
-  # See the `# Alignment` doc on the `ConsensusHeader` trait for the
-  # alignment contract that motivates this check.
+  # Miri (UB detector) runs the tests of `iggy_binary_protocol` and
+  # `consensus`, and the tests of the unsafe `server_common` files:
+  # `iobuf.rs` (ref-counted CoW buffer, manual atomics, pointer
+  # arithmetic), `consensus_message.rs` and `buffer.rs`. Other crates
+  # (journal, metadata, partitions, common) instantiate compio, which uses
+  # io_uring syscalls Miri cannot emulate. See the `# Alignment` doc on the
+  # `ConsensusHeader` trait for the alignment contract that motivates this
+  # check.
   rust-miri:
     depends_on:
       - "rust-workspace"
@@ -110,6 +111,9 @@ components:
     paths:
       - "core/binary_protocol/**"
       - "core/consensus/**"
+      - "core/server_common/src/iobuf.rs"
+      - "core/server_common/src/consensus_message.rs"
+      - "core/server_common/src/buffer.rs"
       - ".config/nextest.toml"
     tasks:
       - "miri"
@@ -216,11 +220,13 @@ components:
       - "rust-kafka-wire"
       - "rust-object-store"
       - "rust-tools"
+      - "rust-conformance"
       - "rust-cli"
       - "rust-bench"
       - "rust-mcp"
       - "rust-integration"
       - "rust-gateway"
+      - "rust-web-ui"
       - "ci-infrastructure"
     paths:
       - "Dockerfile*"
@@ -370,6 +376,106 @@ components:
       - "bdd/docker-compose.cluster.yml"
       - "bdd/docker-compose.no-quorum.yml"
       - "bdd/docker-compose.coverage.yml"
+
+  # The conformance corpus, its orchestrator and its runner affect every SDK agent.
+  conformance-infrastructure:
+    paths:
+      - "conformance/tests/**"
+      - "conformance/skips.toml"
+      - "core/conformance/**"
+      - "scripts/run-conformance-tests.sh"
+
+  conformance-rust:
+    depends_on:
+      - "rust-sdk"
+      - "rust-server"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "core/conformance/**"
+    tasks: ["conformance-rust"]
+
+  conformance-go:
+    depends_on:
+      - "rust-server"
+      - "sdk-go"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/go/**"
+    tasks: ["conformance-go"]
+
+  conformance-python:
+    depends_on:
+      - "rust-server"
+      - "sdk-python"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/python/**"
+    tasks: ["conformance-python"]
+
+  conformance-csharp:
+    depends_on:
+      - "rust-server"
+      - "sdk-csharp"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/csharp/**"
+    tasks: ["conformance-csharp"]
+
+  conformance-java:
+    depends_on:
+      - "rust-server"
+      - "sdk-java"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/java/**"
+    tasks: ["conformance-java"]
+
+  conformance-swift:
+    depends_on:
+      - "rust-server"
+      - "sdk-swift"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/swift/**"
+    tasks: ["conformance-swift"]
+
+  conformance-node:
+    depends_on:
+      - "rust-server"
+      - "sdk-node"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/node/**"
+    tasks: ["conformance-node"]
+
+  conformance-cpp:
+    depends_on:
+      - "rust-server"
+      - "rust-sdk"
+      - "sdk-cpp"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/cpp/**"
+    tasks: ["conformance-cpp"]
+
+  conformance-php:
+    depends_on:
+      - "rust-server"
+      - "rust-sdk"
+      - "sdk-php"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/php/**"
+    tasks: ["conformance-php"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
@@ -578,6 +684,13 @@ components:
       - "scripts/utils.sh"
     tasks: ["examples-swift"]
 
+  # The docs pages, which apache/iggy-website builds into iggy.apache.org/docs
+  docs:
+    paths:
+      - "docs/**"
+      - ".github/workflows/_test_docs.yml"
+    tasks: ["build"]
+
   web-ui:
     paths:
       - "web/**"
@@ -586,6 +699,9 @@ components:
   helm:
     paths:
       - "helm/**"
+      # The smoke builds the gateway image.
+      - "gateways/kafka/Dockerfile"
+      - "gateways/kafka/Dockerfile.dockerignore"
       - "scripts/ci/setup-helm-smoke-cluster.sh"
       - "scripts/ci/test-helm.sh"
     tasks: ["validate", "smoke"]
@@ -596,6 +712,23 @@ components:
       - "scripts/dashboard/**"
     tasks: ["build"]
 
+  # Dioxus web UI. The rust component runs the native workspace checks on it.
+  rust-web-ui:
+    paths:
+      - "core/web_ui/**"
+
+  # wasm32 lints and the dx bundle the server will embed. A leaf, so an edit to
+  # the bundle scripts alone does not start the full Rust matrix.
+  rust-web-ui-bundle:
+    depends_on:
+      - "rust-web-ui"
+      - "rust-workspace" # a Cargo.lock bump of dioxus must re-check the dx pin
+      - "ci-infrastructure"
+    paths:
+      - "scripts/build-web-ui.sh"
+      - "scripts/ci/install-dx.sh"
+    tasks: ["build-web-ui"]
+
   # Core tools component
   rust-tools:
     depends_on:
@@ -603,10 +736,17 @@ components:
     paths:
       - "core/tools/**"
 
+  rust-conformance:
+    depends_on:
+      - "rust-workspace"
+    paths:
+      - "core/conformance/**"
+
   # CI/CD workflow monitoring (informational, no tasks)
   ci-workflows:
     paths:
       - ".github/config/components.yml"
+      - "scripts/ci/coverage-replay.sh"
       - "scripts/ci/restore-runtime.sh"
       - "scripts/ci/test-runtime-artifacts.py"
       - "scripts/run-examples-from-readme.sh"

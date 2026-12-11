@@ -16,14 +16,18 @@
 // under the License.
 
 pub mod client;
+pub mod cluster;
 pub mod consumer;
+pub mod consumer_group;
 pub mod durability;
 pub mod error;
 pub mod identifier;
 pub mod message_iterator;
 pub mod metadata_changes;
 pub mod options;
+pub mod page;
 pub mod pending_poll;
+pub mod permissions;
 pub mod poll_options;
 pub mod reader;
 pub mod receive_message;
@@ -32,11 +36,15 @@ pub mod send_message;
 pub mod sensitive_parameters;
 pub mod stream;
 pub mod topic;
+pub mod user;
+pub mod user_header;
 
 use ext_php_rs::prelude::*;
 
 use crate::client::{IggyClient, PendingOperationsConfig};
+use crate::cluster::{ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
+use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
     AuthenticationException, ConnectionException, IggyException, NotFoundException,
     PendingOperationException, ReadException, TransientException,
@@ -55,13 +63,18 @@ use crate::metadata_changes::{
     MetadataUnknownItem, MetadataUserChange, MetadataUserIdentity, MetadataUserPermissionsUpdated,
 };
 use crate::options::{OptionSpec, OptionsScope, StreamOptionKey, TopicOptionKey};
+use crate::page::{
+    ConsumerGroupsPage, PageOrder, PartitionsPage, StreamsPage, TopicsPage, UsersPage,
+};
 use crate::pending_poll::PendingPoll;
 use crate::poll_options::{AutoCommit, CommitAfter, CommitEvery, CommitPolicy, PollOptions};
 use crate::reader::PartitionReader;
 use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy, ReceiveMessage};
 use crate::send_message::{SendMessage, SendMessagesConfirmation, SendMessagesResponse};
-use crate::stream::StreamDetails;
-use crate::topic::{Partition, TopicDetails};
+use crate::stream::{Stream, StreamDetails};
+use crate::topic::{Partition, Topic, TopicDetails};
+use crate::user::{IdentityInfo, UserInfo, UserInfoDetails};
+use crate::user_header::UserHeader;
 
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
@@ -71,6 +84,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .enumeration::<StreamOptionKey>()
         .enumeration::<TopicOptionKey>()
         .enumeration::<OptionsScope>()
+        .enumeration::<PageOrder>()
         .enumeration::<CommitAfter>()
         .class::<CommitPolicy>()
         .class::<AutoCommit>()
@@ -94,6 +108,10 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<ReadException>()
         .class::<PendingOperationsConfig>()
         .class::<IggyClient>()
+        .class::<ConnectionInfo>()
+        .class::<ClusterMetadata>()
+        .class::<ClusterNode>()
+        .class::<TransportEndpoints>()
         .class::<IggyConsumer>()
         .class::<ConsumerOffsetInfo>()
         .class::<MessageIterator>()
@@ -104,12 +122,26 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<PolledMessages>()
         .class::<PartitionReader>()
         .class::<PendingPoll>()
+        .class::<UserHeader>()
         .class::<SendMessage>()
         .class::<SendMessagesConfirmation>()
         .class::<SendMessagesResponse>()
         .class::<StreamDetails>()
         .class::<TopicDetails>()
         .class::<Partition>()
+        .class::<Stream>()
+        .class::<Topic>()
+        .class::<ConsumerGroup>()
+        .class::<ConsumerGroupDetails>()
+        .class::<ConsumerGroupMember>()
+        .class::<IdentityInfo>()
+        .class::<UserInfo>()
+        .class::<UserInfoDetails>()
+        .class::<StreamsPage>()
+        .class::<TopicsPage>()
+        .class::<PartitionsPage>()
+        .class::<ConsumerGroupsPage>()
+        .class::<UsersPage>()
         .class::<OptionSpec>()
         .class::<MetadataChanges>()
         .class::<MetadataChangeRecord>()

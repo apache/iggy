@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use consensus::VsrAction;
+use iggy_binary_protocol::StartViewChangeHeader;
 
 #[compio::test]
 async fn given_wal_lane_published_persisted_runs_when_idle_should_leave_the_tick_retry_set() {
@@ -209,6 +211,94 @@ async fn given_an_unacknowledged_no_wal_tail_when_installing_should_allow_repair
         .unwrap();
     assert!(receiver.log.journal().inner.is_empty());
     assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(
+        receiver.consensus.is_storage_recovering(),
+        "the live backup must recover its log after the transfer erased its tail"
+    );
+
+    let consensus = receiver.consensus();
+    let view = (0..consensus.request_start_view_ticks() * u64::from(consensus::PROBE_ATTEMPTS_MAX))
+        .flat_map(|_| {
+            consensus.tick_clock().advance();
+            consensus.tick(PlaneKind::Partitions)
+        })
+        .find_map(|action| match action {
+            VsrAction::SendStartViewChange { view, .. } => Some(view),
+            _ => None,
+        })
+        .expect("the receiver may elect after unanswered probes");
+    let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.cluster = TEST_CLUSTER;
+            header.group = consensus.group();
+            header.replica = 2;
+            header.view = view;
+        });
+    let vote = consensus
+        .handle_start_view_change(PlaneKind::Partitions, peer.header())
+        .iter()
+        .find_map(|action| consensus.do_view_change_frame(action))
+        .expect("the backup sends its own vote");
+    assert!(vote.header().log_scanned());
+    assert!(vote.header().untrusted_log());
+    assert_eq!(vote.header().op, 2);
+    assert_eq!(vote.header().commit, 1);
+}
+
+#[compio::test]
+async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should_probe_the_view() {
+    let (directory, mut receiver) = transfer_receiver();
+    let tail = checksummed_segment_prepare(2, 0, 1, b"tail");
+    receiver
+        .log
+        .journal()
+        .inner
+        .append(tail.into_frozen())
+        .await
+        .unwrap();
+    receiver.consensus().sequencer().set_sequence(2);
+    let missing = crate::state_transfer::StagedSegmentMeta {
+        start_offset: 0,
+        end_offset: 0,
+        index_size: 0,
+        size: 8,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        log_staging: directory.path().join("00000000000000000000.log.staging"),
+        index_staging: directory.path().join("00000000000000000000.index.staging"),
+        checksum: 0,
+        linked: false,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        next_offset: 1,
+        ..Default::default()
+    };
+    let error = receiver
+        .install_state_transfer(&repair_config(), 2, vec![missing], &offsets.encode())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::state_transfer::PartitionInstallError::SwapIo { .. }
+        ),
+        "{error:?}"
+    );
+    assert!(receiver.log.journal().inner.is_empty());
+    let consensus = receiver.consensus();
+    assert_eq!(consensus.commit_min(), 0);
+    assert!(consensus.is_storage_recovering());
+    assert!((0..consensus.request_start_view_ticks()).any(|_| {
+        consensus.tick_clock().advance();
+        consensus
+            .tick(PlaneKind::Partitions)
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
+    }));
 }
 
 /// An install below the head keeps the head, and an offer at or below the
@@ -245,6 +335,9 @@ async fn given_a_suffix_snapshot_when_an_install_keeps_the_head_should_invalidat
         "a suffix snapshot taken before the install still matches the log, so the \
              next DoViewChange offers bodies the install wiped"
     );
+
+    assert!(!receiver.consensus().is_storage_recovering());
+    assert!(receiver.consensus().is_normal());
 }
 
 /// A replica that needs state transfer while producers keep writing. The
@@ -315,6 +408,7 @@ async fn given_commit_max_advanced_during_the_pull_when_installing_should_land_a
     );
     assert_eq!(receiver.consensus().commit_min(), 1);
     assert_eq!(receiver.consensus().sequencer().current_sequence(), 1);
+    assert!(!receiver.consensus().is_storage_recovering());
     assert_eq!(
         receiver.consensus().commit_max(),
         4,
@@ -350,6 +444,7 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
         held.to_str().unwrap(),
         artifact,
         prefix_len as u64,
+        false,
         &Cell::new(false),
     )
     .await
@@ -395,6 +490,7 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
         held.to_str().unwrap(),
         artifact,
         prefix_len as u64,
+        false,
         &Cell::new(false),
     )
     .await
@@ -426,7 +522,7 @@ async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_f
     );
     let held = directory.path().join("held.log");
     std::fs::write(&held, &body[..prefix_len]).unwrap();
-    partition.transfer = Some(crate::state_transfer::PartitionTransferSession {
+    partition.set_transfer(Some(crate::state_transfer::PartitionTransferSession {
         nonce: 1,
         peer: 0,
         commit_op: 0,
@@ -446,21 +542,21 @@ async fn given_a_dropped_session_when_its_prefix_read_runs_should_stop_without_f
             len: prefix_len as u64,
         }),
         pulled_len: 0,
-    });
+        slot: crate::state_transfer::TransferSlot::new(&Rc::default()),
+    }));
     assert!(
         partition.drive_prefix_seed(),
         "the pull must wait for the read"
     );
     let Some(crate::state_transfer::PrefixSeed::Reading { read, .. }) = partition
-        .transfer
-        .as_ref()
+        .transfer()
         .and_then(|session| session.seed.as_ref())
     else {
         panic!("the read must start");
     };
     let landed = Rc::clone(&read.result);
 
-    partition.transfer = None;
+    partition.set_transfer(None);
     for _ in 0..REACTOR_TURNS_MAX {
         if landed.borrow().is_some() {
             break;
@@ -487,7 +583,7 @@ fn fetching_with_a_landed_prefix_read() -> IggyPartition<RecordingBus> {
     partition
         .consensus()
         .set_state_transfer_stage(consensus::StateTransferStage::Fetching);
-    partition.transfer = Some(crate::state_transfer::PartitionTransferSession {
+    partition.set_transfer(Some(crate::state_transfer::PartitionTransferSession {
         nonce: 1,
         peer: 0,
         commit_op: 0,
@@ -515,7 +611,8 @@ fn fetching_with_a_landed_prefix_read() -> IggyPartition<RecordingBus> {
             },
         }),
         pulled_len: 0,
-    });
+        slot: crate::state_transfer::TransferSlot::new(&Rc::default()),
+    }));
     partition
 }
 
@@ -1120,7 +1217,7 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     assert_eq!(layout(&partition), vec![(0, 1, true), (2, 2, false)]);
 
     // A due checkpoint, as the shard tick starts it. The byte trigger needs
-    // half of a WAL budget of at least 128 MiB, so the test requests it.
+    // at least 48 MiB, so the test requests it.
     persistence.request_checkpoint();
     assert!(partition.needs_persistence_checkpoint());
     partition.checkpoint_persistence(&config).await;

@@ -69,7 +69,9 @@ type ReadError struct {
 	Skip *iggcon.PollingStrategy
 	// Lost is, for a known lost range, the offsets that a read whose reply was
 	// lost stored and that the reader does not deliver. Err then wraps
-	// errors.FetchProgressUncertain.
+	// errors.FetchProgressUncertain. This report stops nothing and needs no
+	// Seek. A batch that the reader holds after the range follows it, and then,
+	// if the partition stopped, the error that stopped it.
 	Lost *OffsetRange
 }
 
@@ -1755,7 +1757,10 @@ func (r *PartitionReader) handleRefusalLocked(p *partition, err error, now time.
 	case transient(err):
 		p.retryAt = now.Add(r.config.retryInterval)
 		return
-	case errors.Is(err, ierror.ErrHistoryUnavailable) && !p.fromRead:
+	// The read of a gap names the history of the batch that showed the gap. So
+	// with an open gap the server lost that history, and the same read would be
+	// refused again without end.
+	case errors.Is(err, ierror.ErrHistoryUnavailable) && !p.fromRead && p.gapFrom == nil:
 		r.config.logger.Warn("A partition has a new history, the reader reads it again", "partition", p.id)
 		r.regroup = true
 		p.retryAt = now.Add(r.config.retryInterval)
@@ -1763,7 +1768,13 @@ func (r *PartitionReader) handleRefusalLocked(p *partition, err error, now time.
 	}
 	p.lastingRefusals++
 	if errors.Is(err, ierror.ErrHistoryUnavailable) || errors.Is(err, ierror.ErrInvalidSizeBytes) ||
-		p.lastingRefusals >= lastingRefusalsBeforeStop {
+		errors.Is(err, ierror.ErrTieredReadFailed) || p.lastingRefusals >= lastingRefusalsBeforeStop {
+		if p.gapFrom != nil {
+			// Only a seek resumes the partition, and it drops the gap. So the gap
+			// ends here as at a leave: what was not read again is reported as
+			// lost, and the batch read after it is queued before the refusal.
+			r.acceptGapLocked(p, &iggcon.PolledMessage{}, p.gapEnd)
+		}
 		p.stopped = &ReadError{PartitionID: &p.id, Err: err}
 		r.queue = append(r.queue, entry{partition: int64(p.id), generation: p.generation, err: p.stopped})
 		return
@@ -1930,13 +1941,6 @@ func (r *PartitionReader) currentLocked(queued entry) bool {
 	return r.keepsLocked(uint32(queued.partition), queued.generation)
 }
 
-// keeps reports whether a batch that the generation of its partition read still counts.
-func (r *PartitionReader) keeps(partitionID uint32, generation uint64) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.keepsLocked(partitionID, generation)
-}
-
 func (r *PartitionReader) keepsLocked(partitionID uint32, generation uint64) bool {
 	p := r.partitions[partitionID]
 	return (p != nil && p.generation == generation) ||
@@ -1961,19 +1965,27 @@ func (r *PartitionReader) deliveredLocked(p *partition, batch *iggcon.PolledMess
 	}
 }
 
-// deliverMessage records one message that an IggyConsumer handed over from a
-// batch that generation read. As in next, a batch of an earlier assignment is
-// no close point.
-func (r *PartitionReader) deliverMessage(checkpoint iggcon.Checkpoint, generation uint64) {
+// tryDeliverMessage checks the batch and records delivery under the same lock
+// as assignment changes. A batch kept under OnRead from an earlier assignment
+// is no close point.
+func (r *PartitionReader) tryDeliverMessage(checkpoint iggcon.Checkpoint, generation uint64, endsBatch bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.partitions[checkpoint.PartitionID()]; p != nil && p.generation == generation {
+	partitionID := checkpoint.PartitionID()
+	if !r.keepsLocked(partitionID, generation) {
+		return false
+	}
+	if p := r.partitions[partitionID]; p != nil && p.generation == generation {
 		if p.firstDelivered == nil {
 			offset := checkpoint.Offset()
 			p.firstDelivered = &offset
 		}
 		p.delivered = &checkpoint
+		if r.auto != nil && r.auto.After == iggcon.CommitAfterDelivery {
+			r.countLocked(p, checkpoint, 1, endsBatch)
+		}
 	}
+	return true
 }
 
 // countDelivered counts messages up to a delivered checkpoint, for an IggyConsumer.

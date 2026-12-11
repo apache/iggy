@@ -108,7 +108,7 @@ PolledMessages::PolledMessages(ffi::PolledMessages batch)
 }
 
 ReadException::ReadException(const std::string &message, ffi::ReadErrorInfo &error)
-    : IggyException(message, error.error) {
+    : IggyException(message, error.error), lasting_refusal_(error.lasting_refusal) {
     if (error.has_partition_id) {
         partition_id_ = error.partition_id;
     }
@@ -223,6 +223,7 @@ ffi::ConsumerOptions ConsumerOptions::ToFfi() const {
     options.has_prefetch_messages = prefetch_messages_.has_value();
     options.prefetch_messages     = prefetch_messages_.value_or(0);
     options.allow_replay          = allow_replay_;
+    options.do_not_create_group   = !create_group_;
     return options;
 }
 

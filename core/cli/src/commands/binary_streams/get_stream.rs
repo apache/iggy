@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
-use anyhow::Context;
+use crate::commands::cli_command::{CliCommand, PRINT_TARGET, print_json};
+use anyhow::{Context, bail};
 use async_trait::async_trait;
 use comfy_table::Table;
 use iggy_common::Client;
@@ -24,13 +24,26 @@ use iggy_common::Identifier;
 use iggy_common::StreamEncryptionSource;
 use tracing::{Level, event};
 
+/// How `iggy stream get` prints the stream.
+pub enum GetStreamOutput {
+    /// A table with a header row.
+    Table,
+    /// Pretty JSON on stdout, for scripts.
+    Json,
+}
+
+/// Prints one stream.
 pub struct GetStreamCmd {
     stream_id: Identifier,
+    output: GetStreamOutput,
 }
 
 impl GetStreamCmd {
-    pub fn new(stream_id: Identifier) -> Self {
-        Self { stream_id }
+    /// Creates the command for the stream `stream_id`, which prints in the
+    /// `output` format.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, output: GetStreamOutput) -> Self {
+        Self { stream_id, output }
     }
 }
 
@@ -40,43 +53,58 @@ impl CliCommand for GetStreamCmd {
         format!("get stream with ID: {}", self.stream_id)
     }
 
+    fn stdout_is_data(&self) -> bool {
+        matches!(self.output, GetStreamOutput::Json)
+    }
+
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
         let stream = client
             .get_stream(&self.stream_id)
             .await
             .with_context(|| format!("Problem getting stream with ID: {}", self.stream_id))?;
 
-        if stream.is_none() {
+        let Some(stream) = stream else {
+            if self.stdout_is_data() {
+                bail!("Stream with ID: {} was not found", self.stream_id);
+            }
             event!(target: PRINT_TARGET, Level::INFO, "Stream with ID: {} was not found", self.stream_id);
             return Ok(());
+        };
+
+        if self.stdout_is_data() {
+            return print_json(&stream);
         }
 
-        let stream = stream.unwrap();
         let mut table = Table::new();
 
-        table.set_header(vec!["Property", "Value"]);
-        table.add_row(vec!["Stream ID", format!("{}", stream.id).as_str()]);
-        table.add_row(vec!["Created", format!("{}", stream.created_at).as_str()]);
-        table.add_row(vec!["Stream name", stream.name.as_str()]);
-        table.add_row(vec!["Stream size", format!("{}", stream.size).as_str()]);
-        table.add_row(vec![
-            "Stream message count",
-            format!("{}", stream.messages_count).as_str(),
-        ]);
-        table.add_row(vec![
-            "Stream topics count",
-            format!("{}", stream.topics_count).as_str(),
-        ]);
-        table.add_row(vec![
-            "Encryption source",
-            encryption_source(stream.encryption_key_source()),
-        ]);
+        let _: &mut Table = table
+            .set_header(vec!["Property", "Value"])
+            .add_row(vec!["Stream ID", format!("{}", stream.id).as_str()])
+            .add_row(vec!["Created", format!("{}", stream.created_at).as_str()])
+            .add_row(vec!["Stream name", stream.name.as_str()]);
+        if let Some(origin) = stream.shadow_origin() {
+            let _: &mut Table = table.add_row(vec!["Origin", origin.as_str()]);
+        }
+        let _: &mut Table = table
+            .add_row(vec!["Stream size", format!("{}", stream.size).as_str()])
+            .add_row(vec![
+                "Stream message count",
+                format!("{}", stream.messages_count).as_str(),
+            ])
+            .add_row(vec![
+                "Stream topics count",
+                format!("{}", stream.topics_count).as_str(),
+            ])
+            .add_row(vec![
+                "Encryption source",
+                encryption_source(stream.encryption_key_source()),
+            ]);
         if let Some(fingerprint) = stream.encryption_key_fingerprint() {
-            table.add_row(vec!["Key fingerprint", fingerprint.as_str()]);
+            let _: &mut Table = table.add_row(vec!["Key fingerprint", fingerprint.as_str()]);
         }
         let kek_fingerprints = stream.encryption_kek_fingerprints();
         if !kek_fingerprints.is_empty() {
-            table.add_row(vec![
+            let _: &mut Table = table.add_row(vec![
                 "KEK fingerprints",
                 kek_fingerprints.join(", ").as_str(),
             ]);

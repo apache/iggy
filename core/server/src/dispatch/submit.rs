@@ -24,9 +24,11 @@
 //! their replica forwards) delegate to `session_ops`, which owns that
 //! machinery. A backup relays partition completions to the metadata primary
 //! here, because only the primary proposes and it may hold no replica of the
-//! partition.
+//! partition. The retention decision of a tiered partition's primary takes the
+//! same relay, because that primary can sit on a metadata backup.
 
 use crate::consumer_group::lease::ConsumerGroupLiveness;
+use crate::dispatch::cluster::evidence_on_shard_zero;
 use crate::dispatch::session_ops::{
     answer_forwarded_logout, answer_forwarded_register, submit_logout_local_or_forward,
     submit_register_local_or_forward,
@@ -35,22 +37,31 @@ use crate::reply_frame::committed_reply_header;
 use crate::shell::{ShellBus, ShellShard};
 use ahash::AHashMap;
 use consensus::{Consensus, MetadataHandle};
+use futures::future::join_all;
+
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
+use iggy_binary_protocol::requests::messages::MIN_DEFERRED_POLL_REPLY_MARGIN_US;
+use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest;
+use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::{
     Command, ConsensusHeader, ForwardCompletionHeader, GenericHeader, HEADER_SIZE, Operation,
     PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode, WireIdentifier,
 };
+use iggy_common::BINARY_OPERATION_TIMEOUT;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use metadata::stm::lifecycle::CompleteLifecycleRequest;
-use metadata::stm::stream::Streams;
+use metadata::stm::stream::{Streams, TruncatePartitionRequest};
 use secrecy::ExposeSecret;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::{PartitionRead, PartitionReadReply, bus_timeout};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 use tracing::{trace, warn};
 
@@ -62,6 +73,13 @@ const COMPLETION_RELAY_BROADCASTS: u32 = 2;
 
 /// Covers the commit of the completion and the delivery of the broadcasts.
 const COMPLETION_RELAY_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long after the arrival of a create its committed reply waits for the
+/// partition builds at most. A binary client stops its wait
+/// [`BINARY_OPERATION_TIMEOUT`] after it sent the request and then reports an
+/// unknown outcome, so the reply leaves one reply margin before that.
+const CREATE_REPLY_BUDGET: Duration = BINARY_OPERATION_TIMEOUT
+    .saturating_sub(Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US));
 
 /// Shard 0's end of the RPC, run for an inbound [`shard::MetadataSubmit`]:
 /// a peer shard has verified credentials and owns the session locally, and
@@ -99,19 +117,51 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ForwardedSegmentDelete(query) => {
                 super::segment_delete::answer(&shard, *query.header()).await;
             }
+            shard::MetadataSubmit::RetentionTruncate {
+                namespace,
+                created_revision,
+                up_to_offset,
+            } => {
+                if relay_retention_truncate(&shard, namespace, created_revision, up_to_offset)
+                    .await
+                {
+                    return;
+                }
+                let committed =
+                    commit_retention_truncate(&shard, namespace, created_revision, up_to_offset)
+                        .await;
+                if let Some(Err(error)) = committed {
+                    trace!(
+                        ?error,
+                        namespace_raw = namespace.inner(),
+                        up_to_offset,
+                        "retention truncation not committed; the next pass decides again"
+                    );
+                }
+            }
+            shard::MetadataSubmit::ReportClusterTransition(report) => {
+                if relay_cluster_transition(&shard, &report).await || !shard.store_heir_ready(&report) {
+                    return;
+                }
+                if let Err(error) = shard
+                    .plane
+                    .metadata()
+                    .submit_report_cluster_transition_in_process(&report)
+                    .await
+                {
+                    trace!(
+                        ?error,
+                        kind = ?report.kind(),
+                        "cluster transition report not committed, the next pass reports again"
+                    );
+                }
+            }
 
             shard::MetadataSubmit::ConsumerSessionHeartbeat(message) => {
                 let metadata = shard.plane.metadata();
                 if let Some(consensus) = metadata.consensus.as_ref() {
-                    if message.header().replica >= consensus.replica_count() {
-                        return;
-                    }
-                    liveness.borrow_mut().receive(
-                        consensus.cluster(),
-                        (consensus.is_primary()
-                            && consensus.is_normal()
-                            && !consensus.is_transferring())
-                        .then_some(consensus.view()),
+                    liveness.borrow_mut().receive_from(
+                        consensus,
                         &message,
                         shard.bus.monotonic_now(),
                         session_timeout,
@@ -309,6 +359,13 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                     .is_some_and(|c| c.is_normal() && c.is_primary());
                 let _ = reply.try_send(primary);
             }
+            shard::MetadataSubmit::ClusterEvidence {
+                user_id,
+                rule,
+                reply,
+            } => {
+                let _ = reply.try_send(evidence_on_shard_zero(&shard, user_id, rule));
+            }
         }
     });
 }
@@ -324,8 +381,51 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
 /// `None` = no verdict, for example after shard 0 refused the forward. The
 /// outcome is unknown, so callers answer `TransientNotCommitted`, which
 /// licenses only a replay of the same request id.
+///
+/// The committed reply of a create that adds partitions returns only after
+/// `await_created_partitions`. A replay of that create gets its cached reply
+/// through here too, so it waits the same way on the node that serves it.
+/// That wait ends [`CREATE_REPLY_BUDGET`] after `arrived_us`, the bus clock
+/// reading at which the request arrived, so a create that committed late
+/// still answers its client in time.
 #[allow(clippy::future_not_send)]
 pub async fn submit_client_request_on_owner<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    request: Message<RoutedRequestHeader>,
+    arrived_us: u64,
+) -> Option<Message<GenericHeader>>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let create = PartitionCreate::named_by(&request);
+    let reply = submit_before_partition_wait(shard, request).await?;
+    if let Some(create) = &create {
+        let budget = u64::try_from(CREATE_REPLY_BUDGET.as_micros()).unwrap_or(u64::MAX);
+        let remaining = arrived_us
+            .saturating_add(budget)
+            .saturating_sub(shard.bus.monotonic_micros());
+        // A wait that ends here drops its reply receivers only: the owners
+        // end their holds as they do after a read timeout.
+        if remaining > 0 {
+            let wait = await_created_partitions(shard, create, &reply);
+            let _ = bus_timeout(&shard.bus, Duration::from_micros(remaining), wait).await;
+        }
+    }
+    Some(reply)
+}
+
+/// [`submit_client_request_on_owner`] without its wait for the partitions of
+/// a create.
+///
+/// Only for a caller that holds a lock across the submit which the wait must
+/// not extend. That caller reads [`PartitionCreate::named_by`] before the
+/// submit and runs [`await_created_partitions`] before it answers the client.
+#[allow(clippy::future_not_send)]
+pub async fn submit_before_partition_wait<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: Message<RoutedRequestHeader>,
 ) -> Option<Message<GenericHeader>>
@@ -337,19 +437,333 @@ where
     SB: SuperblockStore + 'static,
 {
     if shard.id == 0 {
-        return shard
+        shard
             .plane
             .metadata()
             .submit_request_in_process(request)
             .await
-            .ok();
+            .ok()
+    } else {
+        let (reply, rx) = shard::channel::<Option<Message<GenericHeader>>>(1);
+        shard.forward_metadata_submit(shard::MetadataSubmit::ClientRequest {
+            request: request.into_generic(),
+            reply,
+        });
+        rx.recv().await.ok().flatten()
     }
-    let (reply, rx) = shard::channel::<Option<Message<GenericHeader>>>(1);
-    shard.forward_metadata_submit(shard::MetadataSubmit::ClientRequest {
-        request: request.into_generic(),
-        reply,
-    });
-    rx.recv().await.ok().flatten()
+}
+
+/// The topic that a client request adds partitions to, read before the submit
+/// consumes the request. The committed reply does not name the stream.
+pub struct PartitionCreate {
+    stream_id: WireIdentifier,
+    topic_id: WireIdentifier,
+}
+
+impl PartitionCreate {
+    /// `None` for a request that creates no partition, or whose body does not
+    /// decode, which the metadata primary refuses.
+    pub fn named_by(request: &Message<RoutedRequestHeader>) -> Option<Self> {
+        match request.header().operation {
+            Operation::CreateTopic => {
+                let create = CreateTopicRequest::decode_from(request.body()).ok()?;
+                Some(Self {
+                    stream_id: create.stream_id,
+                    topic_id: WireIdentifier::String(create.name),
+                })
+            }
+            Operation::CreatePartitions => {
+                let create = CreatePartitionsRequest::decode_from(request.body()).ok()?;
+                Some(Self {
+                    stream_id: create.stream_id,
+                    topic_id: create.topic_id,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Wait until the shards of this node have built the partitions that the
+/// committed `reply` created and that this node stores.
+///
+/// The create is committed whatever the builds do, and the reply is not
+/// changed. The wait only makes a request that follows the reply find the
+/// partitions on this node. It asks the owner shard of each partition for its
+/// primary: the owner holds that read until it inserts the partition, also
+/// while it still has an older incarnation under the same ids, and answers
+/// at once when the partition is there. Every answer ends the wait
+/// for its partition, also the `NotFound` of an owner whose hold ended and
+/// the missing answer of an owner that did not reply within the read budget.
+///
+/// The names resolve against metadata that already holds the create. A
+/// rename or a delete that commits before this runs leaves nothing to wait
+/// for, because no other partition has the op of `reply`.
+#[allow(clippy::future_not_send)]
+pub async fn await_created_partitions<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    create: &PartitionCreate,
+    reply: &Message<GenericHeader>,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let Some(created_op) = committed_reply_header(reply)
+        .filter(|header| {
+            matches!(
+                header.operation,
+                Operation::CreateTopicWithAssignments | Operation::CreatePartitionsWithAssignments
+            )
+        })
+        .map(|header| header.op)
+    else {
+        return;
+    };
+    let created = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .partitions_created_at(
+            &create.stream_id,
+            &create.topic_id,
+            created_op,
+            shard.replica_topology().self_replica_id,
+        );
+    let mut reads = Vec::with_capacity(created.len());
+    let mut refusing_owners = Vec::new();
+    for namespace in created {
+        let owner = shard.partition_shards().shard_for(&namespace);
+        if refusing_owners.contains(&owner) {
+            continue;
+        }
+        let mut read = Box::pin(shard.partition_read(namespace, PartitionRead::Primary));
+        // The first poll sends the read. A `Rejected` on that poll comes from
+        // an owner inbox that refused it, or from an owner that answered
+        // before the poll ended: the reply does not tell them apart. A full
+        // inbox refuses the next reads too and logs each refusal, so the
+        // other partitions of that owner get no read and no wait. At worst
+        // the reply leaves before their build, and the owner then holds the
+        // first request for them. The other owners still get their reads.
+        match futures::poll!(read.as_mut()) {
+            Poll::Ready(Some(PartitionReadReply::Rejected(_))) => refusing_owners.push(owner),
+            Poll::Ready(_) => {}
+            Poll::Pending => reads.push(read),
+        }
+    }
+    join_all(reads).await;
+}
+
+/// Commit the retention decision of a tiered partition's primary as a
+/// `TruncatePartition`, which every replica's reconciler then enforces.
+///
+/// `None` when nothing is proposed: the decision is of another incarnation,
+/// or the committed watermark already covers it. `Some(Ok(true))` when the
+/// truncation committed and applied.
+///
+/// Only the metadata primary proposes, so every other node gets `NotPrimary`
+/// here. A backup hands its decision to the primary with
+/// [`relay_retention_truncate`] instead, and the primary runs a relayed
+/// decision through this same function, so both origins pass the same checks
+/// against the committed state of the node that proposes.
+#[allow(clippy::future_not_send)]
+async fn commit_retention_truncate<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    namespace: IggyNamespace,
+    created_revision: u64,
+    up_to_offset: u64,
+) -> Option<Result<bool, MetadataSubmitError>>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let metadata = shard.plane.metadata();
+    let request = retention_truncate_request(
+        metadata.mux_stm.streams(),
+        namespace,
+        created_revision,
+        up_to_offset,
+    )?;
+    Some(
+        metadata
+            .submit_truncate_partition_in_process(&request)
+            .await,
+    )
+}
+
+/// The truncation that raises the committed watermark of `namespace` to
+/// `up_to_offset`. `None` when the partition is gone or is another
+/// incarnation than `created_revision`, and when the watermark is there
+/// already: the frame that carried the decision can be older than a commit.
+#[allow(clippy::cast_possible_truncation)]
+fn retention_truncate_request(
+    streams: &Streams,
+    namespace: IggyNamespace,
+    created_revision: u64,
+    up_to_offset: u64,
+) -> Option<TruncatePartitionRequest> {
+    let committed_up_to = streams
+        .with_committed_partition(namespace, |partition| {
+            (partition.created_revision == created_revision)
+                .then_some(partition.deleted_up_to_offset)
+        })
+        .flatten()?;
+    (up_to_offset > committed_up_to).then(|| TruncatePartitionRequest {
+        stream_id: WireIdentifier::numeric(namespace.stream_id() as u32),
+        topic_id: WireIdentifier::numeric(namespace.topic_id() as u32),
+        partition_id: namespace.partition_id() as u32,
+        up_to_offset,
+        expected_history: Some(created_revision),
+    })
+}
+
+/// Relays the retention decision to the metadata primary when this node is a
+/// backup that serves its view. `true` for such a backup, relayed or not:
+/// only the primary proposes, and the next timed pass decides again, so a
+/// relay that cannot be sent is not kept. `false` in every other state, where
+/// the caller proposes in process: a primary commits, and a node in a view
+/// change refuses.
+///
+/// A decision that this node's committed state already rules out is not sent.
+/// The primary checks it again against its own state, which can be ahead.
+#[allow(clippy::future_not_send)]
+async fn relay_retention_truncate<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    namespace: IggyNamespace,
+    created_revision: u64,
+    up_to_offset: u64,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let metadata = shard.plane.metadata();
+    let Some(consensus) = metadata.consensus.as_ref() else {
+        return false;
+    };
+    if !consensus.is_normal_backup() {
+        return false;
+    }
+    let Some(request) = retention_truncate_request(
+        metadata.mux_stm.streams(),
+        namespace,
+        created_revision,
+        up_to_offset,
+    ) else {
+        return true;
+    };
+    let view = consensus.view();
+    let message = relay_message(
+        consensus.cluster(),
+        view,
+        consensus.node_id(),
+        Operation::TruncatePartition,
+        0,
+        &request.to_bytes(),
+    );
+    if let Err(error) = shard
+        .bus
+        .send_to_replica(
+            consensus.primary_node(view),
+            message.into_generic().into_frozen(),
+        )
+        .await
+    {
+        trace!(
+            ?error,
+            namespace_raw = namespace.inner(),
+            up_to_offset,
+            "retention truncation relay not sent; the next pass decides again"
+        );
+    }
+    true
+}
+
+/// Relays a cluster transition report to the metadata primary when this node
+/// is a backup that serves its view, like [`relay_retention_truncate`]. `true`
+/// for such a backup, relayed or not, `false` in every other state, where the
+/// caller proposes in process.
+#[allow(clippy::future_not_send)]
+async fn relay_cluster_transition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: &ReportClusterTransitionRequest,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let metadata = shard.plane.metadata();
+    let Some(consensus) = metadata.consensus.as_ref() else {
+        return false;
+    };
+    if !consensus.is_normal_backup() {
+        return false;
+    }
+    let view = consensus.view();
+    let message = relay_message(
+        consensus.cluster(),
+        view,
+        consensus.node_id(),
+        Operation::ReportClusterTransition,
+        0,
+        &report.to_bytes(),
+    );
+    if let Err(error) = shard
+        .bus
+        .send_to_replica(
+            consensus.primary_node(view),
+            message.into_generic().into_frozen(),
+        )
+        .await
+    {
+        trace!(
+            ?error,
+            kind = ?report.kind(),
+            "cluster transition relay not sent, the next pass reports again"
+        );
+    }
+    true
+}
+
+/// Whether node `reporter` may report `report`. A node binds only its own
+/// disk, witnesses only its own copy, releases only its own copy and stages
+/// only its own metadata vote. The cuts and the metadata confirmation carry
+/// group evidence that the metadata state machine checks. A source primary
+/// reports others staged, never itself.
+fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> bool {
+    match *report {
+        ReportClusterTransitionRequest::BindStaticDisk { slot, .. } => slot == reporter,
+        ReportClusterTransitionRequest::PartitionStoreChecked { node, .. }
+        | ReportClusterTransitionRequest::Released { node, .. }
+        | ReportClusterTransitionRequest::MetadataStaged { node, .. } => node == reporter,
+        ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
+            1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
+        }
+        ReportClusterTransitionRequest::Staged { staged_nodes, .. } => 1u32
+            .checked_shl(u32::from(reporter))
+            .is_some_and(|bit| staged_nodes & bit == 0),
+        ReportClusterTransitionRequest::CutCommitted { .. }
+        | ReportClusterTransitionRequest::MetadataCut { .. }
+        | ReportClusterTransitionRequest::MetadataConfirmed { .. } => true,
+        // Only the metadata primary plans a placement step or names the next
+        // claimer, and in process.
+        ReportClusterTransitionRequest::StoreDuty { node, duty } => {
+            node == reporter && !matches!(duty, WireStoreDuty::TransferClaim)
+        }
+        ReportClusterTransitionRequest::AdvancePlacement { .. } => false,
+    }
 }
 
 /// The commit position a SUCCESSFULLY COMMITTED metadata reply carries, or
@@ -422,11 +836,11 @@ pub(in crate::dispatch) struct CompletionRelays {
 
 impl CompletionRelays {
     /// The interval is [`COMPLETION_RELAY_BROADCASTS`] periods of
-    /// `commit_broadcast_interval` plus [`COMPLETION_RELAY_MARGIN`], so 1.5 s
+    /// `commit_busy_heartbeat_interval` plus [`COMPLETION_RELAY_MARGIN`], so 1.5 s
     /// at the default 500 ms broadcast.
-    pub(in crate::dispatch) fn new(commit_broadcast_interval: Duration) -> Self {
+    pub(in crate::dispatch) fn new(commit_busy_heartbeat_interval: Duration) -> Self {
         Self {
-            interval: commit_broadcast_interval
+            interval: commit_busy_heartbeat_interval
                 .saturating_mul(COMPLETION_RELAY_BROADCASTS)
                 .saturating_add(COMPLETION_RELAY_MARGIN),
             since: AHashMap::default(),
@@ -496,14 +910,14 @@ where
         let message = forward_completion_message(
             consensus.cluster(),
             view,
-            consensus.replica(),
+            consensus.node_id(),
             key,
             &request.to_bytes(),
         );
         if let Err(error) = shard
             .bus
             .send_to_replica(
-                consensus.primary_index(view),
+                consensus.primary_node(view),
                 message.into_generic().into_frozen(),
             )
             .await
@@ -521,6 +935,10 @@ where
 /// dropped before it takes a prepare. A refusal while this primary catches up,
 /// or while the reporter's own batch is in its pipeline, also drops the frame,
 /// and the backup relays it again one relay interval later.
+///
+/// A relayed retention truncation is checked against the committed state of
+/// this node the way a local decision is, so a relay of another incarnation,
+/// or one that the watermark covers, takes no prepare either.
 #[allow(clippy::future_not_send)]
 async fn propose_relayed_completion<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
@@ -535,8 +953,60 @@ async fn propose_relayed_completion<B, MJ, S, SB>(
     let header = *message.header();
     let metadata = shard.plane.metadata();
     let streams = metadata.mux_stm.streams();
-    // `validate` admits only the two completion operations.
-    if header.operation == Operation::CompleteLifecycle {
+    // `validate` admits only the two completion operations, the truncation
+    // and the cluster transition report.
+    if header.operation == Operation::ReportClusterTransition {
+        let Ok(report) = ReportClusterTransitionRequest::decode_from(message.body()) else {
+            trace!(
+                header.replica,
+                "dropping an undecodable relayed cluster transition report"
+            );
+            return;
+        };
+        if !reports_for_itself(&report, header.replica) {
+            warn!(
+                header.replica,
+                kind = ?report.kind(),
+                "dropping a relayed cluster transition report for another node"
+            );
+            return;
+        }
+        if !shard.store_heir_ready(&report) {
+            return;
+        }
+        let applied = metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .await;
+        if !matches!(applied, Ok(true)) {
+            trace!(
+                ?applied,
+                header.replica,
+                kind = ?report.kind(),
+                "relayed cluster transition report not committed"
+            );
+        }
+    } else if header.operation == Operation::TruncatePartition {
+        let Some((namespace, created_revision, up_to_offset)) =
+            decode_relayed_truncation(message.body())
+        else {
+            trace!(
+                header.replica,
+                "dropping an undecodable relayed retention truncation"
+            );
+            return;
+        };
+        let committed =
+            commit_retention_truncate(shard, namespace, created_revision, up_to_offset).await;
+        if !matches!(committed, Some(Ok(true))) {
+            trace!(
+                ?committed,
+                header.replica,
+                namespace_raw = namespace.inner(),
+                up_to_offset,
+                "relayed retention truncation not committed"
+            );
+        }
+    } else if header.operation == Operation::CompleteLifecycle {
         let Ok(request) = CompleteLifecycleRequest::decode_from(message.body()) else {
             trace!(
                 header.replica,
@@ -595,7 +1065,20 @@ fn decode_relayed_revocation(
     Some((request, namespace))
 }
 
-#[allow(clippy::cast_possible_truncation)]
+/// The partition, the incarnation and the offset of a relayed retention
+/// truncation. `None` when the body does not decode, names no partition by
+/// number, or names no incarnation: without one the truncation could not be
+/// bound to the partition the sender decided for.
+fn decode_relayed_truncation(body: &[u8]) -> Option<(IggyNamespace, u64, u64)> {
+    let request = TruncatePartitionRequest::decode_from(body).ok()?;
+    let namespace = IggyNamespace::try_new(
+        request.stream_id.as_u32()? as usize,
+        request.topic_id.as_u32()? as usize,
+        request.partition_id as usize,
+    )?;
+    Some((namespace, request.expected_history?, request.up_to_offset))
+}
+
 fn forward_completion_message(
     cluster: u128,
     view: u32,
@@ -607,6 +1090,18 @@ fn forward_completion_message(
         CompletionKey::Lifecycle { reporter, .. } => (Operation::CompleteLifecycle, reporter),
         CompletionKey::Revocation { .. } => (Operation::CompleteConsumerGroupRevocation, 0),
     };
+    relay_message(cluster, view, replica, operation, reporter, body)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn relay_message(
+    cluster: u128,
+    view: u32,
+    replica: u8,
+    operation: Operation,
+    reporter: u16,
+    body: &[u8],
+) -> Message<ForwardCompletionHeader> {
     let size = HEADER_SIZE + body.len();
     let mut message = Message::<ForwardCompletionHeader>::new(size);
     message.as_mut_slice()[HEADER_SIZE..size].copy_from_slice(body);
@@ -624,1115 +1119,4 @@ fn forward_completion_message(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        CompletionKey, CompletionRelays, committed_reply_commit, forward_completion_message,
-        handle_metadata_submit,
-    };
-    use crate::dispatch::host::ServerHost;
-    use crate::dispatch::test_support::{
-        FIRST_BOOT, SpyBus, TestShard, create_one_partition, prepare_message, request_message,
-        test_shard,
-    };
-    use crate::reply_frame::{build_deny_reply, build_reply_from_bytes};
-    use bytes::Bytes;
-    use configs::server::ServerConfig;
-    use configs::sharding::RECONCILE_PERIODIC_INTERVAL_MAX;
-    use consensus::{
-        Consensus as _, MetadataHandle, PIPELINE_PREPARE_QUEUE_MAX, PlaneKind, TimeoutManager,
-    };
-    use futures::FutureExt as _;
-    use futures::channel::oneshot;
-    use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
-    use iggy_binary_protocol::requests::topics::DeleteTopicRequest;
-    use iggy_binary_protocol::{
-        Command, ConsensusHeader, ForwardCompletionHeader, GenericHeader, HEADER_SIZE, Operation,
-        StartViewChangeHeader, WireEncode, WireIdentifier, WireName,
-    };
-    use iggy_common::{IggyDuration, IggyError};
-    use journal::prepare_journal::PrepareJournal;
-    use metadata::MetadataSubmitError;
-    use metadata::impls::metadata::StreamsFrontend;
-    use metadata::stm::StateMachine as _;
-    use metadata::stm::consumer_group::{
-        CompleteConsumerGroupRevocationRequest, ConsumerGroupOwnershipTransition,
-        JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
-    };
-    use metadata::stm::lifecycle::{
-        CompleteLifecycleRequest, LIFECYCLE_COMPLETIONS_MAX, LifecycleCompletion,
-    };
-    use server_common::iobuf::Owned;
-    use server_common::sharding::IggyNamespace;
-    use server_common::{MESSAGE_ALIGN, Message};
-    use shard::ShardHost as _;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    /// Replica 1 of 3 in view 0, so replica 0 is the primary.
-    const BACKUP: u8 = 1;
-    const REPLICAS: u8 = 3;
-    const PRIMARY: u8 = 0;
-    const REPORTER: u16 = 3;
-    /// The completion arms do not read it.
-    const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-    /// The default `cluster.commit_broadcast_interval`.
-    const BROADCAST: Duration = Duration::from_millis(500);
-    /// Two broadcasts of [`BROADCAST`] and the 500 ms margin.
-    const RELAY_INTERVAL_MICROS: u64 = 1_500_000;
-    /// The bus time at which a backup first sees a completion.
-    const FIRST_SIGHT: u64 = 1_000_000;
-    /// The partition op that installed the fence or the owner.
-    const PARTITION_OP: u64 = 9;
-
-    /// Commit position of the frames below. Above zero on purpose: `0` is the
-    /// "promised nothing" answer, so a fixture at zero could not tell a
-    /// classified success from a rejected frame.
-    const COMMIT: u64 = 9;
-
-    /// A result-framed body: `[count][index][result]`, then the payload.
-    fn result_body(code: u32, payload: &[u8]) -> Bytes {
-        let mut body = Vec::new();
-        let count = u32::from(code != 0);
-        body.extend_from_slice(&count.to_le_bytes());
-        if count == 1 {
-            body.extend_from_slice(&0u32.to_le_bytes());
-            body.extend_from_slice(&code.to_le_bytes());
-        }
-        body.extend_from_slice(payload);
-        Bytes::from(body)
-    }
-
-    /// The whole classification in one table: only a successful commit hands
-    /// the read gate a floor. Everything else stamps the primary's
-    /// `commit_max` into a frame that promised the caller nothing, and a floor
-    /// taken from one of those parks the caller's next read on a backup until
-    /// the budget expires.
-    #[test]
-    fn given_a_metadata_reply_when_classified_should_promise_only_a_committed_success() {
-        let request = request_message(Operation::CreateStream, 42, 7, 3, &[]);
-
-        let committed =
-            build_reply_from_bytes(request.header(), 42, 7, COMMIT, &result_body(0, b"payload"))
-                .into_generic();
-        assert_eq!(
-            committed_reply_commit(&committed),
-            Some(COMMIT),
-            "a committed success is the one frame that promises the caller its op"
-        );
-
-        for code in [
-            IggyError::TransientNotCommitted.as_code(),
-            IggyError::TransientNotAccepted.as_code(),
-            IggyError::UserAlreadyExists.as_code(),
-        ] {
-            let rejected =
-                build_reply_from_bytes(request.header(), 42, 7, COMMIT, &result_body(code, &[]))
-                    .into_generic();
-            assert_eq!(
-                committed_reply_commit(&rejected),
-                None,
-                "result code {code} mutated nothing, so it promises no read floor"
-            );
-        }
-
-        let denied = build_deny_reply(
-            request.header(),
-            42,
-            7,
-            COMMIT,
-            IggyError::Unauthorized.as_code(),
-        )
-        .into_generic();
-        assert_eq!(
-            committed_reply_commit(&denied),
-            None,
-            "a request-level denial names itself in `status` and commits nothing"
-        );
-
-        // Any non-`Reply` command stands in for the eviction frame, whose bytes
-        // would otherwise cast cleanly as a `ReplyHeader`.
-        assert_eq!(
-            committed_reply_commit(&request.into_generic()),
-            None,
-            "only a `Reply` carries a commit position"
-        );
-    }
-
-    fn lifecycle_batch(metadata_op: u64) -> CompleteLifecycleRequest {
-        CompleteLifecycleRequest::new(
-            metadata_op,
-            0,
-            vec![LifecycleCompletion {
-                topic_id: 0,
-                partition_id: 0,
-                partition_op: PARTITION_OP,
-            }],
-        )
-        .expect("one completion with an op is a well-formed batch")
-    }
-
-    fn revocation(
-        transition: &ConsumerGroupOwnershipTransition,
-    ) -> CompleteConsumerGroupRevocationRequest {
-        CompleteConsumerGroupRevocationRequest {
-            stream_id: WireIdentifier::numeric(transition.stream_id),
-            topic_id: WireIdentifier::numeric(transition.topic_id),
-            partition_id: transition.partition_id,
-            installation: transition.installation,
-            partition_op: PARTITION_OP,
-        }
-    }
-
-    /// Deletes the topic of [`create_one_partition`], so that a lifecycle
-    /// intent waits for its partition, and returns the op of that intent.
-    fn pending_delete_intent(shard: &TestShard) -> u64 {
-        create_one_partition(shard);
-        let mux = &shard.plane.metadata().mux_stm;
-        let delete = DeleteTopicRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-        };
-        let applied = mux
-            .update(prepare_message(
-                Operation::DeleteTopic,
-                1,
-                3,
-                &delete.to_bytes(),
-            ))
-            .expect("the delete applies");
-        assert_eq!(applied.code, 0);
-        let intents = mux.streams().pending_lifecycles();
-        assert_eq!(intents.len(), 1, "the delete waits for its partition");
-        intents[0].context.metadata_op
-    }
-
-    /// Two groups on the only partition of [`create_one_partition`], each
-    /// waiting for its first owner.
-    fn two_pending_revocations(shard: &TestShard) -> Vec<ConsumerGroupOwnershipTransition> {
-        create_one_partition(shard);
-        let mux = &shard.plane.metadata().mux_stm;
-        for (group_id, client_id) in [(0, 41), (1, 42)] {
-            let create = CreateConsumerGroupRequest {
-                stream_id: WireIdentifier::numeric(0),
-                topic_id: WireIdentifier::numeric(0),
-                name: WireName::new(format!("group-{group_id}")).expect("a short name"),
-            };
-            let join = JoinConsumerGroupRequest {
-                stream_id: WireIdentifier::numeric(0),
-                topic_id: WireIdentifier::numeric(0),
-                group_id: WireIdentifier::numeric(group_id),
-                client_id,
-                session: 1,
-            };
-            for prepare in [
-                prepare_message(
-                    Operation::CreateConsumerGroup,
-                    client_id,
-                    1,
-                    &create.to_bytes(),
-                ),
-                prepare_message(Operation::JoinConsumerGroup, client_id, 2, &join.to_bytes()),
-            ] {
-                assert_eq!(mux.update(prepare).expect("the group op applies").code, 0);
-            }
-        }
-        let pending = mux.streams().consumer_group_pending_revocations();
-        assert_eq!(pending.len(), 2, "each group waits for its first owner");
-        pending
-    }
-
-    /// The relay map of a node at [`BROADCAST`].
-    fn relay_map() -> Rc<RefCell<CompletionRelays>> {
-        Rc::new(RefCell::new(CompletionRelays::new(BROADCAST)))
-    }
-
-    /// Hands shard 0 a reconciler's lifecycle submit at bus time `now`, and
-    /// returns the receiver of its answer.
-    fn start_lifecycle_submit(
-        shard: &Rc<TestShard>,
-        bus: &SpyBus,
-        completion_relays: &Rc<RefCell<CompletionRelays>>,
-        now: u64,
-        request: &CompleteLifecycleRequest,
-    ) -> shard::Receiver<bool> {
-        bus.realtime.set(Some(now));
-        let (reply, answer) = shard::channel::<bool>(1);
-        handle_metadata_submit(
-            Rc::clone(shard),
-            shard::MetadataSubmit::CompleteLifecycle {
-                request: request.clone(),
-                reporter: REPORTER,
-                reply,
-            },
-            &Rc::default(),
-            SESSION_TIMEOUT,
-            completion_relays,
-        );
-        answer
-    }
-
-    /// Runs a reconciler's lifecycle submit on shard 0 at bus time `now`. Every
-    /// wait before the answer resolves at once.
-    async fn submit_lifecycle(
-        shard: &Rc<TestShard>,
-        bus: &SpyBus,
-        completion_relays: &Rc<RefCell<CompletionRelays>>,
-        now: u64,
-        request: &CompleteLifecycleRequest,
-    ) -> bool {
-        bus.instant_timers.set(true);
-        start_lifecycle_submit(shard, bus, completion_relays, now, request)
-            .recv()
-            .await
-            .expect("the submit answers")
-    }
-
-    /// Runs a reconciler's lifecycle submit on shard 0 at bus time `now`, and
-    /// checks that `case` waits and sends no answer until the test ends the
-    /// wait.
-    async fn submit_lifecycle_and_end_wait(
-        shard: &Rc<TestShard>,
-        bus: &SpyBus,
-        completion_relays: &Rc<RefCell<CompletionRelays>>,
-        now: u64,
-        request: &CompleteLifecycleRequest,
-        case: &str,
-    ) -> bool {
-        let end_wait = hold_next_sleep(bus);
-        let answer = start_lifecycle_submit(shard, bus, completion_relays, now, request);
-        assert_waits(bus, &answer, case).await;
-        let _ = end_wait.send(());
-        answer.recv().await.expect("the submit answers")
-    }
-
-    /// Holds the next sleep on `bus` until the returned sender fires.
-    fn hold_next_sleep(bus: &SpyBus) -> oneshot::Sender<()> {
-        let (end_wait, wait) = oneshot::channel();
-        bus.held_timer.replace(Some(wait));
-        end_wait
-    }
-
-    /// Lets a started submit run, and checks that `case` sleeps on the held
-    /// timer and sent no answer yet. A submit that did not run yet fails the
-    /// second check.
-    async fn assert_waits(bus: &SpyBus, answer: &shard::Receiver<bool>, case: &str) {
-        compio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(
-            answer.try_recv().ok(),
-            None,
-            "{case} sends no answer before the wait ends"
-        );
-        assert!(bus.held_timer.borrow().is_none(), "{case} waits");
-    }
-
-    /// Checks that `case`, a primary that stays behind, refuses the batch and
-    /// answers after one relay interval, checked every consensus tick.
-    async fn assert_stays_behind_for_one_interval(
-        shard: &Rc<TestShard>,
-        bus: &SpyBus,
-        request: &CompleteLifecycleRequest,
-        case: &str,
-    ) {
-        assert_eq!(
-            shard
-                .plane
-                .metadata()
-                .submit_complete_lifecycle_in_process(request.clone(), REPORTER)
-                .await,
-            Err(MetadataSubmitError::NotCaughtUp),
-            "{case} is not caught up"
-        );
-        assert!(
-            submit_lifecycle(shard, bus, &relay_map(), FIRST_SIGHT, request).await,
-            "{case} asks the reporter for its next report"
-        );
-        let sleeps = bus.sleeps.take();
-        assert!(
-            sleeps
-                .iter()
-                .all(|sleep| *sleep <= shard::CONSENSUS_TICK_INTERVAL),
-            "{case} is checked every consensus tick, slept {sleeps:?}"
-        );
-        assert_eq!(
-            sleeps.iter().sum::<Duration>(),
-            Duration::from_micros(RELAY_INTERVAL_MICROS),
-            "{case} answers after one relay interval"
-        );
-    }
-
-    /// Runs a reconciler's revocation submit on shard 0 at bus time `now`.
-    async fn submit_revocation(
-        shard: &Rc<TestShard>,
-        bus: &SpyBus,
-        completion_relays: &Rc<RefCell<CompletionRelays>>,
-        now: u64,
-        transition: &ConsumerGroupOwnershipTransition,
-    ) -> Option<u64> {
-        bus.realtime.set(Some(now));
-        let (reply, commit) = shard::channel::<Option<u64>>(1);
-        handle_metadata_submit(
-            Rc::clone(shard),
-            shard::MetadataSubmit::CompleteRevocation {
-                stream_id: transition.stream_id,
-                topic_id: transition.topic_id,
-                partition_id: transition.partition_id,
-                installation: transition.installation,
-                partition_op: PARTITION_OP,
-                reply,
-            },
-            &Rc::default(),
-            SESSION_TIMEOUT,
-            completion_relays,
-        );
-        commit.recv().await.expect("the submit answers")
-    }
-
-    /// Hands shard 0 the relay of a backup at bus time `now`, and lets the arm
-    /// run to its first suspension.
-    async fn receive_relay(
-        shard: &Rc<TestShard>,
-        bus: &SpyBus,
-        completion_relays: &Rc<RefCell<CompletionRelays>>,
-        now: u64,
-        key: CompletionKey,
-        body: &[u8],
-    ) {
-        bus.realtime.set(Some(now));
-        handle_metadata_submit(
-            Rc::clone(shard),
-            shard::MetadataSubmit::ForwardedCompletion(forward_completion_message(
-                1, 0, BACKUP, key, body,
-            )),
-            &Rc::default(),
-            SESSION_TIMEOUT,
-            completion_relays,
-        );
-        compio::time::sleep(Duration::from_millis(1)).await;
-    }
-
-    /// Every frame the backup sent, parsed the way the primary's router parses it.
-    fn relays(bus: &SpyBus) -> Vec<(u8, Message<ForwardCompletionHeader>)> {
-        bus.replica_sends
-            .borrow()
-            .iter()
-            .map(|(target, frame)| {
-                let mut owned = Owned::<MESSAGE_ALIGN>::zeroed(frame.len());
-                owned.as_mut_slice().copy_from_slice(frame);
-                let relay = Message::<GenericHeader>::try_from(owned)
-                    .and_then(Message::try_into_typed::<ForwardCompletionHeader>)
-                    .expect("a relay is a sealed and valid forward completion");
-                (*target, relay)
-            })
-            .collect()
-    }
-
-    #[compio::test]
-    async fn given_normal_backup_when_completion_stays_pending_should_relay_it_once_per_interval() {
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let completion_relays = relay_map();
-        // The last submit runs on a clock that went back, which counts as due.
-        for (now, relayed) in [
-            (FIRST_SIGHT, 0),
-            (FIRST_SIGHT + RELAY_INTERVAL_MICROS - 1, 0),
-            (FIRST_SIGHT + RELAY_INTERVAL_MICROS, 1),
-            (FIRST_SIGHT + 2 * RELAY_INTERVAL_MICROS - 1, 1),
-            (FIRST_SIGHT + 2 * RELAY_INTERVAL_MICROS, 2),
-            (FIRST_SIGHT, 3),
-        ] {
-            submit_lifecycle(&shard, &bus, &completion_relays, now, &request).await;
-            assert_eq!(
-                bus.replica_sends.borrow().len(),
-                relayed,
-                "relays sent by {now} us"
-            );
-        }
-        for (target, relay) in relays(&bus) {
-            assert_eq!(target, PRIMARY, "a relay goes to the primary of the view");
-            assert_eq!(relay.header().operation, Operation::CompleteLifecycle);
-            assert_eq!(relay.header().reporter, REPORTER);
-            assert_eq!(relay.header().replica, BACKUP);
-            assert_eq!(
-                relay.body(),
-                &request.to_bytes()[..],
-                "the body is the op body"
-            );
-        }
-    }
-
-    /// A relay commits nothing, so only the answer wakes the reporter before
-    /// its periodic pass. A backup answers once the batch may relay again. An
-    /// earlier answer would make the reporter and shard 0 spin.
-    #[compio::test]
-    async fn given_normal_backup_when_lifecycle_batch_is_submitted_should_wake_the_reporter_once_its_relay_is_due()
-     {
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let completion_relays = relay_map();
-        for (now, relayed) in [(FIRST_SIGHT, 0), (FIRST_SIGHT + RELAY_INTERVAL_MICROS, 1)] {
-            let case = format!("the submit at {now} us");
-            assert!(
-                submit_lifecycle_and_end_wait(
-                    &shard,
-                    &bus,
-                    &completion_relays,
-                    now,
-                    &request,
-                    &case
-                )
-                .await,
-                "{case} asks the reporter for its next report"
-            );
-            assert_eq!(
-                bus.replica_sends.borrow().len(),
-                relayed,
-                "relays sent by {now} us"
-            );
-        }
-        assert_eq!(
-            *bus.sleeps.borrow(),
-            [Duration::from_micros(RELAY_INTERVAL_MICROS); 2],
-            "each answer waits until the batch may relay again"
-        );
-    }
-
-    /// Nothing wakes the reporter when a view change ends, so a node in a view
-    /// change answers after one relay interval.
-    #[compio::test]
-    async fn given_node_in_view_change_when_lifecycle_batch_is_submitted_should_wake_the_reporter_after_one_interval()
-     {
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let metadata = shard.plane.metadata();
-        let consensus = metadata
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        for _ in 0..TimeoutManager::NORMAL_HEARTBEAT_TICKS {
-            consensus.tick(PlaneKind::Metadata);
-        }
-        let vote = Message::<StartViewChangeHeader>::new(HEADER_SIZE).transmute_header(
-            |_, header: &mut StartViewChangeHeader| {
-                header.command = Command::StartViewChange;
-                header.cluster = consensus.cluster();
-                header.group = consensus.group();
-                header.view = 1;
-                header.replica = PRIMARY;
-                header.size = u32::try_from(HEADER_SIZE).unwrap();
-                header.seal();
-            },
-        );
-        consensus.handle_start_view_change(PlaneKind::Metadata, vote.header());
-        assert!(
-            !consensus.is_normal(),
-            "a quorum of votes starts a view change"
-        );
-        assert_eq!(
-            metadata
-                .submit_complete_lifecycle_in_process(request.clone(), REPORTER)
-                .await,
-            Err(MetadataSubmitError::NotPrimary)
-        );
-        let case = "a NotPrimary refusal";
-        assert!(
-            submit_lifecycle_and_end_wait(&shard, &bus, &relay_map(), FIRST_SIGHT, &request, case)
-                .await,
-            "{case} asks the reporter for its next report"
-        );
-        assert_eq!(
-            *bus.sleeps.borrow(),
-            [Duration::from_micros(RELAY_INTERVAL_MICROS)],
-            "{case} waits one relay interval"
-        );
-    }
-
-    /// A view change cancels the batch in the pipeline of the old primary. The
-    /// batch may never commit, and then no commit wakes the reporter.
-    #[compio::test]
-    async fn given_primary_when_view_change_cancels_lifecycle_batch_should_wake_the_reporter_after_one_interval()
-     {
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let consensus = shard
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        let end_wait = hold_next_sleep(&bus);
-        let answer = start_lifecycle_submit(&shard, &bus, &relay_map(), FIRST_SIGHT, &request);
-        compio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(
-            consensus.pipeline_len(),
-            1,
-            "the test shard has no journal, so the batch waits for its quorum"
-        );
-        // Drops the reply sender of the batch, as a view change does.
-        consensus.clear_pipeline();
-        let case = "a canceled batch";
-        assert_waits(&bus, &answer, case).await;
-        let _ = end_wait.send(());
-        assert!(
-            answer.recv().await.expect("the submit answers"),
-            "{case} asks the reporter for its next report"
-        );
-        assert_eq!(
-            *bus.sleeps.borrow(),
-            [Duration::from_micros(RELAY_INTERVAL_MICROS)],
-            "{case} waits one relay interval"
-        );
-    }
-
-    /// A restarted primary lags until its recovered suffix commits again, and
-    /// a primary lags while it applies ops that it knows committed. The commit
-    /// that ends the lag finds the batch in flight, so only the answer can
-    /// wake the reporter.
-    #[compio::test]
-    async fn given_lagging_primary_when_lifecycle_batch_is_submitted_should_wake_the_reporter_once_it_caught_up()
-     {
-        const LAGGING_TICKS: usize = 3;
-        let tick = shard::CONSENSUS_TICK_INTERVAL;
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let consensus = shard
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        let lagging_op = consensus.commit_min() + 1;
-        consensus.set_recovery_barrier(lagging_op);
-        assert_eq!(
-            consensus.commit_min(),
-            consensus.commit_max(),
-            "only the recovery barrier holds the primary back"
-        );
-        assert_stays_behind_for_one_interval(
-            &shard,
-            &bus,
-            &request,
-            "a primary behind its recovery barrier",
-        )
-        .await;
-        consensus.advance_commit_max(lagging_op);
-        assert_stays_behind_for_one_interval(
-            &shard,
-            &bus,
-            &request,
-            "a primary that applies committed ops",
-        )
-        .await;
-
-        let mut end_tick = hold_next_sleep(&bus);
-        let answer = start_lifecycle_submit(&shard, &bus, &relay_map(), FIRST_SIGHT, &request);
-        for lagged in 0..=LAGGING_TICKS {
-            assert_waits(
-                &bus,
-                &answer,
-                &format!("a primary that lagged for {lagged} ticks"),
-            )
-            .await;
-            if lagged == LAGGING_TICKS {
-                consensus.advance_commit_min(lagging_op);
-            }
-            let _ = end_tick.send(());
-            end_tick = hold_next_sleep(&bus);
-        }
-        compio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(
-            answer.try_recv().ok(),
-            Some(true),
-            "the answer comes one tick after the primary caught up"
-        );
-        assert_eq!(
-            *bus.sleeps.borrow(),
-            [tick; LAGGING_TICKS + 1],
-            "a lagging primary is checked once per tick until it caught up"
-        );
-    }
-
-    /// While a batch of the reporter waits in the pipeline, the primary
-    /// refuses its next one, and the commit of the first wakes the reporter.
-    /// A `true` answer would make the reporter submit into the same refusal.
-    #[compio::test]
-    async fn given_reporter_batch_in_primary_pipeline_when_reporter_submits_again_should_not_wake_the_reporter()
-     {
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        start_lifecycle_submit(&shard, &bus, &relay_map(), FIRST_SIGHT, &request);
-        compio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(
-            shard
-                .plane
-                .metadata()
-                .submit_complete_lifecycle_in_process(request.clone(), REPORTER)
-                .await,
-            Err(MetadataSubmitError::InProgress)
-        );
-
-        let answer = start_lifecycle_submit(&shard, &bus, &relay_map(), FIRST_SIGHT, &request);
-        compio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(
-            answer.try_recv().ok(),
-            Some(false),
-            "an InProgress refusal answers false at once"
-        );
-        assert!(
-            bus.sleeps.borrow().is_empty(),
-            "an InProgress refusal does not wait"
-        );
-    }
-
-    #[compio::test]
-    async fn given_invalid_lifecycle_batch_when_committed_should_not_wake_the_reporter() {
-        const SINGLE_REPLICA: u8 = 1;
-        const WRONG_STREAM: u32 = 1;
-        let directory = tempfile::tempdir().expect("create the metadata journal directory");
-        let bus = SpyBus::default();
-        let mut shard = test_shard(&bus, PRIMARY, SINGLE_REPLICA, FIRST_BOOT);
-        shard.plane.metadata_mut().journal = Some(
-            PrepareJournal::open(&directory.path().join("journal.wal"), 0)
-                .await
-                .expect("open the metadata journal"),
-        );
-        let shard = Rc::new(shard);
-        let metadata_op = pending_delete_intent(&shard);
-        let mut request = lifecycle_batch(metadata_op);
-        request.stream_id = WRONG_STREAM;
-        let metadata = shard.plane.metadata();
-        let consensus = metadata
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        let before_commit = consensus.commit_min();
-
-        let answer = start_lifecycle_submit(&shard, &bus, &relay_map(), FIRST_SIGHT, &request);
-        assert!(
-            !answer.recv().await.expect("the committed batch answers"),
-            "a committed batch rejected during apply must not wake the reporter"
-        );
-        assert_eq!(consensus.commit_min(), before_commit + 1);
-        assert_eq!(consensus.pipeline_len(), 0);
-        assert!(metadata.mux_stm.streams().lifecycle_pending(metadata_op));
-        assert!(bus.sleeps.borrow().is_empty());
-    }
-
-    #[compio::test]
-    async fn given_full_primary_pipeline_when_lifecycle_batch_is_submitted_should_not_wake_the_reporter()
-     {
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let metadata = shard.plane.metadata();
-        let consensus = metadata
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        for reporter in (0..=u16::MAX)
-            .filter(|reporter| *reporter != REPORTER)
-            .take(PIPELINE_PREPARE_QUEUE_MAX)
-        {
-            assert!(
-                metadata
-                    .submit_complete_lifecycle_in_process(request.clone(), reporter)
-                    .now_or_never()
-                    .is_none(),
-                "the batch stays in the pipeline without a journal or quorum"
-            );
-        }
-        assert!(consensus.pipeline_is_full());
-        assert_eq!(
-            metadata
-                .submit_complete_lifecycle_in_process(request.clone(), REPORTER)
-                .await,
-            Err(MetadataSubmitError::PipelineFull)
-        );
-
-        let answer = start_lifecycle_submit(&shard, &bus, &relay_map(), FIRST_SIGHT, &request);
-        assert!(
-            !answer.recv().await.expect("the refused batch answers"),
-            "a PipelineFull refusal must not wake the reporter"
-        );
-        assert_eq!(consensus.pipeline_len(), PIPELINE_PREPARE_QUEUE_MAX);
-        assert!(
-            bus.sleeps.borrow().is_empty(),
-            "a PipelineFull refusal does not wait"
-        );
-    }
-
-    /// The relay interval follows `[cluster] commit_broadcast_interval`.
-    #[compio::test]
-    async fn given_configured_commit_broadcast_when_backup_answers_lifecycle_batch_should_wait_two_broadcasts_and_the_margin()
-     {
-        let mut server_config = ServerConfig::default();
-        server_config.cluster.commit_broadcast_interval =
-            IggyDuration::from(Duration::from_secs(1));
-        let bus = SpyBus::default();
-        bus.instant_timers.set(true);
-        let shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let shard_handle = Rc::new(RefCell::new(Some(Rc::downgrade(&shard))));
-        let host = ServerHost::new(&bus, &shard_handle, Arc::new(server_config));
-        let (reply, answer) = shard::channel::<bool>(1);
-        host.on_metadata_submit(shard::MetadataSubmit::CompleteLifecycle {
-            request: lifecycle_batch(pending_delete_intent(&shard)),
-            reporter: REPORTER,
-            reply,
-        });
-        assert!(answer.recv().await.expect("the submit answers"));
-        assert_eq!(
-            *bus.sleeps.borrow(),
-            [Duration::from_millis(2_500)],
-            "two broadcasts of 1 s and the 500 ms margin"
-        );
-    }
-
-    /// The largest batch must pass `validate`, or sealing its relay panics the
-    /// shard 0 task of the backup.
-    #[test]
-    fn given_largest_lifecycle_batch_when_relayed_should_parse_as_forward_completion() {
-        let completions = (0..LIFECYCLE_COMPLETIONS_MAX)
-            .map(|partition_id| LifecycleCompletion {
-                topic_id: 0,
-                partition_id: u32::try_from(partition_id).expect("a batch index fits u32"),
-                partition_op: PARTITION_OP,
-            })
-            .collect();
-        let request =
-            CompleteLifecycleRequest::new(1, 0, completions).expect("a full batch is well formed");
-        let key = CompletionKey::Lifecycle {
-            reporter: REPORTER,
-            metadata_op: request.metadata_op,
-        };
-        let relay = forward_completion_message(1, 0, BACKUP, key, &request.to_bytes())
-            .into_generic()
-            .try_into_typed::<ForwardCompletionHeader>()
-            .expect("the largest batch is a valid forward completion");
-        assert_eq!(relay.body(), &request.to_bytes()[..]);
-    }
-
-    /// Reconcile passes can be as far apart as the longest periodic interval,
-    /// so only a resolved completion may lose its record.
-    #[compio::test]
-    async fn given_passes_further_apart_than_two_intervals_when_completion_stays_pending_should_relay_on_each_pass()
-     {
-        let gap = u64::try_from(RECONCILE_PERIODIC_INTERVAL_MAX.as_micros())
-            .expect("the longest periodic interval fits u64");
-        assert!(gap > 2 * RELAY_INTERVAL_MICROS);
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let completion_relays = relay_map();
-        for (pass, relayed) in [(0, 0), (1, 1), (2, 2)] {
-            submit_lifecycle(
-                &shard,
-                &bus,
-                &completion_relays,
-                FIRST_SIGHT + pass * gap,
-                &request,
-            )
-            .await;
-            assert_eq!(
-                bus.replica_sends.borrow().len(),
-                relayed,
-                "relays sent by pass {pass}"
-            );
-        }
-        let mux = &shard.plane.metadata().mux_stm;
-        let completed = mux
-            .update(prepare_message(
-                Operation::CompleteLifecycle,
-                1,
-                4,
-                &request.to_bytes(),
-            ))
-            .expect("the completion applies");
-        assert_eq!(completed.code, 0);
-        assert!(!mux.streams().lifecycle_pending(request.metadata_op));
-        submit_lifecycle(
-            &shard,
-            &bus,
-            &completion_relays,
-            FIRST_SIGHT + 3 * gap,
-            &request,
-        )
-        .await;
-        assert_eq!(
-            bus.replica_sends.borrow().len(),
-            2,
-            "a resolved completion loses its record, so it starts over as a first sight"
-        );
-    }
-
-    /// Two groups that revoke one partition are separate completions, so
-    /// neither waits behind the other. A revocation submits on every tick
-    /// while it stays pending, so only the relay map paces its relay, here at
-    /// a broadcast other than the default.
-    #[compio::test]
-    async fn given_two_groups_revoking_one_partition_when_both_stay_pending_should_relay_both() {
-        /// The largest broadcast that the default heartbeat timeout allows.
-        const SLOW_BROADCAST: Duration = Duration::from_millis(1_250);
-        /// Two broadcasts of [`SLOW_BROADCAST`] and the 500 ms margin.
-        const SLOW_RELAY_INTERVAL_MICROS: u64 = 3_000_000;
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let pending = two_pending_revocations(&shard);
-        let completion_relays = Rc::new(RefCell::new(CompletionRelays::new(SLOW_BROADCAST)));
-        for (now, relayed) in [
-            (FIRST_SIGHT, 0),
-            (FIRST_SIGHT + RELAY_INTERVAL_MICROS, 0),
-            (FIRST_SIGHT + SLOW_RELAY_INTERVAL_MICROS - 1, 0),
-            (FIRST_SIGHT + SLOW_RELAY_INTERVAL_MICROS, 2),
-        ] {
-            for transition in &pending {
-                assert_eq!(
-                    submit_revocation(&shard, &bus, &completion_relays, now, transition).await,
-                    None,
-                    "a backup commits nothing itself"
-                );
-            }
-            assert_eq!(
-                bus.replica_sends.borrow().len(),
-                relayed,
-                "relays sent by {now} us"
-            );
-        }
-        for ((target, relay), transition) in relays(&bus).iter().zip(&pending) {
-            assert_eq!(*target, PRIMARY, "a relay goes to the primary of the view");
-            assert_eq!(
-                relay.header().operation,
-                Operation::CompleteConsumerGroupRevocation
-            );
-            assert_eq!(
-                relay.body(),
-                &revocation(transition).to_bytes()[..],
-                "each relay carries the revocation of its own group"
-            );
-        }
-    }
-
-    /// Each relay is still pending on the receiver, so it passes the pre-check.
-    /// The receiver keeps one relay map, so a resend through it would go out at
-    /// the second receipt, one interval after the first.
-    #[compio::test]
-    async fn given_relayed_completion_when_receiver_is_a_backup_should_not_relay_again() {
-        let bus = SpyBus::default();
-        let lifecycle_shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&lifecycle_shard));
-        let key = CompletionKey::Lifecycle {
-            reporter: REPORTER,
-            metadata_op: request.metadata_op,
-        };
-        let completion_relays = relay_map();
-        for now in [FIRST_SIGHT, FIRST_SIGHT + RELAY_INTERVAL_MICROS] {
-            receive_relay(
-                &lifecycle_shard,
-                &bus,
-                &completion_relays,
-                now,
-                key,
-                &request.to_bytes(),
-            )
-            .await;
-            assert!(
-                bus.replica_sends.borrow().is_empty(),
-                "a lifecycle relay received at {now} us is proposed in process and never relayed again"
-            );
-        }
-        let revocation_shard = Rc::new(test_shard(&bus, BACKUP, REPLICAS, FIRST_BOOT));
-        let transition = &two_pending_revocations(&revocation_shard)[0];
-        let key = CompletionKey::Revocation {
-            namespace: IggyNamespace::new(0, 0, 0),
-            group_id: transition.installation.group_id,
-        };
-        let completion_relays = relay_map();
-        for now in [FIRST_SIGHT, FIRST_SIGHT + RELAY_INTERVAL_MICROS] {
-            receive_relay(
-                &revocation_shard,
-                &bus,
-                &completion_relays,
-                now,
-                key,
-                &revocation(transition).to_bytes(),
-            )
-            .await;
-            assert!(
-                bus.replica_sends.borrow().is_empty(),
-                "a revocation relay received at {now} us is proposed in process and never relayed again"
-            );
-        }
-    }
-
-    /// The primary drops a relay that its applied state already resolved,
-    /// because it would commit as a no-op. A pending one takes a prepare. The
-    /// test shard has no journal, so each prepare stays in the pipeline.
-    #[compio::test]
-    async fn given_relayed_lifecycle_batch_when_primary_resolved_its_intent_should_propose_nothing()
-    {
-        // Another reporter has its own internal client, so its relay does not
-        // wait behind the prepare of the first one.
-        const OTHER_REPORTER: u16 = REPORTER + 1;
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
-        let request = lifecycle_batch(pending_delete_intent(&shard));
-        let metadata = shard.plane.metadata();
-        let consensus = metadata
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        let relay_from = |reporter| CompletionKey::Lifecycle {
-            reporter,
-            metadata_op: request.metadata_op,
-        };
-        receive_relay(
-            &shard,
-            &bus,
-            &relay_map(),
-            FIRST_SIGHT,
-            relay_from(REPORTER),
-            &request.to_bytes(),
-        )
-        .await;
-        assert_eq!(
-            consensus
-                .pipeline_head_header()
-                .map(|header| header.operation),
-            Some(Operation::CompleteLifecycle),
-            "a relay of a pending intent takes a prepare"
-        );
-        let completed = metadata
-            .mux_stm
-            .update(prepare_message(
-                Operation::CompleteLifecycle,
-                1,
-                4,
-                &request.to_bytes(),
-            ))
-            .expect("the completion applies");
-        assert_eq!(completed.code, 0);
-        assert!(
-            !metadata
-                .mux_stm
-                .streams()
-                .lifecycle_pending(request.metadata_op)
-        );
-        receive_relay(
-            &shard,
-            &bus,
-            &relay_map(),
-            FIRST_SIGHT,
-            relay_from(OTHER_REPORTER),
-            &request.to_bytes(),
-        )
-        .await;
-        assert_eq!(
-            consensus.pipeline_len(),
-            1,
-            "a relay of a resolved intent takes no prepare"
-        );
-    }
-
-    /// A pending revocation of the same group with another installation does
-    /// not count: the apply matches the exact installation.
-    #[compio::test]
-    async fn given_relayed_revocation_when_primary_resolved_it_should_propose_nothing() {
-        const REPLACEMENT_CLIENT: u128 = 43;
-        let bus = SpyBus::default();
-        let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
-        let pending = two_pending_revocations(&shard);
-        let (completed, left) = (&pending[0], &pending[1]);
-        let metadata = shard.plane.metadata();
-        let mux = &metadata.mux_stm;
-        let group_id = WireIdentifier::numeric(
-            u32::try_from(left.installation.group_id).expect("a test group id fits u32"),
-        );
-        let join = JoinConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            group_id: group_id.clone(),
-            client_id: REPLACEMENT_CLIENT,
-            session: 1,
-        };
-        let leave = LeaveConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            group_id,
-            client_id: left.installation.owner.client_id,
-        };
-        for prepare in [
-            prepare_message(
-                Operation::JoinConsumerGroup,
-                REPLACEMENT_CLIENT,
-                1,
-                &join.to_bytes(),
-            ),
-            prepare_message(
-                Operation::LeaveConsumerGroup,
-                left.installation.owner.client_id,
-                3,
-                &leave.to_bytes(),
-            ),
-            prepare_message(
-                Operation::CompleteConsumerGroupRevocation,
-                1,
-                3,
-                &revocation(completed).to_bytes(),
-            ),
-        ] {
-            assert_eq!(mux.update(prepare).expect("the op applies").code, 0);
-        }
-        let replacement = mux
-            .streams()
-            .consumer_group_pending_revocation(
-                IggyNamespace::new(0, 0, 0),
-                left.installation.group_id,
-            )
-            .expect("the group waits for the member that stayed");
-        assert_eq!(replacement.installation.owner.client_id, REPLACEMENT_CLIENT);
-        let consensus = metadata
-            .consensus
-            .as_ref()
-            .expect("shard 0 holds the metadata consensus");
-        for (transition, proposed, case) in [
-            (completed, None, "a completed revocation"),
-            (
-                left,
-                None,
-                "an owner that left before it took the partition",
-            ),
-            (
-                &replacement,
-                Some(Operation::CompleteConsumerGroupRevocation),
-                "the waiting revocation",
-            ),
-        ] {
-            let key = CompletionKey::Revocation {
-                namespace: IggyNamespace::new(0, 0, 0),
-                group_id: transition.installation.group_id,
-            };
-            receive_relay(
-                &shard,
-                &bus,
-                &relay_map(),
-                FIRST_SIGHT,
-                key,
-                &revocation(transition).to_bytes(),
-            )
-            .await;
-            assert_eq!(
-                consensus
-                    .pipeline_head_header()
-                    .map(|header| header.operation),
-                proposed,
-                "the relay of {case}"
-            );
-        }
-    }
-}
+mod tests;

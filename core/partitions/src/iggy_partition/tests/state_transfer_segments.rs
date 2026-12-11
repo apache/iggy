@@ -16,6 +16,11 @@
 // under the License.
 
 use super::*;
+use crate::FreeSpaceReserve;
+use crate::state_transfer::{PartitionTransferSession, TransferArtifact, TransferSlot};
+use server_common::DiskUsage;
+use std::sync::Arc;
+use std::task::Poll;
 
 #[compio::test]
 async fn referenced_prepare_reads_reject_batch_and_payload_corruption_without_body_checksum() {
@@ -36,6 +41,7 @@ async fn referenced_prepare_reads_reject_batch_and_payload_corruption_without_bo
             .enable_segment_storage(
                 journal::partition_journal::SegmentPosition::default(),
                 1024 * 1024,
+                None,
             )
             .await
             .unwrap();
@@ -571,6 +577,71 @@ async fn given_many_held_sealed_segments_when_installing_an_offer_should_link_ev
         (0..u32::try_from(SEALED).unwrap()).collect::<Vec<_>>(),
         "every held sealed segment"
     );
+}
+
+/// A receiver that holds most of an offer reserves staging room for only the
+/// bytes it still pulls, so a disk with less than twice the manifest free
+/// takes the transfer.
+#[cfg(unix)]
+#[compio::test]
+async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_charge_only_the_missing_bytes()
+ {
+    const RESERVE: u64 = 1024;
+    const USED: u64 = 1 << 30;
+    static USAGE: DiskUsage = DiskUsage::new();
+    let records = segment_records(ORIGIN_OPS);
+    let (_origin_directory, mut origin) = Box::pin(partition_with_sealed_segments(&records)).await;
+    let (_directory, mut receiver) = Box::pin(partition_with_sealed_segments(
+        &records[..usize::try_from(RECEIVER_OPS).expect("ops fit")],
+    ))
+    .await;
+    let manifest = Box::pin(serve_offer(&mut origin)).await.manifest();
+    let total_len: u64 = manifest.iter().map(|entry| entry.len).sum();
+    USAGE.rebase(|| Some(((), USED)));
+    let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
+    node.observe(RESERVE + 2 * total_len - 1, USED);
+    let slot = TransferSlot::try_acquire(&Rc::default(), Some(&node), None, 1)
+        .expect("a free transfer slot");
+    let scan = receiver.begin_reuse_scan(&manifest);
+    receiver.set_transfer(Some(PartitionTransferSession {
+        nonce: 1,
+        peer: 1,
+        commit_op: 0,
+        artifacts: manifest
+            .iter()
+            .map(|&entry| {
+                TransferArtifact::Pending(consensus::ArtifactProgress {
+                    entry,
+                    buf: Vec::new(),
+                })
+            })
+            .collect(),
+        target_accepted: true,
+        idle_ticks: 0,
+        scan: Some(scan),
+        spill: None,
+        seed: None,
+        pulled_len: 0,
+        slot,
+    }));
+    let _ = receiver.staging_work_ended.take().expect("scan task").await;
+    let Poll::Ready(Some(reused)) = receiver.drive_reuse_scan() else {
+        panic!("the landed scan reports what it reused");
+    };
+    let session = receiver.transfer().expect("transfer session");
+    let missing_len: u64 = session
+        .artifacts
+        .iter()
+        .filter_map(TransferArtifact::pending)
+        .map(|progress| progress.entry.len)
+        .sum();
+
+    assert_eq!(
+        reused.linked, 2,
+        "the two sealed segments the receiver holds"
+    );
+    assert!(session.reserve_missing(u64::MAX));
+    assert_eq!(node.pending_bytes(), 2 * missing_len);
 }
 
 #[cfg(target_os = "linux")]

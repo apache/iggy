@@ -18,10 +18,12 @@
 //! Root user credentials and TLS/PSK material loaded at boot.
 
 use crate::boot::topology::TcpTopology;
+use crate::replica_credentials::replica_tls_client;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
+use configs::cluster::{ClusterConfig, ClusterTlsConfig};
 use configs::server::ServerConfig;
-use consensus::{MetadataHandle, RESERVED_CLIENT_ID};
+use consensus::{BootstrapEndpoint, MetadataBootstrap, MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::users::CreateUserRequest;
@@ -38,12 +40,10 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use message_bus::lifecycle::ShutdownToken;
-use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::io as replica_io;
 use message_bus::transports::tls::{
-    AcceptAnyServerCert, REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem,
-    self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem, self_signed_for_loopback,
 };
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::RecoveryError;
@@ -264,10 +264,13 @@ pub(in crate::boot) fn resolve_root_credentials(
 
 fn validate_root_journal(metadata_path: &Path) -> Result<bool, ServerError> {
     let snapshot_path = metadata_path.join(SNAPSHOT_FILE_NAME);
-    if snapshot_path.exists() {
-        let (snapshot, _) = IggySnapshot::load(&snapshot_path)
+    if snapshot_path
+        .try_exists()
+        .map_err(|error| ServerError::MetadataRecovery(RecoveryError::Io(error)))?
+    {
+        let sequence_number = IggySnapshot::load_sequence_number(&snapshot_path)
             .map_err(|error| ServerError::MetadataRecovery(RecoveryError::Snapshot(error)))?;
-        if snapshot.snapshot().sequence_number > 0 {
+        if sequence_number > 0 {
             return Ok(true);
         }
     }
@@ -351,34 +354,11 @@ fn validate_credential_length(
     }
 }
 
-/// Build the replica auth context from cluster config. Returns `None` when the
-/// cluster or replica auth is disabled, keeping the handshake in legacy mode.
-/// Only the derived MAC keys are carried onward in [`ReplicaAuth`]; the raw
-/// secrets (masked in config logs via `config_env(secret)`) are read here only
-/// to derive them. A non-empty `previous_shared_secret` opens the verify-only
-/// rotation acceptance window (see the [`ReplicaAuth`] rustdoc for the rolling
-/// rotation procedure). `ClusterConfig::validate` guarantees a non-empty
-/// secret whenever both `cluster.enabled` and `cluster.auth.enabled` are set
-/// (validate early-returns `Ok` while `cluster.enabled` is false).
-pub(in crate::boot) fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
-    if !config.cluster.enabled || !config.cluster.auth.enabled {
-        return None;
-    }
-    let auth = ReplicaAuth::new(config.cluster.auth.shared_secret.as_bytes());
-    let previous_shared_secret = &config.cluster.auth.previous_shared_secret;
-    if previous_shared_secret.is_empty() {
-        return Some(auth);
-    }
-    Some(auth.with_previous_secret(previous_shared_secret.as_bytes()))
-}
-
 /// Build the replica TLS context from cluster config. Returns `None` when
 /// the cluster or replica TLS is disabled. Every shard calls this once at
 /// boot: CA mode re-reads the same PEM files per shard; self-signed mode
-/// mints a per-shard throwaway certificate. Neither mode carries client
-/// certificates, so TLS authenticates the acceptor only; peer
-/// authentication comes from the PSK handshake (`ClusterConfig::validate`
-/// enforces `cluster.auth.enabled` whenever `cluster.tls.enabled`).
+/// mints a per-shard throwaway certificate. CA TLS with voter fingerprints
+/// uses mutual TLS. Both modes also run the replica PSK handshake.
 ///
 /// Both rustls configs are TLS 1.3 only with the [`REPLICA_ALPN`]
 /// protocol pinned. The dialer's SNI / certificate-verify name for each
@@ -387,24 +367,33 @@ pub(in crate::boot) fn load_replica_auth(config: &ServerConfig) -> Option<Replic
 pub(in crate::boot) fn load_replica_tls_ctx(
     config: &ServerConfig,
     topology: &TcpTopology,
+    bootstrap: Option<&MetadataBootstrap>,
 ) -> Result<Option<ReplicaTlsCtx>, ServerError> {
-    let tls = &config.cluster.tls;
-    if !config.cluster.enabled || !tls.enabled {
-        return Ok(None);
-    }
-    let credential_error = |source: std::io::Error| ServerError::ListenerCredentials {
+    let credential_error = |source| ServerError::ListenerCredentials {
         transport: "cluster.tls",
         source,
     };
-
+    let tls = restored_replica_tls(
+        &config.cluster,
+        bootstrap.map_or(&[][..], |record| record.endpoints.as_slice()),
+    )
+    .map_err(credential_error)?;
+    if !config.cluster.enabled || !tls.enabled {
+        return Ok(None);
+    }
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
+        let admitted_ip = topology
+            .admission
+            .as_ref()
+            .map(|record| record.endpoint.ip().to_string());
         let san = config
             .cluster
             .nodes
             .iter()
             .find(|node| node.replica_id == topology.self_replica_id)
             .map(|node| node.ip.as_str())
+            .or(admitted_ip.as_deref())
             .ok_or_else(|| {
                 credential_error(std::io::Error::other(format!(
                     "replica id {} not present in cluster.nodes",
@@ -421,31 +410,26 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(credential_error)?
     };
 
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(credentials.cert_chain, credentials.key_der)
-            .map_err(|error| {
-                credential_error(std::io::Error::other(format!(
-                    "replica TLS server config rejected credentials: {error}"
-                )))
-            })?;
-    server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
-
-    let client_builder =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
-    let mut client = if tls.self_signed {
-        client_builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth()
+    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let builder = if tls.voter_certificate_sha256.is_empty() {
+        builder.with_no_client_auth()
     } else {
         let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(credential_error)?;
-        client_builder
-            .with_root_certificates(Arc::new(roots))
-            .with_no_client_auth()
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|error| credential_error(std::io::Error::other(error)))?;
+        builder.with_client_cert_verifier(verifier)
     };
-    client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+    let mut server = builder
+        .with_single_cert(credentials.cert_chain, credentials.key_der)
+        .map_err(|error| {
+            credential_error(std::io::Error::other(format!(
+                "replica TLS server config rejected credentials: {error}"
+            )))
+        })?;
+    server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+
+    let client = replica_tls_client(&tls).map_err(credential_error)?;
 
     // Keyed by replica id, never by roster position: sparse ids (dynamic
     // replica join) would make a positional lookup verify against another
@@ -470,9 +454,44 @@ pub(in crate::boot) fn load_replica_tls_ctx(
 
     Ok(Some(ReplicaTlsCtx {
         server: Arc::new(server),
-        client: Arc::new(client),
+        client,
         peer_names,
+        voter_certificates: tls
+            .voter_certificate_sha256
+            .iter()
+            .map(|text| {
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                let mut pin = [0; 32];
+                hex::decode_to_slice(text, &mut pin)
+                    .map_err(|error| credential_error(std::io::Error::other(error)))?;
+                Ok(Some(pin))
+            })
+            .collect::<Result<Vec<_>, ServerError>>()?,
     }))
+}
+
+fn restored_replica_tls(
+    cluster: &ClusterConfig,
+    endpoints: &[BootstrapEndpoint],
+) -> std::io::Result<ClusterTlsConfig> {
+    let mut tls = cluster.tls.clone();
+    for (slot, certificate) in endpoints
+        .iter()
+        .filter_map(|endpoint| Some((usize::from(endpoint.slot), endpoint.certificate?)))
+    {
+        if !cluster.enabled || !tls.enabled || tls.self_signed {
+            return Err(std::io::Error::other(
+                "the durable voter certificates require replica CA TLS",
+            ));
+        }
+        if tls.voter_certificate_sha256.len() <= slot {
+            tls.voter_certificate_sha256.resize(slot + 1, String::new());
+        }
+        tls.voter_certificate_sha256[slot] = hex::encode(certificate);
+    }
+    Ok(tls)
 }
 
 pub(in crate::boot) fn load_tcp_tls_server_credentials(
@@ -584,6 +603,28 @@ fn warn_ignored_certificate_files(section: &str, cert_file: &str, key_file: &str
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+
+    #[test]
+    fn given_a_bootstrap_pin_when_restarting_should_restore_it_even_with_an_empty_pin_table() {
+        let endpoint = BootstrapEndpoint {
+            slot: 3,
+            endpoint: "127.0.0.1:8090".parse().expect("address"),
+            storage_incarnation: 17.into(),
+            certificate: Some([9; 32]),
+        };
+        let mut cluster = ServerConfig::default().cluster;
+        cluster.enabled = true;
+        cluster.tls.enabled = true;
+        cluster.tls.self_signed = false;
+        assert_eq!(
+            restored_replica_tls(&cluster, &[endpoint])
+                .expect("restored")
+                .voter_certificate_sha256[3],
+            "09".repeat(32)
+        );
+        cluster.tls.self_signed = true;
+        assert!(restored_replica_tls(&cluster, &[endpoint]).is_err());
+    }
 
     #[test]
     fn given_reordered_prepares_when_validating_should_find_the_latest_root_op_one() {
@@ -745,6 +786,22 @@ mod tests {
             Err(ServerError::MetadataRecovery(RecoveryError::Snapshot(_)))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn given_a_checkpoint_lookup_that_fails_when_validating_root_should_refuse() {
+        let metadata_path = tempfile::tempdir().unwrap();
+        let path = metadata_path.path().join(SNAPSHOT_FILE_NAME);
+        // A link to itself: the lookup fails, and not as a missing file does.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let validated = validate_root_journal(metadata_path.path());
+        assert!(
+            matches!(
+                validated,
+                Err(ServerError::MetadataRecovery(RecoveryError::Io(_)))
+            ),
+            "{validated:?}"
+        );
     }
 
     fn root_prepare_header(op: u64, operation: Operation) -> PrepareHeader {

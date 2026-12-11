@@ -25,7 +25,7 @@
 //! `NotConnected`.
 
 use super::connect::{
-    ConnectCoordinator, accepts_state, is_same_address, is_same_spelling, node_address,
+    ConnectCoordinator, accepts_state, is_same_socket, is_same_spelling, node_address, replica_at,
     transport_port,
 };
 use super::{
@@ -39,16 +39,17 @@ use futures::{FutureExt, future::join_all};
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
 use iggy_binary_protocol::requests::system::{
-    BindSessionRequest, GetClusterMetadataRequest, PingRequest,
+    BindSessionRequest, GetClusterMetadataRequest, PingRequest, SessionIdentity,
 };
 use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, rust_sdk_version_info, sign_in_request,
+    decode_session_binding, sign_in_request,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -61,7 +62,7 @@ const MAX_CONCURRENT_DIALS: usize = 4;
 
 /// A replica holds a bind for at most two metadata read budgets, one for its
 /// frontier and one for the forward to shard 0: 6 s at the default
-/// `commit_broadcast_interval`. A bind without a reply by this deadline means
+/// `commit_busy_heartbeat_interval`. A bind without a reply by this deadline means
 /// a dead link, so the client drops it and dials again.
 const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -340,17 +341,19 @@ impl ReplicaLinks {
     ///
     /// Before the pings, while reconnection is on and the session is bound,
     /// or a link reset it and still owes the sign-in, it runs
-    /// [`Self::connect`] when a slot used up its retries or the client is
-    /// disconnected. That restarts every slot without a link with a fresh
-    /// budget, or sweeps to sign in again, which nothing else does, because
-    /// a request never dials. An explicit disconnect or a logout ends the
-    /// session and owes nothing, so a keepalive never undoes it.
+    /// [`Self::connect`] when a slot used up its retries, the client is
+    /// disconnected, or the caller of the last sweep dropped it halfway. That
+    /// restarts every slot without a link with a fresh budget, or sweeps to
+    /// sign in again, which nothing else does, because a request never dials.
+    /// An explicit disconnect or a logout ends the session and owes nothing,
+    /// so a keepalive never undoes it.
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         let stopped = {
             let epoch = self.shared.session.epoch();
             let table = self.shared.table();
             self.shared.keepalive_restarts(epoch)
                 && (table.state == ClientState::Disconnected
+                    || self.shared.coordinator.is_abandoned()
                     || table.slots.values().any(|slot| slot.task.is_none()))
         };
         if stopped && let Err(error) = self.connect().await {
@@ -463,6 +466,18 @@ impl ReplicaLinks {
     /// Records that `link` carries the session of `fence`. A sign-in calls it
     /// before it binds the session, so the slots keep this link when they
     /// close the links of the old session.
+    pub(crate) async fn bind_registered(
+        &self,
+        link: &Arc<Link>,
+        fence: u64,
+        registered: &LoginRegisterResponse,
+        declared: u32,
+    ) -> Result<(), IggyError> {
+        self.shared
+            .bind_registered(link, fence, registered, declared)
+            .await
+    }
+
     pub(crate) fn mark_bound(&self, link: &Arc<Link>, fence: u64) {
         self.shared.mark_bound(link, fence);
     }
@@ -928,11 +943,9 @@ impl LinksShared {
         credentials: &Credentials,
     ) -> Result<u32, IggyError> {
         let fence = self.session.fence();
-        let (code, body) = sign_in_request(
-            credentials,
-            rust_sdk_version_info(SDK_VERSION)?,
-            self.session.bind_secret()?,
-        )?;
+        let info = self.session.sdk_version_info(SDK_VERSION)?;
+        let declared = info.protocol_version;
+        let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
         let deadline = Instant::now() + OPERATION_TIMEOUT;
         let mut retry = 0_u32;
         let reply = loop {
@@ -951,17 +964,55 @@ impl LinksShared {
         };
         let registered =
             LoginRegisterResponse::decode_from(&reply).map_err(|_| IggyError::InvalidFormat)?;
-        self.mark_bound(link, fence);
-        self.session.bind_at(fence, registered.session)?;
+        self.bind_registered(link, fence, &registered, declared)
+            .await?;
         Ok(registered.user_id)
     }
 
-    /// Binds the bound session on `link`. The reply must name the same
-    /// session.
+    async fn bind_registered(
+        &self,
+        link: &Arc<Link>,
+        fence: u64,
+        registered: &LoginRegisterResponse,
+        declared: u32,
+    ) -> Result<(), IggyError> {
+        let version = SessionOwner::server_protocol(registered.server_protocol_version);
+        if declared != version {
+            let identity = SessionIdentity {
+                client_id: self.session.session()?.client_id(),
+                session: registered.session,
+                metadata_watermark: self.session.metadata_watermark(),
+            };
+            self.bind_identity(link, identity, version).await?;
+        }
+        self.mark_bound(link, fence);
+        self.session
+            .publish_registered(fence, registered.session, version)?;
+        Ok(())
+    }
+
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
         let identity = self.session.identity()?;
+        let declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
+        let reply = self.bind_identity(link, identity, declared).await?;
+        let version = SessionOwner::server_protocol(reply.server_protocol_version);
+        if version != declared {
+            self.bind_identity(link, identity, version).await?;
+            self.session.record_protocol(version);
+        }
+        Ok(())
+    }
+
+    async fn bind_identity(
+        &self,
+        link: &Link,
+        identity: SessionIdentity,
+        version: u32,
+    ) -> Result<LoginRegisterResponse, IggyError> {
+        let mut info = self.session.sdk_version_info(SDK_VERSION)?;
+        info.protocol_version = version;
         let request = BindSessionRequest {
-            version_info: rust_sdk_version_info(SDK_VERSION)?,
+            version_info: info,
             identity,
             bind_secret: self.session.bind_secret()?,
         };
@@ -973,7 +1024,7 @@ impl LinksShared {
             Instant::now() + BIND_TIMEOUT,
         )
         .await?;
-        decode_session_binding(&identity, &reply).map(drop)
+        decode_session_binding(&identity, &reply)
     }
 
     async fn refresh_roster(self: &Arc<Self>, link: &Arc<Link>) -> Result<(), IggyError> {
@@ -1083,23 +1134,24 @@ impl LinksShared {
         Ok(())
     }
 
-    /// The replica that the bootstrap link reaches. With one replica in the
-    /// roster, that replica, because no other one serves this transport.
+    /// The replica that the bootstrap link reaches, told by the address of
+    /// its socket. With one replica in the roster, that replica, because no
+    /// other one serves this transport.
     async fn bootstrap_replica(&self, wanted: &BTreeMap<u8, String>) -> Option<(Arc<Link>, u8)> {
-        let (link, endpoint) = {
-            let table = self.table();
-            let bootstrap = table.bootstrap.as_ref()?;
-            (Arc::clone(&bootstrap.link.link), bootstrap.endpoint.clone())
-        };
+        let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
         if wanted.len() == 1 {
             return wanted.keys().next().map(|id| (link, *id));
         }
-        for (id, replica) in wanted {
-            if is_same_address(&endpoint, replica).await {
-                return Some((link, *id));
-            }
-        }
-        None
+        let peer = link.peer();
+        let Some(id) = replica_at(peer, wanted).await else {
+            info!(
+                "The bootstrap link reached {peer}, which the client could not match to a \
+                 single replica of the roster."
+            );
+            return None;
+        };
+        info!("The bootstrap link reached replica {id} at {peer}.");
+        Some((link, id))
     }
 
     fn spawn_slot(self: &Arc<Self>, id: u8, endpoint: String, start: SlotStart) -> AbortHandle {
@@ -1241,6 +1293,8 @@ impl LinksShared {
             link: Arc::clone(&link),
             bound_fence,
         });
+        let peer = link.peer();
+        let replicas = table.replicas_linked_to(peer);
         let retired = if table.metadata_primary == Some(id) {
             table.retire_bootstrap()
         } else {
@@ -1258,6 +1312,16 @@ impl LinksShared {
         drop(retired);
         self.wake_requests();
         info!("The link to replica {id} is ready.");
+        // No reply names the replica that answered, so the link stays. Which
+        // of these links reached its own replica is unknown, and refusing the
+        // newest one could keep the right replica down.
+        if replicas.len() > 1 {
+            warn!(
+                "The links to replicas {replicas:?} reach one address, {peer}. Unless a proxy \
+                 there routes each link to its own node, one node answers for all of them, and \
+                 the requests for all but one reach the wrong replica."
+            );
+        }
         Some(link)
     }
 
@@ -1389,6 +1453,21 @@ impl Table {
         self.links().count()
     }
 
+    /// The replicas whose links reach `peer`, in id order. The bootstrap link
+    /// does not count: a slot dials its own link to the node that the
+    /// bootstrap link reached when the roster did not tell its replica.
+    fn replicas_linked_to(&self, peer: SocketAddr) -> Vec<u8> {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| {
+                slot.link
+                    .as_ref()
+                    .is_some_and(|ready| is_same_socket(ready.link.peer(), peer))
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     fn is_bootstrap(&self, link: &Arc<Link>) -> bool {
         self.bootstrap
             .as_ref()
@@ -1501,10 +1580,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
+    use tracing::{Event, Level, Metadata, Subscriber};
 
     /// A load balancer in front of the cluster, outside its roster.
     const BALANCER: &str = "10.0.9.9:8090";
+    /// A name with an address for each replica.
+    const CLUSTER_NAME: &str = "cluster.invalid:8090";
 
     fn slot_endpoints(links: &ReplicaLinks) -> Vec<(u8, String)> {
         links
@@ -1646,6 +1727,64 @@ mod tests {
             cluster.open_connections(BALANCER) == 0
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_name_of_every_replica_when_it_reaches_a_follower_should_adopt_the_link_for_that_follower()
+     {
+        let cluster = FakeCluster::new(3);
+        cluster
+            .aliases
+            .lock()
+            .unwrap()
+            .insert(CLUSTER_NAME.to_owned(), endpoint(1));
+        let links = links(&cluster, CLUSTER_NAME, policy());
+
+        links.connect().await.unwrap();
+        eventually("every slot is ready", || {
+            links.ready_replicas() == [0, 1, 2]
+        })
+        .await;
+
+        assert!(cluster.dials_to(&endpoint(1)).is_empty(), "slot 1 adopted");
+        assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
+        assert_eq!(cluster.codes(&endpoint(0)), [BIND_SESSION_CODE]);
+        let primary = links.link(Target::MetadataPrimary).unwrap();
+        assert_eq!(primary.peer().to_string(), endpoint(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_two_replicas_that_advertise_one_address_when_both_links_are_ready_should_warn_that_they_reach_one_node()
+     {
+        let cluster = FakeCluster::new(3);
+        // Two spellings of one socket reach one node, as two names that
+        // resolve to it do, and the roster match needs no name lookup.
+        cluster.nodes.lock().unwrap()[0].ip = format!("::ffff:{}", ip(1));
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let _capture = tracing::subscriber::set_default(CaptureWarnings(Arc::clone(&warnings)));
+        tracing::callsite::rebuild_interest_cache();
+        let links = links(&cluster, &endpoint(1), policy());
+
+        links.connect().await.unwrap();
+        eventually("every slot is ready", || {
+            links.ready_replicas() == [0, 1, 2]
+        })
+        .await;
+
+        let reached = |target| {
+            let peer = links.link(target).unwrap().peer();
+            (peer.ip().to_canonical(), peer.port())
+        };
+        assert_eq!(
+            reached(Target::MetadataPrimary),
+            reached(Target::Replica(1))
+        );
+        let warnings = warnings.lock().unwrap();
+        let shared = warnings
+            .iter()
+            .filter(|warning| warning.starts_with("The links to replicas [0, 1] reach one address"))
+            .count();
+        assert_eq!(shared, 1, "warnings: {warnings:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2362,6 +2501,35 @@ mod tests {
         }
     }
 
+    /// Keeps the message of each warning.
+    struct CaptureWarnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for CaptureWarnings {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut message = LogMessage::default();
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
     #[tokio::test(start_paused = true)]
     async fn given_shutdown_during_the_last_dial_when_it_fails_should_skip_retry_backoff() {
         let cluster = FakeCluster::new(1);
@@ -2515,5 +2683,25 @@ mod tests {
         assert_eq!(links.state(), ClientState::Connected);
         assert!(links.link(Target::MetadataPrimary).is_ok());
         assert!(cluster.dials_to(&endpoint(1)).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_sweep_owner_cancelled_in_its_pause_when_keepalive_ticks_should_restart_the_links()
+     {
+        let cluster = FakeCluster::new(1);
+        let links = connected(&cluster, 1).await;
+        links.disconnect();
+        cluster.down.lock().unwrap().insert(endpoint(0));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), links.connect())
+                .await
+                .is_err()
+        );
+        cluster.down.lock().unwrap().clear();
+
+        links.keepalive().await.unwrap();
+
+        assert_eq!(links.state(), ClientState::Authenticated);
     }
 }

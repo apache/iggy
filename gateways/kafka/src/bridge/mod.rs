@@ -26,12 +26,13 @@ pub mod config;
 pub mod error;
 pub mod iggy_bridge;
 pub mod nodes;
+pub mod sign_ins;
 pub mod topic_map;
 pub mod topic_settings;
 
 pub use config::{
-    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, IggyBridgeConfig, IggyTls, MAX_FETCH_SLOTS,
-    ProduceSessionLimits,
+    DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridgeConfig, IggyTls,
+    MAX_FETCH_SLOTS, MAX_RECORD_WAITS, ProduceSessionLimits,
 };
 pub use error::BridgeError;
 pub use iggy_bridge::{
@@ -39,12 +40,16 @@ pub use iggy_bridge::{
     ClusterIdCall, CoordinatorLink, DEFAULT_TOPIC_PARTITIONS, DeletedTopic, IggyBridge,
     KafkaTopicMetadata, LoggedRecord, MAX_TOPIC_PARTITIONS, OFFSET_GROUP_PREFIX, OffsetCalls,
     OffsetGroupListing, OffsetGroupSource, OffsetGroups, PartitionBatch, PermissionBoard,
-    ProduceTurn, Producer, ScannedGroups, StreamTopicCache, TopicCreationOutcome, TopicLoad,
+    ProduceTurn, Producer, Reach, ScannedGroups, StreamTopicCache, TopicCreationOutcome, TopicLoad,
     TopicShape, TopicShapes, TopicTarget, UserAccess, cluster_id_stream, iggy_producer_id,
     kafka_producer_id,
 };
 pub use nodes::KnownNodes;
-pub use topic_map::{TopicMapping, TopicOverride};
+pub use sign_ins::SignIns;
+pub use topic_map::{
+    CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, MAX_GEO_KAFKA_TOPIC_NAME_LEN,
+    TopicMapping, TopicOverride,
+};
 pub use topic_settings::{
     CleanupPolicy, KafkaTopicSettings, RetentionBytes, SettingChange, TopicConfigSnapshot,
     TopicConfigUpdate, TopicDefaults,

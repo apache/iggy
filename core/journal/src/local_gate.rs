@@ -65,6 +65,7 @@ struct Waiter {
 }
 
 impl LocalGate {
+    /// A free gate with no waiters.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -87,6 +88,8 @@ impl LocalGate {
         }
     }
 
+    /// Takes the gate if it is free, without waiting. `None` while it is held
+    /// or handed to a waiter.
     #[must_use]
     pub const fn try_acquire(&self) -> Option<LocalGateGuard<'_>> {
         if self.take_free() {
@@ -113,7 +116,7 @@ impl LocalGate {
         let free = matches!(self.state.get(), GateState::Free);
         if free {
             // `Cell::set` is not const, and `try_acquire` is.
-            self.state.replace(GateState::Held);
+            let _: GateState = self.state.replace(GateState::Held);
         }
         free
     }
@@ -132,12 +135,16 @@ impl LocalGate {
     }
 }
 
+/// Owned lease on a [`LocalGate`], from [`LocalGate::try_acquire_owned`].
+/// Dropping it keeps the gate closed. Only [`Self::release`] opens it.
 #[must_use = "release only after physical work has settled"]
 pub struct OwnedLocalGateGuard {
     gate: Rc<LocalGate>,
 }
 
 impl OwnedLocalGateGuard {
+    /// Open the gate, or hand it to the oldest waiter. Call it only after the
+    /// physical work the lease covers has settled.
     pub fn release(self) {
         self.gate.release();
     }
@@ -149,6 +156,8 @@ impl Default for LocalGate {
     }
 }
 
+/// Future from [`LocalGate::acquire`]. It resolves to a guard once the gate
+/// is free or handed to this waiter.
 #[must_use = "the acquire future must be awaited to take the gate"]
 pub struct LocalGateAcquire<'a> {
     gate: &'a LocalGate,
@@ -216,6 +225,7 @@ impl Drop for LocalGateAcquire<'_> {
     }
 }
 
+/// Borrowed hold on a [`LocalGate`]. Dropping it releases the gate.
 #[must_use = "dropping the guard immediately releases the gate"]
 pub struct LocalGateGuard<'a> {
     gate: &'a LocalGate,
@@ -232,6 +242,10 @@ mod tests {
     use super::*;
     use futures::FutureExt;
     use futures::future::join;
+    use futures::task::ArcWake;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Context;
 
     #[test]
     fn owned_lease_requires_explicit_settlement_before_reuse() {
@@ -353,6 +367,35 @@ mod tests {
         drop(guard);
         assert!(later.now_or_never().is_some());
         assert!(gate.try_acquire().is_some(), "the gate is free again");
+    }
+
+    /// A waiter polled again with another waker, as `select!` does, must be
+    /// woken through that waker, or its task never learns the gate is free.
+    #[test]
+    fn given_a_waiter_polled_with_a_new_waker_when_released_should_wake_the_new_waker() {
+        struct WakeFlag(AtomicBool);
+        impl ArcWake for WakeFlag {
+            fn wake_by_ref(flag: &Arc<Self>) {
+                flag.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let gate = LocalGate::new();
+        let held = gate.try_acquire().unwrap();
+        let mut waiter = Box::pin(gate.acquire());
+        assert!(waiter.as_mut().now_or_never().is_none());
+        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = futures::task::waker(Arc::clone(&flag));
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        drop(held);
+
+        assert!(flag.0.load(Ordering::SeqCst), "the new waker was not woken");
+        assert!(waiter.now_or_never().is_some());
     }
 
     /// A waiter dropped after a release handed it the gate passes the gate to

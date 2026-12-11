@@ -32,6 +32,12 @@ use crate::fs_utils::preallocate_file;
 pub use index_reader::IndexReader;
 pub use messages_reader::MessagesReader;
 
+#[expect(
+    unsafe_code,
+    clippy::non_send_fields_in_send_ty,
+    reason = "a segment stays on the shard thread that owns its partition, so its `Rc` \
+              handles never cross threads"
+)]
 unsafe impl Send for SegmentStorage {}
 
 /// The files of one segment. It holds no file descriptor: the readers keep
@@ -42,15 +48,25 @@ pub struct SegmentStorage {
     /// Write cursor of the messages file, shared with the writer that appends
     /// to it. `None` for a sealed segment and for messages that the WAL owns.
     pub messages_size: Option<Rc<AtomicU64>>,
+    /// Path handle of the messages file. `None` once the `.log` left the
+    /// local disk.
     pub messages_reader: Option<Rc<MessagesReader>>,
     /// Write cursor of the index file, shared with the writer that appends to
     /// it. `None` for a sealed segment.
     pub index_size: Option<Rc<AtomicU64>>,
+    /// Path handle of the index file. `None` when the segment kept no `.index`.
     pub index_reader: Option<Rc<IndexReader>>,
 }
 
 impl SegmentStorage {
     /// The WAL owns message writes; this storage exposes only their committed prefix.
+    ///
+    /// # Errors
+    /// Returns [`IggyError::CannotReadFile`] or
+    /// [`IggyError::CannotCreateSegmentLogFile`] if the messages file cannot be
+    /// opened, [`IggyError::CannotReadFileMetadata`] or
+    /// [`IggyError::CannotSyncFile`] if its preparation fails, and the errors
+    /// of [`Self::new`] for the index file.
     pub async fn with_read_only_messages(
         messages_path: &str,
         index_path: &str,
@@ -70,8 +86,7 @@ impl SegmentStorage {
                 .await
                 .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
                 .map_err(|_| IggyError::CannotCreateSegmentLogFile(messages_path.to_owned()))?;
-            let mut changed = !file_exists;
-            if let Some(size) = preallocate_size
+            let changed = if let Some(size) = preallocate_size
                 && messages_file
                     .metadata()
                     .await
@@ -79,9 +94,11 @@ impl SegmentStorage {
                     .len()
                     == 0
             {
-                preallocate_file(&messages_file, Path::new(messages_path), size).await;
-                changed = true;
-            }
+                let _: u64 = preallocate_file(&messages_file, Path::new(messages_path), size).await;
+                true
+            } else {
+                !file_exists
+            };
             if changed {
                 messages_file
                     .sync_all()
@@ -99,6 +116,17 @@ impl SegmentStorage {
         })
     }
 
+    /// The files of a segment that this storage appends to. A new file is
+    /// created empty. An existing file must be `messages_size` or
+    /// `indexes_size` bytes long, the bounds that recovery validated, and is
+    /// synced. The two sizes seed the write cursors.
+    ///
+    /// # Errors
+    /// Returns [`IggyError::CannotReadFile`] if a file cannot be opened,
+    /// [`IggyError::CannotReadFileMetadata`] or [`IggyError::CannotWriteToFile`]
+    /// if its size cannot be read or it cannot be synced, and
+    /// [`IggyError::SegmentSizeMismatchAtOpen`] if an existing file has another
+    /// size.
     pub async fn new(
         messages_path: &str,
         index_path: &str,
@@ -118,12 +146,27 @@ impl SegmentStorage {
         })
     }
 
+    /// The files of a segment whose `.log` left the local disk: at most the
+    /// `.index` it kept.
+    #[must_use]
+    pub fn without_messages(index_path: Option<&str>) -> Self {
+        Self {
+            messages_size: None,
+            messages_reader: None,
+            index_size: None,
+            index_reader: index_path.map(|path| Rc::new(IndexReader::from_validated_path(path))),
+        }
+    }
+
     /// Drop the write cursors of a segment that takes no more writes.
     pub fn seal(&mut self) {
         self.messages_size = None;
         self.index_size = None;
     }
 
+    #[must_use]
+    /// The paths of the messages file and of the index file, where the
+    /// segment still has them.
     pub fn segment_and_index_paths(&self) -> (Option<String>, Option<String>) {
         let index_path = self.index_reader.as_ref().map(|reader| reader.path());
         let segment_path = self.messages_reader.as_ref().map(|reader| reader.path());
@@ -145,11 +188,11 @@ async fn prepare_for_writes(
     file_exists: bool,
 ) -> Result<(), IggyError> {
     let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true);
+    let _: &mut OpenOptions = options.create(true).read(true).write(true);
     // `file_exists = false` asserts a fresh start; truncate so a
     // stale file from a partial prior attempt doesn't survive.
     if !file_exists {
-        options.truncate(true);
+        let _: &mut OpenOptions = options.truncate(true);
     }
     let file = options
         .open(path)

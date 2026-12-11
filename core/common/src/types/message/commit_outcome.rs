@@ -52,6 +52,10 @@ impl CommitErrorScope {
                     | IggyError::ConsumerGroupPartitionNotOwned(..)
                     // A read that needs a new offset key above the limit returns no messages.
                     | IggyError::TooManyConsumerOffsets
+                    // A read that the object store refused, or that found damaged data,
+                    // returns no messages either.
+                    | IggyError::TieredReadFailed
+                    | IggyError::CannotReadMessage
             ),
             // None of these leaves an offset stored in the history that the request named.
             Self::Section => matches!(
@@ -63,6 +67,8 @@ impl CommitErrorScope {
                     | IggyError::ConsumerGroupPartitionNotOwned(..)
                     | IggyError::PartitionNotFound(..)
                     | IggyError::TooManyConsumerOffsets
+                    | IggyError::TieredReadFailed
+                    | IggyError::CannotReadMessage
             ),
         }
     }
@@ -92,6 +98,17 @@ mod tests {
         ] {
             assert!(!CommitErrorScope::Request.proves_nothing_stored(&error));
             assert!(!CommitErrorScope::Section.proves_nothing_stored(&error));
+        }
+    }
+
+    /// A read that failed for good returns no messages, so no offset follows it. A reader that
+    /// took it as an unknown outcome would retry a failure that no retry changes.
+    #[test]
+    fn given_a_read_that_failed_for_good_when_classifying_then_should_prove_nothing_stored_in_both_scopes()
+     {
+        for error in [IggyError::TieredReadFailed, IggyError::CannotReadMessage] {
+            assert!(CommitErrorScope::Request.proves_nothing_stored(&error));
+            assert!(CommitErrorScope::Section.proves_nothing_stored(&error));
         }
     }
 

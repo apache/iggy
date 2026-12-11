@@ -21,6 +21,8 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,10 +35,41 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
+SETUP_RUST = "./.github/actions/utils/setup-rust"
+CONFORMANCE_ACTION = REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml"
+REPLAY = REPO_ROOT / "scripts/ci/coverage-replay.sh"
 
 
 def run(*args, cwd=REPO_ROOT, env=None):
     return subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True)
+
+
+def env_without_git(**extra):
+    """Drop GIT_* variables: under a hook or `git rebase --exec`, GIT_DIR and
+    GIT_INDEX_FILE aim git at the caller's repository, not at its working directory."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    return env | extra
+
+
+def step_lists():
+    """Yield the steps of every composite action and of every job under .github."""
+    for path in sorted((REPO_ROOT / ".github").rglob("*.yml")):
+        document = yaml.safe_load(path.read_text())
+        name = path.relative_to(REPO_ROOT)
+        yield name, document.get("runs", {}).get("steps", [])
+        for job in document.get("jobs", {}).values():
+            yield name, job.get("steps", [])
+
+
+def reads_rust_cache(step):
+    inputs = step.get("with") or {}
+    return step.get("uses") == SETUP_RUST and str(inputs.get("read-cache", "true")).lower() != "false"
+
+
+def restores_runtime(step):
+    if step.get("uses") == DOWNLOAD_RUNTIME:
+        return str((step.get("with") or {}).get("restore", "true")).lower() != "false"
+    return "restore-runtime.sh" in (step.get("run") or "")
 
 
 class RuntimeArtifacts(unittest.TestCase):
@@ -129,8 +162,8 @@ class RuntimeBuildSelection(unittest.TestCase):
         self.script = next(step["run"] for step in action["runs"]["steps"]
                            if step.get("name") == "Build coverage artifacts")
         self.revision = run("git", "rev-parse", "HEAD").stdout.strip()
-        self.env = dict(os.environ, RUNNER_TEMP=str(self.root), ARTIFACT_TASK="test-build",
-                        TEST_SELECTION="affected", PLAN_STATUS="failure", PLAN_FILE="",
+        self.env = dict(os.environ, RUNNER_TEMP=str(self.root), ARTIFACT_TASK="test-build", ARCHIVE_RUNTIME="true",
+                        TEST_SELECTION="affected", PLAN_STATUS="failure", PLAN_FILE="", STACK_BASE="",
                         GITHUB_WORKSPACE=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
         git = self.root / "git"
         git.write_text(f"#!/bin/sh\ncase $1 in\n  rev-parse) echo {self.revision} ;;\n  cat-file) echo 'parent fixture' ;;\n  *) exit 1 ;;\nesac\n")
@@ -206,6 +239,21 @@ elif sys.argv[1] in ('build', 'metadata'):
         self.env["TEST_SELECTION"] = "workspace"
         self.assert_workspace_fallback()
 
+    def test_stack_top_diffs_fixtures_against_the_stack_base(self):
+        # The first parent of the top merge ref is the layer below, and only a
+        # lower layer changed gateways/. The fixtures must still be generated.
+        (self.root / "git").write_text(f"""#!/bin/sh
+case $1 in
+  rev-parse) echo {self.revision} ;;
+  cat-file) printf 'parent layer-below\\nparent top-head\\n' ;;
+  fetch) ;;
+  diff) if [ "$3" = stack-base ]; then echo gateways/kafka/src/lib.rs; else echo docs/unrelated.md; fi ;;
+  *) exit 1 ;;
+esac
+""")
+        self.env["STACK_BASE"] = "stack-base"
+        self.assert_workspace_fallback()
+
     def select(self, packages, *, tests=(), runtime_packages=()):
         outputs = {
             "cargo-scope:cargo.test": "packages\n" if packages else "skipped\n",
@@ -225,6 +273,33 @@ elif sys.argv[1] in ('build', 'metadata'):
         calls = self.root / "cargo-calls"
         return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
 
+    def test_runtime_includes_iggy_conformance_only_for_a_conformance_job(self):
+        self.env["ARTIFACT_TASK"] = "runtime"
+        for name in ("iggy-server", "iggy", "iggy-conformance"):
+            (self.root / "target/debug" / name).write_text(name)
+        base = ["target/debug/iggy-server", "target/debug/iggy"]
+        for conformance, files in (("false", base), ("true", [*base, "target/debug/iggy-conformance"])):
+            with self.subTest(conformance=conformance):
+                self.env["BUILD_CONFORMANCE"] = conformance
+                (self.root / "cargo-calls").unlink(missing_ok=True)
+                result = run("bash", "-euo", "pipefail", "-c", self.script, cwd=self.root, env=self.env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [json.loads(line) for line in (self.root / "cargo-calls").read_text().splitlines()]
+                builds = [["build", "--locked", "--bin", "iggy-server", "--bin", "iggy"]]
+                if conformance == "true":
+                    builds.append(["build", "--locked", "--bin", "iggy-conformance"])
+                self.assertEqual(calls, builds)
+                listing = run("tar", "--zstd", "-tf", str(self.root / "rust-runtime/runtime.tar.zst"))
+                self.assertEqual(sorted(listing.stdout.splitlines()), sorted(files))
+
+    def test_runtime_cache_build_skips_packaging_when_all_sdk_coverage_replays(self):
+        env = self.env | {"ARTIFACT_TASK": "runtime", "ARCHIVE_RUNTIME": "false"}
+        result = run("bash", "-euo", "pipefail", "-c", self.script, cwd=self.root, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in (self.root / "cargo-calls").read_text().splitlines()]
+        self.assertEqual(calls, [["build", "--locked", "--bin", "iggy-server", "--bin", "iggy"]])
+        self.assertFalse((self.root / "rust-runtime/runtime.tar.zst").exists())
+
     def test_affected_packages_keep_workspace_builds_and_filter_only_the_archive(self):
         calls = self.select(["integration", "iggy"],
                             runtime_packages=["iggy-bench", "iggy-mcp"])
@@ -237,6 +312,19 @@ elif sys.argv[1] in ('build', 'metadata'):
                                      "target/debug/iggy-mcp"])
         self.assertEqual((self.root / "rust-test-build/scope").read_text(), "packages\n")
         self.assertEqual((self.root / "rust-test-build/kafka-fixtures").read_text(), "false\n")
+
+    def test_replayed_rust_build_archives_only_kafka_and_its_fixtures(self):
+        result = run("bash", "-euo", "pipefail", "-c", self.script, cwd=self.root,
+                     env=self.env | {"TEST_SELECTION": "kafka"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = self.root / "rust-test-build"
+        calls = [json.loads(line) for line in (self.root / "cargo-calls").read_text().splitlines()]
+        self.assertEqual(calls[0][:4], ["build", "--locked", "--workspace", "--exclude"])
+        self.assertEqual(calls[1], ["nextest", "archive", "--locked", "--profile", "ci", "--workspace",
+                                   "-E", "package(=iggy-gateway-kafka)", "--archive-file", str(artifact / "nextest.tar.zst")])
+        self.assertEqual((artifact / "scope").read_text().strip(), "kafka")
+        self.assertTrue((artifact / "kafka-fixtures.tar.zst").is_file())
+        self.assert_runtime_archive([])
 
     def test_selected_integration_targets_filter_by_package_kind_and_name(self):
         calls = self.select(["integration", "iggy"], tests=["round_trip", "protocol"])
@@ -277,25 +365,83 @@ esac
 
 
 class RuntimeSelection(unittest.TestCase):
-    def select(self, files):
+    def detect(self, files, *, pull_request=None, cwd=REPO_ROOT):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/_detect.yml").read_text())
         components = yaml.safe_load((REPO_ROOT / ".github/config/components.yml").read_text())
         step = next(step for step in workflow["jobs"]["detect"]["steps"] if step.get("id") == "mk")
         script = step["with"]["script"]
         script = script.replace("${{ steps.config.outputs.components }}", json.dumps(components))
         script = script.replace("${{ steps.changed.outputs.all_files || '[]' }}", json.dumps(files))
+        context = {"eventName": "pull_request", "payload": {"pull_request": pull_request}}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "outputs"
-            env = dict(os.environ, GITHUB_OUTPUT=str(output))
-            result = run("node", "-e", "const context = {eventName: 'pull_request'};\n" + script, env=env)
+            env = env_without_git(GITHUB_OUTPUT=str(output))
+            result = run("node", "-e", f"const context = {json.dumps(context)};\n" + script, cwd=cwd, env=env)
+            lines = output.read_text().splitlines() if output.exists() else []
+            return result, dict(line.split("=", 1) for line in lines)
+
+    def select(self, files, **kwargs):
+        result, outputs = self.detect(files, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return outputs
+
+    @staticmethod
+    def stack_layer(position, size, base, stack_base="master"):
+        return {"base": {"ref": base},
+                "stack": {"number": 7, "position": position, "size": size, "base": {"ref": stack_base}}}
+
+    @staticmethod
+    def tasks(matrix):
+        return {(entry["component"], entry["task"]) for entry in json.loads(matrix)["include"]}
+
+    def stack_checkout(self):
+        """Build the checkout of a top layer: master, three layers, and a merge ref per
+        layer on top of the merge ref below it, as GitHub builds them. HEAD is the top one.
+
+        Return it with the master commit that the stack forked from."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        checkout = Path(temp.name)
+        env = env_without_git(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                              GIT_AUTHOR_NAME="Stack test", GIT_AUTHOR_EMAIL="stack@example.com",
+                              GIT_COMMITTER_NAME="Stack test", GIT_COMMITTER_EMAIL="stack@example.com")
+
+        def git(*args):
+            result = run("git", *args, cwd=checkout, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+            return result.stdout.strip()
+
+        def commit(path, content):
+            (checkout / path).parent.mkdir(parents=True, exist_ok=True)
+            (checkout / path).write_text(content)
+            git("add", "--all")
+            git("commit", "--quiet", "-m", path)
+
+        git("init", "--quiet", "--initial-branch=master")
+        commit("helm/values.yaml", "replicas: 1\n")
+        fork = git("rev-parse", "HEAD")
+        git("switch", "--quiet", "-c", "layer-1")
+        commit("core/server/src/main.rs", "fn main() {}\n")
+        git("switch", "--quiet", "-c", "layer-2")
+        (checkout / "docs").mkdir()
+        git("mv", "helm/values.yaml", "docs/values.yaml")
+        git("commit", "--quiet", "-m", "move the values file")
+        git("switch", "--quiet", "-c", "layer-3")
+        commit("docs/unrelated.md", "notes\n")
+        git("switch", "--quiet", "--detach", "master")
+        for layer in ("layer-1", "layer-2", "layer-3"):
+            git("merge", "--quiet", "--no-ff", "-m", f"Merge {layer}", layer)
+        merge = git("rev-parse", "HEAD")
+        # The base branch moves after GitHub built the merge commit.
+        git("switch", "--quiet", "master")
+        commit("web/package.json", "{}\n")
+        git("update-ref", "refs/remotes/origin/master", "master")
+        git("switch", "--quiet", "--detach", merge)
+        return checkout, fork
 
     def test_component_config_change_runs_selection_validation(self):
         outputs = self.select([".github/config/components.yml"])
-        self.assertIn(("ci-workflows", "validate"),
-                      [(entry["component"], entry["task"])
-                       for entry in json.loads(outputs["other_matrix"])["include"]])
+        self.assertIn(("ci-workflows", "validate"), self.tasks(outputs["other_matrix"]))
 
     def test_nextest_config_change_runs_miri(self):
         outputs = self.select([".config/nextest.toml"])
@@ -306,9 +452,7 @@ class RuntimeSelection(unittest.TestCase):
         outputs = self.select(["scripts/ci/restore-runtime.sh"])
         self.assertEqual(outputs["runtime"], "true")
         self.assertTrue(json.loads(outputs["rust_runtime_plan"])["tests"])
-        self.assertIn(("ci-workflows", "validate"),
-                      [(entry["component"], entry["task"])
-                       for entry in json.loads(outputs["other_matrix"])["include"]])
+        self.assertIn(("ci-workflows", "validate"), self.tasks(outputs["other_matrix"]))
 
     def test_python_only_change_builds_runtime_without_rust_tests(self):
         outputs = self.select(["foreign/python/src/lib.rs"])
@@ -332,17 +476,108 @@ class RuntimeSelection(unittest.TestCase):
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
 
+    def test_stack_middle_layer_runs_rust_lint_only(self):
+        files = ["core/server/src/main.rs", "foreign/python/src/lib.rs", "helm/values.yaml"]
+        result, outputs = self.detect(files, pull_request=self.stack_layer(2, 3, "layer-1"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(entry["task"] for entry in json.loads(outputs["rust_plan"])["checks"]),
+                         ["clippy", "fmt", "machete", "sort"])
+        self.assertEqual(outputs["rust_runtime_plan"], "")
+        self.assertEqual(outputs["stack_base"], "")
+        self.assertEqual(outputs["runtime"], "false")
+        for name, matrix in outputs.items():
+            if name.endswith("_matrix"):
+                self.assertEqual(self.tasks(matrix), {("noop", "noop")}, name)
+        self.assertIn("::notice title=Stack 7::Pull request 2 of 3 runs lint only.", result.stdout)
+
+    def test_stack_lowest_unmerged_layer_runs_the_full_plan(self):
+        files = ["core/server/src/main.rs"]
+        unstacked = self.select(files)
+        # GitHub retargets a layer to the base branch of the stack after the layers
+        # below it merge. Position 3 is then the top too, and it has no layer left to cover.
+        for position in (1, 2, 3):
+            with self.subTest(position=position):
+                self.assertEqual(self.select(files, pull_request=self.stack_layer(position, 3, "master")),
+                                 unstacked)
+
+    def test_stack_layer_without_a_size_runs_the_full_plan(self):
+        files = ["core/server/src/main.rs"]
+        pull_request = self.stack_layer(2, 3, "layer-1")
+        del pull_request["stack"]["size"]
+        self.assertEqual(self.select(files, pull_request=pull_request), self.select(files))
+
+    def test_stack_of_two_keeps_the_top_layer_on_its_own_diff(self):
+        files = ["foreign/python/src/lib.rs"]
+        self.assertEqual(self.select(files, pull_request=self.stack_layer(2, 2, "layer-1")),
+                         self.select(files))
+
+    def test_stack_top_layer_tests_every_layer(self):
+        checkout, fork = self.stack_checkout()
+        result, outputs = self.detect(["docs/unrelated.md"], cwd=checkout,
+                                      pull_request=self.stack_layer(3, 3, "layer-2"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Layer 1 changed the server, so the top layer runs its tests and its storage check.
+        runtime_plan = json.loads(outputs["rust_runtime_plan"])
+        self.assertTrue(runtime_plan["tests"])
+        self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
+        # Both compare against the commit the stack forked from. The first parent of
+        # HEAD would hide the layers below, and the tip of master is not in HEAD.
+        self.assertEqual(outputs["stack_base"], fork)
+        other = self.tasks(outputs["other_matrix"])
+        # Layer 2 moved this file out of helm/, and a rename counts for both paths.
+        self.assertIn(("helm", "validate"), other)
+        # Only the base branch changed web/, after the stack forked.
+        self.assertFalse({task for task in other if task[0] == "web-ui"})
+        self.assertIn("::notice title=Stack 7::The top pull request tests", result.stdout)
+
+    def test_stack_top_layer_fails_without_the_stack_diff(self):
+        pull_request = self.stack_layer(3, 3, "layer-2", stack_base="branch-that-was-never-fetched")
+        result, outputs = self.detect(["docs/unrelated.md"], pull_request=pull_request)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outputs, {})
+
 
 class RuntimeConsumers(unittest.TestCase):
+    def test_conformance_restores_runtime_after_rust_setup_and_before_corpus(self):
+        action = yaml.safe_load((REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        uses = [step.get("uses") for step in steps]
+        runtime = uses.index(DOWNLOAD_RUNTIME)
+        corpus = next(index for index, step in enumerate(steps) if "run-conformance-tests.sh" in step.get("run", ""))
+        self.assertLess(uses.index("./.github/actions/utils/setup-rust"), runtime)
+        self.assertLess(runtime, corpus)
+
     def test_every_server_start_follows_a_runtime_download(self):
-        for path in sorted((REPO_ROOT / ".github").rglob("*.yml")):
-            document = yaml.safe_load(path.read_text())
-            step_lists = [document.get("runs", {}).get("steps", [])]
-            step_lists += [job.get("steps", []) for job in document.get("jobs", {}).values()]
-            for steps in step_lists:
-                uses = [step.get("uses") for step in steps]
-                if SERVER_START in uses:
-                    self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path.relative_to(REPO_ROOT))
+        for path, steps in step_lists():
+            uses = [step.get("uses") for step in steps]
+            if SERVER_START in uses:
+                self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path)
+
+    def test_every_rust_cache_restore_precedes_the_runtime_binaries(self):
+        # A partial hit of the Rust cache deletes the files in target/debug,
+        # the server and the CLI too.
+        for path, steps in step_lists():
+            restored = False
+            for step in steps:
+                if reads_rust_cache(step):
+                    self.assertFalse(restored, f"{path}: {step.get('name')} comes after the runtime binaries")
+                restored = restored or restores_runtime(step)
+
+    def test_conformance_downloads_the_runtime_between_rust_setup_and_the_corpus(self):
+        steps = yaml.safe_load(CONFORMANCE_ACTION.read_text())["runs"]["steps"]
+        uses = [step.get("uses") for step in steps]
+        corpus = next(index for index, step in enumerate(steps) if "run-conformance-tests.sh" in (step.get("run") or ""))
+        self.assertLess(uses.index(SETUP_RUST), uses.index(DOWNLOAD_RUNTIME))
+        self.assertLess(uses.index(DOWNLOAD_RUNTIME), corpus)
+
+    def test_conformance_sets_the_cargo_target_dir_after_rust_setup(self):
+        # Set before Setup Rust, CARGO_TARGET_DIR changes the cache key, and no
+        # saved cache has that key.
+        steps = yaml.safe_load(CONFORMANCE_ACTION.read_text())["runs"]["steps"]
+        uses = [step.get("uses") for step in steps]
+        target_dir = [index for index, step in enumerate(steps) if "CARGO_TARGET_DIR=" in (step.get("run") or "")]
+        self.assertTrue(target_dir)
+        self.assertLess(uses.index(SETUP_RUST), min(target_dir))
 
     def test_readme_timeout_fails_and_stops_remaining_commands(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -595,6 +830,212 @@ const console = { log() {} };
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not appear to be a git repository", result.stderr)
         self.assertEqual(result.stdout, "")
+
+
+class FinalizeStatus(unittest.TestCase):
+    def check(self, *results):
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/pre-merge.yml").read_text())
+        step = next(step for step in workflow["jobs"]["finalize_pr"]["steps"]
+                    if step.get("name") == "Check status")
+        self.assertEqual(step["env"]["NEEDS_RESULTS"], "${{ join(needs.*.result, ' ') }}")
+        # Every expression left in the script only fills the summary table.
+        script = re.sub(r"\$\{\{.*?\}\}", "-", step["run"])
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, NEEDS_RESULTS=" ".join(results),
+                       GITHUB_STEP_SUMMARY=str(Path(directory) / "summary"))
+            return run("bash", "-c", script, env=env).returncode
+
+    def test_success_and_skipped_jobs_pass(self):
+        self.assertEqual(self.check("success", "skipped", "success"), 0)
+
+    def test_every_other_result_fails(self):
+        # GitHub ends a job that never got a runner as `abandoned`.
+        for result in ("failure", "cancelled", "abandoned"):
+            with self.subTest(result=result):
+                self.assertEqual(self.check("success", result, "skipped"), 1)
+
+
+class CoverageReplay(unittest.TestCase):
+    GATES = ("rust", "java", "csharp", "python", "php", "node", "go", "cpp")
+    RUN_ID = "4242"
+    # Serves canned API responses and copies the staged bundles like `gh run download`.
+    FAKE_GH = """#!/usr/bin/env python3
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+root = Path(os.environ["FAKE_GH_ROOT"])
+args = sys.argv[1:]
+with (root / "gh-calls").open("a") as calls:
+    calls.write(json.dumps(args) + "\\n")
+if args[0] == "api":
+    responses = json.loads((root / "responses.json").read_text())
+    body = json.dumps(next(value for key, value in responses.items() if key in args[1]))
+    if "--jq" in args:
+        body = subprocess.run(["jq", "-r", args[args.index("--jq") + 1]], input=body,
+                              text=True, capture_output=True, check=True).stdout
+    sys.stdout.write(body)
+elif args[:3] == ["run", "download", "4242"]:
+    bundles = sorted(root.glob("artifacts/codecov-*"))
+    if not bundles:
+        sys.exit("no valid artifacts found to download")
+    for bundle in bundles:
+        shutil.copytree(bundle, Path(args[args.index("--dir") + 1]) / bundle.name, symlinks=True)
+else:
+    sys.exit(f"unexpected gh call: {args}")
+"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        gh = self.root / "bin/gh"
+        gh.parent.mkdir()
+        gh.write_text(self.FAKE_GH)
+        gh.chmod(0o755)
+        sha = run("git", "rev-parse", "HEAD", env=env_without_git()).stdout.strip()
+        self.tree = run("git", "rev-parse", "HEAD^{tree}", env=env_without_git()).stdout.strip()
+        self.pulls = [{"merge_commit_sha": sha, "head": {"sha": "a" * 40}}]
+        self.env = env_without_git(PATH=f"{gh.parent}:{os.environ['PATH']}", FAKE_GH_ROOT=str(self.root),
+                                   GITHUB_REPOSITORY="apache/iggy", GITHUB_SHA=sha,
+                                   GITHUB_OUTPUT=str(self.root / "github-output"), TMPDIR=str(self.root))
+        self.reset()
+
+    def reset(self):
+        for name in ("artifacts", "out", "reports", "gh-calls", "github-output"):
+            path = self.root / name
+            if path.is_dir():
+                shutil.rmtree(path)
+            path.unlink(missing_ok=True)
+        (self.root / "artifacts").mkdir()
+
+    def bundle(self, name, flag, parts=1, complete="true", content="coverage"):
+        report = self.root / "reports" / name / "codecov.json"
+        report.parent.mkdir(parents=True)
+        report.write_text(content)
+        result = run("bash", str(REPLAY), "bundle", str(self.root / "artifacts" / f"codecov-{name}"),
+                     flag, str(parts), complete, str(report), env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.root / "artifacts" / f"codecov-{name}"
+
+    def rust_shards(self, count=4):
+        return [self.bundle(f"rust-{partition}", "rust", parts=4, content=f"shard {partition}")
+                for partition in range(1, count + 1)]
+
+    def plan(self, *open_gates):
+        (self.root / "responses.json").write_text(json.dumps(
+            {"/pulls": self.pulls, "/runs?": {"workflow_runs": [{"id": int(self.RUN_ID)}]}}))
+        gates = {gate: str(gate in open_gates).lower() for gate in self.GATES}
+        result = run("bash", str(REPLAY), "plan", str(self.root / "out"), json.dumps(gates), env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = (self.root / "github-output").read_text()
+        self.assertEqual(output.count("flags="), 1, output)
+        return json.loads(output.split("flags=", 1)[1]), result.stdout
+
+    def replayed_files(self):
+        out = self.root / "out"
+        return sorted(str(path.relative_to(out)) for path in out.rglob("*") if path.is_file())
+
+    def test_baseline_selects_fallbacks_from_successful_uploads(self):
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
+        script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
+        cases = [
+            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
+            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
+            (["rust"], ["rust-bdd"], ["rust"]),
+            (["node", "java"], ["node", "node-e2e", "java"], []),
+        ]
+        for gates, uploaded, expected in cases:
+            with self.subTest(gates=gates, uploaded=uploaded):
+                output = self.root / "selection"
+                output.write_text("")
+                env = self.env | {"GITHUB_OUTPUT": str(output), "GATES": json.dumps(dict.fromkeys(gates, "true")),
+                                  "UPLOADED": json.dumps(dict.fromkeys(uploaded, "true"))}
+                result = run("bash", "-euo", "pipefail", "-c", script, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertCountEqual(json.loads(output.read_text().removeprefix("tests=")), expected)
+
+    def test_gated_flags_whose_bundles_tested_the_merged_tree_are_replayed(self):
+        self.rust_shards()
+        self.bundle("python", "python")
+        self.bundle("node", "node")
+        flags, _ = self.plan("rust", "python")
+        self.assertEqual(flags, ["python", "rust"])
+        self.assertEqual(self.replayed_files(), ["python/codecov-python/1/codecov.json"] +
+                         [f"rust/codecov-rust-{partition}/1/codecov.json" for partition in range(1, 5)])
+        self.assertEqual((self.root / "out/rust/codecov-rust-3/1/codecov.json").read_text(), "shard 3")
+
+    def test_flags_without_full_coverage_of_the_merged_tree_are_not_replayed(self):
+        def other_tree(bundles):
+            manifest = bundles[0] / "manifest"
+            manifest.write_text(manifest.read_text().replace(self.tree, "b" * 40))
+
+        cases = {
+            "a shard is missing": lambda: self.rust_shards(count=3),
+            "a shard tested only the affected packages":
+                lambda: self.rust_shards(count=3) + [self.bundle("rust-4", "rust", parts=4, complete="false")],
+            "a shard tested another tree": lambda: other_tree(self.rust_shards()),
+            "the shards disagree on the parts":
+                lambda: [self.bundle(f"rust-{partition}", "rust", parts=3) for partition in range(1, 4)] +
+                        [self.bundle("rust-4", "rust", parts=4)],
+        }
+        for case, stage in cases.items():
+            with self.subTest(case=case):
+                self.reset()
+                stage()
+                flags, stdout = self.plan("rust")
+                self.assertEqual(flags, [])
+                self.assertEqual(self.replayed_files(), [])
+                self.assertIn("Not replaying rust", stdout)
+
+    def test_missing_coverage_file_marks_the_bundle_incomplete(self):
+        report = self.root / "codecov.json"
+        report.write_text("coverage")
+        bundle = self.root / "bundle"
+        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust-bdd", "1", "true",
+                     f"{report},{self.root / 'missing.lcov'}", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("missing.lcov is missing", result.stdout)
+        self.assertEqual((bundle / "manifest").read_text(),
+                         f"flag=rust-bdd\ntree={self.tree}\nparts=1\ncomplete=false\n")
+        self.assertEqual((bundle / "1/codecov.json").read_text(), "coverage")
+
+    def test_untrusted_bundles_are_neither_evaluated_nor_followed(self):
+        self.bundle("python", "python")
+        secret = self.root / "secret"
+        secret.write_text("runner secret")
+        linked = self.bundle("cpp", "cpp")
+        (linked / "1/codecov.json").unlink()
+        (linked / "1/codecov.json").symlink_to(secret)
+        manifests = {
+            "evaluated": f"flag=java$(touch {self.root / 'evaluated'})\ntree={self.tree}\nparts=1\ncomplete=true\n",
+            "extra": f"flag=java\ntree={self.tree}\nparts=1\ncomplete=true\nextra=1\n",
+            "repeated": f"flag=java\nflag=java\ntree={self.tree}\nparts=1\ncomplete=true\n",
+        }
+        for name, manifest in manifests.items():
+            bundle = self.root / "artifacts" / f"codecov-{name}"
+            (bundle / "1").mkdir(parents=True)
+            (bundle / "1/codecov.json").write_text("coverage")
+            (bundle / "manifest").write_text(manifest)
+        flags, stdout = self.plan("python", "cpp", "java")
+        self.assertEqual(flags, ["python"])
+        self.assertEqual(self.replayed_files(), ["python/codecov-python/1/codecov.json"])
+        self.assertFalse((self.root / "evaluated").exists())
+        self.assertEqual(stdout.count("its manifest is not valid"), len(manifests))
+        self.assertIn("Not replaying cpp: bundle codecov-cpp has no coverage files", stdout)
+
+    def test_push_without_a_merged_pull_request_replays_nothing(self):
+        self.pulls = []
+        self.rust_shards()
+        flags, stdout = self.plan("rust")
+        self.assertEqual(flags, [])
+        self.assertIn("No pull request was merged as", stdout)
+        self.assertNotIn('"download"', (self.root / "gh-calls").read_text())
+
+    def test_closed_gates_need_no_lookup(self):
+        self.rust_shards()
+        flags, _ = self.plan()
+        self.assertEqual(flags, [])
+        self.assertFalse((self.root / "gh-calls").exists())
 
 
 if __name__ == "__main__":

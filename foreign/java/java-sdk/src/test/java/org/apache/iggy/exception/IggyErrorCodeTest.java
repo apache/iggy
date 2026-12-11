@@ -191,6 +191,10 @@ class IggyErrorCodeTest {
         "85, REQUEST_TOO_OLD",
         "87, HISTORY_UNAVAILABLE",
         "88, LIFECYCLE_BUSY",
+        "89, NOT_PRIMARY",
+        "90, DEFERRED_POLL_CAPACITY_EXCEEDED",
+        "96, TIERED_READ_FAILED",
+        "97, REPLY_TOO_LARGE",
 
         // Client errors
         "100, CLIENT_NOT_FOUND",
@@ -203,6 +207,7 @@ class IggyErrorCodeTest {
         "1013, INVALID_STREAM_NAME",
         "1014, INVALID_STREAM_ID",
         "1020, TOO_MANY_STREAMS",
+        "1021, SHADOW_STREAM_READ_ONLY",
 
         // Topic errors
         "2001, CANNOT_CREATE_TOPIC_DIRECTORY",
@@ -248,6 +253,17 @@ class IggyErrorCodeTest {
         "14003, INCOMPATIBLE_PROTOCOL_VERSION",
         "14004, SESSION_MISMATCH",
         "14009, PARTITION_LANE_BLOCKED",
+
+        // Cluster membership errors
+        "15000, CLUSTER_REVISION_CHANGED",
+        "15001, CLUSTER_REQUEST_MISMATCH",
+        "15002, CLUSTER_OPERATION_ACTIVE",
+        "15003, CLUSTER_OPERATION_NOT_FOUND",
+        "15004, CLUSTER_NODE_CONFLICT",
+        "15005, CLUSTER_HISTORY_FULL",
+        "15006, CLUSTER_JOIN_REQUIRES_AUTH",
+        "15007, CLUSTER_ADMISSION_REFUSED",
+        "15008, CLUSTER_INVALID_ADMISSION_EXPIRY",
     })
     void fromCodeReturnsExpectedIggyErrorCodeWhenCodeIsValid(int code, IggyErrorCode expected) {
         var iggyErrorCode = IggyErrorCode.fromCode(code);

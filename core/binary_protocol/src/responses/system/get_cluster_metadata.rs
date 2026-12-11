@@ -27,7 +27,9 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterMetadataResponse {
+    /// Cluster name from the configuration.
     pub name: String,
+    /// The configured roster, or the single node itself when clustering is off.
     pub nodes: Vec<ClusterNodeResponse>,
 }
 
@@ -44,13 +46,21 @@ pub struct ClusterNodeResponse {
     /// The node's configured VSR replica id. Clients key nodes by it: the
     /// position in the node list is not an id.
     pub replica_id: u8,
+    /// Node name from the configuration.
     pub name: String,
+    /// Address of the node for the requesting client, picked by the network of the client.
     pub ip: String,
+    /// Port of the TCP transport, 0 when the node does not serve it.
     pub tcp_port: u16,
+    /// Port of the QUIC transport, 0 when the node does not serve it.
     pub quic_port: u16,
+    /// Port of the HTTP transport, 0 when the node does not serve it.
     pub http_port: u16,
+    /// Port of the WebSocket transport, 0 when the node does not serve it.
     pub websocket_port: u16,
+    /// Role code: 0 leader, the metadata primary, 1 follower.
     pub role: u8,
+    /// Status code: 0 healthy, 1 starting, 2 stopping, 3 unreachable, 4 maintenance, 5 unknown.
     pub status: u8,
 }
 
@@ -62,7 +72,11 @@ impl WireEncode for ClusterNodeResponse {
         NODE_FIXED_SIZE + self.name.len() + self.ip.len()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the server fills `name` and `ip` from the node configuration, a few dozen \
+                  bytes, and a decoded node came with u32 lengths"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(self.replica_id);
         buf.put_u32_le(self.name.len() as u32);
@@ -126,7 +140,11 @@ impl WireEncode for ClusterMetadataResponse {
                 .sum::<usize>()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the server fills the name from its configuration and lists one node per \
+                  configured replica, and a decoded reply came with a u32 length and count"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.name.len() as u32);
         buf.put_slice(self.name.as_bytes());

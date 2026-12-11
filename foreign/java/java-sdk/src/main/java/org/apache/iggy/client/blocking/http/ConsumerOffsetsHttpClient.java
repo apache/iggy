@@ -33,6 +33,7 @@ import java.util.Optional;
 class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
 
     private static final String DEFAULT_PARTITION_ID = "1";
+    private static final String CONSUMER_KIND = "consumer_kind";
     private final InternalHttpClient httpClient;
 
     public ConsumerOffsetsHttpClient(InternalHttpClient httpClient) {
@@ -45,7 +46,8 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         store(
                 streamId,
                 topicId,
-                new StoreConsumerOffset(consumer.id().toString(), partitionId, offset, Optional.empty()));
+                new StoreConsumerOffset(
+                        consumer.id().toString(), kind(consumer), partitionId, offset, Optional.empty()));
     }
 
     @Override
@@ -61,7 +63,8 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         store(
                 streamId,
                 topicId,
-                new StoreConsumerOffset(consumer.id().toString(), Optional.of(partitionId), offset, named));
+                new StoreConsumerOffset(
+                        consumer.id().toString(), kind(consumer), Optional.of(partitionId), offset, named));
     }
 
     @Override
@@ -70,6 +73,7 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         var request = httpClient.prepareGetRequest(
                 path(streamId, topicId),
                 new BasicNameValuePair("consumer_id", consumer.id().toString()),
+                new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
                 new BasicNameValuePair(
                         "partition_id", partitionId.map(Object::toString).orElse(DEFAULT_PARTITION_ID)));
         return httpClient.executeWithOptionalResponse(request, ConsumerOffsetInfo.class);
@@ -81,10 +85,23 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         httpClient.execute(httpClient.preparePutRequest(path(streamId, topicId), command));
     }
 
+    /** The server reads a request that names no kind as one of a plain consumer, so each request names its kind. */
+    private static String kind(Consumer consumer) {
+        return switch (consumer.kind()) {
+            case Consumer -> "consumer";
+            case ConsumerGroup -> "consumer_group";
+            case ExternalGroup -> "external_group";
+        };
+    }
+
     private static String path(StreamId streamId, TopicId topicId) {
         return "/streams/" + streamId + "/topics/" + topicId + "/consumer-offsets";
     }
 
     private record StoreConsumerOffset(
-            String consumerId, Optional<Long> partitionId, BigInteger offset, Optional<PartitionContext> context) {}
+            String consumerId,
+            String consumerKind,
+            Optional<Long> partitionId,
+            BigInteger offset,
+            Optional<PartitionContext> context) {}
 }

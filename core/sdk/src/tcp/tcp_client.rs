@@ -25,6 +25,7 @@ use iggy_common::{
 };
 use std::str::FromStr;
 use std::sync::Arc;
+use tracing::warn;
 
 /// TCP client whose replica links share one session and operation driver.
 #[derive(Debug)]
@@ -86,6 +87,15 @@ impl TcpClient {
 
     /// Creates the client without spawning tasks or opening sockets.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
+        // Warn once per client, before any reconnect or replica dials. This is
+        // TCP-only because disabling validation overrides TCP's secure default;
+        // WebSocket and QUIC already default to validation disabled.
+        if config.tls_enabled && !config.tls_validate_certificate {
+            warn!(
+                "TCP TLS certificate validation is disabled. \
+                 The server identity will not be verified."
+            );
+        }
         let session = Arc::new(SessionOwner::with_pending_operations(
             config.auto_login.clone(),
             config.pending_operations,
@@ -129,7 +139,7 @@ mod tests {
         ChangePasswordRequest, LoginRegisterRequest, LoginRegisterWithPatRequest,
     };
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, PollMessagesResponseHeader,
+        PartitionEpochRouteResponse, PollMessagesResponseHeader,
     };
     use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier};
     use iggy_common::{
@@ -344,9 +354,10 @@ mod tests {
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         assert!(!client.driver.session().epoch().bound);
         assert!(client.driver.session().sign_in_credentials().is_none());
+        let binds = cluster.count(BIND_SESSION_CODE);
         cluster.release(GET_CLUSTER_METADATA_CODE);
         client.connect().await.unwrap();
-        assert_eq!(cluster.count(BIND_SESSION_CODE), 0);
+        assert_eq!(cluster.count(BIND_SESSION_CODE), binds);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         assert_eq!(client.get_state().await, ClientState::Connected);
         assert!(client.login_user("recovered", "password").await.is_ok());
@@ -364,6 +375,7 @@ mod tests {
             () = eventually("Register bound before roster", || cluster.count(GET_CLUSTER_METADATA_CODE) == 1) => {},
         }
         assert!(client.driver.session().epoch().bound);
+        let binds = cluster.count(BIND_SESSION_CODE);
         cluster.release(GET_CLUSTER_METADATA_CODE);
         if superseded {
             client.login_user("second", "password").await.unwrap();
@@ -378,7 +390,7 @@ mod tests {
         } else {
             assert!(client.driver.session().sign_in_credentials().is_none());
             client.connect().await.unwrap();
-            assert_eq!(cluster.count(BIND_SESSION_CODE), 0);
+            assert_eq!(cluster.count(BIND_SESSION_CODE), binds);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         }
     }
@@ -620,8 +632,9 @@ mod tests {
             ] {
                 let cluster = FakeCluster::new(1);
                 let client = Arc::new(signed_in_client(&cluster).await);
-                *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+                *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                     incarnation: 7,
+                    configuration_epoch: 0,
                     metadata_op: 11,
                     view: 0,
                     partitions_count: 1,
@@ -679,8 +692,9 @@ mod tests {
         ] {
             let cluster = FakeCluster::new(1);
             let client = Arc::new(signed_in_client(&cluster).await);
-            *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+            *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                 incarnation: 7,
+                configuration_epoch: 0,
                 metadata_op: 11,
                 view: 0,
                 partitions_count: 1,
@@ -927,6 +941,7 @@ mod tests {
             let client = manual_client(&cluster);
             client.login_user("iggy", "iggy").await.unwrap();
             // A transport loss preserves the session; public Disconnect resets it.
+            let binds = cluster.count(BIND_SESSION_CODE);
             client.driver.links().disconnect();
             if expired {
                 *cluster.session.lock().unwrap() = None;
@@ -937,7 +952,7 @@ mod tests {
             assert_eq!(requests.len(), 2);
             let request = LoginRegisterRequest::decode_from(&requests[1].body).unwrap();
             assert_eq!(request.username.as_str(), "other");
-            assert_eq!(cluster.count(BIND_SESSION_CODE), 1);
+            assert_eq!(cluster.count(BIND_SESSION_CODE), binds + 1);
             assert_eq!(cluster.count(LOGOUT_USER_CODE), usize::from(!expired));
         }
     }
@@ -1594,7 +1609,7 @@ mod tests {
         let heartbeat_interval = "10s";
         let reconnection_retries = "10";
         let value = format!(
-            "{connection_string_prefix}{protocol}://{username}:{password}@{server_address}:{port}?heartbeat_interval={heartbeat_interval}&reconnection_retries={reconnection_retries}"
+            "{connection_string_prefix}{protocol}://{username}:{password}@{server_address}:{port}?heartbeat_interval={heartbeat_interval}&reconnection_max_retries={reconnection_retries}"
         );
         let tcp_client = TcpClient::from_connection_string(&value);
         assert!(tcp_client.is_ok());

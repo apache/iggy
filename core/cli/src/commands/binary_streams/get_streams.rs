@@ -17,31 +17,42 @@
 
 use crate::commands::binary_streams::get_stream::encryption_source;
 use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use crate::commands::utils::list_rows::{ListRows, print_next};
 use anyhow::Context;
 use async_trait::async_trait;
 use comfy_table::Table;
 use iggy_common::Client;
 use tracing::{Level, event};
 
+/// How `iggy stream list` prints the streams.
 pub enum GetStreamsOutput {
+    /// A table with a header row.
     Table,
+    /// One line per stream, its fields separated by `|`.
     List,
+    /// Pretty JSON on stdout, for scripts.
+    Json,
 }
 
+/// Lists the streams.
 pub struct GetStreamsCmd {
     output: GetStreamsOutput,
+    rows: ListRows,
 }
 
 impl GetStreamsCmd {
-    pub fn new(output: GetStreamsOutput) -> Self {
-        GetStreamsCmd { output }
+    /// Creates the command that prints `rows` in the `output` format.
+    #[must_use]
+    pub const fn new(output: GetStreamsOutput, rows: ListRows) -> Self {
+        Self { output, rows }
     }
 }
 
 impl Default for GetStreamsCmd {
     fn default() -> Self {
-        GetStreamsCmd {
+        Self {
             output: GetStreamsOutput::Table,
+            rows: ListRows::default(),
         }
     }
 }
@@ -52,17 +63,23 @@ impl CliCommand for GetStreamsCmd {
         let mode = match self.output {
             GetStreamsOutput::Table => "table",
             GetStreamsOutput::List => "list",
+            GetStreamsOutput::Json => "json",
         };
         format!("list streams in {mode} mode")
     }
 
+    fn stdout_is_data(&self) -> bool {
+        matches!(self.output, GetStreamsOutput::Json)
+    }
+
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        let streams = client
-            .get_streams()
+        let (streams, next) = self
+            .rows
+            .read(|query| async move { client.get_streams_page(&query).await })
             .await
             .with_context(|| String::from("Problem getting list of streams"))?;
 
-        if streams.is_empty() {
+        if streams.is_empty() && !self.stdout_is_data() {
             event!(target: PRINT_TARGET, Level::INFO, "No streams found!");
             return Ok(());
         }
@@ -71,7 +88,7 @@ impl CliCommand for GetStreamsCmd {
             GetStreamsOutput::Table => {
                 let mut table = Table::new();
 
-                table.set_header(vec![
+                let _: &mut Table = table.set_header(vec![
                     "ID",
                     "Created",
                     "Name",
@@ -79,10 +96,11 @@ impl CliCommand for GetStreamsCmd {
                     "Messages",
                     "Topics",
                     "Encryption",
+                    "Origin",
                 ]);
 
-                streams.iter().for_each(|stream| {
-                    table.add_row(vec![
+                for stream in &streams {
+                    let _: &mut Table = table.add_row(vec![
                         format!("{}", stream.id),
                         format!("{}", stream.created_at),
                         stream.name.clone(),
@@ -90,26 +108,30 @@ impl CliCommand for GetStreamsCmd {
                         format!("{}", stream.messages_count),
                         format!("{}", stream.topics_count),
                         encryption_source(stream.encryption_key_source()).to_owned(),
+                        stream.shadow_origin().unwrap_or_else(|| "-".to_owned()),
                     ]);
-                });
+                }
 
                 event!(target: PRINT_TARGET, Level::INFO, "{table}");
             }
             GetStreamsOutput::List => {
-                streams.iter().for_each(|stream| {
+                for stream in &streams {
                     event!(target: PRINT_TARGET, Level::INFO,
-                        "{}|{}|{}|{}|{}|{}|{}",
+                        "{}|{}|{}|{}|{}|{}|{}|{}",
                         stream.id,
                         stream.created_at,
                         stream.name,
                         stream.size,
                         stream.messages_count,
                         stream.topics_count,
-                        encryption_source(stream.encryption_key_source())
+                        encryption_source(stream.encryption_key_source()),
+                        stream.shadow_origin().as_deref().unwrap_or("-")
                     );
-                });
+                }
             }
+            GetStreamsOutput::Json => return self.rows.print_json(streams, next),
         }
+        print_next(next);
 
         Ok(())
     }

@@ -25,9 +25,12 @@
 #     `--follower`, and a new container per run makes `--fresh` redundant.
 #   - the first leader creates root from IGGY_ROOT_USERNAME / IGGY_ROOT_PASSWORD
 #     and journals and replicates the account.
-#   - `cluster.nodes[*].ip` is parsed as a strict IpAddr (no hostnames) and
-#     cluster listeners bind to that roster IP, so nodes need static IPs and
-#     healthchecks must ping the roster address rather than loopback.
+#   - `cluster.nodes[*].ip` is parsed as a strict IpAddr (no hostnames). The
+#     replica listener binds it and clients are told to dial it, so nodes need
+#     static IPs and healthchecks ping the roster address.
+#   - client listeners bind their own `IGGY_*_ADDRESS`, loopback by default
+#     and unreachable from another container, and take only the port from
+#     the roster. Hence the `0.0.0.0` addresses below.
 #   - replica-to-replica consensus requires `ports.tcp_replica`.
 
 x-cluster-node: &cluster-node
@@ -42,6 +45,7 @@ x-cluster-node: &cluster-node
       PREBUILT_IGGY_CLI: ${IGGY_CLI_PATH:-target/debug/iggy}
       LIBC: glibc
       PROFILE: debug
+      LICENSE_STAGE: license-skip
   cap_add:
     - SYS_NICE
   security_opt:
@@ -59,7 +63,7 @@ x-cluster-topology: &cluster-topology
   IGGY_CLUSTER_NAME: test-cluster
   # Keep role-specific scenarios on view 0 when a loaded CI runner delays
   # one replica during startup.
-  IGGY_CLUSTER_HEARTBEAT_TIMEOUT: "30s"
+  IGGY_CLUSTER_COMMIT_BUSY_HEARTBEAT_TIMEOUT: "30s"
   IGGY_CLUSTER_NODES_0_NAME: leader-node
   IGGY_CLUSTER_NODES_0_IP: 172.28.0.101
   IGGY_CLUSTER_NODES_0_REPLICA_ID: "0"

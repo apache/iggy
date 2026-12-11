@@ -35,6 +35,7 @@ use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, Placement};
 use crate::error::Result;
 use crate::group::{GroupCoordinator, GroupCoordinatorConfig, GroupMember, MAX_CLIENT_ID_BYTES};
+use crate::observability::{Pool, PoolCensus};
 use crate::protocol::acl::{
     self, AclBinding, AclFilter, PrincipalPermissions, encode_describe_acls_error_response,
     encode_describe_acls_response,
@@ -47,10 +48,10 @@ use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::init_producer_id::ProducerIdAllocator;
 use crate::protocol::handlers::{
     alter_configs, api_versions, create_partitions, create_topics, decode_guarded, delete_groups,
-    delete_topics, describe_cluster, describe_configs, describe_groups, dispatch, fetch,
-    find_coordinator, heartbeat, incremental_alter_configs, init_producer_id, join_group,
-    leave_group, list_groups, list_offsets, metadata, offset_commit, offset_delete, offset_fetch,
-    produce, respond_or_close, sync_group,
+    delete_topics, describe_cluster, describe_configs, describe_groups, describe_log_dirs,
+    dispatch, fetch, find_coordinator, heartbeat, incremental_alter_configs, init_producer_id,
+    join_group, leave_group, list_groups, list_offsets, metadata, offset_commit, offset_delete,
+    offset_fetch, produce, respond_or_close, sync_group,
 };
 use crate::protocol::probe_board::ProbeBoard;
 use crate::protocol::sasl::{
@@ -84,6 +85,9 @@ pub enum HandleOutcome {
     RespondThenClose(Bytes),
     /// No parseable response exists for this request; close the TCP connection.
     Close,
+    /// Produce with `acks=0` whose records Iggy did not take in time. Write nothing and close,
+    /// as Kafka does, so the client refreshes its metadata.
+    UnacknowledgedProduceFailed,
 }
 
 impl HandleOutcome {
@@ -99,6 +103,7 @@ impl HandleOutcome {
             Self::Respond(body) | Self::RespondThenClose(body) => body,
             Self::NoResponse => panic!("{msg}: got NoResponse"),
             Self::Close => panic!("{msg}: got Close"),
+            Self::UnacknowledgedProduceFailed => panic!("{msg}: got UnacknowledgedProduceFailed"),
         }
     }
 
@@ -281,6 +286,7 @@ static SUPPORTED_RANGES: &[ApiVersionRange] = &[
     delete_groups::RANGE,
     offset_delete::RANGE,
     describe_cluster::RANGE,
+    describe_log_dirs::RANGE,
 ];
 
 #[must_use]
@@ -355,7 +361,32 @@ const PRODUCE_LARGE: usize = 4;
 /// large slots: large requests can hold a cap each, and the small ones still have one.
 const PRODUCE_CAPS: usize = PRODUCE_LARGE + 1;
 
+/// The bytes of [`GatewayState::produce_memory`]: [`PRODUCE_CAPS`] frames, at most what a
+/// semaphore counts.
+const fn produce_memory_capacity(max_frame_size: usize) -> usize {
+    let capacity = PRODUCE_CAPS.saturating_mul(max_frame_size);
+    if capacity < Semaphore::MAX_PERMITS {
+        capacity
+    } else {
+        Semaphore::MAX_PERMITS
+    }
+}
+
 impl GatewayState {
+    /// The large Produce slots in use, and the bytes of decoded Produce partitions held now with
+    /// the most the gateway holds, for the metrics.
+    #[must_use]
+    pub fn produce_use(&self) -> (PoolCensus, (usize, usize)) {
+        let large = PoolCensus {
+            pool: Pool::ProduceLarge,
+            used: PRODUCE_LARGE.saturating_sub(self.produce_large.available_permits()),
+            capacity: PRODUCE_LARGE,
+        };
+        let capacity = produce_memory_capacity(self.max_frame_size);
+        let used = capacity.saturating_sub(self.produce_memory.available_permits());
+        (large, (used, capacity))
+    }
+
     /// Whether this gateway gave out `producer_id` lately, so Produce may key an Iggy session on
     /// it. With a bridge the ids come from Iggy. Without one, from the local allocator.
     #[must_use]
@@ -377,11 +408,7 @@ impl GatewayState {
             bridge,
             max_frame_size,
             producer_ids: ProducerIdAllocator::new(instance_id),
-            produce_memory: Arc::new(Semaphore::new(
-                PRODUCE_CAPS
-                    .saturating_mul(max_frame_size)
-                    .min(Semaphore::MAX_PERMITS),
-            )),
+            produce_memory: Arc::new(Semaphore::new(produce_memory_capacity(max_frame_size))),
             produce_large: Arc::new(Semaphore::new(PRODUCE_LARGE)),
             groups,
             loading: Mutex::default(),
@@ -394,6 +421,17 @@ impl GatewayState {
             auto_topic_creation: None,
             coordination: None,
         }
+    }
+
+    /// This state with probe rounds each `interval`, not each [`PROBE_INTERVAL`], for a test that
+    /// tells a record wait from a probe round.
+    ///
+    /// [`PROBE_INTERVAL`]: crate::protocol::probe_board::PROBE_INTERVAL
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_probe_interval(mut self, interval: Duration) -> Self {
+        self.probe_board = ProbeBoard::with_interval(interval);
+        self
     }
 
     /// Who leads each partition now. This gateway leads everything without the coordinator log.
@@ -529,6 +567,9 @@ pub struct ConnectionState {
     client_host: StrBytes,
     /// Keys the Produce session of a producer without a producer id that this gateway gave out.
     id: ConnectionId,
+    /// The record watches that this connection's Fetches can start. See
+    /// [`IggyBridge::record_watches_per_connection`].
+    record_watch_shares: OnceLock<Arc<Semaphore>>,
 }
 
 /// A Kafka connection's number, unique in the process.
@@ -602,6 +643,12 @@ impl ConnectionState {
 
     pub(crate) const fn id(&self) -> u64 {
         self.id.0
+    }
+
+    /// The record watches that this connection's Fetches can start, `limit` at first.
+    pub(crate) fn record_watch_shares(&self, limit: usize) -> &Arc<Semaphore> {
+        self.record_watch_shares
+            .get_or_init(|| Arc::new(Semaphore::new(limit)))
     }
 
     pub(crate) fn note_heartbeat(&self, member: GroupMember) {
@@ -926,6 +973,10 @@ pub fn encode_error_for_key(
         API_KEY_DESCRIBE_CLUSTER => {
             describe_cluster::encode_error_response(api_version, error_code)
         }
+        API_KEY_DESCRIBE_LOG_DIRS => {
+            describe_log_dirs::encode_error_response(api_version, error_code)
+        }
+
         // Carries the listener's live advertisement, not a hardcoded `NONE`: answering an
         // illegal-state ApiVersions with a SASL-less key set contradicts the advertisement sent
         // one frame earlier on the same connection.
@@ -948,6 +999,18 @@ mod tests {
     use iggy_kafka_wire::bounds_guard::guarded_range;
 
     use super::*;
+
+    #[tokio::test]
+    async fn given_held_produce_slots_and_memory_should_count_them() {
+        let state = GatewayState::stub(1_024);
+        let _large = state.produce_large.acquire().await.unwrap();
+        let _memory = state.produce_memory.acquire_many(300).await.unwrap();
+
+        let (large, (used, capacity)) = state.produce_use();
+        assert_eq!(large.pool, Pool::ProduceLarge);
+        assert_eq!((large.used, large.capacity), (1, PRODUCE_LARGE));
+        assert_eq!((used, capacity), (300, produce_memory_capacity(1_024)));
+    }
 
     /// A version this gateway advertises but the guard does not walk would reach the decoder
     /// unchecked, so the two tables must never drift apart.
