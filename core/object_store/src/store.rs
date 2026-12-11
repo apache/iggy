@@ -113,6 +113,10 @@ pub trait ObjectStore {
     /// [`ObjectMeta::crc32c`] tells apart. A put that failed with
     /// [`ObjectStoreError::NotSent`] never reached the store.
     ///
+    /// Returns the etag of the stored object as the store's answer names it,
+    /// in the form that [`PutMode::IfMatch`] takes, so a writer that replaces
+    /// the object again needs no read in between. See [`PutOutcome::etag`].
+    ///
     /// # Errors
     /// [`ObjectStoreError::InvalidKey`] for a key that [`validate_key`]
     /// refuses, [`ObjectStoreError::InvalidRequest`] for metadata that
@@ -128,20 +132,7 @@ pub trait ObjectStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> impl Future<Output = Result<(), ObjectStoreError>>;
-
-    /// Store the body and return the committed etag if the provider supplies one.
-    ///
-    /// # Errors
-    /// Returns the same validation, precondition and storage errors as [`Self::put`].
-    fn put_with_etag(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> impl Future<Output = Result<Option<String>, ObjectStoreError>> {
-        async { self.put(key, body, options).await.map(|()| None) }
-    }
+    ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>>;
 
     /// Reads `range` of the object under `key`, with the etag and the size of
     /// the object that the bytes come from, so a reader needs no separate
@@ -710,6 +701,28 @@ pub enum PutParts {
     /// A body that is long enough may go up in parts, see
     /// [`ObjectStore::begin_parts`].
     Allowed,
+}
+
+/// What a put that [`ObjectStore::put`] stored returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PutOutcome {
+    /// The etag of the object this put stored, as [`ObjectRange::etag`] and
+    /// [`ObjectMeta::etag`] report it, so [`PutMode::IfMatch`] takes it.
+    /// `None` when the store's answer names none, as an S3-compatible store
+    /// may leave out `ETag`. A caller that needs it then reads the object,
+    /// and never heads it after the put: another writer's object can be
+    /// there by then.
+    pub etag: Option<String>,
+}
+
+impl PutOutcome {
+    /// The outcome of a put whose answer named `etag`.
+    #[must_use]
+    pub fn with_etag(etag: impl Into<String>) -> Self {
+        Self {
+            etag: Some(etag.into()),
+        }
+    }
 }
 
 /// What [`ObjectStore::head`] returns.

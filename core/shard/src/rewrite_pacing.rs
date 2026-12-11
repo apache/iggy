@@ -110,6 +110,18 @@ pub fn backlog_delay(backlog: u64, limit: u64) -> Option<Duration> {
     ))
 }
 
+/// Whether a send that goes to its partition with its messages is refused
+/// for a backlog of `backlog` bytes past `limit`.
+///
+/// From twice the limit on, where [`backlog_delay`] stops growing. Only the
+/// rewrite takes those messages off the local disk, so a delay alone would
+/// let the disk fill while the store does not answer. Never for a limit of
+/// zero.
+#[must_use]
+pub const fn backlog_refuses(backlog: u64, limit: u64) -> bool {
+    limit > 0 && backlog > limit.saturating_mul(2)
+}
+
 /// A send to a shard's partition that went straight to it, counted among
 /// the sends that wait on the shard until it is dropped.
 #[derive(Debug)]
@@ -1004,6 +1016,21 @@ mod tests {
             backlog_delay(u64::MAX, u64::MAX - 1),
             Some(BACKLOG_DELAY_MIN)
         );
+    }
+
+    #[test]
+    fn given_a_backlog_when_asking_whether_a_direct_send_is_refused_should_refuse_only_past_twice_the_limit()
+     {
+        let limit = 1_000_000;
+
+        assert!(!backlog_refuses(limit, limit));
+        assert!(!backlog_refuses(2 * limit, limit));
+        assert!(backlog_refuses(2 * limit + 1, limit));
+        assert!(
+            !backlog_refuses(u64::MAX, u64::MAX / 2 + 1),
+            "twice it saturates"
+        );
+        assert!(!backlog_refuses(u64::MAX, 0), "zero turns the refusal off");
     }
 
     #[test]

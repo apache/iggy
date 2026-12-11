@@ -28,6 +28,7 @@ import { createServer as createTlsServer } from 'node:tls';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { groupConsumerStream, singleConsumerStream, type ConsumerStreamRequest } from '../stream/consumer-stream.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT } from '../wire/index.js';
+import { GET_CLUSTER_IDENTITY, getClusterIdentity } from '../wire/cluster/get-cluster-identity.command.js';
 import { LEAVE_GROUP } from '../wire/consumer-group/leave-group.command.js';
 import { SYNC_GROUP } from '../wire/consumer-group/sync-group.command.js';
 import { UPDATE_USER } from '../wire/user/update-user.command.js';
@@ -283,6 +284,10 @@ const singleNodeHandler = (port: number): FrameHandler =>
     }
     socket.write(replyFrame(frame, operation));
   };
+
+/** `{ name: "c", geo_origin: "dc", cluster_uid: 0x0102 }`, the Rust layout vector. */
+const identityBody = (): Buffer =>
+  Buffer.concat([Buffer.from('0100000063020000006463010201', 'hex'), Buffer.alloc(14)]);
 
 const vsrConfig = (port: number): ClientConfig => ({
   transport: 'TCP',
@@ -546,6 +551,27 @@ describe('raw commands to a chosen replica', () => {
       assert.deepEqual(response.data, Buffer.from('served'));
       assert.equal(cluster.primary.frames.filter(isStats).length, 2);
       assert.equal(cluster.coordinator.frames.filter(isStats).length, 0);
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  it('asks the chosen replica for the cluster identity', async () => {
+    const isIdentity = (frame: Buffer) =>
+      frame[REQUEST_OFFSET.operation] === Operation.NonReplicated &&
+      frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterIdentity;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (!isIdentity(frame))
+        return false;
+      socket.write(replyFrame(frame, Operation.NonReplicated, identityBody()));
+      return true;
+    });
+    try {
+      const response = await cluster.client.sendCommand(GET_CLUSTER_IDENTITY.code, GET_CLUSTER_IDENTITY.serialize(),
+        { replica: 7, deadline: Date.now() + 1_000 });
+      assert.deepEqual(GET_CLUSTER_IDENTITY.deserialize(response), { name: 'c', geoOrigin: 'dc', clusterUid: 0x0102n });
+      assert.equal(cluster.primary.frames.filter(isIdentity).length, 1);
+      assert.equal(cluster.coordinator.frames.filter(isIdentity).length, 0);
     } finally {
       await cluster.close();
     }
@@ -1608,6 +1634,38 @@ describe('VSR client socket', () => {
         (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetMetadataChanges
       );
       assert.equal(sent.length, 2);
+      assert.deepEqual(sent[0], sent[1]);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  it('reads the cluster identity with an empty non-replicated request, resent after an uncommitted response', async () => {
+    let attempts = 0;
+    const server = await startVsrServer((frame, socket) => {
+      const operation = frame.readUInt8(REQUEST_OFFSET.operation);
+      if (operation !== Operation.NonReplicated ||
+          frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterIdentity)
+        return singleNodeHandler(server.port)(frame, socket);
+      attempts += 1;
+      socket.write(
+        attempts === 1
+          ? replyFrame(frame, operation, Buffer.alloc(0), TRANSIENT_NOT_COMMITTED)
+          : replyFrame(frame, operation, identityBody())
+      );
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    try {
+      const identity = await getClusterIdentity(async () => client)();
+      assert.deepEqual(identity, { name: 'c', geoOrigin: 'dc', clusterUid: 0x0102n });
+      assert.equal(attempts, 2);
+      const sent = server.frames.filter(
+        (frame) => frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterIdentity
+      );
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0].length, HEADER_SIZE);
+      assert.equal(sent[0].readUInt8(REQUEST_OFFSET.operation), Operation.NonReplicated);
       assert.deepEqual(sent[0], sent[1]);
     } finally {
       client.destroy();

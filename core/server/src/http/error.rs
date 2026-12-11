@@ -766,6 +766,7 @@ mod tests {
         ClusterRoster {
             enabled: true,
             name: "test-cluster".to_owned(),
+            geo_origin: String::new(),
             nodes: nodes
                 .into_iter()
                 .map(|node| ResolvedClusterNode::try_from(node).expect("valid roster node"))

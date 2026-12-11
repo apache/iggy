@@ -34,6 +34,8 @@ __all__ = [
     "CacheMetrics",
     "CacheMetricsKey",
     "Checkpoint",
+    "ClientInfo",
+    "ClientInfoDetails",
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
@@ -41,6 +43,7 @@ __all__ = [
     "Consumer",
     "ConsumerGroup",
     "ConsumerGroupDetails",
+    "ConsumerGroupInfo",
     "ConsumerGroupMember",
     "ConsumerGroupsPage",
     "ConsumerOffsetInfo",
@@ -412,6 +415,90 @@ class Checkpoint:
     def __hash__(self) -> builtins.int: ...
 
 @typing.final
+class ClientInfo:
+    r"""
+    A client connected to the server, as `get_clients` lists it.
+
+    A client is one connection. A user can be logged in on several clients.
+    """
+    @property
+    def client_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the client.
+        """
+    @property
+    def user_id(self) -> builtins.int | None:
+        r"""
+        The unique identifier (numeric) of the user the client logged in as,
+        or `None` when the client is not logged in.
+        """
+    @property
+    def address(self) -> builtins.str:
+        r"""
+        The address of the client as the server sees it, for example
+        `192.0.2.10:52344`.
+        """
+    @property
+    def transport(self) -> builtins.str:
+        r"""
+        The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+        `"Unknown"` for a transport this SDK does not know. A TLS connection
+        reports its base transport. The server tracks HTTP clients separately,
+        so `get_client` and `get_clients` never return one.
+        """
+    @property
+    def consumer_groups_count(self) -> builtins.int:
+        r"""
+        The number of consumer groups the client has joined.
+        """
+
+@typing.final
+class ClientInfoDetails:
+    r"""
+    A connected client with the consumer groups it has joined, as `get_me`
+    and `get_client` return it.
+    """
+    @property
+    def client_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the client.
+        """
+    @property
+    def user_id(self) -> builtins.int | None:
+        r"""
+        The unique identifier (numeric) of the user the client logged in as,
+        or `None` when the client is not logged in.
+        """
+    @property
+    def address(self) -> builtins.str:
+        r"""
+        The address of the client as the server sees it, for example
+        `192.0.2.10:52344`.
+        """
+    @property
+    def transport(self) -> builtins.str:
+        r"""
+        The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+        `"Unknown"` for a transport this SDK does not know. A TLS connection
+        reports its base transport. The server tracks HTTP clients separately,
+        so `get_client` and `get_clients` never return one.
+        """
+    @property
+    def consumer_groups_count(self) -> builtins.int:
+        r"""
+        The number of consumer groups the client has joined.
+        """
+    @property
+    def consumer_groups(self) -> builtins.list[ConsumerGroupInfo]:
+        r"""
+        The consumer groups the client has joined.
+
+        Each read builds a new list of new objects. `ConsumerGroupInfo` has no
+        `__eq__`, so `==` between groups from two reads is `False`. Compare
+        their ids instead.
+        """
+
+@typing.final
 class CommitAfter:
     r"""
     When a message counts for `CommitPolicy.Auto`.
@@ -612,6 +699,27 @@ class ConsumerGroupDetails:
         """
 
 @typing.final
+class ConsumerGroupInfo:
+    r"""
+    A consumer group a client has joined.
+    """
+    @property
+    def stream_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the stream.
+        """
+    @property
+    def topic_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the topic within the stream.
+        """
+    @property
+    def group_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the consumer group within the topic.
+        """
+
+@typing.final
 class ConsumerGroupMember:
     @property
     def id(self) -> builtins.int:
@@ -705,6 +813,11 @@ class GeoMode:
     GeoTiered: typing.ClassVar[GeoMode]
     r"""
     A batch is replicated first, and sealed segments are uploaded later.
+    """
+    GeoLink: typing.ClassVar[GeoMode]
+    r"""
+    A batch is replicated first, sealed segments are uploaded later, and
+    the other datacenters pull it over a link between the clusters.
     """
 
 @typing.final
@@ -1309,6 +1422,70 @@ class IggyClient:
             RuntimeError: If the client is not connected, the session is not
                 authenticated, the user lacks the permission, or the request
                 fails.
+        """
+    def get_me(self) -> collections.abc.Awaitable[ClientInfoDetails]:
+        r"""
+        Get the info about this client: its connection, the user it logged in
+        as and the consumer groups it has joined.
+
+        Requires an authenticated session. Unlike `get_client` and
+        `get_clients`, it needs no permission.
+
+        Returns:
+            An awaitable that resolves to `ClientInfoDetails`.
+
+        Raises:
+            IggyError: If the client is not connected, the session is not
+                authenticated, or the request fails. Over HTTP it always
+                raises `Feature is unavailable`, because the HTTP client does
+                not implement it.
+        """
+    def get_client(
+        self, client_id: builtins.int
+    ) -> collections.abc.Awaitable[ClientInfoDetails | None]:
+        r"""
+        Get the info about a client connected to the server node that answers
+        the request, by its id.
+
+        Requires an authenticated session whose user holds the `read_servers`
+        or `manage_servers` global permission.
+
+        The server gathers the clients from every shard and skips a shard that
+        does not answer in time, so a connected client can resolve to `None`.
+
+        Args:
+            client_id: The id that `get_me` and `get_clients` report as
+                `client_id`.
+
+        Returns:
+            An awaitable that resolves to `ClientInfoDetails`, or to `None` if
+            no client on that node has the id.
+
+        Raises:
+            OverflowError: If `client_id` is outside the unsigned 32-bit range.
+                The call raises it before it returns the awaitable.
+            IggyError: If the client is not connected, the session is not
+                authenticated, or the request fails. A user without the
+                permission gets the unauthorized code.
+        """
+    def get_clients(self) -> collections.abc.Awaitable[list[ClientInfo]]:
+        r"""
+        Get the info about every client connected to the server node that
+        answers the request.
+
+        Requires an authenticated session whose user holds the `read_servers`
+        or `manage_servers` global permission.
+
+        The server gathers the clients from every shard and leaves out a shard
+        that does not answer in time, so the list can miss connected clients.
+
+        Returns:
+            An awaitable that resolves to `list[ClientInfo]`.
+
+        Raises:
+            IggyError: If the client is not connected, the session is not
+                authenticated, or the request fails. A user without the
+                permission gets the unauthorized code.
         """
     def snapshot(
         self,
@@ -1975,6 +2152,7 @@ class IggyClient:
         long_term_rewrite_max_interval: datetime.timedelta | None = None,
         read_cache_size: builtins.int | None = None,
         read_ahead: builtins.int | None = None,
+        geo_mode: GeoMode | None = None,
     ) -> collections.abc.Awaitable[None]:
         r"""
         Update an existing topic.
@@ -2020,9 +2198,10 @@ class IggyClient:
                 `datetime.timedelta | None`, unchanged when `None`. This and
                 the five durations below have the meaning and bounds
                 `TopicOptions` gives them, zero is a value, and none of them
-                can be reset. With `read_cache_size` and `read_ahead` they are
-                the only options an update changes on a geo topic, and the
-                server refuses them on a normal topic.
+                can be reset. With `read_cache_size`, `read_ahead`,
+                `geo_mode` and the two local retention limits they are the
+                only options an update changes on a geo topic, and the server
+                refuses them on a normal topic.
             consumer_offset_upload_interval: As `fresh_upload_interval`.
             positions_publish_interval: As `fresh_upload_interval`.
             tombstone_grace: As `fresh_upload_interval`.
@@ -2033,6 +2212,12 @@ class IggyClient:
                 and bounds `TopicOptions` gives them, zero is a value, and
                 neither can be reset. An update can change them on any topic.
             read_ahead: As `read_cache_size`.
+            geo_mode: The mode to switch a geo topic to as `GeoMode | None`,
+                unchanged when `None`. The server switches only between
+                `GeoMode.Geo` and `GeoMode.GeoTiered`, and the topic stays
+                `Durability.PERSISTED`. It refuses any other change, and a mode
+                on a normal topic, with an `OptionError` of kind
+                `invalid_option_value`. A mode cannot be reset.
 
         Returns:
             An awaitable that resolves to `None` when the topic is updated.
@@ -6118,9 +6303,9 @@ class TopicOptions:
 
         Every setting left as `None` resolves against the server default at
         admission. Only `message_expiry`, `max_topic_size`, `tiered_storage`,
-        `local_retention_age`, `local_retention_size`, the six durations of a
-        geo topic, `read_cache_size`, `read_ahead` and the name can change
-        after creation, through `update_topic`.
+        `local_retention_age`, `local_retention_size`, the six durations and
+        the `geo_mode` of a geo topic, `read_cache_size`, `read_ahead` and the
+        name can change after creation, through `update_topic`.
 
         The six durations, `fresh_upload_interval` to
         `long_term_rewrite_max_interval`, are `datetime.timedelta | None` and
@@ -6180,13 +6365,16 @@ class TopicOptions:
                 `None` creates a normal topic. A geo topic needs an object
                 store on every node of the cluster: while one is not ready,
                 the server refuses `TopicType.Geo` with `FeatureUnavailable`.
-                A geo topic refuses tiered storage and an encrypted stream,
-                keeps its name and options, and can add partitions but never
-                delete one.
+                A geo topic refuses an encrypted stream, and tiered storage
+                outside `GeoMode.GeoLink`, keeps its name and options, and can
+                add partitions but never delete one.
             geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
-                `None` resolves to `GeoMode.Geo` on a geo topic. The server
-                refuses `GeoMode.GeoTiered` with `FeatureUnavailable` for now,
-                and any mode on a normal topic.
+                `None` resolves to `GeoMode.Geo` on a geo topic.
+                `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
+                fixes `tiered_storage` to on. Every mode fixes both durability
+                policies to `Durability.PERSISTED`. A topic update switches a
+                geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
+                server refuses any mode on a normal topic.
             fresh_upload_interval: Longest time a send waits for the upload of
                 its fresh object to start, at most 10 seconds. One object
                 carries the sends of every partition a shard leads.

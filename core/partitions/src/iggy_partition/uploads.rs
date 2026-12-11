@@ -382,7 +382,7 @@ where
         now: IggyTimestamp,
         committed_up_to: u64,
     ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.begin_long_term_delete(now);
         }
         if !self.deletes_objects() {
@@ -445,7 +445,7 @@ where
         outcome: crate::ObjectDeleteOutcome,
         now: IggyTimestamp,
     ) -> usize {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.finish_long_term_delete(id, outcome, now);
         }
         self.finish_segment_object_delete(id, outcome, now);
@@ -607,6 +607,10 @@ where
     /// them either: each replica expired its own segments before the topic
     /// was tiered. `None` while one of those is above the committed
     /// truncation watermark.
+    ///
+    /// Below a first segment that starts after a gap, the log held no
+    /// offset, so the last one this replica removed is the chain's trim
+    /// point, not the one before the segment.
     fn floor_advance_over(
         &self,
         record: &crate::segment_chain::SegmentRecord,
@@ -614,8 +618,13 @@ where
         let next = self
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
-        let front = self.log.segments().first()?.start_offset;
-        if let Some(last_removed) = front.checked_sub(1)
+        let front = self.log.segments().first()?;
+        let last_removed = if front.starts_after_gap {
+            self.chain_trim_point()
+        } else {
+            front.start_offset.checked_sub(1)
+        };
+        if let Some(last_removed) = last_removed
             && last_removed >= next
             && last_removed > self.committed_truncation
         {
@@ -1053,6 +1062,7 @@ where
             segment_bodies: self.persistence.is_some(),
             old_index: None,
             chain_append: None,
+            retired: None,
         }
     }
 
