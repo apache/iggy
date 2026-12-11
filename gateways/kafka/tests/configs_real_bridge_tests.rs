@@ -18,11 +18,13 @@
 //! `DescribeConfigs`, `AlterConfigs` and `IncrementalAlterConfigs` against a real `iggy-server`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kafka_protocol::messages::alter_configs_request::{
     AlterConfigsRequest, AlterConfigsResource, AlterableConfig,
 };
 use kafka_protocol::messages::alter_configs_response::AlterConfigsResponse;
+use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::describe_configs_request::{
     DescribeConfigsRequest, DescribeConfigsResource,
 };
@@ -34,6 +36,10 @@ use kafka_protocol::messages::incremental_alter_configs_request::{
     AlterableConfig as IncrementalAlterableConfig, IncrementalAlterConfigsRequest,
 };
 use kafka_protocol::messages::incremental_alter_configs_response::IncrementalAlterConfigsResponse;
+use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
+use kafka_protocol::messages::{
+    CreateTopicsRequest, CreateTopicsResponse, MetadataRequest, MetadataResponse, TopicName,
+};
 use kafka_protocol::protocol::StrBytes;
 use serial_test::serial;
 use tokio_util::sync::CancellationToken;
@@ -42,11 +48,12 @@ use iggy::prelude::{Durability, Identifier, TopicClient, TopicCreateOptions};
 use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig, KafkaTopicSettings, TopicDefaults};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
+    ConnectionState, ERROR_INVALID_CONFIG, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION,
+    ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
 };
+use iggy_gateway_kafka::protocol::auto_topic_creation::AutoTopicCreationConfig;
 use iggy_gateway_kafka::protocol::handlers::{
-    alter_configs, describe_configs, incremental_alter_configs,
+    alter_configs, create_topics, describe_configs, incremental_alter_configs, metadata,
 };
 
 #[path = "common/codec.rs"]
@@ -65,6 +72,8 @@ const ALTER_V2: i16 = 2;
 const ALTER_V0: i16 = 0;
 const INCREMENTAL_V1: i16 = 1;
 const INCREMENTAL_V0: i16 = 0;
+const CREATE_TOPICS_V5: i16 = 5;
+const METADATA_V9: i16 = 9;
 const TOPIC: i8 = 2;
 const BROKER: i8 = 4;
 const BROKER_LOGGER: i8 = 8;
@@ -1141,6 +1150,7 @@ async fn gateway_defaults_apply_to_new_topics_and_come_back_on_a_delete() {
             retention_ms: Some(604_800_000),
             retention_bytes: Some(2_147_483_648),
             durability: Durability::Persisted,
+            partitions: None,
         },
         ..server.test_config()
     })
@@ -1630,6 +1640,7 @@ async fn alters_leave_unset_keys_and_a_replace_keeps_a_segment_size_set_at_creat
             retention_ms: Some(604_800_000),
             retention_bytes: Some(2_147_483_648),
             durability: Durability::Replicated,
+            partitions: None,
         },
         ..server.test_config()
     })
@@ -1705,5 +1716,145 @@ async fn alters_leave_unset_keys_and_a_replace_keeps_a_segment_size_set_at_creat
     assert_eq!(
         code, ERROR_INVALID_CONFIG,
         "an explicit delete is still refused"
+    );
+}
+
+/// `CreateTopics` for `name` with -1 as its partition count. Returns the error code and the count
+/// that the response reports.
+async fn create_with_the_default_count(
+    state: &GatewayState,
+    name: &'static str,
+    validate_only: bool,
+) -> (i16, i32) {
+    let topic = CreatableTopic::default()
+        .with_name(TopicName(text(name)))
+        .with_num_partitions(-1)
+        .with_replication_factor(-1);
+    let request = CreateTopicsRequest::default()
+        .with_topics(vec![topic])
+        .with_timeout_ms(5_000)
+        .with_validate_only(validate_only);
+    let outcome = create_topics::handle(
+        state,
+        &ConnectionState::default(),
+        None,
+        CREATE_TOPICS_V5,
+        encode(&request, CREATE_TOPICS_V5),
+    )
+    .await;
+    let response: CreateTopicsResponse = decode(
+        outcome.expect_response("CreateTopics answers"),
+        CREATE_TOPICS_V5,
+    );
+    (
+        response.topics[0].error_code,
+        response.topics[0].num_partitions,
+    )
+}
+
+/// A `Metadata` lookup of `name` that allows auto-creation. Returns the error code and how many
+/// partitions the answer lists.
+async fn look_up(state: &GatewayState, name: &'static str) -> (i16, usize) {
+    let topic = MetadataRequestTopic::default().with_name(Some(TopicName(text(name))));
+    let request = MetadataRequest::default()
+        .with_topics(Some(vec![topic]))
+        .with_allow_auto_topic_creation(true);
+    let outcome = metadata::handle(
+        state,
+        &ConnectionState::default(),
+        None,
+        METADATA_V9,
+        encode(&request, METADATA_V9),
+    )
+    .await;
+    let response: MetadataResponse =
+        decode(outcome.expect_response("Metadata answers"), METADATA_V9);
+    (
+        response.topics[0].error_code,
+        response.topics[0].partitions.len(),
+    )
+}
+
+/// Kafka has one `num.partitions`. A client reads it from the broker to learn how many partitions
+/// a topic gets before the topic exists, so auto topic creation and a `CreateTopics` that sends
+/// -1 must both create that many.
+#[tokio::test]
+#[serial]
+async fn given_configured_topic_partitions_should_report_them_and_create_with_them_on_every_path() {
+    const CONFIGURED: usize = 6;
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = state_with(IggyBridgeConfig {
+        topic_defaults: TopicDefaults {
+            partitions: u32::try_from(CONFIGURED).ok(),
+            ..TopicDefaults::default()
+        },
+        ..server.test_config()
+    })
+    .await
+    .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true });
+    let count = i32::try_from(CONFIGURED).expect("fits i32");
+
+    let broker = DescribeConfigsResource::default()
+        .with_resource_type(BROKER)
+        .with_resource_name(text("1"))
+        .with_configuration_keys(Some(vec![text("num.partitions")]));
+    let described = describe(&state, DESCRIBE_V4, vec![broker], false, false).await;
+    let reported = entry(&described.results[0].configs, "num.partitions");
+    assert_eq!(reported.value.as_ref().map(StrBytes::as_str), Some("6"));
+    assert_eq!(reported.config_source, SOURCE_STATIC_BROKER);
+
+    assert_eq!(
+        create_with_the_default_count(&state, "explicit", true).await,
+        (ERROR_NONE, count),
+        "validate_only reports the count the create would use"
+    );
+    assert_eq!(
+        create_with_the_default_count(&state, "explicit", false).await,
+        (ERROR_NONE, count)
+    );
+    assert_eq!(look_up(&state, "explicit").await, (ERROR_NONE, CONFIGURED));
+
+    assert_eq!(
+        look_up(&state, "automatic").await,
+        (ERROR_UNKNOWN_TOPIC_OR_PARTITION, 0),
+        "the lookup that starts the creation is answered before it lands"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (error_code, partitions) = look_up(&state, "automatic").await;
+        if error_code == ERROR_NONE {
+            assert_eq!(partitions, CONFIGURED);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the topic was not auto-created in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Without `IGGY_KAFKA_TOPIC_PARTITIONS` the broker reports Kafka's own default of 1, and a
+/// `CreateTopics` that sends -1 creates one partition.
+#[tokio::test]
+#[serial]
+async fn given_no_configured_topic_partitions_should_report_and_create_one() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server).await;
+
+    let broker = DescribeConfigsResource::default()
+        .with_resource_type(BROKER)
+        .with_resource_name(text("1"))
+        .with_configuration_keys(Some(vec![text("num.partitions")]));
+    let described = describe(&state, DESCRIBE_V4, vec![broker], false, false).await;
+    let reported = entry(&described.results[0].configs, "num.partitions");
+    assert_eq!(reported.value.as_ref().map(StrBytes::as_str), Some("1"));
+    assert_eq!(reported.config_source, SOURCE_DEFAULT);
+
+    assert_eq!(
+        create_with_the_default_count(&state, "orders", false).await,
+        (ERROR_NONE, 1)
     );
 }
