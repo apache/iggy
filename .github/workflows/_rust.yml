@@ -83,16 +83,20 @@ jobs:
             core.setOutput('skip', String(skip));
 
       - name: Run Rust check
-        if: steps.storage_hatch.outputs.skip != 'true'
+        if: matrix.task != 'test-scaling-compat' && steps.storage_hatch.outputs.skip != 'true'
         uses: ./.github/actions/rust/pre-merge
         with:
           task: ${{ matrix.task }}
           component: ${{ matrix.component }}
           stack-base: ${{ inputs.stack-base }}
 
-      - name: Require scaling compatibility results
-        if: always() && matrix.task == 'test-scaling-compat'
-        run: grep -Fxq passed "$RUNNER_TEMP/scaling-compat-result"
+      - name: Set up Rust for scaling compatibility
+        if: matrix.task == 'test-scaling-compat'
+        uses: ./.github/actions/utils/setup-rust
+
+      - name: Scaling release compatibility
+        if: matrix.task == 'test-scaling-compat'
+        run: ./scripts/ci/scaling-compat.sh
 
       - name: Upload reports
         if: always()

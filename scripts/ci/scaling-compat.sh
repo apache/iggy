@@ -268,6 +268,3 @@ if [[ $passed_cases != 37 || $refused_cases != 1 ]]; then
   exit 1
 fi
 report 'Scaling compatibility matrix passed (38 exact test executions, including one expected refusal and twelve replica-link assignments).'
-if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  echo 'passed' >"$RUNNER_TEMP/scaling-compat-result"
-fi
