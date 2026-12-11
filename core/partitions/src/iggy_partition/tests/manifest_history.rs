@@ -424,7 +424,7 @@ impl History {
             .iter()
             .filter_map(|record| match record {
                 ChainRecord::Advanced(advance) => Some((advance.up_to, advance.hash)),
-                _ => None,
+                ChainRecord::Sealed(_) | ChainRecord::Remote(_) | ChainRecord::TrimPoint(_) => None,
             })
             .collect();
         let stored: Vec<ManifestSegment> = chain

@@ -169,7 +169,6 @@ impl<'scan> IndexLogScanner<'scan> {
 /// every [`INDEX_SCAN_YIELD_STRIDE`] entries: an entry that overshoots the
 /// log reads nothing from it, so there is no refill to key the yield on, and
 /// an index that outran a truncated log is full of exactly those.
-#[allow(clippy::too_many_lines)]
 pub(super) async fn find_provable_index_anchor(
     identity: PartitionIdentity<'_>,
     index_path: &str,
@@ -202,34 +201,12 @@ pub(super) async fn find_provable_index_anchor(
             );
             PartitionRecoveryError::from(IggyError::CannotReadFile)
         })?;
-    let mut raw = [0u8; IGGY_INDEX_SIZE];
     // Lowest log byte a probed entry has already paid for; the next probed
     // entry is budgeted by the span from its own position up to here.
     let mut budgeted_down_to = messages_size;
     let mut searched_entries = 0u64;
     loop {
-        let (read, bytes) = file
-            .read_exact_at(raw, entry_index * IGGY_INDEX_SIZE as u64)
-            .await
-            .into();
-        raw = bytes;
-        read.map_err(|source| {
-            error!(
-                target: "partitions::segment_recovery",
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to read a sparse index entry for anchor search during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-        let entry = IggyIndex::new(
-            read_u64_le(&raw, 0),
-            read_u64_le(&raw, 8),
-            read_u64_le(&raw, 16),
-        );
+        let entry = read_index_entry(identity, &file, index_path, entry_index).await?;
         searched_entries += 1;
         if entry.position < messages_size {
             scanner
@@ -287,6 +264,36 @@ pub(super) async fn find_provable_index_anchor(
     })
 }
 
+/// The index entry at `entry_index`, read with one pread of its 24 bytes.
+async fn read_index_entry(
+    identity: PartitionIdentity<'_>,
+    file: &fs::File,
+    index_path: &str,
+    entry_index: u64,
+) -> Result<IggyIndex, PartitionRecoveryError> {
+    let (read, raw) = file
+        .read_exact_at([0u8; IGGY_INDEX_SIZE], entry_index * IGGY_INDEX_SIZE as u64)
+        .await
+        .into();
+    read.map_err(|source| {
+        error!(
+            target: "partitions::segment_recovery",
+            stream_id = identity.stream_id,
+            topic_id = identity.topic_id,
+            partition_id = identity.partition_id,
+            path = %index_path,
+            error = %source,
+            "failed to read a sparse index entry for anchor search during recovery"
+        );
+        PartitionRecoveryError::from(IggyError::CannotReadFile)
+    })?;
+    Ok(IggyIndex::new(
+        read_u64_le(&raw, 0),
+        read_u64_le(&raw, 8),
+        read_u64_le(&raw, 16),
+    ))
+}
+
 /// Checks every whole index entry: the first must name the segment's own
 /// start -- its start offset, at byte 0 -- and offsets and positions must
 /// strictly ascend (the writer appends one entry per flushed chunk over a
@@ -314,7 +321,6 @@ pub(super) async fn find_provable_index_anchor(
 /// Runs on EVERY clean boot over the whole index, and a window holds tens of
 /// thousands of entries, so the per-read yield the walks rely on is far too
 /// coarse here: yields every [`INDEX_SCAN_YIELD_STRIDE`] entries instead.
-#[allow(clippy::too_many_lines)]
 pub(super) async fn index_is_consistent(
     identity: PartitionIdentity<'_>,
     index_path: &str,
@@ -324,36 +330,8 @@ pub(super) async fn index_is_consistent(
     messages_size: u64,
     scratch: &mut ScanScratch,
 ) -> Result<IndexValidation, PartitionRecoveryError> {
-    let index_file = fs::File::open(index_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
-        .map_err(|source| {
-            error!(
-                target: "partitions::segment_recovery",
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %index_path,
-                error = %source,
-                "failed to open sparse index for validation during recovery"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
-    let messages_file = fs::File::open(messages_path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
-        .map_err(|source| {
-            error!(
-                target: "partitions::segment_recovery",
-                stream_id = identity.stream_id,
-                topic_id = identity.topic_id,
-                partition_id = identity.partition_id,
-                path = %messages_path,
-                error = %source,
-                "failed to open segment log for sparse index validation"
-            );
-            PartitionRecoveryError::from(IggyError::CannotReadFile)
-        })?;
+    let (index_file, messages_file) =
+        open_validation_files(identity, index_path, messages_path).await?;
     let ScanScratch {
         window: index_window,
         spill: log_window,
@@ -395,36 +373,14 @@ pub(super) async fn index_is_consistent(
             let entry_offset = read_u64_le(entry, 0);
             let entry_timestamp = read_u64_le(entry, 8);
             let entry_position = read_u64_le(entry, 16);
-            if let Some((previous_offset, previous_position)) = previous
-                && (entry_offset <= previous_offset || entry_position <= previous_position)
-            {
-                warn!(
-                    target: "partitions::segment_recovery",
-                    stream_id = identity.stream_id,
-                    topic_id = identity.topic_id,
-                    partition_id = identity.partition_id,
-                    start_offset,
-                    entry_index,
-                    "sparse index entry regresses in offset or position; \
-                     discarding the index and rebuilding it from the log"
-                );
-                return Ok(IndexValidation {
-                    structurally_consistent: false,
-                    mappings_match: false,
-                });
-            }
-            if previous.is_none() && (entry_offset != start_offset || entry_position != 0) {
-                warn!(
-                    target: "partitions::segment_recovery",
-                    stream_id = identity.stream_id,
-                    topic_id = identity.topic_id,
-                    partition_id = identity.partition_id,
-                    start_offset,
-                    first_entry_offset = entry_offset,
-                    first_entry_position = entry_position,
-                    "sparse index does not start at the segment's own first batch; \
-                     discarding the index and rebuilding it from the log"
-                );
+            if breaks_index_shape(
+                identity,
+                start_offset,
+                entry_index,
+                previous,
+                entry_offset,
+                entry_position,
+            ) {
                 return Ok(IndexValidation {
                     structurally_consistent: false,
                     mappings_match: false,
@@ -463,4 +419,87 @@ pub(super) async fn index_is_consistent(
         structurally_consistent: true,
         mappings_match,
     })
+}
+
+/// The index and the log of the segment that [`index_is_consistent`]
+/// validates, opened in that order.
+async fn open_validation_files(
+    identity: PartitionIdentity<'_>,
+    index_path: &str,
+    messages_path: &str,
+) -> Result<(fs::File, fs::File), PartitionRecoveryError> {
+    let index_file = fs::File::open(index_path)
+        .await
+        .note_descriptor_exhaustion(|| format!("opening {index_path}"))
+        .map_err(|source| {
+            error!(
+                target: "partitions::segment_recovery",
+                stream_id = identity.stream_id,
+                topic_id = identity.topic_id,
+                partition_id = identity.partition_id,
+                path = %index_path,
+                error = %source,
+                "failed to open sparse index for validation during recovery"
+            );
+            PartitionRecoveryError::from(IggyError::CannotReadFile)
+        })?;
+    let messages_file = fs::File::open(messages_path)
+        .await
+        .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
+        .map_err(|source| {
+            error!(
+                target: "partitions::segment_recovery",
+                stream_id = identity.stream_id,
+                topic_id = identity.topic_id,
+                partition_id = identity.partition_id,
+                path = %messages_path,
+                error = %source,
+                "failed to open segment log for sparse index validation"
+            );
+            PartitionRecoveryError::from(IggyError::CannotReadFile)
+        })?;
+    Ok((index_file, messages_file))
+}
+
+/// Whether the entry breaks the shape every index producer writes: offsets
+/// and positions strictly ascend, and the first entry names the segment's own
+/// start at byte 0. Logs the break it finds.
+fn breaks_index_shape(
+    identity: PartitionIdentity<'_>,
+    start_offset: u64,
+    entry_index: u64,
+    previous: Option<(u64, u64)>,
+    entry_offset: u64,
+    entry_position: u64,
+) -> bool {
+    if let Some((previous_offset, previous_position)) = previous
+        && (entry_offset <= previous_offset || entry_position <= previous_position)
+    {
+        warn!(
+            target: "partitions::segment_recovery",
+            stream_id = identity.stream_id,
+            topic_id = identity.topic_id,
+            partition_id = identity.partition_id,
+            start_offset,
+            entry_index,
+            "sparse index entry regresses in offset or position; \
+             discarding the index and rebuilding it from the log"
+        );
+        return true;
+    }
+    if previous.is_none() && (entry_offset != start_offset || entry_position != 0) {
+        warn!(
+            target: "partitions::segment_recovery",
+            stream_id = identity.stream_id,
+            topic_id = identity.topic_id,
+            partition_id = identity.partition_id,
+            start_offset,
+            first_entry_offset = entry_offset,
+            first_entry_position = entry_position,
+            "sparse index does not start at the segment's own first batch; \
+             discarding the index and rebuilding it from the log"
+        );
+        return true;
+    }
+    false
 }

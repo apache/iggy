@@ -58,6 +58,7 @@ use message_bus::MessageBus;
 use server_common::SegmentStorage;
 
 use crate::iggy_partition::settle_cleaned_segment;
+#[cfg(any(test, feature = "simulator"))]
 use crate::index_files::IndexFiles;
 use crate::long_term::concatenated;
 use crate::poll_plan::PeerSegmentRun;
@@ -94,7 +95,7 @@ pub struct AppliedManifest {
 
 /// What applying a manifest changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[must_use = "the fetched indexes of the segments that left the log stay on disk until `remove_retired_indexes` runs"]
+#[must_use = "the fetched indexes of the segments that left the log stay on disk until the owner removes the `retired_indexes`"]
 pub struct PeerManifestApplied {
     /// Segments added at the end of the log.
     pub appended: usize,
@@ -118,14 +119,16 @@ impl PeerManifestApplied {
     /// segments fetched.
     /// Best effort: a file that stays is never read again, and the next
     /// start of the partition sweeps it.
+    #[cfg(any(test, feature = "simulator"))]
     pub async fn remove_retired_indexes(self, files: &dyn IndexFiles) {
         for path in &self.retired_indexes {
-            let _ = files.remove(path).await;
+            // A file that stays costs disk space only, see above.
+            let _: Option<()> = files.remove(path).await.ok();
         }
     }
 
     /// Name the `.index` of a segment that left the log, where its polls put
-    /// it in `index_dir`, for [`Self::remove_retired_indexes`].
+    /// it in `index_dir`, for [`Self::retired_indexes`].
     fn retire_index(
         &mut self,
         index_dir: Option<&str>,
@@ -146,41 +149,78 @@ impl PeerManifestApplied {
 /// nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerManifestRefusal {
+    /// The partition follows no other cluster's log.
     #[error("the partition follows no other cluster's log")]
     NotFollowing,
+    /// The manifest is of another incarnation than the one the partition
+    /// follows.
     #[error("the manifest describes {found:?}, and the partition follows {expected:?}")]
     OtherIncarnation {
+        /// The incarnation the partition follows.
         expected: ObjectPrefix,
+        /// The incarnation the manifest describes.
         found: ObjectPrefix,
     },
+    /// The manifest is older than the applied one.
     #[error(
         "the manifest is older than the applied one: floor {floor:?}, trim point {trim_point:?} and {segments} segments, after floor {applied_floor:?}, trim point {applied_trim_point:?} and {applied_segments} segments"
     )]
     GoesBack {
+        /// The last offset the manifest says the store holds.
         floor: Option<u64>,
+        /// The offset at or below which the manifest says all is gone.
         trim_point: Option<u64>,
+        /// Segments the manifest lists.
         segments: usize,
+        /// The last offset the applied manifest said the store holds.
         applied_floor: Option<u64>,
+        /// The offset at or below which the applied manifest said all is
+        /// gone.
         applied_trim_point: Option<u64>,
+        /// Segments the log holds from the applied manifests.
         applied_segments: usize,
     },
+    /// The manifest keys its segments otherwise than the segments the log
+    /// holds are keyed.
     #[error(
         "the manifest keys its segments by both offsets: {found}, and the segments of the log are keyed so: {expected}"
     )]
-    KeyScheme { expected: bool, found: bool },
+    KeyScheme {
+        /// Whether the log's segments are keyed by both offsets.
+        expected: bool,
+        /// Whether the manifest's segments are keyed by both offsets.
+        found: bool,
+    },
+    /// A listed segment does not start above the trim point or right after
+    /// the segment before it, or ends before it starts.
     #[error(
         "the manifest's segment at offset {start_offset} is out of order: it does not start above the trim point or right after the segment before it"
     )]
-    Gap { start_offset: u64 },
+    Gap {
+        /// First offset of the listed segment.
+        start_offset: u64,
+    },
+    /// A listed segment holds no bytes.
     #[error("the manifest's segment at offset {start_offset} holds no bytes")]
-    EmptySegment { start_offset: u64 },
+    EmptySegment {
+        /// First offset of the listed segment.
+        start_offset: u64,
+    },
+    /// The floor is not where the listed segments end, or the trim point
+    /// when the manifest lists none.
     #[error("the manifest's floor {floor:?} is not where its segments end")]
-    Floor { floor: Option<u64> },
+    Floor {
+        /// The last offset the manifest says the store holds.
+        floor: Option<u64>,
+    },
+    /// The manifest disagrees with the segments the log holds.
     #[error(
         "the manifest contradicts the manifests before it at the log's segment at offset {start_offset}: {contradiction}"
     )]
     Diverged {
+        /// First offset of the log's segment where they disagree.
         start_offset: u64,
+        /// How they disagree.
         contradiction: PeerManifestContradiction,
     },
 }
@@ -189,12 +229,20 @@ pub enum PeerManifestRefusal {
 /// segments of the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerManifestContradiction {
+    /// The first listed segment does not start where the first segment
+    /// that the trim leaves starts.
     #[error("the listed segments do not start where it starts")]
     StartsOffBoundary,
+    /// A listed segment ends inside a segment of the log, or the listed
+    /// segments end before the log's.
     #[error("a listed segment ends inside a segment of the log")]
     EndsOffBoundary,
+    /// A listed segment does not hold what the segments of the log that it
+    /// covers held.
     #[error("the listed segment over it is not what the segments it covers add up to")]
     DoesNotAddUp,
+    /// A listed segment merges segments that are keyed by their first
+    /// offset alone, so it would take the key of the first of them.
     #[error("a segment keyed by its first offset alone cannot take the place of others")]
     MergesUnderOneKey,
 }
@@ -202,12 +250,17 @@ pub enum PeerManifestContradiction {
 /// Why a partition cannot follow another cluster's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerLogError {
+    /// The partition follows another cluster's log already.
     #[error("the partition follows another cluster's log already")]
     Following,
+    /// The partition holds messages of its own.
     #[error("the partition holds messages of its own")]
     HoldsMessages,
+    /// The partition keeps a chain or is turning tiering on.
     #[error("the partition keeps a chain or is turning tiering on")]
     Tiered,
+    /// The partition places its batches: its prepares carry where the
+    /// messages sit in the object store, not the messages.
     #[error("the partition places its batches")]
     PlacesBatches,
 }
@@ -598,7 +651,7 @@ where
         while self.log.retire_back().is_some() {
             retired += 1;
         }
-        let _ = self.stats.decrement_segments_count(retired);
+        let _: u32 = self.stats.decrement_segments_count(retired);
         self.plant_peer_tail(0);
         self.stats.increment_segments_count(1);
         self.clear_remote_segments();
@@ -673,8 +726,8 @@ where
     /// segments it replaces held.
     ///
     /// The polls of the segments that left the log may have fetched their
-    /// `.index`, so remove those files with
-    /// [`PeerManifestApplied::remove_retired_indexes`] after every manifest.
+    /// `.index`, so remove the files that
+    /// [`PeerManifestApplied::retired_indexes`] names after every manifest.
     ///
     /// # Errors
     /// See [`PeerManifestRefusal`]. A manifest changes nothing when it is
@@ -701,9 +754,9 @@ where
                 return Err(refusal);
             }
         };
-        let mut applied = PeerManifestApplied::default();
+        let mut outcome = PeerManifestApplied::default();
         for _ in 0..change.trimmed {
-            peer.segments.pop_front();
+            let _: Option<ManifestSegment> = peer.segments.pop_front();
             let Some((segment, _)) = self.log.retire_front() else {
                 break;
             };
@@ -712,12 +765,12 @@ where
                 &segment,
                 peer.keyed_by_both_offsets,
                 index_dir.as_deref(),
-                &mut applied,
+                &mut outcome,
             );
         }
         // Newest first, so the places of the older ones stay as counted.
         for cover in change.covers.iter().rev() {
-            self.cover_peer_segments(&mut peer, cover, index_dir.as_deref(), &mut applied);
+            self.cover_peer_segments(&mut peer, cover, index_dir.as_deref(), &mut outcome);
         }
         if peer.segments.is_empty() {
             peer.keyed_by_both_offsets = manifest.segments_keyed_by_both_offsets;
@@ -750,7 +803,7 @@ where
                 self.stats.increment_segments_count(1);
                 self.committed_bytes = self.committed_bytes.saturating_add(listed.size);
                 peer.segments.push_back(*listed);
-                applied.appended += 1;
+                outcome.appended += 1;
             }
             self.plant_peer_tail(next_offset);
         }
@@ -773,7 +826,7 @@ where
         }
         self.publish_current_offset();
         self.publish_poll_visibility();
-        Ok(applied)
+        Ok(outcome)
     }
 
     /// Forget a segment a trim dropped from the front of the log, whose polls
@@ -820,7 +873,7 @@ where
                     .all(|segment| segment.location == SegmentLocation::Remote),
             "a listed segment replaces remote segments of the peer log"
         );
-        peer.segments.drain(slots);
+        let _: std::collections::vec_deque::Drain<'_, ManifestSegment> = peer.segments.drain(slots);
         peer.segments.insert(cover.at, cover.listed);
         // The listed segment starts where the first of them did, so a fetch
         // of that one's index must not pass for a fetch of its own.
@@ -832,7 +885,7 @@ where
         for segment in &replaced {
             applied.retire_index(index_dir, segment, peer.keyed_by_both_offsets);
         }
-        let _ = self
+        let _: u32 = self
             .stats
             .decrement_segments_count(u32::try_from(replaced.len() - 1).unwrap_or(u32::MAX));
         applied.replaced += replaced.len();

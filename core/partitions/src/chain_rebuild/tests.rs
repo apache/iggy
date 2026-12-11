@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -1112,7 +1119,9 @@ async fn given_a_store_when_reading_its_view_should_list_head_and_read_the_manif
             crc32c: zeros_crc32c(segment.size),
             ..segment
         }),
-        other => other,
+        other @ (ChainRecord::Sealed(_) | ChainRecord::TrimPoint(_) | ChainRecord::Advanced(_)) => {
+            other
+        }
     };
     assert_eq!(
         local.rebuild(&view).unwrap().records,

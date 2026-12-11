@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use quinn::{Connection, ConnectionError, Endpoint, ServerConfig};
 use rustls::RootCertStore;

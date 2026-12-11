@@ -149,7 +149,7 @@ impl Streams {
                         let unreported_long = report.is_none() && {
                             let key = (namespace.inner(), partition.created_revision);
                             let since = pass.unreported.previous.remove(&key).unwrap_or(now);
-                            pass.unreported.since.insert(key, since);
+                            let _: Option<Instant> = pass.unreported.since.insert(key, since);
                             stale_before.is_some_and(|before| since < before)
                         };
                         let view = report.map_or(partition.created_view, |status| status.view);

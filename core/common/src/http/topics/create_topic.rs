@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 /// - `name` - unique topic name, max length is 255 characters.
 /// - `options` - topic options keyed by option name, including
 ///   `compression_algorithm`, `message_expiry` and `max_topic_size`.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct CreateTopic {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]
@@ -47,7 +47,7 @@ pub struct CreateTopic {
 
 impl Default for CreateTopic {
     fn default() -> Self {
-        CreateTopic {
+        Self {
             stream_id: Identifier::default(),
             partitions_count: 1,
             name: "topic".to_string(),

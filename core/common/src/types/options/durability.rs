@@ -53,6 +53,7 @@ impl Durability {
     /// explicit consumer offset stores and deletes.
     pub const KEYS: [OptionKey; 2] = [OptionKey::Durability, OptionKey::ConsumerOffsetDurability];
 
+    /// Whether completion waits for stable-storage copies.
     #[must_use]
     pub const fn is_persisted(self) -> bool {
         matches!(self, Self::Persisted)

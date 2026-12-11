@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes the deferred polling golden vectors to
+//! `fixtures/deferred_polling.json` and to the copy of each SDK. The
+//! `deferred_polling_fixtures` test fails until it reruns after a change of the
+//! wire format.
+
 #[path = "deferred_polling_fixtures/schema.rs"]
 mod schema;
 

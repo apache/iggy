@@ -58,7 +58,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::requests::users::{CreateUserRequest, UpdatePermissionsRequest};
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode, WireIdentifier, WireName};
-use iggy_common::{IggyError, IggyTimestamp, variadic};
+use iggy_common::{IggyError, IggyTimestamp, ResourceOptions, variadic};
 use server_common::Message;
 use std::sync::Arc;
 
@@ -273,7 +273,6 @@ const ROOT_USER_ID: u32 = 0;
 /// Object ids are resolved against committed stream state first; a resolution
 /// miss passes through so `apply` produces its own `NotFound`, preserving the
 /// legacy notfound-before-permission ordering.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn authorize(
     prepare: &Message<PrepareHeader>,
     users: &Users,
@@ -292,150 +291,40 @@ pub(crate) fn authorize(
         Operation::CreateStream => check(users, |perm| perm.create_stream(user_id)),
         // The generic patch reaches apply only in its resolved form, which
         // keeps the permission of the scope it patches.
-        Operation::UpdateStreamResolved => {
-            let Ok(request) = UpdateStreamResolvedRequest::decode_from(body) else {
-                return None;
-            };
-            stream_scoped(users, streams, &request.stream_id, |perm, sid| {
-                perm.update_stream(user_id, sid)
-            })
-        }
-        Operation::DeleteStream => {
-            let Ok(request) = DeleteStreamRequest::decode_from(body) else {
-                return None;
-            };
-            stream_scoped(users, streams, &request.stream_id, |perm, sid| {
-                perm.delete_stream(user_id, sid)
-            })
-        }
+        Operation::UpdateStreamResolved => authorize_update_stream(users, streams, user_id, body),
+        Operation::DeleteStream => authorize_delete_stream(users, streams, user_id, body),
 
         // Topics. The wire `CreateTopic` is projected to
         // `CreateTopicWithAssignments` before it reaches apply, so only the
         // enriched form is gated. `create_topic` is stream-scoped.
         Operation::CreateTopicWithAssignments => {
-            let Ok(request) = CreateTopicWithAssignmentsRequest::decode_from(body) else {
-                return None;
-            };
-            stream_scoped(users, streams, &request.request.stream_id, |perm, sid| {
-                perm.create_topic(user_id, sid)
-            })
+            authorize_create_topic(users, streams, user_id, body)
         }
-        Operation::UpdateTopicResolved => {
-            let Ok(request) = UpdateTopicResolvedRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.update_topic(user_id, sid, tid),
-            )
-        }
-        Operation::DeleteTopic => {
-            let Ok(request) = DeleteTopicRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_topic(user_id, sid, tid),
-            )
-        }
+        Operation::UpdateTopicResolved => authorize_update_topic(users, streams, user_id, body),
+        Operation::DeleteTopic => authorize_delete_topic(users, streams, user_id, body),
 
         // Partitions. Wire `CreatePartitions` is projected to the enriched
         // form; `DeleteSegments` is resolved server-side to `TruncatePartition`
         // carrying the original client's id.
         Operation::CreatePartitionsWithAssignments => {
-            let Ok(request) = CreatePartitionsWithAssignmentsRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.request.stream_id,
-                &request.request.topic_id,
-                |perm, sid, tid| perm.create_partitions(user_id, sid, tid),
-            )
+            authorize_create_partitions(users, streams, user_id, body)
         }
-        Operation::DeletePartitions => {
-            let Ok(request) = DeletePartitionsRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_partitions(user_id, sid, tid),
-            )
-        }
-        Operation::TruncatePartition => {
-            let Ok(request) = TruncatePartitionRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_segments(user_id, sid, tid),
-            )
-        }
+        Operation::DeletePartitions => authorize_delete_partitions(users, streams, user_id, body),
+        Operation::TruncatePartition => authorize_truncate_partition(users, streams, user_id, body),
 
         // Consumer groups. Join/Leave carry the enriched request types that add
         // the VSR client id; Create/Delete use the wire types.
         Operation::CreateConsumerGroup => {
-            let Ok(request) = CreateConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            group_scoped(
-                users,
-                streams,
-                user_id,
-                (&request.stream_id, &request.topic_id),
-                &WireIdentifier::String(request.name),
-                |perm, sid, tid| perm.create_consumer_group(user_id, sid, tid),
-            )
+            authorize_create_consumer_group(users, streams, user_id, body)
         }
         Operation::DeleteConsumerGroup => {
-            let Ok(request) = DeleteConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            group_scoped(
-                users,
-                streams,
-                user_id,
-                (&request.stream_id, &request.topic_id),
-                &request.group_id,
-                |perm, sid, tid| perm.delete_consumer_group(user_id, sid, tid),
-            )
+            authorize_delete_consumer_group(users, streams, user_id, body)
         }
         Operation::JoinConsumerGroup => {
-            let Ok(request) = JoinConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.join_consumer_group(user_id, sid, tid),
-            )
+            authorize_join_consumer_group(users, streams, user_id, body)
         }
         Operation::LeaveConsumerGroup => {
-            let Ok(request) = LeaveConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.leave_consumer_group(user_id, sid, tid),
-            )
+            authorize_leave_consumer_group(users, streams, user_id, body)
         }
 
         // Users. Unscoped `manage_users`, except `ChangePassword` which the
@@ -446,18 +335,7 @@ pub(crate) fn authorize(
         Operation::UpdatePermissions => check(users, |perm| perm.update_permissions(user_id)),
         Operation::RetireGeoOrigin => check(users, |perm| perm.retire_geo_origin(user_id)),
         Operation::ManageClusterResolved => check(users, |perm| perm.manage_cluster(user_id)),
-        Operation::ChangePassword => {
-            let Ok(request) = ChangePasswordRequest::decode_from(body) else {
-                return None;
-            };
-            match users.read(|inner| inner.resolve_user_id(&request.user_id)) {
-                // Self-service password change: allowed without `manage_users`.
-                Some(target_id) if target_id == user_id as usize => None,
-                Some(_) => check(users, |perm| perm.change_password(user_id)),
-                // Unknown target passes through to apply's `UserNotFound`.
-                None => None,
-            }
-        }
+        Operation::ChangePassword => authorize_change_password(users, user_id, body),
 
         // Not gated (listed exhaustively so a new op cannot silently skip the
         // gate): VSR-reserved ops (never reach apply as client ops),
@@ -494,6 +372,225 @@ pub(crate) fn authorize(
     }
 }
 
+fn authorize_update_stream(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = UpdateStreamResolvedRequest::decode_from(body) else {
+        return None;
+    };
+    stream_scoped(users, streams, &request.stream_id, |perm, sid| {
+        perm.update_stream(user_id, sid)
+    })
+}
+
+fn authorize_delete_stream(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeleteStreamRequest::decode_from(body) else {
+        return None;
+    };
+    stream_scoped(users, streams, &request.stream_id, |perm, sid| {
+        perm.delete_stream(user_id, sid)
+    })
+}
+
+fn authorize_create_topic(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = CreateTopicWithAssignmentsRequest::decode_from(body) else {
+        return None;
+    };
+    stream_scoped(users, streams, &request.request.stream_id, |perm, sid| {
+        perm.create_topic(user_id, sid)
+    })
+}
+
+fn authorize_update_topic(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = UpdateTopicResolvedRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.update_topic(user_id, sid, tid),
+    )
+}
+
+fn authorize_delete_topic(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeleteTopicRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.delete_topic(user_id, sid, tid),
+    )
+}
+
+fn authorize_create_partitions(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = CreatePartitionsWithAssignmentsRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.request.stream_id,
+        &request.request.topic_id,
+        |perm, sid, tid| perm.create_partitions(user_id, sid, tid),
+    )
+}
+
+fn authorize_delete_partitions(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeletePartitionsRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.delete_partitions(user_id, sid, tid),
+    )
+}
+
+fn authorize_truncate_partition(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = TruncatePartitionRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.delete_segments(user_id, sid, tid),
+    )
+}
+
+fn authorize_create_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = CreateConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    group_scoped(
+        users,
+        streams,
+        user_id,
+        (&request.stream_id, &request.topic_id),
+        &WireIdentifier::String(request.name),
+        |perm, sid, tid| perm.create_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_delete_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeleteConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    group_scoped(
+        users,
+        streams,
+        user_id,
+        (&request.stream_id, &request.topic_id),
+        &request.group_id,
+        |perm, sid, tid| perm.delete_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_join_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = JoinConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.join_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_leave_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = LeaveConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.leave_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_change_password(users: &Users, user_id: u32, body: &[u8]) -> Option<ApplyReply> {
+    let Ok(request) = ChangePasswordRequest::decode_from(body) else {
+        return None;
+    };
+    match users.read(|inner| inner.resolve_user_id(&request.user_id)) {
+        // Self-service password change: allowed without `manage_users`.
+        Some(target_id) if target_id == user_id as usize => None,
+        Some(_) => check(users, |perm| perm.change_password(user_id)),
+        // Unknown target passes through to apply's `UserNotFound`.
+        None => None,
+    }
+}
+
 /// Refuses a `CreateUser` or `UpdatePermissions` that grants on a stream or
 /// topic that does not exist.
 ///
@@ -503,6 +600,11 @@ pub(crate) fn authorize(
 /// the streams, and at apply time, so it sees a delete committed just before.
 /// An op that apply refuses for another reason passes through, so the client
 /// gets that code, as with `admits_partitions_create`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the two `Operation`s named here carry grants, and every other operation of \
+              the protocol passes"
+)]
 fn apply_scoped_grants(
     prepare: &Message<PrepareHeader>,
     users: &Users,
@@ -514,7 +616,7 @@ fn apply_scoped_grants(
     let (command, user_id, stream_not_found, topic_not_found) = match header.operation {
         Operation::CreateUser => {
             let request = CreateUserRequest::decode_from(prepare.body()).ok()?;
-            users
+            let _: ResourceOptions = users
                 .read(|inner| inner.validate_create_user(&request))
                 .ok()?;
             let id = WireIdentifier::String(request.username.clone());
@@ -527,7 +629,7 @@ fn apply_scoped_grants(
         }
         Operation::UpdatePermissions => {
             let request = UpdatePermissionsRequest::decode_from(prepare.body()).ok()?;
-            users
+            let _: usize = users
                 .read(|inner| inner.permissions_target(&request.user_id))
                 .ok()?;
             let id = request.user_id.clone();
@@ -543,7 +645,14 @@ fn apply_scoped_grants(
     let permissions = match &command {
         UsersCommand::CreateUser(request, ..) => request.permissions.as_ref()?,
         UsersCommand::UpdatePermissions(request, ..) => request.permissions.as_ref()?,
-        _ => unreachable!(),
+        UsersCommand::UpdateUserResolved(..)
+        | UsersCommand::DeleteUser(..)
+        | UsersCommand::ChangePassword(..)
+        | UsersCommand::CreatePersonalAccessToken(..)
+        | UsersCommand::DeletePersonalAccessToken(..)
+        | UsersCommand::RemoveGrants(..)
+        | UsersCommand::IndexReadGrants(..)
+        | UsersCommand::RestoreSnapshot(..) => unreachable!(),
     };
     if permissions.streams.is_empty() {
         return None;
@@ -739,7 +848,12 @@ impl GatedApply for MuxStateMachine<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use crate::stm::cluster::tests::{EXPIRES_US, admission_request};

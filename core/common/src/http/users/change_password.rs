@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::defaults::*;
+use super::defaults::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH};
 use crate::Identifier;
 use crate::Validatable;
 use crate::error::IggyError;
@@ -42,7 +42,7 @@ pub struct ChangePassword {
 
 impl Default for ChangePassword {
     fn default() -> Self {
-        ChangePassword {
+        Self {
             user_id: Identifier::default(),
             current_password: SecretString::from("secret"),
             new_password: SecretString::from("topsecret"),
