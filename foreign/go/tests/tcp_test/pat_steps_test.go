@@ -34,6 +34,12 @@ func successfullyCreateAccessToken(name string, client iggcon.Client) string {
 	return result.Token
 }
 
+// deleteAccessTokenAfterTests deletes a token of the root user, so repeated
+// runs do not fill the token limit of the server.
+func deleteAccessTokenAfterTests(name string, client iggcon.Client) {
+	_ = client.DeletePersonalAccessToken(context.Background(), name)
+}
+
 // ASSERTIONS
 
 func itShouldSuccessfullyCreateAccessToken(name string, client iggcon.Client) {
@@ -62,6 +68,7 @@ func itShouldSuccessfullyDeleteAccessToken(name string, client iggcon.Client) {
 
 func itShouldBePossibleToLogInWithAccessToken(token string) {
 	ms := createClient()
+	defer closeClient(ms)
 	userId, err := ms.LoginWithPersonalAccessToken(context.Background(), token)
 
 	itShouldNotReturnError(err)

@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("DELETE USER:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to delete user with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			userId := successfullyCreateUser(createRandomString(16), client)
 			userIdentifier, _ := iggcon.NewIdentifier(userId)
 			err := client.DeleteUser(context.Background(), userIdentifier)
@@ -40,6 +41,7 @@ var _ = ginkgo.Describe("DELETE USER:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete user", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeleteUser(context.Background(), randomU32Identifier())
 			itShouldReturnUnauthenticatedError(err)
 		})

@@ -81,8 +81,7 @@ for gate in "${GATES[@]}"; do
     python) paths=(foreign/python) ;;
     php) paths=(foreign/php) ;;
     node) paths=(foreign/node) ;;
-    # The go job also runs the bdd/go suite with foreign/go in -coverpkg.
-    go) paths=(foreign/go bdd/go) ;;
+    go) paths=(foreign/go) ;;
     cpp) paths=(foreign/cpp) ;;
     *)
       echo "coverage-gate: no pathspecs defined for gate '$gate'" >&2

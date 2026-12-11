@@ -44,7 +44,7 @@ func createAuthorizedConnection() iggcon.Client {
 func createClient() iggcon.Client {
 	cli, err := client.NewIggyClient(
 		client.WithTcp(
-			tcp.WithServerAddress(serverAddress()),
+			tcp.WithServerAddress(required(addressVariable)),
 		),
 	)
 	if err != nil {
@@ -55,6 +55,13 @@ func createClient() iggcon.Client {
 	}
 
 	return cli
+}
+
+// closeClient closes the client of a scenario. A scenario sends every request
+// while ginkgo builds the spec tree, and its It nodes only check the answers,
+// so a close deferred in the container runs after the last request.
+func closeClient(cli iggcon.Client) {
+	_ = cli.Close()
 }
 
 // maxRoutableId is the highest stream or topic id the server's routing
@@ -92,13 +99,7 @@ func nonExistingStreamIdentifier(cli iggcon.Client) iggcon.Identifier {
 }
 
 func createRandomString(length int) string {
-	// Define the character set from which to create the random string
 	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-	// Initialize the random number generator with a seed based on the current time
-	rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	// Create the random string
 	result := make([]byte, length)
 	for i := range result {
 		result[i] = charset[rand.Intn(len(charset))]
@@ -107,16 +108,5 @@ func createRandomString(length int) string {
 }
 
 func createRandomStringWithPrefix(prefix string, length int) string {
-	// Define the character set from which to create the random string
-	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-	// Initialize the random number generator with a seed based on the current time
-	rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	// Create the random string
-	result := make([]byte, length-len(prefix))
-	for i := range result {
-		result[i] = charset[rand.Intn(len(charset))]
-	}
-	return strings.ToLower(prefix) + string(result)
+	return strings.ToLower(prefix) + createRandomString(length-len(prefix))
 }

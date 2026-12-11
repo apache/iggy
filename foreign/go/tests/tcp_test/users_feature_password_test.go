@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("CHANGE PASSWORD:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to change password of existing user", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
 			username := createRandomStringWithPrefix("ch_p_", 16)
 			password := "oldPassword"
@@ -64,6 +65,7 @@ var _ = ginkgo.Describe("CHANGE PASSWORD:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to change password", func() {
 			client := createClient()
+			defer closeClient(client)
 
 			err := client.UpdatePermissions(
 				context.Background(),

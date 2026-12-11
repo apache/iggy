@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("CREATE CONSUMER GROUP:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to create consumer group unique name and id", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -49,6 +50,7 @@ var _ = ginkgo.Describe("CREATE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to create consumer group for a non existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			_, err := client.CreateConsumerGroup(
 				context.Background(),
 				nonExistingStreamIdentifier(client),
@@ -61,6 +63,7 @@ var _ = ginkgo.Describe("CREATE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to create consumer group for a non existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -76,6 +79,7 @@ var _ = ginkgo.Describe("CREATE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to create consumer group with duplicate group name", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -94,6 +98,7 @@ var _ = ginkgo.Describe("CREATE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to create group with name that's over 255 characters", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -114,6 +119,7 @@ var _ = ginkgo.Describe("CREATE CONSUMER GROUP:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to create consumer group", func() {
 			client := createClient()
+			defer closeClient(client)
 			_, err := client.CreateConsumerGroup(
 				context.Background(),
 				randomU32Identifier(),

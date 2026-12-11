@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("GET USER:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to get existing user", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(16)
 			userId := successfullyCreateUser(name, client)
 			userIdentifier, _ := iggcon.NewIdentifier(userId)

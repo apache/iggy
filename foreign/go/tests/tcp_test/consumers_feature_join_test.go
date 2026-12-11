@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("JOIN CONSUMER GROUP:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to join existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -50,6 +51,7 @@ var _ = ginkgo.Describe("JOIN CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to join non-existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -67,6 +69,7 @@ var _ = ginkgo.Describe("JOIN CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to join consumer non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -82,6 +85,7 @@ var _ = ginkgo.Describe("JOIN CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to join consumer for non-existing topic and stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			err := client.JoinConsumerGroup(
 				context.Background(),
 				nonExistingStreamIdentifier(client),
@@ -96,6 +100,7 @@ var _ = ginkgo.Describe("JOIN CONSUMER GROUP:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to join to the consumer group", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.JoinConsumerGroup(
 				context.Background(),
 				randomU32Identifier(),

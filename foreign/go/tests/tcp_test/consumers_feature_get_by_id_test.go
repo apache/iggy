@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("GET CONSUMER GROUP BY ID:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to get existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -45,6 +46,7 @@ var _ = ginkgo.Describe("GET CONSUMER GROUP BY ID:", func() {
 
 		ginkgo.Context("and tries to get consumer from non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
 			_, err := client.GetConsumerGroup(
 				context.Background(),
@@ -60,6 +62,7 @@ var _ = ginkgo.Describe("GET CONSUMER GROUP BY ID:", func() {
 
 		ginkgo.Context("and tries to get consumer from non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -76,6 +79,7 @@ var _ = ginkgo.Describe("GET CONSUMER GROUP BY ID:", func() {
 
 		ginkgo.Context("and tries to get from non-existing consumer", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)

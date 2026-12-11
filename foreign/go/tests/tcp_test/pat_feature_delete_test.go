@@ -27,19 +27,21 @@ var _ = ginkgo.Describe("DELETE PAT:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to delete PAT with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(16)
-			token := successfullyCreateAccessToken(name, client)
+			successfullyCreateAccessToken(name, client)
 
 			err := client.DeletePersonalAccessToken(context.Background(), name)
 
 			itShouldNotReturnError(err)
-			itShouldSuccessfullyDeleteAccessToken(token, client)
+			itShouldSuccessfullyDeleteAccessToken(name, client)
 		})
 	})
 
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete PAT", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeletePersonalAccessToken(context.Background(), createRandomString(16))
 			itShouldReturnUnauthenticatedError(err)
 		})

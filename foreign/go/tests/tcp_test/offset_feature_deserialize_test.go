@@ -32,6 +32,7 @@ var _ = ginkgo.Describe("GET CONSUMER OFFSET:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to get offset for existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -66,6 +67,7 @@ var _ = ginkgo.Describe("GET CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and gets valid offset after sending messages and storing offset", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix+"Success", client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -114,6 +116,7 @@ var _ = ginkgo.Describe("GET CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and tries to store and retrieve consumer offset", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix+"Store", client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -150,6 +153,7 @@ var _ = ginkgo.Describe("GET CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and tries to get offset from non-existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -173,6 +177,7 @@ var _ = ginkgo.Describe("GET CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and tries to get offset from non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			consumer := iggcon.NewGroupConsumer(randomU32Identifier())
 			partitionId := uint32(1)
 
@@ -194,6 +199,7 @@ var _ = ginkgo.Describe("GET CONSUMER OFFSET:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to get consumer offset", func() {
 			client := createClient()
+			defer closeClient(client)
 			consumer := iggcon.NewGroupConsumer(randomU32Identifier())
 			partitionId := uint32(1)
 

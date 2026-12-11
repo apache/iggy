@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("GET TOPIC BY ID:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to get existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, name := successfullyCreateTopic(streamId, client)
@@ -43,6 +44,7 @@ var _ = ginkgo.Describe("GET TOPIC BY ID:", func() {
 
 		ginkgo.Context("and tries to get topic from non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
 			_, err := client.GetTopic(context.Background(), randomU32Identifier(), randomU32Identifier())
 
@@ -51,6 +53,7 @@ var _ = ginkgo.Describe("GET TOPIC BY ID:", func() {
 
 		ginkgo.Context("and tries to get non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)

@@ -27,6 +27,7 @@ var _ = ginkgo.Describe("LOGOUT FEATURE:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to log out", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			err := client.LogoutUser(context.Background())
 
 			itShouldNotReturnError(err)
@@ -36,6 +37,7 @@ var _ = ginkgo.Describe("LOGOUT FEATURE:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to log out", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.LogoutUser(context.Background())
 
 			itShouldReturnUnauthenticatedError(err)

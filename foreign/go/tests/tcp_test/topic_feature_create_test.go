@@ -31,6 +31,7 @@ var _ = ginkgo.Describe("CREATE TOPIC:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to create topic unique name and id", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			name := createRandomString(32)
 			defer deleteStreamAfterTests(streamId, client)
@@ -49,6 +50,7 @@ var _ = ginkgo.Describe("CREATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to create topic for a non existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(32)
 			streamIdentifier := nonExistingStreamIdentifier(client)
 			partitions := uint32(2)
@@ -65,6 +67,7 @@ var _ = ginkgo.Describe("CREATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to create topic with duplicate topic name", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			_, name := successfullyCreateTopic(streamId, client)
@@ -82,8 +85,9 @@ var _ = ginkgo.Describe("CREATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to create topic with name that's over 255 characters", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
-			defer deleteStreamAfterTests(streamId, createAuthorizedConnection())
+			defer deleteStreamAfterTests(streamId, client)
 
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			partitions := uint32(2)
@@ -101,6 +105,7 @@ var _ = ginkgo.Describe("CREATE TOPIC:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to create topic", func() {
 			client := createClient()
+			defer closeClient(client)
 			streamIdentifier, _ := iggcon.NewIdentifier[uint32](10)
 			partitions := uint32(2)
 			maxTopicSize := uint64(math.MaxUint64)

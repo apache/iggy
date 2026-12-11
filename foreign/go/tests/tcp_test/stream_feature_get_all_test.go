@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("GET ALL STREAMS:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to get all streams", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, name := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streams, err := client.GetStreams(context.Background())
@@ -40,6 +41,7 @@ var _ = ginkgo.Describe("GET ALL STREAMS:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to get all streams", func() {
 			client := createClient()
+			defer closeClient(client)
 			_, err := client.GetStreams(context.Background())
 
 			itShouldReturnUnauthenticatedError(err)

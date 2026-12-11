@@ -29,6 +29,7 @@ var _ = ginkgo.Describe("GET ALL CONSUMER GROUPS:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to get all consumer groups", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -45,6 +46,7 @@ var _ = ginkgo.Describe("GET ALL CONSUMER GROUPS:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to get all consumer groups", func() {
 			client := createClient()
+			defer closeClient(client)
 			_, err := client.GetConsumerGroups(context.Background(), randomU32Identifier(), randomU32Identifier())
 
 			itShouldReturnUnauthenticatedError(err)

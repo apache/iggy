@@ -27,7 +27,9 @@ var _ = ginkgo.Describe("CREATE PAT:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to create PAT with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(16)
+			defer deleteAccessTokenAfterTests(name, client)
 			response, err := client.CreatePersonalAccessToken(context.Background(), name, 0)
 
 			itShouldNotReturnError(err)
@@ -39,6 +41,7 @@ var _ = ginkgo.Describe("CREATE PAT:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to create PAT", func() {
 			client := createClient()
+			defer closeClient(client)
 			_, err := client.CreatePersonalAccessToken(context.Background(), createRandomString(16), 0)
 			itShouldReturnUnauthenticatedError(err)
 		})

@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("UPDATE USER:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to update user existing user", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			userId := successfullyCreateUser(createRandomString(16), client)
 			identifier, _ := iggcon.NewIdentifier(userId)
 			defer deleteUserAfterTests(identifier, client)
@@ -47,6 +48,7 @@ var _ = ginkgo.Describe("UPDATE USER:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to update user", func() {
 			client := createClient()
+			defer closeClient(client)
 
 			username := createRandomString(16)
 			err := client.UpdateUser(

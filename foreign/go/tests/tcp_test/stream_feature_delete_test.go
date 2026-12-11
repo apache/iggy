@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("DELETE STREAM:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to delete existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			err := client.DeleteStream(context.Background(), streamIdentifier)
@@ -40,8 +41,12 @@ var _ = ginkgo.Describe("DELETE STREAM:", func() {
 
 		ginkgo.Context("and tries to delete non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
-			err := client.DeleteStream(context.Background(), nonExistingStreamIdentifier(client))
+			// A free numeric id can go to a stream of a suite that runs at the same time, and the
+			// delete would then remove that stream. No stream holds this unique name.
+			missing, _ := iggcon.NewIdentifier(createRandomStringWithPrefix("missing-stream-", 32))
+			err := client.DeleteStream(context.Background(), missing)
 
 			itShouldReturnSpecificError(err, ierror.ErrStreamIdNotFound)
 		})
@@ -50,6 +55,7 @@ var _ = ginkgo.Describe("DELETE STREAM:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete stream", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeleteStream(context.Background(), randomU32Identifier())
 
 			itShouldReturnUnauthenticatedError(err)

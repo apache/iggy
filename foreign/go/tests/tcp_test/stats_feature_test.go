@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("STAT FEATURE:", func() {
 	ginkgo.When("user is logged in", func() {
 		ginkgo.Context("and tries to log with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			stats, err := client.GetStats(context.Background())
 
 			itShouldNotReturnError(err)

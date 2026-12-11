@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("DELETE TOPIC:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to delete existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -43,6 +44,7 @@ var _ = ginkgo.Describe("DELETE TOPIC:", func() {
 
 		ginkgo.Context("and tries to delete non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -53,6 +55,7 @@ var _ = ginkgo.Describe("DELETE TOPIC:", func() {
 
 		ginkgo.Context("and tries to delete non-existing topic and stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
 			err := client.DeleteTopic(context.Background(), nonExistingStreamIdentifier(client), randomU32Identifier())
 
@@ -63,6 +66,7 @@ var _ = ginkgo.Describe("DELETE TOPIC:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete topic", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeleteTopic(context.Background(), randomU32Identifier(), randomU32Identifier())
 
 			itShouldReturnUnauthenticatedError(err)

@@ -42,11 +42,6 @@ func required(name string) string {
 	return value
 }
 
-// serverAddress returns the address of the server under test.
-func serverAddress() string {
-	return required(addressVariable)
-}
-
 // rootCredentials returns the root username and password.
 func rootCredentials() (string, string) {
 	return required("IGGY_ROOT_USERNAME"), required("IGGY_ROOT_PASSWORD")

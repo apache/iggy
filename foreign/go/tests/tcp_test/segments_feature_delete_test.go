@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("DELETE SEGMENTS:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to delete zero segments for existing topic partition", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -49,6 +50,7 @@ var _ = ginkgo.Describe("DELETE SEGMENTS:", func() {
 
 		ginkgo.Context("and tries to delete segments for a non existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			err := client.DeleteSegments(
 				context.Background(),
 				nonExistingStreamIdentifier(client),
@@ -62,6 +64,7 @@ var _ = ginkgo.Describe("DELETE SEGMENTS:", func() {
 
 		ginkgo.Context("and tries to delete segments for a non existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -80,6 +83,7 @@ var _ = ginkgo.Describe("DELETE SEGMENTS:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete segments", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeleteSegments(
 				context.Background(),
 				randomU32Identifier(),

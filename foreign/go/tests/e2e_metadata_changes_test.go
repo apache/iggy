@@ -46,10 +46,19 @@ func TestE2E_MetadataChangesFollow(t *testing.T) {
 		name := uniqueName("changes-follow")
 		created, err := connected.CreateStream(ctx, name, nil)
 		require.NoError(t, err)
-		streamId := scratchStream(t, connected, created.Id)
+		streamId, err := iggcon.NewIdentifier(created.Id)
+		require.NoError(t, err)
+		// After the delete below, another test can get the same id, so the cleanup then does nothing.
+		deleted := false
+		t.Cleanup(func() {
+			if !deleted {
+				_ = connected.DeleteStream(context.Background(), streamId)
+			}
+		})
 		renamed := uniqueName("changes-renamed")
 		require.NoError(t, connected.UpdateStream(ctx, streamId, iggcon.StreamUpdate{Name: &renamed}))
 		require.NoError(t, connected.DeleteStream(ctx, streamId))
+		deleted = true
 
 		records, _ := followStreamRecords(t, connected, cursor, created.Id, 3, iggcon.MetadataChangeGroupStreams)
 		assert.Equal(t, []iggcon.MetadataChangeKind{

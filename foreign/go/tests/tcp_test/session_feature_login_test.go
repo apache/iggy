@@ -31,6 +31,7 @@ var _ = ginkgo.Describe("LOGIN FEATURE:", func() {
 	ginkgo.When("user is already logged in", func() {
 		ginkgo.Context("and tries to log with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			user, err := client.LoginUser(context.Background(), rootUsername, rootPassword)
 
 			itShouldNotReturnError(err)
@@ -39,6 +40,7 @@ var _ = ginkgo.Describe("LOGIN FEATURE:", func() {
 
 		ginkgo.Context("and tries to log with invalid credentials", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			user, err := client.LoginUser(context.Background(), "incorrect", "random")
 
 			itShouldReturnError(err)
@@ -49,6 +51,7 @@ var _ = ginkgo.Describe("LOGIN FEATURE:", func() {
 	ginkgo.When("user is not logged in", func() {
 		ginkgo.Context("and tries to log with correct data", func() {
 			client := createClient()
+			defer closeClient(client)
 			user, err := client.LoginUser(context.Background(), rootUsername, rootPassword)
 
 			itShouldNotReturnError(err)
@@ -57,6 +60,7 @@ var _ = ginkgo.Describe("LOGIN FEATURE:", func() {
 
 		ginkgo.Context("and tries to log with invalid credentials", func() {
 			client := createClient()
+			defer closeClient(client)
 			user, err := client.LoginUser(context.Background(), "incorrect", "random")
 
 			itShouldReturnError(err)

@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("UPDATE STREAM:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to update existing stream with a valid name", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			newName := createRandomString(128)
@@ -41,6 +42,7 @@ var _ = ginkgo.Describe("UPDATE STREAM:", func() {
 
 		ginkgo.Context("and tries to update stream with duplicate stream name", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			stream1Id, stream1Name := successfullyCreateStream(prefix, client)
 			stream2Id, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(stream1Id, client)
@@ -54,6 +56,7 @@ var _ = ginkgo.Describe("UPDATE STREAM:", func() {
 
 		ginkgo.Context("and tries to update non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(128)
 			err := client.UpdateStream(context.Background(), nonExistingStreamIdentifier(client), iggcon.StreamUpdate{Name: &name})
 
@@ -62,8 +65,9 @@ var _ = ginkgo.Describe("UPDATE STREAM:", func() {
 
 		ginkgo.Context("and tries to update existing stream with a name that's over 255 characters", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
-			defer deleteStreamAfterTests(streamId, createAuthorizedConnection())
+			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			name := createRandomString(256)
 			err := client.UpdateStream(context.Background(), streamIdentifier, iggcon.StreamUpdate{Name: &name})
@@ -75,6 +79,7 @@ var _ = ginkgo.Describe("UPDATE STREAM:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to update stream", func() {
 			client := createClient()
+			defer closeClient(client)
 			name := createRandomString(128)
 			err := client.UpdateStream(context.Background(), randomU32Identifier(), iggcon.StreamUpdate{Name: &name})
 

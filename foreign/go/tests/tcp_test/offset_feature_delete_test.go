@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER OFFSET:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and deletes an existing consumer offset after storing it", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -88,6 +89,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and attempts to delete a non-existing consumer offset", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -112,6 +114,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and attempts to delete an offset from a non-existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -135,6 +138,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER OFFSET:", func() {
 
 		ginkgo.Context("and attempts to delete an offset from a non-existing named consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -150,6 +154,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER OFFSET:", func() {
 		})
 		ginkgo.Context("and attempts to delete an offset from a non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			consumer := iggcon.NewGroupConsumer(randomU32Identifier())
 			partitionId := uint32(1)
 
@@ -166,6 +171,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER OFFSET:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and attempts to delete a consumer offset", func() {
 			client := createClient()
+			defer closeClient(client)
 			consumer := iggcon.NewGroupConsumer(randomU32Identifier())
 			partitionId := uint32(1)
 

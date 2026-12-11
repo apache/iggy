@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("SEND MESSAGES:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to send messages to the topic with balanced partitioning", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream("1"+prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -49,6 +50,7 @@ var _ = ginkgo.Describe("SEND MESSAGES:", func() {
 
 		ginkgo.Context("and tries to send messages to the non existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream("2"+prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			messages := createDefaultMessages()
@@ -65,6 +67,7 @@ var _ = ginkgo.Describe("SEND MESSAGES:", func() {
 
 		ginkgo.Context("and tries to send messages to the non existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			messages := createDefaultMessages()
 			_, err := client.SendMessages(
 				context.Background(),
@@ -78,6 +81,7 @@ var _ = ginkgo.Describe("SEND MESSAGES:", func() {
 
 		ginkgo.Context("and tries to send messages to non existing partition", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream("3"+prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -88,7 +92,7 @@ var _ = ginkgo.Describe("SEND MESSAGES:", func() {
 				context.Background(),
 				streamIdentifier,
 				topicIdentifier,
-				iggcon.PartitionId(createRandomUInt32()),
+				iggcon.PartitionId(topicPartitionsCount),
 				messages,
 			)
 			itShouldReturnSpecificError(err, ierror.ErrPartitionNotFound)
@@ -96,8 +100,9 @@ var _ = ginkgo.Describe("SEND MESSAGES:", func() {
 
 		ginkgo.Context("and tries to send messages to valid topic but with 0 messages in payload", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
-			defer deleteStreamAfterTests(streamId, createAuthorizedConnection())
+			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			topicIdentifier, _ := iggcon.NewIdentifier(topicId)

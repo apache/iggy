@@ -29,6 +29,7 @@ var _ = ginkgo.Describe("GET ALL TOPICS:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to get all topics", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, name := successfullyCreateTopic(streamId, client)
@@ -43,6 +44,7 @@ var _ = ginkgo.Describe("GET ALL TOPICS:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to get all topics", func() {
 			client := createClient()
+			defer closeClient(client)
 			_, err := client.GetTopics(context.Background(), randomU32Identifier())
 
 			itShouldReturnUnauthenticatedError(err)

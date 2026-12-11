@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("GET ALL CLIENT FEATURE:", func() {
 	ginkgo.When("user is logged in", func() {
 		ginkgo.Context("and tries to log with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			clients, err := client.GetClients(context.Background())
 
 			itShouldNotReturnError(err)
@@ -44,6 +45,7 @@ var _ = ginkgo.Describe("GET ALL CLIENT FEATURE:", func() {
 	ginkgo.When("user is not logged in", func() {
 		ginkgo.Context("and tries get all clients", func() {
 			client := createClient()
+			defer closeClient(client)
 			clients, err := client.GetClients(context.Background())
 
 			itShouldReturnUnauthenticatedError(err)

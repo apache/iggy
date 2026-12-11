@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER GROUP:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to delete existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -51,6 +52,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to delete non-existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -69,6 +71,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to delete consumer non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 
@@ -85,6 +88,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to delete consumer for non-existing topic and stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			err := client.DeleteConsumerGroup(
 				context.Background(),
 				nonExistingStreamIdentifier(client),
@@ -99,6 +103,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER GROUP:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete consumer group", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeleteConsumerGroup(
 				context.Background(),
 				randomU32Identifier(),

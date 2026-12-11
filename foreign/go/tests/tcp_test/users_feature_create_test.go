@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("CREATE USER:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("tries to create user with correct data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
 			username := createRandomString(16)
 			_, err := client.CreateUser(
@@ -59,6 +60,7 @@ var _ = ginkgo.Describe("CREATE USER:", func() {
 
 		ginkgo.Context("tries to create user with correct data and custom permissions", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream("ss", client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
 
@@ -118,6 +120,7 @@ var _ = ginkgo.Describe("CREATE USER:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to create user", func() {
 			client := createClient()
+			defer closeClient(client)
 
 			_, err := client.CreateUser(
 				context.Background(),

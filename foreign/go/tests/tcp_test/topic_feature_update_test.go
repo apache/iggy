@@ -31,6 +31,7 @@ var _ = ginkgo.Describe("UPDATE TOPIC:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to update existing topic with a valid data", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -50,6 +51,7 @@ var _ = ginkgo.Describe("UPDATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to create topic with duplicate topic name", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			_, topic1Name := successfullyCreateTopic(streamId, client)
@@ -68,6 +70,7 @@ var _ = ginkgo.Describe("UPDATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to update non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(128)
 			maxTopicSize := uint64(math.MaxUint64)
 			err := client.UpdateTopic(
@@ -81,8 +84,9 @@ var _ = ginkgo.Describe("UPDATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to update non-existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
-			defer deleteStreamAfterTests(streamId, createAuthorizedConnection())
+			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			name := createRandomString(128)
 			maxTopicSize := uint64(math.MaxUint64)
@@ -97,8 +101,9 @@ var _ = ginkgo.Describe("UPDATE TOPIC:", func() {
 
 		ginkgo.Context("and tries to update existing topic with a name that's over 255 characters", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
-			defer deleteStreamAfterTests(streamId, createAuthorizedConnection())
+			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			topicIdentifier, _ := iggcon.NewIdentifier(topicId)
@@ -117,6 +122,7 @@ var _ = ginkgo.Describe("UPDATE TOPIC:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to update stream", func() {
 			client := createClient()
+			defer closeClient(client)
 			name := createRandomString(128)
 			err := client.UpdateStream(context.Background(), randomU32Identifier(), iggcon.StreamUpdate{Name: &name})
 

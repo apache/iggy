@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("LEAVE CONSUMER GROUP:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to leave consumer group, that he is a part of", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -52,6 +53,7 @@ var _ = ginkgo.Describe("LEAVE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to leave non-existing consumer group", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -69,6 +71,7 @@ var _ = ginkgo.Describe("LEAVE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to leave consumer non-existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -84,6 +87,7 @@ var _ = ginkgo.Describe("LEAVE CONSUMER GROUP:", func() {
 
 		ginkgo.Context("and tries to leave consumer for non-existing topic and stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 
 			err := client.LeaveConsumerGroup(
 				context.Background(),
@@ -99,6 +103,7 @@ var _ = ginkgo.Describe("LEAVE CONSUMER GROUP:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to leave to the consumer group", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.LeaveConsumerGroup(
 				context.Background(),
 				randomU32Identifier(),

@@ -30,6 +30,7 @@ var _ = ginkgo.Describe("DELETE PARTITION:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to delete partitions for existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			topicId, _ := successfullyCreateTopic(streamId, client)
@@ -49,6 +50,7 @@ var _ = ginkgo.Describe("DELETE PARTITION:", func() {
 
 		ginkgo.Context("and tries to delete partitions for a non existing stream", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			err := client.DeletePartitions(
 				context.Background(),
 				nonExistingStreamIdentifier(client),
@@ -61,6 +63,7 @@ var _ = ginkgo.Describe("DELETE PARTITION:", func() {
 
 		ginkgo.Context("and tries to delete partitions for a non existing topic", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			streamId, _ := successfullyCreateStream(prefix, client)
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
@@ -78,6 +81,7 @@ var _ = ginkgo.Describe("DELETE PARTITION:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to delete partitions", func() {
 			client := createClient()
+			defer closeClient(client)
 			err := client.DeletePartitions(
 				context.Background(),
 				randomU32Identifier(),

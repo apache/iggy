@@ -28,6 +28,7 @@ var _ = ginkgo.Describe("CREATE STREAM:", func() {
 	ginkgo.When("User is logged in", func() {
 		ginkgo.Context("and tries to create stream with unique name and id", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(32)
 
 			stream, err := client.CreateStream(context.Background(), name, nil)
@@ -39,6 +40,7 @@ var _ = ginkgo.Describe("CREATE STREAM:", func() {
 
 		ginkgo.Context("and tries to create stream with duplicate stream name", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(32)
 
 			stream, err := client.CreateStream(context.Background(), name, nil)
@@ -54,6 +56,7 @@ var _ = ginkgo.Describe("CREATE STREAM:", func() {
 
 		ginkgo.Context("and tries to create stream name that's over 255 characters", func() {
 			client := createAuthorizedConnection()
+			defer closeClient(client)
 			name := createRandomString(256)
 
 			_, err := client.CreateStream(context.Background(), name, nil)
@@ -65,6 +68,7 @@ var _ = ginkgo.Describe("CREATE STREAM:", func() {
 	ginkgo.When("User is not logged in", func() {
 		ginkgo.Context("and tries to create stream", func() {
 			client := createClient()
+			defer closeClient(client)
 			_, err := client.CreateStream(context.Background(), createRandomString(32), nil)
 
 			itShouldReturnUnauthenticatedError(err)
