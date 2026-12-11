@@ -18,6 +18,7 @@
 use ahash::AHashMap;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::AsyncReadAtExt;
+use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use journal::partition_journal::SegmentReference;
 use journal::{Journal, Storage};
@@ -62,9 +63,22 @@ pub struct RetainedBatchMeta {
     pub base_timestamp: u64,
     pub total_size: u64,
     pub message_count: u32,
+    /// The batch continues the log above the offset before it, so it opens a
+    /// segment of its own.
+    pub starts_after_gap: bool,
+    /// The batch is placed. A segment holds one shape, so a batch of the
+    /// other shape than its segment's opens the next one.
+    pub placed: bool,
 }
 
 impl RetainedBatchMeta {
+    /// Whether the batch continues the log above a gap that follows
+    /// `last_offset`, the last offset before it.
+    #[must_use]
+    pub const fn continues_after(&self, last_offset: u64) -> bool {
+        self.starts_after_gap && self.base_offset > last_offset.saturating_add(1)
+    }
+
     /// `None` for an op that is not `SendMessages` or that carries no
     /// messages: such an entry has no offset to index and no segment bytes.
     ///
@@ -83,6 +97,8 @@ impl RetainedBatchMeta {
             base_timestamp: batch.header.base_timestamp,
             total_size: batch.body_length,
             message_count,
+            starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
+            placed: batch.placement.is_some(),
         })
     }
 }
@@ -645,6 +661,9 @@ pub enum MessageLookup {
     },
     Timestamp {
         timestamp: u64,
+        /// The first offset the poll may return, whatever its stamp: the
+        /// offsets below it were trimmed from the log.
+        first_offset: u64,
         count: u32,
         ceiling: u64,
     },
@@ -772,6 +791,14 @@ where
     resident_messages: Cell<u64>,
     /// Segment bytes of the resident `SendMessages` batches.
     resident_message_size: Cell<u64>,
+    /// One past the last offset of the newest placed batch this journal
+    /// took, zero before the first. Kept when the entry leaves, so it can
+    /// only be past what the partition holds, which costs a poll the faster
+    /// tier and never its messages.
+    newest_placed_end: Cell<u64>,
+    /// The newest `base_timestamp` of a placed batch this journal took, kept
+    /// as [`Self::newest_placed_end`] is.
+    newest_placed_timestamp: Cell<u64>,
     inner: UnsafeCell<JournalInner<S>>,
     /// Ring of recently evicted committed entries, keyed by op, retained so
     /// this replica can serve journal repair for rejoin windows after the
@@ -1142,6 +1169,22 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// partition's size flush threshold reads.
     pub const fn resident_message_size(&self) -> u64 {
         self.resident_message_size.get()
+    }
+
+    /// The last offset of the newest placed batch this journal ever took,
+    /// `None` before the first one.
+    pub const fn newest_placed_offset(&self) -> Option<u64> {
+        self.newest_placed_end.get().checked_sub(1)
+    }
+
+    /// The broker timestamp of the newest placed batch this journal ever
+    /// took, `None` before the first one.
+    pub const fn newest_placed_timestamp(&self) -> Option<u64> {
+        if self.newest_placed_end.get() == 0 {
+            None
+        } else {
+            Some(self.newest_placed_timestamp.get())
+        }
     }
 
     /// Restore the materialized commit point for elections and body repair.
@@ -2100,6 +2143,13 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                 .set(self.resident_messages.get() + u64::from(meta.message_count));
             self.resident_message_size
                 .set(self.resident_message_size.get() + meta.total_size);
+            if meta.placed {
+                let end = meta.base_offset + u64::from(meta.message_count);
+                self.newest_placed_end
+                    .set(self.newest_placed_end.get().max(end));
+                self.newest_placed_timestamp
+                    .set(self.newest_placed_timestamp.get().max(meta.base_timestamp));
+            }
         }
         self.sync_ring_charge(false);
     }
@@ -2165,6 +2215,8 @@ where
             first_header_by_op: RefCell::new(AHashMap::new()),
             resident_messages: Cell::new(0),
             resident_message_size: Cell::new(0),
+            newest_placed_end: Cell::new(0),
+            newest_placed_timestamp: Cell::new(0),
             evicted_ring: UnsafeCell::new(BTreeMap::new()),
             evicted_ring_bytes: Cell::new(RingBytes::default()),
             evicted_headers: UnsafeCell::new(VecDeque::new()),
@@ -2638,13 +2690,17 @@ pub fn select_batch_slice(
                 offset: query_offset,
                 ..
             } => offset >= query_offset,
-            MessageLookup::Timestamp { timestamp, .. } => {
+            MessageLookup::Timestamp {
+                timestamp,
+                first_offset,
+                ..
+            } => {
                 // Match on the broker append time: replies stamp every message
                 // with the flat batch `base_timestamp` (the per-message delta
                 // applies to `origin_timestamp` only), so filtering on the
                 // producer clock would skip the message stamped exactly at the
                 // queried timestamp.
-                batch.header.base_timestamp >= timestamp
+                offset >= first_offset && batch.header.base_timestamp >= timestamp
             }
         };
         if !selected {
@@ -2676,7 +2732,8 @@ pub fn select_batch_slice(
 /// `size_of::<PrepareHeader>()`, the batch's offset past the prepare header).
 /// A full-body selection forwards the original batch bytes by reference; a
 /// partial selection emits a rewritten header (clamped length/count/checksum)
-/// plus a body slice.
+/// plus a body slice. A linked batch always gets a header of its own, without
+/// the linked bits.
 pub fn push_selected_batch_fragments(
     fragments: &mut PollFragments<4096>,
     last_matching_offset: &mut Option<u64>,
@@ -2688,7 +2745,23 @@ pub fn push_selected_batch_fragments(
 ) {
     let full_body_selected = selection.start == 0 && selection.end == batch.blob().len();
 
-    if full_body_selected {
+    if full_body_selected && linked::carries_linked_flags(&source[batch_base..]) {
+        // Only the server reads the linked mark. The header written here is
+        // the one the batch had in the cluster that wrote it.
+        let mut unlinked = batch.header.unlinked(batch.blob());
+        if batch.header.checksum_for_blob(batch.blob()) != batch.header.batch_checksum {
+            // Keep the stored checksum: a fresh one would sign the damage.
+            unlinked.batch_checksum = batch.header.batch_checksum;
+        }
+        fragments.push(Fragment::whole(send_messages::frozen_batch_header(
+            &unlinked,
+        )));
+        fragments.push(Fragment::slice(
+            source.clone(),
+            batch_base + COMMAND_HEADER_SIZE,
+            batch_base + batch.header.total_size(),
+        ));
+    } else if full_body_selected {
         fragments.push(Fragment::slice(
             source.clone(),
             batch_base,
@@ -2696,6 +2769,7 @@ pub fn push_selected_batch_fragments(
         ));
     } else {
         let mut rewritten = batch.header;
+        rewritten.linked = None;
         rewritten.batch_length =
             u64::try_from(COMMAND_HEADER_SIZE + (selection.end - selection.start))
                 .expect("sliced batch length exceeds u64::MAX");

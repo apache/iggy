@@ -84,6 +84,12 @@ the time. A gateway without the log keeps them, as 0.2.0 did.
 `IGGY_KAFKA_TOPIC_RETENTION_MS` is new. While it is unset, a topic that the gateway creates keeps
 its records forever, as in 0.2.0, and the gateway warns at startup.
 
+`IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` now sets more than the partitions of an auto-created
+topic. It is the former name of the new `IGGY_KAFKA_TOPIC_PARTITIONS`, Kafka's `num.partitions`.
+In 0.2.0, a `CreateTopics` with `num_partitions=-1` created 1 partition whatever the variable
+held. Now it creates that many, so a deployment that sets the variable to 6 gets 6 partitions
+where it got 1.
+
 ## Run
 
 ```bash
@@ -130,7 +136,8 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` | `4` | Credential checks the gateway runs at once, across all connections. The credential cache also runs at most this many Argon2 jobs at once, about 19 MiB each. A job keeps its place until it ends. A check that goes to Iggy costs a password hash on an Iggy shard, and it waits at the sign-in gate, which runs 4 Iggy dials at once. A check that times out frees its slot while its hash keeps running inside Iggy |
 | `IGGY_KAFKA_CREDENTIAL_CACHE_LIFETIME_SECS` | `300` | Seconds a SASL login that succeeded answers later logins of the same username and password, with no new Iggy login. A password change, a revoke, a rename or a permission change of the user ends it within 2 s. The replication lag of the Iggy node that the bridge reads adds to that. A gap in Iggy's metadata change log ends it too, as does the end of the bridge's reads of that log. The connections that the cache admitted then close at their next request, so that their clients sign in again. When no read of the bridge reached the end of that log in the last 2 s, they also close at their next request. The cache works only while the bridge reads that log, which needs `manage_servers` on the bridge's user. Without the log, every connection logs in to Iggy. The cache keeps an Argon2id hash of the password, never the password. `0` turns the cache off. Refused without a SASL listener or the bridge. See [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md#verification-and-the-credential-cache) |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` | `false` | Kafka's `auto.create.topics.enable`: a `Metadata` lookup of a missing topic creates it ([Auto topic creation](#auto-topic-creation)). Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Off by default, unlike Kafka |
-| `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | `1` | Partitions of an auto-created topic, at most 1000. Only read while auto-creation is on, and refused otherwise |
+| `IGGY_KAFKA_TOPIC_PARTITIONS` | `1` | Kafka's `num.partitions`: the partitions of each topic created without a count, by auto-creation or by a `CreateTopics` that sends `-1`. At most 1000. The broker `DescribeConfigs` reports it as `num.partitions`, so a client can read the count before the topic exists. Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Give every gateway the same value |
+| `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | unset | The former name of `IGGY_KAFKA_TOPIC_PARTITIONS`. It still sets the same count, with auto-creation on or off. The gateway refuses to start when the two names hold different counts |
 | `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
 
 ## Metrics and health
@@ -836,8 +843,32 @@ Limits:
   After that, Fetch polls it and the log warns once. Counters that drift read the same way.
   `ListOffsets` answers 6 for it all along, and warns too.
 - A Produce through the gateway wakes a waiting Fetch of that topic at once. That includes a
-  Produce that ends during the Fetch's first read. A native Iggy write wakes it at the next probe,
-  within about 200 ms.
+  Produce that ends during the Fetch's first read.
+- Any other write, through another gateway or by a native Iggy client, wakes a waiting Fetch as
+  soon as Iggy commits it. The gateway holds waits in Iggy for the next record of the partitions
+  that Fetches wait on, from the offsets that they read from: one wait for each group of those
+  partitions with the same Iggy primary. A record wakes only the Fetches that wait on its
+  partition. A gateway holds at most `IGGY_KAFKA_RECORD_WAITS` (32) of these record waits, on 1
+  more Iggy client. The waits that the Fetches of one connection start take at most 8 places, a
+  quarter of that limit, so a consumer of many topics leaves room for the others. A group stays
+  until no Fetch waits on its partitions for 2 s.
+- A record wait reads the record that ends it, and the Fetch that it wakes reads that record
+  again. Iggy has no wait that answers with an offset only. So a wait names only the partitions
+  where a Fetch waits for a new record, not the ones where the Fetches have records to read.
+- Record waits count against Iggy's quota of deferred polls, which the long polls of native
+  clients share: `sharding.deferred_poll_max_pending_per_session` (64) for the record-wait client,
+  and `sharding.deferred_poll_max_pending` (1024) for each shard. If native long polls get
+  `DeferredPollCapacityExceeded`, lower `IGGY_KAFKA_RECORD_WAITS`. With `0`, every waiting Fetch
+  keeps to its probe rounds.
+- A topic without a record wait, or whose wait fails, sees such a write at a probe round. A round
+  probes up to 100 topics of the Fetch, one after another. The next round starts one probe
+  interval, 100 ms, after the last one ended, and a probe that started up to 100 ms before it
+  counts as new. A write that lands just after the probe of its topic waits for the rest of that
+  round, the interval and the next round. So a Fetch of at most 100 topics sees the write within
+  about 200 ms plus the time of two rounds. For example, with 100 topics whose probes take 5 ms
+  each, a round takes about 500 ms, and the write shows within about 1.2 s. A Fetch of more topics
+  probes 100 of them per round, so each further 100 topics add about 100 ms and the time of one
+  more round.
 
 ### Connection config
 
@@ -850,6 +881,7 @@ Limits:
 | `IGGY_KAFKA_TOPIC_MAP_PATH` | unset | Path to a topic-mapping TOML file (see below); omit to use only the default rule |
 | `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE` | `64MiB` | Iggy's `message_bus.max_message_size`. Set both together. Larger partitions answer 10 |
 | `IGGY_KAFKA_FETCH_SLOTS` | `4` | Fetch requests that read from Iggy at once, each on an Iggy client of its own. From `1` to `256`, since each client takes an Iggy session |
+| `IGGY_KAFKA_RECORD_WAITS` | `32` | Waits in Iggy for the next record of the topics that Fetches wait on, all on one Iggy client. They wake a Fetch as soon as a write through another gateway or by a native Iggy client commits. From `0` to `64`. `0` turns them off, and a waiting Fetch then sees such a write at its next probe round. They count against Iggy's quota of deferred polls, which native long polls share |
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | `256` | Producers that get an Iggy client of their own. The rest share one. `0`: all share one |
 | `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS` | `600` | An unused Produce client closes after this long |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `true` | Passes the producer of an idempotent batch to Iggy, so each batch lands once. Iggy clients from before the 0.10.0 release cannot poll such a batch, so upgrade every consumer of the topics first, or set `false`. See [docs/IDEMPOTENCE.md](docs/IDEMPOTENCE.md) |
@@ -981,7 +1013,7 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
 
 - A `Metadata` request that names a missing topic and allows auto-creation (always below v4, the
   request's `allow_auto_topic_creation` from v4) starts creating it with
-  `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` partitions and answers `UNKNOWN_TOPIC_OR_PARTITION`
+  `IGGY_KAFKA_TOPIC_PARTITIONS` partitions and answers `UNKNOWN_TOPIC_OR_PARTITION`
   (3), as Kafka does. The client finds the topic on its next refresh.
 - A `Metadata` request for all topics never creates anything, and neither does Produce or Fetch.
 - An invalid topic name is answered `INVALID_TOPIC_EXCEPTION` (17). Kafka's internal topics,
@@ -1018,8 +1050,10 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
 - Shutdown cancels the creations still running before the bridge signs out, and drops their
   client if any was running, so the sign-out does not wait behind it. An embedder that builds its
   own `GatewayState` calls `shutdown_auto_topic_creation` before closing the bridge.
-- `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` applies to auto-creation only. A `CreateTopics` with
-  `num_partitions=-1` still creates 1 partition.
+- `IGGY_KAFKA_TOPIC_PARTITIONS` is Kafka's `num.partitions`, so it is not only the count of an
+  auto-created topic. A `CreateTopics` with `num_partitions=-1` creates as many partitions, with
+  auto-creation on or off, and the broker `DescribeConfigs` reports the count as `num.partitions`.
+  A client that reads it there knows how many partitions a missing topic gets.
 
 As in Kafka, a producer or consumer still running recreates a topic right after `DeleteTopics`
 removes it, on its next `Metadata` refresh. A Java consumer with `allow.auto.create.topics=true`
@@ -1052,7 +1086,8 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
   `IGGY_KAFKA_FETCH_SLOTS` (4) more, one per read slot, and a `ListOffsets` request with lookups
   by time borrows one of those slots. The re-checks of stalled partitions run on the same clients,
   at most 32 at once on each, with no slot. Topic probes use 1
-  more. With auto topic creation on, creations use 1 more, opened at the first one.
+  more. Record waits use 1 more, opened at the first one. With auto topic creation on, creations
+  use 1 more, opened at the first one.
   Offset calls use 8 more: a commit client and a read client per offset slot. Reading Iggy's
   metadata change log uses 1 more, opened at startup. It reads the log every 250 ms. The listing of
   `DeleteGroups` uses 1 more, opened at the first one. Without `manage_servers`, the scan for the
@@ -1080,6 +1115,9 @@ With auto-creation off, the default, nothing changes: a missing topic is answere
 Fetches share topic probes: one `get_topic` per topic at a time, for all consumers together, on
 the probe client. A caught-up consumer of a busy topic can start one per Fetch. A waiting Fetch
 costs about 10 `get_topic` calls per second per topic. `ListOffsets` probes on that client too.
+Each record that a record wait sees costs one new wait and no probe: the wait gives the end of
+the partition to the Fetches that it wakes. The wait reads that record, and the Fetches read it
+again.
 
 ### Error mapping
 

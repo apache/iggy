@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.async;
 
+import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
@@ -49,6 +50,14 @@ public interface SystemClient {
      * @return A CompletableFuture containing the cluster roster
      */
     CompletableFuture<ClusterMetadata> getClusterMetadata();
+
+    /**
+     * Gets what tells this cluster apart from every other one asynchronously: its name, its geo origin and its
+     * cluster uid, as the answering node reports them.
+     *
+     * @return A CompletableFuture containing the cluster identity
+     */
+    CompletableFuture<ClusterIdentity> getClusterIdentity();
 
     /**
      * Describes the option catalog for a resource scope asynchronously.

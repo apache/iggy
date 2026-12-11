@@ -25,8 +25,8 @@ use iggy_common::ConsumerKind;
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage};
 use journal::partition_journal::{
-    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentPosition, SegmentReference,
-    WalOpenOptions,
+    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentBodies, SegmentPosition,
+    SegmentReference, WalOpenOptions,
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
@@ -600,8 +600,8 @@ enum Mutation<S: DurableStorage> {
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
-        /// Whether the segments hold placed batches.
-        placed: bool,
+        /// What the segments hold.
+        bodies: SegmentBodies,
     },
     ReanchorSegments {
         epoch: u64,
@@ -656,7 +656,7 @@ enum Mutation<S: DurableStorage> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     },
 }
 
@@ -954,24 +954,25 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             initial,
             max_size,
             max_age,
-            placed: false,
+            bodies: SegmentBodies::Whole,
         });
     }
 
-    /// [`Self::enable_segment_storage`] for a partition that places its
-    /// batches, whose segments hold placed batches.
-    pub fn enable_placed_segment_storage(
+    /// [`Self::enable_segment_storage`] for segments that hold what
+    /// `bodies` says.
+    pub fn enable_segment_storage_of(
         &self,
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
+        bodies: SegmentBodies,
     ) {
         self.queue.borrow_mut().push_back(Mutation::EnableSegments {
             epoch: self.epoch.get(),
             initial,
             max_size,
             max_age,
-            placed: true,
+            bodies,
         });
     }
 
@@ -1330,7 +1331,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     ) {
         self.offset_files.clear();
         self.certified_log_view.set(None);
@@ -1724,11 +1725,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 initial,
                 max_size,
                 max_age,
-                placed,
+                bodies,
                 ..
             } => {
                 logs.data
-                    .enable_segment_storage_of(initial, max_size, max_age, placed)
+                    .enable_segment_storage_of(initial, max_size, max_age, bodies)
                     .await
             }
             Mutation::ReanchorSegments { next_offset, .. } => {
@@ -1882,7 +1883,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, SegmentBodies)>,
     ) -> io::Result<()> {
         let (data_prepare, command_prepare) = match prepare {
             Some(prepare)
@@ -1892,7 +1893,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             }
             prepare => (prepare, None),
         };
-        if let Some((position, max_size, max_age, placed)) = segments {
+        if let Some((position, max_size, max_age, bodies)) = segments {
             logs.data
                 .reset_with_segment_checkpoint(
                     op,
@@ -1901,7 +1902,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     position,
                     max_size,
                     max_age,
-                    placed,
+                    bodies,
                 )
                 .await?;
         } else if let Some(prepare) = data_prepare {

@@ -49,6 +49,7 @@ const fn segment(start_offset: u64, source: HashSource) -> SegmentRecord {
         hash: [7; 32],
         crc32c: 0x1234_5678,
         source,
+        starts_after_gap: false,
     }
 }
 
@@ -111,6 +112,93 @@ fn given_any_flipped_byte_in_a_middle_record_when_decoded_should_refuse_the_chai
         assert!(
             matches!(decode_chain(&flipped), Err(ChainError::Record { index: 0 })),
             "a flip at byte {at} must not read as a valid record"
+        );
+    }
+}
+
+/// Where a record keeps its flags.
+const FLAGS_AT: usize = 2;
+
+/// `record` with `flags`, under a checksum that covers them, so only the
+/// flags can refuse it.
+fn with_flags(record: &ChainRecord, flags: u8) -> [u8; RECORD_SIZE] {
+    let checksum_at = RECORD_SIZE - size_of::<u64>();
+    let mut bytes = record.encode();
+    bytes[FLAGS_AT] = flags;
+    let checksum = consensus::state_artifact_checksum(&bytes[..checksum_at]);
+    bytes[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+/// A chain of `first` and one more record, so `first` is not a torn tail.
+fn chain_starting_with(first: &[u8; RECORD_SIZE]) -> Vec<u8> {
+    let mut bytes = encode_header(&PREFIX).to_vec();
+    bytes.extend_from_slice(first);
+    bytes.extend_from_slice(&ChainRecord::TrimPoint(0).encode());
+    bytes
+}
+
+#[test]
+fn given_a_segment_that_starts_after_a_gap_when_its_record_is_encoded_should_decode_with_the_mark()
+{
+    let after_gap = SegmentRecord {
+        starts_after_gap: true,
+        ..segment(40, HashSource::CommitPath)
+    };
+    let records = [
+        ChainRecord::Sealed(segment(0, HashSource::CommitPath)),
+        ChainRecord::Sealed(after_gap),
+        ChainRecord::Remote(after_gap),
+    ];
+
+    assert_eq!(records[0].encode()[FLAGS_AT], 0);
+    assert_eq!(records[1].encode()[FLAGS_AT], 1);
+    assert_eq!(
+        decode_chain(&chain_bytes(&records)).unwrap().records,
+        records
+    );
+    assert!(
+        after_gap
+            .remote_segment(iggy_common::IggyByteSize::from(4096_u64))
+            .starts_after_gap
+    );
+}
+
+/// A record that an earlier build wrote holds zero where the flags are, and
+/// reads as a segment that continues the one before it.
+#[test]
+fn given_a_record_without_flags_when_decoded_should_read_as_no_gap() {
+    let record = ChainRecord::Remote(segment(10, HashSource::Disk));
+    let bytes = with_flags(&record, 0);
+
+    assert_eq!(bytes, record.encode());
+    let chain = decode_chain(&chain_starting_with(&bytes)).unwrap();
+    assert!(!chain.records[0].segment().unwrap().starts_after_gap);
+}
+
+#[test]
+fn given_a_flag_no_build_wrote_when_decoded_should_refuse_the_chain() {
+    let sealed = ChainRecord::Sealed(segment(0, HashSource::CommitPath));
+    let advance = ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    });
+    for (case, bytes) in [
+        ("an unknown flag", with_flags(&sealed, 2)),
+        ("a known flag beside an unknown one", with_flags(&sealed, 3)),
+        (
+            "a gap on a trim point",
+            with_flags(&ChainRecord::TrimPoint(9), 1),
+        ),
+        ("a gap on an advance", with_flags(&advance, 1)),
+    ] {
+        assert!(
+            matches!(
+                decode_chain(&chain_starting_with(&bytes)),
+                Err(ChainError::Record { index: 0 })
+            ),
+            "{case}"
         );
     }
 }

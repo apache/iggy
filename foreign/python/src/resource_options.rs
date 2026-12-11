@@ -181,6 +181,9 @@ pub enum GeoMode {
     Geo,
     /// A batch is replicated first, and sealed segments are uploaded later.
     GeoTiered,
+    /// A batch is replicated first, sealed segments are uploaded later, and
+    /// the other datacenters pull it over a link between the clusters.
+    GeoLink,
 }
 
 #[derive(FromPyObject)]
@@ -269,9 +272,9 @@ impl TopicOptions {
     ///
     /// Every setting left as `None` resolves against the server default at
     /// admission. Only `message_expiry`, `max_topic_size`, `tiered_storage`,
-    /// `local_retention_age`, `local_retention_size`, the six durations of a
-    /// geo topic, `read_cache_size`, `read_ahead` and the name can change
-    /// after creation, through `update_topic`.
+    /// `local_retention_age`, `local_retention_size`, the six durations and
+    /// the `geo_mode` of a geo topic, `read_cache_size`, `read_ahead` and the
+    /// name can change after creation, through `update_topic`.
     ///
     /// The six durations, `fresh_upload_interval` to
     /// `long_term_rewrite_max_interval`, are `datetime.timedelta | None` and
@@ -331,13 +334,16 @@ impl TopicOptions {
     ///         `None` creates a normal topic. A geo topic needs an object
     ///         store on every node of the cluster: while one is not ready,
     ///         the server refuses `TopicType.Geo` with `FeatureUnavailable`.
-    ///         A geo topic refuses tiered storage and an encrypted stream,
-    ///         keeps its name and options, and can add partitions but never
-    ///         delete one.
+    ///         A geo topic refuses an encrypted stream, and tiered storage
+    ///         outside `GeoMode.GeoLink`, keeps its name and options, and can
+    ///         add partitions but never delete one.
     ///     geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
-    ///         `None` resolves to `GeoMode.Geo` on a geo topic. The server
-    ///         refuses `GeoMode.GeoTiered` with `FeatureUnavailable` for now,
-    ///         and any mode on a normal topic.
+    ///         `None` resolves to `GeoMode.Geo` on a geo topic.
+    ///         `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
+    ///         fixes `tiered_storage` to on. Every mode fixes both durability
+    ///         policies to `Durability.PERSISTED`. A topic update switches a
+    ///         geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
+    ///         server refuses any mode on a normal topic.
     ///     fresh_upload_interval: Longest time a send waits for the upload of
     ///         its fresh object to start, at most 10 seconds. One object
     ///         carries the sends of every partition a shard leads.
@@ -651,6 +657,7 @@ impl From<GeoMode> for RustGeoMode {
         match mode {
             GeoMode::Geo => Self::Geo,
             GeoMode::GeoTiered => Self::GeoTiered,
+            GeoMode::GeoLink => Self::GeoLink,
         }
     }
 }
@@ -669,6 +676,7 @@ impl From<RustGeoMode> for GeoMode {
         match mode {
             RustGeoMode::Geo => Self::Geo,
             RustGeoMode::GeoTiered => Self::GeoTiered,
+            RustGeoMode::GeoLink => Self::GeoLink,
         }
     }
 }
@@ -1017,6 +1025,33 @@ mod tests {
             let key: &str = key.into();
             assert_eq!(body[key], json!(decimal(&input[key])), "{key}");
         }
+    }
+
+    #[test]
+    fn given_geo_mode_update_when_encoding_should_send_the_mode_and_refuse_a_reset() {
+        let patch = TopicUpdateOptions {
+            geo_mode: Some(RustGeoMode::from(GeoMode::GeoTiered)),
+            ..TopicUpdateOptions::default()
+        }
+        .to_patch()
+        .expect("patch encodes");
+        let options = resource_options_from_wire(&patch.set, true).expect("options decode");
+        assert_eq!(options.len(), 1);
+        let sent = options
+            .get(&HeaderKey::from(RustOptionKey::GeoMode))
+            .map(|option| option.value.as_str().expect("string").to_owned());
+        assert_eq!(sent.as_deref(), Some("geo_tiered"));
+
+        let refusal = TopicUpdateOptions {
+            reset: [RustOptionKey::from(OptionKey::GeoMode)].into(),
+            ..TopicUpdateOptions::default()
+        }
+        .to_patch()
+        .expect_err("a mode cannot be reset");
+        assert_eq!(
+            refusal,
+            IggyError::OptionNotResettable("geo_mode".to_owned())
+        );
     }
 
     #[test]

@@ -41,6 +41,7 @@ const fn probe(high_watermark: u64, average_size: u64) -> PartitionProbe {
         high_watermark,
         average_size,
         messages_count: if average_size == 0 { 0 } else { high_watermark },
+        incarnation: 0,
     }
 }
 
@@ -534,6 +535,7 @@ fn given_a_partition_mid_reload_when_placed_should_read_as_loading() {
         high_watermark: 1,
         average_size: 10,
         messages_count: 50,
+        incarnation: 0,
     };
     let probes = probes(&[(0, reloading)]);
     for offset in [0, 1, 500] {
@@ -607,6 +609,7 @@ fn given_an_empty_first_poll_when_decided_should_report_only_what_the_later_prob
         high_watermark: 1,
         average_size: 10,
         messages_count: 50,
+        incarnation: 0,
     };
     assert_eq!(empty_poll(10, before, Some(loading)), EmptyPoll::Loading);
     assert_eq!(
@@ -1548,5 +1551,34 @@ fn given_max_wait_when_converted_should_stay_between_zero_and_the_cap() {
         wait_time(i32::MAX),
         Duration::from_secs(18),
         "time left to read before the request deadline"
+    );
+}
+
+#[test]
+fn given_a_page_of_another_partition_history_should_tell_it_from_the_probe() {
+    let page_of = |incarnation| {
+        let context = iggy::prelude::PartitionContext {
+            incarnation,
+            ..iggy::prelude::PartitionContext::default()
+        };
+        PolledMessages::new(context, 0, 5, 0, Vec::new())
+    };
+    let probe = PartitionProbe {
+        incarnation: 7,
+        ..probe(5, 10)
+    };
+    assert!(
+        other_history(&page_of(8), probe),
+        "the topic was made again"
+    );
+    assert!(!other_history(&page_of(7), probe));
+    assert!(!other_history(&page_of(0), probe), "a page with no history");
+    let unknown = PartitionProbe {
+        incarnation: 0,
+        ..probe
+    };
+    assert!(
+        !other_history(&page_of(8), unknown),
+        "a probe with no history"
     );
 }

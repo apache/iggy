@@ -995,6 +995,12 @@ Get cluster metadata and node information:
 var metadata = await client.GetClusterMetadataAsync();
 ```
 
+Get the name, geo origin and id of the cluster, to check which cluster the client reached:
+
+```c#
+var identity = await client.GetClusterIdentityAsync();
+```
+
 ### Server Statistics
 
 Retrieve server performance metrics:

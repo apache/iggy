@@ -30,9 +30,10 @@ use consensus::Sequencer;
 use consensus::client_table::bind_verifier;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
-    GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE,
-    GET_STATS_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+    GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
+    GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeStatus;
@@ -62,7 +63,9 @@ use iggy_binary_protocol::requests::users::{
 };
 
 use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
-use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
+use iggy_binary_protocol::responses::system::{
+    ClusterIdentityResponse, GetMetadataChangesResponse,
+};
 
 use iggy_binary_protocol::ROUTES_BY_EPOCH;
 use iggy_binary_protocol::{

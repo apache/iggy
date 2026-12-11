@@ -176,7 +176,7 @@ mod tests {
     }
 
     async fn put_marker(store: &MemoryStore) {
-        store
+        let _: crate::PutOutcome = store
             .put(
                 "a/b",
                 PutBody::from_bytes(Bytes::from_static(b"x")),
