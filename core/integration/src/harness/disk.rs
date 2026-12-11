@@ -691,8 +691,19 @@ pub fn drop_unpublished_partition_wal_tail(data_path: &Path) -> io::Result<()> {
     let directory = find_partition_wal(data_path).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no partition WAL with a frontier")
     })?;
+    drop_unpublished_tail(&directory)
+}
+
+pub fn drop_unpublished_partition_command_wal_tail(data_path: &Path) -> io::Result<()> {
+    let directory = find_partition_wal(data_path).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no partition WAL with a frontier")
+    })?;
+    drop_unpublished_tail(&directory.join("state-machines"))
+}
+
+fn drop_unpublished_tail(directory: &Path) -> io::Result<()> {
     let frontier = fs::read(directory.join(FRONTIER_FILE_NAME))?;
-    let (wal, published) = PartitionPrepareJournal::published_data_file(&directory, &frontier)
+    let (wal, published) = PartitionPrepareJournal::published_data_file(directory, &frontier)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no frontier slot verifies"))?;
     let file = fs::OpenOptions::new().write(true).open(wal)?;
     // Never extend a shorter file: an open must refuse it.

@@ -27,7 +27,7 @@ use iggy_binary_protocol::{
 use iggy_binary_protocol::{PrimaryRebalanceKind, SegmentDeleteKind};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{MessageBus, ReplicaLinkId};
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::IggyPartition;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
@@ -39,6 +39,8 @@ pub struct FrameOrigin {
     pub link_node: u8,
     /// [`consensus::configuration_installs`] when the router queued it.
     pub queued_at: u64,
+    /// Installed connection that delivered the frame, when carried by the transport.
+    pub link: Option<ReplicaLinkId>,
 }
 
 /// Where a frame from a replica link goes once it is bound to its sender.
@@ -123,6 +125,12 @@ where
         let Some(delivery) = self.bind_replica_frame(&message, origin) else {
             return;
         };
+        if self
+            .consume_release_activation_frame(&message, origin)
+            .await
+        {
+            return;
+        }
         let Some(message) = self.without_stale_commit_entries(message, origin.queued_at) else {
             return;
         };
@@ -130,26 +138,8 @@ where
             Delivery::LearnerPull => {
                 self.on_learner_pull(message, origin.link_node).await;
             }
-            // The binding checked the member index the frame names.
             Delivery::Group => {
-                let provenance = if let MessageBag::Prepare(prepare) = &message
-                    && prepare.header().operation.is_partition()
-                    && self.group_consensus(prepare.header().group).is_none()
-                {
-                    let namespace = IggyNamespace::from_raw(prepare.header().group);
-                    Some(ParkProvenance {
-                        origin: Some(origin),
-                        epoch: self
-                            .plane
-                            .metadata()
-                            .mux_stm
-                            .streams()
-                            .created_revision_for_namespace(namespace),
-                        passes: 0,
-                    })
-                } else {
-                    None
-                };
+                let provenance = self.parked_prepare_origin(&message, origin);
                 self.dispatch_message(message, provenance).await;
             }
             Delivery::RefusedProbe { members, view } => {
@@ -159,6 +149,30 @@ where
                 }
             }
         }
+    }
+
+    fn parked_prepare_origin(
+        &self,
+        message: &MessageBag,
+        origin: FrameOrigin,
+    ) -> Option<ParkProvenance> {
+        let MessageBag::Prepare(prepare) = message else {
+            return None;
+        };
+        let header = prepare.header();
+        if !header.operation.is_partition() || self.group_consensus(header.group).is_some() {
+            return None;
+        }
+        Some(ParkProvenance {
+            origin: Some(origin),
+            epoch: self
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .created_revision_for_namespace(IggyNamespace::from_raw(header.group)),
+            passes: 0,
+        })
     }
 }
 
@@ -337,6 +351,7 @@ where
                 frame.header().replica,
                 Some(frame.header().kind == SegmentDeleteKind::Query),
             ),
+            MessageBag::ActivationReadiness(frame) => (frame.header().0.replica, Some(true)),
             MessageBag::ForwardRegister(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardLogout(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardRegisterResult(frame) => (frame.header().replica, Some(false)),
