@@ -21,6 +21,7 @@ use crate::{
     BinaryClient, Credentials, IdentityInfo, IggyError, PersonalAccessTokenClient,
     PersonalAccessTokenExpiry, PersonalAccessTokenInfo, RawPersonalAccessToken,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -76,11 +77,12 @@ impl<B: BinaryClient> PersonalAccessTokenClient for B {
     async fn delete_personal_access_token(&self, name: &str) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let wire_name = WireName::new(name).map_err(|_| IggyError::InvalidFormat)?;
-        self.send_raw_with_response(
-            DELETE_PERSONAL_ACCESS_TOKEN_CODE,
-            DeletePersonalAccessTokenRequest { name: wire_name }.to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                DELETE_PERSONAL_ACCESS_TOKEN_CODE,
+                DeletePersonalAccessTokenRequest { name: wire_name }.to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 

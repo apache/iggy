@@ -15,9 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// One index entry of a messages batch. On the wire it is `INDEX_SIZE`
+/// little-endian bytes: `[offset:u32][position:u32][timestamp:u64]`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 pub struct IggyIndex {
+    /// Offset of the message, which the server sets. A client sends 0.
     pub offset: u32,
+    /// Byte position where the message ends in the messages buffer, counted
+    /// from the base position of the indexes.
     pub position: u32,
+    /// Append timestamp in microseconds, which the server sets. A client sends 0.
     pub timestamp: u64,
 }

@@ -18,6 +18,7 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+#[expect(clippy::cast_possible_truncation, reason = "SLOTS is 32")]
 async fn byte_and_message_reservations_cover_inflight_and_queued_replies() {
     const BATCH_COUNT: u32 = 10;
     const REPLY_BYTES: u32 = 1024;

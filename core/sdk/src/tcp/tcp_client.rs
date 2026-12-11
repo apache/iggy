@@ -35,6 +35,7 @@ pub struct TcpClient {
 }
 
 impl Default for TcpClient {
+    #[expect(clippy::unwrap_used, reason = "create accepts every TCP config")]
     fn default() -> Self {
         Self::create(Arc::new(TcpClientConfig::default())).unwrap()
     }
@@ -44,6 +45,10 @@ impl_binary_client!(TcpClient);
 
 impl TcpClient {
     /// Creates a TCP client for the endpoint, credentials and heartbeat interval.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create`].
     pub fn new(
         server_address: &str,
         auto_sign_in: AutoLogin,
@@ -58,6 +63,10 @@ impl TcpClient {
     }
 
     /// Creates a TLS client that validates the endpoint against the supplied domain.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create`].
     pub fn new_tls(
         server_address: &str,
         domain: &str,
@@ -75,6 +84,11 @@ impl TcpClient {
     }
 
     /// Creates a TCP client from an Iggy connection string.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidConnectionString`] when the string names another transport, the error
+    /// of parsing a malformed connection string, else an error of [`Self::create`].
     pub fn from_connection_string(connection_string: &str) -> Result<Self, IggyError> {
         if ConnectionStringUtils::parse_protocol(connection_string)? != TransportProtocol::Tcp {
             return Err(IggyError::InvalidConnectionString);
@@ -86,6 +100,10 @@ impl TcpClient {
     }
 
     /// Creates the client without spawning tasks or opening sockets.
+    ///
+    /// # Errors
+    ///
+    /// None: every TCP config is accepted.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;
@@ -122,6 +140,11 @@ impl TcpClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::links::OPERATION_TIMEOUT;
@@ -144,9 +167,10 @@ mod tests {
     use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier};
     use iggy_common::{
         BinaryTransport, Client, ClientState, CommitPolicy, Consumer, Credentials, Identifier,
-        IggyDuration, IggyMessage, MessageClient, Partitioning, PersonalAccessTokenClient,
-        PollOptions, PollingStrategy, SystemClient, TcpClientReconnectionConfig, TopicClient,
-        TopicUpdateOptions, UserClient, UserUpdateOptions, with_binary_deadline,
+        IggyDuration, IggyMessage, MessageClient, PartitionContext, Partitioning,
+        PersonalAccessTokenClient, PollOptions, PollingStrategy, SystemClient,
+        TcpClientReconnectionConfig, TopicClient, TopicUpdateOptions, UserClient,
+        UserUpdateOptions, with_binary_deadline,
     };
     use secrecy::{ExposeSecret, SecretString};
     use std::time::Duration;
@@ -623,7 +647,7 @@ mod tests {
                         partition_id: 0,
                         current_offset: 0,
                         messages_count: 0,
-                        context: Default::default(),
+                        context: PartitionContext::default(),
                     }
                     .to_bytes()
                     .to_vec(),
@@ -1570,16 +1594,18 @@ mod tests {
             tcp_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &tcp_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) => {
-                assert_eq!(u, &username.to_string());
-                assert_eq!(p.expose_secret(), password);
-            }
-            other => panic!("expected UsernamePassword auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) = &tcp_client_config.auto_login
+        else {
+            panic!(
+                "expected UsernamePassword auto_login, got {:?}",
+                tcp_client_config.auto_login
+            );
+        };
+        assert_eq!(u, &username.to_string());
+        assert_eq!(p.expose_secret(), password);
 
         assert!(!tcp_client_config.tls_enabled);
-        assert!(tcp_client_config.tls_domain.is_empty());
+        assert_eq!(tcp_client_config.tls_domain, String::new());
         assert!(tcp_client_config.tls_ca_file.is_none());
         assert_eq!(
             tcp_client_config.heartbeat_interval,
@@ -1619,16 +1645,18 @@ mod tests {
             tcp_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &tcp_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) => {
-                assert_eq!(u, &username.to_string());
-                assert_eq!(p.expose_secret(), password);
-            }
-            other => panic!("expected UsernamePassword auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) = &tcp_client_config.auto_login
+        else {
+            panic!(
+                "expected UsernamePassword auto_login, got {:?}",
+                tcp_client_config.auto_login
+            );
+        };
+        assert_eq!(u, &username.to_string());
+        assert_eq!(p.expose_secret(), password);
 
         assert!(!tcp_client_config.tls_enabled);
-        assert!(tcp_client_config.tls_domain.is_empty());
+        assert_eq!(tcp_client_config.tls_domain, String::new());
         assert!(tcp_client_config.tls_ca_file.is_none());
         assert_eq!(
             tcp_client_config.heartbeat_interval,
@@ -1666,15 +1694,17 @@ mod tests {
             tcp_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &tcp_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::PersonalAccessToken(t)) => {
-                assert_eq!(t.expose_secret(), pat);
-            }
-            other => panic!("expected PersonalAccessToken auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::PersonalAccessToken(t)) = &tcp_client_config.auto_login
+        else {
+            panic!(
+                "expected PersonalAccessToken auto_login, got {:?}",
+                tcp_client_config.auto_login
+            );
+        };
+        assert_eq!(t.expose_secret(), pat);
 
         assert!(!tcp_client_config.tls_enabled);
-        assert!(tcp_client_config.tls_domain.is_empty());
+        assert_eq!(tcp_client_config.tls_domain, String::new());
         assert!(tcp_client_config.tls_ca_file.is_none());
         assert_eq!(
             tcp_client_config.heartbeat_interval,

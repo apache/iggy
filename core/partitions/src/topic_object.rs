@@ -145,6 +145,7 @@ pub struct ExecutorTopicObjects<E> {
 }
 
 impl<E> ExecutorTopicObjects<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
