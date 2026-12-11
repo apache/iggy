@@ -34,6 +34,8 @@ __all__ = [
     "CacheMetrics",
     "CacheMetricsKey",
     "Checkpoint",
+    "ClientInfo",
+    "ClientInfoDetails",
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
@@ -41,6 +43,7 @@ __all__ = [
     "Consumer",
     "ConsumerGroup",
     "ConsumerGroupDetails",
+    "ConsumerGroupInfo",
     "ConsumerGroupMember",
     "ConsumerGroupsPage",
     "ConsumerOffsetInfo",
@@ -412,6 +415,90 @@ class Checkpoint:
     def __hash__(self) -> builtins.int: ...
 
 @typing.final
+class ClientInfo:
+    r"""
+    A client connected to the server, as `get_clients` lists it.
+
+    A client is one connection. A user can be logged in on several clients.
+    """
+    @property
+    def client_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the client.
+        """
+    @property
+    def user_id(self) -> builtins.int | None:
+        r"""
+        The unique identifier (numeric) of the user the client logged in as,
+        or `None` when the client is not logged in.
+        """
+    @property
+    def address(self) -> builtins.str:
+        r"""
+        The address of the client as the server sees it, for example
+        `192.0.2.10:52344`.
+        """
+    @property
+    def transport(self) -> builtins.str:
+        r"""
+        The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+        `"Unknown"` for a transport this SDK does not know. A TLS connection
+        reports its base transport. The server tracks HTTP clients separately,
+        so `get_client` and `get_clients` never return one.
+        """
+    @property
+    def consumer_groups_count(self) -> builtins.int:
+        r"""
+        The number of consumer groups the client has joined.
+        """
+
+@typing.final
+class ClientInfoDetails:
+    r"""
+    A connected client with the consumer groups it has joined, as `get_me`
+    and `get_client` return it.
+    """
+    @property
+    def client_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the client.
+        """
+    @property
+    def user_id(self) -> builtins.int | None:
+        r"""
+        The unique identifier (numeric) of the user the client logged in as,
+        or `None` when the client is not logged in.
+        """
+    @property
+    def address(self) -> builtins.str:
+        r"""
+        The address of the client as the server sees it, for example
+        `192.0.2.10:52344`.
+        """
+    @property
+    def transport(self) -> builtins.str:
+        r"""
+        The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+        `"Unknown"` for a transport this SDK does not know. A TLS connection
+        reports its base transport. The server tracks HTTP clients separately,
+        so `get_client` and `get_clients` never return one.
+        """
+    @property
+    def consumer_groups_count(self) -> builtins.int:
+        r"""
+        The number of consumer groups the client has joined.
+        """
+    @property
+    def consumer_groups(self) -> builtins.list[ConsumerGroupInfo]:
+        r"""
+        The consumer groups the client has joined.
+
+        Each read builds a new list of new objects. `ConsumerGroupInfo` has no
+        `__eq__`, so `==` between groups from two reads is `False`. Compare
+        their ids instead.
+        """
+
+@typing.final
 class CommitAfter:
     r"""
     When a message counts for `CommitPolicy.Auto`.
@@ -609,6 +696,27 @@ class ConsumerGroupDetails:
     def members(self) -> builtins.list[ConsumerGroupMember]:
         r"""
         Gets the collection of members in the consumer group.
+        """
+
+@typing.final
+class ConsumerGroupInfo:
+    r"""
+    A consumer group a client has joined.
+    """
+    @property
+    def stream_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the stream.
+        """
+    @property
+    def topic_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the topic within the stream.
+        """
+    @property
+    def group_id(self) -> builtins.int:
+        r"""
+        The unique identifier (numeric) of the consumer group within the topic.
         """
 
 @typing.final
@@ -1314,6 +1422,70 @@ class IggyClient:
             RuntimeError: If the client is not connected, the session is not
                 authenticated, the user lacks the permission, or the request
                 fails.
+        """
+    def get_me(self) -> collections.abc.Awaitable[ClientInfoDetails]:
+        r"""
+        Get the info about this client: its connection, the user it logged in
+        as and the consumer groups it has joined.
+
+        Requires an authenticated session. Unlike `get_client` and
+        `get_clients`, it needs no permission.
+
+        Returns:
+            An awaitable that resolves to `ClientInfoDetails`.
+
+        Raises:
+            IggyError: If the client is not connected, the session is not
+                authenticated, or the request fails. Over HTTP it always
+                raises `Feature is unavailable`, because the HTTP client does
+                not implement it.
+        """
+    def get_client(
+        self, client_id: builtins.int
+    ) -> collections.abc.Awaitable[ClientInfoDetails | None]:
+        r"""
+        Get the info about a client connected to the server node that answers
+        the request, by its id.
+
+        Requires an authenticated session whose user holds the `read_servers`
+        or `manage_servers` global permission.
+
+        The server gathers the clients from every shard and skips a shard that
+        does not answer in time, so a connected client can resolve to `None`.
+
+        Args:
+            client_id: The id that `get_me` and `get_clients` report as
+                `client_id`.
+
+        Returns:
+            An awaitable that resolves to `ClientInfoDetails`, or to `None` if
+            no client on that node has the id.
+
+        Raises:
+            OverflowError: If `client_id` is outside the unsigned 32-bit range.
+                The call raises it before it returns the awaitable.
+            IggyError: If the client is not connected, the session is not
+                authenticated, or the request fails. A user without the
+                permission gets the unauthorized code.
+        """
+    def get_clients(self) -> collections.abc.Awaitable[list[ClientInfo]]:
+        r"""
+        Get the info about every client connected to the server node that
+        answers the request.
+
+        Requires an authenticated session whose user holds the `read_servers`
+        or `manage_servers` global permission.
+
+        The server gathers the clients from every shard and leaves out a shard
+        that does not answer in time, so the list can miss connected clients.
+
+        Returns:
+            An awaitable that resolves to `list[ClientInfo]`.
+
+        Raises:
+            IggyError: If the client is not connected, the session is not
+                authenticated, or the request fails. A user without the
+                permission gets the unauthorized code.
         """
     def snapshot(
         self,
