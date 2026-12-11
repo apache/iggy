@@ -40,10 +40,9 @@ final class NoQuorumTest extends TestCase
         $error = assert_throws(static fn () => $client->loginUser(
             env_or_default('IGGY_ROOT_USERNAME', 'iggy'),
             env_or_default('IGGY_ROOT_PASSWORD', 'iggy'),
-        ));
+        ), 'Request transiently not accepted');
 
         assert_instance_of(IggyException::class, $error);
         assert_same(self::TRANSIENT_NOT_ACCEPTED_CODE, $error->getCode());
-        assert_true(str_contains($error->getMessage(), 'Request transiently not accepted'), $error->getMessage());
     }
 }

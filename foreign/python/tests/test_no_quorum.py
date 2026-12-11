@@ -28,6 +28,9 @@ import pytest
 from apache_iggy import IggyClient, IggyError
 
 
+# The default timeout of 30 seconds starts before the sign-in deadline of the SDK,
+# which is also 30 seconds, so it could stop the test before the expected error.
+@pytest.mark.timeout(60)
 @pytest.mark.asyncio
 async def test_sign_in_without_quorum_fails_as_transiently_not_accepted():
     """The node never commits a sign-in, so the call fails at its deadline."""
