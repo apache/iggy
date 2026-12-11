@@ -62,7 +62,7 @@ use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
 use configs::server::ServerConfig;
 use iggy_common::{
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
+    ActivateRelease, EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
@@ -605,6 +605,10 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         .route(
             "/cluster/metadata/voters",
             post(manage_cluster_with::<PromoteMetadataVoters>),
+        )
+        .route(
+            "/cluster/activations",
+            post(manage_cluster_with::<ActivateRelease>),
         )
         .route(
             "/cluster/metadata/voters/remove",

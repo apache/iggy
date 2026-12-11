@@ -590,7 +590,6 @@ async fn served_metadata_repair() -> ServedMetadataRepair {
         for peer in (0..REPLICAS).filter(|peer| *peer != replica) {
             crate::test_support::connect_replica_on(&bus, peer, 1);
         }
-        let (mut owner, inbox_owner) = test_owner(&bus, None);
         let consensus = VsrConsensus::new(
             1,
             replica,
@@ -606,6 +605,7 @@ async fn served_metadata_repair() -> ServedMetadataRepair {
             PrepareJournal::open(&directory.path().join(format!("metadata-{replica}.wal")), 0)
                 .await
                 .unwrap();
+        let (mut owner, inbox_owner) = test_owner(&bus, None);
         owner.plane.inner_mut().0 = IggyMetadata::new(
             Some(consensus),
             Some(journal),

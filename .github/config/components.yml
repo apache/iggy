@@ -179,6 +179,21 @@ components:
     tasks:
       - "test-storage-compat"
 
+  rust-scaling-compat:
+    depends_on:
+      - "rust-storage-compat"
+      - "rust-sdk"
+      - "rust-object-store"
+    paths:
+      - "core/message_bus/**"
+      - "core/integration/tests/cluster/**"
+      - "core/integration/tests/server/geo_grow_partitions_fs.rs"
+      - "core/integration/tests/server/mod.rs"
+      - "core/integration/tests/server/raw_tcp.rs"
+      - "scripts/ci/scaling-compat.sh"
+    tasks:
+      - "test-scaling-compat"
+
   # Standalone simulation tool, does NOT affect server binary or foreign SDKs.
   # Split from rust-cluster to avoid triggering SDK tests on simulator-only changes.
   rust-simulator:

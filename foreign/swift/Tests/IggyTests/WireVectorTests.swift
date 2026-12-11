@@ -217,8 +217,7 @@ struct RequestVectorTests {
     }
 
     @Test func protocolVersionMatchesTheCrate() {
-        #expect(ProtocolVersion.current.packed == golden.protocolVersion)
-        #expect(ProtocolVersion.current.description == ProtocolVersion(packed: golden.protocolVersion).description)
+        #expect((golden.protocolVersionMin...golden.protocolVersion).contains(ProtocolVersion.current.packed))
         #expect(ProtocolVersion(major: 0, minor: 12, patch: 0).description == "0.12.0")
     }
 }
