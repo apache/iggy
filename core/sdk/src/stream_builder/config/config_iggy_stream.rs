@@ -42,7 +42,8 @@ use bon::Builder;
 ///
 /// # Examples
 ///
-/// One topic, a batch of 100 messages sent every second, and polls that wait up to one second:
+/// One topic, at most 100 messages per request and one second between sequential sends, and polls
+/// that wait up to one second:
 ///
 /// ```rust
 /// use iggy::prelude::*;
@@ -166,8 +167,8 @@ impl IggyStreamConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`IggyError::InvalidIdentifier`] when `stream` or `topic` is not a valid
-    /// identifier.
+    /// Returns [`IggyError::InvalidIdentifier`] when `stream`, `topic` or the group name
+    /// `consumer-{stream}-{topic}` is not a valid identifier, for example longer than 255 bytes.
     pub fn from_stream_topic(
         stream: &str,
         topic: &str,

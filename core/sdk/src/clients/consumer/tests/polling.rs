@@ -29,8 +29,9 @@ use bytes::Bytes;
 use futures::future::lazy;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CONSUMER_GROUP_CODE, GET_STREAM_CODE, JOIN_CONSUMER_GROUP_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
+    FETCH_MESSAGES_CODE, GET_CONSUMER_GROUP_CODE, GET_STREAM_CODE, GET_TOPIC_CODE,
+    JOIN_CONSUMER_GROUP_CODE, POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+    SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy;
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
@@ -695,6 +696,35 @@ async fn given_an_uncertain_join_when_initializing_again_should_abandon_it_and_j
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_topic_that_appears_on_the_last_retry_when_initializing_should_wait_before_each_lookup()
+ {
+    const RETRIES: u32 = 2;
+    let interval = NonZeroIggyDuration::ONE_SECOND;
+    let (client, cluster) = connect_to_three_replicas().await;
+    cluster.script(
+        &endpoint(METADATA_PRIMARY),
+        GET_TOPIC_CODE,
+        repeat_n(Answer::Body(Vec::new()), RETRIES as usize),
+    );
+    answer_lookups(&cluster);
+    let mut consumer = builder_on(client, standalone())
+        .partitions([POLLED_PARTITION])
+        .polling_strategy(PollingStrategy::first())
+        .init_retries(RETRIES, interval)
+        .build();
+    let started = Instant::now();
+
+    consumer.init().await.unwrap();
+
+    assert_eq!(cluster.count(GET_TOPIC_CODE), RETRIES as usize + 1);
+    assert!(
+        started.elapsed() >= interval.get_duration() * RETRIES,
+        "every retry waits one interval before its lookup, waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_another_callers_uncertain_join_when_initializing_a_group_should_leave_it_retained() {
     let (client, cluster) = connect_to_three_replicas().await;
     let mut consumer = builder_on(client, group()).build();
@@ -865,7 +895,10 @@ async fn given_the_default_client_commit_and_next_when_consuming_callbacks_shoul
         1,
         "a run warns once, not per message: {warnings:?}"
     );
-    assert!(warnings[0].contains("never stores offsets"), "{warnings:?}");
+    assert!(
+        warnings[0].contains("stores no offsets unless the handler commits"),
+        "{warnings:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

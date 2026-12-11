@@ -750,23 +750,19 @@ impl IggyConsumer {
                 warn!(
                     "Stream: {stream_id} does not exist. Retrying ({retries}/{init_retries}) in {interval}...",
                 );
-                let _: time::Instant = timer.tick().await;
-                stream = client.get_stream(stream_id).await?;
+            } else {
+                warn!(
+                    "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
+                );
             }
+            let _: time::Instant = timer.tick().await;
 
             if stream.is_none() {
-                continue;
+                stream = client.get_stream(stream_id).await?;
             }
-
-            topic = client.get_topic(stream_id, topic_id).await?;
-            if topic.is_some() {
-                break;
+            if stream.is_some() {
+                topic = client.get_topic(stream_id, topic_id).await?;
             }
-
-            warn!(
-                "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
-            );
-            let _: time::Instant = timer.tick().await;
         }
 
         let Some(stream) = stream else {

@@ -55,43 +55,13 @@ use tracing::trace;
 ///
 /// Only the producer half creates a stream and topic, so if the
 /// consumer half names a topic that the producer half does not create, [`IggyConsumer::init()`]
-/// spends [`init_retries()`] and then fails with [`IggyError::TopicNameNotFound`]/ [`IggyError::TopicNameNotFound`].
+/// spends [`init_retries()`] and then fails with [`IggyError::StreamNameNotFound`] or
+/// [`IggyError::TopicNameNotFound`].
 /// Ensure both point to the same stream and topic unless the other topic exists already.
 ///
 /// # Examples
 ///
-/// Build a pair for one topic, send a message, and read it back:
-///
-/// ```rust,no_run
-/// use futures_util::StreamExt;
-/// use iggy::prelude::*;
-/// use std::str::FromStr;
-///
-/// # async fn example() -> Result<(), IggyError> {
-/// let client = IggyClient::from_connection_string("iggy://iggy:iggy@localhost:8090")?;
-/// client.connect().await?;
-///
-/// let config = IggyStreamConfig::from_stream_topic(
-///     "my-stream",
-///     "my-topic",
-///     100,
-///     IggyDuration::new_from_secs(1),
-///     PollOptions::wait(IggyDuration::ONE_SECOND),
-/// )?;
-/// let (producer, mut consumer) = IggyStream::build(&client, &config).await?;
-///
-/// producer.send_one(IggyMessage::from_str("hello")?).await?;
-///
-/// if let Some(Ok(received)) = consumer.next().await {
-///     println!("Offset: {}", received.message.header.offset);
-/// }
-///
-/// consumer.shutdown().await?;
-/// producer.shutdown().await;
-/// client.shutdown().await?;
-/// # Ok(())
-/// # }
-/// ```
+/// The [module example](crate::stream_builder#examples) sends one message and reads it back.
 ///
 /// Hand the consumer to a task that runs the read loop for you, and stop it with a signal:
 ///
@@ -116,7 +86,10 @@ use tracing::trace;
 ///     "my-topic",
 ///     100,
 ///     IggyDuration::new_from_secs(1),
-///     PollOptions::wait(IggyDuration::ONE_SECOND),
+///     PollOptions {
+///         commit: CommitPolicy::Auto(AutoCommit::default()),
+///         ..PollOptions::wait(IggyDuration::ONE_SECOND)
+///     },
 /// )?;
 /// let (client, producer, mut consumer) = IggyStream::with_client_from_connection_string(
 ///     "iggy://iggy:iggy@localhost:8090",
@@ -126,9 +99,10 @@ use tracing::trace;
 ///
 /// let (sender, receiver) = oneshot::channel();
 /// let reader = tokio::spawn(async move {
-///     consumer.consume_messages(&PrintMessage, receiver).await?;
-///     // The loop leaves the consumer usable, so store the offsets and leave the group here.
-///     consumer.shutdown().await
+///     let consumed = consumer.consume_messages(&PrintMessage, receiver).await;
+///     // The loop leaves the consumer usable, so store the counted offsets and leave the group.
+///     consumer.shutdown().await?;
+///     consumed.map_err(IggyError::from)
 /// });
 ///
 /// producer.send_one(IggyMessage::from_str("hello")?).await?;
@@ -145,10 +119,12 @@ use tracing::trace;
 /// # What you give up
 ///
 /// The producer is always a direct producer with [`batch_length()`] messages per request and
-/// [`linger_time()`] between calls. For a `ConsumerKind::ConsumerGroup` the consumer always creates its group when it is missing, and
+/// [`linger_time()`] between sequential calls. For a `ConsumerKind::ConsumerGroup` the consumer always creates its group when it is missing, and
 /// always joins it. Build through [`IggyClient::producer()`], [`IggyClient::consumer()`] or
-/// [`IggyClient::consumer_group()`] when you need another mode, a custom [`Partitioner`], or an
-/// option that [`IggyStreamConfig`] does not carry.
+/// [`IggyClient::consumer_group()`] when you need another mode, a [`Partitioner`] other than the
+/// one of the client, or an option that [`IggyStreamConfig`] does not carry. The producer takes
+/// the [`Partitioner`] of the client, and that partitioner takes precedence over the
+/// partitioning of the configuration.
 ///
 /// # Shutting down
 ///

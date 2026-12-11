@@ -117,8 +117,8 @@ const DEFAULT_PARTITION_ID: u32 = 0;
 /// # }
 /// ```
 ///
-/// A group that creates the topic it reads, resumes from the stored offset, and stores an offset
-/// once a message has been handled:
+/// A group that creates the topic it reads, resumes from the stored offset, and counts a message
+/// once it has been handled:
 ///
 /// ```rust
 /// use iggy::prelude::*;
@@ -148,7 +148,9 @@ const DEFAULT_PARTITION_ID: u32 = 0;
 /// [`AutoCommit::default()`](crate::prelude::AutoCommit) counts a message under
 /// [`CommitAfter::Processing`](crate::prelude::CommitAfter::Processing). On the stream that is
 /// when the next message is asked for. Under
-/// [`IggyConsumerMessageExt::consume_messages`] it is when the handler returned `Ok`.
+/// [`IggyConsumerMessageExt::consume_messages`] it is when the handler returned `Ok`. It stores
+/// the latest counted position every five seconds or every 10,000 counted messages of a
+/// partition, and on shutdown.
 ///
 /// [`CommitPolicy`]: crate::prelude::CommitPolicy
 /// [`CommitPolicy::Auto`]: crate::prelude::CommitPolicy::Auto
@@ -337,8 +339,8 @@ impl IggyConsumerConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`IggyError::InvalidIdentifier`] when `stream` or `topic` is not a valid
-    /// identifier.
+    /// Returns [`IggyError::InvalidIdentifier`] when `stream`, `topic` or the group name
+    /// `consumer-{stream}-{topic}` is not a valid identifier, for example longer than 255 bytes.
     ///
     /// [`PollingStrategy::next()`]: crate::prelude::PollingStrategy::next
     pub fn from_stream_topic(
@@ -349,6 +351,9 @@ impl IggyConsumerConfig {
         // Validate stream and topic names. Returns IggyError if names are not allowed.
         let _: Identifier = Identifier::named(stream)?;
         let _: Identifier = Identifier::named(topic)?;
+        let consumer_name = format!("consumer-{stream}-{topic}");
+        // The group is named after both, so two valid names can still make it too long.
+        let _: Identifier = Identifier::named(&consumer_name)?;
 
         Ok(Self {
             stream_name: stream.to_string(),
@@ -357,7 +362,7 @@ impl IggyConsumerConfig {
             prefetch_messages: None,
             create_stream_if_not_exists: false,
             create_topic_if_not_exists: false,
-            consumer_name: format!("consumer-{stream}-{topic}"),
+            consumer_name,
             consumer_kind: ConsumerKind::ConsumerGroup,
             poll_options,
             polling_strategy: PollingStrategy::next(),
@@ -525,6 +530,7 @@ impl IggyConsumerConfig {
 mod tests {
     use super::*;
     use crate::prelude::{CommitPolicy, IggyDuration};
+    use iggy_common::MAX_NAME_LENGTH;
     use std::time::Duration;
 
     const POLL_COUNT: u32 = 100;
@@ -675,6 +681,30 @@ mod tests {
         assert_eq!(config.poll_options(), options);
         assert_eq!(config.polling_strategy(), PollingStrategy::next());
         assert_eq!(config.partitions_count(), 1);
+    }
+
+    #[test]
+    fn given_names_whose_group_name_passes_the_limit_when_created_from_stream_topic_should_refuse_them()
+     {
+        let stream = "s".repeat(MAX_NAME_LENGTH / 2);
+        let longest_topic = MAX_NAME_LENGTH - format!("consumer-{stream}-").len();
+
+        let fits = IggyConsumerConfig::from_stream_topic(
+            &stream,
+            &"t".repeat(longest_topic),
+            poll_options(),
+        );
+        let too_long = IggyConsumerConfig::from_stream_topic(
+            &stream,
+            &"t".repeat(longest_topic + 1),
+            poll_options(),
+        );
+
+        assert_eq!(
+            fits.map(|config| config.consumer_name().len()).ok(),
+            Some(MAX_NAME_LENGTH)
+        );
+        assert!(matches!(too_long, Err(IggyError::InvalidIdentifier)));
     }
 
     #[test]

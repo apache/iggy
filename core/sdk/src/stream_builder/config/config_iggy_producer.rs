@@ -47,9 +47,10 @@ const DEFAULT_LINGER_TIME: Duration = Duration::from_millis(5);
 ///
 /// # Fields and defaults
 ///
-/// The defaults below are what [`default()`](Self::default) and
-/// [`from_stream_topic()`](Self::from_stream_topic) set. The builder only uses a default for
-/// [`topic_durability()`](Self::topic_durability), everything else needs to be provided..
+/// The defaults below are what [`default()`](Self::default) sets.
+/// [`from_stream_topic()`](Self::from_stream_topic) takes the stream, the topic,
+/// [`batch_length()`](Self::batch_length) and [`linger_time()`](Self::linger_time) from its
+/// arguments, and sets the rest the same way.
 ///
 /// | Field | Default | Controls |
 /// | --- | --- | --- |
@@ -57,7 +58,7 @@ const DEFAULT_LINGER_TIME: Duration = Duration::from_millis(5);
 /// | [`topic_partitions_count()`](Self::topic_partitions_count) | 1 | partitions of a topic the build creates |
 /// | [`topic_durability()`](Self::topic_durability) | [`Durability::Replicated`] | durability of a topic the build creates |
 /// | [`batch_length()`](Self::batch_length) | 100 | messages per request |
-/// | [`linger_time()`](Self::linger_time) | 5 milliseconds | smallest gap between two send calls |
+/// | [`linger_time()`](Self::linger_time) | 5 milliseconds | smallest gap between sequential send calls |
 /// | [`partitioning()`](Self::partitioning) | [`Partitioning::balanced()`] | which partition a batch lands in |
 /// | [`encryptor()`](Self::encryptor) | none | encrypting payloads and user headers |
 ///
@@ -263,13 +264,13 @@ impl IggyProducerConfig {
         &self.topic_name
     }
 
-    /// Returns how many messages one request carries at most.
+    /// Returns how many messages one request carries at most. Zero means the SDK maximum.
     #[must_use]
     pub const fn batch_length(&self) -> u32 {
         self.batch_length
     }
 
-    /// Returns the smallest gap the producer keeps between two send calls.
+    /// Returns the smallest gap the producer keeps between sequential send calls.
     #[must_use]
     pub const fn linger_time(&self) -> IggyDuration {
         self.linger_time
@@ -288,7 +289,8 @@ impl IggyProducerConfig {
         self
     }
 
-    /// Returns the durability of the topic.
+    /// Returns the durability that a topic created by the build gets. An existing topic keeps
+    /// its own.
     #[must_use]
     pub const fn topic_durability(&self) -> Durability {
         self.topic_durability

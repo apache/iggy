@@ -70,7 +70,7 @@ use tracing::trace;
 ///
 /// A consumer built as `ConsumerKind::ConsumerGroup` here always creates its group when the group is missing, and always joins it.
 /// Build through [`IggyClient::consumer()`] or [`IggyClient::consumer_group()`] when you need to
-/// replay messages, set the offset drain timeout, or join the group yourself.
+/// replay messages, set the offset drain timeout, or leave a missing group uncreated.
 ///
 /// # Defaults worth knowing
 ///
@@ -112,7 +112,13 @@ use tracing::trace;
 /// while let Some(received) = consumer.next().await {
 ///     match received {
 ///         Ok(received) => println!("Offset: {}", received.message.header.offset),
-///         Err(error) => eprintln!("Failed to read a message: {error}"),
+///         Err(error) => {
+///             eprintln!("Failed to read a message: {error}");
+///             // Errors such as HistoryUnavailable stop a partition until the caller seeks.
+///             if consumer.read_error_ends_consumption(&error).await {
+///                 break;
+///             }
+///         }
 ///     }
 /// }
 ///
@@ -122,8 +128,8 @@ use tracing::trace;
 /// # }
 /// ```
 ///
-/// A group member that creates the topic it reads, resumes from the stored offset, and stores an
-/// offset once a message has been handled:
+/// A group member that creates the topic it reads, resumes from the stored offset, and counts a
+/// message once it has been handled:
 ///
 /// ```rust,no_run
 /// use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
@@ -169,10 +175,11 @@ use tracing::trace;
 /// });
 ///
 /// // Under CommitAfter::Processing, a message counts once the handler returned Ok.
-/// consumer.consume_messages(&PrintMessage, receiver).await?;
+/// let consumed = consumer.consume_messages(&PrintMessage, receiver).await;
 ///
 /// consumer.shutdown().await?;
 /// client.shutdown().await?;
+/// consumed?;
 /// # Ok(())
 /// # }
 /// ```
@@ -180,8 +187,10 @@ use tracing::trace;
 /// # Shutting down
 ///
 /// `IggyStreamConsumer` builds the consumer and then steps out of the way, so stopping it is your
-/// job. [`IggyConsumer::shutdown()`] stores the counted offsets and leaves the group, and
-/// [`IggyClient::shutdown()`] closes the connection.
+/// job. [`IggyConsumer::shutdown()`] tries to store the counted offsets within the offset drain
+/// timeout, five seconds by default, and leaves the group. It logs a failed store and does not
+/// return it, so commit a checkpoint with [`IggyConsumer::commit()`] when you need to know that
+/// the offset is stored. [`IggyClient::shutdown()`] closes the connection.
 ///
 /// [`CommitPolicy`]: crate::prelude::CommitPolicy
 /// [`CommitPolicy::Auto`]: crate::prelude::CommitPolicy::Auto
@@ -195,6 +204,7 @@ use tracing::trace;
 /// [`IggyClient::consumer_group()`]: crate::prelude::IggyClient::consumer_group
 /// [`IggyClient::shutdown()`]: crate::prelude::Client::shutdown
 /// [`IggyConsumer`]: crate::prelude::IggyConsumer
+/// [`IggyConsumer::commit()`]: crate::prelude::IggyConsumer::commit
 /// [`IggyConsumer::init()`]: crate::prelude::IggyConsumer::init
 /// [`IggyConsumer::shutdown()`]: crate::prelude::IggyConsumer::shutdown
 /// [`IggyConsumerBuilder`]: crate::prelude::IggyConsumerBuilder

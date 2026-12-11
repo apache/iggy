@@ -60,10 +60,11 @@
 //!     let _ = sender.send(());
 //! });
 //!
-//! consumer.consume_messages(&PrintMessage, receiver).await?;
+//! let consumed = consumer.consume_messages(&PrintMessage, receiver).await;
 //!
 //! consumer.shutdown().await?;
 //! client.shutdown().await?;
+//! consumed?;
 //! # Ok(())
 //! # }
 //! ```

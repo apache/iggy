@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 ///
 /// # Examples
 ///
-/// Read a topic until Ctrl-C, then store the counted offsets and leave the group:
+/// Read a topic until Ctrl-C, then shut the consumer down, also after an error:
 ///
 /// ```rust,no_run
 /// use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
@@ -65,10 +65,11 @@ use tokio::sync::oneshot;
 ///     let _ = sender.send(());
 /// });
 ///
-/// consumer.consume_messages(&PrintMessage, receiver).await?;
+/// let consumed = consumer.consume_messages(&PrintMessage, receiver).await;
 ///
 /// consumer.shutdown().await?;
 /// client.shutdown().await?;
+/// consumed?;
 /// # Ok(())
 /// # }
 /// ```

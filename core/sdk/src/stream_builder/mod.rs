@@ -42,8 +42,9 @@
 //! [`IggyClient::consumer_group()`] when you need one of these:
 //!
 //! - A background producer. This module always builds a direct producer, see [`IggyProducer`].
-//! - A custom [`Partitioner`], or a producer that does not create its stream and topic.
-//! - A consumer that does not join or create its group, or that replays messages.
+//! - A [`Partitioner`] other than the one of the [`IggyClient`], or a producer that does not
+//!   create its stream and topic.
+//! - A consumer that does not create a missing group, or that replays messages.
 //! - Any option this module does not carry, such as the expiry and the size limit of a topic.
 //!
 //! # Reading the messages

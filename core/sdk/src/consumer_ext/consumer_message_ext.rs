@@ -35,8 +35,8 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// dropped, or (3) the consumer has no more messages, as after
     /// [`shutdown()`](crate::prelude::IggyConsumer::shutdown).
     /// After the two signal cases the consumer stays usable, so call
-    /// [`shutdown()`](crate::prelude::IggyConsumer::shutdown) afterwards to store the counted
-    /// offsets and leave the consumer group.
+    /// [`shutdown()`](crate::prelude::IggyConsumer::shutdown) afterwards. It tries to store the
+    /// counted offsets and leaves the consumer group.
     ///
     /// # Committing after a message
     ///
@@ -46,14 +46,58 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// | Variant | The message counts |
     /// | --- | --- |
     /// | [`CommitAfter::Delivery`] | before the handler runs |
-    /// | [`CommitAfter::Processing`] | after the handler returns `Ok`. A handler that fails ends the loop with its error, and its message stays uncounted, so the next run reads it again |
-    /// | [`CommitAfter::Marked`] | never from this loop, because the handler gets no checkpoint to mark |
+    /// | [`CommitAfter::Processing`] | after the handler returns `Ok`. A handler that fails ends the loop with its error, and its message stays uncounted. A new consumer reads it again from the stored offset. Another call on this consumer goes on after it, so the next success counts past it |
+    /// | [`CommitAfter::Marked`] | when the handler marks its checkpoint, see below |
     ///
     /// A counted message is not stored at once. The consumer stores the latest counted position
-    /// at the interval or event of [`AutoCommit`], and on shutdown. Under
-    /// [`CommitPolicy::Manual`] the handler gets no handle to commit with, so with
-    /// [`PollingStrategy::next()`] each run reads the same messages again. The loop logs a
-    /// warning for that case.
+    /// at the interval or event of [`AutoCommit`], and on shutdown.
+    ///
+    /// The loop hands the handler only the message. To mark or commit it, give the handler the
+    /// [`IggyConsumerState`] of [`state()`] before the loop starts, and pass
+    /// [`ReceivedMessage::checkpoint()`] to [`mark()`] under [`CommitAfter::Marked`] or to
+    /// [`commit()`] under [`CommitPolicy::Manual`]. Under [`CommitPolicy::Manual`] with
+    /// [`PollingStrategy::next()`], a run without commits reads the same messages again. The loop
+    /// cannot see the commits of a handler, so it logs a warning for that pair at the start.
+    ///
+    /// # Examples
+    ///
+    /// A handler that marks each message once it is handled, for a consumer that runs with
+    /// [`CommitAfter::Marked`]:
+    ///
+    /// ```rust,no_run
+    /// use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
+    /// use iggy::prelude::*;
+    /// use tokio::sync::oneshot;
+    ///
+    /// struct MarkMessage {
+    ///     state: IggyConsumerState,
+    /// }
+    ///
+    /// impl MessageConsumer for MarkMessage {
+    ///     async fn consume(&self, message: ReceivedMessage) -> Result<(), IggyError> {
+    ///         println!("Offset: {}", message.message.header.offset);
+    ///         self.state.mark(message.checkpoint())
+    ///     }
+    /// }
+    ///
+    /// # async fn example(mut consumer: IggyConsumer) -> Result<(), IggyError> {
+    /// let handler = MarkMessage {
+    ///     state: consumer.state(),
+    /// };
+    ///
+    /// let (sender, receiver) = oneshot::channel();
+    /// tokio::spawn(async move {
+    ///     tokio::signal::ctrl_c().await.expect("failed to listen for ctrl-c");
+    ///     let _ = sender.send(());
+    /// });
+    ///
+    /// let consumed = consumer.consume_messages(&handler, receiver).await;
+    ///
+    /// consumer.shutdown().await?;
+    /// consumed?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -106,7 +150,12 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// [`CommitAfter::Processing`]: crate::prelude::CommitAfter::Processing
     /// [`CommitPolicy::Auto`]: crate::prelude::CommitPolicy::Auto
     /// [`CommitPolicy::Manual`]: crate::prelude::CommitPolicy::Manual
+    /// [`IggyConsumerState`]: crate::prelude::IggyConsumerState
     /// [`PollingStrategy::next()`]: crate::prelude::PollingStrategy::next
+    /// [`ReceivedMessage::checkpoint()`]: crate::prelude::ReceivedMessage::checkpoint
+    /// [`commit()`]: crate::prelude::IggyConsumerState::commit
+    /// [`mark()`]: crate::prelude::IggyConsumerState::mark
+    /// [`state()`]: crate::prelude::IggyConsumer::state
     async fn consume_messages<P>(
         &mut self,
         message_consumer: &'a P,
@@ -115,10 +164,11 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     where
         P: MessageConsumer + Sync,
     {
-        // Unlike a caller of `next()`, a message consumer gets no handle to commit with.
+        // The loop cannot see whether the handler commits through `state()`, so it warns on the
+        // policy alone.
         if self.relies_on_manual_commits() {
             warn!(
-                "Consumer: {name} on topic: {topic} and stream: {stream} never stores offsets, because it runs with CommitPolicy::Manual. With PollingStrategy::next(), each restart reads the same messages again. Set CommitPolicy::Auto in the poll options to store them.",
+                "Consumer: {name} on topic: {topic} and stream: {stream} runs with CommitPolicy::Manual, so it stores no offsets unless the handler commits them through consumer.state(). With PollingStrategy::next(), each restart reads the uncommitted messages again. Set CommitPolicy::Auto in the poll options to store them.",
                 name = self.name(),
                 topic = self.topic(),
                 stream = self.stream()

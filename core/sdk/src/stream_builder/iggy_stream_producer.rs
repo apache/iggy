@@ -44,16 +44,20 @@ use tracing::trace;
 /// | --- | --- |
 /// | [`stream_name()`], [`topic_name()`] | where messages are appended |
 /// | [`topic_partitions_count()`] | partitions of a topic this call creates |
-/// | [`topic_durability()`] | [`Durability`] of the topic |
+/// | [`topic_durability()`] | [`Durability`] of a topic this call creates. An existing topic keeps its own |
 /// | [`batch_length()`], [`linger_time()`] | the [`DirectConfig`] of the producer |
 /// | [`partitioning()`] | which partition a batch lands in |
 /// | [`encryptor()`] | encrypting payloads and user headers, and it replaces the client's own |
 ///
+/// The producer takes the [`Partitioner`] of the client, if it has one, such as one set with
+/// [`IggyClientBuilder::with_partitioner()`]. That partitioner takes precedence over
+/// [`partitioning()`]. A client from a connection string has none.
+///
 /// The stream and the topic are always created when they are missing. A topic created here gets
 /// the server defaults for message expiry and maximum size. The producer is always a direct
 /// producer, so every [`send()`] awaits the server. Build through [`IggyClient::producer()`] when
-/// you need a background producer, a custom [`Partitioner`], or a producer that leaves the stream
-/// and the topic alone.
+/// you need a background producer, a [`Partitioner`] other than the one of the client, or a
+/// producer that leaves the stream and the topic alone.
 ///
 /// # Examples
 ///
@@ -119,6 +123,7 @@ use tracing::trace;
 /// [`IggyStream`]: crate::prelude::IggyStream
 /// [`IggyClient::producer()`]: crate::prelude::IggyClient::producer
 /// [`IggyClient::shutdown()`]: crate::prelude::Client::shutdown
+/// [`IggyClientBuilder::with_partitioner()`]: crate::prelude::IggyClientBuilder::with_partitioner
 /// [`IggyProducer`]: crate::prelude::IggyProducer
 /// [`IggyProducer::init()`]: crate::prelude::IggyProducer::init
 /// [`IggyProducer::shutdown()`]: crate::prelude::IggyProducer::shutdown
