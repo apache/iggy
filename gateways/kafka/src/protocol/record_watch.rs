@@ -191,6 +191,8 @@ async fn run<S: RecordSource>(
 ) {
     let mut watcher = Watcher::new(place, shares);
     let mut tasks: FuturesUnordered<Task<'_>> = FuturesUnordered::new();
+    // One timer for the whole watch, reset when the next look moves, so an event costs no timer.
+    let mut look = pin!(sleep_until(Instant::now() + RECORD_WAIT));
     loop {
         // Before the waits are read, so a Fetch that starts to wait meanwhile ends the select.
         let mut new_waits = pin!(watch.new_waits());
@@ -203,12 +205,15 @@ async fn run<S: RecordSource>(
             }
             continue;
         }
+        if look.deadline() != next {
+            look.as_mut().reset(next);
+        }
         let event = tokio::select! {
             biased;
             () = source.closed() => return,
             Some(event) = tasks.next() => Some(event),
             () = &mut new_waits => None,
-            () = sleep_until(next) => None,
+            () = &mut look => None,
         };
         if let Some(event) = event {
             watcher.handle(event, &watch, &topic, Instant::now());

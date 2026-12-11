@@ -669,8 +669,8 @@ impl<'a> Fetch<'a> {
             }
             let now = Instant::now();
             let mut raised = false;
-            for &topic in waits.keys() {
-                raised |= raise_to_seen(&mut probes[topic], &board.seen(self.topics[topic], now));
+            for (&topic, wait) in &waits {
+                raised |= raise_to_seen(&mut probes[topic], &wait.seen(now));
             }
             if (raised || !first)
                 && ready(&self.wanted, held, &probes, self.response_bytes, min_bytes)

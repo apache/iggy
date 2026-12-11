@@ -239,6 +239,18 @@ impl Topic {
         }
     }
 
+    /// The end of each partition that a record wait saw within [`SEEN_TTL`] before `now`.
+    fn seen_ends(&self, now: Instant) -> Vec<SeenEnd> {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let ends = seen
+            .values()
+            .filter(|&&(_, at)| now.saturating_duration_since(at) < SEEN_TTL)
+            .map(|&(end, _)| end)
+            .collect();
+        drop(seen);
+        ends
+    }
+
     /// Whether a Fetch waits on a partition of the topic now.
     fn waiting(&self) -> bool {
         !self
@@ -368,14 +380,7 @@ impl ProbeBoard {
             return Vec::new();
         };
         drop(topics);
-        let seen = topic.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let ends = seen
-            .values()
-            .filter(|&&(_, at)| now.saturating_duration_since(at) < SEEN_TTL)
-            .map(|&(end, _)| end)
-            .collect();
-        drop(seen);
-        ends
+        topic.seen_ends(now)
     }
 
     /// Runs the future that `run` makes as the record watch of `topic`, on a task of its own,
@@ -465,6 +470,12 @@ impl WaitGuard {
         });
         drop(covers);
         covered
+    }
+
+    /// [`ProbeBoard::seen`] of the topic of this wait, with no look-up on the board.
+    #[must_use]
+    pub fn seen(&self, now: Instant) -> Vec<SeenEnd> {
+        self.topic.seen_ends(now)
     }
 
     /// Whether a record wait handed this wait records that it did not take yet.
