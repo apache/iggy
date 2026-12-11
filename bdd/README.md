@@ -51,7 +51,7 @@ bdd/
 ```bash
 # Usage: ../scripts/run-bdd-tests.sh [--coverage] <sdk> [feature]
 #   sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean  (default: all)
-#   feature: basic_messaging | raw_command | metadata_changes | deferred_polling | all  (default: all)
+#   feature: basic_messaging | raw_command | deferred_polling | all  (default: all)
 
 # Run all features for all SDKs
 ../scripts/run-bdd-tests.sh all

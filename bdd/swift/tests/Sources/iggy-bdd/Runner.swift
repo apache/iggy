@@ -131,9 +131,8 @@ final class World: @unchecked Sendable {
         return client
     }
 
-    /// Signs back in as root when a step switched users, deletes what the
-    /// scenario created, and shuts the client down. A failed cleanup fails
-    /// the scenario, since it would leak into the next one.
+    /// Deletes what the scenario created and shuts the client down. A failed
+    /// cleanup fails the scenario, since it would leak into the next one.
     func tearDown() async -> [any Error] {
         poll?.cancel()
         if let reader {

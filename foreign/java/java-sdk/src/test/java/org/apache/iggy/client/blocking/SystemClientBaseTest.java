@@ -262,6 +262,7 @@ public abstract class SystemClientBaseTest extends IntegrationTest {
         assertThat(topic.partitionsCount()).isEqualTo(1L);
         assertThat(topic.derivedOptions()).containsKey("segment_size");
         client.streams().deleteStream(stream.id());
+        createdStreamIds.remove(stream.id());
     }
 
     @Test

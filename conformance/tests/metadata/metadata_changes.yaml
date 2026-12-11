@@ -61,7 +61,7 @@ tests:
             - {kind: stream_updated, stream_id: {$$ref: stream_id}, name: changes-follow-renamed, actor_user_id: 0}
             - {kind: stream_deleted, stream_id: {$$ref: stream_id}, actor_user_id: 0}
 
-  - description: Filter changes by group, and check that a topic record carries the creation op of its stream.
+  - description: Filter changes by group.
     create_entities:
       - client: {id: client0}
     operations:
@@ -84,6 +84,7 @@ tests:
           status: ok
           records:
             - {kind: topic_created, stream_id: {$$ref: stream_id}, name: events}
+      # A topic record carries the creation op of its stream.
       - object: client0
         name: get_metadata_changes
         arguments: {start: {after: {$$ref: cursor}}, groups: [streams, topics], limit: 100}
@@ -91,8 +92,25 @@ tests:
         expect_result:
           status: ok
           records:
-            - {kind: stream_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$capture: created_op}}
+            - kind: stream_created
+              stream_id: {$$ref: stream_id}
+              op: {$$capture: created_op}
+              stream_created_op: {$$ref: created_op}
             - {kind: topic_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$ref: created_op}}
+      # The purge before the next test would delete this stream in two phases, and the record of
+      # that delete could land after the cursor of the next test. This delete waits for the record.
+      - object: admin
+        name: delete_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+      - object: client0
+        name: get_metadata_changes
+        arguments: {start: {after: {$$ref: cursor}}, groups: [streams], limit: 100}
+        eventually: 10s
+        expect_result:
+          status: ok
+          records:
+            - {kind: stream_created, stream_id: {$$ref: stream_id}}
+            - {kind: stream_deleted, stream_id: {$$ref: stream_id}}
 
   - description: Record a two-phase delete at its completion.
     create_entities:
@@ -119,7 +137,10 @@ tests:
         expect_result:
           status: ok
           records:
-            - {kind: stream_created, stream_id: {$$ref: stream_id}, stream_created_op: {$$capture: created_op}}
+            - kind: stream_created
+              stream_id: {$$ref: stream_id}
+              op: {$$capture: created_op}
+              stream_created_op: {$$ref: created_op}
             - kind: stream_deleted
               stream_id: {$$ref: stream_id}
               stream_created_op: {$$ref: created_op}

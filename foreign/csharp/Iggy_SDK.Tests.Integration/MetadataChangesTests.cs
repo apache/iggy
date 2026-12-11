@@ -328,10 +328,15 @@ public class MetadataChangesTests
 
         try
         {
-            var reader = await Fixture.CreateAuthenticatedClient(protocol, username, password);
+            // The client switches from root to the reader, so a session that kept the permissions
+            // of root would still read the changes.
+            var client = await Fixture.CreateAuthenticatedClient(protocol);
+            (await client.GetMetadataChangesAsync(new MetadataChangesQuery())).ShouldNotBeNull();
+            await client.LogoutUserAsync();
+            (await client.LoginUserAsync(username, password)).ShouldNotBeNull();
 
             var error = await Should.ThrowAsync<IggyInvalidStatusCodeException>(
-                reader.GetMetadataChangesAsync(new MetadataChangesQuery()));
+                client.GetMetadataChangesAsync(new MetadataChangesQuery()));
 
             error.StatusCode.ShouldBe(Unauthorized);
             error.FromServer.ShouldBeTrue();
