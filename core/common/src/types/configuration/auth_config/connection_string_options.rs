@@ -17,11 +17,22 @@
 
 use crate::{IggyError, NonZeroIggyDuration};
 
+/// The transport options of a connection string, the part after `?`.
 pub trait ConnectionStringOptions {
+    /// Retry limit of the transport: request retries for HTTP, reconnection
+    /// retries for the others. `None` means no limit.
     fn retries(&self) -> Option<u32>;
 
+    /// Interval between the heartbeats that the client sends to the server.
     fn heartbeat_interval(&self) -> NonZeroIggyDuration;
 
+    /// Parses `key=value` pairs joined by `&`. A key that is not set keeps its
+    /// default.
+    ///
+    /// # Errors
+    ///
+    /// `IggyError::InvalidConnectionString` for an unknown key, a pair without
+    /// exactly one `=`, or a value that does not parse.
     fn parse_options(options: &str) -> Result<Self, IggyError>
     where
         Self: Sized;

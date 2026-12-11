@@ -33,7 +33,7 @@ fn make_report_prepare(op: u64, commit: u64, body: &[u8]) -> Message<PrepareHead
     header.op = op;
     header.commit = commit;
     header.operation = Operation::ReportClusterTransition;
-    header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
+    header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).expect("capacity");
     header.checksum_body = checksum_body;
     Message::try_from(buffer).expect("prepare")
 }

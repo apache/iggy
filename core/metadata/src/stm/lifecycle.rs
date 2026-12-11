@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Deferred deletes.
+//!
+//! A delete of a stream, a topic, partitions or a consumer group first records
+//! a [`LifecycleIntent`] with one fence per affected partition. The delete
+//! applies once every partition reports its installed fence through a
+//! [`CompleteLifecycleRequest`].
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,29 +49,50 @@ use crate::stm::snapshot::{
     ArraySteps, SnapshotError, encode_array_len, encode_map_len, encode_value,
 };
 use crate::stm::stream::{
-    PartitionSnapshot, Streams, StreamsInner, StreamsSnapshot, TopicSnapshot,
+    PartitionSnapshot, StreamSnapshot, Streams, StreamsInner, StreamsSnapshot, TopicSnapshot,
 };
 use crate::stm::{ApplyContext, StateHandler};
 
+/// The delete that a [`LifecycleIntent`] applies once every fence is installed.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum LifecycleAction {
+    /// Delete the stream.
     DeleteStream,
+    /// Delete the topic.
     DeleteTopic,
-    DeletePartitions { count: u32 },
-    DeleteConsumerGroup { group_id: u32 },
+    /// Delete the last partitions of the topic.
+    DeletePartitions {
+        /// How many partitions, counted from the last one.
+        count: u32,
+    },
+    /// Delete a consumer group of the topic.
+    DeleteConsumerGroup {
+        /// The consumer group.
+        group_id: u32,
+    },
 }
 
+/// The fence that a partition installs before a pending delete applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LifecycleFence {
+    /// The partition history fence at the delete op, for a delete of a stream,
+    /// a topic or partitions.
     History(TransitionPartitionHistoryRequest),
+    /// The unassigned owner of the deleted consumer group at the delete op.
     Owner(InstallConsumerGroupOwnerRequest),
 }
 
+/// One partition that a pending delete waits for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LifecyclePartition {
+    /// The topic of the partition.
     pub topic_id: u32,
+    /// The partition.
     pub partition_id: u32,
+    /// The fence that the partition installs.
     pub fence: LifecycleFence,
+    /// The op of the partition log that installed the fence. `None` while the
+    /// install is pending, [`RETIRED_PARTITION_OP`] for a retired incarnation.
     pub partition_op: Option<u64>,
     /// Bit per node that retired its lost copy of a deleted partition. See
     /// [`retired_member_op`].
@@ -79,10 +107,15 @@ pub struct LifecyclePartition {
 /// through retry, failover and restore.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LifecycleIntent {
+    /// The context of the delete. Its `metadata_op` keys the intent.
     pub context: ApplyContext,
+    /// The stream of the delete.
     pub stream_id: u32,
+    /// The topic of the delete. `None` for the delete of a stream.
     pub topic_id: Option<u32>,
+    /// The delete that applies once every fence is installed.
     pub action: LifecycleAction,
+    /// The affected partitions, each once.
     pub partitions: Vec<LifecyclePartition>,
     #[serde(skip)]
     partition_index: BTreeMap<(u32, u32), usize>,
@@ -123,7 +156,7 @@ impl LifecycleIntentsEncoder {
             encode_map_len(out, len)?;
         }
         if !self.partitions.is_done() {
-            self.partitions.encode_next(out)?;
+            let _: bool = self.partitions.encode_next(out)?;
         } else if let Some((op, intent)) = self.intents.next() {
             encode_value(out, &op)?;
             encode_array_len(out, LIFECYCLE_INTENT_FIELDS)?;
@@ -132,7 +165,7 @@ impl LifecycleIntentsEncoder {
             encode_value(out, &intent.topic_id)?;
             encode_value(out, &intent.action)?;
             self.partitions = intent.partitions.into();
-            self.partitions.encode_next(out)?;
+            let _: bool = self.partitions.encode_next(out)?;
         }
         Ok(!self.partitions.is_done() || self.intents.len() > 0)
     }
@@ -187,16 +220,24 @@ pub const fn retired_member_op(node: u8) -> u64 {
 #[must_use]
 pub const fn retiring_member(partition_op: u64) -> Option<u8> {
     match (RETIRED_PARTITION_OP - 1).checked_sub(partition_op) {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the guard keeps `node` below `u32::BITS`, so it fits `u8`"
+        )]
         Some(node) if node < u32::BITS as u64 => Some(node as u8),
         _ => None,
     }
 }
 
+/// The installed fence of one partition of a pending delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LifecycleCompletion {
+    /// The topic of the partition.
     pub topic_id: u32,
+    /// The partition.
     pub partition_id: u32,
+    /// The op of the partition log that installed the fence, never zero. See
+    /// [`retired_member_op`] and [`RETIRED_PARTITION_OP`] for a lost copy.
     pub partition_op: u64,
 }
 
@@ -208,7 +249,9 @@ pub struct LifecycleCompletion {
 /// batch can fail to decode on a replica.
 #[derive(Debug, Clone)]
 pub struct CompleteLifecycleRequest {
+    /// The op that began the intent.
     pub metadata_op: u64,
+    /// The stream of the intent. A batch for another stream is rejected.
     pub stream_id: u32,
     completions: Vec<LifecycleCompletion>,
 }
@@ -236,6 +279,8 @@ impl CompleteLifecycleRequest {
         })
     }
 
+    /// The completions, ascending by `(topic_id, partition_id)`.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn completions(&self) -> &[LifecycleCompletion] {
         &self.completions
@@ -247,6 +292,11 @@ impl WireEncode for CompleteLifecycleRequest {
         LIFECYCLE_BATCH_HEADER_SIZE + self.completions.len() * LIFECYCLE_COMPLETION_SIZE
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`new` is the only constructor, and it admits at most \
+                  `LIFECYCLE_COMPLETIONS_MAX` (1024) completions"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u64_le(self.metadata_op);
         buf.put_u32_le(self.stream_id);
@@ -294,23 +344,33 @@ impl WireDecode for CompleteLifecycleRequest {
 }
 
 impl Streams {
+    /// Whether the delete that `metadata_op` began still waits for fences.
     pub fn lifecycle_pending(&self, metadata_op: u64) -> bool {
         self.read(|state| state.lifecycle_intents.contains_key(&metadata_op))
     }
 
+    /// Whether any delete still waits for fences.
     pub fn has_pending_lifecycles(&self) -> bool {
         self.read(|state| !state.lifecycle_intents.is_empty())
     }
 
+    /// The pending deletes, in the order of their ops.
     pub fn pending_lifecycles(&self) -> Vec<LifecycleIntent> {
         self.read(|state| state.lifecycle_intents.values().cloned().collect())
     }
 
+    /// Whether a pending delete blocks changes to the stream, or to the topic
+    /// when `topic_id` is set.
     pub fn lifecycle_blocks(&self, stream_id: usize, topic_id: Option<usize>) -> bool {
         self.read(|state| state.lifecycle_blocks(stream_id, topic_id))
     }
 
-    pub fn request_lifecycle_blocked(&self, operation: Operation, body: &[u8]) -> bool {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the operations named here change a stream or a topic that a pending \
+                  delete covers, and every other operation of the protocol passes"
+    )]
+    pub(crate) fn request_lifecycle_blocked(&self, operation: Operation, body: &[u8]) -> bool {
         // The generic patch names its scope in the first byte. A user patch
         // touches no stream, a stream or topic patch is gated like the
         // per-resource update it replaces.
@@ -330,11 +390,11 @@ impl Streams {
             | Operation::LeaveConsumerGroup => (true, body),
             _ => return false,
         };
-        let Ok((stream, consumed)) = WireIdentifier::decode(body) else {
+        let Ok((stream_identifier, consumed)) = WireIdentifier::decode(body) else {
             return false;
         };
         self.read(|state| {
-            let Some(stream_id) = state.resolve_stream_id(&stream) else {
+            let Some(stream_id) = state.resolve_stream_id(&stream_identifier) else {
                 return false;
             };
             if operation == Operation::CreateTopic {
@@ -346,10 +406,11 @@ impl Streams {
                 }
                 return state.lifecycle_blocks(stream_id, None);
             }
-            let Ok((topic, topic_bytes)) = WireIdentifier::decode(&body[consumed..]) else {
+            let Ok((topic_identifier, topic_bytes)) = WireIdentifier::decode(&body[consumed..])
+            else {
                 return false;
             };
-            let Some(topic_id) = state.resolve_topic_id(stream_id, &topic) else {
+            let Some(topic_id) = state.resolve_topic_id(stream_id, &topic_identifier) else {
                 return false;
             };
             if operation == Operation::CreateConsumerGroup {
@@ -405,7 +466,7 @@ impl StreamsInner {
             .collect();
         for metadata_op in taken {
             if let Some(intent) = self.lifecycle_intents.remove(&metadata_op) {
-                self.lifecycle_scopes.remove(&intent.scope());
+                let _: bool = self.lifecycle_scopes.remove(&intent.scope());
             }
         }
     }
@@ -472,18 +533,17 @@ impl StreamsInner {
             .lifecycle_intents
             .insert(intent.context.metadata_op, intent)
         {
-            self.lifecycle_scopes.remove(&replaced.scope());
+            let _: bool = self.lifecycle_scopes.remove(&replaced.scope());
         }
-        self.lifecycle_scopes.insert(scope);
+        let _: bool = self.lifecycle_scopes.insert(scope);
     }
 
     /// Called after command validation, before its destructive metadata effect.
     /// Empty scopes finish in this same apply; all other scopes retain their rows.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn begin_lifecycle(
         &mut self,
         stream_id: usize,
-        topic_id: Option<usize>,
+        scope_topic_id: Option<usize>,
         action: LifecycleAction,
     ) -> Option<ApplyReply> {
         if self.finalizing_lifecycle.is_some() {
@@ -494,9 +554,9 @@ impl StreamsInner {
             LifecycleAction::DeleteStream | LifecycleAction::DeleteTopic
         );
         let busy = if deletes {
-            self.lifecycle_blocks_delete(stream_id, topic_id)
+            self.lifecycle_blocks_delete(stream_id, scope_topic_id)
         } else {
-            self.lifecycle_blocks(stream_id, topic_id)
+            self.lifecycle_blocks(stream_id, scope_topic_id)
         };
         if busy {
             return Some(ApplyReply::err(IggyError::LifecycleBusy.as_code()));
@@ -505,19 +565,21 @@ impl StreamsInner {
         let Ok(wire_stream_id) = u32::try_from(stream_id) else {
             return Some(ApplyReply::err(IggyError::InvalidCommand.as_code()));
         };
-        let Ok(wire_topic_id) = topic_id.map(u32::try_from).transpose() else {
+        let Ok(wire_topic_id) = scope_topic_id.map(u32::try_from).transpose() else {
             return Some(ApplyReply::err(IggyError::InvalidCommand.as_code()));
         };
         let mut partitions = Vec::new();
         for (id, topic) in &stream.topics {
-            if topic_id.is_some_and(|wanted| wanted != id) {
+            if scope_topic_id.is_some_and(|wanted| wanted != id) {
                 continue;
             }
             let first = match action {
                 LifecycleAction::DeletePartitions { count } => {
                     topic.partitions.len().checked_sub(count as usize)?
                 }
-                _ => 0,
+                LifecycleAction::DeleteStream
+                | LifecycleAction::DeleteTopic
+                | LifecycleAction::DeleteConsumerGroup { .. } => 0,
             };
             for partition in &topic.partitions[first..] {
                 let incarnation = partition.created_revision;
@@ -561,7 +623,7 @@ impl StreamsInner {
             return Some(ApplyReply::err(IggyError::InvalidCommand.as_code()));
         }
         if deletes {
-            self.take_over_group_deletions(stream_id, topic_id);
+            self.take_over_group_deletions(stream_id, scope_topic_id);
         }
         if partitions.is_empty() {
             return None;
@@ -589,8 +651,8 @@ impl StateHandler for CompleteLifecycleRequest {
         let Entry::Occupied(mut entry) = state.lifecycle_intents.entry(self.metadata_op) else {
             return ApplyReply::ok(Bytes::new());
         };
-        let intent = entry.get_mut();
-        if intent.stream_id != self.stream_id {
+        let pending = entry.get_mut();
+        if pending.stream_id != self.stream_id {
             return ApplyReply::err(IggyError::InvalidCommand.as_code());
         }
         // A batch applies whole or not at all, so nothing is recorded until
@@ -598,13 +660,13 @@ impl StateHandler for CompleteLifecycleRequest {
         let mut recorded = Vec::with_capacity(self.completions.len());
         let mut retirements = Vec::new();
         for completion in &self.completions {
-            let Some(&index) = intent
+            let Some(&index) = pending
                 .partition_index
                 .get(&(completion.topic_id, completion.partition_id))
             else {
                 return ApplyReply::err(IggyError::InvalidCommand.as_code());
             };
-            let Some(partition) = intent.partitions.get(index) else {
+            let Some(partition) = pending.partitions.get(index) else {
                 return ApplyReply::err(IggyError::InvalidCommand.as_code());
             };
             if let Some(node) = retiring_member(completion.partition_op) {
@@ -624,21 +686,21 @@ impl StateHandler for CompleteLifecycleRequest {
             }
         }
         for &(index, node) in &retirements {
-            if let Some(partition) = intent.partitions.get_mut(index) {
+            if let Some(partition) = pending.partitions.get_mut(index) {
                 partition.retired_members |= 1 << node;
             }
         }
         for &(index, partition_op) in &recorded {
-            if let Some(partition) = intent.partitions.get_mut(index) {
+            if let Some(partition) = pending.partitions.get_mut(index) {
                 partition.partition_op = Some(partition_op);
             }
         }
-        intent.remaining_partitions -= recorded.len();
-        if intent.remaining_partitions != 0 {
+        pending.remaining_partitions -= recorded.len();
+        if pending.remaining_partitions != 0 {
             return ApplyReply::ok(Bytes::new());
         }
         let mut intent = entry.remove();
-        state.lifecycle_scopes.remove(&intent.scope());
+        let _: bool = state.lifecycle_scopes.remove(&intent.scope());
         let stream_id = WireIdentifier::numeric(intent.stream_id);
         let topic_id = WireIdentifier::numeric(intent.topic_id.unwrap_or_default());
         // The deferred request applies at this op, not at the intent op: an
@@ -687,210 +749,248 @@ impl StateHandler for CompleteLifecycleRequest {
 fn partition_index(topic: &TopicSnapshot) -> AHashMap<usize, &PartitionSnapshot> {
     let mut index = AHashMap::with_capacity(topic.partitions.len());
     for partition in &topic.partitions {
-        index.entry(partition.id).or_insert(partition);
+        let _: &mut &PartitionSnapshot = index.entry(partition.id).or_insert(partition);
     }
     index
 }
 
 impl StreamsSnapshot {
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn validate_ownership_history(&self, metadata_op: u64) -> Result<(), SnapshotError> {
         for (_, stream) in &self.items {
             for (_, topic) in &stream.topics {
-                let partitions = partition_index(topic);
-                for (group_id, group) in &topic.consumer_groups {
-                    if group.id != *group_id || *group_id >= topic.next_consumer_group_id {
-                        return Err(SnapshotError::InvalidState(
-                            "consumer group allocation is inconsistent",
-                        ));
-                    }
-                    let covers_all_partitions = group.assignments.len() == topic.partitions.len();
-                    if (!group.members.is_empty() || !group.assignments.is_empty())
-                        && !covers_all_partitions
-                    {
-                        return Err(SnapshotError::InvalidState(
-                            "incomplete consumer ownership coverage",
-                        ));
-                    }
-                    let mut members = BTreeSet::new();
-                    for (_, member) in &group.members {
-                        if member.client_id == 0
-                            || member.session.is_none_or(|session| session == 0)
-                            || !members.insert((member.client_id, member.session))
-                        {
-                            return Err(SnapshotError::InvalidState(
-                                "invalid consumer member identity",
-                            ));
-                        }
-                    }
-                    for (&partition_id, assignment) in &group.assignments {
-                        let partition =
-                            partitions
-                                .get(&partition_id)
-                                .ok_or(SnapshotError::InvalidState(
-                                    "owner refers to an absent partition",
-                                ))?;
-                        if assignment.incarnation != partition.created_revision {
-                            return Err(SnapshotError::InvalidState(
-                                "owner belongs to another history",
-                            ));
-                        }
-                        if assignment.owner.is_some_and(|owner| {
-                            owner.is_unassigned()
-                                || owner.client_id == 0
-                                || owner.session == 0
-                                || owner.generation == 0
-                                || owner.generation > metadata_op
-                                || (assignment.pending.is_none()
-                                    && !members.contains(&(owner.client_id, Some(owner.session))))
-                        }) {
-                            return Err(SnapshotError::InvalidState(
-                                "invalid installed owner identity",
-                            ));
-                        }
-                        if let Some(pending) = assignment.pending
-                            && ((pending.owner.client_id == 0) != (pending.owner.session == 0)
-                                || pending.owner.generation == 0
-                                || pending.owner.generation != pending.metadata_op
-                                || pending.metadata_op == 0
-                                || pending.metadata_op > metadata_op
-                                || (!pending.owner.is_unassigned()
-                                    && !members.contains(&(
-                                        pending.owner.client_id,
-                                        Some(pending.owner.session),
-                                    )))
-                                || assignment.owner.is_some_and(|owner| {
-                                    pending.owner.generation <= owner.generation
-                                }))
-                        {
-                            return Err(SnapshotError::InvalidState(
-                                "invalid pending owner installation",
-                            ));
-                        }
-                    }
-                }
+                validate_topic_ownership(topic, metadata_op)?;
             }
         }
         let mut scopes = BTreeSet::new();
         for (&op, intent) in &self.lifecycle_intents {
-            if op == 0
-                || op != intent.context.metadata_op
-                || op > metadata_op
-                || intent.partitions.is_empty()
-                || intent
-                    .partitions
-                    .iter()
-                    .all(|target| target.partition_op.is_some())
-            {
-                return Err(SnapshotError::InvalidState(
-                    "invalid lifecycle identity or completion",
-                ));
-            }
-            let stream_wide = matches!(intent.action, LifecycleAction::DeleteStream);
-            if stream_wide != intent.topic_id.is_none() {
-                return Err(SnapshotError::InvalidState(
-                    "lifecycle scope does not match its action",
-                ));
-            }
-            let stream = self
-                .items
-                .iter()
-                .find(|(id, _)| *id == intent.stream_id as usize)
-                .map(|(_, stream)| stream)
-                .ok_or(SnapshotError::InvalidState("lifecycle stream is absent"))?;
-            let mut expected = BTreeSet::new();
-            for (topic_id, topic) in &stream.topics {
-                if intent.topic_id.is_some_and(|id| id as usize != *topic_id) {
-                    continue;
-                }
-                if !scopes.insert((intent.stream_id, *topic_id)) {
-                    return Err(SnapshotError::InvalidState("overlapping lifecycle intents"));
-                }
-                let first = if let LifecycleAction::DeletePartitions { count } = intent.action {
-                    if count == 0 {
-                        return Err(SnapshotError::InvalidState("empty partition deletion"));
-                    }
-                    topic.partitions.len().checked_sub(count as usize).ok_or(
-                        SnapshotError::InvalidState("partition deletion exceeds its topic"),
-                    )?
-                } else {
-                    0
-                };
-                for partition in &topic.partitions[first..] {
-                    expected.insert((*topic_id, partition.id));
-                }
-            }
-            let mut topics = AHashMap::with_capacity(stream.topics.len());
-            for (topic_id, topic) in &stream.topics {
-                topics
-                    .entry(*topic_id)
-                    .or_insert_with(|| (topic, partition_index(topic)));
-            }
-            for target in &intent.partitions {
-                let (topic, partitions) = topics
-                    .get(&(target.topic_id as usize))
-                    .ok_or(SnapshotError::InvalidState("lifecycle topic is absent"))?;
-                let partition = partitions
-                    .get(&(target.partition_id as usize))
-                    .ok_or(SnapshotError::InvalidState("lifecycle partition is absent"))?;
-                if !expected.remove(&(target.topic_id as usize, target.partition_id as usize))
-                    || target.partition_op == Some(0)
-                {
-                    return Err(SnapshotError::InvalidState(
-                        "duplicate or unexpected lifecycle partition",
-                    ));
-                }
-                match (intent.action, target.fence) {
-                    (
-                        LifecycleAction::DeleteConsumerGroup { group_id },
-                        LifecycleFence::Owner(installation),
-                    ) => {
-                        if !topic
-                            .consumer_groups
-                            .iter()
-                            .any(|(id, _)| *id == u64::from(group_id))
-                        {
-                            return Err(SnapshotError::InvalidState(
-                                "deleted consumer group is absent",
-                            ));
-                        }
-                        if installation.incarnation != partition.created_revision
-                            || installation.metadata_op != op
-                            || installation.group_id != u64::from(group_id)
-                            || !installation.owner.is_unassigned()
-                            || installation.owner.generation == 0
-                            || installation.owner.generation != op
-                        {
-                            return Err(SnapshotError::InvalidState(
-                                "incorrect consumer group deletion fence",
-                            ));
-                        }
-                    }
-                    (LifecycleAction::DeleteConsumerGroup { .. }, _)
-                    | (_, LifecycleFence::Owner(_)) => {
-                        return Err(SnapshotError::InvalidState(
-                            "incorrect lifecycle fence kind",
-                        ));
-                    }
-                    (_, LifecycleFence::History(transition)) => {
-                        if transition.incarnation != partition.created_revision
-                            || transition.metadata_op != op
-                        {
-                            return Err(SnapshotError::InvalidState(
-                                "incorrect partition history fence",
-                            ));
-                        }
-                    }
-                }
-            }
-            if !expected.is_empty() {
-                return Err(SnapshotError::InvalidState(
-                    "lifecycle omits affected partitions",
-                ));
-            }
+            self.validate_lifecycle_intent(op, intent, metadata_op, &mut scopes)?;
         }
         Ok(())
     }
+
+    /// The rules of the pending intent that `op` began. `scopes` holds the
+    /// topics of the intents before it, so no two intents cover one topic.
+    fn validate_lifecycle_intent(
+        &self,
+        op: u64,
+        intent: &LifecycleIntent,
+        metadata_op: u64,
+        scopes: &mut BTreeSet<(u32, usize)>,
+    ) -> Result<(), SnapshotError> {
+        if op == 0
+            || op != intent.context.metadata_op
+            || op > metadata_op
+            || intent.partitions.is_empty()
+            || intent
+                .partitions
+                .iter()
+                .all(|target| target.partition_op.is_some())
+        {
+            return Err(SnapshotError::InvalidState(
+                "invalid lifecycle identity or completion",
+            ));
+        }
+        let stream_wide = matches!(intent.action, LifecycleAction::DeleteStream);
+        if stream_wide != intent.topic_id.is_none() {
+            return Err(SnapshotError::InvalidState(
+                "lifecycle scope does not match its action",
+            ));
+        }
+        let stream = self
+            .items
+            .iter()
+            .find(|(id, _)| *id == intent.stream_id as usize)
+            .map(|(_, stream)| stream)
+            .ok_or(SnapshotError::InvalidState("lifecycle stream is absent"))?;
+        let mut expected = expected_lifecycle_targets(stream, intent, scopes)?;
+        let mut topics = AHashMap::with_capacity(stream.topics.len());
+        for (topic_id, topic) in &stream.topics {
+            let _: &mut (&TopicSnapshot, AHashMap<usize, &PartitionSnapshot>) = topics
+                .entry(*topic_id)
+                .or_insert_with(|| (topic, partition_index(topic)));
+        }
+        for target in &intent.partitions {
+            let (topic, partitions) = topics
+                .get(&(target.topic_id as usize))
+                .ok_or(SnapshotError::InvalidState("lifecycle topic is absent"))?;
+            let partition = partitions
+                .get(&(target.partition_id as usize))
+                .ok_or(SnapshotError::InvalidState("lifecycle partition is absent"))?;
+            if !expected.remove(&(target.topic_id as usize, target.partition_id as usize))
+                || target.partition_op == Some(0)
+            {
+                return Err(SnapshotError::InvalidState(
+                    "duplicate or unexpected lifecycle partition",
+                ));
+            }
+            validate_lifecycle_fence(op, intent.action, target.fence, topic, partition)?;
+        }
+        if !expected.is_empty() {
+            return Err(SnapshotError::InvalidState(
+                "lifecycle omits affected partitions",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The consumer group rules of one topic: group allocation, ownership
+/// coverage, member identities and owner installations, none decided after
+/// `metadata_op`.
+fn validate_topic_ownership(topic: &TopicSnapshot, metadata_op: u64) -> Result<(), SnapshotError> {
+    let partitions = partition_index(topic);
+    for (group_id, group) in &topic.consumer_groups {
+        if group.id != *group_id || *group_id >= topic.next_consumer_group_id {
+            return Err(SnapshotError::InvalidState(
+                "consumer group allocation is inconsistent",
+            ));
+        }
+        let covers_all_partitions = group.assignments.len() == topic.partitions.len();
+        if (!group.members.is_empty() || !group.assignments.is_empty()) && !covers_all_partitions {
+            return Err(SnapshotError::InvalidState(
+                "incomplete consumer ownership coverage",
+            ));
+        }
+        let mut members = BTreeSet::new();
+        for (_, member) in &group.members {
+            if member.client_id == 0
+                || member.session.is_none_or(|session| session == 0)
+                || !members.insert((member.client_id, member.session))
+            {
+                return Err(SnapshotError::InvalidState(
+                    "invalid consumer member identity",
+                ));
+            }
+        }
+        for (&partition_id, assignment) in &group.assignments {
+            let partition = partitions
+                .get(&partition_id)
+                .ok_or(SnapshotError::InvalidState(
+                    "owner refers to an absent partition",
+                ))?;
+            if assignment.incarnation != partition.created_revision {
+                return Err(SnapshotError::InvalidState(
+                    "owner belongs to another history",
+                ));
+            }
+            if assignment.owner.is_some_and(|owner| {
+                owner.is_unassigned()
+                    || owner.client_id == 0
+                    || owner.session == 0
+                    || owner.generation == 0
+                    || owner.generation > metadata_op
+                    || (assignment.pending.is_none()
+                        && !members.contains(&(owner.client_id, Some(owner.session))))
+            }) {
+                return Err(SnapshotError::InvalidState(
+                    "invalid installed owner identity",
+                ));
+            }
+            if let Some(pending) = assignment.pending
+                && ((pending.owner.client_id == 0) != (pending.owner.session == 0)
+                    || pending.owner.generation == 0
+                    || pending.owner.generation != pending.metadata_op
+                    || pending.metadata_op == 0
+                    || pending.metadata_op > metadata_op
+                    || (!pending.owner.is_unassigned()
+                        && !members
+                            .contains(&(pending.owner.client_id, Some(pending.owner.session))))
+                    || assignment
+                        .owner
+                        .is_some_and(|owner| pending.owner.generation <= owner.generation))
+            {
+                return Err(SnapshotError::InvalidState(
+                    "invalid pending owner installation",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The partitions that `intent` must fence in `stream`, as
+/// `(topic_id, partition_id)`. Adds each topic of the intent to `scopes`,
+/// and refuses a topic that an earlier intent covers.
+fn expected_lifecycle_targets(
+    stream: &StreamSnapshot,
+    intent: &LifecycleIntent,
+    scopes: &mut BTreeSet<(u32, usize)>,
+) -> Result<BTreeSet<(usize, usize)>, SnapshotError> {
+    let mut expected = BTreeSet::new();
+    for (topic_id, topic) in &stream.topics {
+        if intent.topic_id.is_some_and(|id| id as usize != *topic_id) {
+            continue;
+        }
+        if !scopes.insert((intent.stream_id, *topic_id)) {
+            return Err(SnapshotError::InvalidState("overlapping lifecycle intents"));
+        }
+        let first = if let LifecycleAction::DeletePartitions { count } = intent.action {
+            if count == 0 {
+                return Err(SnapshotError::InvalidState("empty partition deletion"));
+            }
+            topic.partitions.len().checked_sub(count as usize).ok_or(
+                SnapshotError::InvalidState("partition deletion exceeds its topic"),
+            )?
+        } else {
+            0
+        };
+        for partition in &topic.partitions[first..] {
+            let _: bool = expected.insert((*topic_id, partition.id));
+        }
+    }
+    Ok(expected)
+}
+
+/// The fence of one target of an intent with `action` that `op` began,
+/// against the topic and the partition that the target names.
+fn validate_lifecycle_fence(
+    op: u64,
+    action: LifecycleAction,
+    fence: LifecycleFence,
+    topic: &TopicSnapshot,
+    partition: &PartitionSnapshot,
+) -> Result<(), SnapshotError> {
+    match (action, fence) {
+        (
+            LifecycleAction::DeleteConsumerGroup { group_id },
+            LifecycleFence::Owner(installation),
+        ) => {
+            if !topic
+                .consumer_groups
+                .iter()
+                .any(|(id, _)| *id == u64::from(group_id))
+            {
+                return Err(SnapshotError::InvalidState(
+                    "deleted consumer group is absent",
+                ));
+            }
+            if installation.incarnation != partition.created_revision
+                || installation.metadata_op != op
+                || installation.group_id != u64::from(group_id)
+                || !installation.owner.is_unassigned()
+                || installation.owner.generation == 0
+                || installation.owner.generation != op
+            {
+                return Err(SnapshotError::InvalidState(
+                    "incorrect consumer group deletion fence",
+                ));
+            }
+        }
+        (LifecycleAction::DeleteConsumerGroup { .. }, _) | (_, LifecycleFence::Owner(_)) => {
+            return Err(SnapshotError::InvalidState(
+                "incorrect lifecycle fence kind",
+            ));
+        }
+        (_, LifecycleFence::History(transition)) => {
+            if transition.incarnation != partition.created_revision || transition.metadata_op != op
+            {
+                return Err(SnapshotError::InvalidState(
+                    "incorrect partition history fence",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -933,6 +1033,12 @@ pub(crate) fn complete_lifecycle(op: u64, state: &mut StreamsInner, timestamp: I
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use crate::stm::State;
@@ -959,6 +1065,9 @@ mod tests {
     use std::sync::Arc;
 
     const INTENT_OP: u64 = 50;
+
+    /// A named change that a validation must refuse.
+    type Mutation<T> = (&'static str, fn(&mut T));
 
     fn streams() -> Streams {
         let streams: Streams = StreamsInner::new().into();
@@ -1183,8 +1292,7 @@ mod tests {
             crate::stm::snapshot::MetadataSnapshot::decode(&snapshot.encode().unwrap())
         };
         assert!(restore(valid.clone()).is_ok());
-        #[allow(clippy::type_complexity)]
-        let mutations: &[(&str, fn(&mut StreamsSnapshot))] = &[
+        let mutations: &[Mutation<StreamsSnapshot>] = &[
             ("owner decided after the snapshot", |snapshot| {
                 snapshot_assignment(snapshot, 0)
                     .owner
@@ -1229,8 +1337,7 @@ mod tests {
         const OWNER_OP: u64 = INTENT_OP - 1;
         let valid = pending_owned_group_deletion(OWNER_OP).to_snapshot();
         assert!(valid.validate_ownership_history(INTENT_OP).is_ok());
-        #[allow(clippy::type_complexity)]
-        let mutations: &[(&str, fn(&mut StreamsSnapshot))] = &[
+        let mutations: &[Mutation<StreamsSnapshot>] = &[
             ("group id differs from its key", |snapshot| {
                 snapshot_group(snapshot).id += 1;
             }),
@@ -1321,8 +1428,7 @@ mod tests {
             0
         );
         let valid = streams.to_snapshot();
-        #[allow(clippy::type_complexity)]
-        let mutations: &[(&str, fn(&mut LifecycleIntent))] = &[
+        let mutations: &[Mutation<LifecycleIntent>] = &[
             ("missing partition", |intent| {
                 intent.partitions.pop();
             }),

@@ -232,16 +232,21 @@ where
         journal.committed_prefix_len(self.consensus.commit_min(), through)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::expect_used,
+        reason = "`materialization` was present at the top, and every call before each `expect` \
+                  takes `&self`, so none of them cleared it"
+    )]
     pub(super) fn drive_materialization(&mut self) -> Result<MaterializationStep, IggyError> {
-        let pending = self
+        let inspected = self
             .materialization
             .as_ref()
             .ok_or(IggyError::CannotWriteToFile)?;
-        if pending.incarnation != self.incarnation || pending.poll_history != self.poll_history {
+        if inspected.incarnation != self.incarnation || inspected.poll_history != self.poll_history
+        {
             return Err(IggyError::CannotWriteToFile);
         }
-        match pending.phase {
+        match inspected.phase {
             MaterializationPhase::Save(_) | MaterializationPhase::Rotate { .. } => {
                 return Ok(MaterializationStep::Ready);
             }
@@ -250,14 +255,14 @@ where
             }
             MaterializationPhase::Inspect => {}
         }
-        if !self.materialization_prefix_is_ready(pending.prefix_len, pending.through_op)? {
+        if !self.materialization_prefix_is_ready(inspected.prefix_len, inspected.through_op)? {
             return Ok(MaterializationStep::Pending);
         }
         let segment = self.log.active_segment();
         let roll_requested = self.log.journal().inner.with_entries(|entries| {
-            pending.next_entry < pending.prefix_len
+            inspected.next_entry < inspected.prefix_len
                 && entries
-                    .get(pending.next_entry)
+                    .get(inspected.next_entry)
                     .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
         });
         if roll_requested {
@@ -284,7 +289,7 @@ where
             return Ok(MaterializationStep::Ready);
         }
         if let Some(start_offset) =
-            self.next_batch_starts_after_gap(pending.next_entry, pending.prefix_len)?
+            self.next_batch_starts_after_gap(inspected.next_entry, inspected.prefix_len)?
         {
             if self.holds_log_in_memory() {
                 self.start_segment_after_gap(start_offset);
@@ -300,7 +305,7 @@ where
             return Ok(MaterializationStep::Ready);
         }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
-            || self.next_batch_rolls(pending.next_entry, pending.prefix_len)?
+            || self.next_batch_rolls(inspected.next_entry, inspected.prefix_len)?
         {
             let next_offset = segment
                 .end_offset
@@ -315,7 +320,7 @@ where
             };
             return Ok(MaterializationStep::Ready);
         }
-        if pending.next_entry == pending.prefix_len {
+        if inspected.next_entry == inspected.prefix_len {
             let finished = self.materialization.take().expect("materialization exists");
             if self
                 .maintenance
@@ -336,8 +341,23 @@ where
             }
             return Ok(MaterializationStep::Complete);
         }
-        let chunk =
-            self.plan_materialization_chunk(pending.next_entry, pending.prefix_len, None)?;
+        self.stage_materialization_chunk(inspected.next_entry, inspected.prefix_len)
+    }
+
+    /// Plans the chunk that starts at `next_entry`. A chunk with no index is
+    /// skipped. One that no open writer or segment checkpoint holds is accepted
+    /// in place. Any other is staged as saves of at most `io_bytes_max` bytes.
+    #[expect(
+        clippy::expect_used,
+        reason = "`drive_materialization`, the only caller, found `materialization` present, and \
+                  `plan_materialization_chunk` takes `&self`"
+    )]
+    fn stage_materialization_chunk(
+        &mut self,
+        next_entry: usize,
+        prefix_len: usize,
+    ) -> Result<MaterializationStep, IggyError> {
+        let chunk = self.plan_materialization_chunk(next_entry, prefix_len, None)?;
         if chunk.index.is_some()
             && self.log.index_writers().last().is_none_or(Option::is_none)
             && self
@@ -490,7 +510,11 @@ where
         })
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk over the committed journal entries, whose stop rules share the \
+                  running chunk state"
+    )]
     fn plan_materialization_chunk(
         &self,
         first_entry: usize,
@@ -613,6 +637,12 @@ where
         })
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`materialization` was present at the top, and only `drive_materialization`, \
+                  `fail_io_work` and `drive_quarantine_io` clear it, which this function does \
+                  not reach"
+    )]
     pub(super) fn capture_materialization(
         &mut self,
         config: &PartitionsConfig,
@@ -681,10 +711,18 @@ where
                     .phase = MaterializationPhase::Rotating;
                 Ok(Some(crate::io::PartitionIoJob::Rotate { target, job }))
             }
-            _ => Err(IggyError::CannotWriteToFile),
+            MaterializationPhase::Inspect
+            | MaterializationPhase::Saving(_)
+            | MaterializationPhase::Rotating => Err(IggyError::CannotWriteToFile),
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`materialization` was present at the top, and only `drive_materialization`, \
+                  `fail_io_work` and `drive_quarantine_io` clear it, which this function does \
+                  not reach"
+    )]
     pub(super) fn accept_materialization_phase(
         &mut self,
         result: crate::io::PartitionIoResult,

@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks that the WebSocket connection string parser warns at each use of
+//! the deprecated retry option and names its replacement.
+
+#![expect(
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it does not assert on"
+)]
+
 use iggy_common::{ConnectionStringOptions, WebSocketConnectionStringOptions};
 use std::fmt;
 use std::sync::{Arc, Mutex};

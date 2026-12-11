@@ -30,6 +30,7 @@ use crate::{
     with_binary_lineage,
 };
 use bytes::{Bytes, BytesMut};
+use iggy_binary_protocol::WireError;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::SEND_MESSAGES_CODE;
@@ -42,6 +43,7 @@ use std::borrow::Cow;
 
 /// The key of a group in [`crate::ConsumerGroupClientState`].
 #[doc(hidden)]
+#[must_use]
 pub fn group_cache_key(
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -70,7 +72,7 @@ pub async fn sync_group_assignment<B: BinaryClient>(
 /// [`sync_group_assignment`], returning the generation and partitions it put in
 /// the cache, or `None` when the client is not a member. A read of the cache
 /// after it could see another call's change.
-pub(crate) async fn synced_group_assignment<B: BinaryClient>(
+pub async fn synced_group_assignment<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -125,7 +127,7 @@ pub(crate) async fn synced_group_assignment<B: BinaryClient>(
 /// driven so a member picks up a widened assignment (e.g. after a
 /// partition-count change) without first hitting an ownership fence. A failed
 /// per-group sync is logged. Sequential refreshes share the heartbeat's deadline.
-pub(crate) async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
+pub async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
     for (stream_id, topic_id, group_id) in client.consumer_group_state().registered_groups() {
         if let Err(error) = sync_group_assignment(client, &stream_id, &topic_id, &group_id).await {
             tracing::warn!(
@@ -174,7 +176,8 @@ pub struct BinarySendPartitioning<'a> {
 }
 
 impl<'a> BinarySendPartitioning<'a> {
-    pub fn new(original: &'a Partitioning) -> Self {
+    #[must_use]
+    pub const fn new(original: &'a Partitioning) -> Self {
         Self {
             original,
             selected: None,
@@ -192,15 +195,18 @@ impl<'a> BinarySendPartitioning<'a> {
         self
     }
 
-    pub fn original(&self) -> &Partitioning {
+    #[must_use]
+    pub const fn original(&self) -> &Partitioning {
         self.original
     }
 
+    #[must_use]
     pub const fn producer(&self) -> Option<BatchProducer> {
         self.producer
     }
 
-    pub fn is_resolved(&self) -> bool {
+    #[must_use]
+    pub const fn is_resolved(&self) -> bool {
         self.selected.is_some()
     }
 }
@@ -218,9 +224,10 @@ pub async fn send_binary_messages<B: BinaryClient>(
         with_binary_deadline(binary_operation_deadline(), async {
             fail_if_not_authenticated(client).await?;
             if partitioning.selected.is_none() {
-                partitioning.selected = Some(match partitioning.original.kind {
-                    PartitioningKind::PartitionId => Cow::Borrowed(partitioning.original),
-                    _ => {
+                partitioning.selected = Some(
+                    if partitioning.original.kind == PartitioningKind::PartitionId {
+                        Cow::Borrowed(partitioning.original)
+                    } else {
                         let count = topic_partition_count(client, stream_id, topic_id).await?;
                         Cow::Owned(Partitioning::partition_id(select_partition(
                             client,
@@ -229,8 +236,8 @@ pub async fn send_binary_messages<B: BinaryClient>(
                             partitioning.original,
                             count,
                         )?))
-                    }
-                });
+                    },
+                );
             }
             loop {
                 let selected = partitioning
@@ -369,7 +376,10 @@ fn select_partition<B: BinaryClient>(
 /// The errors of [`DeferredPollOptions::validate_fetch`], [`IggyError::InvalidCommand`] for an
 /// invalid target list or a continuation of another partition, and the errors of the send.
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a public function that the SDK calls with these parameters"
+)]
 pub async fn fetch_binary_messages<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
@@ -445,15 +455,22 @@ fn fetch_messages_request(
     Ok(request)
 }
 
-/// Map a raw `SendMessages` reply body to its confirmation payload. An empty
-/// body means the batch was accepted but no offsets were reported: the legacy
-/// server answers that way, so absence must never surface as a decode failure.
+/// Map a raw `SendMessages` reply body to its confirmation payload.
+///
+/// An empty body means the batch was accepted but no offsets were reported:
+/// the legacy server answers that way, so absence must never surface as a
+/// decode failure.
 ///
 /// Absence is reported as an empty list, never as a zeroed entry. Every field
 /// of a confirmation has 0 as a legitimate value (ids are 0-based slab keys,
 /// the first batch of a partition commits at offset 0), so a synthetic entry
 /// would be indistinguishable from a real one and a caller checkpointing
 /// `base_offset` would record a commit that never happened.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidFormat`] for a non-empty body that is not a whole
+/// `SendMessagesResponse`.
 pub fn decode_send_confirmations(response: &[u8]) -> Result<SendMessagesResponse, IggyError> {
     if response.is_empty() {
         return Ok(SendMessagesResponse {
@@ -635,10 +652,18 @@ fn encode_messages(
         &raw_messages,
     )
     .map_err(|error| match error {
-        iggy_binary_protocol::WireError::InvalidMessageTimestampDelta(delta) => {
+        WireError::InvalidMessageTimestampDelta(delta) => {
             IggyError::InvalidMessageTimestampDelta(delta)
         }
-        _ => IggyError::InvalidCommand,
+        WireError::UnexpectedEof { .. }
+        | WireError::InvalidUtf8 { .. }
+        | WireError::UnknownCommand(_)
+        | WireError::UnknownDiscriminant { .. }
+        | WireError::PayloadTooLarge { .. }
+        | WireError::RandomSourceUnavailable
+        | WireError::Validation(_)
+        | WireError::InvalidBatchChecksum { .. }
+        | WireError::InvalidMessageChecksum { .. } => IggyError::InvalidCommand,
     })?;
     Ok(buf.freeze())
 }
@@ -666,7 +691,10 @@ mod tests {
     #[test]
     fn empty_body_is_no_confirmations() {
         let decoded = decode_send_confirmations(&[]).expect("empty body must not fail");
-        assert!(decoded.confirmations.is_empty());
+        assert_eq!(
+            decoded.confirmations,
+            Vec::<SendMessagesConfirmationResponse>::new()
+        );
     }
 
     #[test]
@@ -684,7 +712,10 @@ mod tests {
         }
         .to_bytes();
         let decoded = decode_send_confirmations(&bytes).expect("zero-count payload must decode");
-        assert!(decoded.confirmations.is_empty());
+        assert_eq!(
+            decoded.confirmations,
+            Vec::<SendMessagesConfirmationResponse>::new()
+        );
     }
 
     #[test]
@@ -727,12 +758,15 @@ mod tests {
         let mut with_tail = valid.to_vec();
         with_tail.push(0xFF);
         let degraded = committed_send_confirmations(&with_tail);
-        assert!(degraded.confirmations.is_empty());
+        assert_eq!(
+            degraded.confirmations,
+            Vec::<SendMessagesConfirmationResponse>::new()
+        );
 
         for length in 1..valid.len() {
-            let degraded = committed_send_confirmations(&valid[..length]);
+            let truncated = committed_send_confirmations(&valid[..length]);
             assert!(
-                degraded.confirmations.is_empty(),
+                truncated.confirmations.is_empty(),
                 "expected no confirmations for truncation at byte {length}"
             );
         }

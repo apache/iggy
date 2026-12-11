@@ -60,6 +60,7 @@ use crate::segment_chain::{
     Chain, ChainRecord, HashSource, RECORD_SIZE, SegmentRecord, object_prefix,
 };
 use crate::state_machine::StateMachineSnapshot;
+use crate::state_transfer::PartitionInstallOutcome;
 use crate::tiered_floor::TIERED_FLOOR_MACHINE;
 use crate::types::PartitionsConfig;
 
@@ -91,10 +92,12 @@ const STORE_WALK_HEAD_BACKOFF: Duration = Duration::from_millis(100);
 /// module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkRecoveryPlan {
+    /// The cluster whose objects the plan recovers.
     pub retired_cluster_uid: u128,
     /// The attempt of the recovery that stored the tail pages, which their
     /// keys name.
     pub attempt: u128,
+    /// The partition the plan is for.
     pub prefix: ObjectPrefix,
     /// The committed trim point of the partition's manifest: retention
     /// removed every offset at or below it.
@@ -107,22 +110,40 @@ pub struct LinkRecoveryPlan {
     pub tail: Vec<TailPage>,
 }
 
+/// Why the bytes of a stored [`LinkRecoveryPlan`] do not decode to a plan.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LinkRecoveryPlanError {
+    /// The plan is too short for its fields.
     #[error("the plan is {0} bytes, too short for its fields")]
     Truncated(usize),
+    /// The plan starts with a version this build does not read.
     #[error("the plan starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The plan's bytes do not hash to its stored checksum.
     #[error("the plan's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}")]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The checksum the plan carries.
+        stored: u32,
+        /// The checksum of its bytes.
+        computed: u32,
+    },
+    /// The plan lists more segments than a plan takes.
     #[error("the plan lists {0} segments, more than a plan takes")]
     TooManySegments(usize),
+    /// The plan lists more tail pages than a plan takes.
     #[error("the plan lists {0} tail pages, more than a plan takes")]
     TooManyPages(usize),
+    /// A segment of the plan is not one the walk takes.
     #[error("the plan's segment at offset {0} is not one the walk takes")]
     Segment(u64),
+    /// A tail batch of the plan does not continue the log.
     #[error("the plan's tail batch at offset {offset} does not continue the log: {reason}")]
-    Tail { offset: u64, reason: String },
+    Tail {
+        /// The first offset of the batch.
+        offset: u64,
+        /// What does not continue.
+        reason: String,
+    },
 }
 
 /// Why the walk of the store stopped before a segment it lists.
@@ -141,9 +162,15 @@ pub enum StopReason {
     NoChecksum,
     /// The segment starts above the end of the one before it, and its
     /// metadata does not say that the log continues there after a gap.
-    Hole { previous_end: u64 },
+    Hole {
+        /// The end offset of the segment before it.
+        previous_end: u64,
+    },
     /// The segment starts at or below the end of the one before it.
-    Overlap { previous_end: u64 },
+    Overlap {
+        /// The end offset of the segment before it.
+        previous_end: u64,
+    },
 }
 
 /// The segments a walk of the store took, and the first it did not take.
@@ -151,6 +178,7 @@ pub enum StopReason {
 pub struct StoreWalk {
     /// The trim point the walk started above.
     pub trim_point: Option<u64>,
+    /// The segments the walk took, in offset order.
     pub segments: Vec<SegmentRecord>,
     /// The start offset of the first segment the walk did not take, and
     /// why. The segments above it are left out too.
@@ -277,7 +305,7 @@ pub async fn walk_stored_segments<S: ObjectStore>(
             return Ok(walk);
         };
         let log = head_again(store, layout, prefix, start).await?;
-        logs.insert(start, log);
+        let _: Option<StoredLog> = logs.insert(start, log);
     }
 }
 
@@ -413,10 +441,13 @@ fn walked_segment(
 /// `first_offset` up to `end_offset`, exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TailPage {
+    /// The first offset of the page.
     pub first_offset: u64,
+    /// One past the last offset of the page.
     pub end_offset: u64,
     /// The bytes of the page object.
     pub len: u64,
+    /// The CRC32C of the page object.
     pub crc32c: u32,
 }
 
@@ -1054,15 +1085,16 @@ where
             .map(|(producer_id, entry)| (producer_id, *entry))
             .collect();
         let chain = plan.chain().map(|chain| chain.encode());
-        self.install_state_transfer_with_chain(
-            config,
-            0,
-            staged,
-            &offsets.encode(),
-            chain.as_deref(),
-        )
-        .await
-        .map_err(RecoveryInstallError::Install)?;
+        let _: PartitionInstallOutcome = self
+            .install_state_transfer_with_chain(
+                config,
+                0,
+                staged,
+                &offsets.encode(),
+                chain.as_deref(),
+            )
+            .await
+            .map_err(RecoveryInstallError::Install)?;
         Ok(())
     }
 }

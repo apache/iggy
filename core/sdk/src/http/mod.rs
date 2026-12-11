@@ -15,19 +15,31 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The cluster calls of `HttpClient`.
 pub mod cluster;
+/// The consumer group calls of `HttpClient`.
 pub mod consumer_groups;
+/// The consumer offset calls of `HttpClient`.
 pub mod consumer_offsets;
+/// `HttpClient`, the client of the HTTP REST API, and its sign-in, retries and errors.
 pub mod http_client;
 pub(crate) mod http_transport;
+/// The message calls of `HttpClient`: send and poll.
 pub mod messages;
+/// The partition calls of `HttpClient`.
 pub mod partitions;
 pub(crate) mod path;
+/// The personal access token calls of `HttpClient`.
 pub mod personal_access_tokens;
 #[cfg(test)]
 pub(crate) mod scripted_server;
+/// The segment calls of `HttpClient`.
 pub mod segments;
+/// The stream calls of `HttpClient`.
 pub mod streams;
+/// The system calls of `HttpClient`, such as ping, stats and snapshots.
 pub mod system;
+/// The topic calls of `HttpClient`.
 pub mod topics;
+/// The user calls of `HttpClient`, sign-in and sign-out included.
 pub mod users;

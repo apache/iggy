@@ -38,7 +38,7 @@ use tracing::{error, trace};
 /// This function will create a new `IggyConsumer` with the given `IggyClient` and `IggyConsumerConfig`.
 /// The `IggyConsumerConfig` fields are used to configure the `IggyConsumer`.
 ///
-pub(crate) async fn build_iggy_consumer(
+pub async fn build_iggy_consumer(
     client: &IggyClient,
     config: &IggyConsumerConfig,
 ) -> Result<IggyConsumer, IggyError> {

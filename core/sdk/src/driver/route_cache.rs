@@ -32,12 +32,16 @@ use super::PartitionTarget;
 
 /// The most routes that one client keeps. A new route beyond it evicts the
 /// oldest lookup.
-pub(crate) const MAX_CACHED_ROUTES: usize = 4096;
+pub const MAX_CACHED_ROUTES: usize = 4096;
 
 /// A partition as its caller spelled it. A stream or topic named by number
 /// and the same one named by name are two keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PartitionKey {
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields carry the names of the request fields that they fill"
+)]
+pub struct PartitionKey {
     pub(crate) stream_id: Identifier,
     pub(crate) topic_id: Identifier,
     pub(crate) partition_id: u32,
@@ -82,7 +86,7 @@ struct Entry {
 impl Entry {
     /// Whether the route serves the session of `fence` and is not stale or
     /// older than the metadata `watermark` that the session saw.
-    fn is_usable(&self, fence: u64, watermark: u64) -> bool {
+    const fn is_usable(&self, fence: u64, watermark: u64) -> bool {
         !self.stale && self.fence == fence && self.route.metadata_op >= watermark
     }
 }
@@ -91,7 +95,7 @@ impl Entry {
 type TopicRoutes = HashMap<u32, Entry>;
 
 #[derive(Debug, Default)]
-pub(crate) struct RouteCache {
+pub struct RouteCache {
     /// The routes by stream, then by topic, so the partition count of a
     /// topic reads only the routes of that topic.
     streams: HashMap<Identifier, HashMap<Identifier, TopicRoutes>>,
@@ -198,9 +202,9 @@ impl RouteCache {
                 },
             );
         if let Some(replaced) = replaced {
-            self.by_lookup.remove(&replaced.lookup);
+            let _: Option<PartitionKey> = self.by_lookup.remove(&replaced.lookup);
         }
-        self.by_lookup.insert(self.lookups, key.clone());
+        let _: Option<PartitionKey> = self.by_lookup.insert(self.lookups, key.clone());
         Some(route)
     }
 
@@ -304,13 +308,14 @@ impl RouteCache {
             return;
         };
         if let Some(routes) = topics.get_mut(&oldest.topic_id) {
-            routes.remove(&oldest.partition_id);
+            let _: Option<Entry> = routes.remove(&oldest.partition_id);
             if routes.is_empty() {
-                topics.remove(&oldest.topic_id);
+                let _: Option<TopicRoutes> = topics.remove(&oldest.topic_id);
             }
         }
         if topics.is_empty() {
-            self.streams.remove(&oldest.stream_id);
+            let _: Option<HashMap<Identifier, TopicRoutes>> =
+                self.streams.remove(&oldest.stream_id);
         }
     }
 
@@ -337,6 +342,10 @@ impl RouteCache {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

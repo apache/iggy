@@ -16,7 +16,9 @@
 // under the License.
 
 //! A logical session keeps its identity, bind secret, and request counter
-//! across transport reconnects. Registration retries recover the original
+//! across transport reconnects.
+//!
+//! Registration retries recover the original
 //! committed session. A session reset, such as an explicit logout, starts a
 //! new identity and carries the request counter over, so a client never
 //! reuses a request id.
@@ -28,7 +30,7 @@
 //! nonzero epoch matching any previous binding. Application request IDs are
 //! available only after binding; exhaustion fails instead of wrapping.
 //! Both `bind` and `next_request_id` return `Result` and callers must handle
-//! failure. Explicit disconnect clears remembered sign-in; configured AutoLogin
+//! failure. Explicit disconnect clears remembered sign-in; configured `AutoLogin`
 //! still authenticates the next connection.
 
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
@@ -85,30 +87,36 @@ impl ConsensusSession {
 
     /// The ephemeral client identifier for this session.
     #[must_use]
-    pub fn client_id(&self) -> u128 {
+    pub const fn client_id(&self) -> u128 {
         self.client_id
     }
 
     /// The session number, if registered.
     #[must_use]
-    pub fn session(&self) -> Option<u64> {
+    pub const fn session(&self) -> Option<u64> {
         self.session
     }
 
     /// Whether the session is bound (register committed).
     #[must_use]
-    pub fn is_bound(&self) -> bool {
+    pub const fn is_bound(&self) -> bool {
         self.session.is_some()
     }
 
     /// Internal bearer proof retained across reconnects. Never log or expose it.
     #[doc(hidden)]
+    #[must_use]
     pub fn bind_secret(&self) -> BindSecret {
         self.bind_secret.clone()
     }
 
     /// Accept the original registration, including its replay after reconnect.
-    pub fn bind(&mut self, session: u64) -> Result<(), IggyError> {
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidSession`] for session 0, and [`IggyError::SessionMismatch`] when the
+    /// session is bound to another one.
+    pub const fn bind(&mut self, session: u64) -> Result<(), IggyError> {
         if session == 0 {
             return Err(IggyError::InvalidSession(session));
         }
@@ -123,6 +131,7 @@ impl ConsensusSession {
 
     /// Returns the request ID for the register operation (always 0).
     ///
+    #[must_use]
     pub const fn register_request_id(&self) -> u64 {
         0
     }
@@ -148,6 +157,10 @@ impl ConsensusSession {
     ///
     /// Returns 1, 2, 3, ... (request 0 is reserved for register).
     ///
+    /// # Errors
+    ///
+    /// [`IggyError::Unauthenticated`] before the session is bound, and
+    /// [`IggyError::RequestIdExhausted`] when the counter would wrap.
     pub fn next_request_id(&mut self) -> Result<u64, IggyError> {
         if !self.is_bound() {
             return Err(IggyError::Unauthenticated);
@@ -162,7 +175,7 @@ impl ConsensusSession {
 
     /// Current request counter value (the next ID that will be returned).
     #[must_use]
-    pub fn current_request_id(&self) -> u64 {
+    pub const fn current_request_id(&self) -> u64 {
         self.request_counter
     }
 }

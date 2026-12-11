@@ -72,6 +72,7 @@ pub struct ExecutorFreshUploader<E> {
 }
 
 impl<E> ExecutorFreshUploader<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self {
@@ -152,6 +153,10 @@ async fn holds_sent_bytes<S: ObjectStore>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy_object_store::{
