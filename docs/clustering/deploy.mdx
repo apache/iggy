@@ -146,7 +146,7 @@ IGGY_ROOT_USERNAME=iggy
 IGGY_ROOT_PASSWORD=iggy
 ```
 
-Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. The repository ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), a real two-node cluster used by the BDD suites.
+Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. Release `server-0.10.0` ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), the real two-node cluster that the BDD suites of that release used.
 
 ### Clients outside the Docker network
 
@@ -220,15 +220,19 @@ Keep both files with the data directory when backing up or moving a disk. A node
 
 ## Run the cluster test suites
 
-The cross-SDK BDD suites use a standalone server for basic features and add the two-node cluster from `bdd/docker-compose.cluster.yml` for `leader_redirection` or `all`. The script packs the debug binaries into the server image and does not build them, so build them first:
+The conformance suite runs the cluster tests. `scripts/run-conformance-tests.sh` starts a single node, a node that cannot reach quorum and a two-node cluster on fixed local ports. Then it runs the corpus in `conformance/tests` against the agent of one SDK:
+
+```bash
+cargo build --bin iggy-server --bin iggy --bin iggy-conformance
+./scripts/run-conformance-tests.sh rust
+```
+
+The cross-SDK BDD suites use a standalone server, and add the node that cannot reach quorum for `session_contract` or `all`. The script packs the debug binaries into the server image and does not build them, so build them first:
 
 ```bash
 cargo build --bin iggy-server --bin iggy
 ./scripts/run-bdd-tests.sh rust
 ./scripts/run-bdd-tests.sh rust basic_messaging
-./scripts/run-bdd-tests.sh rust leader_redirection
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `raw_command`, `session_contract`, `stream_options`, `metadata_changes`, `deferred_polling`, or `all`).
-
-`leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `raw_command`, `session_contract`, `stream_options`, `metadata_changes`, `deferred_polling`, or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.

@@ -159,8 +159,8 @@ runs:
           ./...
 
         # Run BDD tests with coverage of foreign/go packages
-        # Only tcp_test suite (ginkgo); godog leader_redirection tests
-        # require a multi-node cluster not available in CI.
+        # Only the tcp_test suite (ginkgo). The godog suites need the BDD
+        # Compose stack that scripts/run-bdd-tests.sh starts.
         echo "Running BDD tests..."
         cd ../../bdd/go
         go test -v -race \

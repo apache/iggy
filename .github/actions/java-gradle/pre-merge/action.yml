@@ -204,6 +204,8 @@ runs:
       working-directory: foreign/java
       env:
         USE_EXTERNAL_SERVER: true
+        # LeaderRedirectionTcpClientTest runs only in this lane.
+        EXTERNAL_CLUSTER: "true"
       run: |
         TIMEFORMAT='Java tests against a two-node cluster: %3R seconds'
         time ./gradlew :iggy:test --rerun

@@ -32,10 +32,7 @@ public class TestHooks
     [BeforeScenario]
     public void BeforeScenario()
     {
-        _context.Clients.Clear();
         _context.CreatedStream = null;
-        _context.RedirectionOccurred = false;
-        _context.LastStreamId = null;
         _context.LastStreamKey = null;
         _context.LastRawResponse = null;
         _context.LastRawError = null;
@@ -45,15 +42,9 @@ public class TestHooks
     [AfterScenario]
     public void AfterScenario()
     {
-        var clients = _context.Clients.Values.Distinct().ToList();
-        if (_context.IggyClient is not null && !clients.Contains(_context.IggyClient))
+        if (_context.IggyClient is not null)
         {
-            clients.Add(_context.IggyClient);
-        }
-
-        foreach (var client in clients)
-        {
-            try { client.Dispose(); } catch { /* best-effort cleanup */ }
+            try { _context.IggyClient.Dispose(); } catch { /* best-effort cleanup */ }
         }
     }
 
