@@ -62,6 +62,7 @@ pub mod consensus;
 pub mod dispatch;
 pub mod error;
 pub mod framing;
+pub mod linked;
 pub mod namespace;
 pub mod placement;
 pub mod primitives;
@@ -71,7 +72,7 @@ pub mod version;
 
 pub use codec::{WireDecode, WireEncode};
 pub use consensus::{
-    CHECKSUM_UNSEALED, COMMIT_BATCH_ENTRIES_MAX, COMMIT_BATCH_FRAME_MAX,
+    ActivationReadinessHeader, CHECKSUM_UNSEALED, COMMIT_BATCH_ENTRIES_MAX, COMMIT_BATCH_FRAME_MAX,
     COMMIT_REPLY_BATCH_ENTRIES_MAX, CONFIGURATION_EPOCH_OFFSET, Command, CommitEntry, CommitHeader,
     CommitReplyEntry, CommitReplyHeader, ConsensusError, ConsensusHeader, ConsumerSession,
     ConsumerSessionHeartbeatHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader,

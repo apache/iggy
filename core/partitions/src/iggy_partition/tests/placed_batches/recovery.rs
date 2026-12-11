@@ -58,20 +58,21 @@ async fn given_segments_of_placed_batches_when_booting_should_recover_their_boun
     assert_eq!(recovered.segments[0].segment.end_timestamp, 2);
 }
 
-/// A segment of whole batches is not what this recovery reads, and it must
-/// not take one for a segment that merely lost its tail.
+/// The first batch header of a segment says its shape, so a segment of
+/// whole batches loads whole.
 #[compio::test]
-async fn given_a_segment_of_whole_batches_when_recovering_placed_batches_should_recover_nothing_from_it()
- {
+async fn given_a_segment_of_whole_batches_when_recovering_a_long_term_log_should_load_it_whole() {
     let root = tempfile::tempdir().unwrap();
     let (config, partition) = Box::pin(placing_partition_on_disk(root.path(), 1)).await;
     drop(partition);
     let whole = build_segment_record(IggyNamespace::new(1, 1, 0), 0);
+    let length = whole.len() as u64;
     std::fs::write(log_path(&config, 0), whole).unwrap();
 
     let recovered = Box::pin(recover(&config)).await.unwrap();
 
-    assert_eq!(bounds(&recovered), [(0, 0, 0)]);
+    assert_eq!(bounds(&recovered), [(0, 0, length)]);
+    assert!(!recovered.segments[0].segment.holds_placed);
 }
 
 #[compio::test]

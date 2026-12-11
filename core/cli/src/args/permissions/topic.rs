@@ -49,7 +49,7 @@ impl FromStr for TopicPermission {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicPermissionsArg {
     pub(crate) topic_id: usize,
     pub(crate) permissions: TopicPermissions,

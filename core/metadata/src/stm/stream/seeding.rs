@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::expect_used,
+    reason = "the seed helpers build fixtures for tests and the simulator, and a seed that does \
+              not apply is a broken fixture that must stop the run"
+)]
+
 use crate::stm::ApplyContext;
 use crate::stm::stream::{Streams, StreamsCommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;

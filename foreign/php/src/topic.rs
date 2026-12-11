@@ -116,8 +116,8 @@ impl TopicDetails {
         self.inner.resolved_options().topic_type.to_string()
     }
 
-    /// How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-    /// for a normal topic.
+    /// How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+    /// creation. Null for a normal topic.
     #[php(getter, change_case = "snake_case")]
     pub fn geo_mode(&self) -> Option<String> {
         self.inner
@@ -293,8 +293,8 @@ impl Topic {
         self.inner.resolved_options().topic_type.to_string()
     }
 
-    /// How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-    /// for a normal topic.
+    /// How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+    /// creation. Null for a normal topic.
     #[php(getter, change_case = "snake_case")]
     pub fn geo_mode(&self) -> Option<String> {
         self.inner

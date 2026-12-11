@@ -414,7 +414,9 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             ..PutOptions::default()
         };
         let job = self.executor.submit(request, move |store| async move {
-            ObjectStore::put(&*store, &key, body, &options).await
+            ObjectStore::put(&*store, &key, body, &options)
+                .await
+                .map(drop)
         });
         async move {
             job.await
@@ -438,7 +440,9 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             ..PutOptions::default()
         };
         let job = self.executor.submit(request, move |store| async move {
-            ObjectStore::put(&*store, &key, body, &options).await
+            ObjectStore::put(&*store, &key, body, &options)
+                .await
+                .map(drop)
         });
         async move {
             job.await

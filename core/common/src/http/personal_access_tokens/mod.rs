@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that creates a personal access token.
 pub mod create_personal_access_token;
+/// The command that deletes a personal access token.
 pub mod delete_personal_access_token;
+/// The command that signs in with a personal access token.
 pub mod login_with_personal_access_token;

@@ -15,5 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `QuicClient`, the client of the binary protocol over QUIC.
 pub mod quic_client;
 mod skip_server_verification;

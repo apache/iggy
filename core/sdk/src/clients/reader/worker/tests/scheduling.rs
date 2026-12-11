@@ -236,7 +236,7 @@ async fn given_http_when_a_committing_reply_is_lost_should_keep_its_partition_bl
         next_error(&mut receiver),
         ReadError::new(Some(0), IggyError::FetchProgressUncertain(OPERATION))
     );
-    assert!(worker.abandoning.is_empty());
+    assert_eq!(worker.abandoning, Vec::<(u64, Vec<u32>)>::new());
 }
 
 #[tokio::test]
@@ -266,7 +266,7 @@ async fn given_a_lost_committing_reply_when_completed_should_abandon_it_and_read
     assert_eq!(worker.abandoning, [(OPERATION, vec![0])]);
     drop(blocked_connection);
     worker.abandon_lost().await;
-    assert!(worker.abandoning.is_empty());
+    assert_eq!(worker.abandoning, Vec::<(u64, Vec<u32>)>::new());
     worker.retry_at.clear();
     worker.shared.demand.store(true, ORDERING);
     worker.schedule();
@@ -420,6 +420,10 @@ async fn given_a_single_batch_budget_and_idle_groups_when_another_group_has_data
 #[tokio::test]
 async fn given_a_budget_above_the_request_limit_and_idle_partitions_when_scheduled_should_keep_a_request_for_the_busy_group()
  {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_DEFERRED_REQUESTS_PER_CONSUMER is 32"
+    )]
     const BATCHES: u32 = 2 * MAX_DEFERRED_REQUESTS_PER_CONSUMER as u32;
     const IDLE: u32 = 40;
     const BUSY: u32 = 0;
@@ -460,6 +464,10 @@ async fn given_a_budget_above_the_request_limit_and_idle_partitions_when_schedul
 }
 
 #[tokio::test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_DEFERRED_REQUESTS_PER_CONSUMER is 32"
+)]
 async fn given_more_idle_partitions_than_requests_when_an_on_demand_poll_ends_should_poll_the_next_partition()
  {
     const BATCHES: u32 = 2 * MAX_DEFERRED_REQUESTS_PER_CONSUMER as u32;
@@ -479,7 +487,7 @@ async fn given_more_idle_partitions_than_requests_when_an_on_demand_poll_ends_sh
         VERSION,
         (0..PARTITIONS).collect::<Vec<_>>()
     )));
-    assert!(worker.groups.is_empty());
+    assert_eq!(worker.groups, Vec::<Vec<u32>>::new());
     worker.shared.demand.store(true, ORDERING);
     worker.schedule();
     assert_eq!(worker.tasks.len(), MAX_DEFERRED_REQUESTS_PER_CONSUMER);

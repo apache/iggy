@@ -295,7 +295,8 @@ impl Drop for RewriteShare {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.clone() {
             self.pause();
-            let _ = budget.charge(std::mem::take(&mut self.worked));
+            // A drop cannot sleep, so it only charges the work to the budget.
+            let _: Option<Duration> = budget.charge(std::mem::take(&mut self.worked));
         }
     }
 }
@@ -335,11 +336,13 @@ impl ManualClock {
         let (passed, waited) = futures::channel::oneshot::channel();
         compio::runtime::spawn(async move {
             clock.pass(micros);
-            let _ = passed.send(());
+            // The waiter may be dropped first, and then no one waits.
+            let _: Option<()> = passed.send(()).ok();
         })
         .detach();
         async move {
-            let _ = waited.await;
+            // A dropped sender also ends the wait.
+            let _: Option<()> = waited.await.ok();
         }
         .boxed_local()
     }

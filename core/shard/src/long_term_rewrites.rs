@@ -257,7 +257,7 @@ where
     /// how far the rewrites are behind, per partition and at worst, the
     /// largest backlog, how long the longest long-term log is, and how many
     /// objects no long-term log accounts for or wait for their delete.
-    #[allow(clippy::future_not_send)]
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(crate) async fn tick_long_term_rewrites(&self)
     where
         B: Clone,
@@ -301,6 +301,7 @@ where
         let mut changed = Vec::new();
         let mut registered = Vec::new();
         let mut past_limit = Vec::new();
+        let mut behind_whole_tail = Vec::new();
         let mut largest_backlog = 0;
         let mut lags = self.metrics.long_term_lags_to_fill();
         for key in self.rewrite_pacing.borrow().paced() {
@@ -338,6 +339,10 @@ where
             if limit > 0 && backlog > limit {
                 past_limit.push(*key);
             }
+            // Its sends wait for the rewrite to publish the whole batches.
+            if partition.places_batches() && partition.waits_for_whole_tail_publish() {
+                behind_whole_tail.push(*key);
+            }
         }
         self.metrics.set_long_term_lags(lags);
         self.metrics
@@ -356,7 +361,7 @@ where
             // Shard wide: see `RewritePacing::set_behind` for why, and for a
             // limit of zero.
             pacing.set_behind(!past_limit.is_empty());
-            for key in &past_limit {
+            for key in past_limit.iter().chain(&behind_whole_tail) {
                 pacing.hurry(key, now);
             }
             pacing.take_due(now)

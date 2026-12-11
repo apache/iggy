@@ -20,10 +20,14 @@ use super::crash_recovery_corruption::stderr_is_captured;
 use super::membership_admin::admission;
 use super::placement_operations::{ClusterAction, holders_of, run};
 use super::register_forwarding::connect_without_login;
+#[cfg(target_os = "linux")]
+use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use super::storage_verification_gate::output_since;
 use crate::server::http_client::{HttpClient, node_url};
 use iggy::prelude::*;
 use iggy_binary_protocol::namespace::METADATA_GROUP;
+#[cfg(target_os = "linux")]
+use integration::harness::TestServerConfig;
 use integration::harness::{ServerHandle, TestBinaryError, TestHarness};
 use integration::iggy_harness;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
@@ -279,6 +283,80 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
     let reordered = logged_in(harness, 0).await;
     create_stream(&reordered, "committed-on-a-reordered-roster").await;
     await_voters(&reordered, &STATIC_NODES).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires pinned source and destination builds"]
+async fn given_a_removed_voter_disk_when_returning_after_a_release_restart_should_be_refused() {
+    let source = ServerBuild::from_env("OLD");
+    let destination = ServerBuild::from_env("NEW");
+    let settings = std::collections::HashMap::from([
+        ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
+        ("IGGY_CLUSTER_AUTH_ENABLED".to_owned(), "true".to_owned()),
+        (
+            "IGGY_CLUSTER_AUTH_SHARED_SECRET".to_owned(),
+            "metadata-membership-test-secret-0123456789abcdef".to_owned(),
+        ),
+    ]);
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(STATIC_NODES.len())
+        .server(TestServerConfig::builder().extra_envs(settings).build())
+        .build()
+        .expect("release restart harness");
+    for slot in 0..STATIC_NODES.len() {
+        source.select(harness.node_mut(slot));
+    }
+    harness.start().await.expect("start historical voters");
+    let client = logged_in(&harness, 0).await;
+    bind_with(&mut harness, &client, 3, |joiner| source.select(joiner)).await;
+    for (slot, node) in harness.all_servers().iter().enumerate() {
+        source.assert_running(node, slot);
+    }
+    promote(&client, &[3], 0).await;
+    await_voters(&client, &[0, 1, 2, 3]).await;
+    create_stream(&client, "before-retiring-the-voter").await;
+    let before = harness.node(3).stdout_plain();
+    remove_voter(&client, 3, 0).await;
+    await_voters(&client, &STATIC_NODES).await;
+    await_output(&harness, 3, &before, "at Cut {").await;
+    drop(client);
+
+    harness
+        .stop_all_at_once()
+        .await
+        .expect("stop the historical cluster");
+    let identity = harness.node(3).data_path().join("storage.identity");
+    let retired_disk = fs::read(&identity).expect("the stopped disk identity");
+    for slot in 0..harness.cluster_size() {
+        assert_stopped_cleanly(harness.node(slot));
+        destination.select(harness.node_mut(slot));
+    }
+    for slot in 0..STATIC_NODES.len() {
+        harness.start_node(slot).expect("reopen a surviving voter");
+        destination.assert_running(harness.node(slot), slot);
+    }
+    let client = logged_in(&harness, 0).await;
+    await_voters(&client, &STATIC_NODES).await;
+    let refusal = refused_boot(&mut harness, 3);
+    assert!(
+        refusal.contains("node 3 left the metadata group"),
+        "{refusal}"
+    );
+    assert_eq!(
+        fs::read(&identity).expect("the retired disk identity"),
+        retired_disk
+    );
+    create_stream(&client, "after-refusing-the-retired-voter").await;
+    assert!(
+        client
+            .get_stream(&Identifier::named("before-retiring-the-voter").expect("stream name"))
+            .await
+            .expect("read recovered metadata")
+            .is_some()
+    );
+    await_voters(&client, &STATIC_NODES).await;
 }
 
 #[iggy_harness(
@@ -844,7 +922,7 @@ pub(super) async fn await_voters(client: &TcpClient, expected: &[u8]) {
     }
 }
 
-async fn metadata_primary(harness: &TestHarness, nodes: &[u8]) -> u8 {
+pub(super) async fn metadata_primary(harness: &TestHarness, nodes: &[u8]) -> u8 {
     let deadline = Instant::now() + BUDGET;
     loop {
         let mut observations = Vec::with_capacity(nodes.len());

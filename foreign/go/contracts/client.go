@@ -48,6 +48,13 @@ type Client interface {
 	// Authentication is required.
 	GetClusterMetadata(ctx context.Context) (*ClusterMetadata, error)
 
+	// GetClusterIdentity gets what tells this cluster apart from every other
+	// one: its name, its geo origin and its cluster uid. Any node answers,
+	// from its configuration and the id of the metadata change log, so the
+	// answer of one cluster never differs between its nodes.
+	// Authentication is required, and no permission.
+	GetClusterIdentity(ctx context.Context) (*ClusterIdentity, error)
+
 	// RetireGeoOrigin retires the geo peer origin, a datacenter that never
 	// returns. The cluster then follows nothing of it again: its shadow topics
 	// serve what they hold until their retention removes it, and a client may

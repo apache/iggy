@@ -33,10 +33,6 @@ enum Environment {
         try required("IGGY_TCP_ADDRESS")
     }
 
-    static func noQuorumAddress() throws -> String {
-        try required("IGGY_TCP_ADDRESS_NO_QUORUM")
-    }
-
     static func rootCredentials() throws -> (username: String, password: String) {
         (try required("IGGY_ROOT_USERNAME"), try required("IGGY_ROOT_PASSWORD"))
     }
@@ -73,26 +69,11 @@ final class World: @unchecked Sendable {
     /// The outcome of the last call a step made to see it fail.
     var lastError: (any Error)?
 
-    var lastSentMessage: IggyMessage?
-    var lastPolled: PolledMessages?
     var lastRawResponse: [UInt8]?
     var lastStreamID: UInt32?
-    var lastStreamName: String?
     var lastTopicID: UInt32?
-    var lastTopicName: String?
-    var lastTopicPartitions: UInt32?
 
-    var streamKey: Data?
-    var userID: UInt32?
     var createdStreams: [UInt32] = []
-    var createdUsers: [UInt32] = []
-    var optionSpecs: [OptionSpec] = []
-
-    var changeGroups: [MetadataChangeGroup] = []
-    var changeCursor: MetadataChangeCursor?
-    var followedChanges: [MetadataChangeRecord] = []
-    var currentItems: [MetadataCurrentItem] = []
-    var signedInAsAnotherUser = false
 
     var poll: Task<PolledMessages, any Error>?
     var pollStarted = ContinuousClock.now
@@ -123,13 +104,6 @@ final class World: @unchecked Sendable {
         return Identifier(numeric: lastTopicID)
     }
 
-    func requireUser() throws -> Identifier {
-        guard let userID else {
-            throw StepFailure("no user was created in this scenario")
-        }
-        return Identifier(numeric: userID)
-    }
-
     func requirePoll() throws -> Task<PolledMessages, any Error> {
         guard let poll else {
             throw StepFailure("no deferred poll was started")
@@ -152,9 +126,8 @@ final class World: @unchecked Sendable {
         return client
     }
 
-    /// Signs back in as root when a step switched users, deletes what the
-    /// scenario created, and shuts the client down. A failed cleanup fails
-    /// the scenario, since it would leak into the next one.
+    /// Deletes what the scenario created and shuts the client down. A failed
+    /// cleanup fails the scenario, since it would leak into the next one.
     func tearDown() async -> [any Error] {
         poll?.cancel()
         if let reader {
@@ -165,20 +138,8 @@ final class World: @unchecked Sendable {
             return []
         }
         var failures: [any Error] = []
-        if signedInAsAnotherUser {
-            do {
-                let root = try Environment.rootCredentials()
-                try await client.logout()
-                _ = try await client.login(username: root.username, password: root.password)
-            } catch {
-                failures.append(error)
-            }
-        }
         for id in createdStreams {
             do { try await client.deleteStream(Identifier(numeric: id)) } catch { failures.append(error) }
-        }
-        for id in createdUsers {
-            do { try await client.deleteUser(Identifier(numeric: id)) } catch { failures.append(error) }
         }
         await client.shutdown()
         self.client = nil

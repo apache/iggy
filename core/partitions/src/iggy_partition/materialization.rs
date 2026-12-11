@@ -232,17 +232,22 @@ where
         journal.committed_prefix_len(self.consensus.commit_min(), through)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::expect_used,
+        reason = "`materialization` was present at the top, and every call before each `expect` \
+                  takes `&self`, so none of them cleared it"
+    )]
     pub(super) fn drive_materialization(&mut self) -> Result<MaterializationStep, IggyError> {
-        let pending = self
+        let inspected = self
             .materialization
             .as_ref()
             .ok_or(IggyError::CannotWriteToFile)?;
-        if pending.incarnation != self.incarnation || pending.poll_history != self.poll_history {
+        if inspected.incarnation != self.incarnation || inspected.poll_history != self.poll_history
+        {
             return Err(IggyError::CannotWriteToFile);
         }
-        match pending.phase {
-            MaterializationPhase::Save(_) | MaterializationPhase::Rotate(_) => {
+        match inspected.phase {
+            MaterializationPhase::Save(_) | MaterializationPhase::Rotate { .. } => {
                 return Ok(MaterializationStep::Ready);
             }
             MaterializationPhase::Saving(_) | MaterializationPhase::Rotating => {
@@ -250,14 +255,14 @@ where
             }
             MaterializationPhase::Inspect => {}
         }
-        if !self.materialization_prefix_is_ready(pending.prefix_len, pending.through_op)? {
+        if !self.materialization_prefix_is_ready(inspected.prefix_len, inspected.through_op)? {
             return Ok(MaterializationStep::Pending);
         }
         let segment = self.log.active_segment();
         let roll_requested = self.log.journal().inner.with_entries(|entries| {
-            pending.next_entry < pending.prefix_len
+            inspected.next_entry < inspected.prefix_len
                 && entries
-                    .get(pending.next_entry)
+                    .get(inspected.next_entry)
                     .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
         });
         if roll_requested {
@@ -277,11 +282,30 @@ where
                 // empty segment, so materialization keeps the same layout.
                 return Ok(MaterializationStep::Progress);
             }
-            pending.phase = MaterializationPhase::Rotate(next_offset);
+            pending.phase = MaterializationPhase::Rotate {
+                start_offset: next_offset,
+                after_gap: false,
+            };
+            return Ok(MaterializationStep::Ready);
+        }
+        if let Some(start_offset) =
+            self.next_batch_starts_after_gap(inspected.next_entry, inspected.prefix_len)?
+        {
+            if self.holds_log_in_memory() {
+                self.start_segment_after_gap(start_offset);
+                return Ok(MaterializationStep::Progress);
+            }
+            self.materialization
+                .as_mut()
+                .expect("materialization exists")
+                .phase = MaterializationPhase::Rotate {
+                start_offset,
+                after_gap: true,
+            };
             return Ok(MaterializationStep::Ready);
         }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
-            || self.next_batch_rolls_by_age(pending.next_entry, pending.prefix_len)?
+            || self.next_batch_rolls(inspected.next_entry, inspected.prefix_len)?
         {
             let next_offset = segment
                 .end_offset
@@ -290,10 +314,13 @@ where
             self.materialization
                 .as_mut()
                 .expect("materialization exists")
-                .phase = MaterializationPhase::Rotate(next_offset);
+                .phase = MaterializationPhase::Rotate {
+                start_offset: next_offset,
+                after_gap: false,
+            };
             return Ok(MaterializationStep::Ready);
         }
-        if pending.next_entry == pending.prefix_len {
+        if inspected.next_entry == inspected.prefix_len {
             let finished = self.materialization.take().expect("materialization exists");
             if self
                 .maintenance
@@ -314,8 +341,23 @@ where
             }
             return Ok(MaterializationStep::Complete);
         }
-        let chunk =
-            self.plan_materialization_chunk(pending.next_entry, pending.prefix_len, None)?;
+        self.stage_materialization_chunk(inspected.next_entry, inspected.prefix_len)
+    }
+
+    /// Plans the chunk that starts at `next_entry`. A chunk with no index is
+    /// skipped. One that no open writer or segment checkpoint holds is accepted
+    /// in place. Any other is staged as saves of at most `io_bytes_max` bytes.
+    #[expect(
+        clippy::expect_used,
+        reason = "`drive_materialization`, the only caller, found `materialization` present, and \
+                  `plan_materialization_chunk` takes `&self`"
+    )]
+    fn stage_materialization_chunk(
+        &mut self,
+        next_entry: usize,
+        prefix_len: usize,
+    ) -> Result<MaterializationStep, IggyError> {
+        let chunk = self.plan_materialization_chunk(next_entry, prefix_len, None)?;
         if chunk.index.is_some()
             && self.log.index_writers().last().is_none_or(Option::is_none)
             && self
@@ -411,17 +453,46 @@ where
         .max(self.recovered_durable_offset)
     }
 
-    /// Whether the next batch the prefix still has to materialize is stamped
-    /// `segment_max_age` or more past the non-empty active segment's first
-    /// batch, so it starts the next segment, as the WAL decides at prepare.
-    fn next_batch_rolls_by_age(
+    /// The base offset of the next batch the prefix still has to materialize,
+    /// when that batch continues the log above the last offset the active
+    /// segment holds. It opens a segment at its base offset: a segment holds
+    /// a run of offsets with no gap, on every replica alike, because the
+    /// batch itself says so.
+    fn next_batch_starts_after_gap(
         &self,
         first_entry: usize,
         prefix_len: usize,
-    ) -> Result<bool, IggyError> {
+    ) -> Result<Option<u64>, IggyError> {
+        let persisted_end = self.materialization_persisted_end();
+        self.log.journal().inner.with_entries(|entries| {
+            let entries = (first_entry <= prefix_len && prefix_len <= entries.len())
+                .then(|| entries.range(first_entry..prefix_len))
+                .ok_or(IggyError::CannotWriteToFile)?;
+            for entry in entries {
+                if peek_operation(entry) == Operation::RollSegment {
+                    break;
+                }
+                if let Some(meta) = materialization_batch_meta(entry, persisted_end)? {
+                    // A log that holds nothing yet continues above zero.
+                    let after_gap = persisted_end
+                        .map_or(meta.starts_after_gap && meta.base_offset > 0, |end| {
+                            meta.continues_after(end)
+                        });
+                    return Ok(after_gap.then_some(meta.base_offset));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Whether the next batch the prefix still has to materialize starts the
+    /// next segment instead of extending the non-empty active one, as the WAL
+    /// decides at prepare: it is stamped `segment_max_age` or more past the
+    /// segment's first batch, or it has the other shape.
+    fn next_batch_rolls(&self, first_entry: usize, prefix_len: usize) -> Result<bool, IggyError> {
         let max_age = self.effective_segment_max_age();
         let segment = self.log.active_segment();
-        if max_age.is_none() || segment.size.as_bytes_u64() == 0 {
+        if segment.size.as_bytes_u64() == 0 {
             return Ok(false);
         }
         let persisted_end = self.materialization_persisted_end();
@@ -431,17 +502,19 @@ where
                 .ok_or(IggyError::CannotWriteToFile)?;
             for entry in entries {
                 if let Some(meta) = materialization_batch_meta(entry, persisted_end)? {
-                    return Ok(rolls_by_age(
-                        max_age,
-                        segment.start_timestamp,
-                        meta.base_timestamp,
-                    ));
+                    return Ok(meta.placed != segment.holds_placed
+                        || rolls_by_age(max_age, segment.start_timestamp, meta.base_timestamp));
                 }
             }
             Ok(false)
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk over the committed journal entries, whose stop rules share the \
+                  running chunk state"
+    )]
     fn plan_materialization_chunk(
         &self,
         first_entry: usize,
@@ -462,6 +535,7 @@ where
             allocation_charge: 0,
             index: None,
             info: JournalInfo::default(),
+            placed: segment.holds_placed,
         };
         // Reference-WAL bodies can run ahead while an index job waits. Bound
         // each index's span without writing those bodies a second time.
@@ -491,18 +565,23 @@ where
                     chunk.end_entry += 1;
                     continue;
                 };
-                // The batch that ages the segment out starts the next one, which
-                // the drive rotates into before planning it.
+                // The batch that ages the segment out starts the next one, and so
+                // does one above a gap and one of the other shape. The drive
+                // opens it before planning them.
                 let segment_first_timestamp = if position > 0 {
                     Some(segment.start_timestamp)
                 } else {
                     chunk.index.as_ref().map(|index| index.timestamp)
                 };
+                let segment_holds_batches = position > 0 || chunk.buffers > 0;
                 if segment_first_timestamp
                     .is_some_and(|first| rolls_by_age(max_age, first, meta.base_timestamp))
+                    || (chunk.buffers > 0 && meta.continues_after(chunk.info.current_offset))
+                    || (segment_holds_batches && meta.placed != chunk.placed)
                 {
                     break;
                 }
+                chunk.placed = meta.placed;
                 let next_backing = backing
                     .checked_add(
                         Frozen::<4096>::allocation_size(entry.backing_capacity())
@@ -558,6 +637,12 @@ where
         })
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`materialization` was present at the top, and only `drive_materialization`, \
+                  `fail_io_work` and `drive_quarantine_io` clear it, which this function does \
+                  not reach"
+    )]
     pub(super) fn capture_materialization(
         &mut self,
         config: &PartitionsConfig,
@@ -615,18 +700,29 @@ where
                     Ok(None)
                 }
             }
-            MaterializationPhase::Rotate(start_offset) => {
-                let (target, job) = self.prepare_rotation(config, start_offset);
+            MaterializationPhase::Rotate {
+                start_offset,
+                after_gap,
+            } => {
+                let (target, job) = self.prepare_rotation(config, start_offset, after_gap);
                 self.materialization
                     .as_mut()
                     .expect("materialization exists")
                     .phase = MaterializationPhase::Rotating;
                 Ok(Some(crate::io::PartitionIoJob::Rotate { target, job }))
             }
-            _ => Err(IggyError::CannotWriteToFile),
+            MaterializationPhase::Inspect
+            | MaterializationPhase::Saving(_)
+            | MaterializationPhase::Rotating => Err(IggyError::CannotWriteToFile),
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`materialization` was present at the top, and only `drive_materialization`, \
+                  `fail_io_work` and `drive_quarantine_io` clear it, which this function does \
+                  not reach"
+    )]
     pub(super) fn accept_materialization_phase(
         &mut self,
         result: crate::io::PartitionIoResult,
@@ -685,17 +781,17 @@ where
                 MaterializationPhase::Rotating,
                 crate::io::PartitionIoResult::Rotate { target, outcome },
             ) => {
-                let start_offset = target
-                    .segment_end
-                    .checked_add(1)
-                    .ok_or(IggyError::CannotWriteToFile)?;
+                let (start_offset, after_gap) = (target.planted_start, target.planted_after_gap);
                 match outcome {
                     Ok(installed) => self.accept_rotation(&target, installed)?,
                     Err(error) => {
                         self.materialization
                             .as_mut()
                             .expect("materialization exists")
-                            .phase = MaterializationPhase::Rotate(start_offset);
+                            .phase = MaterializationPhase::Rotate {
+                            start_offset,
+                            after_gap,
+                        };
                         return Err(error);
                     }
                 }
@@ -725,6 +821,9 @@ where
         let segment = self.log.active_segment_mut();
         if segment.start_timestamp == 0 && chunk.info.first_timestamp != 0 {
             segment.start_timestamp = chunk.info.first_timestamp;
+        }
+        if index.position == 0 {
+            segment.holds_placed = chunk.placed;
         }
         segment.end_timestamp = chunk.info.end_timestamp;
         segment.max_timestamp = segment.max_timestamp.max(chunk.info.max_timestamp);

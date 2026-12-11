@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    clippy::let_underscore_must_use,
+    reason = "test code discards the results that it does not assert on, reuses names for \
+              each step, and ignores the outcome of setup steps"
+)]
+
 #[cfg(feature = "simulator")]
 use super::segments::merge_listed_segment;
 use super::*;
@@ -135,7 +144,6 @@ struct CheckpointSuperblock {
     park: Cell<bool>,
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for CheckpointSuperblock {
     async fn write(&self, _payload: &[u8]) -> io::Result<()> {
         self.writes.set(self.writes.get() + 1);
@@ -149,6 +157,10 @@ impl SuperblockStore for CheckpointSuperblock {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the fake superblock stores nothing to read, so it answers at once"
+    )]
     async fn read_latest(&self) -> io::Result<SuperblockContents> {
         Ok(SuperblockContents::Empty)
     }
@@ -180,6 +192,10 @@ fn register_reply(client: u128, session: u64) -> Message<ReplyHeader> {
 #[derive(Debug, Default)]
 struct NoopBus;
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the stub accepts every send at once and never waits"
+)]
 impl MessageBus for NoopBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -588,7 +604,10 @@ struct ClientSendSpyBus {
     client_replies: RefCell<Vec<BusMessage>>,
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy records client sends in memory and never waits"
+)]
 impl MessageBus for ClientSendSpyBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -841,7 +860,6 @@ const JOB_CLIENT: u128 = 1;
 /// Replica `replica` of `replica_count` on a [`JOB_SLOTS`] journal, with a
 /// session for [`JOB_CLIENT`] and a spawner that keeps each job's task so the
 /// test can await it.
-#[allow(clippy::future_not_send)]
 async fn job_metadata(
     dir: &Path,
     replica: u8,
@@ -907,7 +925,6 @@ fn primary_prepare(md: &JobMetadata, op: u64) -> Message<PrepareHeader> {
     prepare
 }
 
-#[allow(clippy::future_not_send)]
 async fn ack_self(md: &JobMetadata) {
     let mut loopback = Vec::new();
     md.consensus
@@ -921,7 +938,6 @@ async fn ack_self(md: &JobMetadata) {
 }
 
 /// Replicate and commit `ops` one by one on a single-replica primary.
-#[allow(clippy::future_not_send)]
 async fn commit_on_primary(md: &JobMetadata, ops: std::ops::RangeInclusive<u64>) {
     for op in ops {
         md.on_replicate(primary_prepare(md, op)).await;
@@ -1142,7 +1158,6 @@ impl SegmentedCheckpoint {
 
     /// Installs this checkpoint on `receiver` as a state transfer of its
     /// root with `payloads`.
-    #[allow(clippy::future_not_send)]
     async fn install_on(
         &self,
         receiver: &ConsensusMetadata,
@@ -1219,7 +1234,6 @@ impl SegmentedCheckpoint {
 
     /// Writes the superblock of [`SEGMENTED_REPLICA`] with this checkpoint
     /// pairing.
-    #[allow(clippy::future_not_send)]
     async fn pair(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
         write_checkpoint_pair(
             self.root_path().parent().unwrap(),
@@ -1247,7 +1261,6 @@ impl SegmentedCheckpoint {
 
     /// Fails unless the root on disk restores `state` from the files that
     /// are left.
-    #[allow(clippy::future_not_send)]
     async fn assert_recovers(&self, state: &TestMux) {
         let recovered = recover_checkpoint(self.directory.path()).await.unwrap();
         assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(state));
@@ -1256,7 +1269,6 @@ impl SegmentedCheckpoint {
 
 /// Writes the superblock of [`SEGMENTED_REPLICA`] in `metadata_dir` with
 /// this checkpoint pairing.
-#[allow(clippy::future_not_send)]
 async fn write_checkpoint_pair(metadata_dir: &Path, checkpoint_op: u64, checkpoint_checksum: u128) {
     let consensus = VsrConsensus::new(
         SEGMENTED_REPLICA.cluster,
@@ -1310,7 +1322,6 @@ fn listed_file_names(segments: &[StreamSegmentRef]) -> BTreeSet<String> {
 
 /// Writes the checkpoint of `metadata` at `op`, as the durable part of a
 /// checkpoint does before its superblock write.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_at<C, J, S>(
     metadata: &IggyMetadata<C, J, S, TestMux>,
     op: u64,
@@ -1358,7 +1369,6 @@ fn snapshot_listing(segments: &[StreamSegmentRef]) -> IggySnapshot {
 
 /// A state transfer receiver in the directory of `checkpoint`, with the
 /// checkpoint reference of a boot from its root.
-#[allow(clippy::future_not_send)]
 async fn segmented_receiver(
     checkpoint: &SegmentedCheckpoint,
 ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
@@ -1378,7 +1388,6 @@ fn state_bytes(mux: &TestMux) -> Vec<u8> {
         .unwrap()
 }
 
-#[allow(clippy::future_not_send)]
 async fn recover_checkpoint(
     data_dir: &Path,
 ) -> Result<crate::impls::recovery::RecoveredMetadata<TestMux>, RecoveryError> {
@@ -1421,7 +1430,6 @@ fn catalog_replica() -> (tempfile::TempDir, SegmentedMetadata) {
 
 /// Boots `data_dir` as the server does: recovers it, then seeds the
 /// checkpoint reference with the root that the recovery loaded.
-#[allow(clippy::future_not_send)]
 async fn boot(data_dir: &Path) -> BootedMetadata {
     let recovered = recover_checkpoint(data_dir).await.unwrap();
     let metadata = IggyMetadata::new(
@@ -1560,7 +1568,6 @@ const THREE_RUNS_OP: u64 = CATALOG_OP + 3;
 /// Writes three checkpoints of `metadata`, one record a file: the catalog,
 /// then a topic in stream 0 and the removal of stream 3, then a topic in
 /// stream 1. Returns the list, which a merge reads whole.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_three_runs<C, J, S>(
     metadata: &IggyMetadata<C, J, S, TestMux>,
 ) -> Vec<StreamSegmentRef> {
@@ -1599,7 +1606,6 @@ fn offering_replica() -> (tempfile::TempDir, ConsensusMetadata) {
 /// Polls `future` to its end. Returns its output and its pending polls.
 /// Synchronous I/O never suspends, so each of them is a yield.
 #[cfg(feature = "simulator")]
-#[allow(clippy::future_not_send)]
 async fn counting_yields<F: Future>(future: F) -> (F::Output, usize) {
     let mut future = std::pin::pin!(future);
     let mut yields = 0;
@@ -1642,7 +1648,6 @@ fn break_listed_file(root: &Path, segment: &StreamSegmentRef, fault: ListedFileF
 
 /// Runs a merge of `coordinator` that must end at a listed input that
 /// does not read.
-#[allow(clippy::future_not_send)]
 async fn merge_into_a_broken_input(coordinator: &SnapshotCoordinator<TestMux>) {
     let errors = DAMAGED_MERGE_INPUTS.get();
     coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
@@ -1689,7 +1694,6 @@ fn segmented_source(checkpoint: &SegmentedCheckpoint) -> ConsensusMetadata {
 
 /// Installs `offer` on `receiver`, as the shard does once it fetched every
 /// artifact.
-#[allow(clippy::future_not_send)]
 async fn install_offer(
     receiver: &ConsensusMetadata,
     offer: &StateTransferOffer,
@@ -1732,7 +1736,6 @@ const FIRST_SEGMENT_ARTIFACT: usize = 2;
 const JOB_RETRY_OPS: u64 = JOB_SLOTS as u64 / CHECKPOINT_JOB_RETRY_DIVISOR;
 
 /// Await every job started so far and return how many there were.
-#[allow(clippy::future_not_send)]
 async fn await_jobs(jobs: &JobHandles) -> usize {
     let started: Vec<_> = jobs.borrow_mut().drain(..).collect();
     let count = started.len();
@@ -1788,7 +1791,6 @@ const ADOPTED_VIEW: u32 = 1;
 /// certificate for [`CERTIFIED_VIEW`] bound to op [`TRANSFER_RECEIVER_HEAD`].
 /// `coordinated` gives it a snapshot coordinator. A simulator replica has none,
 /// so its superblock pairs no checkpoint.
-#[allow(clippy::future_not_send)]
 async fn transfer_receiver(
     data_dir: &Path,
     coordinated: bool,

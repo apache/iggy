@@ -341,6 +341,10 @@ fn client_command(command: ClientAction) -> Box<dyn CliCommand> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cluster subcommands share one exhaustive dispatch table"
+)]
 fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn CliCommand> {
     match command {
         ClusterAction::Metadata(args) => {
@@ -381,6 +385,7 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
         ClusterAction::Cancel(args) => Box::new(CancelClusterAdmissionCmd::new(
             args.operation_id,
             args.request_id,
+            args.expected_revision,
             cli_options.quiet,
         )),
         ClusterAction::Move(args) => Box::new(PlaceClusterPartitionsCmd::new(
@@ -429,6 +434,15 @@ fn cluster_command(command: ClusterAction, cli_options: &CliOptions) -> Box<dyn 
             ClusterPlacement::RemoveVoter {
                 node: args.node,
                 primary_node: args.primary,
+            },
+            args.request_id,
+            cli_options.quiet,
+        )),
+        ClusterAction::ActivateRelease(args) => Box::new(PlaceClusterPartitionsCmd::new(
+            ClusterPlacement::ActivateRelease {
+                source_level: args.source_level,
+                target_level: args.target_level,
+                expected_revision: args.expected_revision,
             },
             args.request_id,
             cli_options.quiet,

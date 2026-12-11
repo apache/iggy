@@ -132,6 +132,13 @@ func TestTopicOptions_ConstructorsEncodeKeyAndValue(t *testing.T) {
 			wantKind:  String,
 			wantValue: []byte("geo_tiered"),
 		},
+		{
+			name:      "geo link mode",
+			entry:     GeoModeOption(GeoModeGeoLink),
+			wantKey:   "geo_mode",
+			wantKind:  String,
+			wantValue: []byte("geo_link"),
+		},
 	}
 
 	for _, test := range tests {
@@ -167,6 +174,7 @@ func TestTopicOptions_ConstructorEntriesSurviveTheHeaderCodec(t *testing.T) {
 		TieredStorageOption(false),
 		TopicTypeOption(TopicTypeGeo),
 		GeoModeOption(GeoModeGeoTiered),
+		GeoModeOption(GeoModeGeoLink),
 	}
 
 	decoded, err := DeserializeHeaders(GetHeadersBytes(entries))

@@ -103,6 +103,7 @@ const PAYLOAD_BYTES_MAX: usize = COMMAND_BYTES_MAX - MACHINE_COMMAND_HEADER_SIZE
 /// that reader had committed when the machine last looked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeoEntry {
+    /// The holder's position, as the machine last folded or adopted it.
     pub position: GeoPosition,
     /// The id of the local reader of the entry's holder: the group of its
     /// name, or the plain consumer of its id.
@@ -117,14 +118,21 @@ pub enum GeoNote {
     /// No local group has the holder's name.
     Gone,
     /// The local reader `id` is the holder's, and committed `committed`.
-    Local { id: u32, committed: Option<u64> },
+    Local {
+        /// The id of the holder's local reader.
+        id: u32,
+        /// The offset the reader committed, `None` before its first commit.
+        committed: Option<u64>,
+    },
 }
 
 /// A local consumer group of the partition's topic, as committed metadata
 /// names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalGroup {
+    /// The group's id, which only this cluster uses.
     pub group_id: u32,
+    /// The group's name, which names it in every cluster.
     pub name: String,
     /// Whether the group has members in this cluster. Their reads and
     /// commits make its position here, so a peer's does not move it.
@@ -141,11 +149,13 @@ pub struct GeoPositions {
 }
 
 impl GeoPositions {
+    /// Every holder's entry, by holder.
     #[must_use]
     pub const fn entries(&self) -> &BTreeMap<PositionHolder, GeoEntry> {
         &self.entries
     }
 
+    /// The entry of `holder`, `None` when the machine holds none.
     #[must_use]
     pub fn get(&self, holder: &PositionHolder) -> Option<&GeoEntry> {
         self.entries.get(holder)
@@ -170,7 +180,7 @@ impl GeoPositions {
                 };
                 entry.position = tombstone_after(entry.position);
                 entry.base = None;
-                self.bound.remove(&(offset_kind(holder), id));
+                let _: Option<PositionHolder> = self.bound.remove(&(offset_kind(holder), id));
                 true
             }
             GeoNote::Local { id, committed } => self.note_local(holder, id, committed),
@@ -218,7 +228,7 @@ impl GeoPositions {
             }
             Some(old) => {
                 // The group of the name was deleted and created again.
-                self.bound.remove(&(kind, old));
+                let _: Option<PositionHolder> = self.bound.remove(&(kind, old));
                 entry.position = tombstone_after(entry.position);
                 entry.position.value = entry.position.value.max(local);
             }
@@ -230,7 +240,7 @@ impl GeoPositions {
         }
         entry.bound = Some(id);
         entry.base = committed;
-        self.bound.insert((kind, id), holder.clone());
+        let _: Option<PositionHolder> = self.bound.insert((kind, id), holder.clone());
         true
     }
 
@@ -246,7 +256,7 @@ impl GeoPositions {
         if !self.make_room(offset_kind(holder)) {
             return false;
         }
-        self.entries.insert(
+        let _: Option<GeoEntry> = self.entries.insert(
             holder.clone(),
             GeoEntry {
                 position,
@@ -278,7 +288,7 @@ impl GeoPositions {
         else {
             return false;
         };
-        self.entries.remove(&dropped);
+        let _: Option<GeoEntry> = self.entries.remove(&dropped);
         true
     }
 
@@ -366,6 +376,24 @@ impl PartitionStateMachine for GeoPositions {
         }
     }
 
+    fn snapshot_size(&self) -> usize {
+        let fixed_entry = 3 * size_of::<u64>() + size_of::<u32>() + 3;
+        1 + size_of::<u32>()
+            + self
+                .entries
+                .keys()
+                .map(|holder| {
+                    fixed_entry
+                        + match holder {
+                            PositionHolder::Group(name) | PositionHolder::ExternalGroup(name) => {
+                                1 + name.len()
+                            }
+                            PositionHolder::Consumer(_) => size_of::<u32>(),
+                        }
+                })
+                .sum::<usize>()
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         out.push(SNAPSHOT_VERSION);
         let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
@@ -411,7 +439,7 @@ impl PartitionStateMachine for GeoPositions {
             {
                 return Err(refused);
             }
-            entries.insert(
+            let _: Option<GeoEntry> = entries.insert(
                 holder,
                 GeoEntry {
                     position,
@@ -486,16 +514,16 @@ fn decode_notes(payload: &[u8]) -> Option<Vec<(PositionHolder, GeoNote)>> {
     for _ in 0..count {
         let holder = reader.holder()?;
         let flags = reader.u8()?;
-        let id = reader.u32()?;
+        let reader_id = reader.u32()?;
         let committed = reader.u64()?;
         let note = match flags {
-            0 if id == 0 && committed == 0 => GeoNote::Gone,
+            0 if reader_id == 0 && committed == 0 => GeoNote::Gone,
             HAS_GROUP if committed == 0 => GeoNote::Local {
-                id,
+                id: reader_id,
                 committed: None,
             },
             flags if flags == HAS_GROUP | HAS_OFFSET => GeoNote::Local {
-                id,
+                id: reader_id,
                 committed: Some(committed),
             },
             _ => return None,
@@ -806,13 +834,15 @@ where
             if entry.is_some_and(|entry| *position <= entry.position) {
                 continue;
             }
-            let group = |name: &str| groups.iter().find(|group| group.name == name);
+            let local_group = |name: &str| groups.iter().find(|group| group.name == name);
             let reader = match holder {
-                PositionHolder::Group(name) => match group(name) {
+                PositionHolder::Group(name) => match local_group(name) {
                     Some(group) if group.consuming && !consuming_groups_too => continue,
                     found => found.map(|group| group.group_id),
                 },
-                PositionHolder::ExternalGroup(name) => group(name).map(|group| group.group_id),
+                PositionHolder::ExternalGroup(name) => {
+                    local_group(name).map(|group| group.group_id)
+                }
                 PositionHolder::Consumer(consumer_id) => Some(*consumer_id),
             };
             if let (Some(entry), Some(id)) = (entry, reader) {
@@ -848,6 +878,11 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

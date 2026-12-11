@@ -24,6 +24,8 @@ pub mod create_partitions_with_assignments;
 pub mod delete_partitions;
 /// `GetPartitions`, code 404: one page of the partitions of a topic.
 pub mod get_partitions;
+/// `GetShadowPartition`, code 405: where a cluster holds the linked shadow of one partition.
+pub mod get_shadow_partition;
 /// `InstallConsumerGroupOwner`, operation 167: a partition fence that names the owner of a
 /// consumer group partition. No client sends it.
 pub mod install_consumer_group_owner;
@@ -39,6 +41,7 @@ pub use create_partitions::CreatePartitionsRequest;
 pub use create_partitions_with_assignments::CreatePartitionsWithAssignmentsRequest;
 pub use delete_partitions::DeletePartitionsRequest;
 pub use get_partitions::GetPartitionsRequest;
+pub use get_shadow_partition::GetShadowPartitionRequest;
 pub use install_consumer_group_owner::InstallConsumerGroupOwnerRequest;
 pub use retire_consumer_group_owners::RetireConsumerGroupOwnersRequest;
 pub use transition_partition_history::TransitionPartitionHistoryRequest;

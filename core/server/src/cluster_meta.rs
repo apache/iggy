@@ -18,8 +18,8 @@
 use configs::ConfigurationError;
 use configs::cluster::{AdvertisedAddress, ClusterConfig, ResolvedClusterNode, TransportPorts};
 use iggy_common::{
-    ClusterMetadata, ClusterNode, ClusterNodeEndpoint, ClusterNodeRole, ClusterNodeStatus,
-    TransportEndpoints,
+    ClusterIdentity, ClusterMetadata, ClusterNode, ClusterNodeEndpoint, ClusterNodeRole,
+    ClusterNodeStatus, ClusterUid, TransportEndpoints,
 };
 use metadata::stm::cluster::ClusterState;
 use std::net::IpAddr;
@@ -92,6 +92,8 @@ pub fn resolved_roster_nodes(
 pub struct ClusterRoster {
     pub enabled: bool,
     pub name: String,
+    /// `geo.origin` of this node, empty when it sets none.
+    pub geo_origin: String,
     /// Roster nodes with selectors parsed once at roster build, so the
     /// per-request address resolution never re-parses config strings.
     pub nodes: Vec<ResolvedClusterNode>,
@@ -145,6 +147,7 @@ impl ClusterRoster {
         Self {
             enabled: false,
             name: String::new(),
+            geo_origin: String::new(),
             nodes: Vec::new(),
             self_advertised: String::new(),
             configured_ports: TransportPorts::default(),
@@ -196,6 +199,22 @@ impl ClusterRoster {
             }
         } else {
             self.self_metadata()
+        }
+    }
+
+    /// What tells this cluster apart from every other one, under the name
+    /// that [`Self::cluster_metadata`] reports. `cluster_uid` is the id of the
+    /// metadata change log, which the roster does not hold.
+    pub fn identity(&self, cluster_uid: Option<u128>) -> ClusterIdentity {
+        let name = if self.enabled && !self.nodes.is_empty() {
+            self.name.clone()
+        } else {
+            SINGLE_NODE_CLUSTER_NAME.to_owned()
+        };
+        ClusterIdentity {
+            name,
+            geo_origin: Some(self.geo_origin.clone()).filter(|origin| !origin.is_empty()),
+            cluster_uid: cluster_uid.map(ClusterUid::from),
         }
     }
 
@@ -349,6 +368,7 @@ mod tests {
         ClusterRoster {
             enabled: true,
             name: "test-cluster".to_owned(),
+            geo_origin: String::new(),
             nodes: vec![ResolvedClusterNode::try_from(node).expect("valid roster node")],
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts::default(),
@@ -543,10 +563,43 @@ mod tests {
     }
 
     #[test]
+    fn given_a_roster_when_naming_the_cluster_should_report_what_the_metadata_read_names() {
+        let mut cluster_roster = roster(None);
+        cluster_roster.geo_origin = "dc-a".to_owned();
+        assert_eq!(
+            cluster_roster.identity(Some(7)),
+            ClusterIdentity {
+                name: "test-cluster".to_owned(),
+                geo_origin: Some("dc-a".to_owned()),
+                cluster_uid: Some(ClusterUid::from(7)),
+            }
+        );
+        assert_eq!(
+            cluster_roster.identity(Some(7)).name,
+            cluster_roster.cluster_metadata(None, None).name
+        );
+
+        let single = ClusterRoster::disabled();
+        assert_eq!(
+            single.identity(None),
+            ClusterIdentity {
+                name: SINGLE_NODE_CLUSTER_NAME.to_owned(),
+                geo_origin: None,
+                cluster_uid: None,
+            }
+        );
+        assert_eq!(
+            single.identity(None).name,
+            single.cluster_metadata(None, None).name
+        );
+    }
+
+    #[test]
     fn self_metadata_synthesizes_a_single_leader_node() {
         let roster = ClusterRoster {
             enabled: false,
             name: String::new(),
+            geo_origin: String::new(),
             nodes: Vec::new(),
             self_advertised: "broker-1.example.com".to_owned(),
             configured_ports: TransportPorts {
@@ -572,6 +625,7 @@ mod tests {
         let roster = ClusterRoster {
             enabled: false,
             name: String::new(),
+            geo_origin: String::new(),
             nodes: Vec::new(),
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts {

@@ -105,10 +105,14 @@ fn delete_of(segments: &[(u64, u64)]) -> ObjectDeleteWork {
 
 /// Store the manifest of the long-term log as it is, at `now`.
 fn store_manifest(partition: &mut IggyPartition<IggyMessageBus>, now: IggyTimestamp) {
-    let (id, _, _scope) = partition
+    let (id, _, _, _scope) = partition
         .begin_manifest_publish(now)
         .expect("the manifest changed");
-    partition.finish_manifest_publish(id, &Ok(Ok(())), now);
+    partition.finish_manifest_publish(
+        id,
+        &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+        now,
+    );
 }
 
 /// Commit a replace of `first` and `second` by the segment that holds both,

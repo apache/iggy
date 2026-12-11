@@ -440,7 +440,7 @@ where
         loop {
             if reached {
                 match self.holder(key, len, options, options.crc32c).await {
-                    Ok(Holder::Ours) => {
+                    Ok(Holder::Ours { .. }) => {
                         debug!(key, "an upload in parts found the object it created");
                         self.counters.record_own_object_found();
                         return Ok(Completed::Found);
@@ -490,7 +490,7 @@ where
                 ObjectStoreError::UploadConflict { .. } | ObjectStoreError::Unsupported(_) => {
                     if reached {
                         match self.holder(key, len, options, options.crc32c).await {
-                            Ok(Holder::Ours) => {
+                            Ok(Holder::Ours { .. }) => {
                                 self.counters.record_own_object_found();
                                 return Ok(Completed::Found);
                             }
@@ -572,6 +572,7 @@ mod tests {
     use bytes::Bytes;
     use iggy_object_store::{
         DeleteOutcome, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, PartsLimits,
+        PutOutcome,
     };
     use message_bus::IggyMessageBus;
 
@@ -597,7 +598,7 @@ mod tests {
             _key: &str,
             _body: PutBody,
             _options: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             whole_call()
         }
 

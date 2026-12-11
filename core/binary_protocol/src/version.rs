@@ -127,10 +127,17 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// `GetConsumerGroups` and `GetUsers`, answers each of them with one page, and
 /// adds `GetPartitions` (404).
 /// Version 0.12.4 adds epoch-aware routes and placement operation status.
+/// Version 0.12.5 adds release activation operation status.
 /// Finalize this number and the minimum during stable release preparation.
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
-pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
+pub const IGGY_PROTOCOL_VERSION: u32 = RELEASE_ACTIVATION_PROTOCOL;
+
+/// First client protocol that can represent placement operation status.
+pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
+
+/// First client protocol that can represent release activation status.
+pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 
 /// Revision of what replicas send each other, which clients never see.
 ///
@@ -190,8 +197,38 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 /// reports progress. Partition status entries occupy 68 bytes with the epoch at bytes 16 to 24.
 /// HTTP relay requests and redirections also identify the configuration epoch.
 /// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
-/// Revision 11 is reserved for another wire change, so this one follows 10.
-pub const REPLICA_WIRE_REVISION: u32 = 12;
+/// Revision 11 was reserved for the `geo_link` change, which landed after 12 as
+/// revision 13, so no build uses 11. Revision 13 adds the `geo_link`
+/// mode of a geo topic: the adoption of a shadow topic carries mode code 2,
+/// the metadata snapshot and the options of a topic name `geo_link`, and a
+/// `geo_link` topic and its shadow store `tiered_storage` and persisted
+/// durability as derived options. A `SendMessages` prepare of a linked shadow
+/// partition carries node-internal batch flags: its batch keeps the offsets
+/// and timestamps of the cluster it was pulled from, a batch after a gap
+/// holds the offset where the gap starts at bytes 72..80, and the batch
+/// checksum covers both. The partitions added to a `geo_link` topic or its
+/// shadow take the topic's created revision. The `ShadowTopic` kind 12 moves
+/// the shadow streams of a peer to the cluster that took back the peer's
+/// store in an origin recovery, and a partition that such a recovery restores
+/// from a `geo_link` topic installs a plan of its stored segments and of the
+/// tail a linked peer held. Revision 13 also raises the metadata snapshot to
+/// format 25, which records the clusters an origin recovery took over. An
+/// earlier build cannot decode the mode or kind 12, refuses the flags, stamps
+/// such a batch with offsets of its own, gives those partitions another
+/// revision, and reads no such plan and no such snapshot. Revision 13 also
+/// admits the `geo_tiered` mode and lets an `UpdateTopicResolved` switch a
+/// geo topic between `geo` and `geo_tiered`, so a partition of a geo topic
+/// holds segments of placed batches and segments of whole batches side by
+/// side, and a state transfer ships each segment in its own shape. The
+/// `ShadowTopic` kind 13 makes a shadow topic follow its peer's switch
+/// between the two. An earlier build refuses the switch at apply, cannot
+/// decode kind 13, and reads every transferred segment in the shape of its
+/// partition's mode. The partition manifest that the peer manifests of a
+/// snapshot and a recovery plan embed carries the cluster and the view of
+/// the primary that wrote it after its publication time, which an earlier
+/// build cannot decode.
+/// Revision 14 adds activation transition kinds 25 through 28, replica command 37 for authenticated readiness, and partition command kind 12 for machine 6. Activated metadata uses snapshot format 26 and activated partitions use checkpoint format 10. Revisions 13 and 14 refuse links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 14;
 
 /// Oldest protocol version this build accepts at login.
 ///
@@ -368,7 +405,8 @@ mod tests {
         assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 2)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 3)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 4)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 5)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 6)));
     }
 
     #[test]

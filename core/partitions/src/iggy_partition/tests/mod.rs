@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use super::*;
 use crate::PollingArgs;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
@@ -314,6 +322,10 @@ struct RecordingSuperblock {
     fail_writes: std::cell::Cell<bool>,
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the double keeps its payloads in memory and answers at once"
+)]
 impl journal::superblock::SuperblockStore for RecordingSuperblock {
     async fn write(&self, payload: &[u8]) -> std::io::Result<()> {
         self.attempts.set(self.attempts.get() + 1);
@@ -595,7 +607,10 @@ fn emptied_marker_op(root: &std::path::Path) -> Option<u64> {
             offset,
             checksummed: true,
         } => Some(offset),
-        other => panic!("invalid emptied marker: {other:?}"),
+        other
+        @ (OffsetRecord::Value { .. } | OffsetRecord::Torn | OffsetRecord::Corrupt { .. }) => {
+            panic!("invalid emptied marker: {other:?}")
+        }
     }
 }
 
@@ -685,7 +700,15 @@ async fn settle_partition_io<B: MessageBus, SB: SuperblockStore>(
             }
             crate::PartitionIoStep::Progress => {}
             crate::PartitionIoStep::Pending => return,
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
     }
     panic!("partition I/O did not settle in {STEPS_MAX} steps");
@@ -1250,6 +1273,10 @@ pub(super) struct RecordingBus {
     sent_to_replicas: Rc<RefCell<Vec<(u8, Frozen<MESSAGE_ALIGN>)>>>,
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the bus records sends in memory and never waits"
+)]
 impl MessageBus for RecordingBus {
     fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
 
@@ -1888,7 +1915,12 @@ async fn finish_install_io<SB: SuperblockStore>(
                 }
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
-            _ => panic!("unexpected install continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
     panic!("install did not finish in {STEPS_MAX} steps");
@@ -2148,6 +2180,12 @@ mod fresh_proofs;
 mod geo_positions;
 mod history;
 mod journal_budget;
+mod link_hold;
+mod link_recovery;
+mod linked_append;
+mod linked_gap_files;
+mod linked_gap_tiered;
+mod linked_shadow;
 mod long_term_delete;
 mod long_term_merge;
 mod long_term_retention;

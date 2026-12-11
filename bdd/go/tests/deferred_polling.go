@@ -71,7 +71,7 @@ func (deferredPollingSteps) givenStreamWithTopic(ctx context.Context, stream, to
 		return fmt.Errorf("get stream %s: %w", stream, err)
 	}
 	options := resourceOptionsSteps{}
-	if err := options.createStream(ctx, stream, nil); err != nil {
+	if err := options.createStream(ctx, stream); err != nil {
 		return err
 	}
 	if err := options.whenCreateTopic(ctx, topic, partitions); err != nil {

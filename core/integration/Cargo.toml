@@ -91,6 +91,7 @@ humantime = { workspace = true }
 iggy-cli = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring-core = { workspace = true }
+peer_link = { workspace = true }
 predicates = { workspace = true }
 ring = { workspace = true }
 secrecy = { workspace = true }

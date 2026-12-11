@@ -133,6 +133,23 @@ public interface IIggySystem
     Task<ClusterMetadata?> GetClusterMetadataAsync(CancellationToken token = default);
 
     /// <summary>
+    ///     Retrieves what tells this cluster apart from every other one: its name, its geo origin and its id.
+    /// </summary>
+    /// <remarks>
+    ///     Any node answers, with the same values. A caller that was given an address checks the answer before it
+    ///     trusts the cluster behind the address. Requires a signed-in client. Available over TCP and HTTP. An
+    ///     implementation of this interface outside the SDK can leave the method out. The call then throws
+    ///     <see cref="FeatureUnavailableException" />.
+    /// </remarks>
+    /// <param name="token">The cancellation token to cancel the operation.</param>
+    /// <returns>A task that represents the asynchronous operation and returns the cluster identity.</returns>
+    /// <exception cref="InvalidResponseException">The answer is empty or does not follow the wire format.</exception>
+    Task<ClusterIdentity> GetClusterIdentityAsync(CancellationToken token = default)
+    {
+        return Task.FromException<ClusterIdentity>(new FeatureUnavailableException());
+    }
+
+    /// <summary>
     ///     Reads one page of the node's metadata change log, or of its current state.
     /// </summary>
     /// <remarks>
