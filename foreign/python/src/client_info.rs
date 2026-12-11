@@ -61,9 +61,10 @@ impl ClientInfo {
         &self.inner.address
     }
 
-    /// The transport of the client: `"TCP"`, `"QUIC"`, `"HTTP"`,
-    /// `"WebSocket"`, or `"Unknown"` for a transport this SDK does not know.
-    /// A TLS connection reports its base transport.
+    /// The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+    /// `"Unknown"` for a transport this SDK does not know. A TLS connection
+    /// reports its base transport. The server tracks HTTP clients separately,
+    /// so `get_client` and `get_clients` never return one.
     #[getter]
     pub fn transport(&self) -> &str {
         &self.inner.transport
@@ -114,9 +115,10 @@ impl ClientInfoDetails {
         &self.inner.address
     }
 
-    /// The transport of the client: `"TCP"`, `"QUIC"`, `"HTTP"`,
-    /// `"WebSocket"`, or `"Unknown"` for a transport this SDK does not know.
-    /// A TLS connection reports its base transport.
+    /// The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+    /// `"Unknown"` for a transport this SDK does not know. A TLS connection
+    /// reports its base transport. The server tracks HTTP clients separately,
+    /// so `get_client` and `get_clients` never return one.
     #[getter]
     pub fn transport(&self) -> &str {
         &self.inner.transport

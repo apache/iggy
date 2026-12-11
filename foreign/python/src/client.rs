@@ -498,7 +498,8 @@ impl IggyClient {
         })
     }
 
-    /// Get the info about a connected client by its id.
+    /// Get the info about a client connected to the server node that answers
+    /// the request, by its id.
     ///
     /// Requires an authenticated session whose user holds the `read_servers`
     /// or `manage_servers` global permission.
@@ -512,7 +513,7 @@ impl IggyClient {
     ///
     /// Returns:
     ///     An awaitable that resolves to `ClientInfoDetails`, or to `None` if
-    ///     no connected client has the id.
+    ///     no client on that node has the id.
     ///
     /// Raises:
     ///     OverflowError: If `client_id` is outside the unsigned 32-bit range.

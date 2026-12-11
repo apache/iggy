@@ -441,9 +441,10 @@ class ClientInfo:
     @property
     def transport(self) -> builtins.str:
         r"""
-        The transport of the client: `"TCP"`, `"QUIC"`, `"HTTP"`,
-        `"WebSocket"`, or `"Unknown"` for a transport this SDK does not know.
-        A TLS connection reports its base transport.
+        The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+        `"Unknown"` for a transport this SDK does not know. A TLS connection
+        reports its base transport. The server tracks HTTP clients separately,
+        so `get_client` and `get_clients` never return one.
         """
     @property
     def consumer_groups_count(self) -> builtins.int:
@@ -477,9 +478,10 @@ class ClientInfoDetails:
     @property
     def transport(self) -> builtins.str:
         r"""
-        The transport of the client: `"TCP"`, `"QUIC"`, `"HTTP"`,
-        `"WebSocket"`, or `"Unknown"` for a transport this SDK does not know.
-        A TLS connection reports its base transport.
+        The transport of the client: `"TCP"`, `"QUIC"` or `"WebSocket"`, or
+        `"Unknown"` for a transport this SDK does not know. A TLS connection
+        reports its base transport. The server tracks HTTP clients separately,
+        so `get_client` and `get_clients` never return one.
         """
     @property
     def consumer_groups_count(self) -> builtins.int:
@@ -1437,7 +1439,8 @@ class IggyClient:
         self, client_id: builtins.int
     ) -> collections.abc.Awaitable[ClientInfoDetails | None]:
         r"""
-        Get the info about a connected client by its id.
+        Get the info about a client connected to the server node that answers
+        the request, by its id.
 
         Requires an authenticated session whose user holds the `read_servers`
         or `manage_servers` global permission.
@@ -1451,7 +1454,7 @@ class IggyClient:
 
         Returns:
             An awaitable that resolves to `ClientInfoDetails`, or to `None` if
-            no connected client has the id.
+            no client on that node has the id.
 
         Raises:
             OverflowError: If `client_id` is outside the unsigned 32-bit range.
