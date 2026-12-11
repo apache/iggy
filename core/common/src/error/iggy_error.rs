@@ -1326,6 +1326,18 @@ pub enum IggyError {
     /// that it has not settled or handed to a successor.
     #[error("Cluster node has store objects that it has not settled or handed to a successor")]
     ClusterStoreObjectsHeld = 15052,
+    /// Activation requires authenticated connections between replicas.
+    #[error("Release activation requires authenticated replica links")]
+    ClusterActivationRequiresAuth = 15053,
+    /// The requested source level differs from the published cluster level.
+    #[error("Release activation source level differs from the active cluster level")]
+    ClusterActivationLevelMismatch = 15054,
+    /// The operation already authorized barrier dispatch and can no longer be cancelled.
+    #[error("Release activation cancellation closed when dispatch was authorized")]
+    ClusterActivationCancellationClosed = 15055,
+    /// The frozen inventory requires a store root for which no node holds a claim.
+    #[error("No node claims the store root required for release activation")]
+    ClusterStoreAuthorityUnknown = 15056,
 }
 
 impl IggyError {

@@ -237,6 +237,19 @@ pub struct RemoveMetadataVoter {
     pub primary_node: ClusterNodeId,
 }
 
+/// Request a transition from the current release level to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivateRelease {
+    /// Identity shared by all retries of this request.
+    pub request_id: ClusterRequestId,
+    /// Membership revision on which the request is based.
+    pub expected_revision: u64,
+    /// Expected current release level.
+    pub source_level: u32,
+    /// Release level to publish after every group crosses its barrier.
+    pub target_level: u32,
+}
+
 /// What a membership change committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMutation {
@@ -298,8 +311,66 @@ pub struct ClusterOperation {
     pub placement: Option<ClusterPlacementStatus>,
     /// Set for a change of the metadata voters.
     pub metadata: Option<ClusterMetadataTransition>,
+    /// Progress of the release activation, when this operation is an activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<ClusterActivationStatus>,
     /// One page of partition group progress, in ascending namespace order.
     pub groups: Page<ClusterGroupProgress>,
+}
+
+/// Progress and history capacity for a release activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterActivationStatus {
+    /// Release level at the start of the operation.
+    pub source_level: u32,
+    /// Release level the operation will publish.
+    pub target_level: u32,
+    /// Number of groups in the frozen inventory.
+    pub groups_total: u64,
+    /// Number of groups for which every participant has crossed the barrier.
+    pub groups_crossed: u64,
+    /// Activation history entries already occupied.
+    pub used_entries: u64,
+    /// Entries set aside for outstanding activation work.
+    pub reserved_entries: u64,
+    /// History entries available for additional work.
+    pub remaining_entries: u64,
+    /// Upper bound on the bytes occupied by activation history.
+    pub used_bytes: u64,
+    /// Upper bound on the bytes reserved for outstanding work.
+    pub reserved_bytes: u64,
+    /// Available capacity in bytes after accounting for used and reserved entries.
+    pub remaining_bytes: u64,
+    /// Participant whose readiness or durable barrier crossing is outstanding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<ClusterActivationBlocker>,
+}
+
+/// Identifies a group and disk that activation is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterActivationBlocker {
+    /// Evidence still required from this participant.
+    pub reason: ClusterActivationBlockerReason,
+    /// Namespace of the group awaiting evidence.
+    pub namespace: u64,
+    /// Incarnation of that group in the frozen inventory.
+    pub incarnation: u64,
+    /// Configuration epoch captured for the group.
+    pub configuration_epoch: u64,
+    /// Slot of the participant whose evidence is missing.
+    pub node_id: ClusterNodeId,
+    /// Disk bound to that participant when the inventory was frozen.
+    pub storage_incarnation: StorageIncarnation,
+}
+
+/// Evidence that a participant still owes for release activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterActivationBlockerReason {
+    /// The participant has yet to confirm readiness for this inventory.
+    Readiness,
+    /// The participant has yet to report a durable crossing of the group barrier.
+    DurableCrossing,
 }
 
 /// Where a placement operation stands, what it waits for and what the
@@ -414,6 +485,18 @@ pub struct ClusterGroupProgress {
     /// Where the move of the group stands. `None` when no move of the group
     /// runs and the operation that the read names plans none.
     pub movement: Option<ClusterGroupMovement>,
+    /// Barrier progress when the group belongs to the activation inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<ClusterGroupActivation>,
+}
+
+/// Durable release activation progress for one frozen group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterGroupActivation {
+    /// Group barrier op, or zero until a barrier is recorded.
+    pub barrier_op: u64,
+    /// Whether every frozen participant has crossed the barrier.
+    pub crossed: bool,
 }
 
 /// The move of one group.
@@ -482,6 +565,8 @@ pub enum ClusterOperationKind {
     /// [`PromoteMetadataVoters`], [`RemoveMetadataVoter`] or a placement
     /// operation.
     MetadataMembership,
+    /// A coordinated release-level change requested by [`ActivateRelease`].
+    ReleaseActivation,
 }
 
 /// Where a cluster operation stands.
@@ -618,6 +703,30 @@ pub enum ClusterOperationBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_release_activation_over_http_when_serializing_should_preserve_request_and_blocker_types()
+     {
+        let request_json = r#"{"request_id":"0123456789abcdef0123456789abcdef","expected_revision":9007199254740993,"source_level":1,"target_level":2}"#;
+        let request: ActivateRelease = serde_json::from_str(request_json).unwrap();
+        assert_eq!(request.expected_revision, 9_007_199_254_740_993);
+        assert_eq!(serde_json::to_string(&request).unwrap(), request_json);
+
+        let blocker = ClusterActivationBlocker {
+            reason: ClusterActivationBlockerReason::DurableCrossing,
+            namespace: 9_223_372_036_854_775_808,
+            incarnation: 7,
+            configuration_epoch: 9_007_199_254_740_994,
+            node_id: ClusterNodeId::try_from(31).unwrap(),
+            storage_incarnation: StorageIncarnation::from(u128::MAX),
+        };
+        let blocker_json = r#"{"reason":"durable_crossing","namespace":9223372036854775808,"incarnation":7,"configuration_epoch":9007199254740994,"node_id":31,"storage_incarnation":"ffffffffffffffffffffffffffffffff"}"#;
+        assert_eq!(serde_json::to_string(&blocker).unwrap(), blocker_json);
+        assert_eq!(
+            serde_json::from_str::<ClusterActivationBlocker>(blocker_json).unwrap(),
+            blocker
+        );
+    }
 
     #[test]
     fn given_a_generated_request_id_when_converting_should_never_be_zero() {

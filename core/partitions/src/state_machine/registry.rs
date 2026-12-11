@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use iggy_binary_protocol::PrepareHeader;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -84,6 +85,11 @@ pub trait PartitionStateMachine: Any {
     /// [`Self::snapshot_into`] may write, see there.
     fn apply(&mut self, op: u64, command: MachineCommand<'_>) -> Applied;
 
+    /// Apply a committed command with its prepare header so a machine can retain the barrier checksum.
+    fn apply_prepared(&mut self, header: &PrepareHeader, command: MachineCommand<'_>) -> Applied {
+        self.apply(header.op, command)
+    }
+
     /// Append the machine's whole state, restorable by [`Self::restore`], to
     /// `out`.
     ///
@@ -93,6 +99,13 @@ pub trait PartitionStateMachine: Any {
     /// the same commands, every replica stops on the same op. Bound the state
     /// in [`Self::apply`] instead.
     fn snapshot_into(&self, out: &mut Vec<u8>);
+
+    /// Number of bytes written by this machine to a snapshot.
+    fn snapshot_size(&self) -> usize {
+        let mut bytes = Vec::new();
+        self.snapshot_into(&mut bytes);
+        bytes.len()
+    }
 
     /// Whether the machine holds state a command produced. One that does not
     /// writes no part into a snapshot, so a partition whose machines hold no
@@ -231,8 +244,19 @@ impl StateMachines {
         machine.downcast_ref()
     }
 
+    pub(crate) fn machine_mut<T: PartitionStateMachine>(
+        &mut self,
+        id: MachineId,
+    ) -> Option<&mut T> {
+        let index = self
+            .machines
+            .binary_search_by_key(&id, |registered| registered.id())
+            .ok()?;
+        let machine: &mut dyn Any = self.machines[index].as_mut();
+        machine.downcast_mut()
+    }
+
     /// The op through which every committed command applied.
-    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn applied_op(&self) -> u64 {
         self.applied_op
@@ -250,10 +274,30 @@ impl StateMachines {
     /// Returns an error when `op` does not follow the last applied op or no
     /// machine owns the kind. Neither can happen on a replica that admitted
     /// the command: both mean its history is broken.
+    #[cfg(test)]
     pub(crate) fn apply(
         &mut self,
         op: u64,
         command: MachineCommand<'_>,
+    ) -> Result<Applied, StateMachineError> {
+        self.apply_at(op, command.kind, |owner| owner.apply(op, command))
+    }
+
+    pub(crate) fn apply_prepared(
+        &mut self,
+        header: &PrepareHeader,
+        command: MachineCommand<'_>,
+    ) -> Result<Applied, StateMachineError> {
+        self.apply_at(header.op, command.kind, |owner| {
+            owner.apply_prepared(header, command)
+        })
+    }
+
+    fn apply_at(
+        &mut self,
+        op: u64,
+        kind: CommandKind,
+        apply: impl FnOnce(&mut dyn PartitionStateMachine) -> Applied,
     ) -> Result<Applied, StateMachineError> {
         if op <= self.applied_op {
             return Err(StateMachineError::Reapplied {
@@ -263,12 +307,9 @@ impl StateMachines {
         }
         let owner = *self
             .owners
-            .get(&command.kind)
-            .ok_or(StateMachineError::UnownedCommand {
-                op,
-                kind: command.kind,
-            })?;
-        let applied = self.machines[owner].apply(op, command);
+            .get(&kind)
+            .ok_or(StateMachineError::UnownedCommand { op, kind })?;
+        let applied = apply(&mut *self.machines[owner]);
         self.applied_op = op;
         Ok(applied)
     }
@@ -288,6 +329,16 @@ impl StateMachines {
         Ok(snapshot)
     }
 
+    pub(crate) fn snapshot_size(&self) -> usize {
+        super::snapshot::FIXED
+            + self
+                .machines
+                .iter()
+                .filter(|machine| machine.holds_state())
+                .map(|machine| super::snapshot::MACHINE_FIXED + machine.snapshot_size())
+                .sum::<usize>()
+    }
+
     /// [`Self::snapshot_at`] without the size bound, for state that never
     /// leaves memory.
     pub(crate) fn capture(&self, op: u64) -> StateMachineSnapshot {
@@ -296,7 +347,9 @@ impl StateMachines {
         for machine in self.machines.iter().filter(|machine| machine.holds_state()) {
             writer.machine(machine.id(), |out| machine.snapshot_into(out));
         }
-        writer.finish()
+        let snapshot = writer.finish();
+        debug_assert_eq!(snapshot.encoded_size(), self.snapshot_size());
+        snapshot
     }
 
     /// Whether every machine `snapshot` names is registered. A registered
