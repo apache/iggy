@@ -257,7 +257,6 @@ impl StateMachines {
     }
 
     /// The op through which every committed command applied.
-    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn applied_op(&self) -> u64 {
         self.applied_op

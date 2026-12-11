@@ -452,13 +452,12 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     }
 
     pub(crate) fn release_activation_checkpoint_fits(&self) -> bool {
-        let machines = self.state_machines();
         let additional = match self.release_floor() {
             None => CROSSING_BYTES + size_of::<u16>() + size_of::<u32>(),
             Some(PartitionReleaseFloor::Initialized(_)) => CROSSING_BYTES - INITIALIZED_BYTES,
             Some(PartitionReleaseFloor::Crossed(_)) => 0,
         };
-        machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
+        self.state_machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
     }
 }
 
