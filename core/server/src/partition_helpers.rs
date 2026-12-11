@@ -63,8 +63,9 @@ use partitions::{
     PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
     StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
     create_partition_file_hierarchy, ensure_initial_segment, holds_neither_chain_nor_log,
-    hydrate_partition_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments, rebuild_front, recover_consumer_offsets,
+    hydrate_partition_log, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_tiered_segments, read_gap_start, rebuild_front,
+    recover_consumer_offsets,
 };
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
@@ -1499,10 +1500,10 @@ async fn load_partition(
 }
 
 /// Whether the partitions of a topic with `runtime_options` keep a chain file
-/// that lists their evicted segments. A partition that places its batches
-/// keeps its long-term log instead.
+/// that lists their evicted segments. A partition that keeps the long-term
+/// log keeps that instead.
 const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
-    runtime_options.tiered_storage && !runtime_options.places_batches
+    runtime_options.tiered_storage && !runtime_options.keeps_long_term_log()
 }
 
 /// What a load knows of a tiered partition that found no chain file.
@@ -1578,6 +1579,7 @@ async fn rebuild_lost_chain(
         return Err(missing(request));
     };
     let anchors = read_anchors(partition_dir, &lost.stems_without_log, front).await?;
+    let front_gap_start = read_front_gap_start(partition, partition_dir).await?;
     let rebuilt = match rebuild_front(
         view,
         &RebuildInput {
@@ -1586,6 +1588,7 @@ async fn rebuild_lost_chain(
             anchors: &anchors,
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
+            front_gap_start,
         },
     ) {
         Ok(rebuilt) => rebuilt,
@@ -1659,6 +1662,32 @@ async fn read_anchors(
         anchors.extend(anchor.map(|anchor| (start, anchor)));
     }
     Ok(anchors)
+}
+
+/// Where the gap before the first local segment of `partition` starts, as
+/// its first batch records it, when recovery found the segment marked.
+async fn read_front_gap_start(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    partition_dir: &str,
+) -> Result<Option<u64>, ServerError> {
+    let (Some(segment), Some(storage)) = (
+        partition.log.segments().first(),
+        partition.log.storages().first(),
+    ) else {
+        return Ok(None);
+    };
+    let (Some(messages_path), _) = storage.segment_and_index_paths() else {
+        return Ok(None);
+    };
+    if !segment.starts_after_gap {
+        return Ok(None);
+    }
+    read_gap_start(&messages_path, segment.start_offset)
+        .await
+        .map_err(|source| ServerError::PartitionChainRebuildIo {
+            dir: PathBuf::from(partition_dir),
+            source,
+        })
 }
 
 /// The refusal of a partition whose lost chain leaves `refusal` unaccounted
@@ -1761,11 +1790,12 @@ async fn recover_partition_segments(
     let partition_id = namespace.partition_id();
     let segment_size = runtime_options.effective_segment_size();
     let persisted = runtime_options.durability.is_persisted();
-    let recovered = if runtime_options.places_batches {
-        load_placed_segments(
+    let recovered = if runtime_options.keeps_long_term_log() {
+        load_long_term_segments(
             partitions_config,
             namespace,
             segment_size,
+            persisted,
             stats,
             checkpoint,
         )

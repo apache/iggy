@@ -37,7 +37,7 @@ use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
     DeleteOutcome, FreshObjectId, KeyLayout, ListPage, ListRequest, MemoryStore, ObjectMeta,
     ObjectRange, ObjectStore, ObjectStoreError, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, PutParts, StoredPart, SweptUploads, UserMetadata,
+    PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata,
 };
 use message_bus::{
     BusMessage, ConnectionLostFn, JoinHandle, MessageBus, ReplicaForwardFn, SendError,
@@ -437,7 +437,7 @@ impl ScriptedStore {
         bytes: Vec<u8>,
         options: &PutOptions,
         script: Script,
-    ) -> oneshot::Receiver<Result<(), ObjectStoreError>> {
+    ) -> oneshot::Receiver<Result<PutOutcome, ObjectStoreError>> {
         let (answer, answered) = oneshot::channel();
         let objects = Rc::clone(&self.objects);
         let commits = Rc::clone(&self.commits);
@@ -451,7 +451,7 @@ impl ScriptedStore {
                 .put(&key, PutBody::from_bytes(bytes), &options)
                 .await;
             match &committed {
-                Ok(()) => commits.set(commits.get() + 1),
+                Ok(_) => commits.set(commits.get() + 1),
                 Err(ObjectStoreError::PreconditionFailed { .. }) => {
                     refusals.set(refusals.get() + 1);
                 }
@@ -469,7 +469,7 @@ impl ObjectStore for ScriptedStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.puts.borrow_mut().push(options.clone());
         let script = self
             .scripts
@@ -678,7 +678,7 @@ impl ObjectStore for ScriptedStore {
                 .put(&key, PutBody::from_bytes(bytes), &options)
                 .await;
             match &created {
-                Ok(()) => {
+                Ok(_) => {
                     commits.set(commits.get() + 1);
                     uploads.borrow_mut().remove(&id);
                 }
@@ -687,7 +687,7 @@ impl ObjectStore for ScriptedStore {
                 }
                 Err(_) => {}
             }
-            let _ = answer.send(created);
+            let _ = answer.send(created.map(drop));
         });
         let created = answered
             .await

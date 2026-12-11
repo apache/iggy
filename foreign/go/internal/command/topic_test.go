@@ -494,6 +494,33 @@ func TestUpdateTopic_TieredStorageCannotBeTurnedOffOrReset(t *testing.T) {
 	}
 }
 
+func TestUpdateTopic_GeoModeRidesTheBlockAndCannotBeReset(t *testing.T) {
+	streamId, _ := iggcon.NewIdentifier(uint32(1))
+	topicId, _ := iggcon.NewIdentifier(uint32(2))
+	const prefixSize = 1 + (2 + 4) + (2 + 4) + 1
+	geoMode := iggcon.GeoModeGeoTiered
+	request := UpdateTopic{StreamId: streamId, TopicId: topicId, GeoMode: &geoMode}
+	serialized, err := request.MarshalBinary()
+	if err != nil {
+		t.Fatalf("failed to serialize UpdateTopic: %v", err)
+	}
+	entries, err := iggcon.DeserializeHeaders(serialized[prefixSize:])
+	if err != nil {
+		t.Fatalf("options block is not valid TLV: %v", err)
+	}
+	if len(entries) != 1 || string(entries[0].Key.Value) != string(iggcon.TopicOptionGeoMode) ||
+		entries[0].Value.Kind != iggcon.String || string(entries[0].Value.Value) != "geo_tiered" {
+		t.Fatalf("entries = %v, want geo_mode as the string geo_tiered", entries)
+	}
+
+	reset := UpdateTopic{StreamId: streamId, TopicId: topicId, Reset: []iggcon.TopicOptionKey{iggcon.TopicOptionGeoMode}}
+	_, err = reset.MarshalBinary()
+	var refused ierror.OptionNotResettable
+	if !errors.As(err, &refused) || refused.Key != string(iggcon.TopicOptionGeoMode) {
+		t.Errorf("reset geo_mode: error = %v, want OptionNotResettable", err)
+	}
+}
+
 func TestCreateTopic_TopicTypeAndGeoModeFieldsRideTheBlockAsStrings(t *testing.T) {
 	streamId, err := iggcon.NewIdentifier(uint32(1))
 	if err != nil {
@@ -519,16 +546,21 @@ func TestCreateTopic_TopicTypeAndGeoModeFieldsRideTheBlockAsStrings(t *testing.T
 	}
 
 	topicType := iggcon.TopicTypeGeo
-	geoMode := iggcon.GeoModeGeoTiered
-	options := geoOptions(iggcon.TopicOptions{TopicType: &topicType, GeoMode: &geoMode})
-	if value := options[string(iggcon.TopicOptionTopicType)]; value.Kind != iggcon.String || string(value.Value) != "geo" {
-		t.Errorf("topic_type = %+v, want String %q", value, "geo")
-	}
-	if value := options[string(iggcon.TopicOptionGeoMode)]; value.Kind != iggcon.String || string(value.Value) != "geo_tiered" {
-		t.Errorf("geo_mode = %+v, want String %q", value, "geo_tiered")
+	for geoMode, want := range map[iggcon.GeoMode]string{
+		iggcon.GeoModeGeo:       "geo",
+		iggcon.GeoModeGeoTiered: "geo_tiered",
+		iggcon.GeoModeGeoLink:   "geo_link",
+	} {
+		options := geoOptions(iggcon.TopicOptions{TopicType: &topicType, GeoMode: &geoMode})
+		if value := options[string(iggcon.TopicOptionTopicType)]; value.Kind != iggcon.String || string(value.Value) != "geo" {
+			t.Errorf("topic_type = %+v, want String %q", value, "geo")
+		}
+		if value := options[string(iggcon.TopicOptionGeoMode)]; value.Kind != iggcon.String || string(value.Value) != want {
+			t.Errorf("geo_mode = %+v, want String %q", value, want)
+		}
 	}
 
-	options = geoOptions(iggcon.TopicOptions{})
+	options := geoOptions(iggcon.TopicOptions{})
 	for _, key := range []iggcon.TopicOptionKey{iggcon.TopicOptionTopicType, iggcon.TopicOptionGeoMode} {
 		if value, sent := options[string(key)]; sent {
 			t.Errorf("a nil field must leave %s to the server, got %+v", key, value)

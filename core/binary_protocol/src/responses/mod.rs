@@ -32,6 +32,8 @@ pub mod consumer_offsets;
 pub mod messages;
 /// The page block that ends the reply of a list command.
 pub mod page;
+/// Partitions: where a cluster holds the linked shadow of one partition.
+pub mod partitions;
 /// Personal access tokens: a new token, the list of tokens, and the legacy token login.
 pub mod personal_access_tokens;
 /// Streams: one stream with its topics.

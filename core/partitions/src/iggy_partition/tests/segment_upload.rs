@@ -28,7 +28,7 @@ use crate::{
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
     InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-    SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
+    PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
 };
 use std::cell::Cell;
 use std::time::Duration;
@@ -425,7 +425,12 @@ struct Refusing {
 }
 
 impl ObjectStore for Refusing {
-    async fn put(&self, _: &str, _: PutBody, options: &PutOptions) -> Result<(), ObjectStoreError> {
+    async fn put(
+        &self,
+        _: &str,
+        _: PutBody,
+        options: &PutOptions,
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.crc32c.set(options.crc32c);
         Err(ObjectStoreError::Unavailable("503".to_owned()))
     }

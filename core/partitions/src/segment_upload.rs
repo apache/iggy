@@ -278,6 +278,7 @@ pub async fn store_segment<S: ObjectStore>(
         max_timestamp: record.max_timestamp,
         size: record.size,
         hash: record.hash,
+        starts_after_gap: record.starts_after_gap,
     });
     let log_options = PutOptions {
         mode: PutMode::IfAbsent,
@@ -353,7 +354,7 @@ async fn put_if_absent<S: ObjectStore>(
     body: impl Future<Output = Result<PutBody, ObjectStoreError>>,
     options: &PutOptions,
 ) -> Result<(), ObjectStoreError> {
-    store.put(key, body.await?, options).await
+    store.put(key, body.await?, options).await.map(drop)
 }
 
 /// The first `len` bytes of the file at `path` as a put body.

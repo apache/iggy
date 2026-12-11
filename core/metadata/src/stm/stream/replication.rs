@@ -231,7 +231,9 @@ impl Streams {
                 .get(namespace.stream_id())?
                 .topics
                 .get(namespace.topic_id())?;
-            let shadow = topic.shadow?;
+            // A linked shadow keeps its own log, which the retention of its
+            // topic trims as any other tiered topic's.
+            let shadow = topic.shadow.filter(|shadow| !shadow.is_linked())?;
             let partition = find_partition(&topic.partitions, namespace.partition_id())?;
             Some((
                 partition.created_revision,

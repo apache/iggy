@@ -510,7 +510,7 @@ where
                 stream
                     .topics
                     .iter()
-                    .filter(|(_, topic)| topic.resolved.runtime.places_batches)
+                    .filter(|(_, topic)| topic.resolved.runtime.keeps_long_term_log())
                     .all(|(topic_id, topic)| {
                         topic.partitions.iter().all(|partition| {
                             let namespace = IggyNamespace::new(stream.id, topic_id, partition.id);

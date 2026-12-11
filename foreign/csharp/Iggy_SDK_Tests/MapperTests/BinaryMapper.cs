@@ -464,20 +464,23 @@ public sealed class BinaryMapper
         Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapTopic(payload));
     }
 
-    [Fact]
-    public void MapTopic_ReadsTheTypeAndModeOfAGeoTopic()
+    [Theory]
+    [InlineData("geo", GeoMode.Geo)]
+    [InlineData("geo_tiered", GeoMode.GeoTiered)]
+    [InlineData("geo_link", GeoMode.GeoLink)]
+    public void MapTopic_ReadsTheTypeAndModeOfAGeoTopic(string geoModeName, GeoMode geoMode)
     {
         const byte stringKind = 2;
         var (topicId, _, topicName, _, sizeBytes, messagesCount, createdAt, _) =
             TopicFactory.CreateTopicResponseFields();
         var payload = BinaryFactory.CreateTopicPayload(topicId, 0, topicName, sizeBytes, messagesCount, createdAt,
             BinaryFactory.CreateOptionEntry(stringKind, "topic_type", stringKind, "geo"u8.ToArray()),
-            BinaryFactory.CreateOptionEntry(stringKind, "geo_mode", stringKind, "geo_tiered"u8.ToArray()));
+            BinaryFactory.CreateOptionEntry(stringKind, "geo_mode", stringKind, Encoding.UTF8.GetBytes(geoModeName)));
 
         var response = Mappers.BinaryMapper.MapTopic(payload);
 
         Assert.Equal(TopicType.Geo, response.TopicType);
-        Assert.Equal(GeoMode.GeoTiered, response.GeoMode);
+        Assert.Equal(geoMode, response.GeoMode);
     }
 
     [Fact]
@@ -1097,6 +1100,62 @@ public sealed class BinaryMapper
     }
 
     [Fact]
+    public void MapClusterIdentity_GoldenVector_ReadsEveryField()
+    {
+        var identity = Mappers.BinaryMapper.MapClusterIdentity(ClusterIdentityGoldenVector());
+
+        Assert.Equal("c", identity.Name);
+        Assert.Equal("dc", identity.GeoOrigin);
+        Assert.Equal((UInt128)0x0102, identity.ClusterUid);
+    }
+
+    [Fact]
+    public void MapClusterIdentity_WithoutUidMarker_ReadsNoUid()
+    {
+        var payload = ClusterIdentityGoldenVector();
+        payload.AsSpan(CLUSTER_IDENTITY_MARKER_POSITION).Clear();
+
+        var identity = Mappers.BinaryMapper.MapClusterIdentity(payload);
+
+        Assert.Equal("dc", identity.GeoOrigin);
+        Assert.Null(identity.ClusterUid);
+    }
+
+    [Fact]
+    public void MapClusterIdentity_EmptyGeoOrigin_ReadsNoOrigin()
+    {
+        byte[] payload = [7, 0, 0, 0, .. "cluster"u8, 0, 0, 0, 0, 1, .. new byte[16]];
+        BinaryPrimitives.WriteUInt128LittleEndian(payload.AsSpan(^16), UInt128.MaxValue - 2);
+
+        var identity = Mappers.BinaryMapper.MapClusterIdentity(payload);
+
+        Assert.Equal("cluster", identity.Name);
+        Assert.Null(identity.GeoOrigin);
+        Assert.Equal(UInt128.MaxValue - 2, identity.ClusterUid);
+    }
+
+    [Fact]
+    public void MapClusterIdentity_UnknownUidMarker_Throws()
+    {
+        var payload = ClusterIdentityGoldenVector();
+        payload[CLUSTER_IDENTITY_MARKER_POSITION] = 2;
+
+        Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapClusterIdentity(payload));
+    }
+
+    [Fact]
+    public void MapClusterIdentity_EveryTruncation_Throws()
+    {
+        var payload = ClusterIdentityGoldenVector();
+
+        for (var length = 0; length < payload.Length; length++)
+        {
+            var truncated = payload[..length];
+            Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapClusterIdentity(truncated));
+        }
+    }
+
+    [Fact]
     public void MapClient_OversizedConsumerGroupsCount_Throws()
     {
         var payload = new byte[17];
@@ -1229,6 +1288,15 @@ public sealed class BinaryMapper
         var bytes = new byte[] { 2, 1, 0, 0, 0, 65, 6, 2, 0, 0, 0, 7, 0 };
 
         Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapHeaders(bytes));
+    }
+
+    /// <summary>The marker byte of <see cref="ClusterIdentityGoldenVector" />, after both names.</summary>
+    private const int CLUSTER_IDENTITY_MARKER_POSITION = 4 + 1 + 4 + 2;
+
+    /// <summary>What the Rust encoder writes for the name "c", the origin "dc" and the uid 0x0102.</summary>
+    private static byte[] ClusterIdentityGoldenVector()
+    {
+        return [1, 0, 0, 0, (byte)'c', 2, 0, 0, 0, (byte)'d', (byte)'c', 1, 2, 1, .. new byte[14]];
     }
 
     private static byte[] CreateClusterMetadataPayload(string clusterName,

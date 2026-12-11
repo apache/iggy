@@ -348,7 +348,7 @@ async fn given_a_committed_segment_without_its_manifest_when_primacy_moves_shoul
     let segment = partition.finish_segment_rewrite(id, outcome).unwrap();
     Box::pin(commit_segment_command(&mut partition, &segment, false)).await;
     let now = partition.manifest_store_allowed_from(IggyTimestamp::now());
-    let (id, _unstored, _scope) = partition
+    let (id, _unstored, _, _scope) = partition
         .begin_manifest_publish(now)
         .expect("the log changed");
     let (before, _, _) = Box::pin(read_from_the_bucket_alone(&store)).await;
@@ -358,7 +358,11 @@ async fn given_a_committed_segment_without_its_manifest_when_primacy_moves_shoul
     regain_primacy(&mut partition);
     Box::pin(publish_manifest(&mut partition, &store)).await;
     assert!(
-        !partition.finish_manifest_publish(id, &Ok(Ok(())), now),
+        !partition.finish_manifest_publish(
+            id,
+            &Ok(Ok(crate::ManifestPublished::Stored { etag: None })),
+            now
+        ),
         "the publish of the earlier view ends late"
     );
 
