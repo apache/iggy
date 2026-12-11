@@ -63,6 +63,10 @@ use crate::links::{OPERATION_TIMEOUT, ReconnectPolicy};
 use crate::tcp::tcp_client::TcpClient;
 
 const METADATA_PRIMARY: u8 = 0;
+const INIT_RETRIES: u32 = 2;
+const INIT_RETRY_INTERVAL: NonZeroIggyDuration = NonZeroIggyDuration::ONE_SECOND;
+/// How many retry intervals a slow topic lookup takes, below the operation timeout.
+const SLOW_LOOKUP_INTERVALS: u32 = 3;
 /// The other partition of the topic of `connect_to_three_replicas`.
 const OTHER_PARTITION: u32 = 0;
 const OTHER_GROUP: u32 = 2;
@@ -698,29 +702,39 @@ async fn given_an_uncertain_join_when_initializing_again_should_abandon_it_and_j
 #[tokio::test(start_paused = true)]
 async fn given_a_topic_that_appears_on_the_last_retry_when_initializing_should_wait_before_each_lookup()
  {
-    const RETRIES: u32 = 2;
-    let interval = NonZeroIggyDuration::ONE_SECOND;
-    let (client, cluster) = connect_to_three_replicas().await;
-    cluster.script(
-        &endpoint(METADATA_PRIMARY),
-        GET_TOPIC_CODE,
-        repeat_n(Answer::Body(Vec::new()), RETRIES as usize),
-    );
-    answer_lookups(&cluster);
-    let mut consumer = builder_on(client, standalone())
-        .partitions([POLLED_PARTITION])
-        .polling_strategy(PollingStrategy::first())
-        .init_retries(RETRIES, interval)
-        .build();
+    let (mut consumer, cluster) = consumer_finding_the_topic_on_the_last_retry().await;
     let started = Instant::now();
 
     consumer.init().await.unwrap();
 
-    assert_eq!(cluster.count(GET_TOPIC_CODE), RETRIES as usize + 1);
+    assert_eq!(cluster.count(GET_TOPIC_CODE), INIT_RETRIES as usize + 1);
     assert!(
-        started.elapsed() >= interval.get_duration() * RETRIES,
+        started.elapsed() >= INIT_RETRY_INTERVAL.get_duration() * INIT_RETRIES,
         "every retry waits one interval before its lookup, waited {:?}",
         started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_lookup_slower_than_the_interval_when_initializing_should_still_wait_before_each_retry()
+ {
+    let (mut consumer, cluster) = consumer_finding_the_topic_on_the_last_retry().await;
+    cluster.hold(GET_TOPIC_CODE);
+    let initializing = tokio::spawn(async move { consumer.init().await });
+    eventually("the first topic lookup arrives", || {
+        cluster.count(GET_TOPIC_CODE) == 1
+    })
+    .await;
+    sleep(INIT_RETRY_INTERVAL.get_duration() * SLOW_LOOKUP_INTERVALS).await;
+    let released = Instant::now();
+    cluster.release(GET_TOPIC_CODE);
+
+    initializing.await.unwrap().unwrap();
+
+    assert!(
+        released.elapsed() >= INIT_RETRY_INTERVAL.get_duration() * INIT_RETRIES,
+        "a slow lookup does not shorten the waits of the retries after it, waited {:?}",
+        released.elapsed()
     );
 }
 
@@ -1076,6 +1090,23 @@ async fn assert_stream_ends_after_shutdown(mut consumer: IggyConsumer) {
 /// One poll of `consumer` that does not wait.
 fn poll_now(consumer: &mut IggyConsumer) -> Poll<Option<Result<ReceivedMessage, ReadError>>> {
     Pin::new(consumer).poll_next(&mut Context::from_waker(Waker::noop()))
+}
+
+/// A standalone consumer whose topic lookups find nothing until its last init retry.
+async fn consumer_finding_the_topic_on_the_last_retry() -> (IggyConsumer, Arc<FakeCluster>) {
+    let (client, cluster) = connect_to_three_replicas().await;
+    cluster.script(
+        &endpoint(METADATA_PRIMARY),
+        GET_TOPIC_CODE,
+        repeat_n(Answer::Body(Vec::new()), INIT_RETRIES as usize),
+    );
+    answer_lookups(&cluster);
+    let consumer = builder_on(client, standalone())
+        .partitions([POLLED_PARTITION])
+        .polling_strategy(PollingStrategy::first())
+        .init_retries(INIT_RETRIES, INIT_RETRY_INTERVAL)
+        .build();
+    (consumer, cluster)
 }
 
 /// The outcome of `init` for a consumer that `configure` sets up, on replicas that know no

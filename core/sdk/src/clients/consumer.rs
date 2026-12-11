@@ -723,9 +723,6 @@ impl IggyConsumer {
         let init_retries = self.init_retries.unwrap_or_default();
         let interval = self.init_retry_interval;
 
-        let mut timer = time::interval(interval.get_duration());
-        let _: time::Instant = timer.tick().await;
-
         let client = self.client.read().await;
         let mut stream = client.get_stream(stream_id).await?;
         let mut topic = client.get_topic(stream_id, topic_id).await?;
@@ -755,7 +752,9 @@ impl IggyConsumer {
                     "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
                 );
             }
-            let _: time::Instant = timer.tick().await;
+            // A sleep, not an interval timer, which would fire the ticks that a slow lookup
+            // missed back to back.
+            time::sleep(interval.get_duration()).await;
 
             if stream.is_none() {
                 stream = client.get_stream(stream_id).await?;
