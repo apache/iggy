@@ -342,6 +342,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     checkpoint_requested: Cell<u64>,
     checkpoint_running: Cell<bool>,
     checkpoint_needed: Cell<bool>,
+    checkpoint_needed_through: Cell<u64>,
     dirty_segments: RefCell<BTreeSet<u64>>,
     dirty_offsets: [RefCell<BTreeSet<u32>>; ConsumerKind::COUNT],
     dirty_offset_directories: [Cell<bool>; ConsumerKind::COUNT],
@@ -789,7 +790,6 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         );
         let head = accepted.head();
         let journal = &logs.data;
-        let recovered_frontier = journal.recovered_frontier();
         let checkpoint = journal.checkpoint_op();
         let checkpoint_checksum = journal.checkpoint_checksum();
         let certified_log_view = logs.certified_log_view();
@@ -802,7 +802,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             group,
             incarnation,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-            recovered_frontier,
+            recovered_frontier: journal.recovered_frontier(),
             lease,
             epoch: Cell::new(0),
             accepted_head: Cell::new(head),
@@ -815,6 +815,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             checkpoint_requested: Cell::new(checkpoint),
             checkpoint_running: Cell::new(false),
             checkpoint_needed: Cell::new(false),
+            checkpoint_needed_through: Cell::new(checkpoint),
             dirty_segments: RefCell::new(BTreeSet::new()),
             dirty_offsets: std::array::from_fn(|_| RefCell::new(BTreeSet::new())),
             // Recovery may have completed a rename or unlink without its final barrier.
@@ -1296,6 +1297,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.checkpoint_needed.set(true);
     }
 
+    pub(crate) fn request_checkpoint_through(&self, op: u64) {
+        self.checkpoint_needed_through
+            .set(self.checkpoint_needed_through.get().max(op));
+    }
+
     /// Drop `from_op` and every later op from the accepted history and the
     /// heads, drop the queued mutations the shorter history does not keep,
     /// start a new epoch and queue the truncation of the logs. Does nothing
@@ -1398,6 +1404,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.certified_log_view.set(None);
         self.requested_log_view.set(None);
         self.checkpoint_requested.set(op);
+        self.checkpoint_needed_through.set(op);
         for dirty in &self.dirty_offset_directories {
             dirty.set(true);
         }
@@ -1429,6 +1436,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     pub fn needs_checkpoint(&self) -> bool {
         !self.checkpoint_pending()
             && (self.checkpoint_needed.get()
+                || self.checkpoint_needed_through.get() > self.checkpoint.get()
                 || self.retained_bytes.get() + self.queued_bytes.get() + self.in_flight_bytes.get()
                     >= checkpoint_bytes(self.capacity, self.group, self.checkpoint.get())
                 || self.dirty_segments.borrow().len() * 2

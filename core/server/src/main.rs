@@ -25,7 +25,7 @@ use clap::Parser;
 use configs::{ConfigEnvMappings, print_env_var_names, server::ServerConfig};
 use server::boot::{
     apply_default_root_credentials, bootstrap, load_boot_config, prepare_runtime_dirs,
-    raise_open_file_limit,
+    raise_open_file_limit, storage_preflight,
 };
 use server::join::{JoinRecord, join_cluster};
 use server::server_error::ServerError;
@@ -66,6 +66,18 @@ fn run() -> Result<(), Box<ServerError>> {
         print_config_env_vars().map_err(ServerError::ListConfigEnvVars)?;
         return Ok(());
     }
+    if args.storage_preflight {
+        load_environment();
+        let runtime = server_common::create_shard_executor().map_err(|error| {
+            ServerError::ShardRuntimeCreateFailed {
+                shard_id: 0,
+                source: server_common::diagnostics::enrich_runtime_create_error(error),
+            }
+        })?;
+        let result = runtime.block_on(storage_preflight(args.replica_id))?;
+        println!("{result}");
+        return Ok(());
+    }
     banner::print(server::VERSION);
     // `logging` owns the tracing appender worker guards; it must outlive the
     // shard threads or every log line after bootstrap is silently dropped.
@@ -76,11 +88,7 @@ fn run() -> Result<(), Box<ServerError>> {
     info!("Using mimalloc allocator");
     #[cfg(not(all(feature = "mimalloc", not(feature = "disable-mimalloc"))))]
     warn!("Using the default system allocator");
-    if let Ok(env_path) = std::env::var("IGGY_ENV_PATH") {
-        let _ = dotenvy::from_path(&env_path);
-    } else {
-        let _ = dotenvy::dotenv();
-    }
+    load_environment();
     // SAFETY: no thread has been spawned yet, see the comment above.
     unsafe { apply_default_root_credentials(args.with_default_root_credentials) };
 
@@ -164,6 +172,14 @@ fn run() -> Result<(), Box<ServerError>> {
     joined?;
     info!("server shutdown complete");
     Ok(())
+}
+
+fn load_environment() {
+    if let Ok(env_path) = std::env::var("IGGY_ENV_PATH") {
+        let _ = dotenvy::from_path(env_path);
+    } else {
+        let _ = dotenvy::dotenv();
+    }
 }
 
 fn print_config_env_vars() -> std::io::Result<()> {

@@ -27,7 +27,7 @@
 use crate::{ListClientsReply, MetadataSubmit};
 use iggy_binary_protocol::GenericHeader;
 use message_bus::client_listener::RequestHandler;
-use message_bus::replica::listener::MessageHandler;
+use message_bus::{ReplicaLinkId, replica::listener::MessageHandler};
 use server_common::Message;
 use std::rc::Rc;
 
@@ -44,6 +44,11 @@ pub trait ShardHost {
     /// shard. The bus' reader task calls this for every frame; the server
     /// wires it to [`IggyShard::dispatch`](crate::IggyShard::dispatch).
     fn on_replica_message(&self, replica_id: u8, message: Message<GenericHeader>);
+
+    /// Deliver a frame together with the connection that supplied it.
+    fn on_replica_link_message(&self, link: ReplicaLinkId, message: Message<GenericHeader>) {
+        self.on_replica_message(link.replica, message);
+    }
 
     /// Inbound `Request` frame on a client connection homed on this shard;
     /// `client_id` is the transport (coordinator-minted) id. Every transport
@@ -91,7 +96,7 @@ impl ShardHost for NoopHost {
 /// install clones one `Rc` instead of allocating a closure per connection.
 pub(crate) fn replica_message_handler(host: &Rc<dyn ShardHost>) -> MessageHandler {
     let host = Rc::clone(host);
-    Rc::new(move |replica_id, message| host.on_replica_message(replica_id, message))
+    Rc::new(move |link, message| host.on_replica_link_message(link, message))
 }
 
 /// [`ShardHost::on_client_request`] in the `Rc<dyn Fn>` shape the bus

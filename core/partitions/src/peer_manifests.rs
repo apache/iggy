@@ -355,6 +355,12 @@ impl PartitionStateMachine for PeerManifests {
         Applied::Changed
     }
 
+    fn snapshot_size(&self) -> usize {
+        self.applied
+            .as_ref()
+            .map_or(0, PartitionManifest::encoded_size)
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         if let Some(applied) = &self.applied {
             out.extend_from_slice(&applied.encode());

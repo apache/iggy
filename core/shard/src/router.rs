@@ -121,6 +121,19 @@ where
             Some(FrameOrigin {
                 link_node,
                 queued_at: configuration_installs(),
+                link: None,
+            }),
+        );
+    }
+
+    /// Dispatch a frame and keep its installed link identity through shard routing.
+    pub fn dispatch_from_replica_link(&self, link: ReplicaLinkId, message: Message<GenericHeader>) {
+        self.route_message(
+            message,
+            Some(FrameOrigin {
+                link_node: link.replica,
+                queued_at: configuration_installs(),
+                link: Some(link),
             }),
         );
     }
