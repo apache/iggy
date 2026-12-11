@@ -637,7 +637,12 @@ async fn given_keyless_stream_with_encryption_enabled_when_reading_should_report
         first.encryption_key_fingerprint(),
         second.encryption_key_fingerprint()
     );
-    assert!(first.encryption_key_fingerprint().is_some());
+    assert_eq!(
+        first
+            .encryption_key_fingerprint()
+            .map(|fingerprint| fingerprint.len()),
+        Some(16)
+    );
     for name in ["generated-first", "generated-second"] {
         assert_plaintext_on_disk(&harness, &payload(name), false).await;
         let polled = poll_single_partition(&client, &stream_id(name), &topic_id(), 0, 1)
