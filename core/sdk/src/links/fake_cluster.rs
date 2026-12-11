@@ -93,6 +93,7 @@ pub enum Answer {
     /// table. The session stays.
     Detached,
     Evict(EvictionReason),
+    IncompatibleProtocol(u32),
     /// The connection ends once the request arrives.
     HangUp,
     Silence,
@@ -343,34 +344,7 @@ impl FakeCluster {
                     return;
                 }
                 let code = request_code(&request);
-                let binding_session = (code == BIND_SESSION_CODE)
-                    .then(|| BindSessionRequest::decode_from(&body).ok())
-                    .flatten()
-                    .map(|bind| bind.identity.session);
-                let username = register_username(code, &body);
-                // The server refuses a fetch that does not validate, for example a fetch from a
-                // start other than an offset or `Next`.
-                let invalid = code == FETCH_MESSAGES_CODE
-                    && FetchMessagesRequest::decode_from(&body).is_err();
-                self.received.lock().unwrap().push((
-                    code,
-                    Received {
-                        endpoint: endpoint.clone(),
-                        header: request,
-                        body,
-                    },
-                ));
-                let answer = if invalid {
-                    Answer::Refuse(IggyError::InvalidCommand)
-                } else {
-                    self.answer(
-                        &endpoint,
-                        &request,
-                        code,
-                        username.as_deref(),
-                        binding_session,
-                    )
-                };
+                let (username, answer) = self.receive_request(&endpoint, &request, code, body);
                 let frame = match answer {
                     Answer::Body(body) => reply(request.request, &body),
                     Answer::GatedBody {
@@ -395,6 +369,18 @@ impl FakeCluster {
                     }
                     Answer::Evict(reason) => {
                         let header = EvictionHeader::new(0, 0, 0, request.client, reason);
+                        let _ = replies.send(bytemuck::bytes_of(&header).to_vec());
+                        return;
+                    }
+                    Answer::IncompatibleProtocol(version) => {
+                        let header = EvictionHeader::incompatible_protocol(
+                            0,
+                            0,
+                            0,
+                            request.client,
+                            version,
+                            iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
+                        );
                         let _ = replies.send(bytemuck::bytes_of(&header).to_vec());
                         return;
                     }
@@ -425,6 +411,53 @@ impl FakeCluster {
             }
         };
         tokio::join!(receive, send);
+    }
+
+    fn receive_request(
+        &self,
+        endpoint: &str,
+        request: &RequestHeader,
+        code: u32,
+        body: Vec<u8>,
+    ) -> (Option<String>, Answer) {
+        let binding_session = (code == BIND_SESSION_CODE)
+            .then(|| BindSessionRequest::decode_from(&body).ok())
+            .flatten()
+            .map(|bind| bind.identity.session);
+        let version = self.protocol_version.load(Ordering::Acquire);
+        let incompatible = matches!(code, LOGIN_REGISTER_CODE | BIND_SESSION_CODE)
+            && iggy_binary_protocol::ClientVersionInfo::decode(&body).is_ok_and(|(info, _)| {
+                info.protocol_version & !iggy_binary_protocol::ROUTES_BY_EPOCH > version
+            });
+        let username = register_username(code, &body);
+        // The server refuses a fetch that does not validate, for example a fetch from a
+        // start other than an offset or `Next`.
+        let invalid =
+            code == FETCH_MESSAGES_CODE && FetchMessagesRequest::decode_from(&body).is_err();
+        self.received.lock().unwrap().push((
+            code,
+            Received {
+                endpoint: endpoint.to_owned(),
+                header: *request,
+                body,
+            },
+        ));
+        let answer = if incompatible && code == LOGIN_REGISTER_CODE {
+            Answer::IncompatibleProtocol(version)
+        } else if incompatible {
+            Answer::Refuse(IggyError::IncompatibleProtocolVersion(0, 0, 0))
+        } else if invalid {
+            Answer::Refuse(IggyError::InvalidCommand)
+        } else {
+            self.answer(
+                endpoint,
+                request,
+                code,
+                username.as_deref(),
+                binding_session,
+            )
+        };
+        (username, answer)
     }
 
     fn answer(

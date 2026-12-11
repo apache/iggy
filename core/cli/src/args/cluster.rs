@@ -131,6 +131,8 @@ pub enum ClusterAction {
     ///  iggy cluster remove-voter 2 --primary 0
     #[clap(verbatim_doc_comment)]
     RemoveVoter(ClusterRemoveVoterArgs),
+    /// Activate a release behavior level
+    ActivateRelease(ClusterActivateReleaseArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -303,6 +305,17 @@ pub struct ClusterRemoveVoterArgs {
     pub(crate) request_id: Option<ClusterRequestId>,
 }
 
+/// Arguments for a release activation request.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterActivateReleaseArgs {
+    pub(crate) source_level: u32,
+    pub(crate) target_level: u32,
+    #[clap(long)]
+    pub(crate) expected_revision: u64,
+    #[clap(short, long)]
+    pub(crate) request_id: Option<ClusterRequestId>,
+}
+
 fn node_id(value: &str) -> Result<ClusterNodeId, String> {
     let node = value.parse::<u8>().map_err(|error| error.to_string())?;
     ClusterNodeId::try_from(node).map_err(|_| format!("a node id is below {CLUSTER_NODE_SLOTS}"))
@@ -315,6 +328,8 @@ pub struct ClusterCancelArgs {
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(short, long)]
     pub(crate) request_id: Option<ClusterRequestId>,
+    #[clap(long)]
+    pub(crate) expected_revision: Option<u64>,
 }
 
 #[cfg(test)]
@@ -566,6 +581,29 @@ mod tests {
         ] {
             assert!(parse(refused).is_err(), "{refused:?} must not parse");
         }
+    }
+
+    #[test]
+    fn given_a_release_activation_retry_when_parsing_should_keep_its_request_and_revision() {
+        let action = parse(&[
+            "activate-release",
+            "1",
+            "2",
+            "--request-id",
+            REQUEST_ID,
+            "--expected-revision",
+            "42",
+        ])
+        .expect("activation retry");
+        let ClusterAction::ActivateRelease(args) = action else {
+            panic!("expected release activation, got {action:?}");
+        };
+        assert_eq!(
+            (args.source_level, args.target_level, args.expected_revision),
+            (1, 2, 42)
+        );
+        assert_eq!(args.request_id.expect("request ID").to_string(), REQUEST_ID);
+        assert!(parse(&["activate-release", "1", "2", "--request-id", REQUEST_ID]).is_err());
     }
 
     fn parse(arguments: &[&str]) -> Result<ClusterAction, clap::Error> {

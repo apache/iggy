@@ -21,10 +21,10 @@ use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers, ClusterMetadata,
-    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
-    MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers,
+    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 use serde::Serialize;
 
@@ -162,6 +162,13 @@ impl ClusterClient for HttpClient {
     ) -> Result<ClusterMutation, IggyError> {
         self.post_mutation("/cluster/metadata/voters", request)
             .await
+    }
+
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/activations", request).await
     }
 
     async fn remove_metadata_voter(
@@ -302,6 +309,33 @@ mod tests {
         let sent: MoveClusterPartition =
             serde_json::from_slice(&requests[0].body).expect("move body");
         assert_eq!(sent, movement);
+    }
+
+    #[tokio::test]
+    async fn given_an_earlier_activation_identity_when_retrying_should_post_the_original_http_body()
+    {
+        let server = ScriptedServer::start(vec![
+            Reply::text(200, MUTATION),
+            Reply::text(
+                200,
+                r#"{"operation_id":12,"revision":17,"node_id":3,"existing":true}"#,
+            ),
+        ])
+        .await;
+        let client = server.client();
+        let body = r#"{"request_id":"0123456789abcdef0123456789abcdef","expected_revision":11,"source_level":1,"target_level":2}"#;
+        let activation: ActivateRelease = serde_json::from_str(body).unwrap();
+        let committed = client.activate_release(&activation).await.unwrap();
+        let retried = client.activate_release(&activation).await.unwrap();
+        assert_eq!(committed.operation_id, retried.operation_id);
+        assert!(retried.existing);
+        assert_eq!(retried.revision, 17);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.line.starts_with("POST /cluster/activations "));
+            assert_eq!(request.body, body.as_bytes());
+        }
     }
 
     #[tokio::test]

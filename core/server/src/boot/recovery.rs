@@ -386,6 +386,9 @@ pub(in crate::boot) async fn build_shard_for_thread(
             Err(error) => return Err(error),
         };
         let mut partition = partition;
+        let () = metadata.mux_stm.streams().read(|state| {
+            shard::enforce_published_partition_release(&state.cluster.activation, &mut partition);
+        });
         partition.set_encryptor(encryptor);
         // A shadow partition holds none of its peer's messages on disk, so
         // it follows the peer's log again after every start.
