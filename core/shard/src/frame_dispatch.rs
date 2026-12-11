@@ -323,6 +323,8 @@ where
     {
         self.fence_rebalance_authority(&message);
         match message {
+            // Readiness requires the authenticated link captured at replica ingress.
+            MessageBag::ActivationReadiness(_) => {}
             MessageBag::PrimaryRebalance(message) => {
                 let Some(statuses) =
                     control_suffix_body_verified(&message, message.header().checksum_body)

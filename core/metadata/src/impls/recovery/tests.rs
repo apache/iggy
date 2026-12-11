@@ -271,6 +271,41 @@ async fn recover_snapshot_only() {
 }
 
 #[compio::test]
+async fn given_a_wal_missing_a_whole_committed_prepare_when_preflighting_should_refuse_without_repairing_it()
+ {
+    let dir = tempdir().unwrap();
+    let metadata_dir = dir.path().join("metadata");
+    std::fs::create_dir(&metadata_dir).unwrap();
+    let wal = metadata_dir.join(METADATA_JOURNAL_FILE);
+    let journal = PrepareJournal::open(&wal, 0).await.unwrap();
+    journal.append(make_prepare(1, 32)).await.unwrap();
+    journal.storage_ref().fsync().await.unwrap();
+    drop(journal);
+    let before = std::fs::read(&wal).unwrap();
+    let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+    let mut state = vsr_state_with_checkpoint(0, 0);
+    state.commit_max = 1;
+    superblock.write(&state.to_bytes()).await.unwrap();
+    let slots = journal::prepare_journal::DEFAULT_SLOT_COUNT;
+    assert!(
+        inspect_recovery(dir.path(), CLUSTERED.into(), slots)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    state.commit_max = 2;
+    superblock.write(&state.to_bytes()).await.unwrap();
+    drop(superblock);
+    let result = inspect_recovery(dir.path(), CLUSTERED.into(), slots).await;
+    assert!(
+        matches!(result, Err(RecoveryError::Journal(JournalError::Io(ref error)))
+        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string().contains("through op 2"))
+    );
+    assert_eq!(std::fs::read(wal).unwrap(), before);
+}
+
+#[compio::test]
 async fn recover_journal_only() {
     let dir = tempdir().unwrap();
     let metadata_dir = dir.path().join("metadata");

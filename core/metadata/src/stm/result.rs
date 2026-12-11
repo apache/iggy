@@ -393,6 +393,8 @@ result_enum!(ManageClusterResult {
     StoreClaimHeld = 15051,
     StoreObjectsHeld = 15052,
     ActivationLevelMismatch = 15054,
+    ActivationCancellationClosed = 15055,
+    StoreAuthorityUnknown = 15056,
 });
 // `Unauthorized` is a bind proposed by anything but the server.
 result_enum!(BindClusterNodeResult {
@@ -802,6 +804,8 @@ mod tests {
             ManageClusterResult::StoreClaimHeld,
             ManageClusterResult::StoreObjectsHeld,
             ManageClusterResult::ActivationLevelMismatch,
+            ManageClusterResult::ActivationCancellationClosed,
+            ManageClusterResult::StoreAuthorityUnknown,
         ]
         .map(u32::from);
         let manage_errors = [
@@ -834,6 +838,8 @@ mod tests {
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
             IggyError::ClusterActivationLevelMismatch,
+            IggyError::ClusterActivationCancellationClosed,
+            IggyError::ClusterStoreAuthorityUnknown,
         ];
         assert_eq!(manage, manage_errors.map(|error| error.as_code()));
         let bind = [

@@ -266,6 +266,8 @@ class IggyErrorCodeTest {
         "15008, CLUSTER_INVALID_ADMISSION_EXPIRY",
         "15053, CLUSTER_ACTIVATION_REQUIRES_AUTH",
         "15054, CLUSTER_ACTIVATION_LEVEL_MISMATCH",
+        "15055, CLUSTER_ACTIVATION_CANCELLATION_CLOSED",
+        "15056, CLUSTER_STORE_AUTHORITY_UNKNOWN",
     })
     void fromCodeReturnsExpectedIggyErrorCodeWhenCodeIsValid(int code, IggyErrorCode expected) {
         var iggyErrorCode = IggyErrorCode.fromCode(code);

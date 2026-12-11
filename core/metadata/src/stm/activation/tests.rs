@@ -27,7 +27,8 @@ use crate::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, MetadataCapture, MetadataSnapshot, SNAPSHOT_FORMAT_VERSION,
     Snapshot, Snapshotable,
 };
-use crate::stm::store_duties::StoreRelease;
+use crate::stm::stamped_slab::WITHOUT_OP;
+use crate::stm::store_duties::{StoreClaim, StoreRelease};
 use crate::stm::stream::Streams;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
@@ -94,6 +95,81 @@ fn evidence(
         barrier_op: anchor.op,
         barrier_checksum: anchor.checksum,
     }
+}
+
+#[test]
+fn given_store_data_without_a_claimer_when_activating_should_report_missing_authority() {
+    let mut inner = learner_fixture();
+    inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0]
+        .resolved
+        .tiered_storage = true;
+    let request = activate(91, inner.cluster.revision);
+    assert_eq!(
+        apply_at(&mut inner, &request, client(20)).code,
+        u32::from(ManageClusterResult::StoreAuthorityUnknown)
+    );
+    assert!(inner.cluster.activation.is_empty());
+}
+
+#[test]
+fn given_tiered_data_when_authorizing_activation_should_require_the_frozen_store_inventory() {
+    let mut inner = learner_fixture();
+    inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0]
+        .resolved
+        .tiered_storage = true;
+    let request = activate(91, inner.cluster.revision);
+    let claim = StoreClaim {
+        node: 0,
+        incarnation: StorageIncarnation::from(0x10),
+        successor: Some(1),
+        revision: inner.cluster.revision,
+    };
+    inner.cluster.store.claim = Some(claim);
+    assert_eq!(
+        apply_at(&mut inner, &request, client(20)).code,
+        u32::from(ManageClusterResult::StoreClaimHeld)
+    );
+    assert!(inner.cluster.activation.is_empty());
+    inner.cluster.store.claim = Some(StoreClaim {
+        successor: None,
+        ..claim
+    });
+    inner.cluster.store.releases.insert(
+        1,
+        StoreRelease {
+            incarnation: StorageIncarnation::from(0x11),
+            successor: Some(0),
+        },
+    );
+    let generation = reply(&apply_at(&mut inner, &request, client(21))).operation_id;
+    let frozen = inner.cluster.activation.active().unwrap();
+    assert_eq!(
+        frozen.store_duties,
+        BTreeMap::from([
+            (0, StoreDuty::Claim),
+            (2, StoreDuty::Objects),
+            (3, StoreDuty::Objects)
+        ])
+    );
+    let mut stale = frozen.clone();
+    stale.store.releases.clear();
+    let stale_authorization = ReportClusterTransitionRequest::AuthorizeActivation {
+        generation,
+        inventory_digest: stale.compute_inventory_digest(),
+    };
+    assert_eq!(
+        report(&mut inner, stale_authorization, 22).code,
+        u32::from(ReportClusterTransitionResult::TransitionMismatch)
+    );
+    assert_eq!(
+        inner.cluster.activation.active().unwrap().phase,
+        ActivationPhase::Intent
+    );
+    authorize(&mut inner, generation, 23);
+    assert_eq!(
+        inner.cluster.activation.active().unwrap().phase,
+        ActivationPhase::DispatchAuthorized
+    );
 }
 
 #[test]
@@ -192,7 +268,10 @@ fn given_dispatch_committed_first_when_cancelling_before_receipt_should_refuse_i
     authorize(&mut inner, 20, 21);
     let cancelled = cancel(92, 21, 20);
     let result = apply_at(&mut inner, &cancelled, client(22));
-    assert_ne!(result.code, 0);
+    assert_eq!(
+        result.code,
+        u32::from(ManageClusterResult::ActivationCancellationClosed)
+    );
     assert_eq!(
         inner.cluster.activation.active().unwrap().phase,
         ActivationPhase::DispatchAuthorized

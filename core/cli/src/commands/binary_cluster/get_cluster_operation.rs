@@ -93,17 +93,14 @@ impl CliCommand for GetClusterOperationCmd {
         if let Some(operation) = first_reply.get() {
             print_operation(operation);
         }
-        let activation = first_reply
-            .get()
-            .is_some_and(|operation| operation.activation.is_some());
         for group in &groups {
-            if activation {
+            if let Some(activation) = group.activation {
                 event!(target: PRINT_TARGET, Level::INFO,
                     "Group {}: created revision {}, barrier op {}, {}",
                     group.namespace,
                     group.created_revision,
-                    group.commit,
-                    if group.stale { "awaiting durable crossing" } else { "crossed" }
+                    activation.barrier_op,
+                    if activation.crossed { "crossed" } else { "awaiting durable crossing" }
                 );
                 continue;
             }

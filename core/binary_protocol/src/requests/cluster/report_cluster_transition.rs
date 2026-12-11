@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::WireActivationReadiness;
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le, read_u128_le};
 use crate::primitives::cluster::{PartitionStoreBlocker, WireClusterTransitionKind, check_node_id};
@@ -202,8 +201,6 @@ pub enum ReportClusterTransitionRequest {
         /// Metadata op that created the activation.
         generation: u64,
     },
-    /// A link-local activation readiness challenge or reply. Never journaled.
-    ActivationReadiness(WireActivationReadiness),
     /// Order the metadata group's barrier after dispatch authorization.
     OrderMetadataActivationBarrier {
         /// Metadata op that created the activation.
@@ -317,7 +314,6 @@ impl ReportClusterTransitionRequest {
             Self::AuthorizeActivation { .. } => WireClusterTransitionKind::AuthorizeActivation,
             Self::ActivationCrossed { .. } => WireClusterTransitionKind::ActivationCrossed,
             Self::FinishActivation { .. } => WireClusterTransitionKind::FinishActivation,
-            Self::ActivationReadiness(_) => WireClusterTransitionKind::ActivationReadiness,
             Self::OrderMetadataActivationBarrier { .. } => {
                 WireClusterTransitionKind::OrderMetadataActivationBarrier
             }
@@ -341,7 +337,6 @@ impl ReportClusterTransitionRequest {
                     | PARTITION_STORE_CHECKED_SIZE
                     | STORE_DUTY_SIZE
                     | ACTIVATION_CROSSED_SIZE
-                    | WireActivationReadiness::SIZE
             )
         )
     }
@@ -380,7 +375,6 @@ impl ReportClusterTransitionRequest {
             | Self::ActivationCrossed { .. }
             | Self::FinishActivation { .. }
             | Self::OrderMetadataActivationBarrier { .. }
-            | Self::ActivationReadiness(_)
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -414,7 +408,6 @@ impl ReportClusterTransitionRequest {
             Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
             Self::StoreDuty { .. } => STORE_DUTY_SIZE,
             Self::AuthorizeActivation { .. } => AUTHORIZE_ACTIVATION_SIZE,
-            Self::ActivationReadiness(_) => WireActivationReadiness::SIZE,
             Self::ActivationCrossed { .. } => ACTIVATION_CROSSED_SIZE,
             Self::FinishActivation { .. } | Self::OrderMetadataActivationBarrier { .. } => {
                 FINISH_ACTIVATION_SIZE
@@ -597,7 +590,6 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u64_le(barrier_op);
                 buf.put_u128_le(barrier_checksum);
             }
-            Self::ActivationReadiness(readiness) => readiness.encode(buf),
             Self::FinishActivation { generation }
             | Self::OrderMetadataActivationBarrier { generation } => {
                 buf.put_u64_le(generation);
@@ -750,9 +742,6 @@ impl WireDecode for ReportClusterTransitionRequest {
                 barrier_op: read_u64_le(buf, at + 49)?,
                 barrier_checksum: read_u128_le(buf, at + 57)?,
             },
-            WireClusterTransitionKind::ActivationReadiness => Self::ActivationReadiness(
-                WireActivationReadiness::decode_from(buf.get(at..).unwrap_or_default())?,
-            ),
             WireClusterTransitionKind::FinishActivation => Self::FinishActivation {
                 generation: read_u64_le(buf, at)?,
             },

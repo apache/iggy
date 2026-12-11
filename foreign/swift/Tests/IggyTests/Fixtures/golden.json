@@ -947,7 +947,9 @@
     "15051": "cluster_store_claim_held",
     "15052": "cluster_store_objects_held",
     "15053": "cluster_activation_requires_auth",
-    "15054": "cluster_activation_level_mismatch"
+    "15054": "cluster_activation_level_mismatch",
+    "15055": "cluster_activation_cancellation_closed",
+    "15056": "cluster_store_authority_unknown"
   },
   "vectors": {
     "consumer.numeric.42": "0101042a000000",

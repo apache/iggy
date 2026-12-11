@@ -35,7 +35,7 @@ use iggy_binary_protocol::responses::PageResponse;
 use iggy_binary_protocol::responses::cluster::{
     ClusterGroupProgressResponse, ClusterMemberResponse, ClusterMembersResponse,
     ClusterOperationResponse, WireActivationBlocker, WireActivationBlockerReason,
-    WireActivationStatus, WireGroupMovement,
+    WireActivationStatus, WireGroupMovement, WireOperationGroup,
 };
 use iggy_binary_protocol::{PrepareHeader, WireDecode, WireEncode, WireName};
 use iggy_common::{ClusterOperationState, IggyError, PageQuery, StorageIncarnation};
@@ -530,7 +530,7 @@ fn placement_operation(
     inner: &StreamsInner,
     context: Option<&PlacementContext>,
     observation: WireClusterObservation,
-    groups: PageResponse<ClusterGroupProgressResponse>,
+    groups: PageResponse<WireOperationGroup>,
 ) -> ClusterOperationResponse {
     let (status, blocker) = placement_status(inner, record, context);
     ClusterOperationResponse {
@@ -568,7 +568,7 @@ fn activation_operation(
     record: &ActivationOperation,
     cluster: &ClusterState,
     observation: WireClusterObservation,
-    groups: PageResponse<ClusterGroupProgressResponse>,
+    groups: PageResponse<WireOperationGroup>,
     readiness: Option<(u64, u8, StorageIncarnation)>,
 ) -> ClusterOperationResponse {
     let capacity = cluster.activation.capacity();
@@ -665,7 +665,7 @@ fn metadata_operation(
     record: &MetadataTransitionRecord,
     revision: u64,
     observation: WireClusterObservation,
-    groups: PageResponse<ClusterGroupProgressResponse>,
+    groups: PageResponse<WireOperationGroup>,
 ) -> ClusterOperationResponse {
     let status = metadata_transition_status(record);
     let changed = status.source_voters ^ status.target_voters;
@@ -704,15 +704,22 @@ fn operation_groups(
     selected: &SelectedOperation<'_>,
     (after, limit): (Option<u64>, usize),
     now: Instant,
-) -> (Vec<ClusterGroupProgressResponse>, Option<u64>) {
+) -> (Vec<WireOperationGroup>, Option<u64>) {
     let cluster = &inner.cluster;
-    let progress = |namespace: u64, movement: WireGroupMovement| {
-        let report = directory
+    let report_for = |namespace: u64| {
+        directory
             .progress_after(namespace.checked_sub(1), 1)
             .0
             .into_iter()
-            .find(|progress| progress.report.namespace == namespace);
-        group_progress(namespace, report, movement, now)
+            .find(|progress| progress.report.namespace == namespace)
+    };
+    let progress = |namespace, movement| {
+        WireOperationGroup::Partition(group_progress(
+            namespace,
+            report_for(namespace),
+            movement,
+            now,
+        ))
     };
     let moving = |namespace: u64| {
         cluster
@@ -728,7 +735,12 @@ fn operation_groups(
                 .into_iter()
                 .map(|report| {
                     let namespace = report.report.namespace;
-                    group_progress(namespace, Some(report), moving(namespace), now)
+                    WireOperationGroup::Partition(group_progress(
+                        namespace,
+                        Some(report),
+                        moving(namespace),
+                        now,
+                    ))
                 })
                 .collect();
             (groups, next)
@@ -756,24 +768,26 @@ fn operation_groups(
                 .groups
                 .iter()
                 .filter(|(key, _)| after.is_none_or(|after| key.namespace > after));
-            let groups: Vec<_> = candidates
+            let mut last = None;
+            let groups = candidates
                 .by_ref()
                 .take(limit)
-                .map(|(key, group)| ClusterGroupProgressResponse {
-                    namespace: key.namespace,
-                    created_revision: key.incarnation,
-                    view: 0,
-                    commit: group.barrier.map_or(0, |barrier| barrier.op),
-                    age_us: NO_ANSWER_AGE,
-                    stale: !group.all_crossed(),
-                    movement: WireGroupMovement::NONE,
+                .map(|(key, group)| {
+                    last = Some(key.namespace);
+                    let report = report_for(key.namespace)
+                        .filter(|progress| progress.report.created_revision == key.incarnation);
+                    let progress = ClusterGroupProgressResponse {
+                        created_revision: key.incarnation,
+                        ..group_progress(key.namespace, report, WireGroupMovement::NONE, now)
+                    };
+                    WireOperationGroup::Activation {
+                        progress,
+                        barrier_op: group.barrier.map_or(0, |barrier| barrier.op),
+                        crossed: group.all_crossed(),
+                    }
                 })
                 .collect();
-            let next = if candidates.next().is_some() {
-                groups.last().map(|group| group.namespace)
-            } else {
-                None
-            };
+            let next = last.filter(|_| candidates.next().is_some());
             (groups, next)
         }
     }

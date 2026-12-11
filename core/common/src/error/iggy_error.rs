@@ -772,6 +772,10 @@ pub enum IggyError {
     ClusterActivationRequiresAuth = 15053,
     #[error("Release activation source level differs from the active cluster level")]
     ClusterActivationLevelMismatch = 15054,
+    #[error("Release activation cancellation closed when dispatch was authorized")]
+    ClusterActivationCancellationClosed = 15055,
+    #[error("No node claims the store root required for release activation")]
+    ClusterStoreAuthorityUnknown = 15056,
 }
 
 impl IggyError {

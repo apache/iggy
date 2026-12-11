@@ -260,8 +260,6 @@ wire_code_enum! {
         FinishActivation = 27,
         /// Order the metadata group's release activation barrier.
         OrderMetadataActivationBarrier = 28,
-        /// A link-local activation readiness challenge or reply.
-        ActivationReadiness = 29,
     }
 }
 

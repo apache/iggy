@@ -1555,3 +1555,11 @@
   code: 15054
   format: "release activation source level differs from the active cluster level"
   fields: []
+- name: ClusterActivationCancellationClosed
+  code: 15055
+  format: "release activation cancellation closed when dispatch was authorized"
+  fields: []
+- name: ClusterStoreAuthorityUnknown
+  code: 15056
+  format: "no node claims the store root required for release activation"
+  fields: []

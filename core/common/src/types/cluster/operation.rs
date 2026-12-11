@@ -369,6 +369,15 @@ pub struct ClusterGroupProgress {
     pub age: IggyDuration,
     pub stale: bool,
     pub movement: Option<ClusterGroupMovement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<ClusterGroupActivation>,
+}
+
+/// Durable release activation progress for one frozen group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterGroupActivation {
+    pub barrier_op: u64,
+    pub crossed: bool,
 }
 
 /// The move of one group.

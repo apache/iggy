@@ -1771,13 +1771,13 @@ impl From<ActivationError> for ManageClusterResult {
             | ActivationError::InventoryMismatch
             | ActivationError::ReceiptMismatch
             | ActivationError::Incomplete => Self::InvalidCommand,
-            ActivationError::OperationActive
-            | ActivationError::Membership(_)
-            | ActivationError::DispatchAuthorized => Self::OperationActive,
-            ActivationError::Lifecycle(_) => Self::LifecycleBusy,
-            ActivationError::StoreTransfer(_) | ActivationError::StoreAuthorityUnknown => {
-                Self::StoreClaimHeld
+            ActivationError::OperationActive | ActivationError::Membership(_) => {
+                Self::OperationActive
             }
+            ActivationError::DispatchAuthorized => Self::ActivationCancellationClosed,
+            ActivationError::Lifecycle(_) => Self::LifecycleBusy,
+            ActivationError::StoreTransfer(_) => Self::StoreClaimHeld,
+            ActivationError::StoreAuthorityUnknown => Self::StoreAuthorityUnknown,
             ActivationError::MissingDisk(_) => Self::NodeStorageUnknown,
             ActivationError::HistoryFull => Self::HistoryFull,
             ActivationError::OperationNotFound => Self::OperationNotFound,
@@ -2015,7 +2015,6 @@ impl StateHandler for ReportClusterTransitionRequest {
                     .cluster
                     .activation_report(generation, metadata_op, result)
             }
-            Self::ActivationReadiness(_) => Err(ReportClusterTransitionResult::InvalidCommand),
             Self::FinishActivation { generation } => {
                 let result = state.cluster.activation.finish(generation, metadata_op);
                 state

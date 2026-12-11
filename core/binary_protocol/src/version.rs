@@ -198,7 +198,7 @@ pub const RELEASE_ACTIVATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 5);
 /// HTTP relay requests and redirections also identify the configuration epoch.
 /// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
 /// Revision 11 is reserved for another wire change, so this one follows 10.
-/// Revision 13 adds activation transition kinds 25 through 29, including readiness on an authenticated link, and partition command kind 12 for machine 6. Activated metadata uses snapshot format 25 and activated partitions use checkpoint format 10. Revisions 12 and 13 refuse links in both directions.
+/// Revision 13 adds activation transition kinds 25 through 28, replica command 37 for authenticated readiness, and partition command kind 12 for machine 6. Activated metadata uses snapshot format 25 and activated partitions use checkpoint format 10. Revisions 12 and 13 refuse links in both directions.
 pub const REPLICA_WIRE_REVISION: u32 = 13;
 
 /// Oldest protocol version this build accepts at login.

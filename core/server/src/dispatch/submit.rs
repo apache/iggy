@@ -772,7 +772,6 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         }
         ReportClusterTransitionRequest::AdvancePlacement { .. }
         | ReportClusterTransitionRequest::AuthorizeActivation { .. }
-        | ReportClusterTransitionRequest::ActivationReadiness(_)
         | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }
         | ReportClusterTransitionRequest::FinishActivation { .. } => false,
     }

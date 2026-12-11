@@ -330,6 +330,8 @@ export const translateErrorCode = (code: number): string => {
     case '15052': return "Cluster node has store objects that it has not settled or handed to a successor";
     case '15053': return "Release activation requires authenticated replica links";
     case '15054': return "Release activation source level differs from the active cluster level";
+    case '15055': return "Release activation cancellation closed when dispatch was authorized";
+    case '15056': return "No node claims the store root required for release activation";
 
     default: return 'error';
   }

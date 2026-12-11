@@ -26,8 +26,9 @@ use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use crate::server::raw_tcp;
+use iggy::prelude::defaults::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
 use iggy::prelude::*;
-use iggy_binary_protocol::consensus::{ForwardCompletionHeader, GenericHeader, PrepareHeader};
+use iggy_binary_protocol::consensus::{GenericHeader, PrepareHeader};
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, ReportClusterTransitionRequest, WireActivationReadiness,
 };
@@ -35,8 +36,8 @@ use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, WireDecode, WireEnco
 use integration::harness::disk::{
     drop_unpublished_partition_command_wal_tail, drop_unpublished_partition_wal_tail,
 };
-use integration::harness::{ServerHandle, TestHarness, TestServerConfig};
-use server_common::sharding::IggyNamespace;
+use integration::harness::{ServerHandle, TestHarness, TestServerConfig, cargo_bin_path};
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -48,6 +49,108 @@ use tokio::time::{Instant, sleep, timeout};
 const VOTERS: [u8; 3] = [0, 1, 2];
 const STREAM_NAME: &str = "release-activation-stream";
 const TOPIC_NAME: &str = "release-activation-topic";
+
+#[tokio::test]
+async fn given_a_held_readiness_reply_when_retrying_cli_activation_should_show_the_same_operation_and_its_crossings()
+ {
+    let hold = Arc::new(AtomicBool::new(true));
+    let blocked = Arc::clone(&hold);
+    let harness = activation_cluster(move |frame| {
+        !blocked.load(Ordering::Acquire) || readiness_response(frame).is_none()
+    })
+    .await;
+    let primary = usize::from(metadata_primary(&harness, &VOTERS).await);
+    let client = harness.root_client_for_node(primary).await.unwrap();
+    let address = harness.node(primary).tcp_addr().unwrap().to_string();
+    let revision = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .unwrap()
+        .revision
+        .to_string();
+    let request_id = ClusterRequestId::generate().unwrap().to_string();
+    let start = [
+        "activate-release",
+        "1",
+        "2",
+        "--request-id",
+        &request_id,
+        "--expected-revision",
+        &revision,
+    ];
+    let cli = async |args: &[&str]| {
+        let output = tokio::process::Command::new(cargo_bin_path("iggy").unwrap())
+            .args(["--tcp-server-address", &address, "cluster"])
+            .args(args)
+            .env("IGGY_TOKEN", "")
+            .env("IGGY_USERNAME", DEFAULT_ROOT_USERNAME)
+            .env("IGGY_PASSWORD", DEFAULT_ROOT_PASSWORD)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let started = cli(&start).await;
+    assert!(started.contains(&format!(
+        "--request-id {request_id} --expected-revision {revision}"
+    )));
+    let active = client
+        .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+        .await
+        .unwrap();
+    let operation = active.operation_id;
+    let retry = cli(&start).await;
+    assert!(retry.contains(&format!("Cluster operation {operation} started")));
+    assert!(retry.contains("started before"));
+    await_operation(&client, operation, |status| {
+        status
+            .activation
+            .is_some_and(|activation| activation.blocker.is_some())
+    })
+    .await;
+    let read = ["operation", "--request-id", &request_id];
+    let pending = cli(&read).await;
+    assert!(
+        pending.contains("groups crossed 0 of 3, cancellable true"),
+        "{pending}"
+    );
+    assert!(
+        pending.contains("Waiting for authenticated readiness"),
+        "{pending}"
+    );
+    assert_eq!(
+        pending
+            .matches("barrier op 0, awaiting durable crossing")
+            .count(),
+        3
+    );
+
+    hold.store(false, Ordering::Release);
+    let completed = await_operation(&client, operation, |status| {
+        status.state == ClusterOperationState::Completed
+    })
+    .await;
+    let printed = cli(&read).await;
+    assert!(
+        printed.contains("groups crossed 3 of 3, cancellable false"),
+        "{printed}"
+    );
+    for group in completed.groups.items {
+        let barrier = group.activation.unwrap().barrier_op;
+        assert!(
+            printed.contains(&format!(
+                "Group {}: created revision {}, barrier op {barrier}, crossed",
+                group.namespace, group.created_revision
+            )),
+            "{printed}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_require_its_new_reply()
@@ -131,19 +234,13 @@ async fn given_stale_readiness_from_a_previous_boot_when_a_voter_returns_should_
 }
 
 fn readiness_response(frame: &[u8]) -> Option<(u8, WireActivationReadiness)> {
-    if frame.get(std::mem::offset_of!(ForwardCompletionHeader, command))
-        != Some(&(Command::ForwardCompletion as u8))
-        || frame.get(std::mem::offset_of!(ForwardCompletionHeader, operation))
-            != Some(&(Operation::ReportClusterTransition as u8))
+    if frame.get(std::mem::offset_of!(GenericHeader, command))
+        != Some(&(Command::ActivationReadiness as u8))
     {
         return None;
     }
-    let node = *frame.get(std::mem::offset_of!(ForwardCompletionHeader, replica))?;
-    let ReportClusterTransitionRequest::ActivationReadiness(readiness) =
-        ReportClusterTransitionRequest::decode_from(frame.get(HEADER_SIZE..)?).ok()?
-    else {
-        return None;
-    };
+    let node = *frame.get(std::mem::offset_of!(GenericHeader, replica))?;
+    let readiness = WireActivationReadiness::decode_from(frame.get(HEADER_SIZE..)?).ok()?;
     (readiness.boot != 0).then_some((node, readiness))
 }
 
@@ -397,7 +494,7 @@ async fn given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_s
     let (_, survivor) = successor(&harness, primary).await;
     assert_eq!(
         cancel_activation(&survivor, first.operation_id).await,
-        Err(IggyError::ClusterOperationActive)
+        Err(IggyError::ClusterActivationCancellationClosed)
     );
     harness
         .start_node(usize::from(primary))
@@ -419,6 +516,28 @@ async fn given_an_authorized_dispatch_when_the_coordinator_dies_before_receipt_s
     expect_messages(&survivor, &stream, &topic, 0, 8).await;
     send(&survivor, &stream, &topic, 0, 8..9).await;
     expect_messages(&survivor, &stream, &topic, 0, 9).await;
+    let http = harness.http_root_client().await.expect("HTTP client");
+    let observed = await_operation(&http, first.operation_id, |operation| {
+        operation.state == ClusterOperationState::Completed
+    })
+    .await;
+    let crossings = |operation: &ClusterOperation| {
+        operation
+            .groups
+            .items
+            .iter()
+            .map(|group| (group.namespace, group.activation))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(crossings(&observed), crossings(&complete));
+    let metadata = observed
+        .groups
+        .items
+        .iter()
+        .find(|group| group.namespace == METADATA_GROUP)
+        .unwrap();
+    assert!(metadata.stale);
+    assert_eq!(metadata.commit, 0);
     send(&survivor, &stream, &topic, 1, 0..1).await;
     expect_messages(&survivor, &stream, &topic, 1, 1).await;
 }
@@ -468,8 +587,9 @@ async fn given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_s
         .iter()
         .find(|group| group.namespace == quiet_namespace)
         .expect("quiet group in the frozen inventory");
-    assert!(quiet_group.stale);
-    assert_eq!(quiet_group.commit, 0);
+    let crossing = quiet_group.activation.expect("quiet group activation");
+    assert!(!crossing.crossed);
+    assert_eq!(crossing.barrier_op, 0);
     let future_topic = "after-release-activation";
     let future_options = TopicCreateOptions {
         partitions_count: Some(1),
@@ -505,13 +625,12 @@ async fn given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_s
             .groups_total,
         partial.activation.expect("earlier activation").groups_total
     );
-    assert!(
-        recovered
-            .groups
-            .items
-            .iter()
-            .any(|group| group.namespace == quiet_namespace && group.stale)
-    );
+    assert!(recovered.groups.items.iter().any(|group| {
+        group.namespace == quiet_namespace
+            && group
+                .activation
+                .is_some_and(|activation| !activation.crossed)
+    }));
     harness
         .start_node(usize::from(primary))
         .expect("restore the failed voter");
@@ -527,13 +646,11 @@ async fn given_a_quiet_partition_with_a_held_barrier_when_the_coordinator_dies_s
             .groups_crossed,
         3
     );
-    assert!(
-        complete
-            .groups
-            .items
-            .iter()
-            .all(|group| !group.stale && group.commit > 0)
-    );
+    assert!(complete.groups.items.iter().all(|group| {
+        group
+            .activation
+            .is_some_and(|activation| activation.crossed && activation.barrier_op > 0)
+    }));
     send(&survivor, &stream, &topic, 1, 0..1).await;
     expect_messages(&survivor, &stream, &topic, 1, 1).await;
     survivor

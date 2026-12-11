@@ -3300,6 +3300,28 @@ func (e ClusterActivationLevelMismatch) Is(target error) bool {
 	return ok
 }
 
+type ClusterActivationCancellationClosed struct{}
+
+func (e ClusterActivationCancellationClosed) Error() string {
+	return "release activation cancellation closed when dispatch was authorized"
+}
+func (e ClusterActivationCancellationClosed) Code() Code { return 15055 }
+func (e ClusterActivationCancellationClosed) Is(target error) bool {
+	_, ok := target.(ClusterActivationCancellationClosed)
+	return ok
+}
+
+type ClusterStoreAuthorityUnknown struct{}
+
+func (e ClusterStoreAuthorityUnknown) Error() string {
+	return "no node claims the store root required for release activation"
+}
+func (e ClusterStoreAuthorityUnknown) Code() Code { return 15056 }
+func (e ClusterStoreAuthorityUnknown) Is(target error) bool {
+	_, ok := target.(ClusterStoreAuthorityUnknown)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3599,6 +3621,8 @@ var (
 	ErrClusterStoreObjectsHeld                    = ClusterStoreObjectsHeld{}
 	ErrClusterActivationRequiresAuth              = ClusterActivationRequiresAuth{}
 	ErrClusterActivationLevelMismatch             = ClusterActivationLevelMismatch{}
+	ErrClusterActivationCancellationClosed        = ClusterActivationCancellationClosed{}
+	ErrClusterStoreAuthorityUnknown               = ClusterStoreAuthorityUnknown{}
 )
 
 type Code uint32
@@ -3902,6 +3926,8 @@ const (
 	ClusterStoreObjectsHeldCode                    Code = 15052
 	ClusterActivationRequiresAuthCode              Code = 15053
 	ClusterActivationLevelMismatchCode             Code = 15054
+	ClusterActivationCancellationClosedCode        Code = 15055
+	ClusterStoreAuthorityUnknownCode               Code = 15056
 )
 
 func (c Code) String() string {
@@ -4502,6 +4528,10 @@ func (c Code) String() string {
 		return "ClusterActivationRequiresAuth"
 	case ClusterActivationLevelMismatchCode:
 		return "ClusterActivationLevelMismatch"
+	case ClusterActivationCancellationClosedCode:
+		return "ClusterActivationCancellationClosed"
+	case ClusterStoreAuthorityUnknownCode:
+		return "ClusterStoreAuthorityUnknown"
 	default:
 		return "Unknown error code"
 	}
@@ -5105,6 +5135,10 @@ func FromCode(code Code) IggyError {
 		return ErrClusterActivationRequiresAuth
 	case ClusterActivationLevelMismatchCode:
 		return ErrClusterActivationLevelMismatch
+	case ClusterActivationCancellationClosedCode:
+		return ErrClusterActivationCancellationClosed
+	case ClusterStoreAuthorityUnknownCode:
+		return ErrClusterStoreAuthorityUnknown
 	default:
 		return ErrError
 	}

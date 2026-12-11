@@ -25,19 +25,19 @@ use crate::types::metadata_changes::mirror_wire_enum;
 use crate::{
     ActivateRelease, AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission,
     ClientInfo, ClientInfoDetails, ClusterActivationBlocker, ClusterActivationBlockerReason,
-    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupMovePhase, ClusterGroupMovement,
-    ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMetadata,
-    ClusterMetadataTransition, ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId,
-    ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
-    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
-    ClusterReachability, ClusterRequestId, ClusterStoreBlocker, Consumer, ConsumerGroup,
-    ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember, ConsumerOffsetInfo,
-    EvacuateClusterNode, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue, IdKind, Identifier,
-    IdentityInfo, IggyByteSize, IggyDuration, IggyError, MaintainClusterNode, MemberObservation,
-    MoveClusterPartition, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE,
-    OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec, OptionValue,
-    OptionsProvenance, OptionsScope, Page, PageCursor, Partition, Permissions,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
+    ClusterMetadata, ClusterMetadataTransition, ClusterMutation, ClusterNode, ClusterNodeEndpoint,
+    ClusterNodeId, ClusterNodeRole, ClusterNodeStatus, ClusterNodeStop, ClusterObservation,
+    ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice,
+    ClusterOperationKind, ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase,
+    ClusterPlacementStatus, ClusterReachability, ClusterRequestId, ClusterStoreBlocker, Consumer,
+    ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
+    ConsumerOffsetInfo, EvacuateClusterNode, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue,
+    IdKind, Identifier, IdentityInfo, IggyByteSize, IggyDuration, IggyError, MaintainClusterNode,
+    MemberObservation, MoveClusterPartition, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY,
+    OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec,
+    OptionValue, OptionsProvenance, OptionsScope, Page, PageCursor, Partition, Permissions,
     PersonalAccessTokenInfo, PromoteMetadataVoters, RawPersonalAccessToken,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ResourceOptions, Stats,
     StorageIncarnation, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
@@ -66,7 +66,7 @@ use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
 use iggy_binary_protocol::responses::cluster::{
     ClusterGroupProgressResponse, ClusterMemberResponse, ClusterMembersResponse,
     ClusterOperationResponse, ManageClusterResponse, WireActivationBlockerReason,
-    WireActivationStatus, WireMetadataTransitionStatus, WirePlacementStatus,
+    WireActivationStatus, WireMetadataTransitionStatus, WireOperationGroup, WirePlacementStatus,
 };
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
@@ -705,6 +705,27 @@ impl TryFrom<ClusterMembersResponse> for ClusterMembers {
     }
 }
 
+impl TryFrom<WireOperationGroup> for ClusterGroupProgress {
+    type Error = IggyError;
+
+    fn try_from(group: WireOperationGroup) -> Result<Self, Self::Error> {
+        match group {
+            WireOperationGroup::Partition(progress) => Self::try_from(progress),
+            WireOperationGroup::Activation {
+                progress,
+                barrier_op,
+                crossed,
+            } => Ok(Self {
+                activation: Some(ClusterGroupActivation {
+                    barrier_op,
+                    crossed,
+                }),
+                ..Self::try_from(progress)?
+            }),
+        }
+    }
+}
+
 impl TryFrom<ClusterGroupProgressResponse> for ClusterGroupProgress {
     type Error = IggyError;
 
@@ -718,6 +739,7 @@ impl TryFrom<ClusterGroupProgressResponse> for ClusterGroupProgress {
             commit: w.commit,
             age: IggyDuration::from(w.age_us),
             stale: w.stale,
+            activation: None,
             movement: phase
                 .map(|phase| -> Result<ClusterGroupMovement, IggyError> {
                     Ok(ClusterGroupMovement {

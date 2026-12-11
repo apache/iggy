@@ -105,6 +105,8 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterStoreObjectsHeld
                     | IggyError::ClusterActivationRequiresAuth
                     | IggyError::ClusterActivationLevelMismatch
+                    | IggyError::ClusterActivationCancellationClosed
+                    | IggyError::ClusterStoreAuthorityUnknown
                     | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1109,6 +1111,14 @@ mod tests {
             ),
             (
                 IggyError::ClusterActivationLevelMismatch,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterActivationCancellationClosed,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterStoreAuthorityUnknown,
                 StatusCode::CONFLICT,
             ),
             (

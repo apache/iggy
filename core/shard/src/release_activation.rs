@@ -23,8 +23,8 @@ use iggy_binary_protocol::requests::cluster::{
     ReportClusterTransitionRequest, WireActivationReadiness,
 };
 use iggy_binary_protocol::{
-    Command, ConsensusHeader, ForwardCompletionHeader, Operation, PrepareHeader, WireDecode,
-    WireEncode,
+    ActivationReadinessHeader, Command, ConsensusHeader, GenericHeader, Operation, PrepareHeader,
+    WireDecode, WireEncode,
 };
 use iggy_common::{StorageIncarnation, calculate_checksum};
 use journal::superblock::SuperblockStore;
@@ -366,21 +366,24 @@ where
         message: &MessageBag,
         origin: FrameOrigin,
     ) -> bool {
-        let MessageBag::ForwardCompletion(frame) = message else {
-            return false;
-        };
-        if frame.header().operation != Operation::ReportClusterTransition {
-            return false;
-        }
-        match ReportClusterTransitionRequest::decode_from(frame.body()) {
-            Ok(ReportClusterTransitionRequest::ActivationReadiness(readiness)) => {
-                if frame.header().checksum_body == u128::from(calculate_checksum(frame.body())) {
-                    self.handle_activation_readiness(frame.header(), readiness, origin)
+        match message {
+            MessageBag::ActivationReadiness(frame) => {
+                let header = &frame.header().0;
+                if header.checksum_body == u128::from(calculate_checksum(frame.body()))
+                    && let Ok(readiness) = WireActivationReadiness::decode_from(frame.body())
+                {
+                    self.handle_activation_readiness(header, readiness, origin)
                         .await;
                 }
                 true
             }
-            Ok(ReportClusterTransitionRequest::ActivationCrossed { .. }) => {
+            MessageBag::ForwardCompletion(frame)
+                if frame.header().operation == Operation::ReportClusterTransition
+                    && matches!(
+                        ReportClusterTransitionRequest::decode_from(frame.body()),
+                        Ok(ReportClusterTransitionRequest::ActivationCrossed { .. })
+                    ) =>
+            {
                 origin.link.is_none_or(|link| {
                     self.bus.authenticated_metadata_link(origin.link_node) != Some(link)
                 })
@@ -395,7 +398,7 @@ where
     )]
     async fn handle_activation_readiness(
         &self,
-        header: &ForwardCompletionHeader,
+        header: &GenericHeader,
         mut frame: WireActivationReadiness,
         origin: FrameOrigin,
     ) {
@@ -508,20 +511,18 @@ fn readiness_frame(
     view: u32,
     replica: u8,
     readiness: WireActivationReadiness,
-) -> Message<ForwardCompletionHeader> {
-    let report = ReportClusterTransitionRequest::ActivationReadiness(readiness);
-    let bytes = report.to_bytes();
-    let size = size_of::<ForwardCompletionHeader>() + bytes.len();
-    let mut message = Message::<ForwardCompletionHeader>::new(size);
-    message.as_mut_slice()[size_of::<ForwardCompletionHeader>()..].copy_from_slice(&bytes);
-    message.transmute_header(|_, header: &mut ForwardCompletionHeader| {
-        header.command = Command::ForwardCompletion;
-        header.cluster = cluster;
-        header.view = view;
-        header.replica = replica;
-        header.operation = Operation::ReportClusterTransition;
-        header.size = u32::try_from(size).expect("fixed size activation readiness frame");
-        header.checksum_body = u128::from(calculate_checksum(&bytes));
+) -> Message<ActivationReadinessHeader> {
+    let bytes = readiness.to_bytes();
+    let mut message =
+        Message::<ActivationReadinessHeader>::new(ActivationReadinessHeader::FRAME_SIZE as usize);
+    message.as_mut_slice()[size_of::<ActivationReadinessHeader>()..].copy_from_slice(&bytes);
+    message.transmute_header(|_, header: &mut ActivationReadinessHeader| {
+        header.0.command = Command::ActivationReadiness;
+        header.0.cluster = cluster;
+        header.0.view = view;
+        header.0.replica = replica;
+        header.0.size = ActivationReadinessHeader::FRAME_SIZE;
+        header.0.checksum_body = u128::from(calculate_checksum(&bytes));
         header.seal();
     })
 }

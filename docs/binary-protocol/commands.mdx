@@ -562,7 +562,7 @@ activation_blocker (42 bytes):
 
 Blocker reason 1 means the coordinator is waiting for authenticated readiness from the named disk. Reason 2 means the group is waiting for that disk to report a durable crossing. A zero `has_blocker` ends the block. The group counts cover the frozen inventory. A group counts as crossed once every participant has reported its durable checkpoint. The entry and byte fields describe activation history capacity, with upper bounds for used and reserved bytes.
 
-For activation group records, `namespace` and `created_revision` identify the frozen group and its incarnation. `commit` is the recorded barrier op, or 0 until recorded. `stale` is 1 while the group awaits a durable crossing and 0 once all participants have crossed. The server sets `view` to 0, `age_us` to `u64::MAX` and movement to None.
+For activation group records, `namespace` and `created_revision` identify the frozen group and its incarnation. Each record appends `[barrier_op:8][crossed:1]` after movement. The barrier op is zero until recorded. The crossing flag becomes 1 when every participant has reported its durable checkpoint. The ordinary progress fields describe the latest partition report for that incarnation. Without a report, `commit` and `view` are zero, `stale` is 1 and `age_us` is `u64::MAX`.
 
 | Field | Codes |
 | --- | --- |
@@ -595,6 +595,8 @@ reply:               [operation_id: u64][revision: u64][node_id: u8][existing: u
 Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77.
 
 For `ActivateRelease`, supply the active source level and its next supported level, currently 1 and 2. Unauthenticated replica links return `ClusterActivationRequiresAuth` (15053). A new request for a supported transition whose source differs from the active level returns `ClusterActivationLevelMismatch` (15054). Retrying the original request with its original expected revision returns the original operation.
+
+Cancellation after dispatch authorization returns `ClusterActivationCancellationClosed` (15055). Activating with tiered or placed data and no store root claim returns `ClusterStoreAuthorityUnknown` (15056).
 
 A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. The internal bind body carries the operation ID (u64) and disk identity (u128). When the seed authenticated a replica TLS client certificate, the bind appends its 32-byte SHA-256 digest.
 

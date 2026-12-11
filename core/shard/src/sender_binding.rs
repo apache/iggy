@@ -351,6 +351,7 @@ where
                 frame.header().replica,
                 Some(frame.header().kind == SegmentDeleteKind::Query),
             ),
+            MessageBag::ActivationReadiness(frame) => (frame.header().0.replica, Some(true)),
             MessageBag::ForwardRegister(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardLogout(frame) => (frame.header().replica, Some(true)),
             MessageBag::ForwardRegisterResult(frame) => (frame.header().replica, Some(false)),

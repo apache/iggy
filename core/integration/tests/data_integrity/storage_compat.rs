@@ -1123,7 +1123,43 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
 #[parallel]
 #[ignore = "requires a checkpointed compatibility seed with a referenced stream segment"]
 fn given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation() {
-    let source = baseline_data_directory();
+    assert_preflight_handles_damage(&baseline_data_directory());
+}
+
+#[tokio::test]
+#[parallel]
+async fn given_a_stopped_current_replica_when_preflighting_should_detect_damage_and_preserve_its_files()
+ {
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(1)
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(HashMap::from([(
+                    "IGGY_METADATA_JOURNAL_SLOTS".to_owned(),
+                    JOURNAL_SLOTS.to_owned(),
+                )]))
+                .build(),
+        )
+        .build()
+        .unwrap();
+    harness.start().await.unwrap();
+    let client = harness.tcp_root_client().await.unwrap();
+    let directory = harness.server().data_path();
+    for index in 0..SEED_STREAMS {
+        client
+            .create_stream(
+                &format!("preflight-{index}"),
+                &StreamCreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(client);
+    harness.stop().await.unwrap();
+    assert_preflight_handles_damage(&directory);
+}
+
+fn assert_preflight_handles_damage(source: &Path) {
     let fixture = tempfile::tempdir().unwrap();
     let config = fixture.path().join("preflight.toml");
     fs::write(&config, include_str!("../../../server/config.toml")).unwrap();
@@ -1146,7 +1182,7 @@ fn given_a_stopped_storage_fixture_when_preflighting_should_report_damage_withou
         ("torn-wal", Some("leftover bytes shorter than a header")),
     ] {
         let directory = fixture.path().join(case);
-        copy_directory(&source, &directory);
+        copy_directory(source, &directory);
         let local = directory.join("metadata");
         if matches!(case, "old-marker" | "corrupt-snapshot") {
             fs::write(directory.join(STORAGE_FORMAT_FILE), recognized_old_marker).unwrap();
