@@ -56,8 +56,8 @@ use iggy_common::wire_conversions::{
 };
 use iggy_common::{
     HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, OptionsProvenance,
-    OptionsScope, ResourceOptions, TopicCreateOptions, TopicType, WrapSet, public_options,
-    store_fixed_durability, stream_wrap_set, validate_read_cache,
+    OptionsScope, ResourceOptions, TopicCreateOptions, TopicType, WrapSet, fix_options_by_mode,
+    public_options, stream_wrap_set, validate_read_cache,
 };
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
@@ -495,7 +495,7 @@ pub fn create_topic(
     };
 
     let shadow = fixed.and_then(FixedTopic::shadow);
-    let resolved = store_fixed_durability(&mut options, shadow.map(|shadow| shadow.geo_mode));
+    let resolved = fix_options_by_mode(&mut options, shadow.map(|shadow| shadow.geo_mode));
     let topic = Topic {
         id: topic_id,
         name: name_arc.clone(),
@@ -1124,11 +1124,8 @@ pub fn add_partitions(
             }
             resolved.push(resolved_id_usize);
         }
-        // The object store and the peers address every partition of a geo
-        // or shadow topic under the topic's one incarnation, and such a
-        // topic never deletes a partition, so no id comes back at it.
         let incarnation = topic
-            .skips_object_deletes()
+            .shares_one_incarnation()
             .then(|| topic.partitions.first().map(|first| first.created_revision))
             .flatten();
         (resolved, members, incarnation)

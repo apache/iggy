@@ -186,6 +186,7 @@ fn recording(start_offset: u64, end_offset: u64) -> UserMetadata {
         max_timestamp: 0,
         size: 1,
         hash: [0; SEGMENT_HASH_LEN],
+        starts_after_gap: false,
     })
 }
 
@@ -229,13 +230,13 @@ fn grace() -> u64 {
 }
 
 /// A moment by which everything retired so far has waited its grace period.
-fn past_the_grace_period() -> IggyTimestamp {
+pub(super) fn past_the_grace_period() -> IggyTimestamp {
     after(IggyTimestamp::now(), grace())
 }
 
 /// One pass: start the next job, run it and hand its result back. Returns
 /// what the job did, `None` when the pass started none.
-async fn pass(
+pub(super) async fn pass(
     partition: &mut IggyPartition<IggyMessageBus>,
     deleter: &dyn ObjectDeleter,
     now: IggyTimestamp,

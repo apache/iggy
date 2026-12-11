@@ -35,6 +35,7 @@ fn given_runs_that_return_to_a_segment_when_listing_references_should_name_each_
         next_offset: None,
         segment_first_timestamp: 0,
         retained_bytes: 0,
+        after_gap: false,
     };
     let entries: BTreeMap<u64, StoredPrepare> = [
         Some((1, 0)),

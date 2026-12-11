@@ -38,7 +38,7 @@ use iggy::prelude::{
 use iggy_common::ConnectionStringUtils;
 use tokio::sync::Mutex;
 
-use crate::cluster::{ClusterMetadata, ConnectionInfo};
+use crate::cluster::{ClusterIdentity, ClusterMetadata, ConnectionInfo};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
@@ -221,6 +221,20 @@ impl IggyClient {
         })
     }
 
+    /// Reads the name, the geo origin and the cluster uid of the cluster that the client talks
+    /// to. Compare them with what you expect before you trust the cluster behind an address.
+    pub fn get_cluster_identity(&self) -> PhpResult<ClusterIdentity> {
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_cluster_identity()
+                .await
+                .map(ClusterIdentity::from)
+                .map_err(to_php_exception)
+        })
+    }
+
     /// Replays an exact retained operation. A committed rejection raises its original error
     /// and releases its lane; uncertainty keeps it retained. HTTP is unsupported.
     /// A fetch progress block raises code 14010 without replay. Only explicit
@@ -397,10 +411,12 @@ impl IggyClient {
     /// `topic_type` is `normal` or `geo`, and null creates a normal topic. A geo topic's messages
     /// also become readable in the other datacenters through the object store. A geo topic needs
     /// an object store on every node of the cluster: while one is not ready, the server refuses
-    /// `geo` with `Feature is unavailable`. A geo topic refuses tiered storage and an encrypted
-    /// stream, keeps its name and every option but the durations and the read cache settings
-    /// below, and can add partitions but never delete one. `geo_mode` says how a geo topic writes
-    /// its messages, `geo` or `geo_tiered`, and null resolves to `geo` there. The server refuses
+    /// `geo` with `Feature is unavailable`. A geo topic refuses an encrypted stream, and tiered
+    /// storage outside the `geo_link` mode, keeps its name and every option but the durations
+    /// and the read cache settings below, and can add partitions but never delete one.
+    /// `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
+    /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
+    /// fixes `tiered_storage` to true and both durabilities to `persisted`. The server refuses
     /// `geo_tiered` with `Feature is unavailable` for now, and any mode on a normal topic.
     ///
     /// The six durations after `geo_mode` override, for a geo topic, the server settings of the
@@ -1552,7 +1568,7 @@ fn topic_create_options(
         .as_deref()
         .map(GeoMode::from_str)
         .transpose()
-        .map_err(|_| to_php_exception("'geo_mode' must be 'geo' or 'geo_tiered'"))?;
+        .map_err(|_| to_php_exception("'geo_mode' must be 'geo', 'geo_tiered' or 'geo_link'"))?;
     let geo_durations = geo_durations(
         fresh_upload_interval_micros,
         consumer_offset_upload_interval_micros,

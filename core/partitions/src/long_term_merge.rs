@@ -432,6 +432,7 @@ impl SegmentMerge {
                 hash: merged.hash,
                 crc32c: merged.crc32c,
                 source: HashSource::Disk,
+                starts_after_gap: false,
             },
             log_path: log_path.to_owned(),
             index_path: index_path.to_owned(),

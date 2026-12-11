@@ -519,16 +519,21 @@ func TestCreateTopic_TopicTypeAndGeoModeFieldsRideTheBlockAsStrings(t *testing.T
 	}
 
 	topicType := iggcon.TopicTypeGeo
-	geoMode := iggcon.GeoModeGeoTiered
-	options := geoOptions(iggcon.TopicOptions{TopicType: &topicType, GeoMode: &geoMode})
-	if value := options[string(iggcon.TopicOptionTopicType)]; value.Kind != iggcon.String || string(value.Value) != "geo" {
-		t.Errorf("topic_type = %+v, want String %q", value, "geo")
-	}
-	if value := options[string(iggcon.TopicOptionGeoMode)]; value.Kind != iggcon.String || string(value.Value) != "geo_tiered" {
-		t.Errorf("geo_mode = %+v, want String %q", value, "geo_tiered")
+	for geoMode, want := range map[iggcon.GeoMode]string{
+		iggcon.GeoModeGeo:       "geo",
+		iggcon.GeoModeGeoTiered: "geo_tiered",
+		iggcon.GeoModeGeoLink:   "geo_link",
+	} {
+		options := geoOptions(iggcon.TopicOptions{TopicType: &topicType, GeoMode: &geoMode})
+		if value := options[string(iggcon.TopicOptionTopicType)]; value.Kind != iggcon.String || string(value.Value) != "geo" {
+			t.Errorf("topic_type = %+v, want String %q", value, "geo")
+		}
+		if value := options[string(iggcon.TopicOptionGeoMode)]; value.Kind != iggcon.String || string(value.Value) != want {
+			t.Errorf("geo_mode = %+v, want String %q", value, want)
+		}
 	}
 
-	options = geoOptions(iggcon.TopicOptions{})
+	options := geoOptions(iggcon.TopicOptions{})
 	for _, key := range []iggcon.TopicOptionKey{iggcon.TopicOptionTopicType, iggcon.TopicOptionGeoMode} {
 		if value, sent := options[string(key)]; sent {
 			t.Errorf("a nil field must leave %s to the server, got %+v", key, value)

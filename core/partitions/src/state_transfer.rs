@@ -57,6 +57,7 @@ use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
 use iggy_binary_protocol::batch::BatchProducer;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
 use iggy_binary_protocol::requests::partitions::{
@@ -523,6 +524,10 @@ pub struct StagedSegmentMeta {
     /// The staged log is a hard link to a sealed segment that this replica
     /// held, so the transfer neither pulled nor rewrote its payload.
     pub linked: bool,
+    /// Where the gap before the segment starts, when its first batch is
+    /// marked to continue the log above one: the segment may start above
+    /// the end of the one before it only when that end is just below this.
+    pub gap_start: Option<u64>,
 }
 
 /// Memoized checksum state for one segment file.
@@ -603,6 +608,7 @@ impl StagedSegmentMeta {
             index_staging,
             checksum: entry.checksum,
             linked: false,
+            gap_start: stats.gap_start,
         }
     }
 }
@@ -1386,6 +1392,10 @@ pub(crate) struct SegmentWalkStats {
     pub start_timestamp: u64,
     pub end_timestamp: u64,
     pub max_timestamp: u64,
+    /// Where the gap before the segment starts, when the first batch is a
+    /// linked one marked to continue the log above a gap. The batch
+    /// checksum that the walk verified covers it.
+    pub gap_start: Option<u64>,
 }
 
 /// Failure validating a transferred segment payload.
@@ -1578,18 +1588,20 @@ impl SegmentWalk {
                 self.index_bytes
                     .extend_from_slice(&(self.position as u64).to_le_bytes());
             }
-            self.stats = Some(self.stats.map_or(
-                SegmentWalkStats {
+            self.stats = Some(self.stats.map_or_else(
+                || SegmentWalkStats {
                     end_offset: batch_end,
                     start_timestamp: timestamp,
                     end_timestamp: timestamp,
                     max_timestamp: timestamp,
+                    gap_start: header.linked.and_then(LinkedStart::gap_start),
                 },
                 |previous| SegmentWalkStats {
                     end_offset: batch_end,
                     start_timestamp: previous.start_timestamp,
                     end_timestamp: timestamp,
                     max_timestamp: previous.max_timestamp.max(timestamp),
+                    gap_start: previous.gap_start,
                 },
             ));
             self.next_offset =

@@ -45,6 +45,8 @@ pub const UPDATE_RESOURCE_CODE: u32 = 16;
 pub const GET_METADATA_CHANGES_CODE: u32 = 17;
 /// Stops following a geo peer. Replicated.
 pub const RETIRE_GEO_ORIGIN_CODE: u32 = 18;
+/// The name, geo origin and change log id of this cluster. Empty body.
+pub const GET_CLUSTER_IDENTITY_CODE: u32 = 19;
 /// The client of this connection. Empty body.
 pub const GET_ME_CODE: u32 = 20;
 /// One client, by client id.
@@ -120,6 +122,9 @@ pub const STORE_CONSUMER_OFFSET_CODE: u32 = 121;
 pub const DELETE_CONSUMER_OFFSET_CODE: u32 = 122;
 // 123 was GET_CONSUMER_OFFSET_ROUTING. Never reuse it: released clients still send it.
 // 124 was DELETE_CONSUMER_OFFSET_2. Never reuse it.
+/// The consumer positions that a node holds of one log of a `geo_link`
+/// topic, which a peer cluster reads over its link.
+pub const GET_GEO_POSITIONS_CODE: u32 = 125;
 
 // -- Streams --
 /// One stream with its topics.
@@ -206,6 +211,7 @@ mod tests {
         UPDATE_RESOURCE_CODE,
         GET_METADATA_CHANGES_CODE,
         RETIRE_GEO_ORIGIN_CODE,
+        GET_CLUSTER_IDENTITY_CODE,
         GET_ME_CODE,
         GET_CLIENT_CODE,
         GET_CLIENTS_CODE,
@@ -233,6 +239,7 @@ mod tests {
         GET_CONSUMER_OFFSET_CODE,
         STORE_CONSUMER_OFFSET_CODE,
         DELETE_CONSUMER_OFFSET_CODE,
+        GET_GEO_POSITIONS_CODE,
         GET_STREAM_CODE,
         GET_STREAMS_CODE,
         CREATE_STREAM_CODE,

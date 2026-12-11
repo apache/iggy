@@ -45,6 +45,34 @@ mod stats_vsr;
 // A geo topic on the `fs` object store: its sends reach the store before they
 // commit, it takes new partitions and keeps its options.
 mod geo_topic_fs;
+// A geo topic in the `geo_link` mode on the `fs` object store, in the cluster
+// that writes it: a replicated topic that tiers into the cluster's own bucket.
+mod geo_link_fs;
+// Two clusters that learn of each other's geo_link topics over the link
+// between them: adoption, deletion, a topic created again, a link to the
+// wrong cluster, a restart and a cut link.
+mod geo_link_discovery;
+// The consumer positions of geo_link topics over the link: from the origin to
+// the shadow and back, a move back and a delete, a cut link and a restart.
+mod geo_link_positions;
+// Two clusters on fs: a geo_link topic of one becomes a linked shadow topic
+// in the other, with a log of its own that refuses client sends.
+mod geo_link_shadow_fs;
+// Two clusters on fs that pull each other's geo_link topics: every message
+// byte for byte at the origin's offsets, batches wider than one read, the
+// link's position on the origin, both directions and a grown topic.
+mod geo_link_flow_fs;
+// The pull of a geo_link topic through faults: a restart of the peer, a moved
+// shadow primary, an origin that stops and returns, a topic created again
+// and an origin that lost the tail that the shadow holds.
+mod geo_link_flow_faults_fs;
+// The pull and the origin's retention: the link's group holds what the peer
+// did not pull, and a peer that adopts a trimmed topic starts at its first
+// offset.
+mod geo_link_flow_retention_fs;
+// Consumer positions of a geo_link topic whose messages the peer pulled: a
+// group or a plain consumer resumes in the peer after a failover.
+mod geo_link_flow_positions;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
@@ -139,6 +167,8 @@ mod general;
 // Boot gives every shard its share of the node repair ring budget, and the
 // shard tick reports it.
 mod partitions_limit_vsr;
+// The link of a cluster to a peer cluster reads what a client of the peer polls.
+mod peer_link;
 mod repair_ring_budget;
 // The expired-token cleaner deletes under the reserved client id, and later
 // writes must still commit behind that delete.

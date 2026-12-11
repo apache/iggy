@@ -64,7 +64,8 @@ use partitions::{
     StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
     create_partition_file_hierarchy, ensure_initial_segment, holds_neither_chain_nor_log,
     hydrate_partition_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments, rebuild_front, recover_consumer_offsets,
+    load_placed_segments, load_tiered_segments, read_gap_start, rebuild_front,
+    recover_consumer_offsets,
 };
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
@@ -1578,6 +1579,7 @@ async fn rebuild_lost_chain(
         return Err(missing(request));
     };
     let anchors = read_anchors(partition_dir, &lost.stems_without_log, front).await?;
+    let front_gap_start = read_front_gap_start(partition, partition_dir).await?;
     let rebuilt = match rebuild_front(
         view,
         &RebuildInput {
@@ -1586,6 +1588,7 @@ async fn rebuild_lost_chain(
             anchors: &anchors,
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
+            front_gap_start,
         },
     ) {
         Ok(rebuilt) => rebuilt,
@@ -1659,6 +1662,32 @@ async fn read_anchors(
         anchors.extend(anchor.map(|anchor| (start, anchor)));
     }
     Ok(anchors)
+}
+
+/// Where the gap before the first local segment of `partition` starts, as
+/// its first batch records it, when recovery found the segment marked.
+async fn read_front_gap_start(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    partition_dir: &str,
+) -> Result<Option<u64>, ServerError> {
+    let (Some(segment), Some(storage)) = (
+        partition.log.segments().first(),
+        partition.log.storages().first(),
+    ) else {
+        return Ok(None);
+    };
+    let (Some(messages_path), _) = storage.segment_and_index_paths() else {
+        return Ok(None);
+    };
+    if !segment.starts_after_gap {
+        return Ok(None);
+    }
+    read_gap_start(&messages_path, segment.start_offset)
+        .await
+        .map_err(|source| ServerError::PartitionChainRebuildIo {
+            dir: PathBuf::from(partition_dir),
+            source,
+        })
 }
 
 /// The refusal of a partition whose lost chain leaves `refusal` unaccounted

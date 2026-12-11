@@ -97,6 +97,8 @@ Replica wire revision 7 adds the replicated `RollSegment` operation. To move fro
 
 Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of nodes joining a running cluster and writes metadata snapshot format 22. To move from revision 4, 5, 6 or 7 to 8 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
+Replica wire revision 9 lets a geo topic add partitions: a shadow topic adds them through a new shadow operation, and the partitions added to a geo or shadow topic take the topic's created revision.
+
 Storage marker `IGGY-REVISION-CHECKSUMS-1` adds a checksum to the revision records of a partition. Nodes with different markers refuse each other, even on the same replica wire revision. To move to it from `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
 Replica wire revision 10 raises the metadata snapshot to format 23, whose streams section lists segment files, and introduces the storage marker `IGGY-METADATA-SEGMENTS-1`. It still reads formats 21 and 22. To move to it from revision 4, 5, 6, 7, 8 or 9 on `IGGY-TIERED-SEGMENT-CHAIN-2` or `IGGY-REVISION-CHECKSUMS-1`, stop every node, keep its data directory and restart all nodes on the new build.
@@ -108,6 +110,10 @@ Replica wire revision 12 binds replica frames to a configuration epoch and raise
 To move to revision 12 from revision 4, 5, 6, 7, 8, 9 or 10 on `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1`, stop every node, keep its data directory and restart all nodes on the new build.
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the backup in [Upgrade recovery](#upgrade-recovery) before the first start on revision 12, because that backup is the only rollback.
+
+Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. It writes the same snapshot format 24 as revision 12.
+
+To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1289,6 +1295,17 @@ primary removes no stale topic, except one whose grace ended. The gauge
 `geo_shadow_topics_stale`, labelled with the peer's `origin`, counts the stale
 shadow topics on the metadata primary.
 
+A peer with a link gives its `geo_link` topics through the link, and its
+`geo` topics through its store. The primary lists the peer over the link
+every 5 s, after the link proved to reach the peer, and plans those topics
+the same way. A topic is detached only after a read over the link confirmed
+it gone or created again, never after a failed listing, and removed after
+the local `[geo] tombstone_grace`. A peer without a link whose store holds
+`geo_link` topics still has them adopted, and the gauge
+`geo_shadow_topics_unlinked` counts them. `geo_link_state` and
+`geo_link_identity_mismatches_total` report the link. See
+`docs/GEO_TOPICS.md`.
+
 If the identity object of a peer names another cluster than the one that the
 shadow streams came from, the server logs it. It leaves those shadow streams
 as they are, unless the node reads the peer as the successor that recovery
@@ -1472,7 +1489,8 @@ A topic's `topic_type` is `normal` or `geo`. A topic without it is stored as `no
 
 Only a geo topic has a `geo_mode`: `geo` or `geo_tiered`. A geo topic without one is stored with `geo`. Clients cannot pick `geo_tiered` yet, and the server refuses it with `FeatureUnavailable` (5). The server refuses a normal topic that sets a mode with `InvalidOptionValue` (4042).
 
-A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023). A new partition takes sends once the topic's object in the store counts it, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
+A geo topic keeps its name and its options, all but its durations and its `read_cache_size` and `read_ahead`. The server stores `partition_resize_policy` as `grow_only` on it, so it can add partitions, and deleting its partitions returns `PartitionResizeDisabled` (2023).
+A new partition of a topic in the `geo` mode takes sends once the topic's object in the store counts it, one of a `geo_link` topic as soon as it commits, and the shadows of the topic in the other datacenters add it too. An update of its name or of any other option returns `OptionNotUpdatable` (4103).
 
 A geo topic can set six durations, each of which overrides the server setting of the same name for this topic: `fresh_upload_interval`, `consumer_offset_upload_interval`, `positions_publish_interval`, `tombstone_grace`, `positions_resume_timeout` and `long_term_rewrite_max_interval`.
 Unset, each node applies its own setting. An update can change them, and a reset of one returns `OptionNotResettable` (4104). A normal topic that sets one returns `InvalidOptionValue` (4042). See [durations of a geo topic](docs/GEO_TOPICS.md#durations-of-a-geo-topic).
@@ -1579,13 +1597,13 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 and 0.12.4 at login. Replica wire revision 12 is checked separately when servers connect.
+This checkout accepts client protocols 0.12.3 and 0.12.4 at login. Replica wire revision 13 is checked separately when servers connect.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
 Metadata snapshot formats 21 through 24 are readable, and this build writes 24. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9 or 10 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 12. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, and a revision 10 build fails when it decodes a format 24 snapshot. Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
+A revision 4, 5, 6, 7, 8, 9, 10 or 12 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, and a revision 10 build fails when it decodes a format 24 snapshot. Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
 
 Each node keeps its format 21, 22 or 23 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 24 snapshot. Until then a state transfer can ship the older snapshot.
 

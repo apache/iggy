@@ -2940,8 +2940,9 @@ fn fetch_partition_build_inputs(
                 &partition,
                 topic.stats.clone(),
             ),
-            runtime: check_critical_options(&topic.options)
-                .map(|()| iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options)),
+            // The resolved view, not the stored options alone: only the
+            // shadow record says that a shadow topic is a linked one.
+            runtime: check_critical_options(&topic.options).map(|()| topic.resolved.runtime),
             stream_key: StreamKeyIdentity {
                 stream_id: stream.id,
                 created_op: stream.created_op,

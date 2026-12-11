@@ -24,7 +24,7 @@ use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-use server_common::send_messages::{BatchHeader, decode_prepare_batch};
+use server_common::send_messages::{PrepareBatch, decode_prepare_batch};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -218,8 +218,13 @@ where
 
     /// Install this topic's runtime knobs, as resolved at topic admission.
     /// Unset fields keep the shard-wide configured values.
+    ///
+    /// The partition of a linked shadow topic takes its log from the link,
+    /// see [`Self::set_linked`], so every build of it calls this before the
+    /// partition opens its WAL and restores its offsets.
     pub fn set_runtime_options(&mut self, runtime_options: TopicRuntimeOptions) {
         self.runtime_options = runtime_options;
+        self.linked = runtime_options.geo_link_shadow;
         self.refresh_recovered_log_complete();
     }
 
@@ -239,18 +244,22 @@ where
         self.runtime_options.places_batches && self.peer_log.is_none()
     }
 
-    /// The batch header of a message prepare this replica did not stamp,
-    /// checked in full. The prepare must carry what this partition's segments
-    /// hold: the whole batch, or a placed one.
+    /// The batch of a message prepare this replica did not stamp, checked in
+    /// full. The prepare must carry what this partition's segments hold: the
+    /// whole batch, or a placed one. It must come from where this partition's
+    /// log does: a link, or the clients of this cluster.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
-    ) -> Result<BatchHeader, IggyError> {
+    ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
-        if batch.placement.is_some() != self.places_batches() || self.peer_log.is_some() {
+        if batch.placement.is_some() != self.places_batches()
+            || self.peer_log.is_some()
+            || batch.linked.is_some() != self.linked
+        {
             return Err(IggyError::CannotAppendMessage);
         }
-        Ok(batch.header)
+        Ok(batch)
     }
 
     /// A replica whose materialization is missing lost the prepares it

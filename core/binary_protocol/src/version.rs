@@ -190,8 +190,20 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 /// reports progress. Partition status entries occupy 68 bytes with the epoch at bytes 16 to 24.
 /// HTTP relay requests and redirections also identify the configuration epoch.
 /// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
-/// Revision 11 is reserved for another wire change, so this one follows 10.
-pub const REPLICA_WIRE_REVISION: u32 = 12;
+/// Revision 11 was reserved for the `geo_link` change, which landed after 12 as
+/// revision 13, so no build uses 11. Revision 13 adds the `geo_link`
+/// mode of a geo topic: the adoption of a shadow topic carries mode code 2,
+/// the metadata snapshot and the options of a topic name `geo_link`, and a
+/// `geo_link` topic and its shadow store `tiered_storage` and persisted
+/// durability as derived options. A `SendMessages` prepare of a linked shadow
+/// partition carries node-internal batch flags: its batch keeps the offsets
+/// and timestamps of the cluster it was pulled from, a batch after a gap
+/// holds the offset where the gap starts at bytes 72..80, and the batch
+/// checksum covers both. The partitions added to a
+/// `geo_link` topic or its shadow take the topic's created revision. An
+/// earlier build cannot decode the mode, refuses the flag, stamps such a batch
+/// with offsets of its own, and gives those partitions another revision.
+pub const REPLICA_WIRE_REVISION: u32 = 13;
 
 /// Oldest protocol version this build accepts at login.
 ///

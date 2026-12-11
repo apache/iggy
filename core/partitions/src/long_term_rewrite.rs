@@ -313,6 +313,7 @@ impl SegmentRewrite {
             hash: hashes.blake3,
             crc32c: hashes.crc32c,
             source: HashSource::CommitPath,
+            starts_after_gap: false,
         };
         let log = Bytes::from(log);
         let index = Bytes::from(built.index);

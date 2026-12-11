@@ -20,8 +20,9 @@ use strum::{AsRefStr, Display, EnumString};
 
 use super::Durability;
 
-/// How a geo topic writes its messages. Only a geo topic has a mode, and the
-/// only change between modes is `geo` to `geo_tiered` or back.
+/// How a geo topic writes its messages and how they reach the other
+/// datacenters. Only a geo topic has a mode, and it keeps the mode it was
+/// created with.
 #[derive(
     Debug,
     Clone,
@@ -46,6 +47,11 @@ pub enum GeoMode {
     /// Replicate first, upload later: the tiered storage write path. Not
     /// selectable by clients yet.
     GeoTiered,
+    /// Replicate first, as a local log that tiers its sealed segments into
+    /// this cluster's own store. Each peer cluster pulls the committed
+    /// messages over the client protocol and appends them to its shadow
+    /// topic, so no upload is on the way to another datacenter.
+    GeoLink,
 }
 
 impl GeoMode {
@@ -61,13 +67,70 @@ impl GeoMode {
     /// A replica that acknowledges an offset store before it is on disk can
     /// restart without it, so after a crash of every node the partition
     /// trusts no replica's log and elects only once every replica is back.
+    ///
+    /// A `geo_link` send waits for no upload, and a peer reads a message as
+    /// soon as it commits. With `replicated`, a crash of every node can take
+    /// back a committed message that a peer already copied, and the peer's
+    /// shadow would then hold what its origin lost. `persisted` commits a
+    /// message only once it is on disk on a quorum, so what the link hands
+    /// over survives that crash. The shadow topic runs the same durability
+    /// for the copy it appends.
     #[must_use]
     pub const fn fixed_durability(self) -> Option<Durability> {
         match self {
-            Self::Geo => Some(Durability::Persisted),
+            Self::Geo | Self::GeoLink => Some(Durability::Persisted),
             Self::GeoTiered => None,
         }
     }
+
+    /// Whether a topic in this mode travels over the link between clusters:
+    /// its partitions keep a replicated local log that peers pull from.
+    #[must_use]
+    pub const fn is_link(self) -> bool {
+        matches!(self, Self::GeoLink)
+    }
+
+    /// Whether the partitions of a topic in this mode place their batches:
+    /// a send goes to the object store first, and consensus replicates where
+    /// it sits there.
+    #[must_use]
+    pub const fn places_batches(self) -> bool {
+        matches!(self, Self::Geo)
+    }
+
+    /// Whether a topic in this mode always tiers its sealed segments into
+    /// its cluster's own store, whatever `tiered_storage` its create names.
+    #[must_use]
+    pub const fn fixes_tiered_storage(self) -> bool {
+        matches!(self, Self::GeoLink)
+    }
+}
+
+/// The prefix of the names of the consumer groups that a link between two
+/// clusters keeps on the `geo_link` topics of the cluster it pulls from, see
+/// [`link_group_name`]. Every group under the prefix holds that cluster's
+/// retention for the link, and is no consumer's position, so it never travels
+/// to another datacenter.
+pub const LINK_GROUP_PREFIX: &str = "__link_";
+
+/// The consumer group of a `geo_link` topic under which the peer `origin`
+/// keeps the position of what it pulled, as an external group offset of each
+/// partition. The topic keeps every message above the lowest such position.
+/// Deleting the group releases what it holds.
+///
+/// A client that joins the group, or polls and commits through it, stores
+/// consumer group offsets, which are kept apart from the external group
+/// offsets and hold nothing.
+#[must_use]
+pub fn link_group_name(origin: &str) -> String {
+    format!("{LINK_GROUP_PREFIX}{origin}")
+}
+
+/// Whether `name` is the name of a group that a link keeps, see
+/// [`LINK_GROUP_PREFIX`].
+#[must_use]
+pub fn is_link_group_name(name: &str) -> bool {
+    name.starts_with(LINK_GROUP_PREFIX)
 }
 
 #[cfg(test)]
@@ -76,7 +139,11 @@ mod tests {
 
     #[test]
     fn given_each_mode_when_round_tripped_through_text_should_keep_its_name() {
-        for (mode, text) in [(GeoMode::Geo, "geo"), (GeoMode::GeoTiered, "geo_tiered")] {
+        for (mode, text) in [
+            (GeoMode::Geo, "geo"),
+            (GeoMode::GeoTiered, "geo_tiered"),
+            (GeoMode::GeoLink, "geo_link"),
+        ] {
             assert_eq!(mode.as_ref(), text);
             assert_eq!(text.parse::<GeoMode>(), Ok(mode));
             assert_eq!(text.to_uppercase().parse::<GeoMode>(), Ok(mode));
@@ -84,15 +151,52 @@ mod tests {
     }
 
     #[test]
-    fn given_each_mode_when_asked_for_its_durability_should_fix_it_only_for_geo() {
+    fn given_each_mode_when_asked_for_its_durability_should_fix_persisted_for_geo_and_geo_link() {
         assert_eq!(GeoMode::Geo.fixed_durability(), Some(Durability::Persisted));
         assert_eq!(GeoMode::GeoTiered.fixed_durability(), None);
+        assert_eq!(
+            GeoMode::GeoLink.fixed_durability(),
+            Some(Durability::Persisted)
+        );
+    }
+
+    #[test]
+    fn given_each_mode_when_asked_how_it_writes_should_place_batches_only_for_geo_and_tier_only_for_geo_link()
+     {
+        for (mode, places_batches, fixes_tiered_storage, is_link) in [
+            (GeoMode::Geo, true, false, false),
+            (GeoMode::GeoTiered, false, false, false),
+            (GeoMode::GeoLink, false, true, true),
+        ] {
+            assert_eq!(mode.places_batches(), places_batches, "{mode}");
+            assert_eq!(mode.fixes_tiered_storage(), fixes_tiered_storage, "{mode}");
+            assert_eq!(mode.is_link(), is_link, "{mode}");
+        }
+    }
+
+    #[test]
+    fn given_group_names_when_asked_whether_a_link_keeps_them_should_match_only_the_prefix() {
+        assert!(is_link_group_name("__link_dc-b"));
+        assert!(is_link_group_name(LINK_GROUP_PREFIX));
+        for name in ["billing", "_link_dc-b", "__linkdc-b", "x__link_dc-b", ""] {
+            assert!(!is_link_group_name(name), "{name}");
+        }
     }
 
     #[test]
     fn given_a_normal_topic_mode_when_parsed_should_fail() {
         for text in ["local", "tiered", "normal", ""] {
             assert!(text.parse::<GeoMode>().is_err(), "{text} must not parse");
+        }
+    }
+
+    #[test]
+    fn given_an_origin_when_naming_its_link_group_should_be_recognised_as_one() {
+        let name = link_group_name("eu-west");
+        assert_eq!(name, "__link_eu-west");
+        assert!(is_link_group_name(&name));
+        for other in ["link_eu-west", "orders", "__shadow_eu-west"] {
+            assert!(!is_link_group_name(other), "{other}");
         }
     }
 }

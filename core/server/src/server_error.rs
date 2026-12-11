@@ -604,6 +604,11 @@ pub enum ServerError {
     GeoPeer { origin: String, reason: String },
     #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
     GeoPeerCopy { origin: String, reason: String },
+    #[error("the resolver of the geo peers' links cannot start")]
+    GeoLinkResolver {
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// A storage format marker as a refusal prints it, `None` for no marker

@@ -593,6 +593,8 @@ struct TopicOptionsTests {
         #expect(geo[modeKey] == .explicit("geo_tiered"))
         #expect(try TopicCreateOptions(topicType: .normal).toResourceOptions()[typeKey] == .explicit("normal"))
         #expect(try TopicCreateOptions(topicType: .geo, geoMode: .geo).toResourceOptions()[modeKey] == .explicit("geo"))
+        #expect(try TopicCreateOptions(topicType: .geo, geoMode: .geoLink).toResourceOptions()[modeKey] == .explicit("geo_link"))
+        #expect(GeoMode.allCases.map(\.rawValue) == ["geo", "geo_tiered", "geo_link"])
         for key in [TopicOptionKey.topicType, .geoMode] {
             #expect(throws: IggyError(.optionNotUpdatable)) { try TopicUpdateOptions(reset: [key]).toPatch() }
         }

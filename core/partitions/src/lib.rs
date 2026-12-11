@@ -36,6 +36,11 @@ mod iggy_partitions;
 pub mod install_backup;
 mod io;
 mod journal;
+mod linked_append;
+pub use linked_append::{
+    LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
+    linked_request_in,
+};
 mod log;
 mod messages_writer;
 mod offset_recovery;
@@ -229,7 +234,7 @@ pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
     holds_neither_chain_nor_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments,
+    load_placed_segments, load_tiered_segments, read_gap_start,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};

@@ -242,7 +242,7 @@ where
             return Err(IggyError::CannotWriteToFile);
         }
         match pending.phase {
-            MaterializationPhase::Save(_) | MaterializationPhase::Rotate(_) => {
+            MaterializationPhase::Save(_) | MaterializationPhase::Rotate { .. } => {
                 return Ok(MaterializationStep::Ready);
             }
             MaterializationPhase::Saving(_) | MaterializationPhase::Rotating => {
@@ -277,7 +277,26 @@ where
                 // empty segment, so materialization keeps the same layout.
                 return Ok(MaterializationStep::Progress);
             }
-            pending.phase = MaterializationPhase::Rotate(next_offset);
+            pending.phase = MaterializationPhase::Rotate {
+                start_offset: next_offset,
+                after_gap: false,
+            };
+            return Ok(MaterializationStep::Ready);
+        }
+        if let Some(start_offset) =
+            self.next_batch_starts_after_gap(pending.next_entry, pending.prefix_len)?
+        {
+            if self.holds_log_in_memory() {
+                self.start_segment_after_gap(start_offset);
+                return Ok(MaterializationStep::Progress);
+            }
+            self.materialization
+                .as_mut()
+                .expect("materialization exists")
+                .phase = MaterializationPhase::Rotate {
+                start_offset,
+                after_gap: true,
+            };
             return Ok(MaterializationStep::Ready);
         }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
@@ -290,7 +309,10 @@ where
             self.materialization
                 .as_mut()
                 .expect("materialization exists")
-                .phase = MaterializationPhase::Rotate(next_offset);
+                .phase = MaterializationPhase::Rotate {
+                start_offset: next_offset,
+                after_gap: false,
+            };
             return Ok(MaterializationStep::Ready);
         }
         if pending.next_entry == pending.prefix_len {
@@ -411,6 +433,38 @@ where
         .max(self.recovered_durable_offset)
     }
 
+    /// The base offset of the next batch the prefix still has to materialize,
+    /// when that batch continues the log above the last offset the active
+    /// segment holds. It opens a segment at its base offset: a segment holds
+    /// a run of offsets with no gap, on every replica alike, because the
+    /// batch itself says so.
+    fn next_batch_starts_after_gap(
+        &self,
+        first_entry: usize,
+        prefix_len: usize,
+    ) -> Result<Option<u64>, IggyError> {
+        let persisted_end = self.materialization_persisted_end();
+        self.log.journal().inner.with_entries(|entries| {
+            let entries = (first_entry <= prefix_len && prefix_len <= entries.len())
+                .then(|| entries.range(first_entry..prefix_len))
+                .ok_or(IggyError::CannotWriteToFile)?;
+            for entry in entries {
+                if peek_operation(entry) == Operation::RollSegment {
+                    break;
+                }
+                if let Some(meta) = materialization_batch_meta(entry, persisted_end)? {
+                    // A log that holds nothing yet continues above zero.
+                    let after_gap = persisted_end
+                        .map_or(meta.starts_after_gap && meta.base_offset > 0, |end| {
+                            meta.continues_after(end)
+                        });
+                    return Ok(after_gap.then_some(meta.base_offset));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Whether the next batch the prefix still has to materialize is stamped
     /// `segment_max_age` or more past the non-empty active segment's first
     /// batch, so it starts the next segment, as the WAL decides at prepare.
@@ -491,8 +545,8 @@ where
                     chunk.end_entry += 1;
                     continue;
                 };
-                // The batch that ages the segment out starts the next one, which
-                // the drive rotates into before planning it.
+                // The batch that ages the segment out starts the next one, and so
+                // does one above a gap. The drive opens it before planning them.
                 let segment_first_timestamp = if position > 0 {
                     Some(segment.start_timestamp)
                 } else {
@@ -500,6 +554,7 @@ where
                 };
                 if segment_first_timestamp
                     .is_some_and(|first| rolls_by_age(max_age, first, meta.base_timestamp))
+                    || (chunk.buffers > 0 && meta.continues_after(chunk.info.current_offset))
                 {
                     break;
                 }
@@ -615,8 +670,11 @@ where
                     Ok(None)
                 }
             }
-            MaterializationPhase::Rotate(start_offset) => {
-                let (target, job) = self.prepare_rotation(config, start_offset);
+            MaterializationPhase::Rotate {
+                start_offset,
+                after_gap,
+            } => {
+                let (target, job) = self.prepare_rotation(config, start_offset, after_gap);
                 self.materialization
                     .as_mut()
                     .expect("materialization exists")
@@ -685,17 +743,17 @@ where
                 MaterializationPhase::Rotating,
                 crate::io::PartitionIoResult::Rotate { target, outcome },
             ) => {
-                let start_offset = target
-                    .segment_end
-                    .checked_add(1)
-                    .ok_or(IggyError::CannotWriteToFile)?;
+                let (start_offset, after_gap) = (target.planted_start, target.planted_after_gap);
                 match outcome {
                     Ok(installed) => self.accept_rotation(&target, installed)?,
                     Err(error) => {
                         self.materialization
                             .as_mut()
                             .expect("materialization exists")
-                            .phase = MaterializationPhase::Rotate(start_offset);
+                            .phase = MaterializationPhase::Rotate {
+                            start_offset,
+                            after_gap,
+                        };
                         return Err(error);
                     }
                 }

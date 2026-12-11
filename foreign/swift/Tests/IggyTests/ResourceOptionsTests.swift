@@ -519,6 +519,23 @@ struct ResourceOptionsTests {
         let defaultMode = try Responses.topicDetails(topicResponse(explicit: geoType, derived: [])[...])
         #expect(defaultMode.geoMode == .geo)
 
+        // The server stores what the linked mode fixes as derived options.
+        let link =
+            optionEntry("geo_mode", kind: HeaderKind.string.rawValue, value: Array("geo_link".utf8))
+            + optionEntry("topic_type", kind: HeaderKind.string.rawValue, value: Array("geo".utf8))
+        let fixed =
+            optionEntry("durability", kind: HeaderKind.string.rawValue, value: Array("persisted".utf8))
+            + optionEntry("tiered_storage", kind: HeaderKind.bool.rawValue, value: [1])
+        let linked = try Responses.topicDetails(topicResponse(explicit: link, derived: fixed)[...])
+        #expect(linked.topicType == .geo)
+        #expect(linked.geoMode == .geoLink)
+        #expect(linked.tieredStorage)
+        #expect(linked.options[TopicOptionKey.durability.rawValue] == .derived("persisted"))
+        var linkedReader = ByteReader(try topicResponse(explicit: link, derived: fixed))
+        let listedLink = try Responses.topic(from: &linkedReader)
+        #expect(listedLink.geoMode == .geoLink)
+        #expect(listedLink.tieredStorage)
+
         let normal = optionEntry("topic_type", kind: HeaderKind.string.rawValue, value: Array("normal".utf8))
         let normalTopic = try Responses.topicDetails(topicResponse(explicit: [], derived: normal)[...])
         #expect(normalTopic.topicType == .normal)

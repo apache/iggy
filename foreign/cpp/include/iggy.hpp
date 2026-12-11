@@ -1449,6 +1449,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
+    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -1457,6 +1458,8 @@ constexpr std::string_view to_string(const GeoMode geo_mode) {
             return "geo";
         case GeoMode::GeoTiered:
             return "geo_tiered";
+        case GeoMode::GeoLink:
+            return "geo_link";
     }
     throw std::invalid_argument("Unknown geo mode");
 }
@@ -3881,9 +3884,9 @@ class TopicCreateOptions final {
      * @return Reference to this options object.
      * @note A geo topic needs an object store on every node of the cluster:
      *       while one is not ready, the server refuses TopicType::Geo with
-     *       FeatureUnavailable. A geo topic refuses tiered storage and an
-     *       encrypted stream, keeps its name and options, and can add
-     *       partitions but never delete one.
+     *       FeatureUnavailable. A geo topic refuses an encrypted stream, and
+     *       tiered storage outside GeoMode::GeoLink, keeps its name and
+     *       options, and can add partitions but never delete one.
      */
     TopicCreateOptions &SetTopicType(::iggy::TopicType topic_type) noexcept {
         topic_type_ = topic_type;
@@ -3900,9 +3903,14 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later.
+     *        sealed segments later. GeoMode::GeoLink does the same, and the
+     *        other datacenters pull the messages over a link between the
+     *        clusters.
      * @return Reference to this options object.
-     * @note The server refuses any mode on a normal topic.
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
+     *       tiered storage to on and both durability policies to
+     *       Durability::Persisted. The server refuses GeoMode::GeoTiered with
+     *       FeatureUnavailable for now, and any mode on a normal topic.
      */
     TopicCreateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
         geo_mode_ = geo_mode;

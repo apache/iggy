@@ -30,6 +30,7 @@
 //! encoding.
 
 use crate::WireError;
+use crate::linked::{BATCH_LINKED, LINKED_FLAGS, LinkedStart};
 use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
@@ -50,13 +51,19 @@ pub const BATCH_MESSAGE_COUNT_OFFSET: usize = 48;
 /// then the [`BatchProducer`] fields.
 ///
 /// ```text
-/// [52] flags: bit 0 = producer present  [53..56] zero
+/// [52] flags: bit 0 = producer present, bit 1 = placed, bits 2 and 3 = linked
+/// [53..56] zero
 /// [56..64] producer_id  [64..66] epoch  [66..68] zero  [68..72] base_sequence
 /// ```
 pub const BATCH_PRODUCER_OFFSET: usize = 52;
 
 /// Byte offset where the reserved region of the batch header starts.
 pub const BATCH_RESERVED_OFFSET: usize = 72;
+
+/// Byte offset of the gap start of a linked batch that continues its log
+/// above a gap, the first eight bytes of the reserved region. Zero in every
+/// other batch. See [`crate::linked`].
+pub const BATCH_GAP_START_OFFSET: usize = BATCH_RESERVED_OFFSET;
 
 const PRODUCER_PRESENT: u8 = 1;
 const PRODUCER_ID_OFFSET: usize = 56;
@@ -182,6 +189,9 @@ pub struct BatchHeader {
     /// Set only for a batch of an idempotent producer. The partition writes
     /// a batch of one producer once, also when it is sent again.
     pub producer: Option<BatchProducer>,
+    /// Set only for a batch that a server copied from another cluster, see
+    /// [`crate::linked`]. The batch checksum covers it.
+    pub linked: Option<LinkedStart>,
 }
 
 impl BatchHeader {
@@ -203,13 +213,14 @@ impl BatchHeader {
             batch_checksum: 0,
             message_count,
             producer: None,
+            linked: None,
         }
     }
 
     /// # Errors
     /// [`WireError::UnexpectedEof`] on a short buffer;
-    /// [`WireError::Validation`] on a `batch_length` smaller than the header
-    /// or nonzero reserved bytes.
+    /// [`WireError::Validation`] on a `batch_length` smaller than the header,
+    /// nonzero reserved bytes, or a gap start at or above `base_offset`.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         if bytes.len() < BATCH_HEADER_SIZE {
             return Err(WireError::UnexpectedEof {
@@ -226,9 +237,15 @@ impl BatchHeader {
             )));
         }
 
+        let base_offset = read_u64(bytes, 8);
+        let linked = decode_linked(bytes, base_offset)?;
+        let reserved_from = match linked {
+            Some(LinkedStart::AfterGap { .. }) => BATCH_GAP_START_OFFSET + size_of::<u64>(),
+            _ => BATCH_RESERVED_OFFSET,
+        };
         // Every encoder zeroes the reserved region. Admitting nonzero bytes
         // would let unchecksummed data ride the header to disk and replicas.
-        if bytes[BATCH_RESERVED_OFFSET..BATCH_HEADER_SIZE]
+        if bytes[reserved_from..BATCH_HEADER_SIZE]
             .iter()
             .any(|&reserved_byte| reserved_byte != 0)
         {
@@ -239,13 +256,14 @@ impl BatchHeader {
 
         Ok(Self {
             partition_id: read_u64(bytes, 0),
-            base_offset: read_u64(bytes, 8),
+            base_offset,
             base_timestamp: read_u64(bytes, 16),
             origin_timestamp: read_u64(bytes, 24),
             batch_length,
             batch_checksum: read_u64(bytes, BATCH_CHECKSUM_OFFSET),
             message_count: read_u32(bytes, BATCH_MESSAGE_COUNT_OFFSET),
             producer: decode_producer(bytes)?,
+            linked,
         })
     }
 
@@ -272,6 +290,31 @@ impl BatchHeader {
             bytes[PRODUCER_SEQUENCE_OFFSET..PRODUCER_SEQUENCE_OFFSET + 4]
                 .copy_from_slice(&producer.base_sequence.to_le_bytes());
         }
+        match self.linked {
+            None => {}
+            Some(LinkedStart::Next) => bytes[BATCH_PRODUCER_OFFSET] |= BATCH_LINKED,
+            Some(LinkedStart::AfterGap { gap_start }) => {
+                bytes[BATCH_PRODUCER_OFFSET] |= LINKED_FLAGS;
+                bytes[BATCH_GAP_START_OFFSET..BATCH_GAP_START_OFFSET + 8]
+                    .copy_from_slice(&gap_start.to_le_bytes());
+            }
+        }
+    }
+
+    /// The header of the batch that a linked batch copies, as the other
+    /// cluster stored it: without the linked mark, and with the checksum of
+    /// `blob` that it stamped. Any other header comes back as it is.
+    #[must_use]
+    pub fn unlinked(&self, blob: &[u8]) -> Self {
+        if self.linked.is_none() {
+            return *self;
+        }
+        let mut unlinked = Self {
+            linked: None,
+            ..*self
+        };
+        unlinked.batch_checksum = unlinked.checksum_for_blob(blob);
+        unlinked
     }
 
     /// Total batch size in bytes (header + blob).
@@ -656,6 +699,34 @@ fn write_batch_header_fields(hasher: &mut XxHash3_64, header: &BatchHeader) {
         hasher.write(&producer.epoch.to_le_bytes());
         hasher.write(&producer.base_sequence.to_le_bytes());
     }
+    // The same for the linked mark: a batch another cluster wrote keeps its
+    // checksum until a server marks it.
+    match header.linked {
+        None => {}
+        Some(LinkedStart::Next) => hasher.write(&[BATCH_LINKED]),
+        Some(LinkedStart::AfterGap { gap_start }) => {
+            hasher.write(&[LINKED_FLAGS]);
+            hasher.write(&gap_start.to_le_bytes());
+        }
+    }
+}
+
+/// The linked mark of a header whose length `decode` already checked. A gap
+/// starts below the batch that continues the log above it.
+fn decode_linked(bytes: &[u8], base_offset: u64) -> Result<Option<LinkedStart>, WireError> {
+    let invalid = |reason| WireError::Validation(std::borrow::Cow::Borrowed(reason));
+    match bytes[BATCH_PRODUCER_OFFSET] & LINKED_FLAGS {
+        0 => Ok(None),
+        BATCH_LINKED => Ok(Some(LinkedStart::Next)),
+        LINKED_FLAGS => {
+            let gap_start = read_u64(bytes, BATCH_GAP_START_OFFSET);
+            if gap_start >= base_offset {
+                return Err(invalid("a linked batch after a gap starts above its gap"));
+            }
+            Ok(Some(LinkedStart::AfterGap { gap_start }))
+        }
+        _ => Err(invalid("batch header producer section is malformed")),
+    }
 }
 
 /// The producer section of a header whose length `decode` already checked.
@@ -665,8 +736,11 @@ fn decode_producer(bytes: &[u8]) -> Result<Option<BatchProducer>, WireError> {
             "batch header producer section is malformed",
         ))
     };
-    let section = &bytes[BATCH_PRODUCER_OFFSET..BATCH_RESERVED_OFFSET];
-    match bytes[BATCH_PRODUCER_OFFSET] {
+    let flags = bytes[BATCH_PRODUCER_OFFSET];
+    let section = &bytes[BATCH_PRODUCER_OFFSET + 1..BATCH_RESERVED_OFFSET];
+    // The linked bits say where the batch came from and change nothing of
+    // its layout, so a stored linked batch reads as the batch it copies.
+    match flags & !LINKED_FLAGS {
         0 if section.iter().all(|&byte| byte == 0) => Ok(None),
         PRODUCER_PRESENT
             if bytes[BATCH_PRODUCER_OFFSET + 1..PRODUCER_ID_OFFSET]
@@ -1005,6 +1079,53 @@ mod tests {
         hasher.write(&bytes[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + 8]);
 
         assert_eq!(header.batch_checksum, hasher.finish());
+    }
+
+    #[test]
+    fn given_a_batch_that_is_not_linked_when_encoding_should_write_no_mark_and_keep_its_checksum() {
+        for bytes in [
+            batch_bytes(&[frame(1, 0, 0, b"payload")]),
+            producer_batch_bytes(&[frame(1, 0, 0, b"payload")]),
+        ] {
+            let header = BatchHeader::decode(&bytes).unwrap();
+            assert_eq!(header.linked, None);
+            assert_eq!(bytes[BATCH_PRODUCER_OFFSET] & LINKED_FLAGS, 0);
+            assert!(
+                bytes[BATCH_RESERVED_OFFSET..BATCH_HEADER_SIZE]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+            let mut encoded = vec![0u8; BATCH_HEADER_SIZE];
+            header.encode_into(&mut encoded);
+            assert_eq!(encoded, bytes[..BATCH_HEADER_SIZE]);
+            assert_eq!(header.unlinked(&bytes[BATCH_HEADER_SIZE..]), header);
+        }
+    }
+
+    #[test]
+    fn given_a_linked_batch_when_checksumming_should_hash_the_mark_after_the_header_fields() {
+        let bytes = batch_bytes(&[frame(1, 0, 0, b"payload")]);
+        let mut header = BatchHeader::decode(&bytes).unwrap();
+        header.base_offset = 40;
+        let message_checksum = &bytes[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + 8];
+        for (linked, mark) in [
+            (LinkedStart::Next, vec![BATCH_LINKED]),
+            (
+                LinkedStart::AfterGap { gap_start: 12 },
+                [&[LINKED_FLAGS][..], &12u64.to_le_bytes()].concat(),
+            ),
+        ] {
+            header.linked = Some(linked);
+            let mut expected = header_fields_hasher(&header);
+            expected.write(&mark);
+            expected.write(message_checksum);
+
+            assert_eq!(
+                header.checksum_for_blob(&bytes[BATCH_HEADER_SIZE..]),
+                expected.finish(),
+                "{linked:?}"
+            );
+        }
     }
 
     #[test]

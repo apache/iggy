@@ -18,6 +18,7 @@
 use ahash::AHashMap;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::AsyncReadAtExt;
+use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use journal::partition_journal::SegmentReference;
 use journal::{Journal, Storage};
@@ -62,9 +63,19 @@ pub struct RetainedBatchMeta {
     pub base_timestamp: u64,
     pub total_size: u64,
     pub message_count: u32,
+    /// The batch continues the log above the offset before it, so it opens a
+    /// segment of its own.
+    pub starts_after_gap: bool,
 }
 
 impl RetainedBatchMeta {
+    /// Whether the batch continues the log above a gap that follows
+    /// `last_offset`, the last offset before it.
+    #[must_use]
+    pub const fn continues_after(&self, last_offset: u64) -> bool {
+        self.starts_after_gap && self.base_offset > last_offset.saturating_add(1)
+    }
+
     /// `None` for an op that is not `SendMessages` or that carries no
     /// messages: such an entry has no offset to index and no segment bytes.
     ///
@@ -83,6 +94,7 @@ impl RetainedBatchMeta {
             base_timestamp: batch.header.base_timestamp,
             total_size: batch.body_length,
             message_count,
+            starts_after_gap: batch.linked.is_some_and(LinkedStart::is_after_gap),
         })
     }
 }
@@ -2676,7 +2688,8 @@ pub fn select_batch_slice(
 /// `size_of::<PrepareHeader>()`, the batch's offset past the prepare header).
 /// A full-body selection forwards the original batch bytes by reference; a
 /// partial selection emits a rewritten header (clamped length/count/checksum)
-/// plus a body slice.
+/// plus a body slice. A linked batch always gets a header of its own, without
+/// the linked bits.
 pub fn push_selected_batch_fragments(
     fragments: &mut PollFragments<4096>,
     last_matching_offset: &mut Option<u64>,
@@ -2688,7 +2701,23 @@ pub fn push_selected_batch_fragments(
 ) {
     let full_body_selected = selection.start == 0 && selection.end == batch.blob().len();
 
-    if full_body_selected {
+    if full_body_selected && linked::carries_linked_flags(&source[batch_base..]) {
+        // Only the server reads the linked mark. The header written here is
+        // the one the batch had in the cluster that wrote it.
+        let mut unlinked = batch.header.unlinked(batch.blob());
+        if batch.header.checksum_for_blob(batch.blob()) != batch.header.batch_checksum {
+            // Keep the stored checksum: a fresh one would sign the damage.
+            unlinked.batch_checksum = batch.header.batch_checksum;
+        }
+        fragments.push(Fragment::whole(send_messages::frozen_batch_header(
+            &unlinked,
+        )));
+        fragments.push(Fragment::slice(
+            source.clone(),
+            batch_base + COMMAND_HEADER_SIZE,
+            batch_base + batch.header.total_size(),
+        ));
+    } else if full_body_selected {
         fragments.push(Fragment::slice(
             source.clone(),
             batch_base,
@@ -2696,6 +2725,7 @@ pub fn push_selected_batch_fragments(
         ));
     } else {
         let mut rewritten = batch.header;
+        rewritten.linked = None;
         rewritten.batch_length =
             u64::try_from(COMMAND_HEADER_SIZE + (selection.end - selection.start))
                 .expect("sliced batch length exceeds u64::MAX");

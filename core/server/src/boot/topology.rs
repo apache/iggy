@@ -137,6 +137,7 @@ pub(in crate::boot) fn build_cluster_roster(
     Ok(ClusterRoster {
         enabled: config.cluster.enabled,
         name: config.cluster.name.clone(),
+        geo_origin: config.geo.origin.clone(),
         nodes: resolved_roster_nodes(&config.cluster).map_err(ServerError::Config)?,
         self_advertised,
         configured_ports: configs::cluster::TransportPorts {

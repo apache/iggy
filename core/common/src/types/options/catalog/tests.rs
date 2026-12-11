@@ -502,27 +502,33 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
         (OptionKey::TopicType, "geo"),
         (OptionKey::GeoMode, "geo_tiered"),
     ]);
+    let geo_link = stored(&[
+        (OptionKey::TopicType, "geo"),
+        (OptionKey::GeoMode, "geo_link"),
+    ]);
     let normal = stored(&[]);
 
     for (case, mut options, shadow, fixed) in [
         ("geo", geo, None, true),
         ("geo_tiered", geo_tiered, None, false),
+        ("geo_link", geo_link, None, true),
         ("normal", normal.clone(), None, false),
         ("shadow of geo", normal.clone(), Some(GeoMode::Geo), true),
         (
             "shadow of geo_tiered",
-            normal,
+            normal.clone(),
             Some(GeoMode::GeoTiered),
             false,
         ),
+        ("shadow of geo_link", normal, Some(GeoMode::GeoLink), true),
     ] {
         let before = options.clone();
-        let resolved = store_fixed_durability(&mut options, shadow);
-        assert_eq!(
-            resolved,
-            TopicResolvedOptions::from(&options),
-            "{case} resolves what it stores"
-        );
+        let resolved = fix_options_by_mode(&mut options, shadow);
+        let mut stored = TopicResolvedOptions::from(&options);
+        // Only the shadow record says that a topic is the shadow of a
+        // `geo_link` topic: its stored options are a normal topic's.
+        stored.runtime.geo_link_shadow = shadow == Some(GeoMode::GeoLink);
+        assert_eq!(resolved, stored, "{case} resolves what it stores");
         if let Some(geo_mode) = shadow {
             // A read of a shadow topic reports what is stored.
             project_shadow_topic(&mut options, geo_mode).unwrap();
@@ -543,6 +549,101 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
             };
             assert_eq!(options.get(&key).cloned(), expected, "{case} {key:?}");
         }
+    }
+}
+
+#[test]
+fn given_a_topic_in_each_mode_when_fixing_its_options_should_tier_a_geo_link_topic_and_its_shadow()
+{
+    let stored = |entries: &[(OptionKey, HeaderValue)], explicit: bool| -> ResourceOptions {
+        entries
+            .iter()
+            .map(|(key, value)| {
+                let value = if explicit {
+                    OptionValue::explicit(value.clone())
+                } else {
+                    OptionValue::derived(value.clone())
+                };
+                (HeaderKey::from(*key), value)
+            })
+            .collect()
+    };
+    let text = |value: &str| HeaderValue::try_from(value).unwrap();
+    let tiered_key = HeaderKey::from(OptionKey::TieredStorage);
+    let geo_link = [
+        (OptionKey::TopicType, text("geo")),
+        (OptionKey::GeoMode, text("geo_link")),
+    ];
+
+    let mut origin = stored(&geo_link, true);
+    let resolved = fix_options_by_mode(&mut origin, None);
+    assert_eq!(
+        origin.get(&tiered_key),
+        Some(&OptionValue::derived(HeaderValue::from(true)))
+    );
+    assert!(resolved.tiered_storage && resolved.runtime.tiered_storage);
+    assert!(resolved.runtime.geo_link_origin && !resolved.runtime.geo_link_shadow);
+
+    // A stored `false` from before the mode fixed the key is replaced.
+    let mut stale = stored(&geo_link, true);
+    stale.insert(
+        tiered_key.clone(),
+        OptionValue::derived(HeaderValue::from(false)),
+    );
+    assert!(fix_options_by_mode(&mut stale, None).tiered_storage);
+    assert_eq!(
+        stale.get(&tiered_key),
+        Some(&OptionValue::derived(HeaderValue::from(true)))
+    );
+
+    // A create that named it keeps its explicit entry.
+    let mut named = stored(&geo_link, true);
+    named.insert(
+        tiered_key.clone(),
+        OptionValue::explicit(HeaderValue::from(true)),
+    );
+    assert!(fix_options_by_mode(&mut named, None).tiered_storage);
+    assert_eq!(
+        named.get(&tiered_key),
+        Some(&OptionValue::explicit(HeaderValue::from(true)))
+    );
+
+    let mut shadow = ResourceOptions::new();
+    let resolved = fix_options_by_mode(&mut shadow, Some(GeoMode::GeoLink));
+    assert_eq!(
+        shadow.get(&tiered_key),
+        Some(&OptionValue::derived(HeaderValue::from(true)))
+    );
+    assert_eq!(resolved.topic_type, TopicType::Normal);
+    assert!(resolved.tiered_storage && resolved.runtime.tiered_storage);
+    assert!(resolved.runtime.geo_link_shadow);
+    assert!(!resolved.runtime.geo_link_origin && !resolved.runtime.geo_topic);
+    assert!(!resolved.runtime.places_batches && !resolved.runtime.awaits_topic_object());
+    assert_eq!(resolved.runtime.durability, Durability::Persisted);
+    assert_eq!(
+        resolved.runtime.consumer_offset_durability,
+        Durability::Persisted
+    );
+
+    for (case, mut options, shadow) in [
+        (
+            "geo",
+            stored(&[(OptionKey::TopicType, text("geo"))], true),
+            None,
+        ),
+        ("normal", ResourceOptions::new(), None),
+        ("shadow of geo", ResourceOptions::new(), Some(GeoMode::Geo)),
+        (
+            "shadow of geo_tiered",
+            ResourceOptions::new(),
+            Some(GeoMode::GeoTiered),
+        ),
+    ] {
+        let resolved = fix_options_by_mode(&mut options, shadow);
+        assert_eq!(options.get(&tiered_key), None, "{case}");
+        assert!(!resolved.tiered_storage, "{case}");
+        assert!(!resolved.runtime.geo_link_shadow, "{case}");
+        assert!(!resolved.runtime.geo_link_origin, "{case}");
     }
 }
 

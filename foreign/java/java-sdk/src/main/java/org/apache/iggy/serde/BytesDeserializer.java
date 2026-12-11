@@ -22,10 +22,12 @@ package org.apache.iggy.serde;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import org.apache.commons.lang3.ArrayUtils;
+import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.cluster.ClusterNode;
 import org.apache.iggy.cluster.ClusterNodeRole;
 import org.apache.iggy.cluster.ClusterNodeStatus;
+import org.apache.iggy.cluster.ClusterUid;
 import org.apache.iggy.cluster.TransportEndpoints;
 import org.apache.iggy.consumergroup.ConsumerGroup;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
@@ -105,6 +107,7 @@ public final class BytesDeserializer {
     // A fetch names at most this many partitions, MAX_PARTITIONS_PER_REQUEST in core/binary_protocol/src/lib.rs.
     private static final int MAX_FETCH_SECTIONS = 1000;
     private static final int MIN_CLUSTER_NODE_BYTES = 19;
+    private static final int CLUSTER_UID_BYTES = 16;
     // A one-character key (length byte plus a byte of name), kind and flags
     // bytes, and empty length-prefixed default and description.
     private static final int MIN_OPTION_SPEC_BYTES = 2 + 1 + 1 + 4 + 4;
@@ -683,6 +686,29 @@ public final class BytesDeserializer {
             nodes.add(readClusterNode(response));
         }
         return new ClusterMetadata(name, nodes);
+    }
+
+    /**
+     * Reads {@code [name_len:u32][name][geo_origin_len:u32][geo_origin][has_cluster_uid:u8][cluster_uid:u128]},
+     * little-endian. The uid is on the wire in both cases, and zero when the marker is 0.
+     */
+    public static ClusterIdentity readClusterIdentity(ByteBuf response) {
+        var name = readU32PrefixedString(response, "cluster name");
+        var geoOrigin = readU32PrefixedString(response, "cluster geo origin");
+        if (response.readableBytes() < Byte.BYTES + CLUSTER_UID_BYTES) {
+            throw new IggyMalformedResponseException("Cluster identity needs " + (Byte.BYTES + CLUSTER_UID_BYTES)
+                    + " bytes for its cluster uid, got " + response.readableBytes());
+        }
+        short hasClusterUid = response.readUnsignedByte();
+        if (hasClusterUid > 1) {
+            throw new IggyMalformedResponseException("Cluster uid marker must be 0 or 1, got " + hasClusterUid);
+        }
+        var littleEndian = new byte[CLUSTER_UID_BYTES];
+        response.readBytes(littleEndian);
+        ArrayUtils.reverse(littleEndian);
+        Optional<ClusterUid> clusterUid =
+                hasClusterUid == 1 ? Optional.of(new ClusterUid(new BigInteger(1, littleEndian))) : Optional.empty();
+        return new ClusterIdentity(name, Optional.of(geoOrigin), clusterUid);
     }
 
     public static ClusterNode readClusterNode(ByteBuf response) {

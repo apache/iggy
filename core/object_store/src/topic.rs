@@ -117,6 +117,11 @@ pub enum TopicGeoMode {
     Geo,
     /// Replicate first and upload later, as a tiered topic does.
     GeoTiered,
+    /// A replicated local log that tiers into this store, and that peers
+    /// pull over the link between the clusters. A peer reads none of its
+    /// messages from the store: the object only lets a peer that reads the
+    /// store learn that the topic exists.
+    GeoLink,
 }
 
 impl TopicGeoMode {
@@ -125,6 +130,7 @@ impl TopicGeoMode {
         match self {
             Self::Geo => 1,
             Self::GeoTiered => 2,
+            Self::GeoLink => 3,
         }
     }
 
@@ -133,6 +139,7 @@ impl TopicGeoMode {
         match code {
             1 => Some(Self::Geo),
             2 => Some(Self::GeoTiered),
+            3 => Some(Self::GeoLink),
             _ => None,
         }
     }
@@ -914,11 +921,18 @@ mod tests {
         }
         assert_eq!(TopicCompression::None.code(), 1);
         assert_eq!(TopicCompression::Gzip.code(), 2);
-        for mode in [TopicGeoMode::Geo, TopicGeoMode::GeoTiered] {
-            assert_eq!(TopicGeoMode::from_code(mode.code()), Some(mode));
+        for (mode, code) in [
+            (TopicGeoMode::Geo, 1),
+            (TopicGeoMode::GeoTiered, 2),
+            (TopicGeoMode::GeoLink, 3),
+        ] {
+            assert_eq!(mode.code(), code);
+            assert_eq!(TopicGeoMode::from_code(code), Some(mode));
         }
         for code in [0, 3, u8::MAX] {
             assert_eq!(TopicCompression::from_code(code), None);
+        }
+        for code in [0, 4, u8::MAX] {
             assert_eq!(TopicGeoMode::from_code(code), None);
         }
     }

@@ -496,7 +496,7 @@ fn given_a_body_already_in_a_segment_when_replaying_it_should_extend_the_tail_or
     };
     let replay = |mut segments: SegmentState, reference| {
         segments
-            .replay_reference(reference, 13, 99)
+            .replay_reference(reference, 13, 99, false)
             .map(|()| segments.tail)
     };
 

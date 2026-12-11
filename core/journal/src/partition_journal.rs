@@ -239,6 +239,10 @@ struct StoredPrepare {
     /// this prepare restores the age roll's cursor. Zero without the age roll.
     segment_first_timestamp: u64,
     retained_bytes: u64,
+    /// The prepare's batch is marked to continue the log above a gap, so its
+    /// body may open a segment above the end of the one before it. A record
+    /// rewritten with a reference no longer holds the batch that says so.
+    after_gap: bool,
 }
 
 impl PartitionPrepareJournal {
@@ -1111,6 +1115,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     next_offset,
                     segment_first_timestamp: state.tail_first_timestamp(reference),
                     retained_bytes: body_bytes,
+                    after_gap: segments::starts_after_gap(prepare.as_slice()),
                 },
                 index,
             ));
@@ -1268,6 +1273,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 } else {
                     (None, 0)
                 };
+            let after_gap = segments::starts_after_gap(prepare.as_slice());
             self.recovered_prepares.push(prepare);
             self.verify_recovered_link(&header, checkpoint_prepare, &state, previous, checksum)?;
             let _: Option<StoredPrepare> = self.entries.insert(
@@ -1280,6 +1286,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     next_offset,
                     segment_first_timestamp,
                     retained_bytes: record_length(header.size as usize)? as u64,
+                    after_gap,
                 },
             );
             previous = header.op;
@@ -1468,6 +1475,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             next_offset,
             segment_first_timestamp: state.tail_first_timestamp(reference),
             retained_bytes,
+            after_gap: segments::starts_after_gap(prepare.as_slice()),
         };
         Ok((prepare, entry, state))
     }
@@ -1824,7 +1832,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 self.migrate_rewritten_body(
                     segments,
                     payload,
-                    entry.segment_first_timestamp,
+                    &entry,
                     &mut next_offset,
                     &mut reference,
                 )
@@ -1850,6 +1858,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         entry.segment_first_timestamp
                     },
                     retained_bytes: entry.retained_bytes,
+                    after_gap: entry.after_gap,
                 },
             );
             state.length += length as u64;
@@ -1936,6 +1945,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     .and_then(|(segments, reference)| segments.cursor_first_timestamp(reference))
                     .unwrap_or(0),
                 retained_bytes: record_length(prepare.len())? as u64,
+                after_gap: segments::starts_after_gap(prepare.as_slice()),
             },
         );
         state.length = length as u64;
@@ -1950,7 +1960,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         &mut self,
         segments: &mut SegmentState,
         payload: &[u8],
-        segment_first_timestamp: u64,
+        entry: &StoredPrepare,
         next_offset: &mut Option<u64>,
         reference: &mut Option<SegmentReference>,
     ) -> io::Result<bool> {
@@ -1975,7 +1985,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 // the physical tail; leave those bodies in place and
                 // only advance it for newly migrated inline records.
                 if let Some(next_offset) = *next_offset {
-                    segments.replay_reference(existing, next_offset, segment_first_timestamp)?;
+                    segments.replay_reference(
+                        existing,
+                        next_offset,
+                        entry.segment_first_timestamp,
+                        entry.after_gap,
+                    )?;
                 }
             } else if segments::decode_batch(payload)?.base_offset
                 >= segments.tail.position.next_offset

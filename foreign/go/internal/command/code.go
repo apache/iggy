@@ -29,6 +29,7 @@ const (
 	UpdateResourceCode       Code = 16
 	GetMetadataChangesCode   Code = 17
 	RetireGeoOriginCode      Code = 18
+	GetClusterIdentityCode   Code = 19
 	GetMeCode                Code = 20
 	GetClientCode            Code = 21
 	GetClientsCode           Code = 22
@@ -57,6 +58,7 @@ const (
 	GetOffsetCode              Code = 120
 	StoreOffsetCode            Code = 121
 	DeleteConsumerOffsetCode   Code = 122
+	GetGeoPositionsCode        Code = 125
 	GetStreamCode              Code = 200
 	GetStreamsCode             Code = 201
 	CreateStreamCode           Code = 202

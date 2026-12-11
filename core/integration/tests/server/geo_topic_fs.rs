@@ -1013,6 +1013,7 @@ fn proven_blob<'a>(
         producer: batch.producer.and_then(|producer| {
             BatchProducer::new(producer.producer_id, producer.epoch, producer.base_sequence)
         }),
+        linked: None,
     };
     let placement = Placement {
         object_id: proof.object_id.get(),

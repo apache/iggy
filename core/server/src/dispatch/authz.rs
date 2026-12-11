@@ -30,10 +30,10 @@ use std::rc::Rc;
 use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_GROUP_CODE,
-    GET_CONSUMER_GROUPS_CODE, GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE,
-    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
-    GET_USERS_CODE,
+    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
+    GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     GetConsumerGroupRequest, GetConsumerGroupsRequest,
@@ -42,12 +42,16 @@ use iggy_binary_protocol::requests::partitions::GetPartitionsRequest;
 use iggy_binary_protocol::requests::streams::GetStreamRequest;
 use iggy_binary_protocol::requests::topics::GetTopicRequest;
 use iggy_binary_protocol::requests::users::GetUserRequest;
-use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode, WireIdentifier, lookup_command};
+use iggy_binary_protocol::{
+    KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation, PrepareHeader, WireConsumer, WireDecode,
+    WireIdentifier, lookup_command,
+};
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
+use metadata::stm::stream::Streams;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -74,10 +78,12 @@ pub(in crate::dispatch) fn authorize_attached(
 /// acting user, returning the deny status code or `None` to proceed. The
 /// namespace already resolved, so the entity exists; a `None` user id (which
 /// the bound-session gate should preclude) fails closed with `Unauthenticated`
-/// rather than allow an unattributed write.
+/// rather than allow an unattributed write. `body` is the request's, which
+/// names the consumer of an offset op.
 pub(in crate::dispatch) fn authorize_partition_op<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     operation: Operation,
+    body: &[u8],
     user_id: Option<u32>,
     stream_id: usize,
     topic_id: usize,
@@ -92,6 +98,13 @@ where
     let Some(user_id) = user_id else {
         return Some(IggyError::Unauthenticated.as_code());
     };
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let link_group = matches!(
+        operation,
+        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+    ) && WireConsumer::decode(body).is_ok_and(|(consumer, _)| {
+        offset_names_link_group(streams, stream_id, topic_id, &consumer)
+    });
     let decision =
         shard
             .plane
@@ -103,10 +116,12 @@ where
                     permissioner.append_messages(user_id, stream_id, topic_id)
                 }
                 Operation::StoreConsumerOffset => {
-                    permissioner.store_consumer_offset(user_id, stream_id, topic_id)
+                    permissioner.store_consumer_offset(user_id, stream_id, topic_id)?;
+                    manage_link_group(permissioner, link_group, user_id, stream_id, topic_id)
                 }
                 Operation::DeleteConsumerOffset => {
-                    permissioner.delete_consumer_offset(user_id, stream_id, topic_id)
+                    permissioner.delete_consumer_offset(user_id, stream_id, topic_id)?;
+                    manage_link_group(permissioner, link_group, user_id, stream_id, topic_id)
                 }
                 // The caller only routes the three partition ops above here. The
                 // rest are listed exhaustively (no `_`) so a newly added op
@@ -159,6 +174,35 @@ where
                 | Operation::RollSegment => Ok(()),
             });
     decision.err().map(|error| error.as_code())
+}
+
+/// Whether an offset op of `consumer` on the topic `(stream_id, topic_id)`
+/// names a link group of a `geo_link` topic, see
+/// [`metadata::stm::stream::Streams::names_link_group`]. Both group kinds
+/// count: the external offset holds the topic's retention, and the group's
+/// own offset belongs to the link as well.
+pub fn offset_names_link_group(
+    streams: &Streams,
+    stream_id: usize,
+    topic_id: usize,
+    consumer: &WireConsumer,
+) -> bool {
+    matches!(consumer.kind, KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP)
+        && streams.names_link_group(stream_id, topic_id, &consumer.id)
+}
+
+fn manage_link_group(
+    permissioner: &Permissioner,
+    link_group: bool,
+    user_id: u32,
+    stream_id: usize,
+    topic_id: usize,
+) -> Result<(), IggyError> {
+    if link_group {
+        permissioner.manage_link_group(user_id, stream_id, topic_id)
+    } else {
+        Ok(())
+    }
 }
 
 /// Run an unscoped non-replicated-read rule for the acting user. A `None` user
@@ -348,6 +392,10 @@ where
         // transport with an `Unauthenticated` Reply before it reaches the
         // builder, so this arm only ever fires if that gate is bypassed.
         GET_CLUSTER_METADATA_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
+        // Names and an id that every object in this cluster's store already
+        // carries, so a login is the whole gate. A peer cluster dials with
+        // an account that holds no global permission.
+        GET_CLUSTER_IDENTITY_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         // Both lists return only the entries the caller may read (see their
         // builders), so authentication is the whole gate.
         GET_STREAMS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
@@ -381,6 +429,10 @@ where
             |request| (&request.stream_id, &request.topic_id),
             Permissioner::get_consumer_group,
         ),
+        // The builder resolves the log that the request names to the topic
+        // that holds it here, and checks `get_consumer_offset` on that topic,
+        // so a login is the gate.
+        GET_GEO_POSITIONS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         GET_CONSUMER_GROUPS_CODE => gate_topic_scoped::<GetConsumerGroupsRequest, _, _, _, _>(
             shard,
             user_id,
@@ -510,7 +562,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch::test_support::{FIRST_BOOT, SpyBus, TestShard, test_shard};
+    use crate::dispatch::test_support::{
+        FIRST_BOOT, LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, SpyBus, TOPIC_MANAGER,
+        TestShard, create_link_group_topics, test_shard,
+    };
     use iggy_binary_protocol::COMMAND_TABLE;
     use iggy_binary_protocol::codes::{
         BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
@@ -521,6 +576,10 @@ mod tests {
         LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE, LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE,
         POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
+    use iggy_binary_protocol::requests::consumer_offsets::{
+        DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
+    };
+    use iggy_binary_protocol::{AckLevel, WireEncode};
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 
     /// A code no `COMMAND_TABLE` entry claims.
@@ -573,6 +632,7 @@ mod tests {
             (GET_STATS_CODE, unauthenticated, allow),
             (GET_SNAPSHOT_FILE_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_METADATA_CODE, unauthenticated, allow),
+            (GET_CLUSTER_IDENTITY_CODE, unauthenticated, allow),
             (GET_ME_CODE, invalid_command, invalid_command),
             (GET_CLIENT_CODE, invalid_command, invalid_command),
             (GET_CLIENTS_CODE, invalid_command, invalid_command),
@@ -624,6 +684,7 @@ mod tests {
             (GET_METADATA_CHANGES_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_MEMBERS_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_OPERATION_CODE, invalid_command, invalid_command),
+            (GET_GEO_POSITIONS_CODE, unauthenticated, allow),
         ]
     }
 
@@ -691,5 +752,109 @@ mod tests {
             gate(&shard, CREATE_STREAM_CODE, Some(DEFAULT_ROOT_USER_ID)),
             feature_unavailable
         );
+    }
+
+    fn offset_body(operation: Operation, topic_id: u32, consumer: WireConsumer) -> bytes::Bytes {
+        let (stream_id, topic_id) = (
+            WireIdentifier::numeric(0),
+            WireIdentifier::numeric(topic_id),
+        );
+        if operation == Operation::StoreConsumerOffset {
+            StoreConsumerOffsetRequest {
+                consumer,
+                stream_id,
+                topic_id,
+                partition_id: Some(0),
+                offset: 1,
+                ack: AckLevel::Quorum,
+            }
+            .to_bytes()
+        } else {
+            DeleteConsumerOffsetRequest {
+                consumer,
+                stream_id,
+                topic_id,
+                partition_id: Some(0),
+                ack: AckLevel::Quorum,
+            }
+            .to_bytes()
+        }
+    }
+
+    #[test]
+    fn given_a_link_group_of_a_geo_link_topic_when_a_user_without_update_topic_writes_its_offset_should_deny()
+     {
+        let shard = gate_shard();
+        create_link_group_topics(&shard.plane.metadata().mux_stm);
+        let link_group = || WireIdentifier::named(LINK_GROUP).unwrap();
+        let unauthorized = Verdict::Deny(IggyError::Unauthorized.as_code());
+        for operation in [
+            Operation::StoreConsumerOffset,
+            Operation::DeleteConsumerOffset,
+        ] {
+            for (user_id, topic_id, consumer, verdict, reason) in [
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(link_group()),
+                    unauthorized,
+                    "external offset by name",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(WireIdentifier::numeric(0)),
+                    unauthorized,
+                    "external offset by id",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::consumer_group(link_group()),
+                    unauthorized,
+                    "group offset",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(WireIdentifier::numeric(1)),
+                    Verdict::Allow,
+                    "a normal group",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::consumer(link_group()),
+                    Verdict::Allow,
+                    "a consumer, not a group",
+                ),
+                (
+                    STREAM_READER,
+                    PLAIN_TOPIC,
+                    WireConsumer::external_group(link_group()),
+                    Verdict::Allow,
+                    "not a geo_link topic",
+                ),
+                (
+                    TOPIC_MANAGER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(link_group()),
+                    Verdict::Allow,
+                    "the user may update the topic",
+                ),
+            ] {
+                let body = offset_body(operation, topic_id, consumer);
+                let verdict_of = authorize_partition_op(
+                    &shard,
+                    operation,
+                    &body,
+                    Some(user_id),
+                    0,
+                    topic_id as usize,
+                )
+                .map_or(Verdict::Allow, Verdict::Deny);
+                assert_eq!(verdict_of, verdict, "{operation:?}: {reason}");
+            }
+        }
     }
 }

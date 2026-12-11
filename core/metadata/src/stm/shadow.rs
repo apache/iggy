@@ -65,8 +65,8 @@ use iggy_binary_protocol::{
     MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
 };
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyError, IggyTimestamp, OptionKey, OptionValue,
-    ResourceOptions,
+    GeoMode, HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyError, IggyExpiry,
+    IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, ResourceOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,9 +137,21 @@ pub struct ShadowTopic {
     pub retention: ShadowRetention,
     /// How the peer writes the topic, as its object said at adoption. A
     /// read of the shadow topic reports it, and the topic as a geo topic,
-    /// although it is stored as a normal one.
+    /// although it is stored as a normal one. It also says where the shadow
+    /// topic's messages are, see [`Self::is_linked`].
     #[serde(default)]
     pub geo_mode: GeoMode,
+}
+
+impl ShadowTopic {
+    /// Whether the shadow topic holds its own copy of the peer's log, which
+    /// the link between the clusters appends to: the peer writes the topic
+    /// in the `geo_link` mode. Any other shadow topic holds no messages and
+    /// reads the log that the peer publishes in its store.
+    #[must_use]
+    pub const fn is_linked(&self) -> bool {
+        self.geo_mode.is_link()
+    }
 }
 
 /// The retention of a peer's geo topic, as the topic's object writes it.
@@ -179,6 +191,23 @@ impl ShadowRetention {
             0 | u64::MAX => None,
             bytes => Some(bytes),
         }
+    }
+
+    /// [`Self::expiry_micros`] as a topic's `message_expiry`.
+    #[must_use]
+    pub fn message_expiry(&self) -> IggyExpiry {
+        self.expiry_micros()
+            .map_or(IggyExpiry::NeverExpire, |micros| {
+                IggyExpiry::ExpireDuration(IggyDuration::from(micros))
+            })
+    }
+
+    /// [`Self::max_bytes`] as a topic's `max_topic_size`.
+    #[must_use]
+    pub fn topic_size(&self) -> MaxTopicSize {
+        self.max_bytes().map_or(MaxTopicSize::Unlimited, |bytes| {
+            MaxTopicSize::Custom(IggyByteSize::from(bytes))
+        })
     }
 }
 
@@ -583,6 +612,7 @@ const fn geo_mode_code(geo_mode: GeoMode) -> u8 {
     match geo_mode {
         GeoMode::Geo => 0,
         GeoMode::GeoTiered => 1,
+        GeoMode::GeoLink => 2,
     }
 }
 
@@ -590,6 +620,7 @@ fn decode_geo_mode(buf: &[u8], position: usize) -> Result<GeoMode, WireError> {
     match read_u8(buf, position)? {
         0 => Ok(GeoMode::Geo),
         1 => Ok(GeoMode::GeoTiered),
+        2 => Ok(GeoMode::GeoLink),
         code => Err(WireError::Validation(
             format!("unknown geo mode {code} of a shadow topic").into(),
         )),

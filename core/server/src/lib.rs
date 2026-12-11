@@ -74,12 +74,15 @@ pub(crate) mod wire;
 pub(crate) mod http;
 
 // background: per-shard maintenance loops.
+pub(crate) mod geo_links;
 pub(crate) mod geo_passes;
 pub use geo_passes::GeoPasses;
 pub(crate) mod geo_peers;
 pub use geo_peers::{ServedPeer, serve_peers};
 pub(crate) mod geo_topics;
 pub(crate) mod incarnation_deletes;
+pub(crate) mod link_positions;
+pub(crate) mod link_topics;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;

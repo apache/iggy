@@ -1,0 +1,484 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The plans of the shadow topics of a peer's `geo_link` topics, which its
+//! link lists.
+
+use super::*;
+use crate::link_topics::LinkListing;
+use shard::peer_links::{LinkUnusable, PeerLinks};
+
+const OTHER_CLUSTER: u128 = 0x0c0c;
+const RECREATED_REVISION: u64 = 60;
+
+fn linked(key: TopicKey) -> TopicObject {
+    TopicObject {
+        geo_mode: TopicGeoMode::GeoLink,
+        max_message_size: 0,
+        ..object(key, "orders", NOW)
+    }
+}
+
+fn recreated_key() -> TopicKey {
+    TopicKey {
+        created_revision: RECREATED_REVISION,
+        ..key()
+    }
+}
+
+/// What a listing over the peer's link found: `objects`, and the
+/// incarnations it confirmed gone with when.
+fn link_view(
+    objects: impl IntoIterator<Item = TopicObject>,
+    gone: &[(TopicKey, u64)],
+    with_store: bool,
+) -> BTreeMap<String, PeerView> {
+    let view = PeerView {
+        share: Share::Linked { with_store },
+        cluster_uid: Some(PEER_CLUSTER),
+        stale: false,
+        complete: true,
+        missing_since: gone.iter().copied().collect(),
+        objects: objects
+            .into_iter()
+            .map(|object| {
+                (
+                    object.key,
+                    Seen {
+                        object: Some(object),
+                        read_at: NOW,
+                    },
+                )
+            })
+            .collect(),
+    };
+    BTreeMap::from([(PEER.to_owned(), view)])
+}
+
+/// The store view of a peer that also has a link.
+fn store_view_beside_a_link(
+    objects: impl IntoIterator<Item = TopicObject>,
+) -> BTreeMap<String, PeerView> {
+    let mut stores = view(objects);
+    for view in stores.values_mut() {
+        view.share = Share::Unlinked;
+    }
+    stores
+}
+
+fn proposal(
+    inner: &StreamsInner,
+    stores: &BTreeMap<String, PeerView>,
+    links: &BTreeMap<String, PeerView>,
+    now: u64,
+) -> Option<ShadowTopicRequest> {
+    plan(
+        inner,
+        Views { stores, links },
+        now,
+        GRACE,
+        Adoptions::Propose,
+        &Growths::default(),
+    )
+    .proposal
+}
+
+/// The committed state once the link adopted the peer's topic.
+fn adopted_over_the_link() -> (StreamsInner, u32) {
+    let mut inner = StreamsInner::new();
+    let links = link_view([linked(key())], &[], false);
+    let views = Views {
+        stores: &NO_VIEWS,
+        links: &links,
+    };
+    apply_plan(&mut inner, views);
+    apply_plan(&mut inner, views);
+    let stream_id = u32::try_from(inner.resolve_stream_id(&named(SHADOW_NAME)).unwrap()).unwrap();
+    (inner, stream_id)
+}
+
+/// The committed state with the peer stream's shadow stream and no topic.
+fn only_the_shadow_stream() -> (StreamsInner, u32) {
+    let mut inner = StreamsInner::new();
+    apply(
+        &mut inner,
+        &ShadowTopicRequest::CreateStream {
+            source: source(),
+            name: WireName::new(SHADOW_NAME).unwrap(),
+        },
+    );
+    let stream_id = u32::try_from(inner.resolve_stream_id(&named(SHADOW_NAME)).unwrap()).unwrap();
+    (inner, stream_id)
+}
+
+fn shadow_of(inner: &StreamsInner, stream_id: u32) -> Option<ShadowTopic> {
+    inner.items[stream_id as usize]
+        .topics
+        .get(PEER_TOPIC_SLOT)
+        .and_then(|topic| topic.shadow)
+}
+
+#[test]
+fn given_a_listed_geo_link_topic_when_planning_should_adopt_it_as_a_linked_shadow_topic() {
+    let (inner, stream_id) = adopted_over_the_link();
+
+    let shadow = shadow_of(&inner, stream_id).expect("a shadow topic");
+    assert!(shadow.is_linked());
+    assert_eq!(shadow.created_revision, PEER_REVISION);
+    assert_eq!(
+        proposal(
+            &inner,
+            &NO_VIEWS,
+            &link_view([linked(key())], &[], false),
+            NOW
+        ),
+        None
+    );
+}
+
+#[test]
+fn given_a_listing_with_another_read_cache_when_planning_should_set_it_on_the_shadow_topic() {
+    let (inner, stream_id) = adopted_over_the_link();
+    let changed = TopicObject {
+        read_cache_size: Some(16 << 20),
+        ..linked(key())
+    };
+
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &link_view([changed], &[], false), NOW),
+        Some(set_read_cache(stream_id, Some(16 << 20), None))
+    );
+}
+
+#[test]
+fn given_a_topic_that_a_listing_confirmed_gone_should_detach_it_and_remove_it_after_the_grace() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let confirmed_at = NOW + 7;
+    let links = link_view([], &[(key(), confirmed_at)], false);
+
+    let detach = ShadowTopicRequest::DetachTopic {
+        target: target(stream_id),
+        deleted_at: confirmed_at,
+    };
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, NOW),
+        Some(detach.clone())
+    );
+    apply(&mut inner, &detach);
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, confirmed_at + GRACE - 1),
+        None
+    );
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, confirmed_at + GRACE),
+        Some(ShadowTopicRequest::RemoveTopic {
+            target: target(stream_id),
+        })
+    );
+}
+
+#[test]
+fn given_an_empty_shadow_stream_that_no_listing_shows_when_planning_should_remove_it() {
+    let (inner, stream_id) = only_the_shadow_stream();
+
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &link_view([], &[], false), NOW),
+        Some(ShadowTopicRequest::RemoveStream {
+            stream_id,
+            source: source(),
+        })
+    );
+}
+
+#[test]
+fn given_a_topic_created_again_when_planning_should_remove_the_old_incarnation_then_adopt_the_new()
+{
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let links = link_view([linked(recreated_key())], &[(key(), NOW)], false);
+
+    let detach = proposal(&inner, &NO_VIEWS, &links, NOW).expect("a detach");
+    assert!(matches!(detach, ShadowTopicRequest::DetachTopic { .. }));
+    apply(&mut inner, &detach);
+    assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW + 1), None);
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, NOW + GRACE),
+        Some(ShadowTopicRequest::RemoveTopic {
+            target: target(stream_id),
+        })
+    );
+
+    // Once the old incarnation is gone.
+    let (mut inner, stream_id) = only_the_shadow_stream();
+    apply_plan(
+        &mut inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &links,
+        },
+    );
+    let shadow = shadow_of(&inner, stream_id).expect("the new incarnation");
+    assert_eq!(shadow.created_revision, RECREATED_REVISION);
+    assert!(shadow.is_linked());
+}
+
+#[test]
+fn given_a_failed_listing_when_planning_should_remove_nothing() {
+    let (inner, _) = adopted_over_the_link();
+    let mut links = link_view([], &[], false);
+    for view in links.values_mut() {
+        view.stale = true;
+        view.complete = false;
+    }
+
+    assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW + 100 * GRACE), None);
+}
+
+#[test]
+fn given_a_peer_with_a_store_and_a_link_when_planning_should_take_geo_link_topics_from_the_link_alone()
+ {
+    let inner = StreamsInner::new();
+    let stores = store_view_beside_a_link([linked(key())]);
+
+    assert_eq!(
+        proposal(&inner, &stores, &link_view([], &[], true), NOW),
+        None
+    );
+    assert!(matches!(
+        proposal(&inner, &stores, &link_view([linked(key())], &[], true), NOW),
+        Some(ShadowTopicRequest::CreateStream { .. })
+    ));
+}
+
+#[test]
+fn given_a_store_beside_a_link_that_lacks_a_linked_shadow_topic_should_leave_it_to_the_link() {
+    let (inner, _) = adopted_over_the_link();
+    let mut stores = store_view_beside_a_link([]);
+    note_absences(&inner, &mut stores, NOW);
+    let links = link_view([linked(key())], &[], true);
+
+    assert_eq!(
+        proposal(&inner, &stores, &links, NOW + micros(ABSENCE_CONFIRM) + 1),
+        None
+    );
+}
+
+#[test]
+fn given_an_empty_shadow_stream_whose_topic_only_the_link_lists_should_adopt_and_not_remove_it() {
+    let mut inner = StreamsInner::new();
+    let links = link_view([linked(key())], &[], true);
+    let create = proposal(&inner, &NO_VIEWS, &links, NOW).expect("a stream");
+    apply(&mut inner, &create);
+
+    let next = proposal(&inner, &store_view_beside_a_link([]), &links, NOW);
+
+    assert!(
+        matches!(next, Some(ShadowTopicRequest::AdoptTopic { .. })),
+        "{next:?}"
+    );
+}
+
+#[test]
+fn given_a_link_that_reaches_another_cluster_than_metadata_records_should_change_nothing() {
+    let (inner, _) = adopted_over_the_link();
+    let mut links = link_view([], &[(key(), NOW)], false);
+    for view in links.values_mut() {
+        view.cluster_uid = Some(OTHER_CLUSTER);
+    }
+
+    let plan = plan(
+        &inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &links,
+        },
+        NOW + 10 * GRACE,
+        GRACE,
+        Adoptions::Propose,
+        &Growths::default(),
+    );
+
+    assert_eq!(plan.proposal, None);
+    assert!(plan.reports.contains(&Report::OtherCluster {
+        origin: PEER.to_owned(),
+        cluster_uid: PEER_CLUSTER,
+    }));
+}
+
+#[test]
+fn given_a_peer_without_link_settings_when_its_store_adopts_a_geo_link_topic_should_count_it_unlinked()
+ {
+    let (inner, _) = adopted_from(linked(key()));
+
+    assert_eq!(
+        unlinked_topics(&inner, &PeerLinks::default()),
+        BTreeMap::from([(PEER.to_owned(), 1)])
+    );
+    let (bucket_only, _) = adopted();
+    assert!(unlinked_topics(&bucket_only, &PeerLinks::default()).is_empty());
+}
+
+#[test]
+fn given_listings_when_recorded_should_keep_the_first_time_a_topic_was_confirmed_gone() {
+    let mut state = State::default();
+    let listing = |gone: Vec<TopicKey>| {
+        Ok(LinkListing {
+            cluster_uid: PEER_CLUSTER,
+            topics: vec![linked(recreated_key())],
+            gone,
+            unlisted: Vec::new(),
+        })
+    };
+
+    record_listing(&mut state, PEER, false, listing(vec![key()]), NOW);
+    record_listing(&mut state, PEER, false, listing(vec![key()]), NOW + 5);
+
+    let view = &state.links[PEER];
+    assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
+    assert!(view.objects.contains_key(&recreated_key()));
+    assert!(view.complete && !view.stale);
+
+    record_listing(
+        &mut state,
+        PEER,
+        false,
+        Err(LinkListError::Unusable(LinkUnusable::NotReady)),
+        NOW + 10,
+    );
+    let view = &state.links[PEER];
+    assert!(view.stale && !view.complete);
+    assert!(view.objects.contains_key(&recreated_key()));
+    assert_eq!(view.missing_since, BTreeMap::from([(key(), NOW)]));
+}
+
+/// The peer's `geo_link` topic with `partition_count` partitions.
+fn linked_count(partition_count: u32) -> TopicObject {
+    TopicObject {
+        partition_count,
+        ..linked(key())
+    }
+}
+
+/// The growth of the shadow topic in `stream_id` to `partition_count`
+/// partitions that a plan proposes, from the two it was adopted with.
+fn growth_to(stream_id: u32, partition_count: u32) -> ShadowTopicRequest {
+    growth(target(stream_id), partition_count, 2)
+}
+
+#[test]
+fn given_a_link_only_peer_that_grows_its_topic_when_planning_should_add_the_partitions_once() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let links = link_view([linked_count(4)], &[], false);
+    let views = Views {
+        stores: &NO_VIEWS,
+        links: &links,
+    };
+
+    assert_eq!(
+        proposal(&inner, &NO_VIEWS, &links, NOW),
+        Some(growth_to(stream_id, 4))
+    );
+    apply_plan(&mut inner, views);
+
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
+    let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT];
+    assert!(
+        topic
+            .partitions
+            .iter()
+            .all(|partition| partition.created_revision == topic.partitions[0].created_revision)
+    );
+    assert_eq!(proposal(&inner, &NO_VIEWS, &links, NOW), None);
+}
+
+#[test]
+fn given_a_listing_with_fewer_partitions_when_planning_should_report_it_and_keep_them() {
+    let (inner, stream_id) = adopted_over_the_link();
+
+    let plan = plan(
+        &inner,
+        Views {
+            stores: &NO_VIEWS,
+            links: &link_view([linked_count(1)], &[], false),
+        },
+        NOW,
+        GRACE,
+        Adoptions::Propose,
+        &Growths::default(),
+    );
+
+    assert_eq!(plan.proposal, None);
+    assert_eq!(
+        plan.reports,
+        vec![Report::Shrunk {
+            origin: PEER.to_owned(),
+            key: key(),
+            published: 1,
+            held: 2,
+        }]
+    );
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+}
+
+#[test]
+fn given_a_growth_on_the_store_and_the_link_when_planning_should_plan_the_same_one_once() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    let stores = store_view_beside_a_link([linked_count(4)]);
+    let links = link_view([linked_count(4)], &[], true);
+    // A peer without link settings grows the shadow through its store
+    // alone, with the operation that the link plans.
+    let store_only = view([linked_count(4)]);
+
+    assert_eq!(
+        proposal(&inner, &store_only, &NO_VIEWS, NOW),
+        Some(growth_to(stream_id, 4))
+    );
+    assert_eq!(
+        proposal(&inner, &stores, &links, NOW),
+        Some(growth_to(stream_id, 4))
+    );
+    assert_eq!(
+        proposal(&inner, &stores, &link_view([linked(key())], &[], true), NOW),
+        None,
+        "the store of a peer with a link does not grow a linked shadow topic"
+    );
+    apply_plan(
+        &mut inner,
+        Views {
+            stores: &stores,
+            links: &links,
+        },
+    );
+
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
+    assert_eq!(proposal(&inner, &stores, &links, NOW), None);
+    assert_eq!(proposal(&inner, &store_only, &NO_VIEWS, NOW), None);
+}
+
+#[test]
+fn given_a_detached_linked_shadow_when_its_listing_grows_should_add_no_partition() {
+    let (mut inner, stream_id) = adopted_over_the_link();
+    detach(&mut inner, stream_id, NOW);
+    let links = link_view([linked_count(4)], &[], false);
+
+    let proposal = proposal(&inner, &NO_VIEWS, &links, NOW);
+
+    assert!(
+        !matches!(proposal, Some(ShadowTopicRequest::AddPartitions { .. })),
+        "{proposal:?}"
+    );
+    assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+}
