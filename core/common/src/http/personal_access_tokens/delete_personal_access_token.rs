@@ -16,14 +16,16 @@
 // under the License.
 
 use crate::Validatable;
-use crate::defaults::*;
+use crate::defaults::{
+    MAX_PERSONAL_ACCESS_TOKEN_NAME_LENGTH, MIN_PERSONAL_ACCESS_TOKEN_NAME_LENGTH,
+};
 use crate::error::IggyError;
 use serde::{Deserialize, Serialize};
 
 /// `DeletePersonalAccessToken` command is used to delete a personal access token for the authenticated user.
 /// It has additional payload:
 /// - `name` - unique name of the token, must be between 3 and 30 characters long.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeletePersonalAccessToken {
     /// Unique name of the token, must be between 3 and 30 characters long.
     pub name: String,
@@ -31,7 +33,7 @@ pub struct DeletePersonalAccessToken {
 
 impl Default for DeletePersonalAccessToken {
     fn default() -> Self {
-        DeletePersonalAccessToken {
+        Self {
             name: "token".to_string(),
         }
     }

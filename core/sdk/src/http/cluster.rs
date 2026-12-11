@@ -21,8 +21,8 @@ use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
+    AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
     MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
@@ -44,12 +44,21 @@ impl ClusterClient for HttpClient {
         Ok(metadata)
     }
 
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError> {
+        let response = self.get("/cluster/identity").await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
-        self.post(
-            &format!("/geo/origins/{}/retire", encode_segment(origin)),
-            &serde_json::json!({}),
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .post(
+                &format!("/geo/origins/{}/retire", encode_segment(origin)),
+                &serde_json::json!({}),
+            )
+            .await?;
         Ok(())
     }
 
@@ -179,6 +188,10 @@ impl HttpClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Reply, ScriptedServer};

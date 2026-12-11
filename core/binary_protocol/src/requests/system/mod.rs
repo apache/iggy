@@ -26,6 +26,8 @@ pub mod finalize_session;
 pub mod get_client;
 /// `GetClients`, code 22.
 pub mod get_clients;
+/// `GetClusterIdentity`, code 19: the name, geo origin and change log id of the cluster.
+pub mod get_cluster_identity;
 /// `GetClusterMetadata`, code 12: the configured roster.
 pub mod get_cluster_metadata;
 /// `GetMe`, code 20: the client of this connection.
@@ -53,6 +55,7 @@ pub use describe_options::{
 pub use finalize_session::{FinalizeSessionRequest, RetirementDebt};
 pub use get_client::GetClientRequest;
 pub use get_clients::GetClientsRequest;
+pub use get_cluster_identity::GetClusterIdentityRequest;
 pub use get_cluster_metadata::GetClusterMetadataRequest;
 pub use get_me::GetMeRequest;
 pub use get_metadata_changes::{GetMetadataChangesRequest, WireMetadataChangeStart};

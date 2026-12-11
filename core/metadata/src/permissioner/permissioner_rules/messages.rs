@@ -18,9 +18,11 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
     /// Inheritance: `manage_streams` -> `read_streams` -> `read_topics` -> `poll_messages`
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` poll messages from the topic.
     pub fn poll_messages(
         &self,
         user_id: u32,
@@ -80,6 +82,9 @@ impl Permissioner {
     }
 
     /// Inheritance: `manage_streams` -> `manage_topics` -> `send_messages`
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when no grant lets `user_id` send messages to the topic.
     pub fn append_messages(
         &self,
         user_id: u32,

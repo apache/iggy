@@ -64,9 +64,15 @@ pub const SEGMENT_HASH_SIZE: usize = SEGMENT_HASH_LEN;
 /// checksum`, all `u64` little-endian.
 pub const HEADER_SIZE: usize = 48;
 
-/// `kind u8 | source u8 | 2 zero bytes | crc32c u32 | start_offset | end_offset |
-/// start_timestamp | end_timestamp | max_timestamp | size | incarnation | hash
-/// | checksum`, the integers `u64` little-endian.
+/// The size of one record.
+///
+/// `kind u8 | source u8 | flags u8 | 1 zero byte | crc32c u32 | start_offset |
+/// end_offset | start_timestamp | end_timestamp | max_timestamp | size |
+/// incarnation | hash | checksum`, the integers `u64` little-endian.
+///
+/// `flags` was a zero byte before a record could say that its segment starts
+/// after a gap, so a record written then reads as one that does not. Only a
+/// sealed or remote record sets a flag.
 pub const RECORD_SIZE: usize = 104;
 
 /// The longest chain a state transfer carries, one record per segment and its
@@ -85,6 +91,9 @@ const SEALED: u8 = 1;
 const REMOTE: u8 = 2;
 const TRIM_POINT: u8 = 3;
 const ADVANCED: u8 = 4;
+
+/// The record's segment starts after a gap.
+const AFTER_GAP: u8 = 1;
 
 const COMMIT_PATH: u8 = 1;
 const DISK: u8 = 2;
@@ -149,17 +158,29 @@ pub struct SegmentHashes {
 /// A sealed segment as the chain records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentRecord {
+    /// The offset of the first message.
     pub start_offset: u64,
+    /// The offset of the last message, inclusive.
     pub end_offset: u64,
+    /// The timestamp of the first batch in the `.log`.
     pub start_timestamp: u64,
+    /// The timestamp of the last batch in the `.log`.
     pub end_timestamp: u64,
+    /// The largest batch timestamp in the segment.
     pub max_timestamp: u64,
+    /// The bytes of the `.log`.
     pub size: u64,
     /// The partition incarnation that sealed the segment.
     pub incarnation: u64,
+    /// The BLAKE3 hash of the `.log` bytes.
     pub hash: [u8; SEGMENT_HASH_SIZE],
+    /// The CRC32C of the `.log` bytes.
     pub crc32c: u32,
+    /// How the hashes were taken.
     pub source: HashSource,
+    /// The log holds no offset between the segment before this one and
+    /// `start_offset`. See [`Segment::starts_after_gap`].
+    pub starts_after_gap: bool,
 }
 
 impl SegmentRecord {
@@ -175,12 +196,13 @@ impl SegmentRecord {
         segment.end_offset = self.end_offset;
         segment.size = IggyByteSize::from(self.size);
         segment.current_position = self.size;
+        segment.starts_after_gap = self.starts_after_gap;
         segment
     }
 
     /// The record of `segment` sealed with `hashes`.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         segment: &Segment,
         incarnation: u64,
         hashes: SegmentHashes,
@@ -197,6 +219,7 @@ impl SegmentRecord {
             hash: hashes.blake3,
             crc32c: hashes.crc32c,
             source,
+            starts_after_gap: segment.starts_after_gap,
         }
     }
 }
@@ -243,7 +266,12 @@ impl ChainRecord {
                     HashSource::CommitPath => COMMIT_PATH,
                     HashSource::Disk => DISK,
                 };
-                writer.bytes(&[kind, source, 0, 0]);
+                let flags = if segment.starts_after_gap {
+                    AFTER_GAP
+                } else {
+                    0
+                };
+                writer.bytes(&[kind, source, flags, 0]);
                 writer.bytes(&segment.crc32c.to_le_bytes());
                 writer.u64(segment.start_offset);
                 writer.u64(segment.end_offset);
@@ -270,13 +298,17 @@ impl ChainRecord {
         out
     }
 
-    /// `None` for anything this build did not write: an unknown kind or hash
-    /// source, padding that is not zero, or a checksum that does not match.
-    fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
+    /// `None` for anything this build did not write: an unknown kind, hash
+    /// source or flag, padding that is not zero, or a checksum that does not
+    /// match.
+    pub(crate) fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
         let mut reader = FieldReader::new(bytes);
-        let [kind, source, padding @ ..] = reader.array::<4>();
+        let [kind, source, flags, padding] = reader.array::<4>();
         let crc32c = u32::from_le_bytes(reader.array());
-        if padding != [0; 2]
+        let segment_record = kind == SEALED || kind == REMOTE;
+        if padding != 0
+            || flags & !AFTER_GAP != 0
+            || (flags != 0 && !segment_record)
             || u64::from_le_bytes(*bytes.last_chunk()?)
                 != state_artifact_checksum(&bytes[..RECORD_CHECKSUM_AT])
         {
@@ -314,6 +346,7 @@ impl ChainRecord {
             hash: bytes[RECORD_HASH_AT..RECORD_CHECKSUM_AT].try_into().ok()?,
             crc32c,
             source,
+            starts_after_gap: flags & AFTER_GAP != 0,
         };
         match kind {
             SEALED => Some(Self::Sealed(segment)),
@@ -326,7 +359,9 @@ impl ChainRecord {
 /// A chain file as read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
+    /// The partition incarnation whose objects the chain names.
     pub prefix: ObjectPrefix,
+    /// The whole records, in file order.
     pub records: Vec<ChainRecord>,
     /// The header and the whole records: where the next record goes.
     pub valid_len: u64,
@@ -390,7 +425,7 @@ impl Chain {
             if let Some(segment) = record.segment()
                 && trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
             {
-                live.insert(segment.start_offset, *record);
+                let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
             }
         }
         live
@@ -400,15 +435,18 @@ impl Chain {
 /// Why a chain file cannot be read.
 #[derive(Debug)]
 pub enum ChainError {
+    /// The read or the write of the chain file failed.
     Io(io::Error),
     /// The header is cut short or is not one this build writes.
     Header,
     /// A record other than the last does not decode.
     Record {
+        /// The position of the record in the file, from 0.
         index: usize,
     },
     /// The chain names another partition's objects.
     Prefix {
+        /// The prefix the chain holds.
         recorded: ObjectPrefix,
     },
     /// The partition has no directory to keep a chain in.
@@ -435,7 +473,7 @@ impl std::error::Error for ChainError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            _ => None,
+            Self::Header | Self::Record { .. } | Self::Prefix { .. } | Self::NoDirectory => None,
         }
     }
 }
@@ -604,7 +642,7 @@ impl SegmentHasher {
 
 impl ChunkHasher for SegmentHasher {
     fn update(&mut self, bytes: &[u8]) {
-        self.blake3.update(bytes);
+        let _: &mut blake3::Hasher = self.blake3.update(bytes);
         self.crc32c = crc32c::crc32c_append(self.crc32c, bytes);
     }
 }
@@ -638,7 +676,7 @@ impl SegmentDigest {
     }
 
     #[must_use]
-    pub fn finalize(&self) -> SegmentHashes {
+    pub(crate) fn finalize(&self) -> SegmentHashes {
         self.hasher.finalize()
     }
 
@@ -722,7 +760,9 @@ impl LiveChain {
                 .iter()
                 .filter_map(|record| match record {
                     ChainRecord::Advanced(advance) => Some((advance.up_to, advance.hash)),
-                    _ => None,
+                    ChainRecord::Sealed(_) | ChainRecord::Remote(_) | ChainRecord::TrimPoint(_) => {
+                        None
+                    }
                 })
                 .collect(),
         }
@@ -803,7 +843,9 @@ pub const fn object_prefix(namespace: IggyNamespace, created_revision: u64) -> O
 pub enum TieringJob {
     /// Load the chain in the directory, or create it holding `prefix`.
     Open {
+        /// The partition's directory.
         directory: String,
+        /// The prefix a new chain holds.
         prefix: ObjectPrefix,
     },
     /// Record the front that retention had left before tiering was enabled,
@@ -813,8 +855,11 @@ pub enum TieringJob {
     /// record from its `.log`, and record the segment once `digest` holds all
     /// of it. `append` holds the record with a zero hash.
     Hash {
+        /// The segment's `.log`.
         log_path: String,
+        /// The record to write once the hash is whole.
         append: ChainAppend,
+        /// The hash of the bytes read so far.
         digest: Box<SegmentDigest>,
     },
 }
@@ -823,8 +868,12 @@ pub enum TieringJob {
 /// partition's I/O lane, so this bounds how long other work waits behind it.
 pub(crate) const HASH_STEP_LEN: usize = OFFER_HASH_CHUNK_LEN;
 
+/// What a [`TieringJob`] returns to the partition.
 pub enum TieringResult {
+    /// The chain an `Open` loaded or created.
     Opened(Result<Chain, ChainError>),
+    /// The record an `Append`, or the last step of a `Hash`, made durable, or
+    /// the error of either.
     Appended(io::Result<ChainRecord>),
     /// The digest after a step that left bytes of the segment unread.
     Hashed(Box<SegmentDigest>),
@@ -904,6 +953,7 @@ pub struct EvictionJob {
     pub(crate) messages_path: Option<String>,
 }
 
+/// What an [`EvictionJob`] returns to the partition.
 pub struct EvictionResult {
     pub(crate) start_offset: u64,
     /// This job made the remote record durable, even if the unlink failed
@@ -1028,9 +1078,9 @@ impl SegmentChain {
             return false;
         };
         if record.end_offset == up_to && record.hash == *hash {
-            self.confirmed.insert(*start_offset);
+            let _: bool = self.confirmed.insert(*start_offset);
         } else {
-            self.diverged.insert(up_to);
+            let _: bool = self.diverged.insert(up_to);
             diverged.push(up_to);
         }
         true
@@ -1039,7 +1089,7 @@ impl SegmentChain {
     /// Settle a recorded advance, or keep it until its segment seals.
     fn take_advance(&mut self, up_to: u64, hash: [u8; SEGMENT_HASH_SIZE], diverged: &mut Vec<u64>) {
         if !self.settle_advance(up_to, &hash, diverged) {
-            self.advances.insert(up_to, hash);
+            let _: Option<[u8; SEGMENT_HASH_SIZE]> = self.advances.insert(up_to, hash);
         }
     }
 
@@ -1054,7 +1104,7 @@ impl SegmentChain {
             .collect();
         for (up_to, hash) in held {
             if self.settle_advance(up_to, &hash, diverged) {
-                self.advances.remove(&up_to);
+                let _: Option<[u8; SEGMENT_HASH_SIZE]> = self.advances.remove(&up_to);
             }
         }
     }
@@ -1301,7 +1351,7 @@ impl SegmentChain {
     /// starting at `start_offset`.
     pub(crate) fn note_evicted(&mut self, start_offset: u64) {
         if let Some(segment) = self.sealed.get(&start_offset).copied() {
-            self.note_appended(&ChainRecord::Remote(segment));
+            let _: Vec<u64> = self.note_appended(&ChainRecord::Remote(segment));
         }
     }
 
@@ -1312,12 +1362,12 @@ impl SegmentChain {
         let mut diverged = Vec::new();
         match record {
             ChainRecord::Sealed(segment) => {
-                self.sealed.insert(segment.start_offset, *segment);
+                let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Remote(segment) => {
-                self.sealed.insert(segment.start_offset, *segment);
-                self.remote.insert(segment.start_offset);
+                let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
+                let _: bool = self.remote.insert(segment.start_offset);
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Advanced(advance) => {
@@ -1504,7 +1554,7 @@ where
             .get(&start_offset)
             .is_some_and(|record| record.end_offset == end_offset && record.hash == *hash);
         if matched {
-            chain.confirmed.insert(start_offset);
+            let _: bool = chain.confirmed.insert(start_offset);
         }
         matched
     }

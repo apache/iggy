@@ -139,7 +139,7 @@ pub struct ResourceOptionsFixture {
     pub user_responses: Vec<UserResponseVector>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireConstants {
     pub protocol_version: ProtocolVersionValue,
     pub protocol_version_min: ProtocolVersionValue,
@@ -156,7 +156,7 @@ pub struct WireConstants {
     pub never_returned_keys: Vec<OptionKey>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolVersionValue {
     pub packed: u32,
     pub text: String,
@@ -165,20 +165,20 @@ pub struct ProtocolVersionValue {
     pub patch: u32,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandCode {
     pub code: u32,
     pub operation: Option<u8>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationValue {
     pub value: u8,
     pub internal: bool,
     pub request_operation: u8,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRow {
     pub key: OptionKey,
     pub scopes: Vec<OptionsScope>,
@@ -201,7 +201,7 @@ pub struct DescribeOptionsVector {
     pub entries: Vec<DescribedOption>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DescribedOption {
     pub key: String,
     pub kind: HeaderKind,
@@ -218,7 +218,7 @@ pub struct StreamKeyVectors {
     pub invalid_keys: Vec<InvalidKeyVector>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyInput {
     RawHex(String),
@@ -232,20 +232,24 @@ pub struct InvalidKeyVector {
     pub error: ErrorExpectation,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorExpectation {
     pub name: String,
     pub code: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum IdentifierInput {
     Numeric(u32),
     Named(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names are the JSON keys of the golden vectors that every SDK reads"
+)]
 pub struct TargetInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<IdentifierInput>,
@@ -256,7 +260,7 @@ pub struct TargetInput {
 }
 
 /// Typed update input: absent fields keep their value, u64 values are decimal strings.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -278,7 +282,7 @@ pub struct PatchInput {
 
 /// The read cache settings of a topic, each a decimal number of bytes and
 /// absent when unset. Zero is a value, never dropped as a default.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadCacheInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cache_size: Option<String>,
@@ -288,7 +292,7 @@ pub struct ReadCacheInput {
 
 /// The durations of a geo topic, each a decimal number of microseconds and
 /// absent when unset. Zero is a value, never dropped as a default.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeoDurationsInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_upload_interval: Option<String>,
@@ -422,7 +426,7 @@ pub struct HttpUpdateVector {
     pub error: Option<ErrorExpectation>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct HttpEvaluation {
     pub update_resource: Option<Vec<u8>>,
     pub outcome: HttpOutcome,
@@ -452,7 +456,7 @@ pub struct StreamResponseVector {
     pub expected: StreamProjection,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamProjection {
     pub id: u32,
     pub created_at: u64,
@@ -477,7 +481,7 @@ pub struct TopicResponseVector {
 }
 
 /// A topic read plus the three settings the header no longer carries, resolved from options.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicProjection {
     pub id: u32,
     pub created_at: u64,
@@ -506,7 +510,7 @@ pub struct UserResponseVector {
     pub expected: UserProjection,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserProjection {
     pub id: u32,
     pub created_at: u64,
@@ -788,11 +792,11 @@ impl StreamKeyState {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let set = WrapSet::new(envelopes)?;
-        stored.insert(
+        let _: Option<OptionValue> = stored.insert(
             HeaderKey::from(OptionKey::EncryptionKeyWrapped),
             OptionValue::explicit(HeaderValue::try_from(set.as_ref())?),
         );
-        stored.insert(
+        let _: Option<OptionValue> = stored.insert(
             HeaderKey::from(OptionKey::CriticalKeys),
             OptionValue::explicit(critical_keys_marker(&[OptionKey::EncryptionKeyWrapped])?),
         );

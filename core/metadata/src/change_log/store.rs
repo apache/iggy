@@ -61,7 +61,7 @@ pub struct ChangeLog {
 
 impl ChangeLog {
     #[must_use]
-    pub const fn new(capacities: ChangeLogCapacities) -> Self {
+    pub(crate) const fn new(capacities: ChangeLogCapacities) -> Self {
         Self {
             log_id: None,
             last_record_op: 0,
@@ -70,18 +70,21 @@ impl ChangeLog {
         }
     }
 
+    /// Checksum of op 1, the identity of this log. `None` until this node
+    /// applied or restored op 1.
     #[must_use]
     pub const fn log_id(&self) -> Option<u128> {
         self.log_id
     }
 
+    /// Op of the newest record appended in either class, 0 before the first.
     #[must_use]
     pub const fn last_record_op(&self) -> u64 {
         self.last_record_op
     }
 
     #[must_use]
-    pub const fn ring(&self, class: MetadataChangeClass) -> &Ring {
+    pub(crate) const fn ring(&self, class: MetadataChangeClass) -> &Ring {
         match class {
             MetadataChangeClass::Resource => &self.resource,
             MetadataChangeClass::Activity => &self.activity,
@@ -160,7 +163,7 @@ pub struct Ring {
 
 impl Ring {
     #[must_use]
-    pub const fn new(capacity: usize) -> Self {
+    pub(crate) const fn new(capacity: usize) -> Self {
         Self {
             entries: VecDeque::new(),
             bytes: 0,
@@ -171,14 +174,8 @@ impl Ring {
     }
 
     #[must_use]
-    pub const fn entries(&self) -> &VecDeque<Arc<ChangeEntry>> {
+    pub(crate) const fn entries(&self) -> &VecDeque<Arc<ChangeEntry>> {
         &self.entries
-    }
-
-    /// Body bytes of the retained records.
-    #[must_use]
-    pub const fn bytes(&self) -> usize {
-        self.bytes
     }
 
     /// `(op, ordinal)` of the newest evicted record, `(0, 0)` when none was.
@@ -236,26 +233,36 @@ impl Ring {
 /// One retained record, stamped with the position of its operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeEntry {
+    /// Metadata op that produced the record.
     pub op: u64,
+    /// Index of the record among the records of `op`, from 0.
     pub ordinal: u32,
+    /// Prepare checksum of `op`.
     pub checksum: u128,
+    /// Prepare timestamp of `op` in microseconds.
     pub timestamp: u64,
+    /// The requesting user, `None` for a server action.
     pub actor_user_id: Option<u32>,
+    /// The record kind, which fixes its group and retention class.
     pub kind: WireMetadataChangeKind,
+    /// The body in the layout of `kind`.
     pub body: Bytes,
 }
 
 impl ChangeEntry {
+    /// `(op, ordinal)`, the order of the records in the log.
     #[must_use]
     pub const fn position(&self) -> (u64, u32) {
         (self.op, self.ordinal)
     }
 
+    /// The group of `kind`.
     #[must_use]
     pub const fn group(&self) -> WireMetadataChangeGroup {
         self.kind.group()
     }
 
+    /// The retention class that keeps this record.
     #[must_use]
     pub fn class(&self) -> MetadataChangeClass {
         MetadataChangeGroup::from(self.group()).class()
@@ -276,7 +283,10 @@ impl ChangeEntry {
 /// Record budgets of the two retention classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeLogCapacities {
+    /// Records kept for streams, topics, partitions, consumer groups, users
+    /// and personal access tokens.
     pub resource: usize,
+    /// Records kept for sessions and consumer group membership.
     pub activity: usize,
 }
 
@@ -289,13 +299,19 @@ impl Default for ChangeLogCapacities {
     }
 }
 
+/// A write to the change log, which the left-right pair applies to both of
+/// its copies.
 #[derive(Debug, Clone)]
 pub enum ChangeLogCommand {
     /// The records of one operation, in canonical order. Op 1 also carries
     /// the log id.
     Append {
+        /// The prepare checksum of op 1, set only by op 1.
         log_id: Option<u128>,
+        /// The operation that produced `entries`.
         op: u64,
+        /// The records of `op`, ordinals ascending from 0. Empty on an op 1
+        /// that only sets the log id.
         entries: Vec<Arc<ChangeEntry>>,
     },
     /// Replace the whole log, as a restored snapshot does.
@@ -325,7 +341,11 @@ impl MetadataChangeLog {
 
     /// A read-only view of the log another shard writes.
     #[must_use]
-    #[allow(clippy::needless_pass_by_value)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the factory moves from the shard that writes the log to this reader, as in \
+                  `LeftRight::from_factory`"
+    )]
     pub fn from_factory(factory: ReadHandleFactory<ChangeLog>) -> Self {
         Self {
             write: None,
@@ -463,14 +483,23 @@ struct Writer {
     capacities: ChangeLogCapacities,
 }
 
+/// Why the change log refused a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeLogError {
     /// A write reached a read-only view of the log.
     ReaderOnly,
     /// Records of an operation at or below the newest appended one.
-    NotMonotone { op: u64, last_record_op: u64 },
+    NotMonotone {
+        /// Op of the refused records.
+        op: u64,
+        /// Op of the newest record already appended.
+        last_record_op: u64,
+    },
     /// One operation produced more records than an ordinal can number.
-    TooManyRecords { op: u64 },
+    TooManyRecords {
+        /// Op that produced the records.
+        op: u64,
+    },
 }
 
 impl fmt::Display for ChangeLogError {
@@ -624,7 +653,7 @@ mod tests {
 
         assert_eq!(ring.entries().len(), 1);
         assert_eq!(ring.evicted_through(), (2, 0));
-        assert_eq!(ring.bytes(), MAX_RING_BYTES / 2 + 1);
+        assert_eq!(ring.bytes, MAX_RING_BYTES / 2 + 1);
     }
 
     #[test]

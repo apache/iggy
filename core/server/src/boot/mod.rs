@@ -67,6 +67,7 @@ use crate::boot::topology::{
 };
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
+use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
 use crate::join::{JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
@@ -426,12 +427,19 @@ pub fn bootstrap(
     // The node's stores that take the same role share one refresher.
     let mut s3_roles = RoleCredentials::default();
     let tiered_store = SharedStore::new(&config.tiered_storage, &mut s3_roles)?;
-    let object_store_answered =
-        crate::tiered_storage::probe(&config.tiered_storage, &tiered_store)?;
+    // A clustered node without a replica id fails its topology later. Its
+    // probe shares replica 0's key until then, which the check tolerates.
+    let object_store_answered = crate::tiered_storage::probe(
+        &config.tiered_storage,
+        &tiered_store,
+        current_replica_id.unwrap_or(crate::cluster_meta::SINGLE_NODE_REPLICA_ID),
+    )?;
     crate::geo_peers::preflight(&config.geo)?;
+    crate::geo_links::preflight(&config.geo)?;
     crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
     let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
     let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, &mut s3_roles)?;
+    let geo_links = crate::geo_links::node_links(&config.geo)?;
     // The sync GetStats read path has no access to server config, so capture
     // the data directory here for its disk-usage reporting.
     crate::sysinfo_probe::init_stats_data_path(config.get_system_path().into());
@@ -613,6 +621,7 @@ pub fn bootstrap(
         let tiered_store_for_shard = tiered_store.clone();
         let geo_peer_statuses_for_shard = geo_peer_statuses.clone();
         let geo_peer_auth_for_shard = geo_peer_auth.clone();
+        let geo_links_for_shard = geo_links.clone();
         let primary_handoff_for_shard = Arc::clone(&primary_handoff);
         let admission_for_shard = admission.cloned();
         let handle = match thread::Builder::new()
@@ -641,6 +650,7 @@ pub fn bootstrap(
                     tiered_store_for_shard,
                     geo_peer_statuses_for_shard,
                     geo_peer_auth_for_shard,
+                    geo_links_for_shard,
                     primary_handoff_for_shard,
                 )
             }) {
@@ -722,6 +732,7 @@ async fn shard_main(
     tiered_store: SharedStore,
     geo_peer_statuses: Vec<SharedPeerStatus>,
     geo_peer_auth: PeerAuth,
+    geo_links: NodeLinks,
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     let topology = resolve_tcp_topology(config, replica_id, admission)?;
@@ -1065,6 +1076,7 @@ async fn shard_main(
     metadata.set_clients_table_max(config.metadata.clients_table_max);
     metadata.set_partitions_max(config.metadata.partitions_max);
     metadata.set_default_replication_factor(config.cluster.default_replication_factor.factor());
+    metadata.set_geo_origin_configured(!config.geo.origin.is_empty());
     metadata.set_static_roster(topology.replica_count);
     metadata.set_pinned_slots(
         bus.replica_handshake_ctx()
@@ -1430,7 +1442,20 @@ async fn shard_main(
         &geo_peer_statuses,
         &geo_peer_auth,
     );
-    shard.set_geo_positions(crate::peer_positions::settings(&config.geo));
+    crate::geo_links::start(&shard, &geo_links);
+    shard.set_link_hold_settings(crate::geo_links::hold_settings(&config.geo));
+    shard.set_geo_positions(crate::peer_positions::settings(&config.geo, &geo_links));
+    // Every shard pulls the linked shadow partitions whose log it leads. A
+    // cluster without an origin has no name the origins keep its position
+    // under, so it pulls nothing.
+    if !config.geo.origin.is_empty() {
+        let pulls = compio::runtime::spawn(shard::link_pulls::run_link_pulls(
+            Rc::clone(&shard),
+            crate::geo_links::pull_settings(&config.geo),
+            bus.token(),
+        ));
+        bus.track_background(pulls);
+    }
 
     // Segment cleaner: runs on every shard (each replica trims its own log,
     // primary and backup alike). Local and unreplicated; gated by the shared

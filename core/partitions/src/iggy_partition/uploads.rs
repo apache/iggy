@@ -84,7 +84,7 @@ where
         let upload = self.next_segment_upload()?;
         // A segment whose advance cannot be sent stays local: storing it
         // would spend the budget on bytes no replica may evict.
-        self.floor_advance_over(&upload.record)?;
+        let _: crate::tiered_floor::AdvanceTieredFloor = self.floor_advance_over(&upload.record)?;
         if !admit(upload.record.size) {
             return None;
         }
@@ -382,7 +382,7 @@ where
         now: IggyTimestamp,
         committed_up_to: u64,
     ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.begin_long_term_delete(now);
         }
         if !self.deletes_objects() {
@@ -445,7 +445,7 @@ where
         outcome: crate::ObjectDeleteOutcome,
         now: IggyTimestamp,
     ) -> usize {
-        if self.places_batches() {
+        if self.keeps_long_term_log() {
             return self.finish_long_term_delete(id, outcome, now);
         }
         self.finish_segment_object_delete(id, outcome, now);
@@ -607,6 +607,10 @@ where
     /// them either: each replica expired its own segments before the topic
     /// was tiered. `None` while one of those is above the committed
     /// truncation watermark.
+    ///
+    /// Below a first segment that starts after a gap, the log held no
+    /// offset, so the last one this replica removed is the chain's trim
+    /// point, not the one before the segment.
     fn floor_advance_over(
         &self,
         record: &crate::segment_chain::SegmentRecord,
@@ -614,8 +618,13 @@ where
         let next = self
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
-        let front = self.log.segments().first()?.start_offset;
-        if let Some(last_removed) = front.checked_sub(1)
+        let front = self.log.segments().first()?;
+        let last_removed = if front.starts_after_gap {
+            self.chain_trim_point()
+        } else {
+            front.start_offset.checked_sub(1)
+        };
+        if let Some(last_removed) = last_removed
             && last_removed >= next
             && last_removed > self.committed_truncation
         {
@@ -639,7 +648,8 @@ where
             .front()
             .is_some_and(|advance| !chain.lacks_advance(advance))
         {
-            self.pending_advances.pop_front();
+            let _: Option<crate::tiered_floor::AdvanceTieredFloor> =
+                self.pending_advances.pop_front();
         }
     }
 
@@ -691,6 +701,7 @@ where
     /// The last offsets of the floor advances that this replica's own
     /// segments contradict. Any entry means the replica and the store
     /// disagree about committed bytes.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn tiered_divergences(&self) -> Vec<u64> {
         self.segment_chain
@@ -737,7 +748,7 @@ where
     pub(super) fn next_tiering_read_len(&mut self) -> Option<usize> {
         let pending = self.maintenance.tiering.as_mut()?;
         let Some(chain) = self.segment_chain.as_ref() else {
-            self.partition_dir.as_ref()?;
+            let _: &String = self.partition_dir.as_ref()?;
             return Some(0);
         };
         let segments = self.log.segments();
@@ -780,7 +791,7 @@ where
 
     /// The next step toward a complete chain, `None` when it is complete.
     pub(super) fn next_tiering_job(&mut self) -> Option<crate::segment_chain::TieringJob> {
-        self.next_tiering_read_len()?;
+        let _: usize = self.next_tiering_read_len()?;
         let pending = self.maintenance.tiering.as_ref()?;
         let Some(chain) = self.segment_chain.as_ref() else {
             return Some(crate::segment_chain::TieringJob::Open {
@@ -986,7 +997,8 @@ where
         self.log.storages_mut()[slot].messages_reader = None;
         self.log.reset_read_state(slot);
         self.log.journal().inner.forget_segment(start_offset);
-        self.segment_checksum_cache
+        let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+            .segment_checksum_cache
             .borrow_mut()
             .remove(&start_offset);
         self.clear_state_transfer_offer_cache();
@@ -1053,6 +1065,7 @@ where
             segment_bodies: self.persistence.is_some(),
             old_index: None,
             chain_append: None,
+            retired: None,
         }
     }
 

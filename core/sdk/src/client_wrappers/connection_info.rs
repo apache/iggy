@@ -29,9 +29,14 @@ pub struct ConnectionInfo {
 
 impl ClientWrapper {
     /// Returns the current connection information including protocol and server address
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "a public signature of a published crate, and its callers await it"
+    )]
     pub async fn get_connection_info(&self) -> ConnectionInfo {
         match self {
-            ClientWrapper::Iggy(_) => {
+            Self::Iggy(_) => {
                 // This variant should not be used in practice as IggyClient always wraps
                 // one of the concrete transport clients. Return a default/placeholder.
                 ConnectionInfo {
@@ -39,19 +44,19 @@ impl ClientWrapper {
                     server_address: String::from("unknown"),
                 }
             }
-            ClientWrapper::Tcp(client) => ConnectionInfo {
+            Self::Tcp(client) => ConnectionInfo {
                 protocol: TransportProtocol::Tcp,
                 server_address: client.connection_address(),
             },
-            ClientWrapper::Quic(client) => ConnectionInfo {
+            Self::Quic(client) => ConnectionInfo {
                 protocol: TransportProtocol::Quic,
                 server_address: client.connection_address(),
             },
-            ClientWrapper::Http(client) => ConnectionInfo {
+            Self::Http(client) => ConnectionInfo {
                 protocol: TransportProtocol::Http,
                 server_address: client.api_url.to_string(),
             },
-            ClientWrapper::WebSocket(client) => ConnectionInfo {
+            Self::WebSocket(client) => ConnectionInfo {
                 protocol: TransportProtocol::WebSocket,
                 server_address: client.connection_address(),
             },

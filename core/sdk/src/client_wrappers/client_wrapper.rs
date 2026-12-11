@@ -43,18 +43,19 @@ use iggy_common::{
 use async_broadcast::Receiver;
 use iggy_common::{
     AdmitClusterNode, BatchProducer, CancelClusterAdmission, Checkpoint, Client, ClientInfo,
-    ClientInfoDetails, ClusterClient, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, ConsumerGroup, ConsumerGroupAssignment,
-    ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo,
-    DecodeError, DiagnosticEvent, EvacuateClusterNode, IdentityInfo, MaintainClusterNode,
-    MetadataChanges, MetadataChangesQuery, MoveClusterPartition, NamedPageQuery,
-    NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition, PartitionClient,
-    Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo,
-    PolledMessages, PromoteMetadataVoters, RawPersonalAccessToken, RedistributeClusterNodes,
-    RemoveMetadataVoter, ReplaceClusterNode, SegmentClient, Snapshot, SnapshotCompression, Stats,
-    Stream, StreamClient, StreamCreateOptions, StreamDetails, StreamUpdateOptions,
-    SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails, TopicUpdateOptions,
-    UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions,
+    ClientInfoDetails, ClusterClient, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, ConsumerGroup,
+    ConsumerGroupAssignment, ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient,
+    ConsumerOffsetInfo, DecodeError, DiagnosticEvent, EvacuateClusterNode, IdentityInfo,
+    MaintainClusterNode, MetadataChanges, MetadataChangesQuery, MoveClusterPartition,
+    NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition,
+    PartitionClient, Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry,
+    PersonalAccessTokenInfo, PolledMessages, PromoteMetadataVoters, RawPersonalAccessToken,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SegmentClient, Snapshot,
+    SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions, StreamDetails,
+    StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails,
+    TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
+    UserUpdateOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -63,7 +64,11 @@ use tokio::time::timeout;
 // `whichever` writes `impl <Trait> for ClientWrapper` for each client trait: one `match` per
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
 // in `iggy_common`, which hands its signatures to this crate.
-#[allow(clippy::large_enum_variant)]
+/// A client of any transport. Each call of a client trait goes to the client inside.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing a variant changes the payload type of a public enum"
+)]
 #[derive(Debug)]
 #[whichever::dispatch(Client, from = false)]
 #[whichever::dispatch(ClusterClient)]
@@ -78,10 +83,15 @@ use tokio::time::timeout;
 #[whichever::dispatch(TopicClient)]
 #[whichever::dispatch(UserClient)]
 pub enum ClientWrapper {
+    /// An `IggyClient`, which wraps the client of a transport in turn.
     Iggy(IggyClient),
+    /// The client of the HTTP REST API.
     Http(HttpClient),
+    /// The client of the binary protocol over TCP.
     Tcp(TcpClient),
+    /// The client of the binary protocol over QUIC.
     Quic(QuicClient),
+    /// The client of the binary protocol over WebSocket.
     WebSocket(WebSocketClient),
 }
 
@@ -255,7 +265,10 @@ impl ClientWrapper {
     /// Public but hidden for the Kafka gateway, which waits in Iggy for the next record of a
     /// topic. Name the partitions of one group of [`Self::readiness_groups`].
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parameters of fetch_binary_messages, which it forwards to"
+    )]
     pub async fn fetch_messages(
         &self,
         stream_id: &Identifier,
@@ -435,7 +448,8 @@ impl ClientWrapper {
 #[async_trait]
 impl AsyncDrop for ClientWrapper {
     async fn async_drop(&mut self) {
-        let _ = UserClient::logout_user(self).await;
+        // A drop has no caller to report a failed logout to.
+        let _: Option<()> = UserClient::logout_user(self).await.ok();
     }
 }
 

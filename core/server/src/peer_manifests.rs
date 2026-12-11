@@ -121,7 +121,8 @@ impl PeerManifestLister {
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {
-            interval: (!config.peers.is_empty())
+            interval: config
+                .has_store_peers()
                 .then(|| micros(config.manifest_poll_interval.get_duration())),
             keep_copy: CopySelection::new(config),
             state: Rc::default(),
@@ -446,7 +447,8 @@ fn hand_out<B, MJ, S, SB>(
 /// The shadow partitions whose primary this node is, as their last reported
 /// view names it, grouped by peer stream. A detached shadow topic takes no
 /// new data, and nothing of a retired origin is followed, so both are left
-/// out.
+/// out. So is a linked shadow topic, which follows no manifest: the link
+/// between the clusters appends to its own log.
 fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
     let mut wanted = Vec::new();
     for (stream_id, stream) in &inner.items {
@@ -459,7 +461,10 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
         };
         let mut partitions = HashMap::new();
         for (topic_id, topic) in &stream.topics {
-            let Some(shadow) = topic.shadow.filter(|shadow| !shadow.is_detached()) else {
+            let Some(shadow) = topic
+                .shadow
+                .filter(|shadow| !shadow.is_detached() && !shadow.is_linked())
+            else {
                 continue;
             };
             for partition in &topic.partitions {
@@ -497,7 +502,8 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
 
 /// The shadow partitions whose primary this node is, as their last
 /// reported view names it, of the topics that `keep_copy` holds. Retired
-/// origins and detached shadow topics are in: their copies still serve.
+/// origins and detached shadow topics are in: their copies still serve. A
+/// linked shadow topic is out: it holds its own log, so it has no copy.
 fn copy_targets(
     inner: &StreamsInner,
     place: NodePlace,
@@ -509,7 +515,8 @@ fn copy_targets(
             continue;
         };
         for (topic_id, topic) in &stream.topics {
-            if topic.shadow.is_none() || !keep_copy.holds(&source.origin, &stream.name, &topic.name)
+            if topic.shadow.is_none_or(|shadow| shadow.is_linked())
+                || !keep_copy.holds(&source.origin, &stream.name, &topic.name)
             {
                 continue;
             }
@@ -659,6 +666,7 @@ pub mod selection_fixtures {
 mod tests {
     use super::*;
     use crate::peer_manifests::selection_fixtures::{copying, shadow_streams};
+    use metadata::stm::stamped_slab::WITHOUT_OP;
 
     /// The origin and the peer's topic id of each copy target.
     fn targeted(dc_b_topics: &[&str]) -> Vec<(String, usize)> {
@@ -718,6 +726,57 @@ mod tests {
             owned(&[("dc-c:7", 1)]),
             "the peer's names, not the shadow stream's"
         );
+    }
+
+    #[test]
+    fn given_a_linked_shadow_topic_when_choosing_what_to_follow_and_copy_should_leave_it_out() {
+        let mut inner = shadow_streams();
+        let stream_id = inner
+            .resolve_stream_id(
+                &iggy_binary_protocol::WireIdentifier::named("__shadow_dc-b_orders").unwrap(),
+            )
+            .expect("the shadow stream of dc-b's orders");
+        let linked_topic_id = 2;
+        inner
+            .items
+            .make_mut(stream_id, WITHOUT_OP)
+            .and_then(|stream| stream.topics.get_mut(linked_topic_id))
+            .and_then(|topic| topic.shadow.as_mut())
+            .expect("the shadow topic us")
+            .geo_mode = iggy_common::GeoMode::GeoLink;
+        let place = NodePlace {
+            self_replica_id: 0,
+            replica_count: 1,
+            partition_shards: PartitionShards::new(1, false),
+        };
+
+        let mut followed: Vec<(String, u64, u64)> = wanted(&inner, place)
+            .into_iter()
+            .flat_map(|wanted| {
+                let origin = wanted.origin.clone();
+                let peer_stream_id = wanted.peer_stream_id;
+                wanted
+                    .partitions
+                    .into_keys()
+                    .map(move |prefix| (origin.clone(), peer_stream_id, prefix.topic_id))
+            })
+            .collect();
+        followed.sort();
+        assert_eq!(
+            followed,
+            [
+                ("dc-b".to_owned(), 7, 1),
+                ("dc-b".to_owned(), 8, 1),
+                ("dc-c".to_owned(), 7, 1)
+            ]
+        );
+
+        let copied = copy_targets(&inner, place, &CopySelection::new(&copying(&[])));
+        assert_eq!(copied.len(), 3);
+        assert!(copied.iter().all(|target| {
+            target.namespace.stream_id() != stream_id
+                || target.namespace.topic_id() != linked_topic_id
+        }));
     }
 
     #[test]

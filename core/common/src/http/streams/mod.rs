@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that creates a stream.
 pub mod create_stream;
+/// The command that deletes a stream.
 pub mod delete_stream;
 
 use crate::MAX_NAME_LENGTH;

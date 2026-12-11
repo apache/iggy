@@ -18,12 +18,20 @@
 use crate::{Consumer, PartitionContext};
 use serde::{Deserialize, Serialize};
 
+/// The HTTP body of a consumer offset store. The path names the stream and
+/// the topic.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StoreConsumerOffset {
+    /// The consumer whose offset to store.
     #[serde(flatten)]
     pub consumer: Consumer,
+    /// The partition of the offset, partition 0 when absent.
     pub partition_id: Option<u32>,
+    /// The offset to store.
     pub offset: u64,
+    /// A store captured under this context is refused once the partition is
+    /// deleted or recreated. Without one, the server fences the store with the
+    /// context current when it receives it.
     #[serde(default)]
     pub context: Option<PartitionContext>,
 }

@@ -588,6 +588,10 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   address then names the leader. `getClusterMetadata()` returns the `name` of the cluster
   and its `nodes`, each with a `replica_id`, a `name`, an `ip`, the ports of its
   `endpoints`, a `role` and a `status`.
+- `getClusterIdentity()` returns the `name` of the cluster, its `geo_origin` and its
+  `cluster_uid` as 32 lowercase hex characters. `geo_origin` is null when the node sets no
+  `[geo] origin`, and `cluster_uid` is null until the first metadata operation of the
+  cluster committed.
 - `Iggy\SendMessage::payload` and `Iggy\ReceiveMessage::payload()` copy the payload
   bytes into a PHP string on each read. Cache large payloads in PHP if they will
   be read repeatedly.

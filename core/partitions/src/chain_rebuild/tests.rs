@@ -15,13 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use iggy_object_store::{
     DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, ManifestSegment, MemoryStore,
-    ObjectMeta, ObjectRange, PutBody, PutOptions, SEGMENT_HASH_LEN, TierScope, UserMetadata,
+    ObjectMeta, ObjectRange, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, TierScope,
+    UserMetadata,
 };
 use server_common::yield_to_reactor;
 use std::future::Future;
@@ -45,6 +53,7 @@ fn metadata(start: u64, end: u64) -> SegmentMetadata {
         max_timestamp: 1_000 + end,
         size: (end - start + 1) * 100,
         hash: [u8::try_from(start % 251).unwrap(); SEGMENT_HASH_LEN],
+        starts_after_gap: false,
     }
 }
 
@@ -92,9 +101,11 @@ fn manifest(segments: &[(u64, u64)], trim_point: Option<u64>) -> ManifestRead {
     ManifestRead::Read(PartitionManifest {
         prefix: PREFIX,
         published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: segments.last().map(|(_, end)| *end),
         trim_point,
         segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
         segments: segments
             .iter()
             .map(|&(start, end)| {
@@ -127,6 +138,7 @@ fn remote(start: u64, end: u64) -> ChainRecord {
         hash: metadata.hash,
         crc32c: crc(start),
         source: HashSource::Disk,
+        starts_after_gap: false,
     })
 }
 
@@ -140,6 +152,7 @@ struct Local {
     anchors: BTreeMap<u64, SegmentAnchor>,
     sealed: Vec<(u64, u64)>,
     checkpoint_start: Option<u64>,
+    front_gap_start: Option<u64>,
 }
 
 impl Local {
@@ -152,6 +165,7 @@ impl Local {
             anchors: BTreeMap::new(),
             sealed: Vec::new(),
             checkpoint_start: None,
+            front_gap_start: None,
         }
     }
 
@@ -167,6 +181,7 @@ impl Local {
             anchors: &self.anchors,
             local_sealed: &self.sealed,
             checkpoint_start: self.checkpoint_start,
+            front_gap_start: self.front_gap_start,
         }
     }
 
@@ -798,6 +813,151 @@ fn given_a_gap_without_an_anchor_when_rebuilding_should_refuse_it() {
     );
 }
 
+/// Mark the object keyed `start` of `view` as a segment that starts after a
+/// gap, as its upload did.
+fn mark_after_gap(view: &mut StoreView, start: u64) {
+    let Some(StoredLog::Found {
+        metadata: Ok(metadata),
+        ..
+    }) = view.logs.get_mut(&start)
+    else {
+        panic!("the view holds no object at {start}");
+    };
+    metadata.starts_after_gap = true;
+}
+
+fn remote_after_gap(start: u64, end: u64) -> ChainRecord {
+    let ChainRecord::Remote(record) = remote(start, end) else {
+        unreachable!()
+    };
+    ChainRecord::Remote(SegmentRecord {
+        starts_after_gap: true,
+        ..record
+    })
+}
+
+#[test]
+fn given_a_gap_the_next_object_starts_after_when_rebuilding_should_walk_past_it() {
+    let mut view = view(&[(0, 9), (100, 109), (110, 119)], 0, 120);
+    mark_after_gap(&mut view, 100);
+    let mut local = Local::new(120, 0, Some(119));
+    local.stems = vec![0, 100, 110];
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    assert_eq!(
+        rebuilt.records,
+        vec![remote(0, 9), remote_after_gap(100, 109), remote(110, 119)]
+    );
+    assert_eq!(rebuilt.trim_point, None);
+}
+
+#[test]
+fn given_a_gap_up_to_a_front_that_starts_after_it_when_rebuilding_should_end_before_it() {
+    let view = view(&[(0, 9)], 0, 100);
+    let mut local = Local::new(100, 0, Some(9));
+    local.front_gap_start = Some(10);
+
+    assert_eq!(local.rebuild(&view).unwrap().records, vec![remote(0, 9)]);
+}
+
+#[test]
+fn given_a_log_whose_first_object_starts_after_a_gap_when_rebuilding_should_trim_up_to_it() {
+    let mut view = view(&[(100, 109), (200, 209)], 0, 300);
+    mark_after_gap(&mut view, 100);
+    mark_after_gap(&mut view, 200);
+    let mut local = Local::new(300, 0, Some(209));
+    local.front_gap_start = Some(210);
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    assert_eq!(
+        rebuilt.records,
+        vec![
+            ChainRecord::TrimPoint(99),
+            remote_after_gap(100, 109),
+            remote_after_gap(200, 209)
+        ]
+    );
+    assert_eq!(rebuilt.trim_point, Some(99));
+}
+
+#[test]
+fn given_a_store_without_objects_below_a_front_that_starts_after_a_gap_when_rebuilding_should_trim_up_to_it()
+ {
+    let view = view(&[], 0, 100);
+    let mut local = Local::new(100, 0, None);
+    local.front_gap_start = Some(0);
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    assert_eq!(rebuilt.records, vec![ChainRecord::TrimPoint(99)]);
+}
+
+#[test]
+fn given_a_gap_before_an_object_or_a_front_that_does_not_start_after_one_when_rebuilding_should_refuse()
+ {
+    let unmarked_object = view(&[(0, 9), (100, 109)], 0, 110);
+    assert_eq!(
+        Local::new(110, 0, Some(109)).rebuild(&unmarked_object),
+        Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+
+    let unmarked_front = view(&[(0, 9)], 0, 100);
+    assert_eq!(
+        Local::new(100, 0, Some(99)).rebuild(&unmarked_front),
+        Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+
+    // The mark of a later object says nothing of the one before it.
+    let mut later_mark = view(&[(0, 9), (100, 109), (200, 209)], 0, 210);
+    mark_after_gap(&mut later_mark, 200);
+    assert_eq!(
+        Local::new(210, 0, Some(209)).rebuild(&later_mark),
+        Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+}
+
+/// The front's first batch names where its gap starts, so an object that
+/// lost its tail, or a lost object between the last one and the gap, leaves
+/// the walk below that offset.
+#[test]
+fn given_a_front_whose_gap_does_not_start_after_the_last_object_when_rebuilding_should_refuse() {
+    let after_object = view(&[(0, 9)], 0, 100);
+    for gap_start in [5, 9, 12, 99] {
+        let mut local = Local::new(100, 0, Some(99));
+        local.front_gap_start = Some(gap_start);
+        assert_eq!(
+            local.rebuild(&after_object),
+            Err(lost(10, 99, ChainLostReason::MissingObject)),
+            "gap from {gap_start}"
+        );
+    }
+
+    let mut local = Local::new(100, 0, Some(99));
+    local.front_gap_start = Some(50);
+    assert_eq!(
+        local.rebuild(&view(&[], 0, 100)),
+        Err(lost(0, 99, ChainLostReason::MissingObject)),
+        "a gap that starts above the first offset kept leaves offsets below it unaccounted for"
+    );
+}
+
+/// The mark cannot tell a gap from a gap and a lost object below it. The
+/// `.index` an eviction left of that object can.
+#[test]
+fn given_an_index_left_inside_a_gap_an_object_starts_after_when_rebuilding_should_refuse() {
+    let mut view = view(&[(0, 9), (100, 109)], 0, 110);
+    mark_after_gap(&mut view, 100);
+    let mut local = Local::new(110, 0, Some(109));
+    local.stems = vec![0, 10, 100];
+
+    assert_eq!(
+        local.rebuild(&view),
+        Err(lost(10, 99, ChainLostReason::StrayFile { start: 10 }))
+    );
+}
+
 #[test]
 fn given_an_object_that_reaches_the_local_front_when_rebuilding_should_refuse() {
     let view = view(&[(0, 9), (10, 24)], 0, 20);
@@ -959,7 +1119,9 @@ async fn given_a_store_when_reading_its_view_should_list_head_and_read_the_manif
             crc32c: zeros_crc32c(segment.size),
             ..segment
         }),
-        other => other,
+        other @ (ChainRecord::Sealed(_) | ChainRecord::TrimPoint(_) | ChainRecord::Advanced(_)) => {
+            other
+        }
     };
     assert_eq!(
         local.rebuild(&view).unwrap().records,
@@ -1385,7 +1547,7 @@ impl ObjectStore for SlowHeads {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&self.store, key, body, options).await
     }
 
@@ -1447,7 +1609,7 @@ impl ObjectStore for HeadBeforeReplace {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         ObjectStore::put(&self.store, key, body, options).await
     }
 

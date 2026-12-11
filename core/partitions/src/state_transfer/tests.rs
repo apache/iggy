@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use super::*;
 use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
@@ -52,7 +59,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             &snapshot[..8],
             geo_positions[0],
         ),
-        (12, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (13, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
     );
 }
 
