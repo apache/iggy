@@ -78,7 +78,7 @@ pub fn encode_request_header(
         RequestHeader::for_request(code, session.client_id(), request_id, session_id, payload)
             .map_err(|_| IggyError::InvalidConfiguration)?;
     if operation == Operation::Register {
-        header.request_checksum = session.register_request_identifier()?;
+        header.request_checksum = session.register_request_identifier(header.request_checksum);
     }
     debug_assert_eq!(header.operation, operation);
     Ok((header, header.size as usize))
@@ -763,17 +763,19 @@ mod tests {
 
     #[test]
     fn given_register_retry_when_encoding_again_should_keep_request_identifier() {
-        let mut session = ConsensusSession::with_client_id(42);
         let payload = Bytes::from_static(b"login-body");
-        let first = encode_request_header(&mut session, LOGIN_REGISTER_CODE, &payload)
-            .expect("first register")
-            .0;
-        let retry = encode_request_header(&mut session, LOGIN_REGISTER_CODE, &payload)
-            .expect("register retry")
-            .0;
-        assert_ne!(first.request_checksum, 0);
-        assert_eq!(retry.request_checksum, first.request_checksum);
-        assert_eq!(retry.request, first.request);
+        for code in [LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE] {
+            let mut session = ConsensusSession::with_client_id(42);
+            let first = encode_request_header(&mut session, code, &payload)
+                .expect("first register")
+                .0;
+            let retry = encode_request_header(&mut session, code, &payload)
+                .expect("register retry")
+                .0;
+            assert_ne!(first.request_checksum, 0);
+            assert_eq!(retry.request_checksum, first.request_checksum);
+            assert_eq!(retry.request, first.request);
+        }
     }
 
     #[test]
