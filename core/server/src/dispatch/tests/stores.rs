@@ -788,6 +788,17 @@ async fn given_a_fetch_when_resolving_progress_should_take_the_lane_of_each_part
             "{targets:?} with auto-commit {auto_commit}"
         );
     }
+    for (strategy, auto_commit, takes_lane) in [
+        (next(), false, true),
+        (offset(), true, true),
+        (offset(), false, false),
+        (WirePollingStrategy::chain_after(3), false, false),
+    ] {
+        assert_eq!(
+            progress_keys(&shard, &root_fetch(1, auto_commit, &[(2, strategy)])),
+            takes_lane.then(|| ProgressKeys::One(poll_lanes.as_slice()[0]))
+        );
+    }
     assert_eq!(
         progress_keys(
             &shard,

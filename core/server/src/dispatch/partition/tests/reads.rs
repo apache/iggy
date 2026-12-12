@@ -585,7 +585,13 @@ async fn poll_attached(
         &request,
         resolved_poll,
         attachment,
-        transport_client_id,
+        shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .poll_metadata(namespace, None, transport_client_id)
+            .unwrap(),
     )
     .await
 }

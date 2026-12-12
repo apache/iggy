@@ -791,6 +791,43 @@ async fn assert_refused_first_read_reads_again(limits: DeferredPollConfig) {
 }
 
 #[compio::test]
+async fn given_an_early_reply_when_a_middle_target_is_refused_should_keep_section_order() {
+    let fixture = Fixture::new(3);
+    let record = stored_batch_record(None);
+    let wire = FetchMessagesRequest {
+        min_count: 1,
+        ..fetch_of(
+            (0..3)
+                .map(|id| fixture.target(id, WirePollingStrategy::next()))
+                .collect(),
+        )
+    };
+    let fetch = fixture.fetch(&wire);
+    let mut fetch = pin!(fetch);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+    let (offsets, mut reads) = fixture.offsets_and_reads();
+    reads
+        .remove(&0)
+        .unwrap()
+        .answer(served(fixture.context(0), whole(&record)));
+    offsets.answer(BTreeMap::from([
+        (0, nothing_new()),
+        (1, PartitionReadReply::Rejected(IggyError::NotPrimary)),
+        (2, nothing_new()),
+    ]));
+    let reply = fetch.await.unwrap().into_contiguous();
+    let sections = sections(reply.as_slice());
+    assert_eq!(sections.len(), 3);
+    assert_eq!(sections[0].header, fixture.served_header(0, record.len()));
+    assert_eq!(sections[0].records, record.as_slice());
+    assert_eq!(sections[1].header.partition_id, 1);
+    assert_eq!(sections[1].header.status, IggyError::NotPrimary.as_code());
+    assert_eq!(sections[2].header.partition_id, 2);
+    assert_eq!(sections[2].header.next_offset, CURRENT_OFFSET + 1);
+    assert_eq!(sections[2].records, b"");
+}
+
+#[compio::test]
 async fn given_a_first_read_that_returns_messages_beside_a_partition_that_cannot_serve_yet_should_leave_it_out()
  {
     let fixture = Fixture::new(2);
