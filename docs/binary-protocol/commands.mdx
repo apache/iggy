@@ -240,7 +240,7 @@ The peer answers for a linked shadow topic whose stream came from `origin_cluste
 [stream_id: Identifier][topic_id: Identifier][partition_id: u32][segments_count: u32]
 ```
 
-Deletes up to `segments_count` oldest sealed segments of the partition. The active segment is retained.
+The server accepts any `u32` for `segments_count`. It deletes up to that many of the partition's oldest sealed segments and keeps the active segment. A count of zero leaves the partition unchanged.
 
 ### Messages
 
