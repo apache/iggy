@@ -950,6 +950,7 @@ class PollRouterTest {
                     .release();
             lost.replies.add(CompletableFuture.failedFuture(new IggyConnectionException("Connection reset")));
             coordinator.routePort = PRIMARY_PORT + 1;
+            coordinator.routeView++;
             next.routeReply = coordinator.sendRouted(
                     GET_PARTITION_ROUTE_CODE,
                     Unpooled.EMPTY_BUFFER,

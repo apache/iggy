@@ -20,13 +20,20 @@
 package org.apache.iggy.client.blocking;
 
 import org.apache.iggy.cluster.ClusterIdentity;
+import org.apache.iggy.cluster.ClusterMembers;
 import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterMutation;
+import org.apache.iggy.cluster.ClusterOperation;
+import org.apache.iggy.cluster.ClusterOperationSelector;
+import org.apache.iggy.cluster.ClusterRequest;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.system.Stats;
 
 import java.util.List;
@@ -87,4 +94,64 @@ public interface SystemClient {
     List<ClientInfo> getClients();
 
     String ping();
+
+    default ClusterMembers getClusterMembersPage(PageQuery query) {
+        throw new IggyOperationNotSupportedException(
+                "getClusterMembersPage", getClass().getSimpleName());
+    }
+
+    default ClusterOperation getClusterOperation(ClusterOperationSelector selector, PageQuery query) {
+        throw new IggyOperationNotSupportedException(
+                "getClusterOperation", getClass().getSimpleName());
+    }
+
+    default ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "admitClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
+        throw new IggyOperationNotSupportedException(
+                "cancelClusterOperation", getClass().getSimpleName());
+    }
+
+    default ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request) {
+        throw new IggyOperationNotSupportedException(
+                "moveClusterPartition", getClass().getSimpleName());
+    }
+
+    default ClusterMutation evacuateClusterNode(ClusterRequest.EvacuateClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "evacuateClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request) {
+        throw new IggyOperationNotSupportedException(
+                "redistributeClusterNodes", getClass().getSimpleName());
+    }
+
+    default ClusterMutation replaceClusterNode(ClusterRequest.ReplaceClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "replaceClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation maintainClusterNode(ClusterRequest.MaintainClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "maintainClusterNode", getClass().getSimpleName());
+    }
+
+    default ClusterMutation promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request) {
+        throw new IggyOperationNotSupportedException(
+                "promoteMetadataVoters", getClass().getSimpleName());
+    }
+
+    default ClusterMutation removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request) {
+        throw new IggyOperationNotSupportedException(
+                "removeMetadataVoter", getClass().getSimpleName());
+    }
+
+    default ClusterMutation activateRelease(ClusterRequest.ActivateRelease request) {
+        throw new IggyOperationNotSupportedException(
+                "activateRelease", getClass().getSimpleName());
+    }
 }

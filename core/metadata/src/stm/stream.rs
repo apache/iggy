@@ -19,7 +19,7 @@
 //! groups, with the pending deletes, the shadow and cluster state, and the
 //! segment list that share its snapshot.
 
-use crate::stm::cluster::ClusterState;
+use crate::stm::cluster::{ClusterState, node_mask};
 use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_configuration};
 
 use crate::stm::consumer_group::{
@@ -412,12 +412,15 @@ pub(crate) struct PlacementIndex {
     pub(crate) created_primaries: BTreeMap<u8, u64>,
     /// Partitions with a member list, once for every node storing them.
     pub(crate) stored_replicas: BTreeMap<u8, u64>,
+    member_masks: BTreeMap<u32, u64>,
+    pub(crate) layout_revision: u64,
+    pub(crate) feasibility: crate::placement_plan::LayoutCache,
     /// Every committed partition.
     pub(crate) partitions: usize,
 }
 
 impl PlacementIndex {
-    fn build(items: &IdSlab<Arc<Stream>>) -> Self {
+    pub(crate) fn build(items: &IdSlab<Arc<Stream>>) -> Self {
         let mut index = Self::default();
         for partition in items
             .iter()
@@ -429,8 +432,26 @@ impl PlacementIndex {
         index
     }
 
+    pub(crate) fn layouts(&self, static_roster: u32) -> impl ExactSizeIterator<Item = u32> {
+        self.member_masks
+            .keys()
+            .map(move |&mask| if mask == 0 { static_roster } else { mask })
+    }
+
+    pub(crate) fn layouts_from(&self, first: u32) -> impl Iterator<Item = u32> {
+        self.member_masks.range(first..).map(|(&mask, _)| mask)
+    }
+
     fn insert(&mut self, partition: &Partition) {
         self.partitions += 1;
+        let mask = partition
+            .members
+            .map_or(0, |members| node_mask(members.nodes()));
+        let count = self.member_masks.entry(mask).or_default();
+        if *count == 0 {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        }
+        *count += 1;
         let Some(members) = partition.members else {
             *self
                 .created_views
@@ -456,6 +477,12 @@ impl PlacementIndex {
             }
         }
         self.partitions = self.partitions.saturating_sub(1);
+        decrement(
+            &mut self.member_masks,
+            &partition
+                .members
+                .map_or(0, |members| node_mask(members.nodes())),
+        );
         let Some(members) = partition.members else {
             decrement(&mut self.created_views, &partition.view_floor());
             return;
@@ -478,7 +505,7 @@ pub(crate) struct CatalogCounts {
 }
 
 impl CatalogCounts {
-    fn build(items: &IdSlab<Arc<Stream>>) -> Self {
+    pub(crate) fn build(items: &IdSlab<Arc<Stream>>) -> Self {
         let mut counts = Self::default();
         for (_, topic) in items.iter().flat_map(|(_, stream)| stream.topics.iter()) {
             counts.topics += 1;
@@ -2014,7 +2041,9 @@ impl StreamsInner {
         );
     }
 
-    fn committed_partition(&self, namespace: IggyNamespace) -> Option<&Partition> {
+    /// The current partition at this namespace, including its creation revision.
+    #[must_use]
+    pub fn committed_partition(&self, namespace: IggyNamespace) -> Option<&Partition> {
         let topic = self
             .items
             .get(namespace.stream_id())?

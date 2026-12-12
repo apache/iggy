@@ -287,6 +287,7 @@ func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, 
 		if err == nil {
 			c.session.SetBindSecret(secret)
 			c.sessionUserID = registered.UserID
+			c.sessionProtocol = vsr.ServerProtocol(registered.ServerProtocolVersion)
 			c.rememberedLogin = NewAutoLogin(credentials)
 			c.loggedOut = false
 			c.observeMetadata(&reply.header)
@@ -295,7 +296,13 @@ func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, 
 		if err != nil {
 			return nil, err
 		}
-		link.markBound(fence)
+		if registered.ServerProtocolVersion >= vsr.PlacementStatusProtocol {
+			if err := c.bindLink(ctx, link); err != nil {
+				return nil, err
+			}
+		} else {
+			link.markBound(fence)
+		}
 		return &iggcon.IdentityInfo{UserId: registered.UserID}, nil
 	}
 }
@@ -397,17 +404,35 @@ func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
 	identity := consumerSession{client: c.session.ClientID(), session: c.session.SessionID(), watermark: c.metadataWatermark.Load()}
 	secret := c.session.BindSecret()
 	fence := c.sessionFence
+	protocol := max(c.sessionProtocol, vsr.ProtocolVersionMin)
 	c.mtx.Unlock()
 	if link.isBound(fence) {
 		return nil
 	}
-	body, err := vsr.SerializeBindSession(identity.bytes(), iggcon.Version, secret)
-	if err != nil {
-		return err
-	}
+	fallback := false
 	for {
+		body, err := vsr.SerializeBindSessionAt(identity.bytes(), iggcon.Version, secret, protocol)
+		if err != nil {
+			return err
+		}
 		response, err := c.readOnLink(ctx, link, command.BindSessionCode, body, nil)
+		if errors.Is(err, ierror.ErrIncompatibleProtocolVersion) && protocol != vsr.ProtocolVersionMin {
+			protocol = vsr.ProtocolVersionMin
+			fallback = true
+			c.mtx.Lock()
+			if c.sessionFence == fence {
+				c.sessionProtocol = protocol
+			}
+			c.mtx.Unlock()
+			if !linkReady(link) {
+				return ierror.ErrTransientNotAccepted
+			}
+			continue
+		}
 		if errors.Is(err, ierror.ErrTransientNotAccepted) || errors.Is(err, ierror.ErrNotPrimary) {
+			if !linkReady(link) {
+				return err
+			}
 			if err = c.pause(ctx, reconnectDelay(replayInterval, 0)); err != nil {
 				return err
 			}
@@ -432,7 +457,12 @@ func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
 		if !valid {
 			return ierror.ErrSessionMismatch
 		}
-		link.markBound(fence)
+		negotiated := vsr.ServerProtocol(bound.ServerProtocolVersion)
+		if !fallback && negotiated != protocol {
+			protocol = negotiated
+			continue
+		}
+		link.bindProtocol(fence, protocol)
 		return nil
 	}
 }
@@ -459,6 +489,7 @@ func (c *IggyTcpClient) resetSessionLocked(forget bool) {
 
 func (c *IggyTcpClient) invalidateSessionLocked() {
 	c.sessionFence++
+	c.sessionProtocol = vsr.ProtocolVersionMin
 	c.operations.reset()
 	c.polls.reset()
 	c.groups.clear()

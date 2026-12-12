@@ -35,7 +35,7 @@ use consensus::{
     build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
     register_preflight, request_preflight,
 };
-use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
 
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
 use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
@@ -877,6 +877,16 @@ where
             .is_some_and(|group| group.sequencer().current_sequence() == 0)
         {
             return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        if matches!(
+            request,
+            ReportClusterTransitionRequest::AdvancePlacement {
+                step: WirePlacementStep::Move { .. },
+                ..
+            }
+        ) {
+            self.check_pending_placement_changes()
+                .map_err(|_| MetadataSubmitError::InProgress)?;
         }
         let reply = self
             .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())

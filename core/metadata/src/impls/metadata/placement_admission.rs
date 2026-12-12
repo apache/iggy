@@ -17,9 +17,9 @@
 
 use super::{
     IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
-    pending_headers, resolve_acting_user_id, validate_partitions_limit,
+    resolve_acting_user_id, validate_partitions_limit,
 };
-use crate::impls::placement::PlacementCounts;
+use crate::impls::placement::{PlacementCounts, draining_nodes};
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
@@ -59,6 +59,31 @@ where
             Error = iggy_common::IggyError,
         >,
 {
+    pub(super) fn check_pending_placement_changes(&self) -> Result<(), IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let changes = pending_headers(consensus, |header| {
+            changes_membership(header)
+                || matches!(
+                    header.operation,
+                    Operation::CreateTopicWithAssignments
+                        | Operation::CreatePartitionsWithAssignments
+                        | Operation::ShadowTopic
+                        | Operation::CompleteLifecycle
+                        | Operation::DeleteStream
+                        | Operation::DeleteTopic
+                        | Operation::DeletePartitions
+                )
+        })?;
+        if changes.is_empty() {
+            Ok(())
+        } else {
+            Err(IggyError::TransientNotAccepted)
+        }
+    }
+
     /// Merge locally published normal views without treating missing reports as
     /// failures. Incarnation checks keep deleted namespaces from transferring load.
     pub fn observe_partition_views(&self, reports: &[PartitionPlacementView]) {
@@ -360,9 +385,10 @@ where
         }
         let racks = streams.read(|inner| {
             self.placement.borrow().racks_with(
-                inner.cluster.bound_nodes().filter_map(|admission| {
-                    Some((admission.slot.get(), admission.rack.as_deref()?))
-                }),
+                inner
+                    .cluster
+                    .bound_nodes()
+                    .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
             )
         });
         Some(PlacementContext {
@@ -433,9 +459,10 @@ where
             let stream = inner.resolve_stream_id(stream_id)?;
             let topic = inner.resolve_topic_id(stream, topic_id)?;
             let topic = inner.items.get(stream)?.topics.get(topic)?;
-            Some(topic.effective_replication_factor(inner.cluster.static_roster_size()))
+            let factor = topic.effective_replication_factor(inner.cluster.static_roster_size());
+            Some((factor, draining_nodes(inner)))
         });
-        let Some(factor) = committed else {
+        let Some((factor, draining)) = committed else {
             let creating_topic = self
                 .pending_placement_headers()?
                 .iter()
@@ -446,6 +473,16 @@ where
                 Ok(None)
             };
         };
+        if factor.is_none() && draining != 0 {
+            let nodes = self
+                .static_roster
+                .get()
+                .or_else(|| self.consensus.as_ref().map(VsrConsensus::replica_count))
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if draining.trailing_zeros() < u32::from(nodes) {
+                return Err(IggyError::TransientNotAccepted);
+            }
+        }
         factor
             .map(|factor| u8::try_from(factor).map_err(|_| IggyError::InvalidReplicationFactor))
             .transpose()
@@ -472,13 +509,58 @@ where
         self.placement.borrow_mut().prune(|op, checksum| {
             op > consensus.commit_min() && consensus.pipeline_holds_entry(op, checksum)
         });
-        pending_headers(consensus, |header| {
-            matches!(
-                header.operation,
-                Operation::CreateTopicWithAssignments
-                    | Operation::CreatePartitionsWithAssignments
-                    | Operation::ShadowTopic
-            )
-        })
+        let headers = pending_headers(consensus, |header| {
+            changes_membership(header)
+                || matches!(
+                    header.operation,
+                    Operation::CreateTopicWithAssignments
+                        | Operation::CreatePartitionsWithAssignments
+                        | Operation::ShadowTopic
+                )
+        })?;
+        if headers.iter().any(changes_membership) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        Ok(headers)
     }
+}
+
+const fn changes_membership(header: &PrepareHeader) -> bool {
+    matches!(
+        header.operation,
+        Operation::ManageClusterResolved
+            | Operation::BindClusterNode
+            | Operation::ReportClusterTransition
+    )
+}
+
+/// Headers that `keep` selects among the ops prepared after `commit_min`,
+/// oldest first. Refuses while one of those ops is missing from the pipeline:
+/// it could be a create that the caller has to count.
+pub(super) fn pending_headers<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    keep: impl Fn(&PrepareHeader) -> bool,
+) -> Result<Vec<PrepareHeader>, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    consensus.with_pipeline(|pipeline| {
+        let committed = consensus.commit_min();
+        let sequence = consensus.sequencer().current_sequence();
+        if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        let mut headers = Vec::new();
+        for op in committed.saturating_add(1)..=sequence {
+            let header = pipeline
+                .entry_by_op(op)
+                .ok_or(IggyError::TransientNotAccepted)?
+                .header;
+            if keep(&header) {
+                headers.push(header);
+            }
+        }
+        Ok(headers)
+    })
 }

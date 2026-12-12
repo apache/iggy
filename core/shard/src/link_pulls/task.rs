@@ -740,13 +740,14 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             let mut by_node: BTreeMap<u8, Vec<ReadTarget>> = BTreeMap::new();
             let mut unrouted = Vec::new();
-            for target in targets {
-                let key = PartitionKey {
-                    stream_id: stream_id.clone(),
-                    topic_id: topic_id.clone(),
-                    partition_id: target.partition_id,
-                };
-                match link.link().partition_route(&key).await {
+            let keys = targets.iter().map(|target| PartitionKey {
+                stream_id: stream_id.clone(),
+                topic_id: topic_id.clone(),
+                partition_id: target.partition_id,
+            });
+            let routes = link.link().partition_routes(keys).await;
+            for (target, route) in targets.into_iter().zip(routes) {
+                match route {
                     Ok(route) => by_node
                         .entry(route.primary_replica)
                         .or_default()

@@ -24,10 +24,12 @@ import { HEADER_SIZE, REQUEST_OFFSET, encodeRequestHeader, type PartitionContext
 import { Operation, operationForCode } from './operation.js';
 import {
   deserializeLoginRegister,
+  IGGY_PROTOCOL_VERSION_MIN,
   serializeBindSession,
   serializeLoginRegister,
   serializeLoginRegisterWithPat,
   SESSION_IDENTITY_BYTES,
+  type LoginRegisterResponse
 } from './register.js';
 import { decodeResponse } from './reply.js';
 import { ConsensusSession } from './session.js';
@@ -43,6 +45,7 @@ const UNAUTHENTICATED = 40;
 
 export class VsrSession {
   private state: ConsensusSession;
+  private protocol = IGGY_PROTOCOL_VERSION_MIN;
 
   constructor(clientId?: bigint) {
     this.state = new ConsensusSession(clientId);
@@ -50,10 +53,19 @@ export class VsrSession {
 
   reset(): void {
     this.state.reset();
+    this.protocol = IGGY_PROTOCOL_VERSION_MIN;
   }
 
   bind(session: bigint): void {
     this.state.bind(session);
+  }
+
+  get protocolVersion(): number {
+    return this.protocol;
+  }
+
+  setProtocolVersion(version: number): void {
+    this.protocol = version >>> 0;
   }
 
   get hasActivity(): boolean {
@@ -72,11 +84,11 @@ export class VsrSession {
     return this.state.bindSecret;
   }
 
-  bindPayload(identity: Buffer): Buffer {
-    return serializeBindSession(identity, SDK_VERSION, this.state.bindSecret);
+  bindPayload(identity: Buffer, protocolVersion = this.protocol): Buffer {
+    return serializeBindSession(identity, SDK_VERSION, this.state.bindSecret, protocolVersion);
   }
 
-  resumePayload(metadataWatermark: bigint): Buffer | undefined {
+  resumePayload(metadataWatermark: bigint, protocolVersion = this.protocol): Buffer | undefined {
     if (this.state.session === null)
       return undefined;
     const identity = Buffer.alloc(SESSION_IDENTITY_BYTES);
@@ -84,7 +96,7 @@ export class VsrSession {
     identity.writeBigUInt64LE(this.state.clientId >> 64n, SESSION_IDENTITY_OFFSET.clientHigh);
     identity.writeBigUInt64LE(this.state.session, SESSION_IDENTITY_OFFSET.session);
     identity.writeBigUInt64LE(metadataWatermark, SESSION_IDENTITY_OFFSET.metadataWatermark);
-    return this.bindPayload(identity);
+    return this.bindPayload(identity, protocolVersion);
   }
 
   encode(command: number, payload: Buffer, context?: PartitionContext): Buffer {
@@ -143,27 +155,33 @@ export const decodeVsrResponse = (
   return { status: 0, length: data.length, data };
 };
 
+export const readRegisteredResponse = (response: CommandResponse): LoginRegisterResponse =>
+  deserializeLoginRegister(response.data);
+
 export const readRegisteredSession = (response: CommandResponse): bigint =>
   deserializeLoginRegister(response.data).session;
 
 export const prepareVsrCommand = (
   command: number,
   payload: Buffer,
-  bindSecret: Buffer
+  bindSecret: Buffer,
+  protocolVersion = IGGY_PROTOCOL_VERSION_MIN
 ): { command: number, payload: Buffer } => {
   if (command === COMMAND_CODE.LoginUser) {
     const username = readWireName(payload, 0);
     const password = readWireName(payload, username.next);
     return {
       command: COMMAND_CODE.LoginRegister,
-      payload: serializeLoginRegister(username.value, password.value, SDK_VERSION, bindSecret),
+      payload: serializeLoginRegister(
+        username.value, password.value, SDK_VERSION, bindSecret, protocolVersion
+      ),
     };
   }
   if (command === COMMAND_CODE.LoginWithAccessToken) {
     const token = readWireName(payload, 0);
     return {
       command: COMMAND_CODE.LoginRegisterWithAccessToken,
-      payload: serializeLoginRegisterWithPat(token.value, SDK_VERSION, bindSecret),
+      payload: serializeLoginRegisterWithPat(token.value, SDK_VERSION, bindSecret, protocolVersion),
     };
   }
   return { command, payload };

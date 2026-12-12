@@ -32,12 +32,14 @@ services:
       - RUSTFLAGS=-C linker=gcc
     volumes:
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
+      - ./scenarios/cluster_scaling.feature:/app/features/cluster_scaling.feature
     command:
       - sh
       - -c
       - |
         case "$$BDD_FEATURE" in
           deferred_polling)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test deferred_polling ;;
+          cluster_scaling)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test cluster_scaling ;;
           *)                  cargo test -p bdd --features "$$BDD_RUST_FEATURES" ;;
         esac
     networks:
@@ -54,6 +56,7 @@ services:
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
+      - ./scenarios/cluster_scaling.feature:/app/features/cluster_scaling.feature
     working_dir: /app
     command:
       - sh
@@ -61,6 +64,7 @@ services:
       - |
         case "$$BDD_FEATURE" in
           deferred_polling)       TEST_PATH='tests/test_deferred_polling.py' ;;
+          cluster_scaling)       TEST_PATH='tests/test_cluster_scaling.py' ;;
           *)                      TEST_PATH='tests/' ;;
         esac
         uv run --project /workspace/bdd/python pytest $$TEST_PATH -v
@@ -77,12 +81,14 @@ services:
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
+      - ./scenarios/cluster_scaling.feature:/app/features/cluster_scaling.feature
     command:
       - sh
       - -c
       - |
         case "$$BDD_FEATURE" in
           deferred_polling) GROUP='--group deferred-polling' ;;
+          cluster_scaling) GROUP='--group cluster-scaling' ;;
           *)                GROUP='' ;;
         esac
         ./scripts/test.sh --configuration /workspace/bdd/php/phpunit.xml.dist $$GROUP
@@ -118,6 +124,7 @@ services:
       - |
         case "$$BDD_FEATURE" in
           deferred_polling)       TAGS='--tags @deferred-polling' ;;
+          cluster_scaling)       TAGS='--tags @cluster-scaling' ;;
           *)                      TAGS='' ;;
         esac
         npm run test:bdd -- $$TAGS
@@ -140,6 +147,7 @@ services:
         FILTER=""
         case "$$BDD_FEATURE" in
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
+          cluster_scaling)   FILTER='--filter-trait Category=cluster-scaling' ;;
         esac
         dotnet test $$FILTER
     networks:
@@ -156,12 +164,14 @@ services:
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
+      - ./scenarios/cluster_scaling.feature:/app/features/cluster_scaling.feature
     command:
       - sh
       - -c
       - |
         case "$$BDD_FEATURE" in
           deferred_polling)   export CUCUMBER_FILTER_TAGS='@deferred-polling' ;;
+          cluster_scaling)   export CUCUMBER_FILTER_TAGS='@cluster-scaling' ;;
         esac
         gradle --no-daemon test
     networks:
@@ -190,6 +200,7 @@ services:
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
+      - ./scenarios/cluster_scaling.feature:/app/features/cluster_scaling.feature
     networks:
       - iggy-bdd-network
 

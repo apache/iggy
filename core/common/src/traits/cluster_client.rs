@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterIdentity, ClusterMembers,
     ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
     EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
@@ -82,9 +82,22 @@ pub trait ClusterClient {
     ) -> Result<ClusterMutation, IggyError>;
     /// Cancel a pending admission and revoke its grant, or stop a placement
     /// operation from starting more moves. Moves already started run to completion.
+    #[expect(
+        deprecated,
+        reason = "forward to existing ClusterClient implementations"
+    )]
+    fn cancel_cluster_operation<'a>(
+        &'a self,
+        cancellation: &'a CancelClusterOperation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ClusterMutation, IggyError>> + Send + 'a>>
+    {
+        self.cancel_cluster_admission(cancellation)
+    }
+    /// Alias for [`Self::cancel_cluster_operation`].
+    #[deprecated(note = "use cancel_cluster_operation")]
     async fn cancel_cluster_admission(
         &self,
-        cancellation: &CancelClusterAdmission,
+        cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError>;
     /// Start moving one partition to another ordered set of as many nodes.
     /// The mutation names the primary node of the target. A partition takes

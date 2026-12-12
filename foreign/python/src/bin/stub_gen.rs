@@ -76,6 +76,14 @@ fn main() -> Result<()> {
     // The same split hits a pyclass-typed field of a complex enum variant.
     content = content.replace("apacheMetadataChangeCursor", "MetadataChangeCursor");
     content = content.replace("apacheAutoCommit", "AutoCommit");
+    for module in stub.modules.values() {
+        for class in module.class.values() {
+            let prefixed = format!("-> apache{}:", class.name);
+            if content.contains(&prefixed) {
+                content = content.replace(&prefixed, &format!("-> {}:", class.name));
+            }
+        }
+    }
     // The runtime creates a str-backed Enum, whose str() differs from StrEnum.
     content.push_str("\nclass Durability(str, enum.Enum):  # noqa: UP042\n    REPLICATED = 'replicated'\n    PERSISTED = 'persisted'\n");
 

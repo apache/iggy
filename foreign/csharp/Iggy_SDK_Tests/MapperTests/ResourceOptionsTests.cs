@@ -449,10 +449,12 @@ public sealed class ResourceOptionsTests
         Assert.Equal(VsrError.CANNOT_MODIFY_ROOT_USER,
             constants.GetProperty("error_codes").GetProperty("cannot_modify_root_user").GetInt32());
         var version = constants.GetProperty("protocol_version");
-        Assert.Equal(LoginRegister.PROTOCOL_VERSION, version.GetProperty("packed").GetUInt32());
+        Assert.Equal(LoginRegister.PLACEMENT_STATUS_PROTOCOL, version.GetProperty("packed").GetUInt32());
         Assert.Equal(LoginRegister.PROTOCOL_VERSION_MAJOR, version.GetProperty("major").GetInt32());
         Assert.Equal(LoginRegister.PROTOCOL_VERSION_MINOR, version.GetProperty("minor").GetInt32());
-        Assert.Equal(LoginRegister.PROTOCOL_VERSION_PATCH, version.GetProperty("patch").GetInt32());
+        Assert.Equal(4, version.GetProperty("patch").GetInt32());
+        Assert.Equal(LoginRegister.PROTOCOL_VERSION_MIN,
+            constants.GetProperty("protocol_version_min").GetProperty("packed").GetUInt32());
 
         Dictionary<string, int> codes = typeof(CommandCodes)
             .GetFields(BindingFlags.NonPublic | BindingFlags.Static)

@@ -168,6 +168,14 @@ final class LeaderAwareness {
                 .toList();
     }
 
+    static boolean requiresReplicaAddresses(ClusterMetadata metadata, Set<Integer> previous) {
+        var nodes = metadata.nodes();
+        return nodes.size() > 1
+                || (nodes.size() == 1
+                        && !previous.isEmpty()
+                        && !previous.contains(nodes.get(0).replicaId()));
+    }
+
     /**
      * The endpoint to dial for a node of this roster. A single node advertises
      * its own view of its address, such as a bind address or a container name,

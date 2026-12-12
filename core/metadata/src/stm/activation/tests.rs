@@ -20,7 +20,7 @@ use crate::impls::metadata::IggySnapshot;
 use crate::stm::ApplyContext;
 use crate::stm::cluster::tests::{
     STATIC_ROSTER, apply_at, cancel, client, learner_fixture, movable, move_partition, promote,
-    publish, remove_voter, reply, report,
+    publish, remove_voter, reply, report, resolved_request,
 };
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::{
@@ -30,9 +30,15 @@ use crate::stm::snapshot::{
 use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::store_duties::{StoreClaim, StoreRelease};
 use crate::stm::stream::Streams;
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
 };
+use iggy_binary_protocol::requests::streams::CreateStreamRequest;
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicRequest, CreateTopicWithAssignmentsRequest,
+};
+use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireIdentifier, WireName, WireOptions};
 
 fn activate(request_id: u128, expected_revision: u64) -> ManageClusterResolvedRequest {
     ManageClusterResolvedRequest {
@@ -207,6 +213,16 @@ fn given_activation_intent_when_retrying_should_preserve_the_original_revision_a
     let repeated = reply(&apply_at(&mut inner, &request, client(21)));
     assert_eq!(repeated.operation_id, first.operation_id);
     assert!(repeated.existing);
+    let reused = resolved_request(
+        91,
+        inner.cluster.revision,
+        WireClusterAction::ReplaceNode { node: 0, spare: 1 },
+    );
+    inner.cluster.admit_replacement(&reused, 1, &inner).unwrap();
+    assert_eq!(
+        apply_at(&mut inner, &reused, client(22)).code,
+        u32::from(ManageClusterResult::RequestMismatch),
+    );
     request.request.expected_revision = 20;
     assert_eq!(
         apply_at(&mut inner, &request, client(22)).code,
@@ -487,6 +503,128 @@ fn given_an_ordered_activation_barrier_when_capturing_should_require_the_new_sna
         MetadataSnapshot::decode(&missing.encode().unwrap()),
         Err(SnapshotError::InvalidState(_))
     ));
+}
+
+#[test]
+fn given_three_voters_when_activating_rf3_should_fit_4679_partitions_and_refuse_the_next() {
+    assert_eq!(HISTORY_ENTRIES, 32_768);
+    for partitions in [4_679_u32, 4_680] {
+        let mut inner = StreamsInner::new();
+        let stream = CreateStreamRequest {
+            name: WireName::new("s").unwrap(),
+            options: WireOptions::empty(),
+        };
+        assert_eq!(apply_at(&mut inner, &stream, client(1)).code, 0);
+        for slot in 0..3 {
+            let bind = ReportClusterTransitionRequest::BindStaticDisk {
+                slot,
+                incarnation: 0x10 + u128::from(slot),
+            };
+            assert_eq!(report(&mut inner, bind, 2 + u64::from(slot)).code, 0);
+        }
+        for topic_id in 0..partitions.div_ceil(MAX_PARTITIONS_PER_REQUEST) {
+            let count = (partitions - topic_id * MAX_PARTITIONS_PER_REQUEST)
+                .min(MAX_PARTITIONS_PER_REQUEST);
+            let topic = CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    partitions_count: count,
+                    name: WireName::new(format!("t{topic_id}")).unwrap(),
+                    options: WireOptions::empty(),
+                },
+                derived_options: WireOptions::empty(),
+                partitions: (0..count)
+                    .map(|partition_id| CreatedPartitionAssignment {
+                        partition_id,
+                        consensus_group_id: IggyNamespace::new(
+                            0,
+                            topic_id as usize,
+                            partition_id as usize,
+                        )
+                        .inner(),
+                        initial_view: 0,
+                        members: Vec::new(),
+                    })
+                    .collect(),
+            };
+            assert_eq!(
+                apply_at(&mut inner, &topic, client(5 + u64::from(topic_id))).code,
+                0
+            );
+        }
+        assert_eq!(inner.placement_index.partitions, partitions as usize);
+        let before = inner.cluster.clone();
+        let request = activate(91, before.revision);
+        let result = apply_at(&mut inner, &request, client(20));
+        if partitions == 4_680 {
+            assert_eq!(result.code, u32::from(ManageClusterResult::HistoryFull));
+            assert_eq!(inner.cluster, before);
+            continue;
+        }
+        assert_eq!(reply(&result).operation_id, 20);
+        let active = inner.cluster.activation.active().unwrap();
+        assert_eq!(active.groups.len(), 4_680);
+        assert!(
+            active
+                .groups
+                .values()
+                .all(|group| group.participants.len() == 3)
+        );
+        let capacity = inner.cluster.activation.capacity();
+        assert_eq!(capacity.used, 18_722);
+        assert_eq!(capacity.reserved, 14_040);
+        assert_eq!(capacity.remaining, 6);
+        assert_eq!(capacity.remaining_bytes, 6 * ENTRY_BYTES);
+        assert_eq!(
+            apply_at(&mut inner, &cancel(92, 20, 20), client(21)).code,
+            0
+        );
+        assert_eq!(inner.cluster.activation.capacity().used, 6);
+        assert_eq!(inner.cluster.activation.capacity().reserved, 0);
+        assert_eq!(apply_at(&mut inner, &activate(93, 21), client(22)).code, 0);
+        let full = inner.cluster.activation.capacity();
+        assert_eq!(full.used + full.reserved, 32_768);
+        assert_eq!(full.remaining, 0);
+        assert!(inner.cluster.activation.operation(20).is_some());
+        inner.cluster.activation.validate(22).unwrap();
+    }
+}
+
+#[test]
+fn given_a_new_activation_after_cancellation_when_old_authorization_arrives_should_keep_the_new_intent()
+ {
+    let mut inner = activated();
+    let digest = inner
+        .cluster
+        .activation
+        .active()
+        .unwrap()
+        .inventory_digest();
+    assert_eq!(
+        apply_at(&mut inner, &cancel(92, 20, 20), client(21)).code,
+        0
+    );
+    assert_eq!(apply_at(&mut inner, &activate(93, 21), client(22)).code, 0);
+    let intent = inner.cluster.clone();
+    for (op, generation, expected) in [
+        (23, 20, ReportClusterTransitionResult::TransitionOutOfOrder),
+        (24, 22, ReportClusterTransitionResult::TransitionMismatch),
+    ] {
+        let late = ReportClusterTransitionRequest::AuthorizeActivation {
+            generation,
+            inventory_digest: digest,
+        };
+        assert_eq!(report(&mut inner, late, op).code, u32::from(expected));
+        assert_eq!(inner.cluster, intent);
+    }
+    authorize(&mut inner, 22, 25);
+    let dispatched = inner.cluster.clone();
+    assert_eq!(
+        apply_at(&mut inner, &cancel(94, 25, 22), client(26)).code,
+        u32::from(ManageClusterResult::ActivationCancellationClosed)
+    );
+    assert_eq!(inner.cluster, dispatched);
+    inner.cluster.activation.validate(26).unwrap();
 }
 
 #[test]

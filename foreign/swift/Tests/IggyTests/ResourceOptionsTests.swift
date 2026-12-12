@@ -84,8 +84,8 @@ struct ResourceOptionsTests {
     @Test func givenSharedVectorsWhenEncodingShouldMatchServerContract() async throws {
         #expect(fixture.schemaVersion == 1)
         let constants = fixture.constants
-        #expect(ProtocolVersion.current.packed == constants.protocolVersion.packed)
-        #expect(ProtocolVersion.current.description == constants.protocolVersion.text)
+        #expect(ProtocolVersion.placement.packed == constants.protocolVersion.packed)
+        #expect(ProtocolVersion.placement.description == constants.protocolVersion.text)
         // The minimum stays behind while released clients still send the
         // commands of the older patch.
         #expect(constants.protocolVersionMin.packed <= constants.protocolVersion.packed)

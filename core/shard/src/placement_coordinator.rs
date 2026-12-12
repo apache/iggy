@@ -22,7 +22,7 @@ use crate::{
 };
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WirePlacementStep};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -47,11 +47,29 @@ pub const PLACEMENT_STEP_RETRY: Duration = Duration::from_secs(2);
 pub struct PlacementCoordinator {
     next_plan: Option<Instant>,
     /// Per operation, the revision a step was proposed against and when.
-    proposed: BTreeMap<u64, (u64, Instant)>,
+    proposed: BTreeMap<u64, ProposedStep>,
     /// Per operation, where its next plan resumes the walk of the groups.
     walks: BTreeMap<u64, PlacementWalk>,
     /// The view a handoff of the metadata primaryship left, and when.
     handoff: Option<(u32, Instant)>,
+}
+
+impl PlacementCoordinator {
+    fn discard(&mut self, operation_id: u64) {
+        if let Some(discarded) = self.proposed.remove(&operation_id) {
+            let _: Option<PlacementWalk> = self.walks.insert(operation_id, discarded.previous_walk);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ProposedStep {
+    revision: u64,
+    at: Instant,
+    cluster_revision: u64,
+    namespace_revision: u64,
+    step: WirePlacementStep,
+    previous_walk: PlacementWalk,
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -115,18 +133,28 @@ where
                     let operation_id = record.operation_id;
                     // A step waits for its revision to change. Planning
                     // it again would only move the walk past it.
-                    let waiting = proposed.get(&operation_id).is_some_and(|(revision, at)| {
-                        *revision == record.revision
-                            && now.saturating_duration_since(*at) < PLACEMENT_STEP_RETRY
+                    let waiting = proposed.get(&operation_id).is_some_and(|proposal| {
+                        proposal.revision == record.revision
+                            && now.saturating_duration_since(proposal.at) < PLACEMENT_STEP_RETRY
                     });
                     if waiting {
                         return None;
                     }
                     let walk = walks.entry(operation_id).or_default();
+                    let previous_walk = *walk;
                     match plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK) {
                         PlacementPlan::Step(step) => {
-                            let _: Option<(u64, Instant)> =
-                                proposed.insert(operation_id, (record.revision, now));
+                            let _: Option<ProposedStep> = proposed.insert(
+                                operation_id,
+                                ProposedStep {
+                                    revision: record.revision,
+                                    at: now,
+                                    cluster_revision: inner.cluster.revision,
+                                    namespace_revision: inner.namespace_revision,
+                                    step,
+                                    previous_walk,
+                                },
+                            );
                             Some(ReportClusterTransitionRequest::AdvancePlacement {
                                 operation_id,
                                 expected_revision: record.revision,
@@ -143,6 +171,55 @@ where
         drop(coordinator);
         for report in steps {
             self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
+        }
+    }
+
+    /// Whether a proposed move still matches the cluster and namespace revisions it was planned against.
+    #[must_use]
+    pub fn placement_step_current(&self, report: &ReportClusterTransitionRequest) -> bool {
+        let ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id,
+            expected_revision,
+            step: step @ WirePlacementStep::Move { .. },
+        } = report
+        else {
+            return true;
+        };
+        let mut coordinator = self.placement_coordinator.borrow_mut();
+        let Some(proposal) = coordinator.proposed.get(operation_id) else {
+            return false;
+        };
+        if proposal.step != *step || proposal.revision != *expected_revision {
+            return false;
+        }
+        let current = self.plane.metadata().mux_stm.streams().read(|inner| {
+            proposal.cluster_revision == inner.cluster.revision
+                && proposal.namespace_revision == inner.namespace_revision
+        });
+        if !current {
+            coordinator.discard(*operation_id);
+        }
+        current
+    }
+
+    /// Revisit a move that the metadata pipeline refused before admission.
+    pub fn discard_placement_step(&self, report: &ReportClusterTransitionRequest) {
+        if let ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id,
+            expected_revision,
+            step,
+        } = report
+        {
+            let mut coordinator = self.placement_coordinator.borrow_mut();
+            if coordinator
+                .proposed
+                .get(operation_id)
+                .is_some_and(|proposal| {
+                    proposal.revision == *expected_revision && proposal.step == *step
+                })
+            {
+                coordinator.discard(*operation_id);
+            }
         }
     }
 

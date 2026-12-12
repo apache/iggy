@@ -545,9 +545,9 @@ func TestProtocolParity_ClientHeadersCarryNoNamespace(t *testing.T) {
 
 func TestProtocolParity_PackedProtocolVersion(t *testing.T) {
 	sources := loadRustSources(t)
-	pattern := regexp.MustCompile(`PLACEMENT_STATUS_PROTOCOL:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)`)
+	pattern := regexp.MustCompile(`RELEASE_ACTIVATION_PROTOCOL:\s*u32\s*=\s*pack_protocol_version\((\d+),\s*(\d+),\s*(\d+)\)`)
 	match := pattern.FindStringSubmatch(sources["version"])
-	require.NotNil(t, match, "the explicit placement status protocol was not found")
+	require.NotNil(t, match, "the explicit activation protocol was not found")
 
 	major, err := strconv.ParseUint(match[1], 10, 32)
 	require.NoError(t, err)
@@ -556,6 +556,10 @@ func TestProtocolParity_PackedProtocolVersion(t *testing.T) {
 	patch, err := strconv.ParseUint(match[3], 10, 32)
 	require.NoError(t, err)
 
+	assert.Contains(t, sources["version"], "IGGY_PROTOCOL_VERSION: u32 = RELEASE_ACTIVATION_PROTOCOL")
+	assert.Contains(t, sources["version"], "IGGY_PROTOCOL_VERSION_MIN: u32 = pack_protocol_version(0, 12, 3)")
+	assert.Contains(t, sources["version"], "PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4)")
+	assert.Contains(t, sources["version"], "ROUTES_BY_EPOCH: u32 = 1 << 30")
 	assert.Equal(t, uint32(major), ProtocolVersion>>20, "protocol major")
 	assert.Equal(t, uint32(minor), (ProtocolVersion>>10)&0x3FF, "protocol minor")
 	assert.Equal(t, uint32(patch), ProtocolVersion&0x3FF, "protocol patch")

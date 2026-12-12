@@ -276,7 +276,7 @@ internal sealed class VsrCluster : IAsyncDisposable
         {
             foreach (var mapping in _resourceMappings)
             {
-                builder = builder.WithResourceMapping(mapping.Source, mapping.Destination);
+                builder = builder.WithResourceMapping(DirectoryPath.Of(mapping.Source), DirectoryPath.Of(mapping.Destination));
             }
         }
 

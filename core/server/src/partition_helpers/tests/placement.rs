@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use partitions::handover::{CONFIRM_GROUP, CUT_GROUP, GroupCut};
+use partitions::state_machine::{Applied, MachineCommand, PartitionStateMachine};
 
 #[test]
 fn given_a_static_group_without_a_move_when_resolving_should_keep_the_derived_voters() {
@@ -65,6 +67,7 @@ fn given_a_committed_cut_when_resolving_should_start_target_members_at_the_targe
     let target = placement.transition.expect("transition").0.target;
 
     for node in [0, 3] {
+        assert!(!placement.stages(node));
         assert_eq!(
             resolve(&placement, node, incarnation(node)),
             Ok(ResolvedGroup::voter(&target, Some(TARGET_VIEW)))
@@ -77,7 +80,255 @@ fn given_a_committed_cut_when_resolving_should_start_target_members_at_the_targe
     );
 }
 
+#[compio::test]
+async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_the_cut_is_present()
+{
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    for (initialized, tiered_storage, reopened) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, true, Some((true, false))),
+        (true, true, Some((false, false))),
+        (true, true, Some((true, true))),
+    ] {
+        for cut_committed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let config = solo_config(&root);
+            let partitions = solo_partitions(&config);
+            let directory = config.get_partition_path(1, 1, 0);
+            std::fs::create_dir_all(&directory).unwrap();
+            record_created_revision(&directory, metadata.created_revision)
+                .await
+                .unwrap();
+            if initialized {
+                record_partition_initialization(&config, namespace, metadata.created_revision)
+                    .await
+                    .unwrap();
+            }
+            if let Some((pending, nonempty)) = reopened {
+                mark_history_pending(&config, namespace, metadata.created_revision, pending)
+                    .await
+                    .unwrap();
+                let wal = Path::new(&directory).join("prepares-7");
+                let mut journal = journal::PartitionPrepareJournal::open(
+                    &wal,
+                    namespace.inner(),
+                    metadata.created_revision,
+                )
+                .await
+                .unwrap();
+                if nonempty {
+                    journal
+                        .append(send_prepare(&config, 1, 0, 0).into_frozen())
+                        .await
+                        .unwrap();
+                }
+            }
+            let (loaded, _) = load_partition_or_fence(
+                PartitionLoad {
+                    config: &config,
+                    dates: StorageDates {
+                        revision: Some(9),
+                        birth: Some(9),
+                        incarnation: Some(incarnation(REPLICA)),
+                        ..StorageDates::default()
+                    },
+                    namespace,
+                    partition_stats: Arc::new(PartitionStats::default()),
+                    partition_metadata: &metadata,
+                    topic_runtime: TopicRuntimeOptions {
+                        tiered_storage,
+                        ..TopicRuntimeOptions::default()
+                    },
+                    cluster_id: CLUSTER,
+                    self_replica_id: REPLICA,
+                },
+                singleton_move(cut_committed),
+                Rc::new(IggyMessageBus::new(0)),
+                &partitions,
+                None,
+            )
+            .await
+            .unwrap();
+            if reopened.is_some_and(|(pending, nonempty)| !pending || nonempty) {
+                assert!(partitions.is_tombstoned(&namespace));
+                assert!(loaded.is_none());
+                continue;
+            }
+            assert!(!partitions.is_tombstoned(&namespace));
+            let learner = loaded.expect("staging learner");
+            assert!(learner.consensus().is_learner());
+            assert_eq!(
+                learner.consensus().state_transfer_stage(),
+                consensus::StateTransferStage::AwaitingTarget
+            );
+            assert!(!learner.consensus().holds_history_record());
+            assert!(!learner.consensus().history_gone());
+            assert!(!learner.consensus().recovery_election_allowed());
+            assert!(
+                history_record_pending(&config, namespace, metadata.created_revision)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_singleton_target_after_cut_when_rebuilding_without_history_should_stage() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    for initialized in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        if initialized {
+            record_partition_initialization(&config, namespace, 7)
+                .await
+                .unwrap();
+        }
+        let result = build_partition_fresh(
+            &config,
+            StorageDates {
+                incarnation: Some(incarnation(REPLICA)),
+                ..StorageDates::default()
+            },
+            &solo_partitions_config(&config),
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 7,
+                created_op: 7,
+                created_at_us: 0,
+                runtime_options: TopicRuntimeOptions::default(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
+            singleton_move(true),
+            0,
+            Rc::new(IggyMessageBus::new(0)),
+        )
+        .await;
+        let learner = result.expect("incoming singleton");
+        assert!(learner.consensus().is_learner());
+        assert!(!learner.consensus().recovery_election_allowed());
+    }
+}
+
+#[compio::test]
+async fn given_a_singleton_cut_when_the_wal_matches_should_restore_the_target_as_a_voter() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let wal = root.path().join("prepares-7");
+    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 7)
+        .await
+        .unwrap();
+    let prepare = send_prepare(&config, 1, 0, 0);
+    let checksum = prepare.header().checksum;
+    journal.append(prepare.into_frozen()).await.unwrap();
+    drop(journal);
+    let (persistence, _) = PartitionPersistence::open(&wal, namespace.inner(), 7)
+        .await
+        .unwrap();
+    for (recorded, learner) in [(checksum, false), (checksum ^ 1, true)] {
+        let mut placement = singleton_move(true);
+        placement.singleton_cut = Some(SingletonCut {
+            operation: 8,
+            op: 1,
+            checksum: recorded,
+        });
+        let resolved = resolve(&placement, REPLICA, incarnation(REPLICA)).unwrap();
+        let restored = placement.recover_group(resolved, &persistence);
+        assert_eq!(restored.learners.is_some(), learner);
+        assert_eq!(restored.view_floor, (!learner).then_some(TARGET_VIEW));
+    }
+}
+
+#[test]
+fn given_a_checkpoint_past_the_cut_when_restoring_should_require_the_same_confirmed_move() {
+    let placement = singleton_move(true);
+    let expected = placement.singleton_cut.unwrap();
+    let target = placement.transition.unwrap().0.target;
+    let cut = GroupCut {
+        authorized_op: expected.operation,
+        source_epoch: ConfigurationEpoch::STATIC,
+        target,
+        designated: 0,
+    };
+    let mut machine = Handover::default();
+    assert_eq!(
+        machine.apply(
+            expected.op,
+            MachineCommand {
+                kind: CUT_GROUP,
+                payload: &cut.encode()
+            }
+        ),
+        Applied::Changed
+    );
+    assert!(!expected.confirmed_by(&machine, &target));
+    assert_eq!(
+        machine.apply(
+            expected.op + 1,
+            MachineCommand {
+                kind: CONFIRM_GROUP,
+                payload: &cut.confirm().encode()
+            }
+        ),
+        Applied::Changed
+    );
+    let mut bytes = Vec::new();
+    machine.snapshot_into(&mut bytes);
+    let mut restored = Handover::default();
+    restored.restore(&bytes).unwrap();
+    assert!(expected.confirmed_by(&restored, &target));
+    assert!(
+        !SingletonCut {
+            operation: expected.operation + 1,
+            ..expected
+        }
+        .confirmed_by(&restored, &target)
+    );
+    assert!(
+        !SingletonCut {
+            op: expected.op + 1,
+            ..expected
+        }
+        .confirmed_by(&restored, &target)
+    );
+    assert!(!expected.confirmed_by(&restored, &placement.committed));
+}
+
 const TARGET_VIEW: u32 = 7;
+
+fn singleton_move(cut_committed: bool) -> GroupPlacement {
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(&[REPLICA]).unwrap(),
+        &[incarnation(REPLICA)],
+    )
+    .unwrap();
+    GroupPlacement {
+        committed: GroupConfiguration::derived(ReplicaSet::all(1)),
+        singleton_cut: cut_committed.then_some(SingletonCut {
+            operation: 8,
+            op: 9,
+            checksum: 5,
+        }),
+        committed_view: None,
+        transition: Some((
+            AuthorizedTransition {
+                target,
+                cut_committed,
+            },
+            cut_committed.then_some(TARGET_VIEW),
+        )),
+    }
+}
 
 fn moving(cut_committed: bool, target_view: Option<u32>) -> GroupPlacement {
     let target = GroupConfiguration::new(
@@ -96,6 +347,7 @@ fn moving(cut_committed: bool, target_view: Option<u32>) -> GroupPlacement {
             },
             target_view,
         )),
+        singleton_cut: None,
     }
 }
 

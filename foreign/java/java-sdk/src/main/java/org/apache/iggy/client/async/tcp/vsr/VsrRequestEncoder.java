@@ -37,6 +37,9 @@ import java.util.Arrays;
  */
 public final class VsrRequestEncoder {
 
+    public static final int MIN_PROTOCOL_VERSION = VsrLoginCodec.MIN_PROTOCOL_VERSION;
+    public static final int ROUTES_BY_EPOCH = VsrLoginCodec.ROUTES_BY_EPOCH;
+
     private static final int LOGIN_USER_CODE = 38;
     private static final int LOGIN_REGISTER_CODE = 40;
     private static final int LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE = 44;
@@ -50,9 +53,20 @@ public final class VsrRequestEncoder {
         this.session = session;
     }
 
+    public static int negotiatedProtocol(int advertised) {
+        int version = Math.min(advertised & ~ROUTES_BY_EPOCH, VsrLoginCodec.PROTOCOL_VERSION);
+        return version < VsrLoginCodec.PLACEMENT_PROTOCOL ? MIN_PROTOCOL_VERSION : version | ROUTES_BY_EPOCH;
+    }
+
     public static ByteBuf bindSession(
             ByteBufAllocator alloc, long clientLow, long clientHigh, long session, long watermark, byte[] bindSecret) {
         return VsrLoginCodec.bindSession(alloc, clientLow, clientHigh, session, watermark, bindSecret);
+    }
+
+    public ByteBuf bindSession(ByteBufAllocator alloc, int protocol) {
+        ByteBuf body = bindSession(alloc);
+        body.setIntLE(body.readerIndex(), protocol);
+        return body;
     }
 
     public ByteBuf bindSession(ByteBufAllocator alloc) {

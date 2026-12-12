@@ -21,7 +21,7 @@ use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterIdentity, ClusterMembers,
     ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
     EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
     PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
@@ -109,7 +109,7 @@ impl ClusterClient for HttpClient {
 
     async fn cancel_cluster_admission(
         &self,
-        cancellation: &CancelClusterAdmission,
+        cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError> {
         self.post_mutation(
             &format!("/cluster/operations/{}/cancel", cancellation.operation_id),
@@ -245,13 +245,14 @@ mod tests {
                 existing: false,
             }
         );
-        let cancellation = CancelClusterAdmission {
+        let cancellation = CancelClusterOperation {
             request_id,
             expected_revision: 12,
             operation_id: 12,
         };
-        client
-            .cancel_cluster_admission(&cancellation)
+        let cluster: &dyn ClusterClient = &client;
+        cluster
+            .cancel_cluster_operation(&cancellation)
             .await
             .expect("cancelled");
 
@@ -268,11 +269,11 @@ mod tests {
             "{}",
             requests[1].line
         );
-        let sent: CancelClusterAdmission =
+        let sent: CancelClusterOperation =
             serde_json::from_slice(&requests[1].body).expect("cancel body");
         assert_eq!(
             sent,
-            CancelClusterAdmission {
+            CancelClusterOperation {
                 operation_id: 0,
                 ..cancellation
             },

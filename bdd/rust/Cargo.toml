@@ -36,6 +36,11 @@ tokio = { workspace = true }
 # prevents running specific tests with commands like `cargo test some_test`.
 # Besides that, those tests are executed in the CI pipeline.
 [[test]]
+name = "cluster_scaling"
+harness = false
+required-features = ["bdd"]
+
+[[test]]
 name = "deferred_polling"
 harness = false
 required-features = ["bdd"]

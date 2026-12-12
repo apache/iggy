@@ -57,6 +57,7 @@ type IggyTcpClient struct {
 	MessageCompression iggcon.IggyMessageCompression
 	session            *vsr.Session
 	sessionFence       uint64
+	sessionProtocol    uint32
 	sessionUserID      uint32
 	loggedOut          bool
 	autoLoginBlocked   bool

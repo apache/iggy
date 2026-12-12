@@ -46,6 +46,7 @@ pub use members::{
 pub use metadata::ClusterMetadata;
 pub use node::ClusterNode;
 pub use node_id::ClusterNodeId;
+pub use operation::CancelClusterAdmission as CancelClusterOperation;
 pub use operation::{
     ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterActivationBlocker,
     ClusterActivationBlockerReason, ClusterActivationStatus, ClusterGroupActivation,

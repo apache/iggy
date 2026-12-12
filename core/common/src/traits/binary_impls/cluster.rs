@@ -18,7 +18,7 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::cluster_metadata_from_wire;
 use crate::{
-    ActivateRelease, AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient,
+    ActivateRelease, AdmitClusterNode, BinaryClient, CancelClusterOperation, ClusterClient,
     ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
     ClusterOperationSelector, EvacuateClusterNode, IggyError, MaintainClusterNode,
     MoveClusterPartition, PageQuery, PromoteMetadataVoters, RedistributeClusterNodes,
@@ -125,7 +125,7 @@ impl<B: BinaryClient> ClusterClient for B {
 
     async fn cancel_cluster_admission(
         &self,
-        cancellation: &CancelClusterAdmission,
+        cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError> {
         fail_if_not_authenticated(self).await?;
         manage_cluster(self, &ManageClusterRequest::from(cancellation)).await

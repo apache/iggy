@@ -356,7 +356,10 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     {
         return;
     }
-    if relay_cluster_transition(shard, report).await || !shard.store_heir_ready(report) {
+    if relay_cluster_transition(shard, report).await
+        || !shard.store_heir_ready(report)
+        || !shard.placement_step_current(report)
+    {
         return;
     }
     if let Err(error) = shard
@@ -365,6 +368,9 @@ async fn report_cluster_transition<B, MJ, S, SB>(
         .submit_report_cluster_transition_in_process(report)
         .await
     {
+        if matches!(error, MetadataSubmitError::InProgress) {
+            shard.discard_placement_step(report);
+        }
         trace!(
             ?error,
             kind = ?report.kind(),

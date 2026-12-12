@@ -173,23 +173,25 @@ impl PlacementState {
     /// the racks `admitted` names, a new name taking a new domain.
     pub(super) fn racks_with<'a>(
         &self,
-        admitted: impl Iterator<Item = (u8, &'a str)>,
+        admitted: impl Iterator<Item = (u8, Option<&'a str>)>,
     ) -> Vec<Option<u32>> {
         let mut racks = self.racks.clone();
         let mut names = self.rack_names.clone();
         for (node, name) in admitted {
-            let domain = names
-                .iter()
-                .position(|known| known == name)
-                .unwrap_or_else(|| {
-                    names.push(name.to_owned());
-                    names.len() - 1
-                });
             let index = usize::from(node);
             if racks.len() <= index {
                 racks.resize(index + 1, None);
             }
-            racks[index] = u32::try_from(domain).ok();
+            racks[index] = name.and_then(|name| {
+                let domain = names
+                    .iter()
+                    .position(|known| known == name)
+                    .unwrap_or_else(|| {
+                        names.push(name.to_owned());
+                        names.len() - 1
+                    });
+                u32::try_from(domain).ok()
+            });
         }
         racks
     }
@@ -203,7 +205,7 @@ impl PlacementState {
         let () = streams.read(|inner| {
             for report in reports {
                 let namespace = report.namespace;
-                let Some(partition) = committed_partition(inner, namespace) else {
+                let Some(partition) = inner.committed_partition(namespace) else {
                     continue;
                 };
                 if partition.created_revision != report.created_revision
@@ -596,7 +598,7 @@ impl PlacementState {
             {
                 return None;
             }
-            let report = self.matching_view(namespace, committed_partition(inner, namespace)?)?;
+            let report = self.matching_view(namespace, inner.committed_partition(namespace)?)?;
             Some(PartitionPrimaryTransfer {
                 namespace,
                 created_revision: report.created_revision,
@@ -752,11 +754,13 @@ impl PlacementState {
             }
         } else {
             self.observations.retain(|&namespace, observed| {
-                committed_partition(inner, namespace).is_some_and(|partition| {
-                    partition.created_revision == observed.report.created_revision
-                        && partition.members == observed.members
-                        && partition.view_floor() == observed.view_floor
-                })
+                inner
+                    .committed_partition(namespace)
+                    .is_some_and(|partition| {
+                        partition.created_revision == observed.report.created_revision
+                            && partition.members == observed.members
+                            && partition.view_floor() == observed.view_floor
+                    })
             });
             self.moved = None;
             self.classes = None;
@@ -853,16 +857,10 @@ fn node_slots(inner: &StreamsInner, static_nodes: u8) -> u8 {
         .map_or(static_nodes, |node| node + 1)
 }
 
-fn draining_nodes(inner: &StreamsInner) -> u32 {
-    inner.cluster.leaving_nodes() | inner.cluster.maintained_nodes()
-}
-
-fn committed_partition(inner: &StreamsInner, namespace: IggyNamespace) -> Option<&Partition> {
-    inner
-        .items
-        .get(namespace.stream_id())
-        .and_then(|stream| stream.topics.get(namespace.topic_id()))
-        .and_then(|topic| find_partition(&topic.partitions, namespace.partition_id()))
+pub(super) fn draining_nodes(inner: &StreamsInner) -> u32 {
+    inner.cluster.leaving_nodes()
+        | inner.cluster.maintained_nodes()
+        | inner.cluster.departing_voters()
 }
 
 /// The topics a pending lifecycle intent blocks, found from the intents

@@ -265,10 +265,18 @@ impl PartitionPrepareJournal {
     /// # Errors
     /// Returns an error if the frontier cannot be read.
     pub async fn has_published_frontier(directory: &Path) -> io::Result<bool> {
+        Ok(Self::published_head(directory).await?.is_some())
+    }
+
+    /// The published WAL head before recovery, or `None` if no frontier verifies.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read.
+    pub async fn published_head(directory: &Path) -> io::Result<Option<u64>> {
         let (frontier, slots) =
             Self::open_frontier(&DiskStorage, &directory.join(FRONTIER_FILE_NAME)).await?;
         let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
-        Ok(state.is_some())
+        Ok(state.map(|state| state.head))
     }
 
     /// The segment tail in whichever slot of `frontier`, the bytes of a

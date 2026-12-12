@@ -149,6 +149,54 @@ public interface IIggySystem
         return Task.FromException<ClusterIdentity>(new FeatureUnavailableException());
     }
 
+    /// <summary>Read one page of cluster members at a committed revision.</summary>
+    Task<ClusterMembers> GetClusterMembersPageAsync(PageQuery? query = null, CancellationToken token = default) =>
+        Task.FromException<ClusterMembers>(new FeatureUnavailableException());
+
+    /// <summary>Read one operation and one page of group progress.</summary>
+    Task<ClusterOperation> GetClusterOperationAsync(ClusterOperationSelector selector, PageQuery? query = null, CancellationToken token = default) =>
+        Task.FromException<ClusterOperation>(new FeatureUnavailableException());
+
+    /// <summary>Admit a learner with a cluster-bound grant verifier and a microsecond expiry.</summary>
+    Task<ClusterMutation> AdmitClusterNodeAsync(AdmitClusterNode request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Cancel a cluster operation while its current phase permits cancellation.</summary>
+    Task<ClusterMutation> CancelClusterOperationAsync(CancelClusterOperation request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Move a partition to an ordered voter set.</summary>
+    Task<ClusterMutation> MoveClusterPartitionAsync(MoveClusterPartition request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Move partition copies off a node.</summary>
+    Task<ClusterMutation> EvacuateClusterNodeAsync(EvacuateClusterNode request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Redistribute copies among the selected nodes.</summary>
+    Task<ClusterMutation> RedistributeClusterNodesAsync(RedistributeClusterNodes request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Replace a node with a spare.</summary>
+    Task<ClusterMutation> ReplaceClusterNodeAsync(ReplaceClusterNode request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Open a maintenance window for a node.</summary>
+    Task<ClusterMutation> MaintainClusterNodeAsync(MaintainClusterNode request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Promote bound learners to metadata voters in the given order.</summary>
+    Task<ClusterMutation> PromoteMetadataVotersAsync(PromoteMetadataVoters request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Remove a metadata voter and choose the target primary.</summary>
+    Task<ClusterMutation> RemoveMetadataVoterAsync(RemoveMetadataVoter request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
+    /// <summary>Start activation of the target behavior level.</summary>
+    Task<ClusterMutation> ActivateReleaseAsync(ActivateRelease request, CancellationToken token = default) =>
+        Task.FromException<ClusterMutation>(new FeatureUnavailableException());
+
     /// <summary>
     ///     Reads one page of the node's metadata change log, or of its current state.
     /// </summary>

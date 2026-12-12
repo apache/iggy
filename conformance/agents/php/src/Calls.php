@@ -299,6 +299,169 @@ final readonly class ClientMethods
         return cluster_metadata($this->client->getClusterMetadata());
     }
 
+    public function getClusterIdentity(): array
+    {
+        return cluster_view($this->client->getClusterIdentity());
+    }
+
+    public function getClusterMembersPage(string $order = 'id', bool $descending = false, int $limit = 100, ?string $cursor = null): array
+    {
+        $page = $this->client->getClusterMembersPage(\Iggy\PageOrder::from($order), $descending, $limit, $cursor);
+
+        return cluster_view($page);
+    }
+
+    public function getClusterOperation(array|string $selector, string $order = 'id', bool $descending = false, int $limit = 100, ?string $cursor = null): array
+    {
+        $status = $this->client->getClusterOperation($selector, \Iggy\PageOrder::from($order), $descending, $limit, $cursor);
+
+        return cluster_view($status);
+    }
+
+    public function admitClusterNode(
+        string $request_id,
+        string $expected_revision,
+        array $endpoint,
+        string $grant_verifier,
+        string $expires_at_us,
+        ?int $requested_slot = null,
+        ?string $rack = null,
+    ): array {
+        return cluster_view($this->client->admitClusterNode(
+            $request_id,
+            $expected_revision,
+            $endpoint,
+            $grant_verifier,
+            $expires_at_us,
+            $requested_slot,
+            $rack,
+        ));
+    }
+
+    public function cancelClusterOperation(
+        string $request_id,
+        string $expected_revision,
+        string $operation_id,
+    ): array {
+        return cluster_view($this->client->cancelClusterOperation(
+            $request_id,
+            $expected_revision,
+            $operation_id,
+        ));
+    }
+
+    public function moveClusterPartition(
+        string $request_id,
+        string $expected_revision,
+        int $stream_id,
+        int $topic_id,
+        int $partition_id,
+        array $target_nodes,
+        int $primary_node,
+    ): array {
+        return cluster_view($this->client->moveClusterPartition(
+            $request_id,
+            $expected_revision,
+            $stream_id,
+            $topic_id,
+            $partition_id,
+            $target_nodes,
+            $primary_node,
+        ));
+    }
+
+    public function evacuateClusterNode(
+        string $request_id,
+        string $expected_revision,
+        int $node_id,
+    ): array {
+        return cluster_view($this->client->evacuateClusterNode(
+            $request_id,
+            $expected_revision,
+            $node_id,
+        ));
+    }
+
+    public function redistributeClusterNodes(
+        string $request_id,
+        string $expected_revision,
+        array $node_ids,
+    ): array {
+        return cluster_view($this->client->redistributeClusterNodes(
+            $request_id,
+            $expected_revision,
+            $node_ids,
+        ));
+    }
+
+    public function replaceClusterNode(
+        string $request_id,
+        string $expected_revision,
+        int $node_id,
+        int $spare_node_id,
+    ): array {
+        return cluster_view($this->client->replaceClusterNode(
+            $request_id,
+            $expected_revision,
+            $node_id,
+            $spare_node_id,
+        ));
+    }
+
+    public function maintainClusterNode(
+        string $request_id,
+        string $expected_revision,
+        int $node_id,
+    ): array {
+        return cluster_view($this->client->maintainClusterNode(
+            $request_id,
+            $expected_revision,
+            $node_id,
+        ));
+    }
+
+    public function promoteMetadataVoters(
+        string $request_id,
+        string $expected_revision,
+        array $nodes,
+        int $primary_node,
+    ): array {
+        return cluster_view($this->client->promoteMetadataVoters(
+            $request_id,
+            $expected_revision,
+            $nodes,
+            $primary_node,
+        ));
+    }
+
+    public function removeMetadataVoter(
+        string $request_id,
+        string $expected_revision,
+        int $node,
+        int $primary_node,
+    ): array {
+        return cluster_view($this->client->removeMetadataVoter(
+            $request_id,
+            $expected_revision,
+            $node,
+            $primary_node,
+        ));
+    }
+
+    public function activateRelease(
+        string $request_id,
+        string $expected_revision,
+        int $source_level,
+        int $target_level,
+    ): array {
+        return cluster_view($this->client->activateRelease(
+            $request_id,
+            $expected_revision,
+            $source_level,
+            $target_level,
+        ));
+    }
+
     public function describeOptions(string $scope): array
     {
         return array_map(option_spec(...), $this->client->describeOptions(OptionsScope::from($scope)));

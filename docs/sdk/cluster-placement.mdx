@@ -3,13 +3,17 @@ title: Cluster Placement
 description: "Move partitions, evacuate, redistribute onto or replace a node, and assess whether a node may stop."
 ---
 
-The placement operations need root or the global `manage_servers` permission, on the binary protocol and over HTTP, also when a follower forwards the request. In this release only the Rust SDK exposes them. Each one is a durable cluster operation with a request identity and an expected revision, retried exactly like a membership change (see [Cluster Membership](/docs/sdk/cluster-membership)).
+Sign in as root or as a user with the global `manage_servers` permission. This applies to binary and HTTP requests, including those a follower forwards. Read the cluster members, save the current revision and generate a fresh request ID for each placement change. If a reply is lost, [retry with the same ID, revision and arguments](/docs/sdk/cluster-membership#retry-a-membership-change).
 
-Rust supports routing to moved partitions. The Go, Java, Node.js, C# and Swift binary clients use the static partition route and receive `EpochRoutesRequired` (98) for a moved partition. In Node.js, balanced and keyed sends also need partition 0 for the topic partition count. Moving partition 0 can therefore affect sends to other partitions of that topic.
+## Routing after a move
+
+A move changes the partition's configuration epoch. The new primary can start at a lower view than the previous primary. Binary clients negotiate epoch routing with a capable server and use command 110 to read the epoch and view together. HTTP clients rely on the server to route the request.
+
+A client using the static route (command 105) can still read an untouched partition. For a moved partition the server returns `EpochRoutesRequired` (98). Upgrade the client to a version that negotiates epoch routing and reconnect. If a write has an uncertain outcome, resolve it through the SDK before submitting another write to that partition.
 
 ## Operations
 
-| Operation | Method | HTTP route | What it does |
+| Operation | Rust and Python method | HTTP route | What it does |
 | --- | --- | --- | --- |
 | Move | `move_cluster_partition` | `POST /cluster/moves` | Moves one partition to another ordered set of as many nodes. |
 | Evacuation | `evacuate_cluster_node` | `POST /cluster/evacuations` | Moves every copy off one node, then retires it. |
@@ -17,33 +21,69 @@ Rust supports routing to moved partitions. The Go, Java, Node.js, C# and Swift b
 | Replacement | `replace_cluster_node` | `POST /cluster/replacements` | Moves every copy of one node to a spare node that stores nothing yet. |
 | Maintenance | `maintain_cluster_node` | `POST /cluster/maintenance` | Drains the primary duties of one node and assesses whether it may stop. |
 
-`cancel_cluster_admission` and `POST /cluster/operations/{operation_id}/cancel` also cancel a placement operation. A cancelled evacuation, redistribution or replacement starts no more moves. The moves it started run to completion, so a partition is never left between two configurations. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
+`cancel_cluster_operation` and `POST /cluster/operations/{operation_id}/cancel` also cancel a placement operation. A cancelled evacuation, redistribution or replacement starts no more moves. The moves it started run to completion, so a partition is never left between two configurations. A cancelled maintenance window closes. Cancelling an operation that already finished fails with `ClusterOperationFinished`.
 
 A node is the subject of at most one placement operation at a time. A second request naming it fails with `ClusterOperationActive`. A node that is not in the cluster fails with `ClusterNodeUnknown`, a node without a recorded disk with `ClusterNodeStorageUnknown`, and a spare that already stores a copy with `ClusterSpareInUse`.
+
+## SDK methods
+
+The [membership guide](/docs/sdk/cluster-membership#sdk-methods) lists the clients, request ID generators and status methods. In Node.js, use `client.cluster`. In Java, use `client.system()`.
+
+| Operation | Node.js, Java, PHP, Swift | Go, C++ | C# |
+| --- | --- | --- | --- |
+| Move | `moveClusterPartition` | `MoveClusterPartition` | `MoveClusterPartitionAsync` |
+| Evacuate | `evacuateClusterNode` | `EvacuateClusterNode` | `EvacuateClusterNodeAsync` |
+| Redistribute | `redistributeClusterNodes` | `RedistributeClusterNodes` | `RedistributeClusterNodesAsync` |
+| Replace | `replaceClusterNode` | `ReplaceClusterNode` | `ReplaceClusterNodeAsync` |
+| Maintain | `maintainClusterNode` | `MaintainClusterNode` | `MaintainClusterNodeAsync` |
+
+For redistribution, pass at least one node ID in strictly ascending order. For example, use `[1, 3]`. Duplicate or unsorted IDs return `InvalidCommand`.
+
+For a move, pass numeric stream, topic and partition IDs, the target voters in the intended order and a primary from that list. Keep the existing replication factor. Node IDs are slots from 0 to 31 and can have gaps. Preserve the request's voter order on retry, even if a progress report lists the same nodes in slot order.
+
+For example, to open a maintenance window on node 1, use the observed membership revision and retain the returned operation ID. The following calls assume an authenticated client, a fresh request ID and the revision you just read.
+
+In Go, use `cluster, ok := client.(iggcon.ClusterClient)` on the result of `NewIggyClient`. If `ok` is false, the client does not support cluster management.
+
+| SDK | Open maintenance |
+| --- | --- |
+| Rust | `client.maintain_cluster_node(&MaintainClusterNode { request_id, expected_revision: revision, node_id: ClusterNodeId::try_from(1)? }).await?` |
+| Python | `await client.maintain_cluster_node(request_id, revision, 1)` |
+| Node.js | `await client.cluster.maintainClusterNode({ requestId, expectedRevision: revision, nodeId: 1 })` |
+| Go | `cluster.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{RequestID: requestID, ExpectedRevision: revision, NodeID: 1})` |
+| Java | `client.system().maintainClusterNode(new ClusterRequest.MaintainClusterNode(requestId, revision, 1))` |
+| C# | `await client.MaintainClusterNodeAsync(new MaintainClusterNode(requestId, revision, 1))` |
+| C++ | `client.MaintainClusterNode(iggy::MaintainClusterNode{request_id, revision, 1})` |
+| PHP | `$client->maintainClusterNode($request_id, $revision, 1)` |
+| Swift | `try await client.maintainClusterNode(requestID: requestID, expectedRevision: revision, nodeID: 1)` |
+
+Read the operation by its returned ID and check [whether the node may stop](#stop-a-node). After it returns to service, close the maintenance window with the cancellation method, a new request ID, the latest membership revision and the maintenance operation ID.
 
 ## How an operation runs
 
 The metadata primary drives every operation in small steps. Each step names the operation revision it was planned against, and the cluster refuses a step planned against an older revision with `ClusterPlacementStale`, so a step never applies after the state it read has changed. A new metadata primary derives the remaining work from committed state and carries on. Each operation keeps at most four moves in flight.
 
-A node that an evacuation or a replacement empties, or that is in a maintenance window, takes no new partition and hands off the partitions it leads.
+A node being evacuated, replaced or maintained takes no new partition and hands off the partitions it leads. An explicit move that adds this node or designates it as the new primary fails with `ClusterOperationActive` (15002). An earlier committed handover can still finish.
 
-Before every move the primary checks, for each affected partition group:
+Before starting the first move off a leaving node, the coordinator checks that each affected group has a possible destination. For example, on a three-node cluster a partition with three replicas cannot keep its replication factor after one node leaves. The operation reports `no_eligible_destination` before moving even a single-replica partition. Add an eligible node or cancel the operation.
 
-- that a create or delete does not hold the group, and that no other move runs on it,
-- that a destination exists under the topic's replication factor and its rack spread, which a move never narrows,
-- the failure budget of the source and the target.
+If capacity changes after moves have started, completed moves remain in effect. Check the blocker and restore capacity so the coordinator can continue.
+
+Before each move, the metadata primary checks that the group is free of conflicting moves, creates and deletes. The destination must preserve the replication factor and rack spread. Both the source and target must meet the failure budget.
 
 Destinations are ranked by rack, by the copies a node stores and receives, by the partitions it leads and by node id.
 
-The failure budget uses the quorums the cluster runs with: the write quorum W, the election quorum E and the nack quorum N of each group of n voters. The margin is f = min(n - E, W - 1). The source of a move must keep max(W, E, N) voters up, and the target must have E + f witnesses up. When a check fails the operation names the limiting group and node instead of moving.
+For a group of n voters, let W be the write quorum, E the election quorum and N the nack quorum. The margin is f = min(n - E, W - 1). The source of a move must keep max(W, E, N) voters up, and the target must have E + f witnesses up. When a check fails, the operation names the limiting group and node.
 
-Scale out and scale in follow a fixed order. A redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies, and only then removes the node's metadata vote. When the evacuated or replaced node stops answering, its moves do not wait for it: once the move committed its target, the metadata primary stops waiting for that node to store the target, and once every other target node stored it, for that node to release its copy. Evacuating or replacing a node whose disk is lost completes this way. Replacing a voter first promotes the spare and removes the replaced node's vote last.
+Redistribution onto bound learners first promotes them to metadata voters, then moves partitions. An evacuation moves partitions, releases the copies and only then removes the node's metadata vote. Replacing a voter first promotes the spare and removes the replaced node's vote last.
+
+An evacuation or replacement can finish even if the departing node stops answering. Once the move commits its target configuration, the coordinator can stop waiting for the departing node to store it. Once every other target node stores it, the coordinator can also stop waiting for the departing node to release its copy.
 
 The metadata primary makes these voter changes itself, one at a time, and reports each as a `metadata_membership` operation. It does not remove the vote of a node that still claims the store root or keeps objects in it, and it hands the metadata primaryship away from a leaving node first. An operator can still change the voters directly, see [Change the metadata voters](/docs/sdk/cluster-membership#change-the-metadata-voters).
 
 ## Read the status
 
-`get_cluster_operation` returns a placement operation with its `placement` status. A client on binary protocol 0.12.3 gets `ReplyNeedsNewerProtocol` (99) instead, since that protocol carries only admissions:
+Binary protocol 0.12.3 carries only admissions and returns `ReplyNeedsNewerProtocol` (99) for placement status. With protocol 0.12.4 or later, inspect the following fields in the operation's `placement` status.
 
 - the phase, the operation revision and the metadata op of the last step,
 - the subject nodes, and the metadata voters it waits for,
@@ -51,7 +91,7 @@ The metadata primary makes these voter changes itself, one at a time, and report
 - the moves in flight, started, completed and abandoned,
 - the blocker with the group and node it names, the choices the operator has, and whether a cancellation still stops work.
 
-Each group on the page carries its move: the phase, the target epoch and nodes, the primary, the cut and confirmation ops, the witnesses needed and present, the target nodes the next step still waits for and the source nodes that released their copy. The operation in progress is an admission first, then a metadata voter change, then the oldest placement, then the oldest move.
+For a group with a move, the page reports the phase, target epoch, nodes, primary, cut and confirmation operations, witnesses, missing targets and released copies. The active selector can switch to a higher-priority operation, including a metadata voter change that the placement itself started. Keep reading the original placement by ID.
 
 When a group's store prevents a move, `store_blocker` names the reporting node. Its reason is `unverified_root` or `unreadable_segment` with the segment's start offset. The field clears once the node can read its retained objects again.
 
@@ -74,6 +114,10 @@ Only the metadata primary holds fresh evidence of its peers, so read with `consi
 
 ## Stop a node
 
-The status of an evacuation or a replacement carries `ClusterNodeStop::Removed` once it completes: the node left every group and the metadata voters, and its disk, named by its storage incarnation, may go. That result is durable and never changes. The operation history keeps the newest such receipt of each node when it drops older operations.
+For evacuation or replacement, wait for `completed` and a `removed` receipt (`ClusterNodeStop::Removed` in Rust) in `placement.stop`. Check its node ID and storage incarnation against the disk you intend to release. This durable receipt applies only to that disk. A later disk in the same slot needs its own receipt. The operation history keeps the newest removal receipt for each node when it drops older operations.
 
-The status of a maintenance window carries `ClusterNodeStop::Assessed`, a live verdict for the revision it names. It is safe only while the node leads no partition, is not the metadata primary, and every group the node votes in, the metadata group included, keeps its failure budget with the node down on top of every other maintenance window, keeps a copy on more than one rack where it had one, and keeps a second copy. Read the operation again right before stopping the node.
+For maintenance, read the operation from the metadata primary immediately before stopping the node. Require an `assessed` verdict (`ClusterNodeStop::Assessed` in Rust) in `placement.stop` for that node with `safe` set to true at the current revision. If the verdict is missing, stale or unsafe, leave the node running. Wait for any incoming handover to settle and address the reported blocker. Other maintenance windows and unavailable voters can change the verdict.
+
+A safe assessment requires the node to give up all primary duties. Every group must retain its failure budget and a second copy, and a group spanning multiple racks must keep copies on more than one rack.
+
+A maintenance assessment permits a temporary stop only. Preserve the disk and bring the node back with the same data. Check its storage incarnation, role and readiness in a fresh members read before closing the window. If the disk is unavailable, restore the required copy or follow the [recovery procedure](/docs/server/upgrading#upgrade-from-replica-wire-revision-13-to-14) for an interrupted activation.

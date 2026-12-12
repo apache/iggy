@@ -23,4 +23,5 @@ public class TestContext
 {
     public IIggyClient IggyClient { get; set; } = null!;
     public string TcpUrl => TestEnvironment.TcpAddress;
+    public string LeaderTcpUrl => TestEnvironment.LeaderTcpAddress;
 }

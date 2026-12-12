@@ -58,7 +58,7 @@ import { Partitioning } from '../wire/message/partitioning.utils.js';
 import { PollingStrategy, PollingStrategyKind, type PollMessagesResponse } from '../wire/message/poll.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { readWireName } from '../wire/vsr/index.js';
-import { BIND_SECRET_BYTES } from '../wire/vsr/register.js';
+import { BIND_SECRET_BYTES, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
 import { ResponseError } from '../wire/error.utils.js';
 import {
   Command,
@@ -1923,6 +1923,35 @@ describe('VSR client socket', () => {
     } finally {
       client.destroy();
       await server.close();
+    }
+  });
+
+  it('redials the advertised endpoint of the original node after the roster grows', async () => {
+    const original = await startVsrServer((frame, socket) => singleNodeHandler(original.port)(frame, socket));
+    const follower = await startVsrServer((frame, socket) => singleNodeHandler(follower.port)(frame, socket));
+    let clustered = false;
+    const seed = await startVsrServer((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata) {
+        const nodes = [{ port: original.port, replicaId: 0, role: 0 }];
+        if (clustered) nodes.push({ port: follower.port, replicaId: 1, role: 1 });
+        socket.write(replyFrame(frame, Operation.NonReplicated, metadataBody(nodes)));
+        return;
+      }
+      singleNodeHandler(seed.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(seed.port), heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 1, maxRetries: 3 } });
+    try {
+      await client.authenticate(vsrConfig(seed.port).credentials);
+      assert.equal(client.connectionInfo().serverAddress, `127.0.0.1:${seed.port}`);
+      clustered = true;
+      await client['refreshRoster'](Date.now() + 2000, new AbortController().signal);
+      assert.equal(client.connectionInfo().serverAddress, `127.0.0.1:${original.port}`);
+      for (const socket of seed.sockets) socket.destroy();
+      await waitUntil(() => countCommand(original, COMMAND_CODE.BindSession) === 1);
+    } finally {
+      client.destroy();
+      await Promise.all([original.close(), follower.close(), seed.close()]);
     }
   });
 
@@ -4776,6 +4805,25 @@ describe('native replica resources and route floors', () => {
       } finally { context.mock.timers.reset(); await cluster.close(); }
     });
   }
+
+  it('refreshes a known slot after a failed dial and follows its replacement', async () => {
+    const retired = await startVsrServer(() => {});
+    const replacement = await startVsrServer((frame, socket) => singleNodeHandler(replacement.port)(frame, socket));
+    await retired.close();
+    let reads = 0;
+    const cluster = await startPollCluster(undefined, (frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      const port = ++reads === 1 ? retired.port : replacement.port;
+      socket.write(replyFrame(frame, Operation.NonReplicated, twoNodeMetadataBody(port, cluster.coordinator.port)));
+      return true;
+    }, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 2 } });
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.ok(reads >= 2);
+      assert.equal(framesOf(replacement, Operation.SendMessages).length, 1);
+      assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);
+    } finally { await cluster.close(); await replacement.close(); }
+  });
 
   it('replaces one replica endpoint, preserves its session, and closes every link on destroy', async () => {
     let endpoint = 0;
@@ -8059,5 +8107,131 @@ describe('disconnect and connect', () => {
     } finally {
       await cluster.close();
     }
+  });
+});
+
+describe('epoch-aware partition routing', () => {
+  for (const [streamId, topicId] of [['stream', 2], [1, 'topic'], [1, 2]] as const) {
+    it(`accepts an older history only after a rename with newer metadata for ${streamId}/${topicId}`, async () => {
+      const numeric = typeof streamId === 'number' && typeof topicId === 'number';
+      const replies = [routingBody(10n, 9n), routingBody(10n, 4n), routingBody(11n, 4n), routingBody(12n, 10n)];
+      const route = (frame: Buffer, socket: Socket) => {
+        if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetPartitionRoute) return false;
+        socket.write(replyFrame(frame, Operation.NonReplicated, replies.shift()!));
+        return true;
+      };
+      const cluster = await startPollCluster(route, route);
+      try {
+        for (let index = 0; index < 2; index++)
+          await cluster.client.partitionCount(streamId, topicId, { deadline: Date.now() + 2_000 });
+        const send = SEND_MESSAGES.serialize({ streamId, topicId, partition: Partitioning.PartitionId(0),
+          messages: [{ payload: 'after rename' }] });
+        await cluster.client.sendCommand(COMMAND_CODE.SendMessages, send);
+        const [sent] = framesOf(cluster.primary, Operation.SendMessages);
+        assert.equal(sent.readBigUInt64LE(REQUEST_OFFSET.partitionIncarnation), numeric ? 10n : 4n);
+        assert.equal(replies.length, numeric ? 0 : 1);
+      } finally { await cluster.close(); }
+    });
+  }
+
+  for (const fallback of [false, true]) {
+    it(fallback ? 'falls back to static routes after an incompatible bind' :
+      'binds before discovery and follows a lower view in a newer epoch', async () => {
+      const binds: number[] = [];
+      let lookups = 0;
+      let sends = 0;
+      const server = await startVsrServer((frame, socket) => {
+        const operation = frame[REQUEST_OFFSET.operation];
+        const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (operation === Operation.Register || code === COMMAND_CODE.BindSession) {
+          const response = registerReplyBody();
+          response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+          if (operation === Operation.Register) {
+            socket.write(replyFrame(frame, operation, response));
+          } else {
+            binds.push(frame.readUInt32LE(HEADER_SIZE));
+            if (fallback && binds.length === 1) socket.write(replyFrame(frame, operation, Buffer.alloc(0), 14003));
+            else socket.write(replyFrame(frame, operation, response.subarray(4)));
+          }
+          return;
+        }
+        if (code === COMMAND_CODE.GetPartitionEpochRoute) {
+          const route = Buffer.alloc(33);
+          const [epoch, view] = [[3, 10], [3, 10], [4, 0]][lookups++];
+          route.writeBigUInt64LE(1n, 0);
+          route.writeBigUInt64LE(BigInt(epoch), 8);
+          route.writeBigUInt64LE(lookups === 2 ? 6n : 7n, 16);
+          route.writeUInt32LE(view, 24);
+          route.writeUInt32LE(4, 28);
+          socket.write(replyFrame(frame, operation, route));
+          return;
+        }
+        if (operation === Operation.SendMessages && !fallback && ++sends === 1) {
+          socket.write(replyFrame(frame, operation, Buffer.alloc(0), NOT_PRIMARY));
+          return;
+        }
+        singleNodeHandler(server.port)(frame, socket);
+      });
+      const client = new CommandResponseStream(vsrConfig(server.port));
+      try {
+        await client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+        const negotiated = IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH;
+        assert.equal(server.frames[0].readUInt32LE(HEADER_SIZE), IGGY_PROTOCOL_VERSION_MIN);
+        assert.equal(server.frames[1].readUInt32LE(REQUEST_OFFSET.reserved), COMMAND_CODE.BindSession);
+        assertSharedBinding(server.frames[0], server.frames[1]);
+        assert.deepEqual(binds, fallback ? [negotiated, IGGY_PROTOCOL_VERSION_MIN] : [negotiated]);
+        assert.equal(countCommand(server, COMMAND_CODE.GetPartitionRoute), fallback ? 1 : 0);
+        assert.equal(lookups, fallback ? 0 : 3);
+        if (!fallback) {
+          const writes = framesOf(server, Operation.SendMessages);
+          assert.equal(writes.length, 2);
+          assert.deepEqual(writes[0], writes[1]);
+        }
+      } finally {
+        client.destroy();
+        await server.close();
+      }
+    });
+  }
+});
+
+describe('moved primary reconfirmation', () => {
+  it('accepts the refused tuple only from the same primary after it catches up', async () => {
+    const lookups: number[] = [];
+    const sends: Buffer[] = [];
+    const handler = (replica: number): FrameOverride => (frame, socket) => {
+      const operation = frame[REQUEST_OFFSET.operation];
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (operation === Operation.Register || code === COMMAND_CODE.BindSession) {
+        const registration = registerReplyBody();
+        registration.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+        socket.write(replyFrame(frame, operation, operation === Operation.Register ? registration : registration.subarray(4)));
+        return true;
+      }
+      if (code === COMMAND_CODE.GetPartitionEpochRoute) {
+        lookups.push(replica);
+        const route = Buffer.alloc(33);
+        route.writeBigUInt64LE(1n, 0);
+        route.writeBigUInt64LE(1n, 8);
+        route.writeBigUInt64LE(lookups.length === 1 ? 21n : 24n, 16);
+        route.writeUInt32LE(2, 24);
+        route.writeUInt32LE(4, 28);
+        route.writeUInt8(7, 32);
+        socket.write(replyFrame(frame, operation, route));
+        return true;
+      }
+      if (operation !== Operation.SendMessages) return false;
+      sends.push(frame);
+      socket.write(sends.length === 1 ? replyFrame(frame, operation, Buffer.alloc(0), NOT_PRIMARY) : provedReply(frame));
+      return true;
+    };
+    const cluster = await startPollCluster(handler(7), handler(0));
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.deepEqual(lookups, [0, 7]);
+      assert.equal(sends.length, 2);
+      assert.deepEqual(sends[0], sends[1]);
+      assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);
+    } finally { await cluster.close(); }
   });
 });

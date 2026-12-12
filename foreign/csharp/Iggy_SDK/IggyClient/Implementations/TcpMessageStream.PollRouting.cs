@@ -59,8 +59,23 @@ public sealed partial class TcpMessageStream
     private AutoLoginSettings? _configuredLoginOverride;
 
     private readonly record struct PartitionRouteKey(Identifier StreamId, Identifier TopicId, uint PartitionId);
-    private sealed record CachedRoute(ulong Generation, ulong Watermark, PartitionRoute Route, uint MinimumView,
-        bool Stale, long Sequence);
+    private sealed record CachedRoute(ulong Generation, ulong Watermark, PartitionRoute Route,
+        PartitionRoute Floor, bool Stale, long Sequence, long RefusedAt = 0)
+    {
+        internal bool Accepts(PartitionRoute candidate, bool direct, long lookup)
+        {
+            if (lookup < RefusedAt || candidate.MetadataOp < Floor.MetadataOp || candidate.Version.CompareTo(Floor.Version) < 0)
+            {
+                return false;
+            }
+            if (candidate.Version != Floor.Version)
+            {
+                return true;
+            }
+            return candidate.PrimaryReplica == Floor.PrimaryReplica
+                && (RefusedAt == 0 || direct && candidate.ConfigurationEpoch > 0);
+        }
+    }
     private long _routeSequence;
     private readonly record struct SendTarget(PartitionRouteKey Key, byte[] Query);
 
@@ -418,6 +433,11 @@ public sealed partial class TcpMessageStream
                             {
                                 RemovePartitionRoute(waiting.Key);
                             }
+                            if (!rosterRead && NeedsRosterRefresh(route.Route.PrimaryReplica))
+                            {
+                                rosterRead = true;
+                                await RefreshPartitionRosterAsync(deadline, cancellation.Token);
+                            }
                             await Task.Delay(PollRoutingRetryDelay(routingRetries++, Random.Shared.NextDouble()), cancellation.Token);
                             continue;
                         }
@@ -437,7 +457,7 @@ public sealed partial class TcpMessageStream
                                 throw VsrError.Exception(VsrError.INVALID_IDENTIFIER,
                                     $"Cluster metadata names no replica {chosen}.");
                             }
-                            if (!known)
+                            if (!rosterRead)
                             {
                                 rosterRead = true;
                                 await RefreshPartitionRosterAsync(deadline, cancellation.Token);
@@ -967,10 +987,7 @@ public sealed partial class TcpMessageStream
                                                                or VsrError.HISTORY_UNAVAILABLE
                                                                or VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
         {
-            foreach (var (partitionId, _) in targets)
-            {
-                RemovePartitionRoute(new PartitionRouteKey(streamId, topicId, partitionId));
-            }
+            RemoveFetchRoutes(streamId, topicId, targets.Select(target => target.PartitionId));
 
             throw;
         }
@@ -986,13 +1003,18 @@ public sealed partial class TcpMessageStream
             throw;
         }
 
+        List<uint>? failed = null;
         foreach (var section in fetched.Sections)
         {
             if (section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
                 or (uint)VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
             {
-                RemovePartitionRoute(new PartitionRouteKey(streamId, topicId, section.PartitionId));
+                (failed ??= []).Add(section.PartitionId);
             }
+        }
+        if (failed is not null)
+        {
+            RemoveFetchRoutes(streamId, topicId, failed);
         }
 
         return fetched;
@@ -1069,9 +1091,29 @@ public sealed partial class TcpMessageStream
         }
         foreach (var connection in links)
         {
-            var attempt = await connection.SendAttemptAsync(CommandCodes.GET_PARTITION_ROUTE_CODE, query,
-                deadline, deadline, false, token, retryTransient: false,
-                context: new PartitionContext(0, 0, _metadataWatermark));
+            long lookup;
+            lock (_pollRoutingGate)
+            {
+                lookup = _routeSequence;
+            }
+            var byEpoch = (connection.Protocol & LoginRegister.ROUTES_BY_EPOCH) != 0;
+            var code = byEpoch ? CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE : CommandCodes.GET_PARTITION_ROUTE_CODE;
+            var attempt = await connection.SendAttemptAsync(code, query, deadline, deadline, false, token,
+                retryTransient: false, context: new PartitionContext(0, 0, _metadataWatermark));
+            if (!byEpoch && attempt.Error is IggyInvalidStatusCodeException { StatusCode: VsrError.EPOCH_ROUTES_REQUIRED }
+                && _consensusSession.Generation == generation && _consensusSession.Session is { } session)
+            {
+                var binding = await BindSessionAsync(connection, _consensusSession.ClientId, session, token);
+                binding.Response?.Dispose();
+                if (binding.Error is not null)
+                {
+                    ExceptionDispatchInfo.Throw(CallerError(binding.Error));
+                }
+                if ((connection.Protocol & LoginRegister.ROUTES_BY_EPOCH) != 0)
+                {
+                    throw PollNotAccepted();
+                }
+            }
             if (attempt.Error is not null)
             {
                 if (IsSessionFailure(attempt.Error))
@@ -1092,7 +1134,7 @@ public sealed partial class TcpMessageStream
                 ExceptionDispatchInfo.Throw(CallerError(attempt.Error));
             }
             using var response = attempt.Response!;
-            var route = BinaryMapper.MapPartitionRoute(response.Memory.Span);
+            var route = BinaryMapper.MapPartitionRoute(response.Memory.Span, byEpoch);
             // A partition without an incarnation is not ready, and every request that named it would be refused with
             // HistoryUnavailable, so the lookup goes on as after a transient refusal.
             if (route.Incarnation == 0)
@@ -1115,17 +1157,20 @@ public sealed partial class TcpMessageStream
                     throw PollNotAccepted();
                 }
                 _partitionRoutes.TryGetValue(key, out previous);
-                if (previous is not null && (route.MetadataOp < previous.Route.MetadataOp
-                    || route.Incarnation == previous.Route.Incarnation && (route.View < previous.MinimumView
-                        || route.View == previous.Route.View && route.PrimaryReplica != previous.Route.PrimaryReplica)))
+                if (route.MetadataOp < _metadataWatermark
+                    || previous is not null && (route.MetadataOp < previous.Route.MetadataOp
+                        || route.Incarnation < previous.Route.Incarnation
+                        && (route.MetadataOp == previous.Route.MetadataOp
+                            || key.StreamId.Kind == IdKind.Numeric && key.TopicId.Kind == IdKind.Numeric)))
                 {
                     continue;
                 }
                 var aliases = _partitionRoutes.Where(entry => entry.Key.PartitionId == key.PartitionId
-                    && entry.Value.Route.Incarnation == route.Incarnation).ToArray();
-                var groupFloor = aliases.Select(entry => entry.Value.MinimumView).DefaultIfEmpty(route.View).Max();
-                if (route.View < groupFloor || aliases.Any(entry => entry.Value.Route.View == route.View
-                    && entry.Value.Route.PrimaryReplica != route.PrimaryReplica))
+                    && entry.Value.Generation == generation && entry.Value.Route.Incarnation == route.Incarnation)
+                    .ToArray();
+                var direct = _replicaLinks.TryGetValue(route.PrimaryReplica, out var source)
+                    && ReferenceEquals(source.Connection, connection);
+                if (aliases.Any(entry => !entry.Value.Accepts(route, direct, lookup)))
                 {
                     continue;
                 }
@@ -1133,13 +1178,14 @@ public sealed partial class TcpMessageStream
                 {
                     _partitionRoutes[alias] = cachedAlias with
                     {
-                        MinimumView = Math.Max(cachedAlias.MinimumView, route.View),
-                        Stale = cachedAlias.Stale || cachedAlias.Route.View < route.View
+                        Floor = route,
+                        RefusedAt = 0,
+                        Stale = cachedAlias.Stale || cachedAlias.Route.Version.CompareTo(route.Version) < 0
                     };
                 }
                 _groupState.SetPartitionCount(new TopicKey(key.StreamId, key.TopicId), route.PartitionsCount);
-                var cached = new CachedRoute(generation, Math.Max(_metadataWatermark, route.MetadataOp), route,
-                    route.View, false, checked(++_routeSequence));
+                var cached = new CachedRoute(generation, route.MetadataOp, route, route,
+                    false, checked(++_routeSequence));
                 if (_partitionRoutes.Count >= MaxCachedPartitionRoutes && !_partitionRoutes.ContainsKey(key))
                 {
                     var oldest = _partitionRoutes.MinBy(entry => entry.Value.Sequence).Key;
@@ -1265,6 +1311,42 @@ public sealed partial class TcpMessageStream
         }
     }
 
+    private bool NeedsRosterRefresh(byte replica)
+    {
+        lock (_pollRoutingGate)
+        {
+            return !_replicaLinks.TryGetValue(replica, out var slot) || slot.DialFailed || slot.Attached;
+        }
+    }
+
+    private void RemoveFetchRoutes(Identifier streamId, Identifier topicId, IEnumerable<uint> partitions)
+    {
+        lock (_pollRoutingGate)
+        {
+            HashSet<(uint, ulong)>? histories = null;
+            foreach (var id in partitions)
+            {
+                if (_partitionRoutes.TryGetValue(new PartitionRouteKey(streamId, topicId, id), out var route)
+                    && route.Generation == _consensusSession.Generation)
+                {
+                    (histories ??= []).Add((id, route.Route.Incarnation));
+                }
+            }
+            if (histories is null)
+            {
+                return;
+            }
+            foreach (var (key, route) in _partitionRoutes)
+            {
+                if (route.Generation == _consensusSession.Generation
+                    && histories.Contains((key.PartitionId, route.Route.Incarnation)))
+                {
+                    _partitionRoutes[key] = route with { Stale = true };
+                }
+            }
+        }
+    }
+
     private void RemovePartitionRoute(PartitionRouteKey key, CachedRoute? refusedRoute = null)
     {
         lock (_pollRoutingGate)
@@ -1278,15 +1360,19 @@ public sealed partial class TcpMessageStream
             {
                 return;
             }
-            var minimumView = refusedRoute is not null && refused.Route.View < uint.MaxValue
-                ? refused.Route.View + 1 : refused.MinimumView;
+            var refusedAt = refusedRoute is null ? 0 : checked(++_routeSequence);
             foreach (var (alias, route) in _partitionRoutes.Where(entry => entry.Key.PartitionId == key.PartitionId
                 && entry.Value.Route.Incarnation == refused.Route.Incarnation).ToArray())
             {
+                if (refusedRoute is not null && (route.Floor.Version != refused.Route.Version
+                    || route.Floor.PrimaryReplica != refused.Route.PrimaryReplica))
+                {
+                    continue;
+                }
                 _partitionRoutes[alias] = route with
                 {
-                    Stale = route.Stale || refusedRoute is null || route.Route.View <= refused.Route.View,
-                    MinimumView = Math.Max(route.MinimumView, minimumView)
+                    Stale = true,
+                    RefusedAt = refusedRoute is null ? route.RefusedAt : refusedAt
                 };
             }
         }

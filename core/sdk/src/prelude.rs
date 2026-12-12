@@ -55,12 +55,12 @@ pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
 pub use iggy_common::{
     ActivateRelease, AdmitClusterNode, AdvertisedAddress, AdvertisedAddressError,
-    CancelClusterAdmission, ClusterActivationBlocker, ClusterActivationBlockerReason,
-    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
-    ClusterGroupMovement, ClusterGroupProgress, ClusterMember, ClusterMemberIntent, ClusterMembers,
-    ClusterMetadataTransition, ClusterMutation, ClusterNodeEndpoint, ClusterNodeId,
-    ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
-    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    CancelClusterAdmission, CancelClusterOperation, ClusterActivationBlocker,
+    ClusterActivationBlockerReason, ClusterActivationStatus, ClusterCommittedRole,
+    ClusterGroupActivation, ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress,
+    ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMetadataTransition, ClusterMutation,
+    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
+    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
     ClusterReachability, ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode,
     JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US, MaintainClusterNode,

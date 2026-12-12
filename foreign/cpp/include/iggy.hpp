@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -52,6 +53,411 @@
 #include "lib.rs.h"
 
 namespace iggy {
+
+struct ClusterNodeEndpoint {
+    std::string name{};
+    std::string ip{};
+    std::uint16_t tcp{};
+    std::uint16_t quic{};
+    std::uint16_t http{};
+    std::uint16_t websocket{};
+    std::uint16_t replica{};
+    static ClusterNodeEndpoint FromFfi(ffi::ClusterNodeEndpoint value);
+    [[nodiscard]] ffi::ClusterNodeEndpoint ToFfi() const;
+};
+
+enum class ClusterObserverRole : std::uint8_t { Unknown, Primary, Backup, Learner };
+
+enum class ClusterReachability : std::uint8_t { Unknown, Reachable, Unreachable };
+
+enum class ClusterActivationBlockerReason : std::uint8_t { Readiness, DurableCrossing };
+
+enum class ClusterPlacementPhase : std::uint8_t {
+    AwaitingMetadataMembership,
+    Moving,
+    Completed,
+    Cancelled,
+    Maintaining
+};
+
+enum class ClusterOperationChoice : std::uint8_t { Cancel, Wait, AddNode, RestoreNode };
+
+enum class ClusterGroupMovePhase : std::uint8_t { Planned, Staging, CutCommitted, Confirmed, Completed, Abandoned };
+
+enum class ClusterStoreBlockerReason : std::uint8_t { UnverifiedRoot, UnreadableSegment };
+
+enum class ClusterOperationBlocker : std::uint8_t {
+    None,
+    AwaitingJoiner,
+    Expired,
+    NoEligibleDestination,
+    FailureBudget,
+    GroupBusy,
+    AwaitingMetadataMembership,
+    AwaitingMoves,
+    StorageUnknown,
+    HistoryFull,
+    PrimaryDuties,
+    UnavailableVoter,
+    RackLoss,
+    UniqueRepairSource,
+    StoreDuty,
+    ConfigurationEpochExhausted
+};
+
+struct ClusterObservation {
+    std::uint8_t observer{};
+    ClusterObserverRole observer_role{};
+    std::uint32_t metadata_view{};
+    std::uint64_t configuration_epoch{};
+    std::uint64_t served_at{};
+    static ClusterObservation FromFfi(ffi::ClusterObservation value);
+};
+
+struct MemberObservation {
+    ClusterReachability reachability{};
+    bool ready{};
+    std::optional<std::uint64_t> answer_age{};
+    static MemberObservation FromFfi(ffi::MemberObservation value);
+};
+
+enum class ClusterMemberIntent : std::uint8_t { Voter, Learner };
+
+enum class ClusterCommittedRole : std::uint8_t { None, Voter, Learner };
+
+enum class ClusterNodeStopKind : std::uint8_t { Removed, Assessed };
+
+enum class ClusterOperationKind : std::uint8_t {
+    Admission,
+    PartitionMove,
+    Evacuation,
+    Redistribution,
+    Replacement,
+    Maintenance,
+    MetadataMembership,
+    ReleaseActivation
+};
+
+enum class ClusterOperationState : std::uint8_t {
+    Pending,
+    Bound,
+    Cancelled,
+    Expired,
+    InProgress,
+    Completed,
+    Abandoned
+};
+
+struct ClusterMember {
+    std::uint8_t node_id{};
+    ClusterNodeEndpoint endpoint{};
+    std::optional<std::string> rack{};
+    ClusterMemberIntent intent{};
+    ClusterCommittedRole committed_role{};
+    std::string storage_incarnation{};
+    MemberObservation observation{};
+    static ClusterMember FromFfi(ffi::ClusterMember value);
+};
+
+struct ClusterMemberPage {
+    std::vector<ClusterMember> items{};
+    std::optional<std::string> next{};
+    static ClusterMemberPage FromFfi(ffi::ClusterMemberPage value);
+};
+
+struct ClusterMembers {
+    std::string cluster_id{};
+    std::uint64_t revision{};
+    ClusterObservation observation{};
+    std::optional<std::uint64_t> active_operation{};
+    ClusterMemberPage members{};
+    static ClusterMembers FromFfi(ffi::ClusterMembers value);
+};
+
+struct ClusterActivationBlocker {
+    ClusterActivationBlockerReason reason{};
+    std::uint64_t namespace_id{};
+    std::uint64_t incarnation{};
+    std::uint64_t configuration_epoch{};
+    std::uint8_t node_id{};
+    std::string storage_incarnation{};
+    static ClusterActivationBlocker FromFfi(ffi::ClusterActivationBlocker value);
+};
+
+struct ClusterActivationStatus {
+    std::uint32_t source_level{};
+    std::uint32_t target_level{};
+    std::uint64_t groups_total{};
+    std::uint64_t groups_crossed{};
+    std::uint64_t used_entries{};
+    std::uint64_t reserved_entries{};
+    std::uint64_t remaining_entries{};
+    std::uint64_t used_bytes{};
+    std::uint64_t reserved_bytes{};
+    std::uint64_t remaining_bytes{};
+    std::optional<ClusterActivationBlocker> blocker{};
+    static ClusterActivationStatus FromFfi(ffi::ClusterActivationStatus value);
+};
+
+struct ClusterNodeStop {
+    ClusterNodeStopKind kind{};
+    std::uint8_t node_id{};
+    std::string incarnation{};
+    std::uint64_t decided_op{};
+    bool safe{};
+    std::uint32_t primaries{};
+    std::uint64_t revision{};
+    static ClusterNodeStop FromFfi(ffi::ClusterNodeStop value);
+};
+
+struct ClusterPlacementStatus {
+    ClusterPlacementPhase phase{};
+    std::uint64_t operation_revision{};
+    std::vector<std::uint8_t> subject_nodes{};
+    std::vector<std::uint8_t> awaiting_voters{};
+    std::uint64_t groups_remaining{};
+    std::uint32_t moves_in_flight{};
+    std::uint64_t moves_started{};
+    std::uint64_t moves_completed{};
+    std::uint64_t moves_abandoned{};
+    std::uint64_t last_progress_op{};
+    std::optional<std::uint64_t> blocked_group{};
+    std::optional<std::uint8_t> blocked_node{};
+    std::vector<ClusterOperationChoice> choices{};
+    bool cancellable{};
+    std::optional<ClusterNodeStop> stop{};
+    static ClusterPlacementStatus FromFfi(ffi::ClusterPlacementStatus value);
+};
+
+struct ClusterMetadataTransition {
+    ClusterGroupMovePhase phase{};
+    std::uint64_t target_epoch{};
+    std::vector<std::uint8_t> source_voters{};
+    std::vector<std::uint8_t> target_voters{};
+    std::uint8_t primary_node{};
+    std::vector<std::uint8_t> staged_nodes{};
+    std::uint64_t cut_op{};
+    std::uint64_t confirm_op{};
+    static ClusterMetadataTransition FromFfi(ffi::ClusterMetadataTransition value);
+};
+
+struct ClusterStoreBlocker {
+    std::uint8_t node{};
+    ClusterStoreBlockerReason reason{};
+    std::optional<std::uint64_t> start_offset{};
+    static ClusterStoreBlocker FromFfi(ffi::ClusterStoreBlocker value);
+};
+
+struct ClusterGroupMovement {
+    ClusterGroupMovePhase phase{};
+    std::uint64_t operation_id{};
+    std::uint64_t target_epoch{};
+    std::vector<std::uint8_t> target_nodes{};
+    std::optional<std::uint8_t> primary_node{};
+    std::uint64_t cut_op{};
+    std::uint64_t confirm_op{};
+    std::uint8_t witnesses_needed{};
+    std::vector<std::uint8_t> witnesses_present{};
+    std::vector<std::uint8_t> missing_nodes{};
+    std::vector<std::uint8_t> released_nodes{};
+    std::optional<ClusterStoreBlocker> store_blocker{};
+    static ClusterGroupMovement FromFfi(ffi::ClusterGroupMovement value);
+};
+
+struct ClusterGroupActivation {
+    std::uint64_t barrier_op{};
+    bool crossed{};
+    static ClusterGroupActivation FromFfi(ffi::ClusterGroupActivation value);
+};
+
+struct ClusterGroupProgress {
+    std::uint64_t namespace_id{};
+    std::uint64_t created_revision{};
+    std::uint32_t view{};
+    std::uint64_t commit{};
+    std::uint64_t age{};
+    bool stale{};
+    std::optional<ClusterGroupMovement> movement{};
+    std::optional<ClusterGroupActivation> activation{};
+    static ClusterGroupProgress FromFfi(ffi::ClusterGroupProgress value);
+};
+
+struct ClusterGroupPage {
+    std::vector<ClusterGroupProgress> items{};
+    std::optional<std::string> next{};
+    static ClusterGroupPage FromFfi(ffi::ClusterGroupPage value);
+};
+
+struct ClusterOperation {
+    std::uint64_t operation_id{};
+    std::string request_id{};
+    ClusterOperationKind kind{};
+    ClusterOperationState state{};
+    std::uint64_t revision{};
+    std::uint8_t node_id{};
+    std::uint64_t created_at{};
+    std::uint64_t expires_at{};
+    std::uint64_t updated_op{};
+    std::string bound_incarnation{};
+    ClusterOperationBlocker blocker{};
+    ClusterObservation observation{};
+    std::optional<ClusterPlacementStatus> placement{};
+    std::optional<ClusterMetadataTransition> metadata{};
+    std::optional<ClusterActivationStatus> activation{};
+    ClusterGroupPage groups{};
+    static ClusterOperation FromFfi(ffi::ClusterOperation value);
+};
+
+struct ClusterMutation {
+    std::uint64_t operation_id{};
+    std::uint64_t revision{};
+    std::uint8_t node_id{};
+    bool existing{};
+    static ClusterMutation FromFfi(ffi::ClusterMutation value);
+};
+
+class ClusterOperationSelector {
+  public:
+    static ClusterOperationSelector Active() { return ClusterOperationSelector(Kind::Active, 0, {}); }
+    static ClusterOperationSelector Operation(std::uint64_t id) {
+        return ClusterOperationSelector(Kind::Operation, id, {});
+    }
+    static ClusterOperationSelector Request(std::string id) {
+        return ClusterOperationSelector(Kind::Request, 0, std::move(id));
+    }
+    [[nodiscard]] ffi::ClusterOperationSelector ToFfi() const;
+
+  private:
+    enum class Kind : std::uint8_t { Active, Operation, Request };
+    ClusterOperationSelector(Kind kind, std::uint64_t operation_id, std::string request_id)
+        : kind_(kind), operation_id_(operation_id), request_id_(std::move(request_id)) {}
+    Kind kind_;
+    std::uint64_t operation_id_;
+    std::string request_id_;
+};
+
+struct AdmitClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::optional<std::uint8_t> requested_slot{};
+    ClusterNodeEndpoint endpoint{};
+    std::optional<std::string> rack{};
+    std::string grant_verifier{};
+    std::uint64_t expires_at{};
+    [[nodiscard]] ffi::AdmitClusterNode ToFfi() const;
+};
+
+struct CancelClusterOperation {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint64_t operation_id{};
+    [[nodiscard]] ffi::CancelClusterOperation ToFfi() const;
+};
+
+struct MoveClusterPartition {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint32_t stream_id{};
+    std::uint32_t topic_id{};
+    std::uint32_t partition_id{};
+    std::vector<std::uint8_t> target_nodes{};
+    std::uint8_t primary_node{};
+    [[nodiscard]] ffi::MoveClusterPartition ToFfi() const;
+};
+
+struct EvacuateClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node_id{};
+    [[nodiscard]] ffi::EvacuateClusterNode ToFfi() const;
+};
+
+struct RedistributeClusterNodes {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::vector<std::uint8_t> node_ids{};
+    [[nodiscard]] ffi::RedistributeClusterNodes ToFfi() const;
+};
+
+struct ReplaceClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node_id{};
+    std::uint8_t spare_node_id{};
+    [[nodiscard]] ffi::ReplaceClusterNode ToFfi() const;
+};
+
+struct MaintainClusterNode {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node_id{};
+    [[nodiscard]] ffi::MaintainClusterNode ToFfi() const;
+};
+
+struct PromoteMetadataVoters {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::vector<std::uint8_t> nodes{};
+    std::uint8_t primary_node{};
+    [[nodiscard]] ffi::PromoteMetadataVoters ToFfi() const;
+};
+
+struct RemoveMetadataVoter {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint8_t node{};
+    std::uint8_t primary_node{};
+    [[nodiscard]] ffi::RemoveMetadataVoter ToFfi() const;
+};
+
+struct ActivateRelease {
+    std::string request_id{};
+    std::uint64_t expected_revision{};
+    std::uint32_t source_level{};
+    std::uint32_t target_level{};
+    [[nodiscard]] ffi::ActivateRelease ToFfi() const;
+};
+
+struct ClusterIdentity {
+    std::string name;
+    std::optional<std::string> geo_origin;
+    std::optional<absl::uint128> cluster_uid;
+    static ClusterIdentity FromFfi(ffi::ClusterIdentity value);
+};
+
+struct ClusterNode {
+    std::uint8_t replica_id;
+    std::string name;
+    std::string ip;
+    std::uint16_t tcp, quic, http, websocket;
+    std::string role;
+    std::string status;
+};
+
+struct ClusterMetadata {
+    std::string name;
+    std::vector<ClusterNode> nodes;
+    static ClusterMetadata FromFfi(ffi::ClusterMetadata value);
+};
+
+std::string GenerateClusterRequestId();
+class JoinGrantSecret {
+  public:
+    [[nodiscard]] std::string ExposeHex() const { return std::string(inner_->expose_hex()); }
+    friend std::ostream &operator<<(std::ostream &out, const JoinGrantSecret &) {
+        return out << "JoinGrantSecret(<redacted>)";
+    }
+
+  private:
+    friend JoinGrantSecret GenerateJoinGrantSecret();
+    friend std::string DeriveJoinGrantVerifier(std::string_view, const JoinGrantSecret &);
+    explicit JoinGrantSecret(rust::Box<ffi::JoinGrantSecret> inner) : inner_(std::move(inner)) {}
+    rust::Box<ffi::JoinGrantSecret> inner_;
+};
+
+JoinGrantSecret GenerateJoinGrantSecret();
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, const JoinGrantSecret &secret);
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, std::string_view secret);
 
 class Consumer;
 class ConsumerOffsetInfo;
@@ -7978,6 +8384,21 @@ class IggyBlockingClient final {
      * @throws IggyException if the client handle is unavailable.
      */
     ConnectionInfo GetConnectionInfo();
+
+    ClusterIdentity GetClusterIdentity();
+    ClusterMetadata GetClusterMetadata();
+    ClusterMembers GetClusterMembersPage(const PageQuery &query = {});
+    ClusterOperation GetClusterOperation(const ClusterOperationSelector &selector, const PageQuery &query = {});
+    ClusterMutation AdmitClusterNode(const AdmitClusterNode &request);
+    ClusterMutation CancelClusterOperation(const CancelClusterOperation &request);
+    ClusterMutation MoveClusterPartition(const MoveClusterPartition &request);
+    ClusterMutation EvacuateClusterNode(const EvacuateClusterNode &request);
+    ClusterMutation RedistributeClusterNodes(const RedistributeClusterNodes &request);
+    ClusterMutation ReplaceClusterNode(const ReplaceClusterNode &request);
+    ClusterMutation MaintainClusterNode(const MaintainClusterNode &request);
+    ClusterMutation PromoteMetadataVoters(const PromoteMetadataVoters &request);
+    ClusterMutation RemoveMetadataVoter(const RemoveMetadataVoter &request);
+    ClusterMutation ActivateRelease(const ActivateRelease &request);
 
     /**
      * @brief Authenticates with a username and password.

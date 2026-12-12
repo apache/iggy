@@ -42,7 +42,7 @@ use iggy_common::{
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
 use async_broadcast::Receiver;
 use iggy_common::{
-    ActivateRelease, AdmitClusterNode, BatchProducer, CancelClusterAdmission, Checkpoint, Client,
+    ActivateRelease, AdmitClusterNode, BatchProducer, CancelClusterOperation, Checkpoint, Client,
     ClientInfo, ClientInfoDetails, ClusterClient, ClusterIdentity, ClusterMembers, ClusterMetadata,
     ClusterMutation, ClusterOperation, ClusterOperationSelector, ConsumerGroup,
     ConsumerGroupAssignment, ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient,

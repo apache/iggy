@@ -828,6 +828,34 @@ public sealed class EndpointFailoverTests
     }
 
     [Fact]
+    public async Task given_a_cluster_that_shrinks_when_the_seed_leaves_should_keep_the_surviving_link()
+    {
+        using var seed = new MockNode();
+        using var survivor = new MockNode();
+        var both = ClusterMetadata(seed.Port, survivor.Port, seed.Port);
+        var remaining = new List<byte>();
+        WriteString(remaining, "test-cluster");
+        remaining.AddRange(BitConverter.GetBytes(1u));
+        WriteNode(remaining, "survivor", survivor.Port, true, 1);
+        var roster = both;
+        byte[]? Respond(MockRequest request) => request.Code == GET_CLUSTER_METADATA_CODE
+            ? Reply(request.Operation, Volatile.Read(ref roster))
+            : Answer(request);
+        seed.Serve(Respond);
+        survivor.Serve(Respond);
+        using var client = await SignedInClientAsync(seed);
+        await UntilAsync(() => survivor.Requests(BIND_SESSION_CODE) == 1);
+
+        Volatile.Write(ref roster, remaining.ToArray());
+        await client.GetClusterMetadataAsync(TestContext.Current.CancellationToken);
+        await client.GetClusterMetadataAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal($"127.0.0.1:{survivor.Port}", client.GetCurrentAddress());
+        Assert.Equal(1, survivor.Connections);
+        Assert.Equal(0, survivor.Registrations);
+    }
+
+    [Fact]
     public async Task given_an_exhausted_primary_link_when_discovering_leaders_should_use_a_healthy_replica()
     {
         using var healthy = new MockNode();

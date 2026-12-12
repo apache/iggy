@@ -39,6 +39,8 @@ internal static class Arguments
         Converters =
         {
             new U64TextConverter(),
+            new JsonStringEnumConverter<PageOrder>(JsonNamingPolicy.SnakeCaseLower, false),
+            new ClusterSelectorConverter(),
             new IdentifierConverter(),
             new StrategyConverter(),
             new PartitioningConverter(),
@@ -105,6 +107,20 @@ internal static class Arguments
     }
 
     /// <summary>A number is an id, text is a name.</summary>
+    private sealed class ClusterSelectorConverter : ReadOnlyConverter<ClusterOperationSelector>
+    {
+        public override ClusterOperationSelector Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            return Keyed(ref reader) switch
+            {
+                ("active", null) => ClusterOperationSelector.Active,
+                ("operation", { } id) => new ClusterOperationSelector.Operation(U64Text.Read(id)),
+                ("request", { } id) => new ClusterOperationSelector.Request(ClusterId.Parse(id.GetString()!)),
+                _ => throw new JsonException("Unknown cluster selector.")
+            };
+        }
+    }
+
     private sealed class IdentifierConverter : ReadOnlyConverter<Identifier>
     {
         public override Identifier Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -267,6 +283,32 @@ internal readonly record struct Expiry(TimeSpan Value);
 ///     A topic size cap as the SDK takes it: <see cref="ulong.MaxValue" /> is unlimited, zero is the server default.
 /// </summary>
 internal readonly record struct TopicSize(ulong Value);
+
+internal static class ClusterId
+{
+    internal static UInt128 Parse(string value) =>
+        value.Length == 32 && value.All(char.IsAsciiHexDigit)
+            ? UInt128.Parse(value, System.Globalization.NumberStyles.AllowHexSpecifier,
+                System.Globalization.CultureInfo.InvariantCulture)
+            : throw new JsonException("A cluster request id must have 32 hex digits.");
+}
+
+internal sealed record ClusterOperationArgs(ClusterOperationSelector Selector, PageOrder Order = PageOrder.Id,
+    bool Descending = false, uint Limit = PageQuery.DEFAULT_LIMIT, PageCursor? Cursor = null)
+{
+    internal PageQuery Query => new() { Order = Order, Descending = Descending, Limit = Limit, Cursor = Cursor };
+}
+
+internal sealed record ClusterEndpointArgs(string Name, string Ip, ushort Replica, ushort Tcp = 0, ushort Quic = 0,
+    ushort Http = 0, ushort Websocket = 0)
+{
+    internal ClusterNodeEndpoint Endpoint => new(Name, Ip, Tcp, Quic, Http, Websocket, Replica);
+}
+
+internal sealed record AdmitClusterNodeArgs(string RequestId, ulong ExpectedRevision, ClusterEndpointArgs Endpoint,
+    string GrantVerifier, ulong ExpiresAtUs, byte? RequestedSlot = null, string? Rack = null);
+
+internal sealed record CancelClusterOperationArgs(string RequestId, ulong ExpectedRevision, ulong OperationId);
 
 internal sealed record NoArgs;
 

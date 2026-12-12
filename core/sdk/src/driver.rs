@@ -1102,15 +1102,18 @@ impl OperationDriver {
             (Some(partition), Some(route)) => {
                 self.routes()
                     .failed(&route, partition.key.partition_id, route.primary_replica);
-                if !self.links.has_replica(route.primary_replica) {
+                let destination = (route.primary_replica, route.configuration_epoch);
+                if call.refreshed_route != Some(destination) {
                     if let Ok(link) = self.links.link(Target::MetadataPrimary) {
-                        let _: bool = self.read_roster(&link, call.deadline).await;
+                        if self.read_roster(&link, call.deadline).await {
+                            call.refreshed_route = Some(destination);
+                        }
                     } else {
                         self.find_metadata_primary(call.deadline).await;
                     }
-                    if !self.links.has_replica(route.primary_replica) {
-                        return Err(Next::Pause);
-                    }
+                }
+                if !self.links.has_replica(route.primary_replica) {
+                    return Err(Next::Pause);
                 }
             }
             _ => self.find_metadata_primary(call.deadline).await,
@@ -1127,11 +1130,12 @@ impl OperationDriver {
             Err(ready_links) => ready_links,
         };
         call.refusal = IggyError::TransientNotAccepted;
-        if self.links.has_replica(replica) {
-            return Err(Next::AwaitLink(ready_links));
-        }
         if call.roster_read {
-            return Err(Next::Fail(IggyError::InvalidIdentifier));
+            return Err(if self.links.has_replica(replica) {
+                Next::AwaitLink(ready_links)
+            } else {
+                Next::Fail(IggyError::InvalidIdentifier)
+            });
         }
         call.roster_read = match self.links.link(Target::MetadataPrimary) {
             Ok(link) => self.read_roster(&link, call.deadline).await,
@@ -1290,8 +1294,12 @@ impl OperationDriver {
             let partition_id = partition.key.partition_id;
             let replica = route.primary_replica;
             let mut routes = self.routes();
+            let fence = self.session.fence();
+            if call.fence() != Some(fence) {
+                return;
+            }
             match failure {
-                Failure::NotPrimary => routes.not_primary(route, partition_id, replica),
+                Failure::NotPrimary => routes.not_primary(route, partition_id, replica, fence),
                 Failure::Refused | Failure::LostLink => {
                     routes.failed(route, partition_id, replica);
                 }
@@ -1431,7 +1439,7 @@ impl OperationDriver {
         deadline: Instant,
     ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let body = GetPartitionRouteRequest::try_from(key)?.to_bytes();
-        let hinted = self.routes().ask_first(key);
+        let (hinted, refusal) = self.routes().lookup_hint(key, fence);
         let metadata_primary = self.links.metadata_primary();
         let first = hinted.or(metadata_primary);
         let mut replicas = self.links.ready_replicas();
@@ -1470,7 +1478,21 @@ impl OperationDriver {
             match answer {
                 Ok(answer) if answer.incarnation == 0 => {}
                 Ok(answer) => {
-                    let merged = self.routes().merge(key, answer, fence);
+                    let confirmation = refusal.filter(|_| {
+                        !legacy
+                            && replica == answer.primary_replica
+                            && answer.metadata_op >= self.session.metadata_watermark()
+                            && self
+                                .links
+                                .link(Target::Replica(replica))
+                                .is_ok_and(|current| Arc::ptr_eq(&current, &link))
+                    });
+                    let mut routes = self.routes();
+                    if self.session.fence() != fence {
+                        return Err(IggyError::TransientNotAccepted);
+                    }
+                    let merged = routes.merge_lookup(key, answer, fence, confirmation);
+                    drop(routes);
                     if let Some(route) = merged {
                         return Ok(route);
                     }
@@ -1573,6 +1595,7 @@ struct Call {
     replica: Option<u8>,
     /// A call to a replica the roster did not name read the roster once.
     roster_read: bool,
+    refreshed_route: Option<(u8, u64)>,
     started: Instant,
     deadline: Instant,
     ticket: Option<LaneTicket>,
@@ -1791,6 +1814,7 @@ impl Call {
             partition,
             replica,
             roster_read: false,
+            refreshed_route: None,
             started: Instant::now(),
             deadline,
             ticket: None,

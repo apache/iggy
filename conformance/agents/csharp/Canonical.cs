@@ -40,6 +40,21 @@ internal static class Canonical
         Converters = { new U64TextConverter() }
     };
 
+    private static readonly JsonSerializerOptions ClusterJson = new(Json)
+    {
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) }
+    };
+
+    internal static JsonNode Cluster<T>(T value, string page)
+    {
+        var result = JsonSerializer.SerializeToNode(value, ClusterJson)!;
+        if (result[page]?["next"] is null)
+        {
+            result[page]!.AsObject().Remove("next");
+        }
+        return result;
+    }
+
     internal static JsonNode? Node<T>(T value)
     {
         return JsonSerializer.SerializeToNode(value, Json);

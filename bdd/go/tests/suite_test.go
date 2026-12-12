@@ -25,20 +25,43 @@ import (
 )
 
 func TestFeatures(t *testing.T) {
-	if feature := os.Getenv("BDD_FEATURE"); feature != "" && feature != "all" && feature != "deferred_polling" {
+	feature := os.Getenv("BDD_FEATURE")
+	if feature == "" {
+		feature = "all"
+	}
+
+	var suites []godog.TestSuite
+	if feature == "all" || feature == "cluster_scaling" {
+		suites = append(suites, godog.TestSuite{
+			ScenarioInitializer: initClusterScalingScenario,
+			Options: &godog.Options{
+				Format:   "pretty",
+				Paths:    []string{"../../scenarios/cluster_scaling.feature"},
+				Strict:   true,
+				TestingT: t,
+			},
+		})
+	}
+
+	if feature == "all" || feature == "deferred_polling" {
+		suites = append(suites, godog.TestSuite{
+			ScenarioInitializer: initDeferredPollingScenario,
+			Options: &godog.Options{
+				Format:   "pretty",
+				Paths:    []string{"../../scenarios/deferred_polling.feature"},
+				Strict:   true,
+				TestingT: t,
+			},
+		})
+	}
+
+	if len(suites) == 0 {
 		t.Fatalf("unknown BDD_FEATURE=%q", feature)
 	}
 
-	suite := godog.TestSuite{
-		ScenarioInitializer: initDeferredPollingScenario,
-		Options: &godog.Options{
-			Format:   "pretty",
-			Paths:    []string{"../../scenarios/deferred_polling.feature"},
-			Strict:   true,
-			TestingT: t,
-		},
-	}
-	if suite.Run() != 0 {
-		t.Fatal("failing feature tests")
+	for _, s := range suites {
+		if s.Run() != 0 {
+			t.Fatal("failing feature tests")
+		}
 	}
 }

@@ -53,6 +53,158 @@ public sealed class PartitionContextTests
 
     private static readonly PartitionContext Replaced = new(18, 9, 53);
 
+    [Theory]
+    [InlineData(12291u, false)]
+    [InlineData(12292u, false)]
+    [InlineData(12293u, false)]
+    [InlineData(12294u, false)]
+    [InlineData(12293u, true)]
+    public async Task given_a_server_version_when_registering_should_negotiate_a_compatible_route(uint server, bool refuses)
+    {
+        using var node = new MockNode();
+        var versions = new ConcurrentQueue<uint>();
+        node.Serve(request =>
+        {
+            if (request.Operation == OPERATION_REGISTER || request.Code == BIND_SESSION_CODE)
+            {
+                var declared = BinaryPrimitives.ReadUInt32LittleEndian(request.Body);
+                versions.Enqueue(declared);
+                if (refuses && declared != LoginRegister.PROTOCOL_VERSION_MIN)
+                {
+                    return Reply(request.Operation, [], VsrError.INCOMPATIBLE_PROTOCOL_VERSION);
+                }
+                var answer = RegisterBody(128, server);
+                return Reply(request.Operation, request.Operation == OPERATION_REGISTER ? answer : answer[4..]);
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE)
+            {
+                return RouteReply(request, Polled, 0);
+            }
+            return request.Operation == (byte)VsrOperation.SendMessages
+                ? Reply(request.Operation, new byte[4]) : Standalone(node, request);
+        });
+        using var client = new TcpMessageStream(Configuration(node), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+        await SendAsync(client);
+        var expected = new List<uint> { LoginRegister.PROTOCOL_VERSION_MIN };
+        if (server >= LoginRegister.PLACEMENT_STATUS_PROTOCOL)
+        {
+            expected.Add(Math.Min(server, LoginRegister.PROTOCOL_VERSION) | LoginRegister.ROUTES_BY_EPOCH);
+        }
+        if (refuses)
+        {
+            expected.Add(LoginRegister.PROTOCOL_VERSION_MIN);
+        }
+        Assert.Equal(expected, versions);
+        var legacy = server == LoginRegister.PROTOCOL_VERSION_MIN || refuses;
+        Assert.Equal(legacy ? 1 : 0, node.Requests(CommandCodes.GET_PARTITION_ROUTE_CODE));
+        Assert.Equal(legacy ? 0 : 1, node.Requests(CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE));
+    }
+
+    [Fact]
+    public async Task given_a_refused_route_when_the_epoch_advances_should_allow_a_lower_view_above_the_watermark()
+    {
+        using var node = new MockNode();
+        var routes = 0;
+        var sends = new ConcurrentQueue<MockRequest>();
+        node.Serve(request =>
+        {
+            if (request.Operation == OPERATION_REGISTER || request.Code == BIND_SESSION_CODE)
+            {
+                var answer = RegisterBody(128, LoginRegister.PROTOCOL_VERSION);
+                return Reply(request.Operation, request.Operation == OPERATION_REGISTER ? answer : answer[4..]);
+            }
+            if (request.Operation == (byte)VsrOperation.UpdateResource)
+            {
+                var reply = Reply(request.Operation, new byte[4]);
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), 50);
+                return reply;
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE)
+            {
+                var attempt = Interlocked.Increment(ref routes);
+                var reply = RouteReply(request, Polled, 0, view: attempt switch { 1 => 100u, 2 => 99u, _ => 0u });
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(HEADER_SIZE + 8), attempt <= 2 ? 1UL : 2UL);
+                if (attempt == 3)
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(HEADER_SIZE + 16), 49);
+                }
+                return reply;
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                sends.Enqueue(request);
+                return sends.Count == 1
+                    ? Reply(request.Operation, [], VsrError.NOT_PRIMARY)
+                    : Reply(request.Operation, new byte[4]);
+            }
+            return Standalone(node, request);
+        });
+        using var client = new TcpMessageStream(Configuration(node), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+        await client.UpdateStreamAsync(Identifier.Numeric(1), new StreamUpdate { Name = "renamed" },
+            TestContext.Current.CancellationToken);
+        await SendAsync(client);
+        Assert.Equal(4, routes);
+        Assert.Equal(2, sends.Count);
+        Assert.Equal(sends.First().RequestId, sends.Last().RequestId);
+        Assert.Equal(sends.First().Context, sends.Last().Context);
+    }
+
+    [Fact]
+    public async Task given_a_moved_primary_when_it_reconfirms_the_refused_tuple_should_retry_the_same_send()
+    {
+        using var coordinator = new MockNode();
+        using var primary = new MockNode();
+        var roster = new List<byte>();
+        WriteString(roster, "cluster");
+        roster.AddRange(BitConverter.GetBytes(2u));
+        WriteNode(roster, coordinator.Port, true);
+        WriteNode(roster, primary.Port, false, 1);
+        var sends = new ConcurrentQueue<MockRequest>();
+        var confirmations = 0;
+        coordinator.Serve(request => Respond(request, false));
+        primary.Serve(request => Respond(request, true));
+        using var client = new TcpMessageStream(Configuration(coordinator), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+        await SendAsync(client);
+        Assert.Equal(3, confirmations);
+        Assert.True(coordinator.Requests(CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE) >= 3);
+        Assert.Equal(2, sends.Count);
+        Assert.Equal(sends.First().RequestId, sends.Last().RequestId);
+        Assert.Equal(sends.First().Context, sends.Last().Context);
+
+        byte[] Respond(MockRequest request, bool direct)
+        {
+            if (request.Operation == OPERATION_REGISTER || request.Code == BIND_SESSION_CODE)
+            {
+                var answer = RegisterBody(128, LoginRegister.PROTOCOL_VERSION);
+                return Reply(request.Operation, request.Operation == OPERATION_REGISTER ? answer : answer[4..]);
+            }
+            if (request.Code == GET_CLUSTER_METADATA_CODE)
+            {
+                return Reply(request.Operation, roster.ToArray());
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_EPOCH_ROUTE_CODE)
+            {
+                var lookup = direct ? Interlocked.Increment(ref confirmations) : 0;
+                var reply = RouteReply(request, Polled, 1, view: lookup == 2 ? 1u : 2u);
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(HEADER_SIZE + 8), 1);
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(HEADER_SIZE + 16),
+                    sends.IsEmpty ? 21UL : lookup == 1 ? 20UL : 24UL);
+                return reply;
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                sends.Enqueue(request);
+                return sends.Count == 1
+                    ? Reply(request.Operation, [], VsrError.NOT_PRIMARY)
+                    : Reply(request.Operation, new byte[4]);
+            }
+            return Answer(request);
+        }
+    }
+
     [Fact]
     public async Task given_repeated_sends_to_a_partition_should_capture_its_context_once()
     {
@@ -81,6 +233,50 @@ public sealed class PartitionContextTests
 
         Assert.Equal(1, node.Requests(CommandCodes.GET_PARTITION_ROUTE_CODE));
         Assert.Equal(new[] { Polled with { OwnerGeneration = 0 }, Polled with { OwnerGeneration = 0 } }, sends.Select(send => send.Context));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task given_an_older_history_when_the_name_changes_should_require_newer_metadata(bool namedStream, bool namedTopic)
+    {
+        using var node = new MockNode();
+        var routes = 0;
+        var sends = new ConcurrentQueue<MockRequest>();
+        node.Serve(request =>
+        {
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                var context = Interlocked.Increment(ref routes) switch
+                {
+                    1 => Polled,
+                    2 => Polled with { Incarnation = 8 },
+                    3 => Replaced with { Incarnation = 8 },
+                    _ => Replaced
+                };
+                return RouteReply(request, context, 0);
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                sends.Enqueue(request);
+                return sends.Count == 2 ? Reply(request.Operation, [], VsrError.HISTORY_UNAVAILABLE)
+                    : Reply(request.Operation, new byte[4]);
+            }
+            return Standalone(node, request);
+        });
+        using var client = new TcpMessageStream(Configuration(node), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+        var stream = namedStream ? Identifier.String("stream") : Identifier.Numeric(1);
+        var topic = namedTopic ? Identifier.String("events") : Identifier.Numeric(2);
+        for (var index = 0; index < 2; index++)
+        {
+            await client.SendMessagesAsync(stream, topic, Partitioning.PartitionId(PartitionId),
+                [new Message(Guid.NewGuid(), "payload"u8.ToArray())], TestContext.Current.CancellationToken);
+        }
+        Assert.Equal(namedStream || namedTopic ? 3 : 4, routes);
+        Assert.Equal(new ulong[] { 17, 17, namedStream || namedTopic ? 8UL : 18UL },
+            sends.Select(send => send.Context.Incarnation));
     }
 
     [Fact]

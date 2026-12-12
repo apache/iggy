@@ -25,14 +25,18 @@ use crate::transport::TlsContext;
 use crate::wire::request_frame;
 use futures::future::join_all;
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_ROUTE_CODE,
+    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+    GET_PARTITION_ROUTE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, operation_for_code};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesTarget;
 use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
 use iggy_binary_protocol::requests::system::get_cluster_metadata::GetClusterMetadataRequest;
-use iggy_binary_protocol::responses::messages::partition_route::PartitionRouteResponse;
+use iggy_binary_protocol::responses::messages::partition_route::{
+    PartitionEpochRouteResponse, PartitionRouteResponse,
+};
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
+use iggy_binary_protocol::version::ROUTES_BY_EPOCH;
 use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode, WireError};
 use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
@@ -50,6 +54,23 @@ const RETRY_PAUSE_MAX: Duration = Duration::from_millis(500);
 /// The peer answers a fetch before the timeout of the request. A reply that
 /// is still missing this long after it is lost.
 const FETCH_REPLY_SLACK: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RosterRefresh {
+    Available,
+    Used,
+    Confirmed(SocketAddr),
+}
+
+impl RosterRefresh {
+    const fn for_batch(nodes_known: bool) -> Self {
+        if nodes_known {
+            Self::Available
+        } else {
+            Self::Used
+        }
+    }
+}
 
 /// A client of one peer cluster, for one shard.
 ///
@@ -84,6 +105,7 @@ struct Inner {
     /// A cluster of one node serves every partition, whatever replica id a
     /// route names.
     single_node: Cell<bool>,
+    clustered: Cell<bool>,
     routes: RefCell<RouteCache>,
     metadata_lane: Lane,
     partition_lanes: RefCell<HashMap<PartitionKey, Lane>>,
@@ -157,6 +179,7 @@ impl PeerLink {
                 nodes_known: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
                 single_node: Cell::new(false),
+                clustered: Cell::new(false),
                 routes: RefCell::new(RouteCache::default()),
                 metadata_lane: Lane::default(),
                 partition_lanes: RefCell::new(HashMap::new()),
@@ -242,18 +265,25 @@ impl PeerLink {
     /// # Errors
     /// Returns the error of the last node tried when none answered.
     pub async fn refresh_nodes(&self) -> Result<(), LinkError> {
-        let deadline = self.deadline();
+        self.refresh_nodes_until(self.deadline()).await
+    }
+
+    async fn refresh_nodes_until(&self, deadline: Instant) -> Result<(), LinkError> {
         let mut last = LinkError::Unreachable;
         for node in self.nodes_leader_first() {
-            let answer = self
-                .node_request(
-                    &node,
-                    GET_CLUSTER_METADATA_CODE,
-                    self.read_context(),
-                    (&GetClusterMetadataRequest, None),
-                    deadline,
-                )
-                .await;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(LinkError::Timeout)?;
+            let request = std::pin::pin!(self.node_request(
+                &node,
+                GET_CLUSTER_METADATA_CODE,
+                self.read_context(),
+                (&GetClusterMetadataRequest, None),
+                deadline,
+            ));
+            let answer = compio::time::timeout(remaining, request)
+                .await
+                .map_err(|_| LinkError::Timeout)?;
             match answer {
                 Ok(payload) => {
                     let roster = ClusterMetadataResponse::decode_from(payload.bytes())?;
@@ -346,6 +376,33 @@ impl PeerLink {
         self.resolve_route(key, self.deadline()).await
     }
 
+    /// Look up the routes in input order with one roster refresh budget for the batch.
+    pub async fn partition_routes(
+        &self,
+        keys: impl IntoIterator<Item = PartitionKey>,
+    ) -> Vec<Result<PartitionRoute, LinkError>> {
+        let keys = keys.into_iter();
+        let mut routes = Vec::with_capacity(keys.size_hint().0);
+        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
+        let mut roster = None;
+        for key in keys {
+            if let Some(route) = self.cached_route(&key) {
+                routes.push(Ok(route));
+                continue;
+            }
+            let deadline = self.deadline();
+            if roster.is_none() {
+                roster = Some(self.ensure_nodes(deadline).await);
+            }
+            if let Some(Err(error)) = &roster {
+                routes.push(Err(error.clone()));
+            } else {
+                routes.push(self.lookup_route(&key, deadline, &mut refreshed).await);
+            }
+        }
+        routes
+    }
+
     /// Reads the targets of `request`, each from the primary of its
     /// partition, and returns one entry per target in the order of the
     /// targets.
@@ -371,7 +428,8 @@ impl PeerLink {
             )));
         }
         let deadline = self.deadline();
-        self.ensure_nodes().await?;
+        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
+        self.ensure_nodes(deadline).await?;
         let mut partitions = Vec::with_capacity(request.targets.len());
         let mut groups: Vec<FetchGroup> = Vec::new();
         for (index, target) in request.targets.iter().enumerate() {
@@ -380,41 +438,41 @@ impl PeerLink {
                 topic_id: request.topic_id.clone(),
                 partition_id: target.partition_id,
             };
-            let routed = match self.resolve_route(&key, deadline).await {
-                Ok(route) => self
-                    .replica_node(route.primary_replica)
-                    .map(|node| (route, node))
-                    .ok_or(LinkError::NotPrimary),
-                Err(error) => Err(error),
-            };
-            let (route, node) = match routed {
-                Ok(routed) => routed,
+            let route = match self.lookup_route(&key, deadline, &mut refreshed).await {
+                Ok(route) => route,
                 Err(error) => {
                     partitions.push(Some(FetchedPartition::failed(target.partition_id, error)));
                     continue;
                 }
             };
             partitions.push(None);
+            if refreshed == RosterRefresh::Available
+                && self.replica_node(route.primary_replica).is_none()
+            {
+                refreshed = RosterRefresh::Used;
+                self.try_refresh_nodes(deadline).await;
+            }
             let wire = target.to_wire(target.incarnation.unwrap_or(route.incarnation));
             match groups
                 .iter_mut()
                 .find(|group| group.replica == route.primary_replica)
             {
-                Some(group) => group.push(index, key, wire),
+                Some(group) => group.push(index, key, route, wire),
                 None => groups.push(FetchGroup::new(
-                    route.primary_replica,
-                    node,
+                    route,
                     index,
                     key,
                     wire,
                     request.targets.len(),
+                    self.inner.session.borrow().fence(),
                 )),
             }
         }
-        let replies = join_all(groups.iter_mut().map(|group| {
-            let targets = std::mem::take(&mut group.targets);
-            self.fetch_from(request, &group.node, targets)
-        }))
+        let replies = join_all(
+            groups
+                .iter_mut()
+                .map(|group| self.fetch_from(request, group)),
+        )
         .await;
         for (group, reply) in groups.iter().zip(replies) {
             self.place_sections(group, reply, &mut partitions);
@@ -440,7 +498,7 @@ impl PeerLink {
         request: impl Fn(SocketAddr) -> R,
     ) -> Result<Vec<(SocketAddr, Result<S, LinkError>)>, LinkError> {
         let deadline = self.deadline();
-        self.ensure_nodes().await?;
+        self.ensure_nodes(deadline).await?;
         let nodes = self.roster_nodes();
         if nodes.is_empty() {
             // The peer listed no node the link can reach, so it asks again.
@@ -492,33 +550,39 @@ impl PeerLink {
 /// The targets of a fetch that one node serves.
 struct FetchGroup {
     replica: u8,
-    node: Rc<Node>,
+    fence: u64,
     /// Where each target sits in the request, with the key of its route.
-    members: Vec<(usize, PartitionKey)>,
+    members: Vec<(usize, PartitionKey, PartitionRoute)>,
     targets: Vec<FetchMessagesTarget>,
 }
 
 impl FetchGroup {
     fn new(
-        replica: u8,
-        node: Rc<Node>,
+        route: PartitionRoute,
         index: usize,
         key: PartitionKey,
         target: FetchMessagesTarget,
         capacity: usize,
+        fence: u64,
     ) -> Self {
         let mut group = Self {
-            replica,
-            node,
+            replica: route.primary_replica,
+            fence,
             members: Vec::with_capacity(capacity),
             targets: Vec::with_capacity(capacity),
         };
-        group.push(index, key, target);
+        group.push(index, key, route, target);
         group
     }
 
-    fn push(&mut self, index: usize, key: PartitionKey, target: FetchMessagesTarget) {
-        self.members.push((index, key));
+    fn push(
+        &mut self,
+        index: usize,
+        key: PartitionKey,
+        route: PartitionRoute,
+        target: FetchMessagesTarget,
+    ) {
+        self.members.push((index, key, route));
         self.targets.push(target);
     }
 }
@@ -572,7 +636,7 @@ impl PeerLink {
                 Err(error) => error,
             };
             if matches!(error, LinkError::NotPrimary) {
-                self.leader_moved(&node).await;
+                self.leader_moved(&node, deadline).await;
             }
             if matches!(
                 error,
@@ -602,7 +666,7 @@ impl PeerLink {
         let deadline = self.deadline();
         let mut retries = Retries::new(deadline);
         let write = replicated.then(WriteId::default);
-        self.ensure_nodes().await?;
+        self.ensure_nodes(deadline).await?;
         loop {
             let error = match self
                 .partition_attempt(code, target, (request, write.as_ref()), deadline)
@@ -626,22 +690,41 @@ impl PeerLink {
     ) -> Result<Payload, LinkError> {
         let route = self.resolve_route(&target.key, deadline).await?;
         let replica = route.primary_replica;
-        let Some(node) = self.replica_node(replica) else {
-            self.forget_node(&target.key, replica);
-            return Err(LinkError::NotPrimary);
+        let node = if let Some(node) = self.replica_node(replica) {
+            node
+        } else {
+            self.try_refresh_nodes(deadline).await;
+            if let Some(node) = self.replica_node(replica) {
+                node
+            } else {
+                self.forget_node(&target.key, replica);
+                return Err(LinkError::NotPrimary);
+            }
+        };
+        let (fence, metadata_op) = {
+            let session = self.inner.session.borrow();
+            (session.fence(), session.metadata_watermark())
         };
         let context = PartitionContext {
             incarnation: target.incarnation.unwrap_or(route.incarnation),
             owner_generation: target.owner_generation,
-            metadata_op: self.inner.session.borrow().metadata_watermark(),
+            metadata_op,
         };
         let reply = self
             .node_request(&node, code, context, request, deadline)
             .await;
         if let Err(error) = &reply {
-            self.note_partition_error(&target.key, replica, error);
+            self.note_partition_error(&target.key, fence, route, error);
         }
         reply
+    }
+
+    fn cached_route(&self, key: &PartitionKey) -> Option<PartitionRoute> {
+        let session = self.inner.session.borrow();
+        self.inner
+            .routes
+            .borrow()
+            .fresh(key, session.fence(), session.metadata_watermark())
     }
 
     async fn resolve_route(
@@ -649,17 +732,143 @@ impl PeerLink {
         key: &PartitionKey,
         deadline: Instant,
     ) -> Result<PartitionRoute, LinkError> {
-        if let Some(route) = self.inner.routes.borrow().fresh(key) {
+        if let Some(route) = self.cached_route(key) {
             return Ok(route);
         }
-        self.ensure_nodes().await?;
-        let hint = self.inner.routes.borrow().hint(key);
+        self.ensure_nodes(deadline).await?;
+        let mut refreshed = RosterRefresh::Available;
+        self.lookup_route(key, deadline, &mut refreshed).await
+    }
+
+    async fn lookup_route(
+        &self,
+        key: &PartitionKey,
+        deadline: Instant,
+        refreshed: &mut RosterRefresh,
+    ) -> Result<PartitionRoute, LinkError> {
+        if let Some(route) = self.cached_route(key) {
+            return Ok(route);
+        }
         let request = GetPartitionRouteRequest {
             stream_id: key.stream_id.clone(),
             topic_id: key.topic_id.clone(),
             partition_id: key.partition_id,
         };
+        let candidates = self.route_candidates(key, self.inner.session.borrow().fence());
+        if candidates.is_empty() {
+            // The peer listed no node the link can reach, so it asks again.
+            self.inner.nodes_known.set(false);
+            return Err(LinkError::Unreachable);
+        }
         let leader = self.inner.leader.get();
+        // No node named a primary that the link can use: the route settles.
+        let mut last = LinkError::NotPrimary;
+        let mut unconfirmed_miss = false;
+        for node in candidates {
+            let connection = match self.connection(&node).await {
+                Ok(connection) => connection,
+                Err(error @ (LinkError::Permission(_) | LinkError::Protocol(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            let fence = connection.bound().fence;
+            let legacy = self.inner.session.borrow().uses_static_routes();
+            let route_code = if legacy {
+                GET_PARTITION_ROUTE_CODE
+            } else {
+                GET_PARTITION_EPOCH_ROUTE_CODE
+            };
+            let source = node.replica_id.get();
+            let confirmation = self.inner.routes.borrow().confirmation(key, fence, source);
+            let answer = self
+                .request_on(
+                    (&node, &connection),
+                    route_code,
+                    self.read_context(),
+                    (&request, None),
+                    deadline,
+                )
+                .await;
+            match answer {
+                Ok(payload) => {
+                    let route: PartitionRoute = if legacy {
+                        PartitionRouteResponse::decode_from(payload.bytes())?.into()
+                    } else {
+                        PartitionEpochRouteResponse::decode_from(payload.bytes())?.into()
+                    };
+                    let session = self.inner.session.borrow();
+                    // Zero is the answer of a node that does not serve the
+                    // partition yet.
+                    if route.incarnation != 0
+                        && session.fence() == fence
+                        && source == node.replica_id.get()
+                        && route.metadata_op >= session.metadata_watermark()
+                        && let Some(merged) =
+                            self.inner
+                                .routes
+                                .borrow_mut()
+                                .merge(key, fence, route, confirmation)
+                    {
+                        return Ok(merged);
+                    }
+                }
+                // A backup can miss a new topic, so only the node with the
+                // newest metadata says for good that there is none.
+                Err(LinkError::Rejected(IggyError::EpochRoutesRequired)) if legacy => {
+                    last = LinkError::NotPrimary;
+                }
+                Err(LinkError::Rejected(error)) if is_namespace_miss(&error) => {
+                    if self.inner.leader.get() == Some(node.address) {
+                        if self.confirm_leader(node.address, deadline, refreshed).await {
+                            return Err(LinkError::Rejected(error));
+                        }
+                        unconfirmed_miss = true;
+                    }
+                    last = LinkError::NotPrimary;
+                }
+                Err(LinkError::Rejected(error)) if leader == Some(node.address) => {
+                    return Err(LinkError::Rejected(error));
+                }
+                Err(error @ (LinkError::Permission(_) | LinkError::Protocol(_))) => {
+                    return Err(error);
+                }
+                Err(error) => last = error,
+            }
+        }
+        if !unconfirmed_miss
+            && matches!(
+                last,
+                LinkError::Unreachable | LinkError::ConnectionLost | LinkError::NotPrimary
+            )
+        {
+            self.inner.nodes_known.set(false);
+        }
+        Err(last)
+    }
+
+    async fn confirm_leader(
+        &self,
+        address: SocketAddr,
+        deadline: Instant,
+        refreshed: &mut RosterRefresh,
+    ) -> bool {
+        if *refreshed == RosterRefresh::Available {
+            *refreshed = RosterRefresh::Used;
+            if self.refresh_nodes_until(deadline).await.is_ok()
+                && let Some(primary) = self.inner.leader.get()
+            {
+                *refreshed = RosterRefresh::Confirmed(primary);
+            }
+        }
+        *refreshed == RosterRefresh::Confirmed(address) && self.inner.leader.get() == Some(address)
+    }
+
+    fn route_candidates(&self, key: &PartitionKey, fence: u64) -> Vec<Rc<Node>> {
+        let hint = self.inner.routes.borrow().hint(key, fence);
         let mut candidates = self.nodes_leader_first();
         if !self.inner.single_node.get() {
             candidates.retain(|node| node.replica_id.get().is_some());
@@ -675,57 +884,16 @@ impl PeerLink {
                 1
             }
         });
-        if candidates.is_empty() {
-            // The peer listed no node the link can reach, so it asks again.
-            self.inner.nodes_known.set(false);
-            return Err(LinkError::Unreachable);
-        }
-        // No node named a primary that the link can use: the route settles.
-        let mut last = LinkError::NotPrimary;
-        for node in candidates {
-            let answer = self
-                .node_request(
-                    &node,
-                    GET_PARTITION_ROUTE_CODE,
-                    self.read_context(),
-                    (&request, None),
-                    deadline,
-                )
-                .await;
-            match answer {
-                Ok(payload) => {
-                    let response = PartitionRouteResponse::decode_from(payload.bytes())?;
-                    // Zero is the answer of a node that does not serve the
-                    // partition yet.
-                    if response.incarnation != 0
-                        && let Some(route) =
-                            self.inner.routes.borrow_mut().merge(key, response.into())
-                    {
-                        return Ok(route);
-                    }
-                }
-                // A backup can miss a new topic, so only the node with the
-                // newest metadata says for good that there is none.
-                Err(LinkError::Rejected(error)) if leader == Some(node.address) => {
-                    return Err(LinkError::Rejected(error));
-                }
-                Err(error @ (LinkError::Permission(_) | LinkError::Protocol(_))) => {
-                    return Err(error);
-                }
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
+        candidates
     }
 
     async fn fetch_from(
         &self,
         request: &FetchRequest,
-        node: &Node,
-        targets: Vec<FetchMessagesTarget>,
+        group: &mut FetchGroup,
     ) -> Result<Vec<FetchedSection>, LinkError> {
         let reply_margin = self.inner.settings.request_timeout;
-        let wire = request.to_wire(targets, reply_margin)?;
+        let wire = request.to_wire(std::mem::take(&mut group.targets), reply_margin)?;
         let context = PartitionContext {
             metadata_op: request
                 .metadata_op
@@ -736,7 +904,17 @@ impl PeerLink {
             targets: wire.targets.len(),
             limit: wire.reply_limit(),
         };
-        let connection = self.connection(node).await?;
+        let node = self
+            .replica_node(group.replica)
+            .ok_or(LinkError::Unreachable)?;
+        let connection = self.connection(&node).await?;
+        if group.fence != connection.bound().fence
+            || self
+                .replica_node(group.replica)
+                .is_none_or(|current| !Rc::ptr_eq(&current, &node))
+        {
+            return Err(LinkError::ConnectionLost);
+        }
         self.check_bound_session()?;
         let reply = compio::time::timeout(
             request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
@@ -774,15 +952,15 @@ impl PeerLink {
         let mut sections = match reply {
             Ok(sections) => sections,
             Err(error) => {
-                for (index, key) in &group.members {
-                    self.note_partition_error(key, group.replica, &error);
+                for (index, key, route) in &group.members {
+                    self.note_partition_error(key, group.fence, *route, &error);
                     partitions[*index] =
                         Some(FetchedPartition::failed(key.partition_id, error.clone()));
                 }
                 return;
             }
         };
-        for (index, key) in &group.members {
+        for (index, key, route) in &group.members {
             let section = sections
                 .iter()
                 .position(|section| section.header.partition_id == key.partition_id)
@@ -799,7 +977,7 @@ impl PeerLink {
                 },
                 Some(section) => {
                     let error = LinkError::from(IggyError::from_code(section.header.status));
-                    self.note_partition_error(key, group.replica, &error);
+                    self.note_partition_error(key, group.fence, *route, &error);
                     FetchedPartition::failed(key.partition_id, error)
                 }
                 None => FetchedPartition::failed(key.partition_id, LinkError::NotRead),
@@ -819,6 +997,24 @@ impl PeerLink {
         deadline: Instant,
     ) -> Result<Payload, LinkError> {
         let connection = self.connection(node).await?;
+        self.request_on(
+            (node, &connection),
+            code,
+            context,
+            (request, write),
+            deadline,
+        )
+        .await
+    }
+
+    async fn request_on<R: WireEncode>(
+        &self,
+        (node, connection): (&Node, &Rc<Connection>),
+        code: u32,
+        context: PartitionContext,
+        (request, write): (&R, Option<&WriteId>),
+        deadline: Instant,
+    ) -> Result<Payload, LinkError> {
         self.check_bound_session()?;
         let request_id = match write {
             Some(write) => Some(write.for_attempt(connection.bound(), &self.inner.session)?),
@@ -843,8 +1039,19 @@ impl PeerLink {
             Ok(Reply::Fetch(_)) => Err(LinkError::malformed("reply is not a frame")),
             Err(error) => Err(error),
         };
+        if payload.is_ok()
+            && matches!(
+                code,
+                GET_PARTITION_EPOCH_ROUTE_CODE | GET_PARTITION_ROUTE_CODE
+            )
+            && self
+                .live_connection(node)
+                .is_none_or(|active| !Rc::ptr_eq(&active, connection))
+        {
+            return Err(LinkError::ConnectionLost);
+        }
         if let Err(error) = &payload {
-            self.note_session_error(&connection, error);
+            self.note_session_error(connection, error);
         }
         payload
     }
@@ -931,25 +1138,50 @@ impl PeerLink {
     /// A refusal as unauthenticated on a bound connection means the peer
     /// dropped the session, so the next call signs in again.
     fn note_session_error(&self, connection: &Connection, error: &LinkError) {
-        if matches!(error, LinkError::Permission(IggyError::Unauthenticated))
+        let bound = connection.bound();
+        let should_reset = matches!(error, LinkError::Permission(IggyError::Unauthenticated))
+            || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
+                && bound.protocol & ROUTES_BY_EPOCH == 0);
+        if should_reset
             && let Err(reset_error) = self
                 .inner
                 .session
                 .borrow_mut()
-                .reset(connection.bound().session)
+                .reset(bound.fence, bound.session)
         {
             warn!(error = %reset_error, "cannot start a new peer session");
         }
     }
 
-    fn note_partition_error(&self, key: &PartitionKey, replica: u8, error: &LinkError) {
+    fn note_partition_error(
+        &self,
+        key: &PartitionKey,
+        fence: u64,
+        route: PartitionRoute,
+        error: &LinkError,
+    ) {
+        if self.inner.session.borrow().fence() != fence {
+            return;
+        }
+        let replica = route.primary_replica;
+        if matches!(
+            error,
+            LinkError::ConnectionLost | LinkError::Unreachable | LinkError::Timeout
+        ) {
+            self.inner.nodes_known.set(false);
+        }
         let mut routes = self.inner.routes.borrow_mut();
         match error {
-            LinkError::NotPrimary => routes.not_primary(key, replica),
-            LinkError::ConnectionLost | LinkError::Unreachable | LinkError::Timeout => {
-                routes.failed(key, replica);
+            LinkError::NotPrimary => routes.not_primary(key, fence, route),
+            LinkError::ConnectionLost
+            | LinkError::Unreachable
+            | LinkError::Timeout
+            | LinkError::Transient(IggyError::TransientNotAccepted) => {
+                routes.failed(key, fence, replica);
             }
-            LinkError::Fenced => routes.invalidate(key),
+            LinkError::Fenced | LinkError::Rejected(IggyError::EpochRoutesRequired) => {
+                routes.invalidate(key, fence);
+            }
             LinkError::Transient(_)
             | LinkError::NotCommitted
             | LinkError::NotRead
@@ -977,23 +1209,28 @@ impl PeerLink {
 
     /// The route names a replica the link has no address for.
     fn forget_node(&self, key: &PartitionKey, replica: u8) {
-        self.inner.routes.borrow_mut().failed(key, replica);
+        let fence = self.inner.session.borrow().fence();
+        self.inner.routes.borrow_mut().failed(key, fence, replica);
         self.inner.nodes_known.set(false);
     }
 
-    async fn ensure_nodes(&self) -> Result<(), LinkError> {
+    async fn ensure_nodes(&self, deadline: Instant) -> Result<(), LinkError> {
         if self.inner.nodes_known.get() {
             return Ok(());
         }
-        self.refresh_nodes().await
+        self.refresh_nodes_until(deadline).await
     }
 
-    async fn leader_moved(&self, refused: &Node) {
+    async fn leader_moved(&self, refused: &Node, deadline: Instant) {
         if self.inner.leader.get() == Some(refused.address) {
             self.inner.leader.set(None);
         }
-        if let Err(error) = self.refresh_nodes().await {
-            debug!(%error, "cannot ask the peer cluster for its leader");
+        self.try_refresh_nodes(deadline).await;
+    }
+
+    async fn try_refresh_nodes(&self, deadline: Instant) {
+        if let Err(error) = self.refresh_nodes_until(deadline).await {
+            debug!(%error, "cannot refresh the peer cluster roster");
         }
     }
 
@@ -1001,7 +1238,20 @@ impl PeerLink {
         let inner = &self.inner;
         // The one node of a cluster names the address it listens on, which
         // need not be the one it is reached at.
-        if roster.nodes.len() <= 1 {
+        if roster.nodes.len() > 1
+            || roster.nodes.first().is_some_and(|node| {
+                via.replica_id.get().is_some_and(|id| id != node.replica_id)
+                    || inner.nodes.borrow().iter().any(|known| {
+                        known
+                            .replica_id
+                            .get()
+                            .is_some_and(|id| id != node.replica_id)
+                    })
+            })
+        {
+            inner.clustered.set(true);
+        }
+        if !inner.clustered.get() {
             via.replica_id
                 .set(roster.nodes.first().map(|node| node.replica_id));
             inner.leader.set(Some(via.address));
@@ -1013,9 +1263,10 @@ impl PeerLink {
         }
         inner.single_node.set(false);
         let mut nodes = inner.nodes.borrow_mut();
-        for node in nodes.iter() {
-            node.replica_id.set(None);
-        }
+        let previous: Vec<Option<u8>> = nodes
+            .iter()
+            .map(|node| node.replica_id.replace(None))
+            .collect();
         let mut listed_addresses = Vec::with_capacity(roster.nodes.len());
         let mut leader = None;
         let mut unresolved = Vec::new();
@@ -1045,6 +1296,11 @@ impl PeerLink {
                 leader = Some(address);
             }
         }
+        for (node, before) in nodes.iter().zip(previous) {
+            if before.is_some() && before != node.replica_id.get() {
+                node.close_connection();
+            }
+        }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
         let _: Vec<String> = inner.unresolved_hosts.replace(unresolved);
@@ -1058,10 +1314,13 @@ impl PeerLink {
     /// when no listed node answers.
     fn keep_nodes(&self, listed: &[SocketAddr]) {
         let seeds = &self.inner.settings.addresses;
-        self.inner
-            .nodes
-            .borrow_mut()
-            .retain(|node| seeds.contains(&node.address) || listed.contains(&node.address));
+        let mut nodes = self.inner.nodes.borrow_mut();
+        for node in nodes.iter() {
+            if !listed.contains(&node.address) {
+                node.close_connection();
+            }
+        }
+        nodes.retain(|node| seeds.contains(&node.address) || listed.contains(&node.address));
     }
 
     /// The node for a call to the cluster: the leader, unless it is the node
@@ -1122,6 +1381,7 @@ impl PeerLink {
             .find(|node| {
                 if single_node {
                     leader == Some(node.address)
+                        && node.replica_id.get().is_none_or(|id| id == replica)
                 } else {
                     node.replica_id.get() == Some(replica)
                 }
@@ -1154,6 +1414,23 @@ impl Node {
             backoff: Cell::new(backoff),
         }
     }
+
+    fn close_connection(&self) {
+        if let Some(connection) = self.connection.borrow_mut().take() {
+            connection.close();
+        }
+    }
+}
+
+const fn is_namespace_miss(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::StreamIdNotFound(_)
+            | IggyError::StreamNameNotFound(_)
+            | IggyError::TopicIdNotFound(_, _)
+            | IggyError::TopicNameNotFound(_, _)
+            | IggyError::PartitionNotFound(_, _, _)
+    )
 }
 
 /// The request id of one write, drawn by its first attempt.
@@ -1177,7 +1454,7 @@ impl WriteId {
     /// its replay.
     fn for_attempt(&self, bound: Bound, session: &RefCell<Session>) -> Result<u64, LinkError> {
         match self.drawn.get() {
-            Some((drawn_in, id)) if drawn_in == bound => Ok(id),
+            Some((drawn_in, id)) if drawn_in.same_session(bound) => Ok(id),
             Some(_) if self.in_doubt.get() => {
                 self.stranded.set(true);
                 Err(LinkError::NotCommitted)

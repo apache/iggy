@@ -1119,6 +1119,69 @@ impl ClusterState {
         Ok(operation_id)
     }
 
+    pub(crate) fn has_request(&self, request_id: u128) -> bool {
+        self.requests.contains_key(&request_id)
+            || self.activation.operation_of_request(request_id).is_some()
+    }
+
+    pub(crate) fn admit_replacement(
+        &self,
+        resolved: &ManageClusterResolvedRequest,
+        spare: u8,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        if resolved.request.expected_revision == self.revision
+            && !self.has_request(resolved.request.request_id)
+            && self.stores_copies(spare, resolved.static_roster, partitions)
+        {
+            return Err(IggyError::ClusterSpareInUse);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_move(
+        &self,
+        resolved: &ManageClusterResolvedRequest,
+        movement: &WireMovePartition,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        let request = &resolved.request;
+        if self.has_request(request.request_id) || request.expected_revision != self.revision {
+            return Ok(());
+        }
+        let Ok(subject) = partitions.move_subject(movement, resolved.static_roster) else {
+            return Ok(());
+        };
+        let target = node_mask(&movement.target_nodes);
+        let incoming = target & !node_mask(&subject.source.members);
+        let excluded = self.leaving_nodes() | self.maintained_nodes() | self.departing_voters();
+        if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
+            return Err(IggyError::ClusterOperationActive);
+        }
+        if target & self.retired_static_slots() != 0
+            || movement.target_nodes.iter().any(|&node| {
+                let bit = node_mask(&[node]);
+                incoming & bit != 0
+                    && (self.removed_metadata_voter(node).is_some()
+                        || (resolved.static_roster & bit != 0
+                            && !self.is_metadata_voter(node)
+                            && !self
+                                .bound_nodes()
+                                .any(|admission| admission.slot.get() == node)))
+            })
+        {
+            return Err(IggyError::ClusterNodeStorageUnknown);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retired_static_slots(&self) -> u32 {
+        self.bound_nodes()
+            .fold(self.released_slots(), |slots, admission| {
+                slots & !node_mask(&[admission.slot.get()])
+            })
+    }
+
     /// Start moving the partition `movement` names to its target nodes, each
     /// check in the order of its own result.
     pub(crate) fn start_move(
@@ -1222,6 +1285,9 @@ impl ClusterState {
             || node_mask(&promotion.nodes).count_ones() as usize != promotion.nodes.len()
         {
             return Err(ManageClusterResult::InvalidCommand);
+        }
+        if node_mask(&promotion.nodes) & self.leaving_nodes() != 0 {
+            return Err(ManageClusterResult::OperationActive);
         }
         for node in &promotion.nodes {
             if source.members.contains(node) {

@@ -84,6 +84,35 @@ namespace Iggy {
         public function abandonOperation(string $operation_id): void {}
 
         /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $source_level
+         * @param mixed $target_level
+         * @return \Iggy\ClusterMutation
+         */
+        public function activateRelease(string $request_id, mixed $expected_revision, mixed $source_level, mixed $target_level): \Iggy\ClusterMutation {}
+
+        /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param array $endpoint
+         * @param string $grant_verifier
+         * @param mixed $expires_at_us
+         * @param mixed $requested_slot
+         * @param string|null $rack
+         * @return \Iggy\ClusterMutation
+         */
+        public function admitClusterNode(string $request_id, mixed $expected_revision, array $endpoint, string $grant_verifier, mixed $expires_at_us, mixed $requested_slot = null, ?string $rack = null): \Iggy\ClusterMutation {}
+
+        /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $operation_id
+         * @return \Iggy\ClusterMutation
+         */
+        public function cancelClusterOperation(string $request_id, mixed $expected_revision, mixed $operation_id): \Iggy\ClusterMutation {}
+
+        /**
          * Connects the `IggyClient` to its service.
          *
          * @return void
@@ -357,6 +386,13 @@ namespace Iggy {
         public function deleteUser(mixed $user_id): void {}
 
         /**
+         * @param string $cluster_id
+         * @param mixed $secret
+         * @return string
+         */
+        public static function deriveJoinGrantVerifier(string $cluster_id, mixed $secret): string {}
+
+        /**
          * The server's option catalog for one resource: each key's kind and whether an update
          * may set or reset it, whether it is secret, read-only or critical.
          *
@@ -387,6 +423,14 @@ namespace Iggy {
         public static function encryptionKeyFingerprint(string $key): string {}
 
         /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $node_id
+         * @return \Iggy\ClusterMutation
+         */
+        public function evacuateClusterNode(string $request_id, mixed $expected_revision, mixed $node_id): \Iggy\ClusterMutation {}
+
+        /**
          * Constructs a new `IggyClient` from a connection string.
          *
          * The string is marked `#[\SensitiveParameter]`, so exception traces never hold it.
@@ -397,6 +441,16 @@ namespace Iggy {
         public static function fromConnectionString(string $connection_string): \Iggy\Client {}
 
         /**
+         * @return string
+         */
+        public static function generateClusterRequestId(): string {}
+
+        /**
+         * @return \Iggy\JoinGrantSecret
+         */
+        public static function generateJoinGrantSecret(): \Iggy\JoinGrantSecret {}
+
+        /**
          * Reads the name, the geo origin and the cluster uid of the cluster that the client talks
          * to. Compare them with what you expect before you trust the cluster behind an address.
          *
@@ -405,11 +459,30 @@ namespace Iggy {
         public function getClusterIdentity(): \Iggy\ClusterIdentity {}
 
         /**
+         * @param \Iggy\PageOrder|null $order
+         * @param bool $descending
+         * @param mixed $limit
+         * @param string|null $cursor
+         * @return \Iggy\ClusterMembers
+         */
+        public function getClusterMembersPage(?\Iggy\PageOrder $order = null, bool $descending = false, mixed $limit = null, ?string $cursor = null): \Iggy\ClusterMembers {}
+
+        /**
          * Reads the nodes of the cluster with their addresses, roles and states.
          *
          * @return \Iggy\ClusterMetadata
          */
         public function getClusterMetadata(): \Iggy\ClusterMetadata {}
+
+        /**
+         * @param mixed $selector
+         * @param \Iggy\PageOrder|null $order
+         * @param bool $descending
+         * @param mixed $limit
+         * @param string|null $cursor
+         * @return \Iggy\ClusterOperation
+         */
+        public function getClusterOperation(mixed $selector, ?\Iggy\PageOrder $order = null, bool $descending = false, mixed $limit = null, ?string $cursor = null): \Iggy\ClusterOperation {}
 
         /**
          * The transport of the client and the address of the server that it talks to now. A client
@@ -636,6 +709,26 @@ namespace Iggy {
         public function logoutUser(): void {}
 
         /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $node_id
+         * @return \Iggy\ClusterMutation
+         */
+        public function maintainClusterNode(string $request_id, mixed $expected_revision, mixed $node_id): \Iggy\ClusterMutation {}
+
+        /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param mixed $partition_id
+         * @param array $target_nodes
+         * @param mixed $primary_node
+         * @return \Iggy\ClusterMutation
+         */
+        public function moveClusterPartition(string $request_id, mixed $expected_revision, mixed $stream_id, mixed $topic_id, mixed $partition_id, array $target_nodes, mixed $primary_node): \Iggy\ClusterMutation {}
+
+        /**
          * Sends a ping request to the server.
          *
          * @return void
@@ -677,6 +770,15 @@ namespace Iggy {
         public function pollMessages(mixed $stream, mixed $topic, int $partition_id, mixed $consumer, \Iggy\PollingStrategy $polling_strategy, ?\Iggy\PollOptions $options = null, ?bool $group = null): \Iggy\PolledMessages {}
 
         /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param array $nodes
+         * @param mixed $primary_node
+         * @return \Iggy\ClusterMutation
+         */
+        public function promoteMetadataVoters(string $request_id, mixed $expected_revision, array $nodes, mixed $primary_node): \Iggy\ClusterMutation {}
+
+        /**
          * Builds a reader of chosen partitions as a standalone consumer.
          *
          * `partitions` must not be empty. `start` is the start of a partition without a stored
@@ -699,6 +801,32 @@ namespace Iggy {
          * @return \Iggy\PartitionReader
          */
         public function reader(mixed $stream, mixed $topic, mixed $consumer, array $partitions, ?\Iggy\PollingStrategy $start = null, ?\Iggy\PollOptions $options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null): \Iggy\PartitionReader {}
+
+        /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param array $node_ids
+         * @return \Iggy\ClusterMutation
+         */
+        public function redistributeClusterNodes(string $request_id, mixed $expected_revision, array $node_ids): \Iggy\ClusterMutation {}
+
+        /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $node
+         * @param mixed $primary_node
+         * @return \Iggy\ClusterMutation
+         */
+        public function removeMetadataVoter(string $request_id, mixed $expected_revision, mixed $node, mixed $primary_node): \Iggy\ClusterMutation {}
+
+        /**
+         * @param string $request_id
+         * @param mixed $expected_revision
+         * @param mixed $node_id
+         * @param mixed $spare_node_id
+         * @return \Iggy\ClusterMutation
+         */
+        public function replaceClusterNode(string $request_id, mixed $expected_revision, mixed $node_id, mixed $spare_node_id): \Iggy\ClusterMutation {}
 
         /**
          * Replays an exact retained operation. A committed rejection raises its original error
@@ -903,6 +1031,112 @@ namespace Iggy {
         public function updateUser(mixed $user_id, ?string $username = null, ?string $status = null, ?array $raw = null, ?array $raw_reset = null): void {}
     }
 
+    class ClusterActivationBlocker {
+        public readonly string $configuration_epoch;
+
+        public readonly string $incarnation;
+
+        public readonly string $namespace;
+
+        public readonly int $node_id;
+
+        public readonly string $reason;
+
+        public readonly string $storage_incarnation;
+
+        public function __construct() {}
+    }
+
+    class ClusterActivationStatus {
+        public readonly ?\Iggy\ClusterActivationBlocker $blocker;
+
+        public readonly string $groups_crossed;
+
+        public readonly string $groups_total;
+
+        public readonly string $remaining_bytes;
+
+        public readonly string $remaining_entries;
+
+        public readonly string $reserved_bytes;
+
+        public readonly string $reserved_entries;
+
+        public readonly int $source_level;
+
+        public readonly int $target_level;
+
+        public readonly string $used_bytes;
+
+        public readonly string $used_entries;
+
+        public function __construct() {}
+    }
+
+    class ClusterGroupActivation {
+        public readonly string $barrier_op;
+
+        public readonly bool $crossed;
+
+        public function __construct() {}
+    }
+
+    class ClusterGroupMovement {
+        public readonly string $confirm_op;
+
+        public readonly string $cut_op;
+
+        public readonly array $missing_nodes;
+
+        public readonly string $operation_id;
+
+        public readonly string $phase;
+
+        public readonly ?int $primary_node;
+
+        public readonly array $released_nodes;
+
+        public readonly ?\Iggy\ClusterStoreBlocker $store_blocker;
+
+        public readonly string $target_epoch;
+
+        public readonly array $target_nodes;
+
+        public readonly int $witnesses_needed;
+
+        public readonly array $witnesses_present;
+
+        public function __construct() {}
+    }
+
+    class ClusterGroupPage {
+        public readonly array $items;
+
+        public readonly ?string $next;
+
+        public function __construct() {}
+    }
+
+    class ClusterGroupProgress {
+        public readonly ?\Iggy\ClusterGroupActivation $activation;
+
+        public readonly string $age;
+
+        public readonly string $commit;
+
+        public readonly string $created_revision;
+
+        public readonly ?\Iggy\ClusterGroupMovement $movement;
+
+        public readonly string $namespace;
+
+        public readonly bool $stale;
+
+        public readonly int $view;
+
+        public function __construct() {}
+    }
+
     /**
      * What tells one cluster apart from every other one, as the node that the client asked
      * reports it.
@@ -934,6 +1168,46 @@ namespace Iggy {
         public function __construct() {}
     }
 
+    class ClusterMember {
+        public readonly string $committed_role;
+
+        public readonly \Iggy\ClusterNodeEndpoint $endpoint;
+
+        public readonly string $intent;
+
+        public readonly int $node_id;
+
+        public readonly \Iggy\MemberObservation $observation;
+
+        public readonly ?string $rack;
+
+        public readonly string $storage_incarnation;
+
+        public function __construct() {}
+    }
+
+    class ClusterMemberPage {
+        public readonly array $items;
+
+        public readonly ?string $next;
+
+        public function __construct() {}
+    }
+
+    class ClusterMembers {
+        public readonly ?string $active_operation;
+
+        public readonly string $cluster_id;
+
+        public readonly \Iggy\ClusterMemberPage $members;
+
+        public readonly \Iggy\ClusterObservation $observation;
+
+        public readonly string $revision;
+
+        public function __construct() {}
+    }
+
     /**
      * The nodes of a cluster, as the node that the client asked sees them.
      */
@@ -949,6 +1223,38 @@ namespace Iggy {
          * @var array
          */
         public readonly array $nodes;
+
+        public function __construct() {}
+    }
+
+    class ClusterMetadataTransition {
+        public readonly string $confirm_op;
+
+        public readonly string $cut_op;
+
+        public readonly string $phase;
+
+        public readonly int $primary_node;
+
+        public readonly array $source_voters;
+
+        public readonly array $staged_nodes;
+
+        public readonly string $target_epoch;
+
+        public readonly array $target_voters;
+
+        public function __construct() {}
+    }
+
+    class ClusterMutation {
+        public readonly bool $existing;
+
+        public readonly int $node_id;
+
+        public readonly string $operation_id;
+
+        public readonly string $revision;
 
         public function __construct() {}
     }
@@ -989,6 +1295,136 @@ namespace Iggy {
          * @var string
          */
         public readonly string $status;
+
+        public function __construct() {}
+    }
+
+    class ClusterNodeEndpoint {
+        public readonly int $http;
+
+        public readonly string $ip;
+
+        public readonly string $name;
+
+        public readonly int $quic;
+
+        public readonly int $replica;
+
+        public readonly int $tcp;
+
+        public readonly int $websocket;
+
+        public function __construct() {}
+    }
+
+    class ClusterNodeStop {
+        public readonly ?string $decided_op;
+
+        public readonly ?string $incarnation;
+
+        public readonly string $kind;
+
+        public readonly int $node_id;
+
+        public readonly ?int $primaries;
+
+        public readonly ?string $revision;
+
+        public readonly ?bool $safe;
+
+        public function __construct() {}
+    }
+
+    class ClusterObservation {
+        public readonly string $configuration_epoch;
+
+        public readonly int $metadata_view;
+
+        public readonly int $observer;
+
+        public readonly string $observer_role;
+
+        public readonly string $served_at;
+
+        public function __construct() {}
+    }
+
+    class ClusterOperation {
+        public readonly ?\Iggy\ClusterActivationStatus $activation;
+
+        public readonly string $blocker;
+
+        public readonly string $bound_incarnation;
+
+        public readonly string $created_at;
+
+        public readonly string $expires_at;
+
+        public readonly \Iggy\ClusterGroupPage $groups;
+
+        public readonly string $kind;
+
+        public readonly ?\Iggy\ClusterMetadataTransition $metadata;
+
+        public readonly int $node_id;
+
+        public readonly \Iggy\ClusterObservation $observation;
+
+        public readonly string $operation_id;
+
+        public readonly ?\Iggy\ClusterPlacementStatus $placement;
+
+        public readonly string $request_id;
+
+        public readonly string $revision;
+
+        public readonly string $state;
+
+        public readonly string $updated_op;
+
+        public function __construct() {}
+    }
+
+    class ClusterPlacementStatus {
+        public readonly array $awaiting_voters;
+
+        public readonly ?string $blocked_group;
+
+        public readonly ?int $blocked_node;
+
+        public readonly bool $cancellable;
+
+        public readonly array $choices;
+
+        public readonly string $groups_remaining;
+
+        public readonly string $last_progress_op;
+
+        public readonly string $moves_abandoned;
+
+        public readonly string $moves_completed;
+
+        public readonly int $moves_in_flight;
+
+        public readonly string $moves_started;
+
+        public readonly string $operation_revision;
+
+        public readonly string $phase;
+
+        public readonly ?\Iggy\ClusterNodeStop $stop;
+
+        public readonly array $subject_nodes;
+
+        public function __construct() {}
+    }
+
+    class ClusterStoreBlocker {
+        public readonly int $node;
+
+        public readonly string $reason;
+
+        public readonly ?string $start_offset;
 
         public function __construct() {}
     }
@@ -1432,6 +1868,30 @@ namespace Iggy {
      */
     class IdentityInfo {
         public readonly int $user_id;
+
+        public function __construct() {}
+    }
+
+    class JoinGrantSecret {
+        public function __construct() {}
+
+        /**
+         * @return string
+         */
+        public function __toString(): string {}
+
+        /**
+         * @return string
+         */
+        public function exposeHex(): string {}
+    }
+
+    class MemberObservation {
+        public readonly ?string $answer_age;
+
+        public readonly string $reachability;
+
+        public readonly bool $ready;
 
         public function __construct() {}
     }

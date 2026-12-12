@@ -21,13 +21,17 @@
 use super::forms::ConvertError;
 use super::{RustAgent, sdk_error};
 use crate::api::{
-    AbandonOperationArgs, BinaryRequestArgs, BinaryRequestToReplicaArgs, BuildConsumerArgs,
-    BuildReaderArgs, Commit, ConsumerArg, ConsumerGroupArgs, CreateConsumerGroupArgs,
-    CreateStreamArgs, CreateTopicArgs, CreateUserArgs, DescribeOptionsArgs, Expiry, ExpiryKeyword,
-    Id, LoginUserArgs, MessageArg, MetadataChangesArgs, MetadataStart, Method, NextArgs, NoArgs,
-    OptionsScope, Partitioning, PollMessagesArgs, ResolveOperationArgs, SendMessagesArgs, Strategy,
-    StreamArgs, TopicArgs, TopicSize, TopicSizeKeyword, UpdateStreamArgs, UpdateTopicArgs,
-    UpdateUserArgs, UserArgs, UserStatus,
+    AbandonOperationArgs, ActivateReleaseArgs, AdmitClusterNodeArgs, BinaryRequestArgs,
+    BinaryRequestToReplicaArgs, BuildConsumerArgs, BuildReaderArgs, CancelClusterOperationArgs,
+    ClusterNodeEndpointArg, ClusterOperationSelectorArg, Commit, ConsumerArg, ConsumerGroupArgs,
+    CreateConsumerGroupArgs, CreateStreamArgs, CreateTopicArgs, CreateUserArgs,
+    DescribeOptionsArgs, EvacuateClusterNodeArgs, Expiry, ExpiryKeyword, GetClusterOperationArgs,
+    Id, LoginUserArgs, MaintainClusterNodeArgs, MessageArg, MetadataChangesArgs, MetadataStart,
+    Method, MoveClusterPartitionArgs, NextArgs, NoArgs, OptionsScope, PageOrderArg, PageQueryArgs,
+    Partitioning, PollMessagesArgs, PromoteMetadataVotersArgs, RedistributeClusterNodesArgs,
+    RemoveMetadataVoterArgs, ReplaceClusterNodeArgs, ResolveOperationArgs, SendMessagesArgs,
+    Strategy, StreamArgs, TopicArgs, TopicSize, TopicSizeKeyword, UpdateStreamArgs,
+    UpdateTopicArgs, UpdateUserArgs, UserArgs, UserStatus,
 };
 use crate::canonical::{
     ClusterMetadataResult, ConnectionInfoResult, ConsumerGroupResult, IdentityResult,
@@ -39,15 +43,18 @@ use crate::wire;
 use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::{
-    AutoCommit, Client, ClusterClient, CommitAfter, CommitEvery, CommitPolicy, Consumer,
-    ConsumerGroupClient, GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient,
-    IggyConsumer, IggyDuration, IggyError, IggyExpiry, IggyMessage, IggyTimestamp, MaxTopicSize,
-    MessageClient, MetadataChangeCursor, MetadataChangeStart, MetadataChangesQuery,
-    MetadataCurrentPageToken, OptionsScope as SdkOptionsScope, PartitionReader, Permissions,
-    PollOptions, PollingStrategy, ReadError, StreamClient, StreamCreateOptions,
-    StreamEncryptionKey, StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions,
-    TopicUpdateOptions, UserClient, UserCreateOptions, UserStatus as SdkUserStatus,
-    UserUpdateOptions,
+    ActivateRelease, AdmitClusterNode, AutoCommit, CancelClusterOperation, Client, ClusterClient,
+    ClusterNodeEndpoint, ClusterNodeId, ClusterOperationSelector, ClusterRequestId, CommitAfter,
+    CommitEvery, CommitPolicy, Consumer, ConsumerGroupClient, EvacuateClusterNode,
+    GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient, IggyConsumer, IggyDuration,
+    IggyError, IggyExpiry, IggyMessage, IggyTimestamp, JoinGrantVerifier, MaintainClusterNode,
+    MaxTopicSize, MessageClient, MetadataChangeCursor, MetadataChangeStart, MetadataChangesQuery,
+    MetadataCurrentPageToken, MoveClusterPartition, OptionsScope as SdkOptionsScope, PageCursor,
+    PageOrder, PageQuery, PartitionReader, Permissions, PollOptions, PollingStrategy,
+    PromoteMetadataVoters, ReadError, RedistributeClusterNodes, RemoveMetadataVoter,
+    ReplaceClusterNode, StreamClient, StreamCreateOptions, StreamEncryptionKey,
+    StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions, TopicUpdateOptions,
+    UserClient, UserCreateOptions, UserStatus as SdkUserStatus, UserUpdateOptions,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -191,6 +198,19 @@ async fn client_call(
         Method::GetMetadataChanges => get_metadata_changes(client, args).await?,
         Method::GetConnectionInfo => get_connection_info(client, args).await?,
         Method::GetClusterMetadata => get_cluster_metadata(client, args).await?,
+        Method::GetClusterIdentity => get_cluster_identity(client, args).await?,
+        Method::GetClusterMembersPage => get_cluster_members_page(client, args).await?,
+        Method::GetClusterOperation => get_cluster_operation(client, args).await?,
+        Method::AdmitClusterNode => admit_cluster_node(client, args).await?,
+        Method::CancelClusterOperation => cancel_cluster_operation(client, args).await?,
+        Method::MoveClusterPartition => move_cluster_partition(client, args).await?,
+        Method::EvacuateClusterNode => evacuate_cluster_node(client, args).await?,
+        Method::RedistributeClusterNodes => redistribute_cluster_nodes(client, args).await?,
+        Method::ReplaceClusterNode => replace_cluster_node(client, args).await?,
+        Method::MaintainClusterNode => maintain_cluster_node(client, args).await?,
+        Method::PromoteMetadataVoters => promote_metadata_voters(client, args).await?,
+        Method::RemoveMetadataVoter => remove_metadata_voter(client, args).await?,
+        Method::ActivateRelease => activate_release(client, args).await?,
         Method::Next => {
             return Err(Reply::Failure(
                 "next is a reader or consumer method".to_owned(),
@@ -701,6 +721,239 @@ async fn get_cluster_metadata(client: &IggyClient, args: Value) -> Result<Value,
     let NoArgs {} = decode(args)?;
     let metadata = client.get_cluster_metadata().await.map_err(sdk)?;
     json(&ClusterMetadataResult::from(&metadata))
+}
+
+async fn get_cluster_identity(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let NoArgs {} = decode(args)?;
+    let identity = client.get_cluster_identity().await.map_err(sdk)?;
+    json(&identity)
+}
+
+async fn get_cluster_members_page(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: PageQueryArgs = decode(args)?;
+    let query = page_query(
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
+    )?;
+    let members = client.get_cluster_members_page(&query).await.map_err(sdk)?;
+    json(&members)
+}
+
+async fn get_cluster_operation(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: GetClusterOperationArgs = decode(args)?;
+    let selector = match args.selector {
+        ClusterOperationSelectorArg::Active => ClusterOperationSelector::Active,
+        ClusterOperationSelectorArg::Operation(id) => ClusterOperationSelector::Operation(id.0),
+        ClusterOperationSelectorArg::Request(id) => {
+            ClusterOperationSelector::Request(cluster_request_id(&id)?)
+        }
+    };
+    let query = page_query(
+        args.order,
+        args.descending,
+        args.limit,
+        args.cursor.as_deref(),
+    )?;
+    let operation = client
+        .get_cluster_operation(selector, &query)
+        .await
+        .map_err(sdk)?;
+    json(&operation)
+}
+
+async fn admit_cluster_node(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: AdmitClusterNodeArgs = decode(args)?;
+    let admission = AdmitClusterNode {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        requested_slot: args.requested_slot.map(cluster_node_id).transpose()?,
+        endpoint: cluster_endpoint(args.endpoint),
+        rack: args.rack,
+        grant_verifier: join_grant_verifier(&args.grant_verifier)?,
+        expires_at: IggyTimestamp::from(args.expires_at_us.0),
+    };
+    let mutation = client.admit_cluster_node(&admission).await.map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn cancel_cluster_operation(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: CancelClusterOperationArgs = decode(args)?;
+    let cancellation = CancelClusterOperation {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        operation_id: args.operation_id.0,
+    };
+    let mutation = client
+        .cancel_cluster_operation(&cancellation)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn move_cluster_partition(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: MoveClusterPartitionArgs = decode(args)?;
+    let movement = MoveClusterPartition {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        stream_id: args.stream_id,
+        topic_id: args.topic_id,
+        partition_id: args.partition_id,
+        target_nodes: cluster_node_ids(&args.target_nodes)?,
+        primary_node: cluster_node_id(args.primary_node)?,
+    };
+    let mutation = client
+        .move_cluster_partition(&movement)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn evacuate_cluster_node(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: EvacuateClusterNodeArgs = decode(args)?;
+    let evacuation = EvacuateClusterNode {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        node_id: cluster_node_id(args.node_id)?,
+    };
+    let mutation = client
+        .evacuate_cluster_node(&evacuation)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn redistribute_cluster_nodes(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: RedistributeClusterNodesArgs = decode(args)?;
+    let redistribution = RedistributeClusterNodes {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        node_ids: cluster_node_ids(&args.node_ids)?,
+    };
+    let mutation = client
+        .redistribute_cluster_nodes(&redistribution)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn replace_cluster_node(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ReplaceClusterNodeArgs = decode(args)?;
+    let replacement = ReplaceClusterNode {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        node_id: cluster_node_id(args.node_id)?,
+        spare_node_id: cluster_node_id(args.spare_node_id)?,
+    };
+    let mutation = client
+        .replace_cluster_node(&replacement)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn maintain_cluster_node(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: MaintainClusterNodeArgs = decode(args)?;
+    let maintenance = MaintainClusterNode {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        node_id: cluster_node_id(args.node_id)?,
+    };
+    let mutation = client
+        .maintain_cluster_node(&maintenance)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn promote_metadata_voters(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: PromoteMetadataVotersArgs = decode(args)?;
+    let request = PromoteMetadataVoters {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        nodes: cluster_node_ids(&args.nodes)?,
+        primary_node: cluster_node_id(args.primary_node)?,
+    };
+    let mutation = client
+        .promote_metadata_voters(&request)
+        .await
+        .map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn remove_metadata_voter(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: RemoveMetadataVoterArgs = decode(args)?;
+    let request = RemoveMetadataVoter {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        node: cluster_node_id(args.node)?,
+        primary_node: cluster_node_id(args.primary_node)?,
+    };
+    let mutation = client.remove_metadata_voter(&request).await.map_err(sdk)?;
+    json(&mutation)
+}
+
+async fn activate_release(client: &IggyClient, args: Value) -> Result<Value, Reply> {
+    let args: ActivateReleaseArgs = decode(args)?;
+    let request = ActivateRelease {
+        request_id: cluster_request_id(&args.request_id)?,
+        expected_revision: args.expected_revision.0,
+        source_level: args.source_level,
+        target_level: args.target_level,
+    };
+    let mutation = client.activate_release(&request).await.map_err(sdk)?;
+    json(&mutation)
+}
+
+fn page_query(
+    order: PageOrderArg,
+    descending: bool,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<PageQuery, Reply> {
+    let mut query = PageQuery {
+        order: match order {
+            PageOrderArg::Id => PageOrder::Id,
+            PageOrderArg::Created => PageOrder::Created,
+        },
+        descending,
+        cursor: cursor.map(PageCursor::from_str).transpose().map_err(sdk)?,
+        ..PageQuery::default()
+    };
+    if let Some(limit) = limit {
+        query.limit = limit;
+    }
+    Ok(query)
+}
+
+fn cluster_request_id(text: &str) -> Result<ClusterRequestId, Reply> {
+    ClusterRequestId::from_str(text).map_err(sdk)
+}
+
+fn cluster_node_id(slot: u8) -> Result<ClusterNodeId, Reply> {
+    ClusterNodeId::try_from(slot).map_err(sdk)
+}
+
+fn cluster_node_ids(slots: &[u8]) -> Result<Vec<ClusterNodeId>, Reply> {
+    slots.iter().copied().map(cluster_node_id).collect()
+}
+
+fn cluster_endpoint(endpoint: ClusterNodeEndpointArg) -> ClusterNodeEndpoint {
+    ClusterNodeEndpoint {
+        name: endpoint.name,
+        ip: endpoint.ip,
+        tcp: endpoint.tcp,
+        quic: endpoint.quic,
+        http: endpoint.http,
+        websocket: endpoint.websocket,
+        replica: endpoint.replica,
+    }
+}
+
+fn join_grant_verifier(text: &str) -> Result<JoinGrantVerifier, Reply> {
+    serde_json::from_value(Value::String(text.to_owned()))
+        .map_err(|_| sdk(IggyError::InvalidFormat))
 }
 
 fn decode<T: DeserializeOwned>(args: Value) -> Result<T, Reply> {

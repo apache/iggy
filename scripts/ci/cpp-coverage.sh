@@ -35,6 +35,10 @@ CPP_RAW="$CPP_ROOT/bazel-out/_coverage/_coverage_report.dat"
 mkdir -p "$COVERAGE_DIR" "$BUILD_PROFRAW_DIR" "$(dirname "$OUTPUT")"
 rm -f "$COVERAGE_DIR"/*.profraw "$BUILD_PROFRAW_DIR"/*.profraw "$PROFDATA" "$OUTPUT"
 
+BRIDGE_TEST="$(cargo rustc --profile test --lib --message-format=json-render-diagnostics -- -C instrument-coverage |
+  jq -er 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')"
+LLVM_PROFILE_FILE="$COVERAGE_DIR/%p-%m.profraw" "$BRIDGE_TEST"
+
 if ! LLVM_COV_ENV="$(cargo llvm-cov show-env --no-rustc-wrapper --sh)"; then
   echo "cpp-coverage: 'cargo llvm-cov show-env' failed" >&2
   exit 1
@@ -66,6 +70,7 @@ bazel coverage \
 sed 's|^SF:|SF:foreign/cpp/|' "$CPP_RAW" >"$OUTPUT"
 
 "$LLVM_COV" export \
+  --object "$BRIDGE_TEST" \
   --object bazel-bin/unit \
   --object bazel-bin/e2e \
   -instr-profile="$PROFDATA" \

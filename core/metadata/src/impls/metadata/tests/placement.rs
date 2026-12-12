@@ -18,6 +18,10 @@
 use super::admission::primary_with_clients;
 use super::topic_options::update_resource_request;
 use super::*;
+use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
+use crate::stm::stream::PlacementIndex;
+use consensus::ReplicaSet;
+use iggy_binary_protocol::requests::cluster::WireClusterAction;
 
 pub(super) fn placement_request(
     client: u128,
@@ -215,6 +219,70 @@ fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_
             expected_members
         );
     }
+}
+
+#[test]
+fn given_maintenance_when_extending_should_only_defer_an_existing_legacy_topic() {
+    let mut inner = learner_fixture();
+    let action = resolved_request(
+        20,
+        inner.cluster.revision,
+        WireClusterAction::MaintainNode { node: 1 },
+    );
+    assert_eq!(apply_at(&mut inner, &action, client(20)).code, 0);
+    let metadata = primary_with_clients(NoopBus, Users::default(), inner, 0, []);
+    metadata.set_static_roster(3);
+    let extend = |topic| {
+        let extension = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic),
+            partitions_count: 1,
+        };
+        metadata.prepare_request(pat_request(
+            2,
+            1,
+            Operation::CreatePartitions,
+            &extension.to_bytes(),
+        ))
+    };
+    assert!(matches!(extend(0), Err(IggyError::TransientNotAccepted)));
+    assert!(extend(9).is_ok());
+}
+
+#[compio::test]
+async fn given_a_departing_voter_when_a_create_needs_all_voters_should_refuse_without_eviction() {
+    let mut inner = learner_fixture();
+    for partition in 0..2 {
+        partition_mut(&mut inner, partition).members = Some(ReplicaSet::new(&[0, 1]).unwrap());
+    }
+    inner.placement_index = PlacementIndex::build(&inner.items);
+    let remove = resolved_request(
+        20,
+        inner.cluster.revision,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 2,
+            primary_node: 0,
+        },
+    );
+    assert_eq!(apply_at(&mut inner, &remove, client(20)).code, 0);
+    let metadata =
+        primary_with_clients(ClientSendSpyBus::default(), Users::default(), inner, 0, []);
+    metadata.set_default_replication_factor(Some(3));
+    metadata
+        .on_request(placement_request(2, "during-removal", 1))
+        .await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let replies = consensus.message_bus().client_replies.borrow();
+    assert_eq!(replies.len(), 1);
+    let frame = replies[0].first();
+    assert_eq!(
+        iggy_binary_protocol::result_code(&frame[size_of::<ReplyHeader>()..]),
+        Some(IggyError::InvalidReplicationFactor.as_code())
+    );
+    assert_eq!(
+        resolve_acting_user_id(Operation::CreateTopic, 2, &metadata.client_table).unwrap(),
+        Some(0)
+    );
 }
 
 #[test]
