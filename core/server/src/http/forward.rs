@@ -128,7 +128,7 @@ use crate::http::error::{
     forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
 use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resolve_credential};
-use crate::http::peer::{DispatchError, PeerResolver};
+use crate::http::peer::{DispatchError, FORWARD_RETRY_INTERVAL, PeerResolver};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
     APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, HttpPeer,
@@ -192,10 +192,6 @@ const RELAY_MARGIN: Duration = Duration::from_millis(100);
 /// budget with no per-attempt bound (the HTTP client itself has no timeout).
 /// A partition relay attempt ends at the request deadline instead.
 const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
-
-/// Cadence between retryable attempts, mirroring the binary SDKs' in-client
-/// replay loop and the local submit path's transient replay interval.
-pub(super) const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Budget of a metadata relay, from its body read across retryable attempts.
 /// Sized to ride out a full view change (detection is up to the heartbeat

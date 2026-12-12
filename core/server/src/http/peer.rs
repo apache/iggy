@@ -29,7 +29,8 @@ use futures::future::{LocalBoxFuture, Shared, WeakShared};
 use futures::{FutureExt, Stream};
 use iggy_common::{AdvertisedAddress, ReplicaEndpoint};
 
-use super::forward::FORWARD_RETRY_INTERVAL;
+/// Expire failed lookups in time for the next forwarding attempt.
+pub(super) const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 // Cyper dials answers serially without a per-address timeout.
 const ADDRESS_SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
