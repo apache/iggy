@@ -7,10 +7,12 @@ The [Iggy repository](https://github.com/apache/iggy/tree/master/helm/charts) co
 
 | Chart | What one release runs | How to scale |
 | --- | --- | --- |
-| `helm/charts/iggy` | One Iggy server and an optional Web UI | [Add a replica](#scale-out) or [evacuate a replica](#scale-in). Each replica has its own release. |
+| `helm/charts/iggy` | One server Deployment by default, or a [fixed StatefulSet](#install-a-fixed-statefulset) for a new cluster. The Web UI is optional. | Choose one Deployment release per member to [add](#scale-out) or [evacuate](#scale-in) replicas. |
 | `helm/charts/iggy-kafka-gateway` | A set of Kafka brokers in front of Iggy | Change the gateway's [`replicaCount`](#kafka-gateway). |
 
 Use Helm 3.2 or newer and `kubectl`. Server Pods need Kubernetes 1.19 or newer and [Linux nodes that support Iggy's use of io_uring](/docs/server/introduction#system-requirements). The chart requests `IPC_LOCK` and an unconfined seccomp profile by default. Check that the namespace permits these settings. The cluster example also needs a default storage class that can provision persistent volumes.
+
+Every connected **upgrade**, including a Deployment or UI-only upgrade, requires permission to list StatefulSets in the release namespace. Helm uses the release identity to detect a renamed or disabled server. For a StatefulSet install, grant `get` on Deployments and `list` on persistent volume claims. Running StatefulSet upgrades also list claims.
 
 ## Run a single server
 
@@ -36,6 +38,10 @@ Use `helm show values ./helm/charts/iggy` for the full list of settings, includi
 
 ## Start a three-replica cluster
 
+Choose the controller before installing. The example below uses Deployments so you can change membership later. For a fixed roster, use the same image build and shared Secret, then follow [Install a fixed StatefulSet](#install-a-fixed-statefulset) instead of installing the individual voters.
+
+**Never use `kubectl scale` or an autoscaler on the Iggy server.** The scale API bypasses Helm. Two Deployment Pods can write to the same `ReadWriteOnce` claim on one node. Scaling a StatefulSet can strand a voter or start a Pod with no roster entry. Neither operation changes Iggy membership. Restrict changes to server workloads and their `/scale` subresources to the operators responsible for the release.
+
 **Keep `server.replicaCount` at 1.** Each replica needs its own ID, Service and disk. The chart rejects higher counts because copies of one Deployment would share an identity and data directory. Setting the count to zero stops the Pod without removing the replica from Iggy. The chart has no server autoscaler.
 
 Give every member a separate persistent volume. The chart checks that a writable volume covers `IGGY_PATH`, which defaults to `/app/local_data` for clustered releases. If you use `hostPath`, pin the release to the node holding that directory with `server.nodeSelector`. A Pod rescheduled to another node can see an empty directory at the same path.
@@ -44,7 +50,7 @@ This example starts a fresh cluster in the `antithesis` namespace. It uses the D
 
 ### Choose the server image
 
-The chart's default server image, `0.10.0`, predates replica DNS and live admission. Use the chart, server and CLI from the same checkout for the remaining cluster examples. For a local kind cluster, build and load the image once.
+The chart's default server image, `0.10.0`, predates replica DNS and live admission. Build from [the replica DNS merge](https://github.com/apache/iggy/commit/9832a45bdd) or a later revision that includes it. Use the chart, server and CLI from the same checkout for the remaining cluster examples. For a local kind cluster, build and load the image once.
 
 ```bash
 docker build -f core/server/Dockerfile -t iggy-local:replica-dns .
@@ -111,9 +117,179 @@ Check that nodes 0, 1 and 2 are voters. Read the observer role above the table. 
 
 Before moving partitions, check [client support for partition routing](/docs/sdk/cluster-placement). Clients must also be able to reach the hostname of any promoted replica.
 
+## Install a fixed StatefulSet
+
+Use this mode for a **new cluster on Kubernetes 1.32 or newer** with IPv4 Pod networking. The listeners bind to `0.0.0.0`. Use Helm 3.13 or newer for the [server dry runs](https://github.com/helm/helm/releases/tag/v3.13.0) below. One release starts all voters in parallel. Choose `server.statefulSet.voters` once, from 1 to 32. The default is three. Each Pod takes its replica ID from the [Pod index label](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#pod-index-label). A missing index fails startup.
+
+[Build and load a compatible image](#choose-the-server-image) and [create the shared Secret](#create-the-shared-secret) first. The example references `iggy-cluster-secrets` for both root credentials and replica authentication. The chart fixes one connection per peer so that voters with different shard counts agree. Omit that variable from `server.env`. Use per-member Deployments for a different link count. For a single-node kind test with the local image, save the following as `stateful-image.yaml`.
+
+```yaml
+server:
+  image:
+    repository: iggy-local
+    tag: replica-dns
+    pullPolicy: IfNotPresent
+  env:
+    - name: IGGY_SHARDING_CPU_ALLOCATION
+      value: "1"
+    - name: IGGY_SHARDING_PIN_CORES
+      value: "false"
+    - name: RUST_LOG
+      value: "info,iggy.sim=debug"
+```
+
+For production, use `server.affinity.podAntiAffinity` to spread voters across nodes. Match the server's `app.kubernetes.io/instance` label and use `kubernetes.io/hostname` as the topology key. The chart allows co-location, so a single node failure can otherwise remove quorum. On shared nodes, size `resources` and the shard allocation for each Pod and avoid pinning multiple voters to the same CPUs.
+
+Keep the StatefulSet name within 52 characters to leave space for the Pod's revision label. Give the five listeners distinct ports, including QUIC. Set `server.statefulSet.clusterDomain` before installing if your DNS suffix differs from `cluster.local`. For offline renders pass the target version, for example `--kube-version 1.32.0`.
+
+```bash
+chart=./helm/charts/iggy
+helm install iggy "$chart" -n antithesis \
+  -f "$chart/examples/cluster-statefulset.yaml" -f stateful-image.yaml
+kubectl -n antithesis wait --for=create pod/iggy-{0..2} --timeout=10m
+kubectl -n antithesis wait --for=condition=Ready pod/iggy-{0..2} --timeout=10m
+kubectl -n antithesis get pods,pvc
+kubectl -n antithesis exec -it iggy-0 -- iggy -u iggy cluster members
+```
+
+Use `iggy.antithesis.svc.cluster.local:8090` for TCP bootstrap. The client Service exposes only client ports. Peers use `iggy-headless` and `server.ports.tcpReplica` (9090). Voter 2 advertises `iggy-2.iggy-headless.antithesis.svc.cluster.local`. Peers, HTTP relays and redirected clients must resolve and reach every Pod name. External clients without access to Pod DNS and routing cannot follow redirects. Use Deployments with reachable advertised endpoints for those clients. For [CA-backed replica TLS](/docs/clustering/security#replica-tls), cover these names with DNS SANs. Per-voter certificate pinning needs separate credentials and is unsupported here.
+
+### Verify recovery
+
+Both Services publish only ready endpoints. Startup allows 30 probes at 10-second intervals. If local recovery takes longer, Kubernetes restarts the container and recovery starts over. Increase `server.statefulSet.startupProbeFailureThreshold` before restarting a voter with a large data directory. The local `/ping` probe lets peers discover each other through [Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods). Waiting for quorum in this probe could prevent the first connection. Helm `--wait` can return before `OnDelete` Pods start. Even after Pod readiness succeeds, login can still return HTTP 503.
+
+Before sending traffic, resuming writes or stopping another voter, verify the expected roster on the metadata primary. Each member must be a reachable, ready, committed voter. Check each Pod directly so the client Service cannot send the request to a different voter. For example, forward voter 0's HTTP port in one terminal.
+
+```bash
+kubectl -n antithesis port-forward pod/iggy-0 13000:3000
+```
+
+In another Bash terminal, use an HTTP bearer token with access to membership, streams and metrics. The `jq` check expects the three voters in this example. Adjust the IDs for a different founding count.
+
+```bash
+read -rs -p 'HTTP bearer token: ' token
+printf '\n'
+iggy_get() {
+  printf 'Authorization: Bearer %s\n' "$token" |
+    curl -fsS --max-time 10 -H @- "http://127.0.0.1:13000/$1" "${@:2}"
+}
+iggy_get 'cluster/members?consistency=linearizable&limit=32' |
+  jq -e '.observation.observer_role == "primary" and
+    (.members.items | map(.node_id) == [0,1,2] and
+      all(.committed_role == "voter" and .observation.reachability == "reachable" and .observation.ready))'
+iggy_get 'streams?limit=1' -D - -o /dev/null | grep -i '^iggy-applied-op:'
+iggy_get metrics | grep -E '^partitions_(awaiting_load|storage_recovering|untrusted_log)'
+unset token
+```
+
+Repeat the local stream and metrics checks for every voter. Require all three gauges to be zero on every shard. A value of `-1` means the inventory is unknown. A refused copy can be absent from these gauges. Check for `partition_refused` in the logs and follow the [storage and operation checks](/docs/server/upgrading#release-compatibility). On any failed request, missing evidence or lagging copy, keep maintenance open and leave the next Pod running.
+
+### Protect the installed layout
+
+Voter 2 mounts `iggy-server-data-iggy-2` at `/app/local_data`, using `root` or `<subPath>/root` inside the volume. Kubernetes retains each claim on stop and uninstall. Record every ordinal, PVC UID, PV and disk incarnation at first startup. Read the incarnation from the server's startup log. Static voters can report zero in the membership response even after metadata records a binding.
+
+Keep the claim template annotations, storage class, access mode, size and subpath fixed. The chart sets `whenScaled` and `whenDeleted` to `Retain`. Verify both policies before a stop or uninstall. Helm uninstall skips template guards. If the driver supports expansion, expand each actual PVC and verify filesystem capacity. A replacement claim would use the original size.
+
+Keep the release name, resource names, namespace, cluster name, DNS suffix, ports and credential references stable. There is no in-place conversion between controllers. Connected upgrades refuse controller switches, StatefulSet renames and changes to the installed roster or disk mapping even at zero Pods. A new StatefulSet refuses retained claims. A release installed stopped can start without claims once. After the first start request, a running upgrade requires every expected claim to exist and none to be terminating. The check cannot detect a recreated PVC with the same name.
+
+Use `helm upgrade --dry-run=server` to exercise [Helm lookup](https://helm.sh/docs/chart_template_guide/functions_and_pipelines/#using-the-lookup-function). Offline renders cannot inspect the cluster. Compare the last applied manifest and check the target resources before applying. A different release name or namespace, direct API edits and Helm rollback can bypass these checks.
+
+### Check for external scaling
+
+The StatefulSet annotation `iggy.apache.org/desired-replicas` records the last count Helm requested. A connected upgrade to a running cluster stops if the annotation is missing or differs from the live count. A coordinated stop remains available. This check runs only during Helm operations. Compare the count with the last successful release and check for autoscalers before an upgrade.
+
+```bash
+kubectl -n antithesis get hpa
+kubectl -n antithesis get sts iggy --show-managed-fields -o json |
+  jq '{live: .spec.replicas, requested: .metadata.annotations["iggy.apache.org/desired-replicas"],
+       owners: [.metadata.managedFields[] | select(.fieldsV1."f:spec"."f:replicas" != null) |
+         {manager, subresource}]}'
+```
+
+Even after the counts match, `kubectl` can retain ownership of `spec.replicas`. A Helm server dry run can miss the resulting apply conflict. For a Helm 4 release using server-side apply, test the intended change with the release's field manager and complete values. This example checks a stop using the installed chart, the original example values and `yq` v4.
+
+```bash
+helm template iggy "$chart" -n antithesis --is-upgrade --kube-version 1.32.0 \
+  -f "$chart/examples/cluster-statefulset.yaml" -f stateful-image.yaml \
+  --set server.statefulSet.stopped=true |
+  yq 'select(.kind == "StatefulSet")' |
+  kubectl -n antithesis apply --server-side --dry-run=server --field-manager=helm -f -
+```
+
+Use the target Kubernetes version. On a conflict, pause external scaling, verify every claim and disk identity, and review the intended changes with the cluster administrator. Resolve field ownership before continuing. Avoid automatic force or replacement of the StatefulSet.
+
+### Replace one voter
+
+The StatefulSet uses `OnDelete`. A template update leaves running Pods alone, but any unexpected replacement takes the staged template. Stage only [compatible changes](/docs/server/upgrading#release-compatibility) while running. The server disruption budget sets [`minAvailable`](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) to the founding count minus one for three or more voters and the full count otherwise. Scaling down does not lower this minimum. It counts HTTP readiness, so coordinate drains during recovery. Manual deletion and scaling bypass the budget.
+
+1. Verify the disk inventory. With `iggy.sim=debug` enabled, record the metadata primary's `iggy-applied-op` from an authenticated `GET /streams?limit=1` and each hosted partition primary's committed operation.
+2. Open maintenance for voter 2. Copy the operation ID from the first command. Immediately before deleting `iggy-2`, require a [live safe-to-stop assessment](/docs/sdk/cluster-placement#stop-a-node). Stop on a blocker, stale evidence or another unavailable voter.
+
+   ```bash
+   iggy cluster maintain 2
+   read -r -p 'Maintenance operation ID: ' operation_id
+   iggy cluster operation --operation-id "$operation_id"
+   ```
+
+3. After replacement, verify the disk identity and peer links. On the metadata primary, check that `iggy cluster members` reports a reachable committed voter. Refresh the reference on a primary change. Wait for the restarted voter's applied operation and its per-partition `OperationCommitted` logs to reach the recorded positions.
+4. [Verify recovery](#verify-recovery) and require a non-pending `storage.revision`. Only then run `iggy cluster cancel "$operation_id"` and consider another voter.
+
+### Stop and restart all voters
+
+Use downtime for one or two voters, incompatible binaries or changes to replica TLS. Finish membership operations and pause writes. Stop with the installed chart and wait until all writers exit. The default `server.statefulSet.terminationGracePeriodSeconds` is 60. If you increase the server shutdown budgets, allow time for both handoff and shard shutdown. With `OnDelete`, a longer grace period applies only to Pods created with the new template.
+
+```bash
+helm upgrade iggy "$chart" -n antithesis --reuse-values --set server.statefulSet.stopped=true
+kubectl -n antithesis get pods,pvc
+```
+
+Back up all claims and external storage roots at the same cutoff. Save the stopped release, including its Helm history, manifests, values, Secrets and disk inventory, in a protected backup. Upgrade while stopped with the complete intended values.
+
+Confirm that no writer remains and verify each PVC UID and PV against the inventory. This Bash example uses `jq` to create one temporary Pod per stopped voter. It copies the intended image, environment, Secret references and volume mounts from the StatefulSet, mounts the claim read-only and runs `iggy-server --storage-preflight`. Adjust the namespace, name and ordinals together for your release.
+
+```bash
+(
+  set -euo pipefail
+  for id in 0 1 2; do
+    pod="iggy-preflight-$id"
+    kubectl -n antithesis get sts iggy -o json |
+      jq -e --arg id "$id" --arg pod "$pod" '
+        select(.spec.replicas == 0 and (.status.replicas // 0) == 0) |
+        {apiVersion: "v1", kind: "Pod", metadata: {name: $pod},
+         spec: .spec.template.spec} |
+        .spec.restartPolicy = "Never" |
+        .spec.volumes += [{name: "iggy-server-data", persistentVolumeClaim: {
+          claimName: ("iggy-server-data-iggy-" + $id), readOnly: true}}] |
+        .spec.containers[0] |= (
+          del(.startupProbe, .livenessProbe, .readinessProbe) |
+          .args = ["--storage-preflight", "--replica-id", $id])' |
+      kubectl -n antithesis create -f -
+    kubectl -n antithesis logs -f "$pod" --pod-running-timeout=5m
+    kubectl -n antithesis wait "pod/$pod" --for=jsonpath='{.status.phase}'=Succeeded --timeout=30s
+    kubectl -n antithesis delete pod "$pod"
+  done
+)
+```
+
+On any error, leave the cluster stopped. Inspect the failed Pod and its logs before removing it. Preflight checks disk bindings only when the snapshot supplies them. Check identities against the backup inventory and verify external storage separately.
+
+Once every check passes, use the installed chart and run `helm upgrade iggy "$chart" -n antithesis --reuse-values --set server.statefulSet.stopped=false`. [Verify recovery](#verify-recovery) and data before resuming writes.
+
+**On claim loss, halt maintenance and stop replacement writers.** A controller can recreate a missing PVC without running Helm. A fresh disk can serve transferred data while metadata still names the previous disk. Preserve all copies and recover the verified original disk or restore a consistent backup. Never put `--fresh`, `-f` or `--lost-voter` in the shared template. Before any rebind that deletes a PVC, verify backups and set the PV reclaim policy to `Retain`.
+
+For rollback, stop every writer, restore all disks and external roots from the same cutoff, restore the original settings and binaries, and repeat preflight and recovery checks. Restoring a backup loses writes after its cutoff.
+
+### Recover retained claims
+
+If the StatefulSet was deleted outside Helm or uninstalled, leave the retained claims intact. A matching name cannot prove which disk belongs to a voter. A fresh install refuses those claims, even with the original values.
+
+1. Stop all writers. Compare the ordinal, PVC UID, PV and disk incarnation with the saved inventory. Preserve copies and check the PV reclaim policy before any storage changes.
+2. Recover the original **stopped** StatefulSet and its dependencies from the backup, including the service account, Services and Secrets. If the release was uninstalled, restore its Helm history as well. Keep the original release name, namespace and claim mapping. Check that the restored workload requests zero Pods and both retention policies are `Retain` before applying it.
+3. Follow the [stopped preflight and restart procedure](#stop-and-restart-all-voters). If the mapping or original release cannot be verified, keep the disks offline and restore a complete, consistent backup. A new release with new claims starts a separate cluster.
+
 ## Scale out
 
-To grow the [three-replica cluster](#start-a-three-replica-cluster) to four, admit node 3 as a learner. Leave the initial `server.cluster.nodes` list unchanged. Only one admission can be pending at a time. The grant expires after one hour by default. Pass `--ttl` to `admit` to change it, up to seven days.
+To grow the [three-Deployment cluster](#start-a-three-replica-cluster) to four, admit node 3 as a learner. Leave the initial `server.cluster.nodes` list unchanged. Only one admission can be pending at a time. The grant expires after one hour by default. Pass `--ttl` to `admit` to change it, up to seven days.
 
 ```bash
 iggy_cluster admit iggy-n3 iggy-n3.antithesis.svc.cluster.local 9090 \

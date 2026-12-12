@@ -1,3 +1,16 @@
+{{- $statefulSet := .Values.server.statefulSet | default dict -}}
+{{- if and $statefulSet.enabled $statefulSet.stopped -}}
+The StatefulSet requests zero Pods. Wait for every voter to exit.
+Verify the claims and run storage preflight before restarting.
+https://iggy.apache.org/docs/server/helm#stop-and-restart-all-voters
+{{- else if $statefulSet.enabled -}}
+Helm --wait and Pod readiness can succeed before quorum or storage recovery.
+Verify every voter and its disk before sending traffic or stopping another voter.
+  kubectl -n {{ .Release.Namespace }} get statefulset {{ include "iggy.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get pods,pvc -l app.kubernetes.io/instance={{ .Release.Name }}
+Never use kubectl scale or an autoscaler on the server.
+https://iggy.apache.org/docs/server/helm#verify-recovery
+{{- else -}}
 1. Get the application URL by running these commands:
 {{- if .Values.server.ingress.enabled }}
 {{- range $host := .Values.server.ingress.hosts }}
@@ -19,4 +32,5 @@
   export CONTAINER_PORT=$(kubectl get pod --namespace {{ .Release.Namespace }} $POD_NAME -o jsonpath="{.spec.containers[0].ports[0].containerPort}")
   echo "Visit http://127.0.0.1:8080 to use your application"
   kubectl --namespace {{ .Release.Namespace }} port-forward $POD_NAME 8080:$CONTAINER_PORT
+{{- end }}
 {{- end }}

@@ -6,8 +6,11 @@ A Helm chart for Apache Iggy server and web-ui
 
 ## Prerequisites
 
-* Kubernetes 1.19+
-* Helm 3.2.0+
+* Kubernetes 1.19+ for Deployments or 1.32+ for a server StatefulSet
+* Helm 3.2.0+ for Deployments and 3.13+ for StatefulSet server dry runs
+* Permission to list StatefulSets in the namespace for every connected
+  upgrade, including Deployment and UI-only upgrades. StatefulSet installs
+  also need to get Deployments and list PVCs. Running upgrades list PVCs.
 * PV provisioner support in the underlying infrastructure (if persistence is enabled)
 * Prometheus Operator CRDs if `server.serviceMonitor.enabled=true`
 
@@ -132,11 +135,77 @@ that volume instead.
 
 ## Cluster Mode
 
-Use one release and one persistent volume per replica. The chart passes
+The default Deployment uses one release and one persistent volume per
+replica. Choose it for clusters that need to add or remove members.
+For a new cluster with a fixed roster, use [one StatefulSet](#fixed-statefulset).
+The chart passes
 `--replica-id` and renders `server.cluster` as `IGGY_CLUSTER_*` variables.
 Create the [shared Secret](#secrets) in the release namespace first.
 The [Helm guide](https://iggy.apache.org/docs/server/helm) covers installation,
 adding and removing members, and coordinated upgrades.
+
+**Never use `kubectl scale` or an autoscaler on the server.** The scale API
+bypasses Helm. Two Deployment Pods can write to the same claim on one node
+even with `ReadWriteOnce`. Scaling a StatefulSet can strand a voter or start
+a Pod outside the roster. Neither operation changes membership.
+
+### Fixed StatefulSet
+
+Install on Kubernetes 1.32+ with IPv4 Pod networking, the shared Secret
+and a pinned server image containing [commit 9832a45bdd](https://github.com/apache/iggy/commit/9832a45bdd).
+The default image predates replica DNS support. For a local test,
+[build and load the kind image](#dns-on-the-pod-network) first.
+
+```bash
+chart=./helm/charts/iggy
+helm install iggy "$chart" -n antithesis \
+  -f "$chart/examples/cluster-statefulset.yaml" \
+  --set server.image.repository=iggy-local,server.image.tag=replica-dns,server.image.pullPolicy=IfNotPresent \
+  --set-string 'server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=1' \
+  --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false'
+kubectl -n antithesis wait --for=create pod/iggy-{0..2} --timeout=10m
+kubectl -n antithesis wait --for=condition=Ready pod/iggy-{0..2} --timeout=10m
+```
+
+Choose `server.statefulSet.voters` (1 to 32, default 3) and
+`server.statefulSet.clusterDomain` at install. Keep `server.replicaCount=1`.
+Leave the roster empty and `selfReplicaId` at zero. Each Pod takes its ID from
+the Pod index label. Keep the StatefulSet name within 52 characters and
+all five ports distinct, including QUIC. The chart fixes one replica
+connection per peer. Omit that variable from `server.env`. Use
+`--kube-version 1.32.0` or your target version for offline rendering.
+Use `server.affinity` to spread production voters across nodes. The
+example uses one unpinned shard per voter for single-node kind.
+
+Clients bootstrap through `iggy`. Voter 0 uses
+`iggy-0.iggy-headless.antithesis.svc.cluster.local:9090` and the retained
+claim `iggy-server-data-iggy-0`. Peers and redirected clients must resolve
+and reach all Pod names. External clients without that access need
+Deployments with reachable advertised endpoints. Include the Pod names
+in the DNS SANs for CA-backed replica TLS.
+Both Services publish only ready endpoints. HTTP `/ping` and Helm `--wait`
+can succeed while login still returns 503. [Verify recovery](https://iggy.apache.org/docs/server/helm#verify-recovery)
+on every voter before sending traffic or stopping another voter.
+
+Keep the controller, names, ports, cluster identity and disk mapping fixed.
+Connected Helm operations use `lookup` to check workloads and retained
+claims. A running upgrade requires the live replica count to match the
+last Helm request in `iggy.apache.org/desired-replicas`. An explicit stop
+remains available. [Check for external scaling](https://iggy.apache.org/docs/server/helm#check-for-external-scaling)
+even when the count matches. A Helm `--dry-run=server` can miss a field
+ownership conflict. Offline renders, direct changes and rollbacks can
+bypass the guards. The chart refuses StatefulSet renames, a live
+`Delete` retention policy and missing claims after the first start.
+Follow [retained claim recovery](https://iggy.apache.org/docs/server/helm#recover-retained-claims)
+after an uninstall. A fresh install cannot adopt these claims.
+
+Updates use `OnDelete`. Follow the [replacement and recovery checks](https://iggy.apache.org/docs/server/helm#replace-one-voter)
+before deleting any Pod. The disruption budget counts HTTP-ready Pods.
+For downtime use `server.statefulSet.stopped=true` to stop all voters
+without changing membership. Follow the [full restart procedure](https://iggy.apache.org/docs/server/helm#stop-and-restart-all-voters)
+before resuming. If a claim disappears, stop replacement writers and
+recover the original disk or a consistent backup. A new disk can boot
+with a different identity.
 
 ### DNS on the Pod network
 
@@ -251,6 +320,8 @@ A literal replica listener binds that IP directly. Only disable
 
 ### Roster rules
 
+These settings apply to Deployment members.
+
 * The initial voters share the same `server.cluster.nodes` list and set
   `selfReplicaId` per release. A joiner may use an empty discovery list.
 * `replicaId` values are unique and cover `0..N-1` for an `N`-node roster.
@@ -328,9 +399,9 @@ directory, and each is masked as `******` in the startup log.
 
 ### Storage
 
-Give each replica a dedicated PVC with `server.persistence.enabled=true`
+For Deployments, give each replica a dedicated PVC with `server.persistence.enabled=true`
 or mount writable persistent storage at `IGGY_PATH` through `server.extraVolumes`
-and `server.extraVolumeMounts`. For all cluster members the chart sets
+and `server.extraVolumeMounts`. For Deployment members the chart sets
 `IGGY_PATH=/app/local_data` unless you specify a path in `server.env`.
 This overrides the data path in a custom config file.
 
@@ -354,7 +425,7 @@ its own release.
 Remove duplicate names from `server.env` before upgrading. Rendering also
 fails if an entry overrides generated root credentials, Secret-backed
 settings, the cluster name, enabled flag, roster or active join settings.
-Configure the roster in `server.cluster.nodes` and reference the join grant through
+For Deployments, configure the roster in `server.cluster.nodes` and reference the join grant through
 `server.cluster.join.existingSecret`. The chart supplies wildcard addresses
 for listeners omitted from `server.env`. You can still override a listener
 address once, for example with `IGGY_HTTP_ADDRESS`.
@@ -376,7 +447,7 @@ Restore the backups for a rollback. A change to a DNS answer requires no
 configuration change. Changing a bound name or rewriting the formation
 through Helm values is unsupported.
 
-Clustered releases use `Recreate` to avoid overlapping Pods with the same
+Clustered Deployments use `Recreate` to avoid overlapping Pods with the same
 replica identity. For compatible releases upgrade one at a time and wait
 for quorum to recover. Switching from `RollingUpdate` to `Recreate` can fail
 on Helm 4 if server-side apply preserves the old `rollingUpdate` block.
@@ -439,7 +510,7 @@ The chart CI paths are also available locally from the repository root.
 
 ### Render Validation
 
-If `helm` is already installed locally:
+Validation requires Helm, Python 3 and PyYAML.
 
 ```bash
 scripts/ci/test-helm.sh validate
@@ -460,10 +531,17 @@ This runs `helm lint --strict` plus the CI render scenarios, including:
 * server-only render
 * UI-only render
 * existing-secret render
+* fixed StatefulSet rosters, stop and restart settings, and install notes
+* versioned pulls of both packaged charts from a temporary loopback repository
 
 ### Runtime Smoke Test
 
-The smoke path requires `helm`, `kind`, `kubectl`, and `curl`.
+The smoke path requires `helm`, `kind`, `kubectl`, `docker`, `curl` and
+`openssl`. It tests upgrade guards with unprovisioned claims, then
+starts three voters on real volumes and verifies their IDs and the
+primary's membership report. It builds the server and CLI from this
+checkout. To load an existing local build, set
+`HELM_SMOKE_SERVER_IMAGE=name:tag`.
 
 Before running the local smoke path, keep these common gotchas in mind:
 
@@ -691,7 +769,7 @@ pre-commit install
 | podSecurityContext | object | `{"seccompProfile":{"type":"Unconfined"}}` | Pod security context (server uses io_uring, requires unconfined seccomp) |
 | resources | object | `{}` | Resource limits and requests for server |
 | securityContext | object | `{"capabilities":{"add":["IPC_LOCK"]}}` | Container security context (server requires IPC_LOCK for io_uring) |
-| server | object | `{"advertisedAddress":"","affinity":{},"cluster":{"auth":{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""},"enabled":false,"join":{"enabled":false,"endpoint":"","existingSecret":{"key":"secret","name":""},"operationId":"","seeds":[]},"name":"iggy-cluster","nodes":[],"requireHostNetwork":true,"selfReplicaId":0},"enabled":true,"encryption":{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]},"env":[{"name":"RUST_LOG","value":"info"}],"extraArgs":[],"extraVolumeMounts":[],"extraVolumes":[],"hostNetwork":false,"image":{"pullPolicy":"Always","repository":"apache/iggy","tag":""},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"initContainers":[],"jwt":{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}},"nodeSelector":{},"persistence":{"accessMode":"ReadWriteOnce","annotations":{},"enabled":false,"existingClaim":"","size":"8Gi","storageClass":""},"ports":{"http":3000,"quic":8080,"tcp":8090,"websocket":8092},"replicaCount":1,"service":{"port":3000,"type":"ClusterIP"},"serviceMonitor":{"additionalLabels":{},"authorization":{},"enabled":false,"honorLabels":false,"interval":"30s","namespace":"","path":"/metrics","scrapeTimeout":"10s"},"strategy":{},"tolerations":[],"users":{"root":{"createSecret":true,"existingSecret":{"name":"","passwordKey":"password","usernameKey":"username"},"password":"changeit","username":"iggy"}}}` | Iggy server configuration |
+| server | object | `{"advertisedAddress":"","affinity":{},"cluster":{"auth":{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""},"enabled":false,"join":{"enabled":false,"endpoint":"","existingSecret":{"key":"secret","name":""},"operationId":"","seeds":[]},"name":"iggy-cluster","nodes":[],"requireHostNetwork":true,"selfReplicaId":0},"enabled":true,"encryption":{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]},"env":[{"name":"RUST_LOG","value":"info"}],"extraArgs":[],"extraVolumeMounts":[],"extraVolumes":[],"hostNetwork":false,"image":{"pullPolicy":"Always","repository":"apache/iggy","tag":""},"ingress":{"annotations":{},"className":"","enabled":false,"hosts":[{"host":"chart-example.local","paths":[{"path":"/","pathType":"ImplementationSpecific"}]}],"tls":[]},"initContainers":[],"jwt":{"decodingSecret":"","encodingSecret":"","existingSecret":{"decodingSecretKey":"jwtDecodingSecret","encodingSecretKey":"jwtEncodingSecret","name":""}},"nodeSelector":{},"persistence":{"accessMode":"ReadWriteOnce","annotations":{},"enabled":false,"existingClaim":"","size":"8Gi","storageClass":"","subPath":""},"ports":{"http":3000,"quic":8080,"tcp":8090,"tcpReplica":9090,"websocket":8092},"replicaCount":1,"service":{"port":3000,"type":"ClusterIP"},"serviceMonitor":{"additionalLabels":{},"authorization":{},"enabled":false,"honorLabels":false,"interval":"30s","namespace":"","path":"/metrics","scrapeTimeout":"10s"},"statefulSet":{"clusterDomain":"cluster.local","enabled":false,"startupProbeFailureThreshold":30,"stopped":false,"terminationGracePeriodSeconds":60,"voters":3},"strategy":{},"tolerations":[],"users":{"root":{"createSecret":true,"existingSecret":{"name":"","passwordKey":"password","usernameKey":"username"},"password":"changeit","username":"iggy"}}}` | Iggy server configuration |
 | server.advertisedAddress | string | `""` | Client-facing address published in cluster metadata. Declaring `IGGY_NODE_ADVERTISED_ADDRESS` in `server.env` instead also works, but setting both is refused at render time. Empty falls back to the in-cluster Service DNS name. Ignored in cluster mode, where the address comes from the node's roster entry, so setting both is refused there too. |
 | server.affinity | object | `{}` | Affinity rules for server pods |
 | server.cluster.auth | object | `{"enabled":false,"existingSecret":{"name":"","previousSharedSecretKey":"clusterPreviousSharedSecret","sharedSecretKey":"clusterSharedSecret"},"previousSharedSecret":"","sharedSecret":""}` | Replica-to-replica authentication on the consensus port. When enabled every peer must complete an authenticated handshake or be rejected, and a shared secret becomes mandatory. Enabling it on a running cluster is a coordinated-restart change, not a rolling one. |
@@ -701,7 +779,7 @@ pre-commit install
 | server.cluster.auth.existingSecret.sharedSecretKey | string | `"clusterSharedSecret"` | Key inside that Secret holding the active shared secret |
 | server.cluster.auth.previousSharedSecret | string | `""` | Retiring key, accepted for verification only while a rotation is in flight. Leave empty outside a rotation. |
 | server.cluster.auth.sharedSecret | string | `""` | Cluster-wide pre-shared key, at least 32 bytes of CSPRNG output, byte-identical on every node. Ignored when `existingSecret.name` is set. |
-| server.cluster.enabled | bool | `false` | Enable cluster (VSR consensus) mode with one release per node. Initial voters share the same `nodes` roster and override only `selfReplicaId`. See the Cluster Mode section of the chart README. |
+| server.cluster.enabled | bool | `false` | Enable cluster (VSR consensus) mode. Deployment voters share a `nodes` roster and override only `selfReplicaId`. StatefulSet voters derive both. See the Cluster Mode section of the chart README. |
 | server.cluster.join.enabled | bool | `false` | Run an already admitted replica outside the discovery roster. Set nodes to [] when rejoining a released slot through reconfigured voters. |
 | server.cluster.join.endpoint | string | `""` | Admitted host:port or [IPv6]:port. |
 | server.cluster.join.existingSecret.key | string | `"secret"` | Key holding the admission secret. |
@@ -712,7 +790,7 @@ pre-commit install
 | server.cluster.nodes | list | `[]` | Shared cluster roster. Each entry sets either a literal ip or a DNS hostname. tcpReplica is required. Other ports default to server.ports. |
 | server.cluster.requireHostNetwork | bool | `true` | Require host networking for a local IP literal. Disable only when the Pod owns that IP. DNS members use the Pod network by default. |
 | server.cluster.selfReplicaId | int | `0` | ID in the shared roster or the reserved ID of a joining replica. |
-| server.enabled | bool | `true` | Enable the Iggy server deployment |
+| server.enabled | bool | `true` | Enable the Iggy server |
 | server.encryption | object | `{"configVersion":"auto","enabled":false,"existingSecret":{"key":"encryptionKey","name":"","previousKeysKey":"encryptionPreviousKeys"},"key":"","previousKeys":[]}` | Server-side encryption of message data at rest, using AES-256-GCM. Server builds from 0.9.1-edge.2 give every encrypted stream its own key, stored wrapped under a key derived from this one. Every node of a cluster must hold the identical key, or it cannot read data another node wrote. |
 | server.encryption.configVersion | string | `"auto"` | Encryption config layout: `auto` selects `legacy` for released image versions through 0.9.0-edge.7 and `flat` for later ones. Set `flat` or `legacy` explicitly for custom tags. |
 | server.encryption.enabled | bool | `false` | Enable encryption at rest. On server builds with per-stream keys, streams created without their own key get a generated one, and a key set while this is false still accepts streams created with their own key. |
@@ -748,11 +826,13 @@ pre-commit install
 | server.persistence.existingClaim | string | `""` | Use existing PVC (requires persistence.enabled: true) |
 | server.persistence.size | string | `"8Gi"` | PVC storage size |
 | server.persistence.storageClass | string | `""` | Storage class for PVC (empty uses default provisioner) |
+| server.persistence.subPath | string | `""` | Optional directory prefix inside the volume. The server mounts `root` or `<subPath>/root`. |
 | server.ports.http | int | `3000` | HTTP API port |
 | server.ports.quic | int | `8080` | QUIC protocol port (UDP) |
 | server.ports.tcp | int | `8090` | TCP protocol port |
+| server.ports.tcpReplica | int | `9090` | Replica port for StatefulSet voters. Deployment members use the roster or join endpoint. |
 | server.ports.websocket | int | `8092` | WebSocket protocol port |
-| server.replicaCount | int | `1` | Number of server replicas |
+| server.replicaCount | int | `1` | Deployment only. Set to 0 to stop this member or 1 to run it. |
 | server.service.port | int | `3000` | Legacy value. Configure the HTTP Service port with server.ports.http. |
 | server.service.type | string | `"ClusterIP"` | Service type for the server |
 | server.serviceMonitor.additionalLabels | object | `{}` | Additional labels for the ServiceMonitor |
@@ -763,6 +843,12 @@ pre-commit install
 | server.serviceMonitor.namespace | string | `""` | Namespace to deploy the ServiceMonitor |
 | server.serviceMonitor.path | string | `"/metrics"` | Path to scrape metrics from |
 | server.serviceMonitor.scrapeTimeout | string | `"10s"` | Timeout for scrape metrics request |
+| server.statefulSet.clusterDomain | string | `"cluster.local"` | Kubernetes DNS suffix used in every voter hostname. Fixed at install. |
+| server.statefulSet.enabled | bool | `false` | Run a new, fixed cluster in one release. Requires Kubernetes 1.32+, cluster auth and persistence. |
+| server.statefulSet.startupProbeFailureThreshold | int | `30` | Startup attempts at 10-second intervals. Allow enough time for local recovery. |
+| server.statefulSet.stopped | bool | `false` | Stop all Pods without changing the roster or deleting their claims. |
+| server.statefulSet.terminationGracePeriodSeconds | int | `60` | Allow time for primary handoff and shard shutdown before Kubernetes kills a voter. |
+| server.statefulSet.voters | int | `3` | Founding voters (1 to 32). Fixed at install, including while stopped. |
 | server.strategy | object | `{}` | Deployment update strategy. Cluster members default to Recreate. Otherwise the chart chooses `Recreate` when `hostNetwork` is set, because a rolling update would wait forever for a replacement pod that cannot bind host ports the outgoing pod still holds; `Recreate` when persistence is enabled, because a rolling update starts the replacement server while the outgoing one is still running on the volume; `Recreate` when a volume from `extraVolumes` is mounted writable by the server or an init container, for the same reason, since `IGGY_PATH` can put the data directory there. Every volume source counts except `configMap`, `secret`, `downwardAPI`, `projected`, `image`, `emptyDir`, `ephemeral` and `gitRepo`, which cannot carry data from one pod to the next, and a source or mount with `readOnly: true` does not count. The Kubernetes default applies otherwise. |
 | server.tolerations | list | `[]` | Tolerations for server pods |
 | server.users.root.createSecret | bool | `true` | Create a secret for the root user credentials |

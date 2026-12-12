@@ -24,8 +24,11 @@ under the License.
 
 ## Prerequisites
 
-* Kubernetes 1.19+
-* Helm 3.2.0+
+* Kubernetes 1.19+ for Deployments or 1.32+ for a server StatefulSet
+* Helm 3.2.0+ for Deployments and 3.13+ for StatefulSet server dry runs
+* Permission to list StatefulSets in the namespace for every connected
+  upgrade, including Deployment and UI-only upgrades. StatefulSet installs
+  also need to get Deployments and list PVCs. Running upgrades list PVCs.
 * PV provisioner support in the underlying infrastructure (if persistence is enabled)
 * Prometheus Operator CRDs if `server.serviceMonitor.enabled=true`
 
@@ -150,11 +153,77 @@ that volume instead.
 
 ## Cluster Mode
 
-Use one release and one persistent volume per replica. The chart passes
+The default Deployment uses one release and one persistent volume per
+replica. Choose it for clusters that need to add or remove members.
+For a new cluster with a fixed roster, use [one StatefulSet](#fixed-statefulset).
+The chart passes
 `--replica-id` and renders `server.cluster` as `IGGY_CLUSTER_*` variables.
 Create the [shared Secret](#secrets) in the release namespace first.
 The [Helm guide](https://iggy.apache.org/docs/server/helm) covers installation,
 adding and removing members, and coordinated upgrades.
+
+**Never use `kubectl scale` or an autoscaler on the server.** The scale API
+bypasses Helm. Two Deployment Pods can write to the same claim on one node
+even with `ReadWriteOnce`. Scaling a StatefulSet can strand a voter or start
+a Pod outside the roster. Neither operation changes membership.
+
+### Fixed StatefulSet
+
+Install on Kubernetes 1.32+ with IPv4 Pod networking, the shared Secret
+and a pinned server image containing [commit 9832a45bdd](https://github.com/apache/iggy/commit/9832a45bdd).
+The default image predates replica DNS support. For a local test,
+[build and load the kind image](#dns-on-the-pod-network) first.
+
+```bash
+chart=./helm/charts/iggy
+helm install iggy "$chart" -n antithesis \
+  -f "$chart/examples/cluster-statefulset.yaml" \
+  --set server.image.repository=iggy-local,server.image.tag=replica-dns,server.image.pullPolicy=IfNotPresent \
+  --set-string 'server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=1' \
+  --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false'
+kubectl -n antithesis wait --for=create pod/iggy-{0..2} --timeout=10m
+kubectl -n antithesis wait --for=condition=Ready pod/iggy-{0..2} --timeout=10m
+```
+
+Choose `server.statefulSet.voters` (1 to 32, default 3) and
+`server.statefulSet.clusterDomain` at install. Keep `server.replicaCount=1`.
+Leave the roster empty and `selfReplicaId` at zero. Each Pod takes its ID from
+the Pod index label. Keep the StatefulSet name within 52 characters and
+all five ports distinct, including QUIC. The chart fixes one replica
+connection per peer. Omit that variable from `server.env`. Use
+`--kube-version 1.32.0` or your target version for offline rendering.
+Use `server.affinity` to spread production voters across nodes. The
+example uses one unpinned shard per voter for single-node kind.
+
+Clients bootstrap through `iggy`. Voter 0 uses
+`iggy-0.iggy-headless.antithesis.svc.cluster.local:9090` and the retained
+claim `iggy-server-data-iggy-0`. Peers and redirected clients must resolve
+and reach all Pod names. External clients without that access need
+Deployments with reachable advertised endpoints. Include the Pod names
+in the DNS SANs for CA-backed replica TLS.
+Both Services publish only ready endpoints. HTTP `/ping` and Helm `--wait`
+can succeed while login still returns 503. [Verify recovery](https://iggy.apache.org/docs/server/helm#verify-recovery)
+on every voter before sending traffic or stopping another voter.
+
+Keep the controller, names, ports, cluster identity and disk mapping fixed.
+Connected Helm operations use `lookup` to check workloads and retained
+claims. A running upgrade requires the live replica count to match the
+last Helm request in `iggy.apache.org/desired-replicas`. An explicit stop
+remains available. [Check for external scaling](https://iggy.apache.org/docs/server/helm#check-for-external-scaling)
+even when the count matches. A Helm `--dry-run=server` can miss a field
+ownership conflict. Offline renders, direct changes and rollbacks can
+bypass the guards. The chart refuses StatefulSet renames, a live
+`Delete` retention policy and missing claims after the first start.
+Follow [retained claim recovery](https://iggy.apache.org/docs/server/helm#recover-retained-claims)
+after an uninstall. A fresh install cannot adopt these claims.
+
+Updates use `OnDelete`. Follow the [replacement and recovery checks](https://iggy.apache.org/docs/server/helm#replace-one-voter)
+before deleting any Pod. The disruption budget counts HTTP-ready Pods.
+For downtime use `server.statefulSet.stopped=true` to stop all voters
+without changing membership. Follow the [full restart procedure](https://iggy.apache.org/docs/server/helm#stop-and-restart-all-voters)
+before resuming. If a claim disappears, stop replacement writers and
+recover the original disk or a consistent backup. A new disk can boot
+with a different identity.
 
 ### DNS on the Pod network
 
@@ -269,6 +338,8 @@ A literal replica listener binds that IP directly. Only disable
 
 ### Roster rules
 
+These settings apply to Deployment members.
+
 * The initial voters share the same `server.cluster.nodes` list and set
   `selfReplicaId` per release. A joiner may use an empty discovery list.
 * `replicaId` values are unique and cover `0..N-1` for an `N`-node roster.
@@ -346,9 +417,9 @@ directory, and each is masked as `******` in the startup log.
 
 ### Storage
 
-Give each replica a dedicated PVC with `server.persistence.enabled=true`
+For Deployments, give each replica a dedicated PVC with `server.persistence.enabled=true`
 or mount writable persistent storage at `IGGY_PATH` through `server.extraVolumes`
-and `server.extraVolumeMounts`. For all cluster members the chart sets
+and `server.extraVolumeMounts`. For Deployment members the chart sets
 `IGGY_PATH=/app/local_data` unless you specify a path in `server.env`.
 This overrides the data path in a custom config file.
 
@@ -372,7 +443,7 @@ its own release.
 Remove duplicate names from `server.env` before upgrading. Rendering also
 fails if an entry overrides generated root credentials, Secret-backed
 settings, the cluster name, enabled flag, roster or active join settings.
-Configure the roster in `server.cluster.nodes` and reference the join grant through
+For Deployments, configure the roster in `server.cluster.nodes` and reference the join grant through
 `server.cluster.join.existingSecret`. The chart supplies wildcard addresses
 for listeners omitted from `server.env`. You can still override a listener
 address once, for example with `IGGY_HTTP_ADDRESS`.
@@ -394,7 +465,7 @@ Restore the backups for a rollback. A change to a DNS answer requires no
 configuration change. Changing a bound name or rewriting the formation
 through Helm values is unsupported.
 
-Clustered releases use `Recreate` to avoid overlapping Pods with the same
+Clustered Deployments use `Recreate` to avoid overlapping Pods with the same
 replica identity. For compatible releases upgrade one at a time and wait
 for quorum to recover. Switching from `RollingUpdate` to `Recreate` can fail
 on Helm 4 if server-side apply preserves the old `rollingUpdate` block.
@@ -457,7 +528,7 @@ The chart CI paths are also available locally from the repository root.
 
 ### Render Validation
 
-If `helm` is already installed locally:
+Validation requires Helm, Python 3 and PyYAML.
 
 ```bash
 scripts/ci/test-helm.sh validate
@@ -478,10 +549,17 @@ This runs `helm lint --strict` plus the CI render scenarios, including:
 * server-only render
 * UI-only render
 * existing-secret render
+* fixed StatefulSet rosters, stop and restart settings, and install notes
+* versioned pulls of both packaged charts from a temporary loopback repository
 
 ### Runtime Smoke Test
 
-The smoke path requires `helm`, `kind`, `kubectl`, and `curl`.
+The smoke path requires `helm`, `kind`, `kubectl`, `docker`, `curl` and
+`openssl`. It tests upgrade guards with unprovisioned claims, then
+starts three voters on real volumes and verifies their IDs and the
+primary's membership report. It builds the server and CLI from this
+checkout. To load an existing local build, set
+`HELM_SMOKE_SERVER_IMAGE=name:tag`.
 
 Before running the local smoke path, keep these common gotchas in mind:
 

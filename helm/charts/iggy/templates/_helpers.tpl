@@ -128,7 +128,7 @@ the pod is already scheduled.
     {{- end }}
     {{- if hasKey . "hostname" }}
       {{- $requiresReplicaDNS = true }}
-      {{- include "iggy.validateHostname" .hostname }}
+      {{- include "iggy.validateHostname" (dict "host" .hostname "key" "server.cluster.nodes[].hostname") }}
     {{- else if or (not (kindIs "string" .ip)) (not (regexMatch "^([0-9]+[.]){3}[0-9]+$|^[0-9a-fA-F:]*:[0-9a-fA-F:.]+$" .ip)) (has .ip (list "0.0.0.0" "::")) }}
       {{- fail (printf "cluster node %q needs a literal IP in ip. Use hostname for DNS" .name) }}
     {{- end }}
@@ -147,12 +147,8 @@ the pod is already scheduled.
       {{- fail (printf "server.cluster.nodes entry %q has no ports.tcpReplica. In cluster mode the server takes every listener port from the roster and refuses to start without it." .name) }}
     {{- end }}
   {{- end }}
-  {{- $image := .Values.server.image }}
-  {{- $tag := $image.tag | default .Chart.AppVersion | toString }}
-  {{- if and $requiresReplicaDNS (has $image.repository (list "apache/iggy" "docker.io/apache/iggy" "index.docker.io/apache/iggy")) }}
-    {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+(-(edge|rc)[.][0-9]+)?$" $tag) (semverCompare "<=0.10.1-edge.2" $tag) }}
-      {{- fail (printf "server image %s:%s predates replica DNS support. Use a compatible build for hostnames or join mode" $image.repository $tag) }}
-    {{- end }}
+  {{- if $requiresReplicaDNS }}
+    {{- include "iggy.validateReplicaImage" . }}
   {{- end }}
   {{- $member := hasKey $seen (toString $self) }}
   {{- if $join.enabled }}
@@ -181,7 +177,7 @@ the pod is already scheduled.
       {{- if not (hasPrefix "[" .) }}
         {{- $host := first (splitList ":" .) }}
         {{- if not (regexMatch "^[0-9.]+$" $host) }}
-          {{- include "iggy.validateHostname" $host }}
+          {{- include "iggy.validateHostname" (dict "host" $host "key" "server.cluster.join.endpoint or server.cluster.join.seeds") }}
         {{- end }}
       {{- end }}
     {{- end }}
@@ -211,13 +207,23 @@ the pod is already scheduled.
   {{- end }}
 {{- end }}
 
-{{- define "iggy.validateHostname" -}}
-  {{- if or (not (kindIs "string" .)) (gt (len .) 253) (regexMatch "^([0-9]+|0[xX][[:xdigit:]]*)$" (last (splitList "." .))) }}
-    {{- fail (printf "%v: replica hostname must be a DNS name" .) }}
+{{- define "iggy.validateReplicaImage" -}}
+  {{- $image := .Values.server.image }}
+  {{- $tag := $image.tag | default .Chart.AppVersion | toString }}
+  {{- if has $image.repository (list "apache/iggy" "docker.io/apache/iggy" "index.docker.io/apache/iggy") }}
+    {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+(-(edge|rc)[.][0-9]+)?$" $tag) (semverCompare "<=0.10.1-edge.2" $tag) }}
+      {{- fail (printf "Server image %s:%s predates replica DNS support. Set server.image.tag to a build containing Iggy commit 9832a45bdd or later." $image.repository $tag) }}
+    {{- end }}
   {{- end }}
-  {{- range splitList "." . }}
+{{- end }}
+
+{{- define "iggy.validateHostname" -}}
+  {{- if or (not (kindIs "string" .host)) (gt (len .host) 253) (regexMatch "^([0-9]+|0[xX][[:xdigit:]]*)$" (last (splitList "." .host))) }}
+    {{- fail (printf "Check %s. The replica hostname %v must be a DNS name of at most 253 characters." .key .host) }}
+  {{- end }}
+  {{- range splitList "." .host }}
     {{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$" .) }}
-      {{- fail (printf "invalid DNS label %q in replica hostname %q" . $) }}
+      {{- fail (printf "Fix the invalid DNS label %q in hostname %q (%s). Each label must contain 1 to 63 letters, digits or internal hyphens." . $.host $.key) }}
     {{- end }}
   {{- end }}
 {{- end }}
@@ -229,7 +235,9 @@ port from the admitted endpoint and its client ports from `server.ports`.
 {{- define "iggy.serverPorts" -}}
   {{- $ports := .Values.server.ports }}
   {{- $resolved := dict "http" $ports.http "quic" $ports.quic "tcp" $ports.tcp "websocket" $ports.websocket }}
-  {{- if .Values.server.cluster.enabled }}
+  {{- if (.Values.server.statefulSet | default dict).enabled }}
+    {{- $_ := set $resolved "tcpReplica" $ports.tcpReplica }}
+  {{- else if .Values.server.cluster.enabled }}
     {{- $selfReplicaId := int .Values.server.cluster.selfReplicaId }}
     {{- range .Values.server.cluster.nodes }}
       {{- if eq (int .replicaId) $selfReplicaId }}
@@ -255,7 +263,7 @@ port from the admitted endpoint and its client ports from `server.ports`.
 peers dial the Service on the ports advertised in the roster. */}}
 {{- define "iggy.servicePorts" -}}
   {{- $ports := include "iggy.serverPorts" . | fromJson }}
-  {{- if $ports.dns }}
+  {{- if or $ports.dns (.Values.server.statefulSet | default dict).enabled }}
     {{- $ports | toJson }}
   {{- else }}
     {{- .Values.server.ports | toJson }}
@@ -263,11 +271,26 @@ peers dial the Service on the ports advertised in the roster. */}}
 {{- end }}
 {{- define "iggy.clusterEnv" -}}
   {{- $ports := .Values.server.ports }}
+  {{- $nodes := .Values.server.cluster.nodes }}
+  {{- $statefulSet := .Values.server.statefulSet | default dict }}
 - name: IGGY_CLUSTER_ENABLED
   value: "true"
 - name: IGGY_CLUSTER_NAME
   value: {{ .Values.server.cluster.name | quote }}
-  {{- range .Values.server.cluster.nodes }}
+  {{- if $statefulSet.enabled }}
+- name: IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER
+  value: "1"
+    {{- $name := include "iggy.fullname" . }}
+    {{- $domain := printf "%s.%s.svc.%s" (include "iggy.headlessName" .) .Release.Namespace $statefulSet.clusterDomain }}
+    {{- $nodes = list }}
+    {{- range $id := until (int $statefulSet.voters) }}
+      {{- $pod := printf "%s-%d" $name $id }}
+      {{- $hostname := printf "%s.%s" $pod $domain }}
+      {{- include "iggy.validateHostname" (dict "host" $hostname "key" "server.statefulSet.clusterDomain") }}
+      {{- $nodes = append $nodes (dict "name" $pod "replicaId" $id "hostname" $hostname "ports" $ports) }}
+    {{- end }}
+  {{- end }}
+  {{- range $nodes }}
     {{- $id := int .replicaId }}
 - name: IGGY_CLUSTER_NODES_{{ $id }}_NAME
   value: {{ .name | quote }}
@@ -548,6 +571,25 @@ Secret owns it.
       name: {{ default $generated $server.cluster.auth.existingSecret.name }}
       key: {{ ternary $server.cluster.auth.existingSecret.previousSharedSecretKey "clusterPreviousSharedSecret" (ne $server.cluster.auth.existingSecret.name "") }}
       optional: true
+    {{- end }}
+  {{- end }}
+{{- end }}
+
+{{- define "iggy.dataSubPath" -}}
+  {{- with .Values.server.persistence.subPath }}{{ . }}/{{ end }}root
+{{- end }}
+
+{{- define "iggy.pvcSpec" -}}
+accessModes:
+  - {{ .Values.server.persistence.accessMode | quote }}
+resources:
+  requests:
+    storage: {{ .Values.server.persistence.size | quote }}
+  {{- with .Values.server.persistence.storageClass }}
+    {{- if (eq "-" .) }}
+storageClassName: ""
+    {{- else }}
+storageClassName: "{{ . }}"
     {{- end }}
   {{- end }}
 {{- end }}

@@ -50,6 +50,24 @@ spec:
   {{- end }}
   selector:
     {{- include "iggy.selectorLabels" . | nindent 4 }}
+  {{- if (.Values.server.statefulSet | default dict).enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "iggy.headlessName" . }}
+  labels:
+    {{- include "iggy.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  ports:
+    - name: tcp-replica
+      port: {{ int $ports.tcpReplica }}
+      targetPort: tcp-replica
+      protocol: TCP
+  selector:
+    {{- include "iggy.selectorLabels" . | nindent 4 }}
+  {{- end }}
 {{- end }}
 {{ if .Values.ui.enabled }}
 ---

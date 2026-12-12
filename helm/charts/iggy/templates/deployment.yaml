@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-{{ if .Values.server.enabled }}
+{{ $statefulSet := .Values.server.statefulSet | default dict }}
+{{- $awaitingFirstStart := include "iggy.guardServerLayout" . }}
+{{- if .Values.server.enabled }}
   {{- if hasKey .Values.server "podSecurityContext" }}
     {{- fail "server.podSecurityContext has been moved to podSecurityContext (root level). Please update your values." }}
   {{- end }}
@@ -26,11 +28,15 @@
   {{- if and $join.enabled (not .Values.server.cluster.enabled) }}
     {{- fail "server.cluster.join requires server.cluster.enabled" }}
   {{- end }}
-  {{- if .Values.server.cluster.enabled }}
+  {{- if and .Values.server.cluster.enabled (not $statefulSet.enabled) }}
     {{- include "iggy.validateCluster" . }}
   {{- end }}
   {{- include "iggy.validateSecrets" . }}
   {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- $replicas := .Values.server.replicaCount }}
+  {{- if $statefulSet.enabled }}
+    {{- $replicas = ternary 0 (int $statefulSet.voters) $statefulSet.stopped }}
+  {{- end }}
   {{- $emptyDiscovery := and $join.enabled (empty .Values.server.cluster.nodes) }}
   {{- if $emptyDiscovery }}
     {{- range .Values.server.extraVolumes }}
@@ -52,19 +58,47 @@ data:
   {{- end }}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $statefulSet.enabled }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "iggy.fullname" . }}
+  {{- if $statefulSet.enabled }}
+    {{- /* The API normalizes quantities such as 8192Mi to 8Gi. Keep the install value for lookup. */}}
+  annotations:
+    iggy.apache.org/claim-size: {{ .Values.server.persistence.size | quote }}
+    iggy.apache.org/desired-replicas: {{ $replicas | quote }}
+    {{- if $awaitingFirstStart }}
+    iggy.apache.org/awaiting-first-start: "true"
+    {{- end }}
+  {{- end }}
   labels:
     {{- include "iggy.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.server.replicaCount }}
-  {{- if .Values.server.strategy }}
+  replicas: {{ $replicas }}
+  {{- if $statefulSet.enabled }}
+  serviceName: {{ include "iggy.headlessName" . }}
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  volumeClaimTemplates:
+    - metadata:
+        name: iggy-server-data
+    {{- with .Values.server.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+    {{- end }}
+      spec:
+        {{- include "iggy.pvcSpec" . | nindent 8 }}
+  {{- else }}
+    {{- if .Values.server.strategy }}
   strategy:
     {{- toYaml .Values.server.strategy | nindent 4 }}
-  {{- else if or .Values.server.cluster.enabled .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server)) }}
+    {{- else if or .Values.server.cluster.enabled .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server)) }}
   strategy:
     type: Recreate
+    {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -100,6 +134,9 @@ spec:
   {{- end }}
       serviceAccountName: {{ include "iggy.serviceAccountName" . }}
       enableServiceLinks: false
+  {{- if $statefulSet.enabled }}
+      terminationGracePeriodSeconds: {{ $statefulSet.terminationGracePeriodSeconds }}
+  {{- end }}
   {{- if .Values.server.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -120,7 +157,7 @@ spec:
           args:
     {{- if .Values.server.cluster.enabled }}
             - "--replica-id"
-            - {{ .Values.server.cluster.selfReplicaId | quote }}
+            - {{ if $statefulSet.enabled }}"$(POD_INDEX)"{{ else }}{{ .Values.server.cluster.selfReplicaId | quote }}{{ end }}
     {{- end }}
     {{- range .Values.server.extraArgs }}
             - {{ . | quote }}
@@ -145,6 +182,12 @@ spec:
               protocol: TCP
   {{- end }}
           env:
+  {{- if $statefulSet.enabled }}
+            - name: POD_INDEX
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+  {{- end }}
   {{- if .Values.server.users.root.existingSecret.name }}
             - name: IGGY_ROOT_USERNAME
               valueFrom:
@@ -258,7 +301,8 @@ spec:
           volumeMounts:
             - name: iggy-server-data
               mountPath: /app/local_data
-              subPath: {{ ternary "root" (printf "%s/root" .Values.server.persistence.subPath) (empty .Values.server.persistence.subPath) }}
+  {{- $subPath := include "iggy.dataSubPath" . }}
+              subPath: {{ if $statefulSet.enabled }}{{ $subPath | quote }}{{ else }}{{ $subPath }}{{ end }}
   {{- if $emptyDiscovery }}
             - name: discovery
               mountPath: /etc/iggy/discovery
@@ -274,15 +318,23 @@ spec:
               port: http
             periodSeconds: 10
   {{- /* Allow two seed passes (initial bind and retry) at the default 10 s handshake grace. */}}
-            failureThreshold: {{ if $join.enabled }}{{ add 30 (mul 2 (len $join.seeds)) }}{{ else }}30{{ end }}
+            failureThreshold: {{ if $statefulSet.enabled }}{{ $statefulSet.startupProbeFailureThreshold }}{{ else if $join.enabled }}{{ add 30 (mul 2 (len $join.seeds)) }}{{ else }}30{{ end }}
           livenessProbe:
             httpGet:
               path: /ping
               port: http
+  {{- if $statefulSet.enabled }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+  {{- end }}
           readinessProbe:
             httpGet:
               path: /ping
               port: http
+  {{- if $statefulSet.enabled }}
+            timeoutSeconds: 5
+  {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
   {{- with .Values.server.nodeSelector }}
@@ -297,21 +349,39 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
   {{- end }}
+  {{- if or (not $statefulSet.enabled) .Values.server.extraVolumes }}
       volumes:
+    {{- if not $statefulSet.enabled }}
         - name: iggy-server-data
-  {{- if .Values.server.persistence.enabled }}
+      {{- if .Values.server.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ if .Values.server.persistence.existingClaim }}{{ .Values.server.persistence.existingClaim }}{{- else }}{{ template "iggy.fullname" . }}{{- end }}
-  {{- else }}
+      {{- else }}
           emptyDir: {}
-  {{- end }}
-  {{- if $emptyDiscovery }}
+      {{- end }}
+    {{- end }}
+    {{- if $emptyDiscovery }}
         - name: discovery
           configMap:
             name: {{ include "iggy.fullname" . }}-discovery
-  {{- end }}
-  {{- with .Values.server.extraVolumes }}
+    {{- end }}
+    {{- with .Values.server.extraVolumes }}
         {{- toYaml . | nindent 8 }}
+    {{- end }}
+  {{- end }}
+  {{- if $statefulSet.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "iggy.fullname" . }}
+  labels:
+    {{- include "iggy.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ sub $statefulSet.voters (ternary 1 0 (ge (int $statefulSet.voters) 3)) }}
+  selector:
+    matchLabels:
+      {{- include "iggy.selectorLabels" . | nindent 6 }}
   {{- end }}
 {{- end }}
 {{ if .Values.ui.enabled }}

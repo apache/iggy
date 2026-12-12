@@ -178,7 +178,7 @@ Metadata operations (create stream, delete topic, create user, and so on) do not
 
 Boot stops when a segment file that the snapshot lists is missing or fails its checksum. Boot does not replace such a file, and the node cannot get it from the other replicas, because boot stops before the node joins them. Restore the data directory from a verified, consistent backup of the same disk.
 
-Without a backup, `--fresh` is a remedy only for a configured voter of a cluster, while the other voters hold quorum. It deletes the whole data directory of that node, partition data included, and the node refills by transfer. Use it only when every partition that this node stores has a copy on another member or in a verified backup. A metadata quorum does not show that: a topic with `replication_factor = 1` keeps each partition on one node, and `--fresh` on that node deletes the only copy.
+`--fresh` deletes the whole data directory, including the disk identity and partition data. A metadata quorum cannot guarantee a surviving partition copy. With `replication_factor = 1`, wiping the hosting node deletes the only copy. Even when every partition has a surviving copy, transfer can leave a static voter with a mismatched disk binding.
 
 Do not use `--fresh` on an admitted node. It deletes `storage.identity` and `join.record`, and the admission then refuses the disk, see [Clustering configuration](/docs/clustering/configuration). Restore an admitted node from a backup. The loss of a metadata directory is outside the automatic recovery guarantee, so treat each case as a manual recovery.
 
@@ -190,9 +190,9 @@ Partition directories carry the same superblock mechanism for their own consensu
 
 Boot refuses a file written for another cluster or another node ID. The node then points at another node's data directory, or its configuration names the wrong cluster or node ID, so fix the path or the configuration.
 
-Boot also refuses a file that does not verify, and never replaces it on its own. Restore it from a backup of the same disk. Without a copy, and only when you know the data directory belongs to this node, delete `storage.identity`: the next boot mints a new identity over the existing data, as the first boot after an upgrade from a build without the file does.
+Boot also refuses a file that does not verify. Restore it from a backup of the same disk. Deleting `storage.identity` causes the next boot to mint a new identity. An admitted node then refuses to start because its `join.record` names the old identity. See [Clustering configuration](/docs/clustering/configuration).
 
-An admitted node then refuses to start because its `join.record` names the old identity, see [Clustering configuration](/docs/clustering/configuration). In a cluster, `--fresh` removes the file with the rest of the data directory, and the node refills by transfer from the other replicas.
+A static voter can serve transferred data while the metadata snapshot still names its previous disk. Compare the startup log's storage incarnation with the original inventory. Run `iggy-server --storage-preflight --replica-id N` on the stopped disk with the intended configuration. Preflight checks the binding only when the snapshot supplies it. On a mismatch, preserve all copies and recover the original disk or restore a consistent backup.
 
 `storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with a missing initialization record or one from an earlier incarnation on this node counts as lost with its storage, and this node waits for a member that kept its history.
 

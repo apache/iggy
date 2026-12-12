@@ -29,9 +29,10 @@ Commands:
   collect-smoke-diagnostics Collect diagnostics for the Helm smoke namespace.
 
 Notes:
-  - validate requires helm.
-  - smoke requires helm, kubectl, curl, docker, and kind, plus the kind cluster HELM_SMOKE_KIND_NAME with Gateway API CRDs and Envoy Gateway installed (scripts/ci/setup-helm-smoke-cluster.sh).
+  - validate requires Helm, Python 3 and PyYAML.
+  - smoke requires helm, kubectl, curl, openssl, docker, and kind, plus the kind cluster HELM_SMOKE_KIND_NAME with Gateway API CRDs and Envoy Gateway installed (scripts/ci/setup-helm-smoke-cluster.sh).
   - smoke builds the Kafka gateway image from this checkout and loads it into kind. Set HELM_SMOKE_KAFKA_GATEWAY_IMAGE=name:tag to load that local image instead.
+  - smoke builds the StatefulSet server and CLI from this checkout. Set HELM_SMOKE_SERVER_IMAGE=name:tag to load that local image instead.
   - the gateways get their own Iggy server, apache/iggy:HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG (default 0.10.1-edge.2, a build that takes protocol 0.12.3 of the gateway SDK), since the iggy chart's server can lag that SDK.
   - pass --cleanup with smoke to remove the Helm smoke namespace after a successful run.
   - cleanup-smoke requires kubectl and optionally helm.
@@ -56,6 +57,7 @@ HELM_SMOKE_GATEWAY_NAME="${HELM_SMOKE_GATEWAY_NAME:-iggy-smoke-gateway}"
 HELM_SMOKE_GATEWAY_PF_PORT="${HELM_SMOKE_GATEWAY_PF_PORT:-8080}"
 HELM_SMOKE_KIND_NAME="${HELM_SMOKE_KIND_NAME:-iggy-helm-smoke}"
 HELM_SMOKE_SERVER_CPU_ALLOCATION="${HELM_SMOKE_SERVER_CPU_ALLOCATION:-1}"
+HELM_SMOKE_SERVER_IMAGE="${HELM_SMOKE_SERVER_IMAGE:-}"
 # Named after the chart, so its Service links would match the gateway's IGGY_KAFKA_ env prefix.
 HELM_SMOKE_KAFKA_GATEWAY_RELEASE="${HELM_SMOKE_KAFKA_GATEWAY_RELEASE:-iggy-kafka-gateway}"
 HELM_SMOKE_KAFKA_GATEWAY_IMAGE="${HELM_SMOKE_KAFKA_GATEWAY_IMAGE:-}"
@@ -212,6 +214,11 @@ validate_helm_docs() {
 
 validate() {
   require_command helm
+  require_command python3
+  if ! python3 -c 'import yaml' 2>/dev/null; then
+    echo "Error: Helm validation requires PyYAML for python3" >&2
+    exit 1
+  fi
 
   local chart_version
   local chart_app_version
@@ -636,11 +643,13 @@ EOF
     -f "$CHART_DIR/examples/cluster-3-node.yaml" --set server.cluster.selfReplicaId=9
 
   validate_dns_cluster
+  validate_stateful_set
   validate_yamllint
   validate_helmfmt
   validate_helm_docs
 
   validate_kafka_gateway
+  python3 scripts/ci/test-helm-packages.py "$CHART_DIR" "$KAFKA_GATEWAY_CHART_DIR"
 }
 
 validate_dns_cluster() {
@@ -658,6 +667,10 @@ validate_dns_cluster() {
     test "$(grep -Ec 'name: IGGY_CLUSTER_NODES_[0-9]_IP$|hostNetwork: true' "$render")" -eq 0
     grep -A1 "name: IGGY_CLUSTER_NODES_${replica}_HOSTNAME$" "$render" | grep -F "iggy-n$replica.antithesis.svc.cluster.local" > /dev/null
     grep -A1 'name: IGGY_PATH$' "$render" | grep -F '"/app/local_data"' > /dev/null
+    test "$(extract_kind_names "$render" PersistentVolumeClaim)" = "iggy-n$replica"
+    grep -q "claimName: iggy-n$replica$" "$render"
+    grep -A2 'name: iggy-server-data$' "$render" | grep 'mountPath: /app/local_data$' > /dev/null
+    grep -q 'subPath: root$' "$render"
     grep -q '^    type: Recreate$' "$render"
     grep -q 'containerPort: 4343$' "$render"
     test "$(grep -c 'name: IGGY_HTTP_ADDRESS$' "$render")" -eq 1
@@ -835,6 +848,64 @@ validate_dns_cluster() {
     --set 'server.env[0].name=IGGY_HTTP_ADDRESS,server.env[0].value=0.0.0.0:4343' > "$render"
   test "$(grep -c 'name: IGGY_HTTP_ADDRESS$' "$render")" -eq 1
   grep -A1 'name: IGGY_HTTP_ADDRESS$' "$render" | grep -F '0.0.0.0:4343' > /dev/null
+}
+
+validate_stateful_set() {
+  local example="$CHART_DIR/examples/cluster-statefulset.yaml"
+  local options=(-f "$example" --set server.image.tag=local --kube-version 1.32.0)
+  local notes="$HELM_RENDER_DIR/statefulset-notes.txt"
+  local install=(install iggy-test "$CHART_DIR" -n example --dry-run=client -f "$example" --set server.image.tag=local)
+  local value name label key
+  helm template iggy "$CHART_DIR" --set server.statefulSet=null --is-upgrade | cmp - "$HELM_RENDER_DIR/default.yaml"
+  helm lint --strict "$CHART_DIR" "${options[@]}"
+  helm "${install[@]}" > "$notes"
+  grep -Fq 'before quorum or storage recovery' "$notes"
+  grep -Fq 'Verify every voter and its disk' "$notes"
+  grep -Fq 'kubectl -n example get statefulset iggy-test' "$notes"
+  grep -Fq 'Never use kubectl scale' "$notes"
+  helm "${install[@]}" --set server.statefulSet.stopped=true > "$notes"
+  grep -Fq 'Wait for every voter to exit' "$notes"
+  grep -Fq 'run storage preflight' "$notes"
+  test "$(grep -Ec 'before sending traffic|port-forward' "$notes")" -eq 0
+  assert_helm_rejected "requires Kubernetes 1.32+" template iggy "$CHART_DIR" -f "$example" --set server.image.tag=local --kube-version 1.31.0
+  assert_helm_rejected "predates replica DNS support" template iggy "$CHART_DIR" -f "$example" --kube-version 1.32.0
+  local render_args=(template iggy "$CHART_DIR" "${options[@]}")
+  assert_helm_rejected "Unknown server.statefulSet.voter" "${render_args[@]}" --set server.statefulSet.voter=1
+  assert_helm_rejected "Unknown server.statefulSet.enable" template iggy "$CHART_DIR" --set server.statefulSet.enable=true
+  assert_helm_rejected "five distinct ports including QUIC" "${render_args[@]}" --set server.ports.quic=9191,server.ports.tcpReplica=9191
+  for value in enabled=false cluster.enabled=false statefulSet.voters=0 statefulSet.voters=33 \
+    statefulSet.voters=1.5 statefulSet.stopped=1 replicaCount=0 replicaCount=2 \
+    statefulSet.startupProbeFailureThreshold=0 statefulSet.terminationGracePeriodSeconds=-1 \
+    statefulSet.clusterDomain=bad_label statefulSet.clusterDomain= 'cluster.nodes[0].name=node' \
+    cluster.selfReplicaId=1 cluster.join.enabled=true cluster.join.operationId=42 \
+    cluster.auth.enabled=false cluster.auth.existingSecret.name= hostNetwork=true \
+    service.type=LoadBalancer advertisedAddress=example.org strategy.type=Recreate \
+    persistence.enabled=false persistence.existingClaim=shared persistence.subPath=../data \
+    ports.http=8090 ports.tcpReplica=8092 ports.quic=0 ports.tcp=65536 ports.websocket=1.5 \
+    'extraArgs[0]=-f' 'extraVolumes[0].name=iggy-server-data' \
+    'extraVolumes[0].name=second,server.extraVolumes[0].persistentVolumeClaim.claimName=iggy-server-data-iggy-1' \
+    'extraVolumeMounts[0].name=alias,server.extraVolumeMounts[0].mountPath=/app/local_data/streams' \
+    'initContainers[0].volumeMounts[0].name=iggy-server-data,server.initContainers[0].volumeMounts[0].mountPath=/data'; do
+    key="${value%%=*}"
+    key="${key%%\[*}"
+    case "$key" in
+      cluster.join.*) key=cluster.join ;;
+      strategy.type) key=strategy ;;
+    esac
+    assert_helm_rejected "server.$key" "${render_args[@]}" --set "server.$value"
+  done
+  for value in voters=3 enabled=false stopped=false; do
+    assert_helm_rejected "server.statefulSet.${value%%=*}" "${render_args[@]}" --set-string "server.statefulSet.$value"
+  done
+  printf -v label 'a%051d' 0
+  helm "${render_args[@]}" --set "fullnameOverride=$label" >/dev/null
+  assert_helm_rejected "52 characters" "${render_args[@]}" --set "fullnameOverride=${label}a"
+  printf -v label '%060d' 0
+  assert_helm_rejected "at most 253 characters" "${render_args[@]}" --set "server.statefulSet.clusterDomain=$label.$label.$label.$label.local"
+  for name in POD_INDEX IGGY_PATH IGGY_CONFIG_PATH IGGY_ROOT_USERNAME IGGY_HTTP_ADDRESS \
+    IGGY_CLUSTER_NODES_31_REPLICA_ID IGGY_CLUSTER_JOIN_ENABLED IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER; do
+    assert_helm_rejected "$name" "${render_args[@]}" --set "server.env[0].name=$name,server.env[0].value=1"
+  done
 }
 
 validate_kafka_gateway() {
@@ -1067,20 +1138,28 @@ start_gateway_port_forward() {
   fi
 }
 
-# The published gateway images lag the chart, so the smoke runs one built from this checkout.
-load_kafka_gateway_image() {
-  if [ -z "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE" ]; then
-    HELM_SMOKE_KAFKA_GATEWAY_IMAGE="iggy-kafka-gateway:helm-smoke"
-    echo "Building ${HELM_SMOKE_KAFKA_GATEWAY_IMAGE}..."
-    docker build -f gateways/kafka/Dockerfile -t "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE" .
-  fi
-  case "${HELM_SMOKE_KAFKA_GATEWAY_IMAGE##*:}" in
-    "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE"|*/*)
-      echo "Error: HELM_SMOKE_KAFKA_GATEWAY_IMAGE must be name:tag" >&2
+load_smoke_image() {
+  local image="$1"
+  case "${image##*:}" in
+    "$image"|""|*/*)
+      echo "Error: expected name:tag for smoke image '$image'" >&2
       exit 1
       ;;
   esac
-  kind load docker-image "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE" --name "$HELM_SMOKE_KIND_NAME"
+  kind load docker-image "$image" --name "$HELM_SMOKE_KIND_NAME"
+}
+
+load_smoke_images() {
+  if [ -z "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE" ]; then
+    HELM_SMOKE_KAFKA_GATEWAY_IMAGE="iggy-kafka-gateway:helm-smoke"
+    docker build -f gateways/kafka/Dockerfile -t "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE" .
+  fi
+  if [ -z "$HELM_SMOKE_SERVER_IMAGE" ]; then
+    HELM_SMOKE_SERVER_IMAGE="iggy-server:helm-smoke"
+    docker build -f core/server/Dockerfile --build-arg PROFILE=debug -t "$HELM_SMOKE_SERVER_IMAGE" .
+  fi
+  load_smoke_image "$HELM_SMOKE_KAFKA_GATEWAY_IMAGE"
+  load_smoke_image "$HELM_SMOKE_SERVER_IMAGE"
 }
 
 start_kafka_gateway_port_forward() {
@@ -1198,6 +1277,103 @@ EOF
   done
 }
 
+assert_helm_rejected() {
+  local reason="$1" output
+  shift
+  if output="$(helm "$@" 2>&1 >/dev/null)" || [[ "$output" != *"$reason"* ]]; then
+    echo "Expected Helm to reject $* with '$reason'. Got: $output" >&2
+    exit 1
+  fi
+}
+
+assert_layout_rejected() {
+  assert_helm_rejected "$@" -n "$HELM_SMOKE_NAMESPACE" --dry-run=server
+}
+
+smoke_stateful_set_guards() {
+  local release="${HELM_SMOKE_RELEASE}-fixed"
+  local stopped=(-f "$CHART_DIR/examples/cluster-statefulset.yaml" --set 'server.statefulSet.stopped=true,server.image.tag=local')
+  local upgrade=(upgrade "$release" "$CHART_DIR" --reuse-values)
+  local claim="iggy-server-data-$release" change volumes
+  local kube=(kubectl -n "$HELM_SMOKE_NAMESPACE")
+
+  assert_layout_rejected "server.statefulSet.enabled=false" upgrade "$HELM_SMOKE_RELEASE" "$CHART_DIR" --reset-values "${stopped[@]}"
+  assert_layout_rejected "server.statefulSet.enabled=false" upgrade "$HELM_SMOKE_RELEASE" "$CHART_DIR" --reset-values "${stopped[@]}" --set fullnameOverride=renamed
+  # Keep the test Pods unscheduled and their claims unprovisioned.
+  helm install "$release" "$CHART_DIR" -n "$HELM_SMOKE_NAMESPACE" "${stopped[@]}" \
+    --set "fullnameOverride=$release,server.persistence.storageClass=$release-unprovisioned" \
+    --set server.nodeSelector.iggy-guard-test=unscheduled,server.image.pullPolicy=Never \
+    --set server.persistence.size=8192Mi,server.persistence.subPath=data
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set additionalLabels.team=ops
+  assert_layout_rejected "server.statefulSet.enabled=true" "${upgrade[@]}" --set server.statefulSet.enabled=false
+  assert_layout_rejected "server.statefulSet.enabled=true" "${upgrade[@]}" --set server.statefulSet.enabled=false,fullnameOverride=renamed
+  assert_layout_rejected "fullnameOverride" "${upgrade[@]}" --set fullnameOverride=renamed
+  assert_layout_rejected "nameOverride" "${upgrade[@]}" --set nameOverride=renamed
+  assert_layout_rejected "server.persistence.annotations" "${upgrade[@]}" --set server.persistence.annotations.owner=other
+  for change in statefulSet.voters=4 statefulSet.clusterDomain=other.local cluster.name=other ports.tcpReplica=9191 \
+    persistence.size=9Gi persistence.storageClass=other persistence.accessMode=ReadWriteMany persistence.subPath=other; do
+    assert_layout_rejected "server.${change%%=*}" "${upgrade[@]}" --set "server.$change"
+  done
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=false
+  "${kube[@]}" wait --for=create "pvc/$claim-0" "pvc/$claim-1" "pvc/$claim-2" --timeout=60s
+  "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Delete"}}}'
+  assert_layout_rejected "persistentVolumeClaimRetentionPolicy" "${upgrade[@]}" --set server.statefulSet.stopped=true
+  "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Retain"}}}'
+  "${kube[@]}" scale "statefulset/$release" --replicas=0
+  assert_layout_rejected 'has 0 replicas. The last Helm count was 3' "${upgrade[@]}"
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=true
+  volumes=$("${kube[@]}" get pvc "$claim-0" "$claim-1" "$claim-2" -o jsonpath='{.items[*].spec.volumeName}')
+  test -z "$volumes"
+  "${kube[@]}" delete pvc "$claim-0" "$claim-1"
+  assert_layout_rejected "PVC $claim-0 is missing" "${upgrade[@]}" --set server.statefulSet.stopped=false
+  helm uninstall "$release" -n "$HELM_SMOKE_NAMESPACE" --wait
+
+  # A retained ordinal outside a smaller proposed roster still belongs to the old cluster.
+  assert_layout_rejected "Retained PVC $claim-2" install "$release" "$CHART_DIR" "${stopped[@]}" \
+    --set "fullnameOverride=$release,server.statefulSet.voters=1"
+  "${kube[@]}" delete pvc "$claim-2"
+}
+
+smoke_stateful_set() {
+  local release="${HELM_SMOKE_RELEASE}-voters" image="$HELM_SMOKE_SERVER_IMAGE"
+  local kube=(kubectl -n "$HELM_SMOKE_NAMESPACE")
+  local pods=("pod/$release-0" "pod/$release-1" "pod/$release-2")
+  local password id members observed primary _
+  password=$(openssl rand -hex 16)
+  printf 'username=iggy\npassword=%s\nclusterSharedSecret=%s\n' "$password" "$(openssl rand -base64 32)" |
+    "${kube[@]}" create secret generic "$release" --from-env-file=/dev/stdin
+  helm install "$release" "$CHART_DIR" -n "$HELM_SMOKE_NAMESPACE" \
+    -f "$CHART_DIR/examples/cluster-statefulset.yaml" --set "fullnameOverride=$release" \
+    --set "server.users.root.existingSecret.name=$release,server.cluster.auth.existingSecret.name=$release" \
+    --set "server.image.repository=${image%:*},server.image.pullPolicy=Never" --set-string "server.image.tag=${image##*:}" \
+    --set-string "server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=$HELM_SMOKE_SERVER_CPU_ALLOCATION" \
+    --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false,server.env[2].name=IGGY_MEMORY_POOL_SIZE,server.env[2].value=512 MiB'
+  "${kube[@]}" wait --for=create "${pods[@]}" --timeout="$HELM_SMOKE_TIMEOUT"
+  "${kube[@]}" wait --for=condition=Ready "${pods[@]}" --timeout="$HELM_SMOKE_TIMEOUT"
+
+  # A backup can report unknown reachability. Check all three voters on the primary.
+  for _ in {1..30}; do
+    observed=0
+    primary=""
+    for id in 0 1 2; do
+      if members=$(printf '%s\n' "$password" | "${kube[@]}" exec --request-timeout=15s -i "${pods[id]}" -- iggy -u iggy cluster members --list-mode list) &&
+        [[ "$members" == *"observed by node $id ("* ]]; then
+        observed=$((observed + 1))
+        if [[ "$members" == *"observed by node $id (primary)"* ]]; then
+          primary=$members
+        fi
+      fi
+    done
+    if [ "$observed" = 3 ] && [ "$(grep -Fc '|voter|voter|reachable|true' <<< "$primary")" = 3 ]; then
+      printf '%s\n' "$primary"
+      return
+    fi
+    sleep 2
+  done
+  printf 'Expected three distinct, reachable voters. Last primary response:\n%s\n' "$primary" >&2
+  return 1
+}
+
 smoke() {
   local cleanup_after_success="$1"
   require_command helm
@@ -1205,10 +1381,12 @@ smoke() {
   require_command curl
   require_command docker
   require_command kind
+  require_command openssl
 
   local ui_image_tag
   local server_ping_status
   local ui_healthz_status
+  local release
   local leftover_resources
   local helm_status
   local gateway_svc
@@ -1218,6 +1396,14 @@ smoke() {
 
   mkdir -p "$HELM_SMOKE_REPORT_DIR"
 
+  for release in "${HELM_SMOKE_RELEASE}-fixed" "${HELM_SMOKE_RELEASE}-voters"; do
+    if helm status "$release" -n "$HELM_SMOKE_NAMESPACE" >/dev/null 2>&1 ||
+      kubectl -n "$HELM_SMOKE_NAMESPACE" get secret "$release" >/dev/null 2>&1 ||
+      [ -n "$(kubectl -n "$HELM_SMOKE_NAMESPACE" get sts,pvc -l "app.kubernetes.io/instance=$release" -o name 2>/dev/null)" ]; then
+      echo "Found leftover resources for $release. Run 'scripts/ci/test-helm.sh cleanup-smoke' before retrying." >&2
+      exit 1
+    fi
+  done
   if ! helm status "$HELM_SMOKE_RELEASE" -n "$HELM_SMOKE_NAMESPACE" >/dev/null 2>&1; then
     leftover_resources="$(
       kubectl -n "$HELM_SMOKE_NAMESPACE" get deployment,service,secret,serviceaccount \
@@ -1234,7 +1420,7 @@ EOF
     fi
   fi
 
-  load_kafka_gateway_image
+  load_smoke_images
 
   ui_image_tag="$(extract_values_tag ui)"
 
@@ -1360,6 +1546,8 @@ EOF
 
   test "$ui_healthz_status" = "200"
 
+  smoke_stateful_set_guards
+  smoke_stateful_set
   smoke_kafka_gateway
 
   if [ "$cleanup_after_success" = true ]; then
@@ -1388,6 +1576,9 @@ collect_smoke_diagnostics() {
   kubectl get namespaces > "$HELM_SMOKE_REPORT_DIR/namespaces.txt" 2>&1 || true
   kubectl -n "$HELM_SMOKE_GATEWAY_NAMESPACE" get all > "$HELM_SMOKE_REPORT_DIR/envoy-gateway.txt" 2>&1 || true
   kubectl -n "$HELM_SMOKE_NAMESPACE" get all > "$HELM_SMOKE_REPORT_DIR/get-all.txt" 2>&1 || true
+  kubectl -n "$HELM_SMOKE_NAMESPACE" get sts,pdb,pvc > "$HELM_SMOKE_REPORT_DIR/voter-storage.txt" 2>&1 || true
+  kubectl -n "$HELM_SMOKE_NAMESPACE" logs -l "app.kubernetes.io/instance=${HELM_SMOKE_RELEASE}-voters" \
+    --prefix --tail=200 > "$HELM_SMOKE_REPORT_DIR/voters.log" 2>&1 || true
   kubectl -n "$HELM_SMOKE_NAMESPACE" get httproutes > "$HELM_SMOKE_REPORT_DIR/httproutes.txt" 2>&1 || true
   kubectl -n "$HELM_SMOKE_NAMESPACE" describe "deployment/$HELM_SMOKE_RELEASE" > "$HELM_SMOKE_REPORT_DIR/describe-deployment.txt" 2>&1 || true
   kubectl -n "$HELM_SMOKE_NAMESPACE" describe "deployment/${HELM_SMOKE_RELEASE}-ui" > "$HELM_SMOKE_REPORT_DIR/describe-ui-deployment.txt" 2>&1 || true
