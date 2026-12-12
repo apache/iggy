@@ -16,6 +16,7 @@
     "helm",
     "testing",
     "linux-tuning",
+    "cpu-placement",
     "benchmarking"
   ]
 }
