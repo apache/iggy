@@ -238,6 +238,12 @@ The reader joins, refreshes assignments and leaves on `Close`. Its default wait 
 
 `client.ParseConnectionString` returns TCP options from a connection string. Pass them to `client.WithTcp` when constructing the client. It accepts credentials, TLS and reconnect options. Use `GetMetadataChanges` to read resource or activity changes without listing the entire catalog. Raw requests can target a replica with `SendBinaryRequestToReplica`. See [Metadata changes](/docs/sdk/metadata-changes) for restart and retention behavior.
 
+## Server snapshots
+
+With the SDK built from source, call `cli.Snapshot(ctx, compression, snapshotTypes)` to download server diagnostics as ZIP bytes. Sign in with the global `manage_servers` permission. The call times out after 30 seconds or at the context deadline, whichever comes first.
+
+Use `iggcon.SnapshotCompressionStored` for uncompressed entries. A nil or empty slice requests an empty archive. Pass `[]iggcon.SystemSnapshotType{iggcon.SystemSnapshotTypeAll}` for the full diagnostic set, which excludes the development-only `Test` section.
+
 ## Examples
 
 A runnable getting-started example with producer, consumer, and TLS flags lives in [examples/go](https://github.com/apache/iggy/tree/server-0.10.0/examples/go). See the [examples page](/docs/sdk/go/examples) for how to run it.
