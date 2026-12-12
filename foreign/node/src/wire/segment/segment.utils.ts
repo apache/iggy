@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { MAX_U32 } from '../../constant.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
 import { uint32ToBuf } from '../number.utils.js';
 
@@ -22,8 +23,8 @@ export const serializeSegmentsParams = (
   streamId: Id, topicId: Id, partitionId: number, segmentsCount: number,
 ) => {
 
-  if (!Number.isInteger(segmentsCount) || segmentsCount < 1)
-    throw new Error('segmentsCount must be an integer greater than 0');
+  if (!Number.isInteger(segmentsCount) || segmentsCount < 0 || segmentsCount > MAX_U32)
+    throw new RangeError(`segmentsCount must be an integer between 0 and ${MAX_U32}`);
 
   const streamIdentifier = serializeIdentifier(streamId);
   const topicIdentifier = serializeIdentifier(topicId);
