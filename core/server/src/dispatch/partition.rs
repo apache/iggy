@@ -991,6 +991,10 @@ pub(in crate::dispatch) async fn handle_poll_messages<B, MJ, S, SB>(
             );
             empty_poll_fallback(RESYNC_REQUIRED_PARTITION_SENTINEL)
         }
+        Err(error @ IggyError::TransientNotAccepted) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+            return;
+        }
         // Everything else the resolve rejects is a permanent client error: an
         // unresolved stream, topic, or partition, a polling strategy or
         // consumer kind outside the wire enum, or a group poll that omitted
