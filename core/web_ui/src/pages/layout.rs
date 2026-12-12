@@ -82,9 +82,12 @@ pub fn DashboardLayout() -> Element {
         }
     });
 
+    // Reloads on every refresh tick, so a permission change, such as a
+    // `manage_servers` grant, shows without reloading the page.
     let user = use_resource(move || async move {
+        let _tick = refresh();
         let user_id = session.read().as_ref()?.user_id;
-        let client = ApiClient::new(session.read().as_ref());
+        let client = ApiClient::tracked(session.read().as_ref());
         client.user(user_id).await.ok()
     });
     let current_user = use_context_provider(|| CurrentUser(user));

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use dioxus::core::Task;
@@ -27,9 +27,11 @@ use crate::api::ApiError;
 use crate::auth::Session;
 use crate::changes::{
     self, ChangesFilter, DEFAULT_LIMIT, FilterError, MAX_SHOWN, MetadataChangeGroup,
-    MetadataChangeRecord, MetadataChangeStatus, ScanError, Start,
+    MetadataChangeRecord, MetadataChangeStatus, Position, ScanError, Start,
 };
-use crate::components::{Api, CurrentUser, Loading, Modal, PageHeader, end_session, use_api};
+use crate::components::{
+    Api, CurrentUser, Loading, Modal, PageHeader, RefreshTick, end_session, use_api,
+};
 use crate::format;
 
 const FOLLOW_INTERVAL_MS: u32 = 2_000;
@@ -82,41 +84,26 @@ impl Order {
     }
 }
 
-/// What the page has loaded and is doing.
+/// The loaded records in the order the table shows them. Kept apart from
+/// [`LogView`], so a status change does not re-render the table.
 #[derive(Debug, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the flags are independent, and any mix of them can hold at once"
-)]
-struct LogView {
-    /// Shared, so rendering a row clones a pointer and an unchanged row
-    /// compares equal by pointer.
-    records: Vec<Rc<MetadataChangeRecord>>,
-    cursor: Option<String>,
-    has_more: bool,
-    loaded: bool,
-    /// How many records "newest first" shows. That scan loads everything
-    /// at once, so Show more reveals records instead of reading a page.
+struct Rows {
+    /// Newest first for "newest first", oldest first otherwise. Shared, so
+    /// rendering a row clones a pointer and an unchanged row compares equal
+    /// by pointer.
+    records: VecDeque<Rc<MetadataChangeRecord>>,
+    /// How many records "newest first" shows. That scan loads everything at
+    /// once, so Show more reveals records instead of reading a page.
     visible: Option<usize>,
-    /// Records were dropped to keep at most `MAX_SHOWN`.
-    trimmed: bool,
-    scanned_pages: usize,
-    notice: Option<String>,
-    problem: Option<String>,
-    forbidden: bool,
-    loading: bool,
-    following: bool,
-    /// The filter the loaded records came from, used to continue reading.
-    filter: Option<ChangesFilter>,
 }
 
-impl LogView {
-    /// "Newest first" shows its first `visible` records, newest at the top.
-    fn shown(&self) -> Vec<Rc<MetadataChangeRecord>> {
-        self.visible.map_or_else(
-            || self.records.clone(),
-            |visible| self.records.iter().rev().take(visible).cloned().collect(),
-        )
+impl Rows {
+    const fn newest_first(&self) -> bool {
+        self.visible.is_some()
+    }
+
+    fn shown(&self) -> impl Iterator<Item = &Rc<MetadataChangeRecord>> {
+        self.records.iter().take(self.visible.unwrap_or(usize::MAX))
     }
 
     fn shown_len(&self) -> usize {
@@ -125,10 +112,95 @@ impl LogView {
         })
     }
 
-    const fn trim_notice(&self) -> Option<&'static str> {
+    /// Adds records read after the loaded ones and drops the oldest past
+    /// `MAX_SHOWN`. Returns whether it dropped any.
+    fn add_newer(&mut self, records: Vec<MetadataChangeRecord>) -> bool {
+        let newest_first = self.newest_first();
+        for record in records.into_iter().map(Rc::new) {
+            if newest_first {
+                self.records.push_front(record);
+            } else {
+                self.records.push_back(record);
+            }
+        }
+        let excess = self.records.len().saturating_sub(MAX_SHOWN);
+        if newest_first {
+            self.records.truncate(MAX_SHOWN);
+        } else {
+            drop(self.records.drain(..excess));
+        }
+        excess > 0
+    }
+}
+
+/// What the page has loaded and is doing.
+#[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the flags are independent, and any mix of them can hold at once"
+)]
+struct LogView {
+    /// Counts loads, so a read that a newer load replaced drops its answer.
+    generation: u64,
+    /// The filter the loaded records came from, used to continue reading.
+    filter: Option<ChangesFilter>,
+    cursor: Option<String>,
+    has_more: bool,
+    loaded: bool,
+    /// Records were dropped to keep at most `MAX_SHOWN`.
+    trimmed: bool,
+    /// Set when the node that answered "newest first" had not applied the
+    /// end it captured. Changes up to this position are missing until a
+    /// later read reaches it.
+    missing_through: Option<Position>,
+    scanned_pages: usize,
+    /// The status of the latest answer, cleared when a read fails.
+    status: Option<MetadataChangeStatus>,
+    canceled: bool,
+    /// The latest read failed. Form errors are kept apart, so a later read
+    /// that succeeds does not hide that the form still holds a bad filter.
+    problem: Option<String>,
+    forbidden: bool,
+    loading: bool,
+    following: bool,
+}
+
+/// A read that continues after the loaded records.
+struct NextRead {
+    generation: u64,
+    filter: ChangesFilter,
+    after: Option<String>,
+}
+
+impl LogView {
+    /// Marks the view as loading and returns the read after its cursor, or
+    /// `None` while another read runs or there is no cursor.
+    fn start_next_read(&mut self) -> Option<NextRead> {
+        if self.loading {
+            return None;
+        }
+        let read = NextRead {
+            generation: self.generation,
+            filter: self.filter.clone()?,
+            after: Some(self.cursor.clone()?),
+        };
+        self.loading = true;
+        Some(read)
+    }
+
+    /// A status notice. "Retrying" shows only while Follow runs.
+    fn notice(&self) -> Option<&'static str> {
+        if self.canceled {
+            Some("Loading canceled.")
+        } else {
+            self.status?.message(self.following)
+        }
+    }
+
+    const fn trim_notice(&self, newest_first: bool) -> Option<&'static str> {
         if !self.trimmed {
             None
-        } else if self.visible.is_some() {
+        } else if newest_first {
             Some(
                 "Older matching changes were left out. Narrow the time range or choose Oldest first to browse further back.",
             )
@@ -143,83 +215,142 @@ impl LogView {
 #[component]
 fn ChangeLog() -> Element {
     let api = use_api();
+    let RefreshTick(tick) = use_context();
+    // The form. Its values, the order too, apply only when they pass
+    // validation, and the view keeps the filter it applied.
     let mut order = use_signal(|| Order::OldestFirst);
     let mut since = use_signal(String::new);
     let mut until = use_signal(String::new);
     let mut limit = use_signal(|| DEFAULT_LIMIT.to_string());
     let mut groups = use_signal(BTreeSet::<MetadataChangeGroup>::new);
+    let mut form_error = use_signal(|| None::<FilterError>);
     let mut view = use_signal(LogView::default);
+    let mut rows = use_signal(Rows::default);
     let mut scan_task = use_signal(|| None::<Task>);
     let mut selected = use_signal(|| None::<Rc<MetadataChangeRecord>>);
     let close = use_callback(move |()| selected.set(None));
 
-    let mut load = move || {
-        let filter = match read_filter(&since.peek(), &until.peek(), &limit.peek(), &groups.peek())
-        {
-            Ok(filter) => filter,
-            Err(invalid) => {
-                view.write().problem = Some(invalid.to_string());
-                return;
-            }
-        };
+    let mut start = move |filter: ChangesFilter, newest_first: bool| {
         if let Some(task) = scan_task.take() {
             task.cancel();
         }
-        let newest_first = *order.peek() == Order::NewestFirst;
-        *view.write() = LogView {
+        rows.set(Rows {
+            records: VecDeque::new(),
             visible: newest_first.then_some(filter.limit as usize),
+        });
+        let generation = view.peek().generation + 1;
+        view.set(LogView {
+            generation,
             filter: Some(filter.clone()),
             loading: true,
             ..LogView::default()
-        };
+        });
         if newest_first {
-            scan_task.set(Some(spawn(scan_newest(api, view, scan_task, filter))));
+            scan_task.set(Some(spawn(scan_newest(api, view, rows, scan_task, filter))));
         } else {
-            let _: Task = spawn(read_page(api, view, filter, None));
+            let read = NextRead {
+                generation,
+                filter,
+                after: None,
+            };
+            let _: Task = spawn(read_page(api, view, rows, read));
         }
     };
 
+    let mut load =
+        move || match read_filter(&since.peek(), &until.peek(), &limit.peek(), &groups.peek()) {
+            Ok(filter) => {
+                form_error.set(None);
+                start(filter, *order.peek() == Order::NewestFirst);
+            }
+            Err(invalid) => form_error.set(Some(invalid)),
+        };
+
     use_hook(load);
 
+    // The refresh tick and the sidebar's Refresh button read what is new
+    // after the loaded records, keeping the filter, the pages read and
+    // Follow. A load that failed or found the node behind starts again.
+    let first_tick = use_hook(|| *tick.peek());
+    let _: Effect = use_effect(move || {
+        if tick() == first_tick {
+            return;
+        }
+        let newest_first = rows.peek().newest_first();
+        let current = view.peek();
+        if current.loading || current.following || current.forbidden {
+            return;
+        }
+        let retry = !current.loaded
+            || (current.cursor.is_none() && current.status == Some(MetadataChangeStatus::Behind));
+        if retry {
+            if let Some(filter) = current.filter.clone() {
+                drop(current);
+                start(filter, newest_first);
+            }
+        } else if current.cursor.is_some() && (newest_first || !current.has_more) {
+            drop(current);
+            let next = view.write().start_next_read();
+            if let Some(read) = next {
+                let _: Task = spawn(read_page(api, view, rows, read));
+            }
+        }
+    });
+
     // Following polls from a loop that checks a flag, so stopping never has
-    // to cancel the task that is doing the stopping.
+    // to cancel the task that is doing the stopping. While the server has
+    // more after a cursor that moved, it reads on at once to keep up.
     let _: UseFuture = use_future(move || async move {
         loop {
             TimeoutFuture::new(FOLLOW_INTERVAL_MS).await;
-            let next = {
+            loop {
+                let ready = {
+                    let current = view.peek();
+                    current.following && !current.loading
+                };
+                let Some(read) = ready.then(|| view.write().start_next_read()).flatten() else {
+                    break;
+                };
+                let before = read.after.clone();
+                read_page(api, view, rows, read).await;
                 let current = view.peek();
-                (current.following && !current.loading)
-                    .then(|| current.filter.clone().zip(current.cursor.clone()))
-                    .flatten()
-            };
-            if let Some((filter, cursor)) = next {
-                read_page(api, view, filter, Some(cursor)).await;
+                let advanced = current.status == Some(MetadataChangeStatus::Ok)
+                    && current.has_more
+                    && current.cursor != before;
+                if !(current.following && advanced) {
+                    break;
+                }
             }
         }
     });
 
     let show_more = move |_| {
-        let current = view.peek();
-        if let Some(visible) = current.visible {
-            let step = current
+        if rows.peek().newest_first() {
+            let step = view
+                .peek()
                 .filter
                 .as_ref()
                 .map_or(DEFAULT_LIMIT, |filter| filter.limit);
-            let total = current.records.len();
-            drop(current);
-            view.write().visible = Some((visible + step as usize).min(total));
-        } else if let Some((filter, cursor)) = current.filter.clone().zip(current.cursor.clone()) {
-            drop(current);
-            let _: Task = spawn(read_page(api, view, filter, Some(cursor)));
+            let mut shown = rows.write();
+            let total = shown.records.len();
+            if let Some(visible) = &mut shown.visible {
+                *visible = (*visible + step as usize).min(total);
+            }
+        } else {
+            let next = view.write().start_next_read();
+            if let Some(read) = next {
+                let _: Task = spawn(read_page(api, view, rows, read));
+            }
         }
     };
 
     let cancel = move |_| {
+        // Dropping the scan also aborts its request.
         if let Some(task) = scan_task.take() {
             task.cancel();
             let mut current = view.write();
             current.loading = false;
-            current.notice = Some("Loading canceled.".to_owned());
+            current.canceled = true;
         }
     };
 
@@ -229,9 +360,11 @@ fn ChangeLog() -> Element {
             p { class: "muted", "{NOT_ALLOWED}" }
         };
     }
+    let loaded_rows = rows.read();
+    let newest_first = loaded_rows.newest_first();
     let can_show_more = !current.loading
-        && match current.visible {
-            Some(visible) => visible < current.records.len(),
+        && match loaded_rows.visible {
+            Some(visible) => visible < loaded_rows.records.len(),
             None => current.cursor.is_some() && current.has_more,
         };
     let following = current.following;
@@ -239,8 +372,8 @@ fn ChangeLog() -> Element {
 
     rsx! {
         div { inert: if selected.read().is_some() { "true" },
-            section { class: "change-filters",
-                div { class: "filter-row",
+            section { class: "form change-filters",
+                div { class: "form-row",
                     label {
                         "Order"
                         select {
@@ -268,6 +401,7 @@ fn ChangeLog() -> Element {
                         "Since (UTC)"
                         input {
                             r#type: "datetime-local",
+                            min: "1970-01-01T00:00",
                             value: since,
                             oninput: move |event| since.set(event.value()),
                         }
@@ -276,6 +410,7 @@ fn ChangeLog() -> Element {
                         "Until (UTC)"
                         input {
                             r#type: "datetime-local",
+                            min: "1970-01-01T00:00",
                             value: until,
                             oninput: move |event| until.set(event.value()),
                         }
@@ -332,26 +467,34 @@ fn ChangeLog() -> Element {
                     }
                     if current.loaded {
                         span { class: "muted",
-                            "Showing {current.shown_len()} of {current.records.len()} loaded changes"
+                            "Showing {loaded_rows.shown_len()} of {loaded_rows.records.len()} loaded changes"
                         }
                     }
                 }
-                if order() == Order::NewestFirst {
+                if newest_first {
                     p { class: "muted",
                         "Showing up to {MAX_SHOWN} recent changes. Choose Oldest first to browse from the beginning."
                     }
                 }
+                if let Some(invalid) = form_error() {
+                    p { class: "form-error", "{invalid}" }
+                }
                 if let Some(problem) = &current.problem {
                     p { class: "form-error", "{problem}" }
                 }
-                if let Some(notice) = &current.notice {
+                if let Some(notice) = current.notice() {
                     p { class: "muted", role: "status", "{notice}" }
                 }
-                if let Some(trim_notice) = current.trim_notice() {
+                if current.missing_through.is_some() {
+                    p { class: "muted",
+                        "The server node that answered has not applied the newest changes yet, so some are missing. Follow or Refresh reads them."
+                    }
+                }
+                if let Some(trim_notice) = current.trim_notice(newest_first) {
                     p { class: "muted", "{trim_notice}" }
                 }
             }
-            ChangeTable { view, selected }
+            ChangeTable { rows, view, selected }
         }
         if let Some(record) = selected() {
             RecordDetails { record, on_close: close }
@@ -359,19 +502,18 @@ fn ChangeLog() -> Element {
     }
 }
 
-/// The log's rows. Its own component that reads the view through memos, so
-/// a keystroke in the filters or a status change during a Follow poll does
-/// not diff up to `MAX_SHOWN` rows.
+/// The log's rows. Its own component that reads only the rows, so a
+/// keystroke in the filters or a status change during a Follow poll does not
+/// diff up to `MAX_SHOWN` rows.
 #[component]
 fn ChangeTable(
+    rows: Signal<Rows>,
     view: Signal<LogView>,
     mut selected: Signal<Option<Rc<MetadataChangeRecord>>>,
 ) -> Element {
-    let shown = use_memo(move || view.read().shown());
-    let loading = use_memo(move || view.read().loading);
     // Built once, so each row's props compare equal and the row is skipped.
     let select = use_callback(move |record| selected.set(Some(record)));
-    let shown = shown.read();
+    let rows = rows.read();
 
     rsx! {
         table {
@@ -385,14 +527,10 @@ fn ChangeTable(
                 }
             }
             tbody {
-                if shown.is_empty() {
-                    tr {
-                        td { colspan: "5", class: "muted",
-                            if loading() { "Loading changes…" } else { "No changes match these filters." }
-                        }
-                    }
+                if rows.records.is_empty() {
+                    EmptyRow { view }
                 }
-                for record in shown.iter() {
+                for record in rows.shown() {
                     ChangeRow {
                         key: "{record.op}:{record.ordinal}",
                         record: Rc::clone(record),
@@ -400,6 +538,26 @@ fn ChangeTable(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Says why the table is empty. A page can hold no matches and still have
+/// more of the log after it, because the server examines a bounded number of
+/// entries per request.
+#[component]
+fn EmptyRow(view: Signal<LogView>) -> Element {
+    let current = view.read();
+    let message = if current.loading {
+        "Loading changes…"
+    } else if current.has_more {
+        "No matching changes in the part of the log read so far. Show more reads further."
+    } else {
+        "No changes match these filters."
+    };
+    rsx! {
+        tr {
+            td { colspan: "5", class: "muted", "{message}" }
         }
     }
 }
@@ -537,6 +695,14 @@ fn RecordDetails(record: Rc<MetadataChangeRecord>, on_close: EventHandler<()>) -
                         span { class: "muted", role: "status", "{feedback}" }
                     }
                 }
+                div { class: "form-actions",
+                    button {
+                        r#type: "button",
+                        class: "secondary",
+                        onclick: move |_| on_close.call(()),
+                        "Close"
+                    }
+                }
             }
         }
     }
@@ -551,43 +717,46 @@ fn read_filter(
 ) -> Result<ChangesFilter, FilterError> {
     let filter = ChangesFilter {
         groups: groups.clone(),
-        since: changes::micros_from_utc_input(since),
-        until: changes::micros_from_utc_input(until),
+        since: changes::micros_from_utc_input(since)?,
+        until: changes::micros_from_utc_input(until)?,
         limit: limit.trim().parse().unwrap_or(0),
     };
     filter.validate()?;
     Ok(filter)
 }
 
-/// Reads one page forward from `after`, or from the earliest change.
-async fn read_page(
-    api: Api,
-    mut view: Signal<LogView>,
-    filter: ChangesFilter,
-    after: Option<String>,
-) {
-    view.write().loading = true;
-    let query = filter.query(Start::Earliest, after.as_deref());
-    let client = api.client();
-    let result = client.metadata_changes(&query).await;
+/// Reads one page forward from `read.after`, or from the earliest change.
+/// The caller marked the view as loading.
+async fn read_page(api: Api, mut view: Signal<LogView>, mut rows: Signal<Rows>, read: NextRead) {
+    let query = read.filter.query(Start::Earliest, read.after.as_deref());
+    let result = api.client().metadata_changes(&query).await;
     let mut current = view.write();
+    if current.generation != read.generation {
+        return;
+    }
     current.loading = false;
+    current.canceled = false;
     let page = match result {
         Ok(page) => page,
         Err(error) => return fail(&mut current, api.session(), error),
     };
     current.loaded = true;
     current.problem = None;
-    current.notice = page.status.message(current.following).map(str::to_owned);
+    current.status = Some(page.status);
     match page.status {
         MetadataChangeStatus::Ok => {
-            current
-                .records
-                .extend(page.records.into_iter().map(Rc::new));
-            let excess = current.records.len().saturating_sub(MAX_SHOWN);
-            if excess > 0 {
+            if rows.write().add_newer(page.records) {
                 current.trimmed = true;
-                drop(current.records.drain(..excess));
+            }
+            let reached = page
+                .next
+                .as_deref()
+                .and_then(|next| next.parse::<Position>().ok());
+            if current
+                .missing_through
+                .is_some_and(|through| reached.is_some_and(|position| position >= through))
+            {
+                current.missing_through = None;
             }
             current.cursor = page.next;
             current.has_more = page.has_more;
@@ -606,18 +775,16 @@ async fn read_page(
 async fn scan_newest(
     api: Api,
     mut view: Signal<LogView>,
+    mut rows: Signal<Rows>,
     mut scan_task: Signal<Option<Task>>,
     filter: ChangesFilter,
 ) {
-    let client = api.client();
+    let client = &api.client();
     let mut progress = view;
     let result = changes::scan_recent(
         &filter,
         MAX_SHOWN,
-        |query| {
-            let client = client.clone();
-            async move { client.metadata_changes(&query).await }
-        },
+        |query| async move { client.metadata_changes(&query).await },
         |pages| progress.write().scanned_pages = pages,
     )
     .await;
@@ -627,11 +794,12 @@ async fn scan_newest(
     current.loaded = true;
     match result {
         Ok(recent) => {
-            current.notice = recent.status.message(false).map(str::to_owned);
+            current.status = Some(recent.status);
             if recent.status == MetadataChangeStatus::Ok {
-                current.records = recent.records.into_iter().map(Rc::new).collect();
+                rows.write().records = recent.records.into_iter().rev().map(Rc::new).collect();
                 current.cursor = recent.next;
                 current.trimmed = recent.trimmed;
+                current.missing_through = recent.missing_through;
             }
         }
         Err(ScanError::Read(error)) => fail(&mut current, api.session(), error),
@@ -643,6 +811,7 @@ async fn scan_newest(
 /// session and the layout returns to sign-in.
 fn fail(current: &mut LogView, session: Signal<Option<Session>>, error: ApiError) {
     current.following = false;
+    current.status = None;
     match error {
         ApiError::Forbidden => current.forbidden = true,
         ApiError::Unauthorized => end_session(session),

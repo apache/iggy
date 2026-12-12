@@ -18,7 +18,7 @@
 //! The server's metadata change log, `GET /metadata/changes`: query
 //! building, positions, and the "newest first" scan.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::str::FromStr;
 
@@ -189,6 +189,8 @@ pub struct MetadataChanges {
     pub status: MetadataChangeStatus,
     /// The history the positions belong to, absent before the first op.
     pub log_id: Option<String>,
+    /// The lowest operation from which the requested groups are complete.
+    pub oldest_op: u64,
     pub head_op: u64,
     /// The cursor to continue after.
     pub next: Option<String>,
@@ -269,16 +271,24 @@ pub enum FilterError {
     LimitOutOfRange,
     #[error("The start of the time range is after its end")]
     InvertedRange,
+    #[error("Enter times from 1970-01-01 00:00 UTC onward, or leave them empty")]
+    InvalidTime,
 }
 
-/// Unix microseconds of a `datetime-local` value read as UTC, `None` when
-/// empty or unreadable.
-pub fn micros_from_utc_input(value: &str) -> Option<u64> {
+/// Unix microseconds of a `datetime-local` value read as UTC. Only an empty
+/// value leaves the range open, so a time the server cannot take, such as
+/// one before 1970, is refused instead of dropped.
+pub fn micros_from_utc_input(value: &str) -> Result<Option<u64>, FilterError> {
     let value = value.trim();
-    ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+    if value.is_empty() {
+        return Ok(None);
+    }
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
         .iter()
         .find_map(|pattern| NaiveDateTime::parse_from_str(value, pattern).ok())
         .and_then(|time| u64::try_from(time.and_utc().timestamp_micros()).ok())
+        .map(Some)
+        .ok_or(FilterError::InvalidTime)
 }
 
 /// A record's place in the log. Positions order by op, then by ordinal.
@@ -323,6 +333,10 @@ pub struct RecentChanges {
     pub next: Option<String>,
     /// Older matching records were dropped to stay within capacity.
     pub trimmed: bool,
+    /// Set when the node that answered had not applied the captured end.
+    /// The changes after `next` up to this position are missing until a
+    /// read from `next` reaches it.
+    pub missing_through: Option<Position>,
 }
 
 impl RecentChanges {
@@ -332,6 +346,7 @@ impl RecentChanges {
             records: Vec::new(),
             next: None,
             trimmed: false,
+            missing_through: None,
         }
     }
 }
@@ -359,15 +374,16 @@ where
     Read: FnMut(Query) -> Page,
     Page: Future<Output = Result<MetadataChanges, E>>,
 {
-    let boundary = read_page(filter.query(Start::Latest, None))
+    let MetadataChanges {
+        status,
+        log_id,
+        next: boundary_next,
+        ..
+    } = read_page(filter.query(Start::Latest, None))
         .await
         .map_err(ScanError::Read)?;
-    let Some(boundary_cursor) = boundary
-        .next
-        .clone()
-        .filter(|_| boundary.status == MetadataChangeStatus::Ok)
-    else {
-        return Ok(RecentChanges::stopped(boundary.status));
+    let Some(boundary_cursor) = boundary_next.filter(|_| status == MetadataChangeStatus::Ok) else {
+        return Ok(RecentChanges::stopped(status));
     };
     let end: Position = boundary_cursor.parse()?;
     let page_filter = ChangesFilter {
@@ -375,11 +391,11 @@ where
         ..filter.clone()
     };
     let mut after: Option<String> = None;
-    let mut records: Vec<MetadataChangeRecord> = Vec::new();
+    let mut records = VecDeque::new();
     let mut trimmed = false;
     let mut pages = 0;
     loop {
-        let mut page = read_page(page_filter.query(Start::Earliest, after.as_deref()))
+        let page = read_page(page_filter.query(Start::Earliest, after.as_deref()))
             .await
             .map_err(ScanError::Read)?;
         pages += 1;
@@ -387,35 +403,41 @@ where
         if page.status != MetadataChangeStatus::Ok {
             return Ok(RecentChanges::stopped(page.status));
         }
-        if page.log_id != boundary.log_id {
+        if page.log_id != log_id {
             return Ok(RecentChanges::stopped(MetadataChangeStatus::Reset));
         }
-        let matching = page
-            .records
-            .drain(..)
-            .filter(|record| record.position() <= end);
-        records.extend(matching);
-        if records.len() > capacity {
-            trimmed = true;
-            drop(records.drain(..records.len() - capacity));
+        // A write can evict the captured end before the first read, which
+        // then starts after it and would find nothing to show.
+        if after.is_none() && end.op > 0 && page.oldest_op > end.op {
+            return Ok(RecentChanges::stopped(MetadataChangeStatus::Expired));
+        }
+        for record in page.records {
+            if record.position() <= end {
+                records.push_back(record);
+                if records.len() > capacity {
+                    drop(records.pop_front());
+                    trimmed = true;
+                }
+            }
         }
         let passed_end = match &page.next {
             Some(next) => next.parse::<Position>()? >= end,
             None => false,
         };
         if !page.has_more || passed_end {
-            // A node that has not applied the captured end stops short of
-            // it, so it keeps its own position.
-            let next = if passed_end || page.head_op >= end.op {
-                Some(boundary_cursor)
-            } else {
-                page.next
-            };
+            // Another node can answer that has not applied the captured
+            // end. It stops short of it, so Follow keeps its position.
+            let short_of_end = !passed_end && page.head_op < end.op;
             return Ok(RecentChanges {
                 status: MetadataChangeStatus::Ok,
-                records,
-                next,
+                records: records.into(),
+                next: if short_of_end {
+                    page.next
+                } else {
+                    Some(boundary_cursor)
+                },
                 trimmed,
+                missing_through: short_of_end.then_some(end),
             });
         }
         match page.next {
@@ -427,9 +449,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
     use futures::executor::block_on;
     use serde_json::json;
 
@@ -463,6 +482,7 @@ mod tests {
         MetadataChanges {
             status: MetadataChangeStatus::Ok,
             log_id: Some(LOG.to_owned()),
+            oldest_op: 1,
             head_op,
             next,
             has_more,
@@ -486,22 +506,19 @@ mod tests {
         capacity: usize,
         pages: Vec<MetadataChanges>,
     ) -> (Result<RecentChanges, ScanError<String>>, Vec<Query>) {
-        let answers = RefCell::new(VecDeque::from(pages));
-        let queries = RefCell::new(Vec::new());
+        let mut answers = pages.into_iter();
+        let mut queries = Vec::new();
         let result = block_on(scan_recent(
             filter,
             capacity,
             |query| {
-                queries.borrow_mut().push(query);
-                let answer = answers
-                    .borrow_mut()
-                    .pop_front()
-                    .ok_or_else(|| "no more pages".to_owned());
+                queries.push(query);
+                let answer = answers.next().ok_or_else(|| "no more pages".to_owned());
                 async move { answer }
             },
             |_| {},
         ));
-        (result, queries.into_inner())
+        (result, queries)
     }
 
     #[test]
@@ -590,14 +607,29 @@ mod tests {
     fn given_datetime_local_when_converting_should_read_it_as_utc_microseconds() {
         assert_eq!(
             micros_from_utc_input("2023-11-14T22:13"),
-            Some(1_699_999_980_000_000)
+            Ok(Some(1_699_999_980_000_000))
         );
         assert_eq!(
             micros_from_utc_input("2023-11-14T22:13:20"),
-            Some(1_700_000_000_000_000)
+            Ok(Some(1_700_000_000_000_000))
         );
-        assert_eq!(micros_from_utc_input(""), None);
-        assert_eq!(micros_from_utc_input("yesterday"), None);
+        assert_eq!(
+            micros_from_utc_input("2023-11-14T22:13:20.5"),
+            Ok(Some(1_700_000_000_500_000))
+        );
+        assert_eq!(micros_from_utc_input(" "), Ok(None));
+    }
+
+    #[test]
+    fn given_time_before_1970_or_unreadable_when_converting_should_refuse_it() {
+        assert_eq!(
+            micros_from_utc_input("1969-12-31T23:59"),
+            Err(FilterError::InvalidTime)
+        );
+        assert_eq!(
+            micros_from_utc_input("yesterday"),
+            Err(FilterError::InvalidTime)
+        );
     }
 
     #[test]
@@ -764,6 +796,41 @@ mod tests {
         let recent = result.unwrap();
         assert_eq!(recent.next, Some(cursor(1, 0)));
         assert_eq!(recent.records.len(), 1);
+        assert_eq!(recent.missing_through, Some(Position { op: 9, ordinal: 0 }));
+    }
+
+    #[test]
+    fn given_node_at_the_captured_head_when_scanning_recent_should_not_report_a_gap() {
+        let pages = vec![
+            page(vec![], Some(cursor(2, 0)), false, 2),
+            page(vec![record(2, 0)], Some(cursor(2, 0)), false, 2),
+        ];
+        let (result, _) = scan(&filter(), 10, pages);
+        assert_eq!(result.unwrap().missing_through, None);
+    }
+
+    #[test]
+    fn given_captured_end_evicted_before_the_first_read_when_scanning_recent_should_report_expired()
+    {
+        let mut evicted = page(vec![record(6, 0)], Some(cursor(6, 0)), false, 6);
+        evicted.oldest_op = 5;
+        let (result, _) = scan(
+            &filter(),
+            10,
+            vec![page(vec![], Some(cursor(4, 0)), false, 4), evicted],
+        );
+        let recent = result.unwrap();
+        assert_eq!(recent.status, MetadataChangeStatus::Expired);
+        assert_eq!(recent.next, None);
+
+        let mut retained = page(vec![record(4, 0)], Some(cursor(4, 0)), false, 4);
+        retained.oldest_op = 4;
+        let (kept, _) = scan(
+            &filter(),
+            10,
+            vec![page(vec![], Some(cursor(4, 0)), false, 4), retained],
+        );
+        assert_eq!(kept.unwrap().records.len(), 1);
     }
 
     #[test]

@@ -744,38 +744,7 @@ input.search {
 }
 
 .change-filters {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
   margin-bottom: 1.25rem;
-}
-
-.filter-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 1rem;
-}
-
-.filter-row label {
-  color: var(--text-muted);
-  font-size: 0.85rem;
-}
-
-.change-filters .flag-grid label.checkbox {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  color: var(--text);
-  font-size: 0.85rem;
-}
-
-.change-filters .flag-grid input {
-  width: auto;
-  margin: 0;
-}
-
-.change-filters p {
-  margin: 0;
 }
 
 .change-actions {
