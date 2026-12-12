@@ -2250,7 +2250,8 @@ pub enum ClientKind {
     /// session.
     External,
     /// Server completions, one id per key ([`server_internal_client_id`]), so that the
-    /// retries of one completion share it.
+    /// retries of one completion share it. Key `u64::MAX` is the exception: its id is
+    /// `u128::MAX`, which is `Shared`.
     Completion,
     /// `u128::MAX` ([`AUTO_COMMIT_CLIENT_ID`]): server requests with no client of their own.
     /// Unrelated requests share it.
