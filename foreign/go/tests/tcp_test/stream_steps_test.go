@@ -22,7 +22,6 @@ import (
 	"fmt"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 )
@@ -110,7 +109,7 @@ func itShouldSuccessfullyDeleteStream(id uint32, client iggcon.Client) {
 	streamIdentifier, _ := iggcon.NewIdentifier(id)
 	stream, err := client.GetStream(context.Background(), streamIdentifier)
 
-	itShouldReturnSpecificError(err, ierror.ErrStreamIdNotFound)
+	itShouldNotReturnError(err)
 	ginkgo.It("should not return stream", func() {
 		gomega.Expect(stream).To(gomega.BeNil())
 	})

@@ -19,14 +19,12 @@ package tcp_test
 
 import (
 	"context"
-	"errors"
 	"math/rand"
 	"strings"
 	"time"
 
 	"github.com/apache/iggy/foreign/go/client"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
 )
@@ -91,7 +89,7 @@ func nonExistingStreamIdentifier(cli iggcon.Client) iggcon.Identifier {
 	const attempts = 64
 	for range attempts {
 		id := randomU32Identifier()
-		if _, err := cli.GetStream(context.Background(), id); errors.Is(err, ierror.ErrStreamIdNotFound) {
+		if stream, err := cli.GetStream(context.Background(), id); err == nil && stream == nil {
 			return id
 		}
 	}

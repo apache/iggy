@@ -122,6 +122,8 @@ type fakeClient struct {
 	// caller stops waiting, as the client does.
 	holdsCommits bool
 	leaveErr     error
+	// joinErr is the refusal of each join that the server applies.
+	joinErr error
 	// uncertainJoins and uncertainLeaves are the numbers of the next joins and
 	// leaves that apply and end with an unknown outcome. Such a write blocks the
 	// metadata lane, as the client does, until its resolve or abandon.
@@ -438,7 +440,7 @@ func (f *fakeClient) AbandonOperation(_ context.Context, operationID uint64) err
 func (f *fakeClient) JoinConsumerGroup(context.Context, iggcon.Identifier, iggcon.Identifier, iggcon.Identifier) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	err := f.writeMembershipLocked("join", &f.uncertainJoins, nil)
+	err := f.writeMembershipLocked("join", &f.uncertainJoins, f.joinErr)
 	if err == nil {
 		f.watermark = max(f.watermark, f.installOp)
 	}
@@ -2360,6 +2362,36 @@ func TestPartitionReader_ClosesAMemberThatTheServerNoLongerKnows(t *testing.T) {
 	require.NoError(t, reader.Close(context.Background()))
 
 	assert.Equal(t, []string{"join", "leave"}, client.membership)
+}
+
+// The server refuses the join of a missing group with the error of a missing
+// group id, also for a group that the caller names. The reader reports the
+// error of a missing group name, as the Rust SDK does, and keeps the refusal
+// of the server in the chain.
+func TestPartitionReader_ReportsAMissingGroupAsTheRustSDKDoes(t *testing.T) {
+	client := newFakeClient()
+	client.joinErr = ierror.ErrConsumerGroupIdNotFound
+	group, err := iggcon.NewIdentifier("missing")
+	require.NoError(t, err)
+
+	_, err = NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(group), WithPollOptions(waitOneSecond), WithRetryInterval(testRetryInterval))
+
+	var reported ierror.IggyError
+	require.ErrorAs(t, err, &reported)
+	assert.Equal(t, ierror.ConsumerGroupNameNotFound{Name: "missing", TopicId: "2"}, reported)
+	assert.ErrorIs(t, err, ierror.ErrConsumerGroupIdNotFound, "the refusal of the server stays in the chain")
+}
+
+// Any other refusal of the first join ends the build as it is.
+func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T) {
+	client := newFakeClient()
+	client.joinErr = ierror.ErrTopicIdNotFound
+
+	_, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond), WithRetryInterval(testRetryInterval))
+
+	assert.Equal(t, ierror.ErrTopicIdNotFound, err)
 }
 
 // A group write with an unknown outcome blocks the metadata writes of the

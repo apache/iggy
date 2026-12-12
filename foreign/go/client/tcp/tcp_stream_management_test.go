@@ -88,14 +88,17 @@ func TestCreateStream_RejectsAnInvalidKeyWithoutWriting(t *testing.T) {
 	})
 }
 
-func TestGetStream_ReportsAMissingStreamAsATypedError(t *testing.T) {
+// The server answers a missing stream with an empty reply, and the Rust SDK
+// returns None for it.
+func TestGetStream_ReturnsNoStreamAndNoErrorForAMissingStream(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	serve(serverConn, func(_ int, _ request) []byte {
 		return replyFrame(vsr.OperationNonReplicated, nil)
 	})
 
-	_, err := client.GetStream(context.Background(), numericIdentifier(t, 42))
-	assert.ErrorIs(t, err, ierror.ErrStreamIdNotFound)
+	stream, err := client.GetStream(context.Background(), numericIdentifier(t, 42))
+	require.NoError(t, err)
+	assert.Nil(t, stream)
 }
 
 // pageBody builds a list reply: [next_len u8][next][count u32][items]. A nil
