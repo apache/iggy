@@ -176,7 +176,13 @@ async fn given_a_live_partition_when_its_topic_enables_tiered_storage_should_ask
     let config = test_config(&tmp);
     let mux = TestMux::default();
     seed_stream(&mux, 1, "stream-a");
-    seed_topic(&mux, 2, 0, "topic-a", vec![assignment(0, 1)]);
+    seed_topic(
+        &mux,
+        2,
+        0,
+        "topic-a",
+        vec![assignment(0, 1), assignment(1, 2)],
+    );
     let shard = build_test_shard(0, &config, mux);
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let ns = IggyNamespace::new(0, 0, 0);
@@ -206,8 +212,24 @@ async fn given_a_live_partition_when_its_topic_enables_tiered_storage_should_ask
         .mux_stm
         .update(build_prepare(3, Operation::UpdateTopicResolved, &enable))
         .expect("UpdateTopic apply succeeds");
-    reconcile_pass(&ctx).await;
+    reconcile_once(&ctx).await;
+    assert_eq!(pending(), Some(None), "only the pump may start tiering");
+    let replaced = IggyNamespace::new(0, 0, 1);
+    let replacement = partitions
+        .get_mut_by_ns(&replaced)
+        .expect("second partition is live");
+    replacement.set_created_revision(replacement.created_revision() + 1);
+    shard.apply_reconcile_ops();
 
+    assert_eq!(
+        partitions.with_partition(&replaced, IggyPartition::pending_tiering),
+        Some(None),
+        "a refresh staged for the previous incarnation must be discarded"
+    );
+    assert!(
+        !shard.reconcile_needed_contains(ns),
+        "a refresh must not stage another pass"
+    );
     let created_revision = partitions
         .with_partition(&ns, IggyPartition::created_revision)
         .expect("the partition is live");
@@ -538,15 +560,16 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
             created_revision: snapshot_epoch,
             delete_watermark: 0,
         };
-        let convergence = reconcile_target(
+        let dates = StorageDates::read(&ctx.config.get_system_path())
+            .await
+            .unwrap();
+        let convergence = Box::pin(reconcile_target(
             &ctx,
-            StorageDates::read(&ctx.config.get_system_path())
-                .await
-                .unwrap(),
+            dates,
             ns,
             target,
             &mut PassCounters::default(),
-        )
+        ))
         .await;
 
         assert_eq!(convergence, Convergence::Pending, "marked: {marked}");
@@ -791,14 +814,16 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
             .await
             .expect("storage dates"),
         ctx.shard.plane.partitions().config(),
-        ns,
-        Arc::clone(&stats),
-        LIVE_EPOCH,
-        0,
-        0,
-        iggy_common::TopicRuntimeOptions::default(),
-        CLUSTER_ID,
-        0,
+        FreshPartition {
+            namespace: ns,
+            stats: Arc::clone(&stats),
+            created_revision: LIVE_EPOCH,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: iggy_common::TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER_ID,
+            self_replica_id: 0,
+        },
         consensus::ReplicaSet::all(1),
         created_view(&ctx, ns),
         Rc::clone(&ctx.shard.bus),
@@ -827,14 +852,16 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
             .await
             .expect("storage dates"),
         ctx.shard.plane.partitions().config(),
-        ns,
-        Arc::clone(&stats),
-        LIVE_EPOCH + 1,
-        0,
-        0,
-        iggy_common::TopicRuntimeOptions::default(),
-        CLUSTER_ID,
-        0,
+        FreshPartition {
+            namespace: ns,
+            stats: Arc::clone(&stats),
+            created_revision: LIVE_EPOCH + 1,
+            created_op: 0,
+            created_at_us: 0,
+            runtime_options: iggy_common::TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER_ID,
+            self_replica_id: 0,
+        },
         consensus::ReplicaSet::all(1),
         created_view(&ctx, ns),
         Rc::clone(&ctx.shard.bus),
@@ -1078,5 +1105,95 @@ async fn reconcile_removes_partitions_on_delete_stream() {
     assert!(
         shard.shards_table().namespaces().is_empty(),
         "shards_table must be empty after DeleteStream"
+    );
+}
+
+/// A switch between `geo` and `geo_tiered` is a topic update, so the
+/// reconciler is what tells each live partition how to write its next sends.
+#[compio::test]
+async fn given_a_live_geo_partition_when_its_topic_switches_mode_should_write_the_new_way() {
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    let geo_options = ResourceOptions::from_iter(
+        [
+            (OptionKey::TopicType, "geo"),
+            (OptionKey::GeoMode, "geo"),
+            (OptionKey::Durability, "persisted"),
+            (OptionKey::ConsumerOffsetDurability, "persisted"),
+        ]
+        .map(|(key, value)| {
+            (
+                HeaderKey::from(key),
+                OptionValue::explicit(HeaderValue::try_from(value).expect("a short text value")),
+            )
+        }),
+    );
+    let request = CreateTopicWithAssignmentsRequest {
+        request: CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new("topic-a").expect("test topic name fits WireName"),
+            options: resource_options_to_wire(&geo_options, OptionsProvenance::All)
+                .expect("options fit the wire"),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: vec![assignment(0, 1)],
+    };
+    mux.update(build_prepare(
+        2,
+        Operation::CreateTopicWithAssignments,
+        &request,
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let partitions = shard.plane.partitions();
+    let places = || partitions.with_partition(&ns, IggyPartition::places_batches);
+    assert_eq!(places(), Some(true), "a geo partition places its batches");
+
+    let switch_mode = |op, mode: &str| {
+        let switch = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(
+                &ResourceOptions::from([(
+                    HeaderKey::from(OptionKey::GeoMode),
+                    OptionValue::explicit(HeaderValue::try_from(mode).expect("a mode name")),
+                )]),
+                OptionsProvenance::All,
+            )
+            .expect("options fit the wire"),
+            derived_options: WireOptions::empty(),
+        };
+        let applied = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(build_prepare(op, Operation::UpdateTopicResolved, &switch))
+            .expect("UpdateTopic apply succeeds");
+        assert_eq!(applied.code, 0, "{mode}");
+    };
+    for (op, mode, placed) in [(3, "geo_tiered", false), (4, "geo", true)] {
+        switch_mode(op, mode);
+        reconcile_once(&ctx).await;
+        assert_eq!(places(), Some(!placed), "only the pump may switch modes");
+        shard.apply_reconcile_ops();
+        assert_eq!(places(), Some(placed), "{mode}");
+    }
+
+    switch_mode(5, "geo_tiered");
+    reconcile_once(&ctx).await;
+    switch_mode(6, "geo");
+    shard.apply_reconcile_ops();
+    assert_eq!(
+        places(),
+        Some(true),
+        "the pump must use the latest committed mode"
     );
 }

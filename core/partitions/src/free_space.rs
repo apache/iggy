@@ -19,7 +19,24 @@ use server_common::DiskUsage;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
+/// What the last sample said: nothing yet, room, short, or a disk with no
+/// size.
+const NO_SAMPLE: u8 = 0;
+const FITS: u8 = 1;
+const SHORT: u8 = 2;
+const SIZELESS: u8 = 3;
+
+/// One measurement of the data disk, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSample {
+    /// 0 on a disk that reports no size, as ramfs does.
+    pub total: u64,
+    /// What the server can still write, without the free blocks kept for
+    /// root.
+    pub free: u64,
+}
 
 /// The free space a node keeps on its data disk, shared by every partition of
 /// the node and by the sampler that measures the disk.
@@ -29,8 +46,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// that frees space keeps running.
 ///
 /// A sample alone is a second old, and a burst can write through the reserve
-/// in less. So the free space is the last sample minus what the disk usage
-/// estimate grew by since, which the write sites charge as they write.
+/// in less. So the free space is the last sample minus the bytes that the
+/// write sites charged and the sample does not hold.
 ///
 /// A write is charged when it starts, and a partition accepts messages before
 /// that. So the free space also leaves out the pending bytes: accepted, and
@@ -39,25 +56,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub struct FreeSpaceReserve {
     reserve_bytes: u64,
     usage: &'static DiskUsage,
-    /// Free plus used bytes of the last sample, or `u64::MAX` before the
-    /// first. One value, so a reader never pairs the free bytes of one sample
-    /// with the used bytes of another.
-    sampled_total_bytes: AtomicU64,
+    /// Free bytes plus settled bytes of the last sample, or `u64::MAX` before
+    /// the first and while the disk reports no size. The charged bytes minus
+    /// the settled ones are what the sample does not hold. One value, so a
+    /// reader never pairs one sample with the settled bytes of another.
+    sampled_baseline_bytes: AtomicU64,
     pending_bytes: AtomicU64,
     transfers: AtomicUsize,
     transfer_buffers: AtomicU64,
-    /// Whether the last sample was short, for the sampler to log a crossing
-    /// once. Admission reads the estimate instead.
-    sampled_short: AtomicBool,
+    /// Whether the last sample fit, was short or had no size, for the sampler
+    /// to log a change once. Admission reads the estimate instead.
+    sampled_state: AtomicU8,
     refused_requests: AtomicU64,
 }
 
-/// What a sample changed, for the sampler to log once per crossing.
+/// What a sample changed, for the sampler to log once per change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreeSpaceChange {
+    /// The sample is on the same side of the reserve as the one before.
     Unchanged,
+    /// The free bytes fell below the reserve.
     FellShort,
+    /// The free bytes are back at or above the reserve.
     Recovered,
+    /// The disk reports no size, so the reserve refuses nothing. The first
+    /// sample of a disk that never had a size reports it too.
+    NoSize,
+    /// The disk reports a size after a sample without one, and it is above
+    /// the reserve.
+    HasSize,
 }
 
 impl FreeSpaceReserve {
@@ -68,27 +95,48 @@ impl FreeSpaceReserve {
         Self {
             reserve_bytes,
             usage,
-            sampled_total_bytes: AtomicU64::new(u64::MAX),
+            sampled_baseline_bytes: AtomicU64::new(u64::MAX),
             pending_bytes: AtomicU64::new(0),
             transfers: AtomicUsize::new(0),
             transfer_buffers: AtomicU64::new(0),
-            sampled_short: AtomicBool::new(false),
+            sampled_state: AtomicU8::new(NO_SAMPLE),
             refused_requests: AtomicU64::new(0),
         }
     }
 
-    /// Records a sample of the data disk: its free bytes, and the used bytes
-    /// that the same measurement re-based `usage` on.
-    pub fn observe(&self, free_bytes: u64, used_bytes: u64) -> FreeSpaceChange {
-        // `u64::MAX` stays the mark of no sample.
-        self.sampled_total_bytes.store(
-            free_bytes.saturating_add(used_bytes).min(u64::MAX - 1),
-            Ordering::Relaxed,
-        );
-        let short = free_bytes < self.reserve_bytes;
-        match (self.sampled_short.swap(short, Ordering::Relaxed), short) {
-            (false, true) => FreeSpaceChange::FellShort,
-            (true, false) => FreeSpaceChange::Recovered,
+    /// Records a sample of the data disk that [`DiskUsage::rebase`] of
+    /// `usage` measured, with the settled bytes it returned: the charges whose
+    /// bytes the sample holds.
+    ///
+    /// ramfs, and tmpfs mounted with size=0, report a size of 0 however much
+    /// they hold. Such a sample counts as no sample, so the reserve refuses
+    /// nothing until the disk reports a size again. A tmpfs with a size can
+    /// lose it under a running server, by a remount with size=0.
+    pub fn observe(&self, sample: DiskSample, settled_bytes: u64) -> FreeSpaceChange {
+        // Release pairs with the acquire in `free_bytes`. `rebase` loaded the
+        // settled bytes with acquire before, so a reader of this value sees at
+        // least as many charged bytes.
+        let state = if sample.total == 0 {
+            self.sampled_baseline_bytes
+                .store(u64::MAX, Ordering::Release);
+            SIZELESS
+        } else {
+            // `u64::MAX` stays the mark of no sample.
+            self.sampled_baseline_bytes.store(
+                sample.free.saturating_add(settled_bytes).min(u64::MAX - 1),
+                Ordering::Release,
+            );
+            if sample.free < self.reserve_bytes {
+                SHORT
+            } else {
+                FITS
+            }
+        };
+        match (self.sampled_state.swap(state, Ordering::Relaxed), state) {
+            (previous, SIZELESS) if previous != SIZELESS => FreeSpaceChange::NoSize,
+            (SIZELESS, FITS) => FreeSpaceChange::HasSize,
+            (previous, SHORT) if previous != SHORT => FreeSpaceChange::FellShort,
+            (SHORT, FITS) => FreeSpaceChange::Recovered,
             _ => FreeSpaceChange::Unchanged,
         }
     }
@@ -117,55 +165,62 @@ impl FreeSpaceReserve {
 
     /// Counts a send that a primary refused for the reserve.
     pub fn count_refusal(&self) {
-        self.refused_requests.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = self.refused_requests.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts bytes that are accepted and will be written to the data disk.
     pub fn add_pending(&self, bytes: u64) {
-        self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let _: u64 = self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Takes back what [`Self::add_pending`] or [`Self::admit`] counted, once
     /// the bytes are written, dropped or counted elsewhere.
     pub fn release_pending(&self, bytes: u64) {
-        self.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let _: u64 = self.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     #[must_use]
-    pub fn pending_bytes(&self) -> u64 {
+    pub(crate) fn pending_bytes(&self) -> u64 {
         self.pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Free bytes the data disk keeps: a send that would leave less is refused.
     #[must_use]
     pub const fn reserve_bytes(&self) -> u64 {
         self.reserve_bytes
     }
 
     /// The last sample minus what was written since and what is pending, or
-    /// `u64::MAX` before the first sample. Space freed since the sample shows
-    /// with the next one.
+    /// `u64::MAX` before the first sample and while the disk reports no size.
+    /// Space freed since the sample shows with the next one.
     #[must_use]
     pub fn free_bytes(&self) -> u64 {
-        let sampled_total = self.sampled_total_bytes.load(Ordering::Relaxed);
-        if sampled_total == u64::MAX {
+        // Loaded before the charged bytes, so they are never below the settled
+        // bytes of the sample, and the result never exceeds its free bytes.
+        let sampled_baseline = self.sampled_baseline_bytes.load(Ordering::Acquire);
+        if sampled_baseline == u64::MAX {
             return u64::MAX;
         }
-        // `observe` requires a re-based estimate, so this is before the
-        // first sample too.
-        let Some(used) = self.usage.used_bytes() else {
-            return u64::MAX;
-        };
-        sampled_total
-            .saturating_sub(used)
+        sampled_baseline
+            .saturating_sub(self.usage.charged_bytes())
             .saturating_sub(self.pending_bytes())
     }
 
+    /// Sends refused for the reserve, as [`Self::count_refusal`] counts them.
     #[must_use]
     pub fn refused_requests(&self) -> u64 {
         self.refused_requests.load(Ordering::Relaxed)
     }
 }
 
+/// Counts one live transfer session against the transfer caps of its shard
+/// and its node, and holds the disk and buffer bytes reserved for it.
+///
+/// Every clone shares one lease, and the last one to drop gives back the
+/// counts and the bytes. A staging writer holds the node-wide permit until
+/// its write lands. The session or its queued install owns the slot, so every
+/// path that drops them frees it, a partition dropped during its transfer
+/// included.
 #[derive(Clone, Debug)]
 pub struct TransferSlot {
     lease: Rc<TransferLease>,
@@ -177,7 +232,7 @@ pub struct NodeTransferSlot(Arc<AtomicUsize>);
 
 impl Drop for NodeTransferSlot {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        let _: usize = self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -190,6 +245,8 @@ struct TransferLease {
 }
 
 impl TransferSlot {
+    /// Counts one more session in `shard`, without a node reserve or a
+    /// node-wide permit. The last drop counts it out again.
     #[must_use]
     pub fn new(shard: &Rc<Cell<usize>>) -> Self {
         Self::acquired(shard, None, None)
@@ -205,7 +262,7 @@ impl TransferSlot {
             return None;
         }
         let node_permit = if let Some(available) = available {
-            available
+            let _: usize = available
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                     free.checked_sub(1)
                 })
@@ -215,7 +272,8 @@ impl TransferSlot {
             None
         };
         if let Some(node) = node {
-            node.transfers
+            let _: usize = node
+                .transfers
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                     (active < cap).then(|| active + 1)
                 })
@@ -241,6 +299,8 @@ impl TransferSlot {
         }
     }
 
+    /// Takes `bytes` that the session staged on disk out of the node's
+    /// pending bytes, at most the disk bytes that the slot still holds.
     pub fn staged(&self, bytes: u64) {
         let remaining = self.lease.disk.get();
         let used = bytes.min(remaining);
@@ -250,8 +310,15 @@ impl TransferSlot {
         }
     }
 
+    /// Reserves `disk` pending bytes on the node, and `buffers` bytes of the
+    /// node's transfer buffers up to `buffer_limit`, for the session. `false`
+    /// when the node lacks either, or before the first sample of the disk.
+    ///
+    /// Always `true` without a node reserve. Once the slot holds reserved
+    /// bytes, a later call reserves nothing and returns whether it asks for
+    /// the same amounts.
     #[must_use]
-    pub fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
+    pub(crate) fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
         let lease = &self.lease;
         let Some(node) = &lease.node else { return true };
         if lease.disk.get() != 0 || lease.buffers.get() != 0 {
@@ -269,12 +336,13 @@ impl TransferSlot {
         let admitted = node
             .pending_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
-                let total = node.sampled_total_bytes.load(Ordering::Relaxed);
-                if total == u64::MAX {
+                // Loaded before the charged bytes, as in `free_bytes`.
+                let sampled_baseline = node.sampled_baseline_bytes.load(Ordering::Acquire);
+                if sampled_baseline == u64::MAX {
                     return None;
                 }
-                let available = total
-                    .saturating_sub(node.usage.used_bytes()?)
+                let available = sampled_baseline
+                    .saturating_sub(node.usage.charged_bytes())
                     .saturating_sub(node.reserve_bytes);
                 pending.checked_add(disk).filter(|sum| *sum <= available)
             })
@@ -283,7 +351,7 @@ impl TransferSlot {
             lease.disk.set(disk);
             lease.buffers.set(buffers);
         } else {
-            node.transfer_buffers.fetch_sub(buffers, Ordering::Relaxed);
+            let _: u64 = node.transfer_buffers.fetch_sub(buffers, Ordering::Relaxed);
         }
         admitted
     }
@@ -294,27 +362,50 @@ impl Drop for TransferLease {
         self.shard.set(self.shard.get() - 1);
         if let Some(node) = &self.node {
             node.release_pending(self.disk.get());
-            node.transfer_buffers
+            let _: u64 = node
+                .transfer_buffers
                 .fetch_sub(self.buffers.get(), Ordering::Relaxed);
-            node.transfers.fetch_sub(1, Ordering::Relaxed);
+            let _: usize = node.transfers.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::thread;
 
     const RESERVE: u64 = 1024;
     const USED: u64 = 1 << 30;
+    /// Any size above 0: only a disk that reports no size is told apart.
+    const TOTAL: u64 = 2 * USED;
+
+    /// Measures the disk as the sampler does: the sample goes with the
+    /// settled bytes of its re-base.
+    fn observe_disk(reserve: &FreeSpaceReserve, usage: &DiskUsage, free: u64) -> FreeSpaceChange {
+        let (sample, settled_bytes) = usage
+            .rebase(|| Some((DiskSample { total: TOTAL, free }, USED)))
+            .unwrap();
+        reserve.observe(sample, settled_bytes)
+    }
+
+    /// ramfs reports a size of 0, and so 0 free and 0 used bytes.
+    fn observe_no_size(reserve: &FreeSpaceReserve, usage: &DiskUsage) -> FreeSpaceChange {
+        let (sample, settled_bytes) = usage
+            .rebase(|| Some((DiskSample { total: 0, free: 0 }, 0)))
+            .unwrap();
+        reserve.observe(sample, settled_bytes)
+    }
 
     #[test]
     fn given_a_reserved_transfer_when_a_segment_is_staged_should_charge_its_bytes_once() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED)));
         let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
-        node.observe(RESERVE + 200, USED);
+        observe_disk(&node, &USAGE, RESERVE + 200);
         let slot = TransferSlot::try_acquire(&Rc::default(), Some(&node), None, 1).unwrap();
         assert!(slot.reserve(200, 50, 50));
         drop(USAGE.charge(90));
@@ -336,20 +427,28 @@ mod tests {
     #[test]
     fn given_free_space_below_the_reserve_when_sampled_should_refuse_until_space_returns() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
 
-        assert_eq!(reserve.observe(RESERVE, USED), FreeSpaceChange::Unchanged);
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, RESERVE),
+            FreeSpaceChange::Unchanged
+        );
         assert!(!reserve.is_short());
         assert_eq!(
-            reserve.observe(RESERVE - 1, USED),
+            observe_disk(&reserve, &USAGE, RESERVE - 1),
             FreeSpaceChange::FellShort
         );
-        assert_eq!(reserve.observe(0, USED), FreeSpaceChange::Unchanged);
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, 0),
+            FreeSpaceChange::Unchanged
+        );
         assert!(!reserve.admit(0));
         reserve.count_refusal();
         assert_eq!(reserve.refused_requests(), 1);
-        assert_eq!(reserve.observe(RESERVE, USED), FreeSpaceChange::Recovered);
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, RESERVE),
+            FreeSpaceChange::Recovered
+        );
         assert!(reserve.admit(0));
         assert_eq!(reserve.refused_requests(), 1);
         assert_eq!(reserve.free_bytes(), RESERVE);
@@ -361,9 +460,8 @@ mod tests {
     fn given_writes_since_the_sample_when_they_cross_the_reserve_should_refuse_before_the_next_sample()
      {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
-        reserve.observe(RESERVE + 100, USED);
+        observe_disk(&reserve, &USAGE, RESERVE + 100);
 
         drop(USAGE.charge(100));
         assert_eq!(reserve.free_bytes(), RESERVE);
@@ -376,17 +474,15 @@ mod tests {
         drop(in_flight);
 
         // The next sample holds the writes, so they are not counted twice.
-        USAGE.rebase(|| Some(((), USED + 101)));
         assert_eq!(
-            reserve.observe(RESERVE - 1, USED + 101),
+            observe_disk(&reserve, &USAGE, RESERVE - 1),
             FreeSpaceChange::FellShort
         );
         assert_eq!(reserve.free_bytes(), RESERVE - 1);
 
         // Deleted segments show with the sample that measures them.
-        USAGE.rebase(|| Some(((), USED)));
         assert_eq!(
-            reserve.observe(RESERVE + 100, USED),
+            observe_disk(&reserve, &USAGE, RESERVE + 100),
             FreeSpaceChange::Recovered
         );
         assert!(!reserve.is_short());
@@ -397,9 +493,8 @@ mod tests {
     #[test]
     fn given_accepted_bytes_not_written_yet_when_they_would_cross_the_reserve_should_refuse() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
-        reserve.observe(RESERVE + 100, USED);
+        observe_disk(&reserve, &USAGE, RESERVE + 100);
 
         assert!(reserve.admit(60));
         assert!(
@@ -417,26 +512,28 @@ mod tests {
         assert!(!reserve.admit(1));
     }
 
-    /// Both samples are short once the 200 bytes written since the first are
-    /// taken off. The free bytes of the first with the used bytes of the
-    /// second are not.
+    /// A remount with size=0 changes the free and the used bytes at once. A
+    /// read between the re-base and the record of a sample must not take the
+    /// old free bytes with the new used bytes.
     #[test]
-    fn given_a_sample_being_recorded_when_read_from_another_thread_should_never_mix_two_samples() {
+    fn given_a_disk_losing_its_size_when_read_from_another_thread_should_never_mix_two_samples() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED)));
-        drop(USAGE.charge(200));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
-        reserve.observe(RESERVE + 100, USED);
+        observe_disk(&reserve, &USAGE, RESERVE + 100);
 
         thread::scope(|scope| {
             let sampler = scope.spawn(|| {
                 for _ in 0..2_000_000 {
-                    reserve.observe(RESERVE - 100, USED + 200);
-                    reserve.observe(RESERVE + 100, USED);
+                    observe_no_size(&reserve, &USAGE);
+                    observe_disk(&reserve, &USAGE, RESERVE + 100);
                 }
             });
             while !sampler.is_finished() {
-                assert_eq!(reserve.free_bytes(), RESERVE - 100);
+                let free_bytes = reserve.free_bytes();
+                assert!(
+                    free_bytes == RESERVE + 100 || free_bytes == u64::MAX,
+                    "{free_bytes}"
+                );
             }
         });
     }
@@ -444,11 +541,80 @@ mod tests {
     #[test]
     fn given_a_reserve_of_zero_when_the_disk_is_full_should_not_refuse() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(0, &USAGE);
 
-        assert_eq!(reserve.observe(0, USED), FreeSpaceChange::Unchanged);
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, 0),
+            FreeSpaceChange::Unchanged
+        );
         drop(USAGE.charge(RESERVE));
         assert!(reserve.admit(RESERVE));
+    }
+
+    /// ramfs reports a size of 0, and so 0 free bytes, however much it holds.
+    #[test]
+    fn given_a_disk_with_no_size_when_sampled_should_not_refuse() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+
+        assert_eq!(observe_no_size(&reserve, &USAGE), FreeSpaceChange::NoSize);
+        assert!(!reserve.is_short());
+        assert!(reserve.admit(1));
+        assert_eq!(reserve.free_bytes(), u64::MAX);
+        assert_eq!(
+            observe_no_size(&reserve, &USAGE),
+            FreeSpaceChange::Unchanged
+        );
+    }
+
+    /// A remount with size=0 lifts the size of a tmpfs under a running
+    /// server, and every partition already holds this reserve.
+    #[test]
+    fn given_a_short_disk_when_it_loses_its_size_should_accept_sends() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, RESERVE - 1),
+            FreeSpaceChange::FellShort
+        );
+        assert!(!reserve.admit(1));
+
+        assert_eq!(observe_no_size(&reserve, &USAGE), FreeSpaceChange::NoSize);
+        assert!(reserve.admit(1));
+        assert_eq!(reserve.free_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn given_a_disk_with_no_size_when_it_reports_a_size_again_should_apply_the_reserve() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+        observe_no_size(&reserve, &USAGE);
+
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, RESERVE),
+            FreeSpaceChange::HasSize
+        );
+        assert!(reserve.admit(0));
+
+        observe_no_size(&reserve, &USAGE);
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, RESERVE - 1),
+            FreeSpaceChange::FellShort
+        );
+        assert!(!reserve.admit(0));
+    }
+
+    /// Only the size tells a disk with no size apart, never the free bytes.
+    #[test]
+    fn given_a_full_disk_with_a_size_when_sampled_should_refuse() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+
+        assert_eq!(
+            observe_disk(&reserve, &USAGE, 0),
+            FreeSpaceChange::FellShort
+        );
+        assert!(reserve.is_short());
+        assert!(!reserve.admit(1));
     }
 }

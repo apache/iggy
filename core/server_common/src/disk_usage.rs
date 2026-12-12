@@ -123,9 +123,13 @@ impl DiskUsage {
     /// towards a fuller disk. When `measure` returns `None` the estimate keeps
     /// counting from the previous base.
     ///
+    /// Returns the sample with the settled total that the base subtracts.
+    /// [`Self::charged_bytes`] minus it is what the sample does not hold, so a
+    /// reader that keeps it with the sample needs no read of the base.
+    ///
     /// On btrfs and `OpenZFS` the volume shows a finished write only after its
     /// commit, so the estimate reads low until then (see the module docs).
-    pub fn rebase<T>(&self, measure: impl FnOnce() -> Option<(T, u64)>) -> Option<T> {
+    pub fn rebase<T>(&self, measure: impl FnOnce() -> Option<(T, u64)>) -> Option<(T, u64)> {
         // Pairs with the release in `DiskCharge::drop`: every write settled
         // here finished before the volume is measured.
         let settled = self.settled.load(Ordering::Acquire);
@@ -133,7 +137,7 @@ impl DiskUsage {
         self.base
             .store(used_bytes.wrapping_sub(settled), Ordering::Release);
         self.measured.store(true, Ordering::Release);
-        Some(sample)
+        Some((sample, settled))
     }
 }
 
@@ -209,8 +213,19 @@ mod tests {
 
         let sample = usage.rebase(|| Some(("sample", 100 * MIB)));
 
-        assert_eq!(sample, Some("sample"));
+        assert_eq!(sample, Some(("sample", 5 * MIB)));
         assert_eq!(usage.used_bytes(), Some(100 * MIB));
+    }
+
+    #[test]
+    fn given_a_write_in_flight_when_rebasing_should_return_only_the_settled_charges() {
+        let usage = DiskUsage::new();
+        drop(usage.charge(5 * MIB));
+        let _write = usage.charge(MIB);
+
+        let sample = usage.rebase(|| Some(((), 100 * MIB)));
+
+        assert_eq!(sample, Some(((), 5 * MIB)));
     }
 
     #[test]
@@ -348,7 +363,7 @@ mod tests {
         usage.rebase(|| Some(((), 100 * MIB)));
         drop(usage.charge(MIB));
 
-        let sample: Option<()> = usage.rebase(|| None);
+        let sample: Option<((), u64)> = usage.rebase(|| None);
 
         assert!(sample.is_none());
         assert_eq!(usage.used_bytes(), Some(101 * MIB));

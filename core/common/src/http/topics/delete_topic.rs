@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// It has additional payload:
 /// - `stream_id` - unique stream ID (numeric or name).
 /// - `topic_id` - unique topic ID (numeric or name).
-#[derive(Debug, Serialize, Deserialize, PartialEq, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default, Clone)]
 pub struct DeleteTopic {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]

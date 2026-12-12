@@ -445,7 +445,7 @@ pub struct TieredStorageConfig {
 ///
 /// Segment uploads, fresh uploads, object deletes, cold reads that a poll
 /// waits for, readahead and housekeeping go through the tier service.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, ConfigEnv)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct TierJobsConfig {
     /// Fetches that a waiting poll needs.
@@ -499,7 +499,7 @@ pub struct TierJobsConfig {
 /// Its objects stay in the memory of the server, so the shards share them and a
 /// stop loses them. Each latency is shorter than the timeout of its call.
 #[serde_as]
-#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, ConfigEnv)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct MockS3Config {
     /// Each put, from the end of its body to its answer.
@@ -961,11 +961,11 @@ fn default_prefix() -> String {
     "iggy".to_owned()
 }
 
-fn default_request_timeout() -> IggyDuration {
+const fn default_request_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(30)
 }
 
-fn default_progress_timeout() -> IggyDuration {
+const fn default_progress_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(30)
 }
 
@@ -973,30 +973,30 @@ const fn default_max_attempts() -> u32 {
     3
 }
 
-fn default_retry_delay() -> IggyDuration {
+const fn default_retry_delay() -> IggyDuration {
     IggyDuration::new(std::time::Duration::from_millis(200))
 }
 
-fn default_max_retry_delay() -> IggyDuration {
+const fn default_max_retry_delay() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
-fn default_put_attempt_stall_timeout() -> IggyDuration {
+const fn default_put_attempt_stall_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
-fn default_put_attempt_answer_timeout() -> IggyDuration {
+const fn default_put_attempt_answer_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
 /// With `default_second_attempt_after_per_mib`, about the 99th percentile of
 /// a put of each size measured on GCS, so about one put in a hundred gets a
 /// second attempt.
-fn default_second_attempt_after() -> IggyDuration {
+const fn default_second_attempt_after() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(300))
 }
 
-fn default_second_attempt_after_per_mib() -> IggyDuration {
+const fn default_second_attempt_after_per_mib() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(60))
 }
 
@@ -1004,7 +1004,7 @@ fn default_part_size() -> IggyByteSize {
     IggyByteSize::from(8 * 1024 * 1024)
 }
 
-fn default_abandoned_upload_grace() -> IggyDuration {
+const fn default_abandoned_upload_grace() -> IggyDuration {
     IggyDuration::new_from_secs(60 * 60)
 }
 
@@ -1020,7 +1020,7 @@ fn default_read_ahead() -> IggyByteSize {
     IggyByteSize::from(2 * 1024 * 1024)
 }
 
-fn default_fresh_upload_interval() -> IggyDuration {
+const fn default_fresh_upload_interval() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(10))
 }
 
@@ -1036,7 +1036,7 @@ fn default_fresh_partition_pending_bytes() -> IggyByteSize {
     IggyByteSize::from(8 * 1024 * 1024)
 }
 
-fn default_orphan_grace() -> IggyDuration {
+const fn default_orphan_grace() -> IggyDuration {
     IggyDuration::new(Duration::from_hours(6))
 }
 

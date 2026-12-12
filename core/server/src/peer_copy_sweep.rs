@@ -64,7 +64,8 @@ use bytes::Bytes;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
 use iggy_object_store::{
-    ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, TierScope, TierScopeToken,
+    ManifestWriter, ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, TierScope,
+    TierScopeToken,
 };
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
@@ -206,11 +207,15 @@ impl PeerCopySweep {
             self.stop();
             return;
         };
-        let mut state = self.state.borrow_mut();
-        if state.running.is_some() || state.next_sweep_at.is_some_and(|next| monotonic < next) {
+        let mut sweep_state = self.state.borrow_mut();
+        if sweep_state.running.is_some()
+            || sweep_state
+                .next_sweep_at
+                .is_some_and(|next| monotonic < next)
+        {
             return;
         }
-        state.next_sweep_at = Some(monotonic + sweep_interval(grace));
+        sweep_state.next_sweep_at = Some(monotonic + sweep_interval(grace));
         let held = shard
             .plane
             .metadata()
@@ -219,8 +224,8 @@ impl PeerCopySweep {
             .read(|inner| held_copies(inner, &self.selection));
         let scope = TierScope::new();
         let token = scope.token();
-        state.running = Some(scope);
-        drop(state);
+        sweep_state.running = Some(scope);
+        drop(sweep_state);
         let origins: Vec<String> = self.selection.origins().map(str::to_owned).collect();
         let state = Rc::clone(&self.state);
         let checker = Rc::clone(shard);
@@ -321,7 +326,7 @@ fn held_copies(inner: &StreamsInner, selection: &CopySelection) -> BTreeSet<Copy
                 continue;
             };
             for partition in &topic.partitions {
-                held.insert((
+                let _: bool = held.insert((
                     source.origin.clone(),
                     ObjectPrefix {
                         stream_id: source.stream_id,
@@ -383,10 +388,10 @@ async fn listed_copies(
             .map_err(|error| error.to_string())?;
         for key in &keys {
             if let Some((prefix, _)) = copy_root.parse_manifest_version_key(key) {
-                listed.copies.insert((origin.clone(), prefix));
+                let _: bool = listed.copies.insert((origin.clone(), prefix));
             } else if let Some(prefix) = copy_root.parse_removal_marker_key(key) {
-                listed.copies.insert((origin.clone(), prefix));
-                listed.marked.insert((origin.clone(), prefix));
+                let _: bool = listed.copies.insert((origin.clone(), prefix));
+                let _: bool = listed.marked.insert((origin.clone(), prefix));
             }
         }
     }
@@ -494,9 +499,11 @@ async fn delete_copy(
             let nothing = PartitionManifest {
                 prefix: *prefix,
                 published_at: 0,
+                writer: ManifestWriter::default(),
                 floor: None,
                 trim_point: None,
                 segments_keyed_by_both_offsets: false,
+                may_hold_unpublished_whole_batches: false,
                 segments: Vec::new(),
             };
             match store
@@ -549,6 +556,11 @@ const STOPPED: &str =
 const IN_USE: &str = "a copy pass stored a newer version of the copy manifest; the copy is in use";
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_untyped,
+    unused_results,
+    reason = "test code discards the results it does not assert on"
+)]
 mod tests {
     use std::cell::Cell;
     use std::future::Future;
@@ -614,9 +626,11 @@ mod tests {
             let listing = PartitionManifest {
                 prefix: fixture.copy.1,
                 published_at: 1,
+                writer: ManifestWriter::default(),
                 floor: Some(9),
                 trim_point: None,
                 segments_keyed_by_both_offsets: true,
+                may_hold_unpublished_whole_batches: false,
                 segments: vec![segment],
             };
             fixture.store_version(1, &listing);

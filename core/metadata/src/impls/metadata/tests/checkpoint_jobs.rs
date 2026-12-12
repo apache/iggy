@@ -66,7 +66,6 @@ async fn given_half_the_wal_committed_when_the_job_write_is_parked_should_keep_a
     );
 }
 
-#[allow(clippy::future_not_send)]
 async fn persist_initial_snapshot(md: &JobMetadata) {
     IggySnapshot::create(&TestMux::default(), 0, 1)
         .unwrap()
@@ -498,6 +497,37 @@ async fn given_a_failed_job_when_commits_continue_should_back_off_and_retry_inli
     }
 }
 
+#[compio::test]
+async fn given_a_quiet_activation_when_pairing_fails_should_retry_the_same_snapshot_after_backoff()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let superblock = Rc::new(CheckpointSuperblock::default());
+    let (md, jobs) = job_metadata(dir.path(), 0, 1, Some(Rc::clone(&superblock))).await;
+    commit_on_primary(&md, 1..=1).await;
+    let coordinator = md.coordinator.as_ref().unwrap();
+    superblock.fail.set(true);
+    assert!(!md.release_activation_checkpoint_ready(1));
+    assert_eq!(await_jobs(&jobs).await, 1);
+    let checkpoint = coordinator.last_checkpoint();
+    assert_eq!(checkpoint.0, 1);
+    let (deadline, delay) = coordinator.activation_retry.get().unwrap();
+    assert_eq!(delay, Duration::from_millis(250));
+    coordinator
+        .activation_retry
+        .set(Some((deadline + Duration::from_secs(30), delay)));
+    assert!(!md.release_activation_checkpoint_ready(1));
+    assert!(jobs.borrow().is_empty());
+    superblock.fail.set(false);
+    coordinator
+        .activation_retry
+        .set(Some((deadline.checked_sub(delay).unwrap(), delay)));
+    assert!(!md.release_activation_checkpoint_ready(1));
+    assert_eq!(await_jobs(&jobs).await, 1);
+    assert!(md.release_activation_checkpoint_ready(1));
+    assert_eq!(coordinator.last_checkpoint(), checkpoint);
+    assert!(coordinator.activation_retry.get().is_none());
+}
+
 /// The backoff of a failed job counts from the commit at its failure, so
 /// the commits during a slow write do not use it up.
 #[compio::test]
@@ -554,7 +584,6 @@ async fn given_commits_lagging_the_journal_when_committing_should_start_one_job_
 /// Damages `segment`, a file that the primary `md` lists, and builds an
 /// offer, which reads every listed file. Fails unless the offer is
 /// refused and the file is recorded as one that did not read.
-#[allow(clippy::future_not_send)]
 async fn offer_over_a_damaged_listed_file(md: &JobMetadata, segment: &StreamSegmentRef) {
     let coordinator = md.coordinator.as_ref().unwrap();
     break_listed_file(

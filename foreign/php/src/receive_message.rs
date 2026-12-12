@@ -66,20 +66,20 @@ impl ReceiveMessage {
     /// Retrieves the offset of the received message.
     ///
     /// The offset represents the position of the message within its topic.
-    pub fn offset(&self) -> u64 {
+    pub const fn offset(&self) -> u64 {
         self.inner.header.offset
     }
 
     /// Retrieves the timestamp of the received message.
     ///
     /// The timestamp represents the time of the message within its topic.
-    pub fn timestamp(&self) -> u64 {
+    pub const fn timestamp(&self) -> u64 {
         self.inner.header.timestamp
     }
 
     /// Retrieves when the producer created the message, in microseconds. The server sets it for a
     /// message that it receives over HTTP.
-    pub fn origin_timestamp(&self) -> u64 {
+    pub const fn origin_timestamp(&self) -> u64 {
         self.inner.header.origin_timestamp
     }
 
@@ -87,11 +87,11 @@ impl ReceiveMessage {
     ///
     /// The array is empty when the message has none, and when their bytes are not a list of
     /// key-value fields: a field that is cut off, a kind of 0, a field of 0 or more than 255
-    /// bytes, or a key without a value. A well-formed list throws InvalidHeaderKind (4040) for a
-    /// kind that this build does not know, and InvalidHeaderKey (4018) or InvalidHeaderValue
+    /// bytes, or a key without a value. A well-formed list throws `InvalidHeaderKind` (4040) for a
+    /// kind that this build does not know, and `InvalidHeaderKey` (4018) or `InvalidHeaderValue`
     /// (4019) for a field whose length does not fit its kind, such as a `uint32` of 3 bytes. The
-    /// `key` and `value` of a header throw InvalidUtf8 (81) for a `string` that is not UTF-8,
-    /// and InvalidHeaderValue (4019) for a `bool` other than 0 or 1.
+    /// `key` and `value` of a header throw `InvalidUtf8` (81) for a `string` that is not UTF-8,
+    /// and `InvalidHeaderValue` (4019) for a `bool` other than 0 or 1.
     ///
     /// They come in the order of their keys, not in the order of the producer. The headers are
     /// rebuilt on each call, so cache the array in PHP if you read it more than once.
@@ -116,12 +116,12 @@ impl ReceiveMessage {
     /// Retrieves the length of the received message.
     ///
     /// The length represents the length of the payload.
-    pub fn length(&self) -> u32 {
+    pub const fn length(&self) -> u32 {
         self.inner.header.payload_length
     }
 
     /// Retrieves the partition this message belongs to.
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.checkpoint.partition_id()
     }
 
@@ -131,7 +131,7 @@ impl ReceiveMessage {
     /// It keeps the partition incarnation and owner that delivered the message, so a commit
     /// after the partition was recreated or changed owner is refused instead of landing on
     /// the newer partition. Only the reader or the consumer that delivered the message accepts
-    /// it in commit().
+    /// it in `commit()`.
     pub fn checkpoint(&self) -> Checkpoint {
         self.checkpoint.into()
     }
@@ -156,13 +156,13 @@ impl From<RustCheckpoint> for Checkpoint {
 #[php_impl]
 impl Checkpoint {
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.inner.partition_id()
     }
 
     /// The offset of the delivered message, which a commit stores.
     #[php(getter)]
-    pub fn offset(&self) -> u64 {
+    pub const fn offset(&self) -> u64 {
         self.inner.offset()
     }
 }
@@ -183,18 +183,18 @@ impl From<RustPolledMessages> for PolledMessages {
 #[php_impl]
 impl PolledMessages {
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.inner.partition_id
     }
 
     /// The offset of the newest message in the partition when the batch was read.
     #[php(getter, change_case = "snake_case")]
-    pub fn current_offset(&self) -> u64 {
+    pub const fn current_offset(&self) -> u64 {
         self.inner.current_offset
     }
 
     #[php(getter)]
-    pub fn count(&self) -> u32 {
+    pub const fn count(&self) -> u32 {
         self.inner.count
     }
 
@@ -231,10 +231,10 @@ impl PolledMessages {
     /// The position after the batch, for the next read of its partition.
     ///
     /// After the last message it is the next offset. An empty batch keeps the start of its
-    /// request, except that first() becomes offset 0, so a start can take more than one read.
+    /// request, except that `first()` becomes offset 0, so a start can take more than one read.
     /// The continuation belongs to the partition of the batch, and a read of another partition
-    /// refuses it with InvalidCommand (3). It keeps the partition history of the batch, so a
-    /// read after the partition was recreated fails with HistoryUnavailable (87).
+    /// refuses it with `InvalidCommand` (3). It keeps the partition history of the batch, so a
+    /// read after the partition was recreated fails with `HistoryUnavailable` (87).
     pub fn continuation(&self) -> PollingStrategy {
         self.inner.continuation().into()
     }
@@ -261,7 +261,7 @@ impl From<RustPollingStrategy> for PollingStrategy {
 
 #[php_impl]
 impl PollingStrategy {
-    pub fn offset(value: u64) -> Self {
+    pub const fn offset(value: u64) -> Self {
         Self {
             inner: RustPollingStrategy::offset(value),
         }
@@ -288,19 +288,19 @@ impl PollingStrategy {
         Self::timestamp_micros(value)
     }
 
-    pub fn first() -> Self {
+    pub const fn first() -> Self {
         Self {
             inner: RustPollingStrategy::first(),
         }
     }
 
-    pub fn last() -> Self {
+    pub const fn last() -> Self {
         Self {
             inner: RustPollingStrategy::last(),
         }
     }
 
-    pub fn next() -> Self {
+    pub const fn next() -> Self {
         Self {
             inner: RustPollingStrategy::next(),
         }

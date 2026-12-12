@@ -27,16 +27,17 @@ use crate::namespace::{ensure_topic_exists, resolve_topic, stream_not_found};
 use crate::reply_frame::{build_empty_reply, build_reply_from_bytes};
 use crate::session_manager::SessionManager;
 use crate::shell::{ShellBus, ShellShard};
+use crate::store_identity::{own_cluster_uid, recovered_predecessors};
 use crate::sysinfo_probe::probe_system_stats;
 use crate::wire::{transport_kind_to_wire, usize_to_u32};
 use bytes::Bytes;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_GROUP_CODE,
-    GET_CONSUMER_GROUPS_CODE, GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE,
-    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
-    GET_USERS_CODE,
+    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
+    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::primitives::page::{WirePageCursor, WirePageQuery};
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -61,6 +62,7 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::DescribeOptionsResponse;
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -260,7 +262,11 @@ where
                 // read). Report the connection id with the "no user"
                 // sentinel + TCP default rather than impersonating root
                 // (user id 0 is a real user; server is 0-based).
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                              transport id, so the cast drops the shard tag and the nonce on purpose"
+                )]
                 ClientResponse {
                     client_id: transport_client_id as u32,
                     user_id: u32::MAX,
@@ -296,10 +302,7 @@ where
         )
         .collect::<Vec<_>>();
 
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        client.consumer_groups_count = consumer_groups.len() as u32;
-    }
+    client.consumer_groups_count = u32::try_from(consumer_groups.len()).unwrap_or(u32::MAX);
     ClientDetailsResponse {
         client,
         consumer_groups,
@@ -325,19 +328,20 @@ where
     SB: SuperblockStore + 'static,
 {
     let consumer_groups_count = info.vsr_client_id.map_or(0, |vsr_client_id| {
-        #[allow(clippy::cast_possible_truncation)]
         let count = shard
             .plane
             .metadata()
             .mux_stm
             .streams()
             .consumer_group_memberships(vsr_client_id)
-            .len() as u32;
-        count
+            .len();
+        u32::try_from(count).unwrap_or(u32::MAX)
     });
-    // The transport client id is a u128 `shard | boot nonce | seq`; the wire
-    // `client_id` is the u32 seq tail.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                  transport id, so the cast drops the shard tag and the nonce on purpose"
+    )]
     ClientResponse {
         client_id: info.client_id as u32,
         user_id: info.user_id.unwrap_or(u32::MAX),
@@ -388,6 +392,13 @@ where
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
             build_cluster_metadata_response(roster, shard, client_ip).to_bytes(),
         )),
+        GET_CLUSTER_IDENTITY_CODE => Ok(NonReplicatedResponse::Bytes(
+            ClusterIdentityResponse {
+                predecessors: recovered_predecessors(shard),
+                ..ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)))
+            }
+            .to_bytes(),
+        )),
         GET_STATS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_stats_response(shard, clients_count)?.to_bytes(),
         )),
@@ -433,8 +444,9 @@ where
             })
         }
         GET_PERSONAL_ACCESS_TOKENS_CODE => {
-            let _ = GetPersonalAccessTokensRequest::decode_from(body)
-                .map_err(|_| IggyError::InvalidCommand)?;
+            let _: GetPersonalAccessTokensRequest =
+                GetPersonalAccessTokensRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
             // Caller-scoped: both transport gates reject unauthenticated
             // callers before this read runs, so a missing id is a gate
             // bug; fail closed rather than serve another scope.
@@ -450,6 +462,12 @@ where
             ))
         }
         GET_CONSUMER_GROUP_CODE => build_consumer_group_response(shard, body),
+        GET_GEO_POSITIONS_CODE => Ok(NonReplicatedResponse::Bytes(
+            crate::link_positions::build_geo_positions_response(shard, body, user_id)?.to_bytes(),
+        )),
+        GET_SHADOW_PARTITION_CODE => Ok(NonReplicatedResponse::Bytes(
+            crate::link_shadow::build_shadow_partition_response(shard, body, user_id)?.to_bytes(),
+        )),
         GET_CONSUMER_GROUPS_CODE => Ok(NonReplicatedResponse::Bytes(
             build_consumer_groups_response(shard, body)?.to_bytes(),
         )),
@@ -1229,12 +1247,12 @@ fn partitions_page(
 /// Only readable streams count toward the scan budget, including those that miss the name filter.
 fn streams_page(
     streams: &StreamsInner,
-    page: WirePageQuery,
+    wire_page: WirePageQuery,
     budget: PageBudget,
     permissions: Option<&Permissions>,
     ordered: Option<&GrantsByCreation>,
 ) -> Result<(PageResponse<StreamResponse>, Vec<SkippedEntry>), IggyError> {
-    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(page)?;
+    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(wire_page)?;
     let start = WalkStart::try_from(&query)?;
     // A caller that reads no stream gets the last page without a walk it would only skip.
     let Some(permissions) = permissions else {
@@ -1445,10 +1463,10 @@ fn consumer_groups_page(
 /// cannot read them.
 fn users_page(
     users: &UsersInner,
-    page: WirePageQuery,
+    wire_page: WirePageQuery,
     budget: PageBudget,
 ) -> Result<(PageResponse<UserResponse>, Vec<SkippedEntry>), IggyError> {
-    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(page)?;
+    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(wire_page)?;
     let start = WalkStart::try_from(&query)?;
     let limit = query.limit as usize;
     let mut skipped = Vec::new();

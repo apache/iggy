@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The command that creates a topic.
 pub mod create_topic;
+/// The command that deletes a topic.
 pub mod delete_topic;
 
 use crate::{MAX_NAME_LENGTH, MAX_PARTITIONS_COUNT};

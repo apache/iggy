@@ -26,7 +26,12 @@ public enum GeoMode {
     /** A batch goes to the object store before it commits. */
     GEO("geo"),
     /** A batch is replicated first, and sealed segments go to the object store later. */
-    GEO_TIERED("geo_tiered");
+    GEO_TIERED("geo_tiered"),
+    /**
+     * A batch is replicated first, and sealed segments go to the cluster's own object store later. The other
+     * datacenters pull the committed messages over a link between the clusters.
+     */
+    GEO_LINK("geo_link");
 
     private final String value;
 

@@ -42,6 +42,7 @@ members = [
     "core/metadata",
     "core/object_store",
     "core/partitions",
+    "core/peer_link",
     "core/sdk",
     "core/server",
     "core/server_common",
@@ -190,6 +191,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
 gloo = "0.13"
 gloo-net = { version = "0.8.0", default-features = false, features = ["http", "json"] }
+gloo-timers = { version = "0.4.0", features = ["futures"] }
 governor = "0.10.4"
 harness_derive = { path = "core/harness_derive" }
 hash32 = "1.0.0"
@@ -255,6 +257,7 @@ papaya = "0.2.5"
 partitions = { path = "core/partitions" }
 passterm = "2.1.0"
 paste = "1.0"
+peer_link = { path = "core/peer_link" }
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.17"
 predicates = "3.1.4"

@@ -42,10 +42,16 @@ pub enum ViewWindowVerdict {
     /// Every op in the window links into the anchor.
     Proven,
     /// No entry at `op`, so nothing at or below it can be linked yet.
-    Hole { op: u64 },
+    Hole {
+        /// The highest op of the window with no entry.
+        op: u64,
+    },
     /// The entry at `op` belongs to a log the view discarded: it is not the one
     /// the op above chains to, or it is not the copy the WAL flush would write.
-    Break { op: u64 },
+    Break {
+        /// The highest op of the window whose entry does not chain.
+        op: u64,
+    },
 }
 
 /// Walk `(floor, through]` top-down from `anchor_parent`, the checksum the view's
@@ -75,6 +81,10 @@ pub fn view_window_verdict(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::{ViewWindowVerdict, view_window_verdict};
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};

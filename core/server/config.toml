@@ -1910,6 +1910,50 @@ handshake_grace = "10 s"
 # partitions wait for the positions of every peer.
 # A geo topic can set its own with the topic option of the same name.
 #positions_resume_timeout = "10 s"
+# How the link pulls the geo_link topics of the peers in [geo.peers.link], the
+# same for every peer. Each shard reads, with FetchMessages, the partitions of
+# the linked shadow topics whose log this node leads, one read per origin node
+# that leads them.
+# How long the origin holds a read that finds no new message. The origin
+# shortens a longer wait to its own sharding.deferred_poll_max_wait. A read
+# returns as soon as one of its partitions has a message, so this does not
+# delay messages. At most 10 min.
+#link_read_wait = "5 s"
+# The most bytes of messages one read returns over all of its partitions.
+#link_read_bytes = "16 MiB"
+# The most bytes of messages of one partition in one read. At most
+# link_read_bytes.
+#link_partition_read_bytes = "1 MiB"
+# The most partitions of one origin node that one read names. From 1 to 1000.
+#link_partitions_per_read = 32
+# How many reads of one partition the link keeps at the origin at once. With
+# more than one, the reads of a partition form a chain that the origin answers
+# in turn: each read starts where the one before it ends, so a message that
+# commits while an answer travels to this node finds the next read already
+# waiting at the origin, and a partition gets up to this many reads of
+# link_partition_read_bytes per round trip. 1 sends the next read of a
+# partition only after the answer to the last one came back, which delays a
+# message by up to one round trip under load. Each read waits at the origin as
+# a deferred poll of this node's session, which the origin's
+# deferred_poll_max_pending_per_session bounds. From 1 to 32.
+#link_reads_in_flight = 4
+# How often, at most, the link stores on the origin the offset up to which
+# each linked shadow partition holds the origin's messages, as an offset of
+# the origin topic's consumer group "__link_<this origin>". The origin keeps
+# every message above it, so a lagging or stopped peer holds the origin's
+# retention.
+#link_position_interval = "1 s"
+# How much longer than a geo_link topic's message_expiry the position of a
+# peer keeps the messages that the peer did not pull yet. Past it, retention
+# removes them whatever the peer's position, and the peer skips them when it
+# returns. Only the primary of each partition reads it. No effect on a topic
+# that never expires. "0 s" keeps nothing past the expiry.
+#link_hold_max_age = "7 days"
+# How many bytes more than its share of max_topic_size each partition of a
+# geo_link topic keeps for a peer that did not pull them yet. "unlimited", the
+# default, lets the peers hold the size without limit. No effect on a topic
+# without a max_topic_size.
+#link_hold_max_size = "unlimited"
 # The cluster_uid of a cluster that lost every disk, as the store identity
 # object "<prefix>/meta/identity" names it, whose geo topics this cluster
 # takes back from that store. Only replica 0 reads it: set it there, in the
@@ -1925,6 +1969,15 @@ handshake_grace = "10 s"
 # names, at the offsets their writer expected: false takes back exactly the
 # messages the store proves committed and drops the rest.
 #recover_unproven = true
+# Whether the recovery takes the geo_link topics back while a linked peer
+# gives no answer. Only the shadow topics of the peers hold the messages a
+# geo_link topic committed past its last sealed segment in the store, and any
+# peer may hold the most. With false, the default, the recovery waits: it
+# restores nothing, retries every 5 s and logs why, until every peer answers.
+# With true it takes the longest tail of the peers that answered, or restarts
+# at the end of the store, and the shadows that hold more report
+# "origin_lost_tail". Set it only once those peers cannot come back.
+#recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
 # puts, deletes or creates an object there, so read-only credentials are
@@ -1942,10 +1995,17 @@ handshake_grace = "10 s"
 # until it restarts. A peer that does not answer never stops the boot. The
 # gauges geo_peer_identity_verified and geo_peer_unreachable show each peer by
 # its origin.
+#
+# A peer has a store, a link or both. The store serves the peer's topics in
+# the geo mode, and the link, [geo.peers.link] below, pulls its topics in the
+# geo_link mode. A peer with only one of them serves only the topics of that
+# mode.
 #[[geo.peers]]
 # The peer's own geo.origin.
 #origin = "dc-b"
-# "fs" (a directory), "s3" or "gcs".
+# "fs" (a directory), "s3" or "gcs". "none", the default, is a peer that this
+# cluster only dials: it needs [geo.peers.link], takes none of the store keys
+# below, and this cluster follows none of its topics in the geo mode.
 #backend = "s3"
 # The peer's tiered_storage.prefix.
 #prefix = "iggy"
@@ -2012,6 +2072,59 @@ handshake_grace = "10 s"
 #endpoint = ""
 #auth = "auto"
 #service_account_key = ""
+# The link to the peer: how this cluster dials it to pull the topics that the
+# peer writes in the geo_link mode. The link is a client of the peer. It
+# connects to the TCP listeners that the peer's nodes serve clients on, logs
+# in as a user of the peer, and checks that the cluster it reached has the
+# origin above. Without addresses, the default, the peer has no link: this
+# cluster adopts the geo_link topics it finds in the peer's store and pulls
+# nothing into them until a link is set.
+#[geo.peers.link]
+# Where the link first connects: the client TCP listener of some of the peer's
+# nodes, each as "host:port", at most 32. The link learns the other nodes from
+# the peer. As an environment variable:
+# IGGY_GEO_PEERS_0_LINK_ADDRESSES='["dc-b-1.example.com:8090"]'.
+#addresses = ["dc-b-1.example.com:8090", "dc-b-2.example.com:8090"]
+# The user of the peer cluster that the link logs in as, and its password, or
+# a personal access token of such a user. With both, the link logs in with the
+# token. The user needs the permission to read the peer's geo topics and to
+# manage them: the link creates its consumer group on each of them and stores
+# its position there, and a group whose name starts with __link_ on a geo_link
+# topic takes the permission that deletes the topic's segments. Set the
+# password or the token in the environment, for the first peer with
+# IGGY_GEO_PEERS_0_LINK_PASSWORD or IGGY_GEO_PEERS_0_LINK_TOKEN, rather than in
+# this file. The printed configuration never shows them.
+#username = ""
+#password = ""
+#token = ""
+# How long the link waits for a connection to one address, the TLS handshake
+# included, before it tries the next.
+#connect_timeout = "5 s"
+# How long the link waits for the answer to one request before it drops the
+# connection. A pull waits on the peer for new messages for less than this.
+# At least 1 s.
+#request_timeout = "30 s"
+# The cluster_uid of the cluster that recovered the peer after it lost every
+# disk, as 32 lowercase hex digits: successor_cluster_uid of the recovery
+# report, which this node's warning names too. The link follows that cluster,
+# and no other, as the successor of the peer's cluster. A cluster restored from
+# a copy of the peer's bucket claims the same succession, and only the
+# operator can tell the two apart when this cluster does not read the peer's
+# bucket. Empty, the default, follows no successor of a peer that this cluster
+# only dials. For a peer whose bucket it reads, the recovery record there
+# proves the successor, and a set value must name the same cluster. As an
+# environment variable: IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID.
+#accept_successor_uid = ""
+# TLS of the link. Turn it on when the peer's TCP listeners use TLS. ca_file
+# is a PEM file of the certificate authorities that sign the certificates of
+# the peer's nodes; empty verifies against the public authorities that the
+# server is built with. domain is the name that the certificate of every node
+# of the peer must carry; empty verifies each node against the host the link
+# dialled.
+#[geo.peers.link.tls]
+#enabled = false
+#ca_file = ""
+#domain = ""
 
 # This node's own client-facing identity, used when 'cluster.enabled' is false.
 [node]
@@ -2038,5 +2151,9 @@ handshake_grace = "10 s"
 # cluster the same disk size, or watch 'data_disk_below_free_space_reserve' on
 # each node.
 #
-# "0" disables the reserve.
+# "0" disables the reserve, and its metrics are absent. While the data disk
+# reports no size, as ramfs and a tmpfs mounted with size=0 do, the reserve
+# refuses nothing, 'data_disk_below_free_space_reserve' is 0, and
+# 'data_disk_free_bytes' is absent. That gauge is also absent before the
+# first sample of the disk.
 free_space_reserve = "1 GiB"

@@ -1,0 +1,77 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: server-start-no-quorum
+description: >-
+  Start replica 0 of a two-node roster whose replica 1 never starts. It answers pings but
+  refuses every sign-in at the deadline of the call (error 58).
+inputs:
+  name:
+    description: "Name of the lane, which names the cluster and the data directory"
+    required: true
+outputs:
+  tcp_address:
+    description: "TCP address of the node"
+    value: ${{ steps.server.outputs.tcp_address }}
+  pid_file:
+    description: "Path to PID file"
+    value: ${{ steps.server.outputs.pid_file }}
+  log_file:
+    description: "Path to log file"
+    value: ${{ steps.server.outputs.log_file }}
+
+runs:
+  using: "composite"
+  steps:
+    # Two unpinned shards, as in scripts/run-conformance-tests.sh: one sign-in needs neither a
+    # pinned shard nor the inboxes of every core.
+    - name: Start Iggy server (no quorum)
+      id: server
+      uses: ./.github/actions/utils/server-start
+      with:
+        bin: target/debug/iggy-server
+        replica-id: "0"
+        tcp_address: 127.0.0.1:8093
+        http_address: 127.0.0.1:3003
+        pid-file: ${{ runner.temp }}/iggy-server-no-quorum.pid
+        log-file: ${{ runner.temp }}/iggy-server-no-quorum.log
+      env:
+        IGGY_PATH: ${{ runner.temp }}/iggy-${{ inputs.name }}-no-quorum-data
+        IGGY_SHARDING_CPU_ALLOCATION: "2"
+        IGGY_SHARDING_PIN_CORES: "false"
+        IGGY_QUIC_ADDRESS: 127.0.0.1:8083
+        IGGY_WEBSOCKET_ADDRESS: 127.0.0.1:8073
+        IGGY_CLUSTER_ENABLED: "true"
+        IGGY_CLUSTER_NAME: ${{ inputs.name }}-no-quorum
+        IGGY_CLUSTER_NODES_0_NAME: no-quorum-node
+        IGGY_CLUSTER_NODES_0_IP: 127.0.0.1
+        IGGY_CLUSTER_NODES_0_REPLICA_ID: "0"
+        IGGY_CLUSTER_NODES_0_PORTS_TCP: "8093"
+        IGGY_CLUSTER_NODES_0_PORTS_QUIC: "8083"
+        IGGY_CLUSTER_NODES_0_PORTS_HTTP: "3003"
+        IGGY_CLUSTER_NODES_0_PORTS_WEBSOCKET: "8073"
+        IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA: "8193"
+        IGGY_CLUSTER_NODES_1_NAME: absent-node
+        IGGY_CLUSTER_NODES_1_IP: 127.0.0.1
+        IGGY_CLUSTER_NODES_1_REPLICA_ID: "1"
+        IGGY_CLUSTER_NODES_1_PORTS_TCP: "8094"
+        IGGY_CLUSTER_NODES_1_PORTS_QUIC: "8084"
+        IGGY_CLUSTER_NODES_1_PORTS_HTTP: "3004"
+        IGGY_CLUSTER_NODES_1_PORTS_WEBSOCKET: "8074"
+        IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA: "8194"
+        IGGY_CLUSTER_AUTH_ENABLED: "true"
+        IGGY_CLUSTER_AUTH_SHARED_SECRET: ${{ inputs.name }}-no-quorum-shared-secret-0123456789

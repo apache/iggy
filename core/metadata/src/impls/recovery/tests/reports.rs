@@ -24,7 +24,6 @@ use server_common::tracing_capture::{LoggedEvent, logged_events_while};
 /// Journals ops 1 to 3 as `recover_journal_only` does, so replay applies
 /// ops 1 and 2 and the WAL proves commit 2. The first `unsealed` ops have
 /// no body checksum, as a build from before sealing wrote them.
-#[allow(clippy::future_not_send)]
 async fn journal_ops_one_to_three(metadata_dir: &Path, unsealed: u64) {
     let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
         .await

@@ -254,6 +254,7 @@ type UpdateTopic struct {
 	TombstoneGrace               *iggcon.Duration
 	PositionsResumeTimeout       *iggcon.Duration
 	LongTermRewriteMaxInterval   *iggcon.Duration
+	GeoMode                      *iggcon.GeoMode
 	ReadCacheSize                *uint64
 	ReadAhead                    *uint64
 	Reset                        []iggcon.TopicOptionKey
@@ -297,6 +298,9 @@ func (u *UpdateTopic) MarshalBinary() ([]byte, error) {
 		geoDuration{iggcon.TopicOptionPositionsResumeTimeout, u.PositionsResumeTimeout},
 		geoDuration{iggcon.TopicOptionLongTermRewriteMaxInterval, u.LongTermRewriteMaxInterval},
 	)
+	if u.GeoMode != nil {
+		typed = append(typed, iggcon.GeoModeOption(*u.GeoMode))
+	}
 	if u.ReadCacheSize != nil {
 		typed = append(typed, uint64Option(string(iggcon.TopicOptionReadCacheSize), *u.ReadCacheSize))
 	}

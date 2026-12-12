@@ -69,7 +69,7 @@
 //! The baseline uses its extracted config and a test-only launcher that maps
 //! current harness environment names to the baseline's system-prefixed names.
 //! The verify half copies supported values into the current schema and points
-//! IGGY_CONFIG_PATH at the result. Removed settings stay out of the
+//! `IGGY_CONFIG_PATH` at the result. Removed settings stay out of the
 //! replacement config. This isolates storage compatibility from the
 //! deliberately breaking public configuration rename.
 //!
@@ -97,13 +97,14 @@ use iggy_common::wire_conversions::{
     identifier_to_wire, resource_options_from_wire, resource_options_to_wire,
 };
 use integration::harness::{
-    TestHarness, TestServerConfig, USER_PASSWORD, disk, resolve_config_paths,
+    TestHarness, TestServerConfig, USER_PASSWORD, cargo_bin_path, disk, resolve_config_paths,
     wait_for_consumer_group_assignment,
 };
 use serde::{Deserialize, Serialize};
 use serial_test::parallel;
 use server_common::diagnostics::PARTITION_REFUSED_MARKER;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -529,9 +530,7 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
     for kind in ["consumers", "groups"] {
         let dir = partition.join("offsets").join(kind);
         wait_until(&format!("the {kind} offset to reach disk"), async || {
-            let count = fs::read_dir(&dir)
-                .map(|entries| entries.flatten().count())
-                .unwrap_or(0);
+            let count = fs::read_dir(&dir).map_or(0, |entries| entries.flatten().count());
             if count > 0 {
                 Ok(())
             } else {
@@ -700,9 +699,10 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
 
     let baseline_files = disk::collect_comparable_files(&data_path, false);
     assert!(
-        baseline_files
-            .keys()
-            .any(|rel| rel.starts_with("streams/") && rel.ends_with(".log")),
+        baseline_files.keys().any(|rel| rel.starts_with("streams/")
+            && Path::new(rel)
+                .extension()
+                .is_some_and(|extension| extension == "log")),
         "the baseline wrote no segment .log under {}, so the byte comparison would be vacuous \
          (found: {:?})",
         data_path.display(),
@@ -1119,6 +1119,129 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
     );
 }
 
+#[test]
+#[parallel]
+#[ignore = "requires a checkpointed compatibility seed with a referenced stream segment"]
+fn given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation() {
+    assert_preflight_handles_damage(&baseline_data_directory());
+}
+
+#[tokio::test]
+#[parallel]
+async fn given_a_stopped_current_replica_when_preflighting_should_detect_damage_and_preserve_its_files()
+ {
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(1)
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(HashMap::from([(
+                    "IGGY_METADATA_JOURNAL_SLOTS".to_owned(),
+                    JOURNAL_SLOTS.to_owned(),
+                )]))
+                .build(),
+        )
+        .build()
+        .unwrap();
+    harness.start().await.unwrap();
+    let client = harness.tcp_root_client().await.unwrap();
+    let directory = harness.server().data_path();
+    for index in 0..SEED_STREAMS {
+        client
+            .create_stream(
+                &format!("preflight-{index}"),
+                &StreamCreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(client);
+    harness.stop().await.unwrap();
+    assert_preflight_handles_damage(&directory);
+}
+
+fn assert_preflight_handles_damage(source: &Path) {
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join("preflight.toml");
+    fs::write(&config, include_str!("../../../server/config.toml")).unwrap();
+    let server =
+        cargo_bin_path("iggy-server").expect("build the candidate server before preflight");
+    let metadata = source.join("metadata");
+    let segment = fs::read_dir(&metadata)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_string_lossy().starts_with("streams-"))
+        .expect("the seed contains a checkpoint stream segment");
+    let recognized_old_marker = b"IGGY-REVISION-CHECKSUMS-1\n";
+
+    for (case, expected_error) in [
+        ("intact", None),
+        ("old-marker", None),
+        ("missing-segment", Some("snapshot I/O error")),
+        ("corrupt-segment", Some("snapshot checksum mismatch")),
+        ("corrupt-snapshot", Some("snapshot checksum mismatch")),
+        ("torn-wal", Some("leftover bytes shorter than a header")),
+    ] {
+        let directory = fixture.path().join(case);
+        copy_directory(source, &directory);
+        let local = directory.join("metadata");
+        if matches!(case, "old-marker" | "corrupt-snapshot") {
+            fs::write(directory.join(STORAGE_FORMAT_FILE), recognized_old_marker).unwrap();
+        }
+        match case {
+            "missing-segment" => fs::remove_file(local.join(&segment)).unwrap(),
+            "corrupt-segment" => flip_first_byte(&local.join(&segment)),
+            "corrupt-snapshot" => flip_first_byte(&local.join("snapshot.bin")),
+            "torn-wal" => {
+                let path = local.join("journal.wal");
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.push(255);
+                fs::write(&path, bytes).unwrap();
+            }
+            _ => {}
+        }
+        let before = every_file(&directory);
+        let mut command = assert_cmd::Command::new(&server);
+        command
+            .arg("--storage-preflight")
+            .env(CONFIG_PATH_ENV, &config)
+            .env("IGGY_PATH", &directory)
+            .env("IGGY_METADATA_JOURNAL_SLOTS", JOURNAL_SLOTS)
+            .timeout(REFUSAL_DEADLINE);
+        let assertion = command.assert();
+        if let Some(expected_error) = expected_error {
+            let output = assertion.failure().get_output().stderr.clone();
+            let diagnostic = String::from_utf8_lossy(&output);
+            assert!(
+                diagnostic.contains(expected_error),
+                "{case}: expected {expected_error:?}, got {diagnostic}"
+            );
+            if matches!(case, "missing-segment" | "corrupt-segment") {
+                assert!(
+                    diagnostic.contains(&*segment.to_string_lossy()),
+                    "{case}: no referenced segment identity in {diagnostic}"
+                );
+            }
+        } else {
+            let output = assertion.success().get_output().stdout.clone();
+            assert!(
+                String::from_utf8_lossy(&output).contains("Local metadata preflight passed"),
+                "{case}: expected the preflight success report"
+            );
+        }
+        assert!(
+            every_file(&directory) == before,
+            "{case} changed source files"
+        );
+        println!("Local metadata preflight {case} preserved all regular files.");
+    }
+}
+
+fn flip_first_byte(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
 /// Every file under `root`, by its path below `root`, with its bytes.
 fn every_file(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
@@ -1330,17 +1453,14 @@ fn baseline_launcher(directory: &Path, binary: &str, baseline: &toml::Value) -> 
             let suffix = path.to_uppercase();
             let current = format!("IGGY{suffix}");
             let legacy = format!("IGGY_SYSTEM{suffix}");
-            output.push_str(&format!("if [ \"${{{current}+set}}\" = set ]; then export {legacy}=\"${{{current}}}\"; unset {current}; fi\n"));
+            writeln!(output, "if [ \"${{{current}+set}}\" = set ]; then export {legacy}=\"${{{current}}}\"; unset {current}; fi").unwrap();
         }
     }
     let mut script = String::from("#!/bin/sh\n");
     if let Some(system) = baseline.get("system") {
         mappings(system, "", &mut script);
     }
-    script.push_str(&format!(
-        "exec '{}' \"$@\"\n",
-        binary.replace('\'', "'\\''")
-    ));
+    writeln!(script, "exec '{}' \"$@\"", binary.replace('\'', "'\\''")).unwrap();
     let path = directory.join("baseline-server");
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1427,6 +1547,10 @@ fn message_id_for(offset: u64) -> u128 {
 
 /// One value of each of four kinds. Fixed width, so every message costs the
 /// same header bytes and the segment math in [`MESSAGES_PER_SEGMENT`] holds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the ratio header only needs one fixed value per offset, and the cast rounds the same way on every run"
+)]
 fn user_headers_for(offset: u64) -> BTreeMap<HeaderKey, HeaderValue> {
     BTreeMap::from([
         (
@@ -1522,7 +1646,7 @@ async fn create_token(client: &IggyClient, name: &str, expiry_secs: u64) -> Seed
 }
 
 /// Stream id to name, the identity the metadata plane must recover.
-async fn stream_catalog(client: &impl StreamClient) -> BTreeMap<u32, String> {
+async fn stream_catalog(client: &(impl StreamClient + Sync)) -> BTreeMap<u32, String> {
     client
         .get_streams()
         .await
@@ -1808,15 +1932,17 @@ fn partition_dir(data_path: &Path, stream_id: u32, topic_id: u32, partition_id: 
 /// Segment log file names in a partition directory, in offset order (they are
 /// zero-padded base offsets, so lexical order is offset order).
 fn segment_logs(partition: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(partition)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".log"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut names: Vec<String> = fs::read_dir(partition).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "log")
+            })
+            .collect()
+    });
     names.sort();
     names
 }

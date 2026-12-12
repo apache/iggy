@@ -18,7 +18,11 @@
 //! A throwaway PKI for the TLS suites, minted per test so nothing checked in can expire.
 //!
 //! Compiled into each integration test binary via `#[path]`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

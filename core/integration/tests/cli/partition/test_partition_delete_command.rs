@@ -38,7 +38,7 @@ struct TestPartitionDeleteCmd {
 }
 
 impl TestPartitionDeleteCmd {
-    fn new(
+    const fn new(
         stream_name: String,
         topic_name: String,
         partitions_count: u32,
@@ -105,7 +105,7 @@ impl IggyCmdTestCase for TestPartitionDeleteCmd {
         let mut partitions = String::from("partition");
         if self.new_partitions > 1 {
             partitions.push('s');
-        };
+        }
 
         let message = format!(
             "Executing delete {} {partitions} for topic with ID: {} and stream with ID: {}\nDeleted {} {partitions} for topic with ID: {} and stream with ID: {}\n",
@@ -195,13 +195,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["partition", "delete", "--help"],
-            format!(
-                r#"Delete partitions for the specified topic ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["partition", "delete", "--help"],
+        format!(
+            r"Delete partitions for the specified topic ID
 and stream ID based on the given count.
 
 Stream ID can be specified as a stream name or ID
@@ -232,22 +231,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["partition", "delete", "-h"],
-            format!(
-                r#"Delete partitions for the specified topic ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["partition", "delete", "-h"],
+        format!(
+            r"Delete partitions for the specified topic ID
 and stream ID based on the given count.
 
 {USAGE_PREFIX} partition delete <STREAM_ID> <TOPIC_ID> <PARTITIONS_COUNT>
@@ -259,8 +256,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

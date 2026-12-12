@@ -37,7 +37,8 @@
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::submit::{CompletionRelays, handle_metadata_submit};
 use crate::dispatch::{
-    ActiveClientRequests, ClientRequestQueues, enqueue_client_request, upgrade_shard_handle,
+    ActiveClientRequests, ClientDispatch, ClientRequestQueue, ClientRequestQueues,
+    enqueue_client_request, upgrade_shard_handle,
 };
 use crate::session_manager::SessionManager;
 use crate::shell::{ShellBus, ShellShardHandle};
@@ -107,8 +108,9 @@ where
             // has buffered spawn a second drain over the same queue. The drain
             // task's own guard covers every exit, the panic compio catches
             // included.
-            queues_for_disconnect.borrow_mut().remove(&client_id);
-            sessions_for_disconnect
+            let _: Option<ClientRequestQueue> =
+                queues_for_disconnect.borrow_mut().remove(&client_id);
+            let _: Option<(u128, u64)> = sessions_for_disconnect
                 .borrow_mut()
                 .remove_connection(client_id);
         }));
@@ -158,6 +160,16 @@ where
         }
     }
 
+    fn on_replica_link_message(
+        &self,
+        link: message_bus::ReplicaLinkId,
+        message: Message<GenericHeader>,
+    ) {
+        if let Some(shard) = upgrade_shard_handle(&self.shard_handle) {
+            shard.dispatch_from_replica_link(link, message);
+        }
+    }
+
     fn on_client_request(&self, client_id: u128, message: Message<GenericHeader>) {
         if matches!(
             message.header().command,
@@ -168,9 +180,11 @@ where
         enqueue_client_request(
             &self.bus,
             &self.shard_handle,
-            &self.sessions,
-            &self.server_config,
-            &self.queues,
+            ClientDispatch {
+                sessions: &self.sessions,
+                server_config: &self.server_config,
+                queues: &self.queues,
+            },
             &self.active,
             client_id,
             message,
@@ -191,28 +205,34 @@ where
     }
 
     fn on_list_clients(&self, reply: ListClientsReply) {
+        // A gather past its deadline dropped its receiver and already reports
+        // the list as incomplete, so a failed send needs no handling.
         match reply {
             ListClientsReply::Clients(reply) => {
-                let _ = reply.try_send(self.sessions.borrow().iter_clients().collect());
+                let _: Option<()> = reply
+                    .try_send(self.sessions.borrow().iter_clients().collect())
+                    .ok();
             }
             ListClientsReply::Sessions(reply) => {
-                let _ = reply.try_send(
-                    self.sessions
-                        .borrow()
-                        .iter_consumer_sessions(
-                            if self.server_config.heartbeat.enabled {
-                                self.server_config.heartbeat.session_timeout()
-                            } else {
-                                Duration::MAX
-                            },
-                            self.bus.monotonic_now(),
-                            self.bus.realtime_micros(),
-                        )
-                        .collect(),
-                );
+                let _: Option<()> = reply
+                    .try_send(
+                        self.sessions
+                            .borrow()
+                            .iter_consumer_sessions(
+                                if self.server_config.heartbeat.enabled {
+                                    self.server_config.heartbeat.session_timeout()
+                                } else {
+                                    Duration::MAX
+                                },
+                                self.bus.monotonic_now(),
+                                self.bus.realtime_micros(),
+                            )
+                            .collect(),
+                    )
+                    .ok();
             }
             ListClientsReply::Count(reply) => {
-                let _ = reply.try_send(self.sessions.borrow().client_count());
+                let _: Option<()> = reply.try_send(self.sessions.borrow().client_count()).ok();
             }
         }
     }

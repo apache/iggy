@@ -15,7 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::future_not_send)]
+//! The Apache Iggy server: boot, client sessions, dispatch to the shards, the
+//! HTTP API, the partition reconciler, consumer groups and the background
+//! loops of each shard. The `iggy-server` binary and the simulator build on it.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every server shard and its sessions live on one compio shard thread, and their \
+              futures hold `Rc`, `Cell` and `RefCell` state that never crosses threads"
+)]
 
 use iggy_common::SemanticVersion;
 #[cfg(all(feature = "mimalloc", not(feature = "disable-mimalloc")))]
@@ -31,8 +39,9 @@ use mimalloc as _;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// The version of this server build, from its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSION);
+pub(crate) const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSION);
 pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-METADATA-SEGMENTS-1\n";
 
 // Visibility rule: `pub` = named external consumer. main.rs consumes
@@ -57,6 +66,7 @@ pub(crate) mod consumer_group;
 pub use consumer_group::liveness::run as run_consumer_group_liveness;
 pub use dispatch::session_ops::run_heartbeat_verifier;
 pub(crate) mod dispatch;
+pub(crate) mod fetch_chains;
 pub(crate) mod namespace;
 pub(crate) mod pat;
 pub(crate) mod reply_frame;
@@ -74,12 +84,16 @@ pub(crate) mod wire;
 pub(crate) mod http;
 
 // background: per-shard maintenance loops.
+pub(crate) mod geo_links;
 pub(crate) mod geo_passes;
 pub use geo_passes::GeoPasses;
 pub(crate) mod geo_peers;
 pub use geo_peers::{ServedPeer, serve_peers};
 pub(crate) mod geo_topics;
 pub(crate) mod incarnation_deletes;
+pub(crate) mod link_positions;
+pub(crate) mod link_shadow;
+pub(crate) mod link_topics;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;
@@ -99,9 +113,13 @@ pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
 pub(crate) mod shadow_topics;
 pub use shadow_topics::peer_log_of;
+/// The record of a metadata voter transition that this node keeps on disk,
+/// and the roster that the cluster formed with.
 pub mod metadata_bootstrap;
+/// The voters that this node retired as lost, kept on disk in `retired.nodes`.
 pub mod retired_nodes;
 pub(crate) mod snapshot;
+/// The identity of this node's disk, minted once in `storage.identity`.
 pub mod storage_identity;
 pub(crate) mod store_identity;
 pub use store_identity::{TierHandlers, own_cluster_uid};
@@ -113,9 +131,12 @@ pub(crate) mod upload_sweep;
 // support: shared plumbing.
 pub(crate) mod cluster_meta;
 pub(crate) mod external_auth;
+/// How a node outside the static roster joins a cluster, and the admission
+/// it keeps on disk.
 pub mod join;
 pub(crate) mod partition_helpers;
 pub use partition_helpers::{GroupPlacement, ResolvedGroup};
+/// The errors of boot and of the shard runtime.
 pub mod server_error;
 pub(crate) mod sysinfo_probe;
 
@@ -134,13 +155,17 @@ mod tests {
     /// backing capacity. That counts the real block only while the backing
     /// capacity is the block that mimalloc reserved.
     #[compio::test]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        unsafe_code,
+        reason = "`usable_size` needs a pointer into a live block of the global allocator: \
+                  mimalloc is that allocator under this `cfg`, and `buffer` keeps its block alive"
+    )]
     async fn given_journal_buffers_when_mimalloc_allocates_them_should_charge_the_whole_block() {
         for frame_len in FRAME_LENS {
             let frame = Message::<GenericHeader>::new(frame_len).transmute_header(
                 |_, h: &mut GenericHeader| {
                     h.command = Command::Ping;
-                    h.size = frame_len as u32;
+                    h.size = u32::try_from(frame_len).unwrap();
                 },
             );
             let mut wire = frame.as_slice();

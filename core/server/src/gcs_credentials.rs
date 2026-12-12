@@ -139,6 +139,11 @@ impl Refresh for GcsRefresh {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code drops the values that it does not check with `let _`"
+)]
 mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;

@@ -132,6 +132,10 @@ async fn given_a_replicating_cluster_when_scraping_should_report_replica_reads_a
         let metrics = scrape(&http).await;
         let reads = shard_counter(&metrics, "replica_socket_reads_total", LINK_SHARD);
         let frames = shard_counter(&metrics, "replica_inbound_frames_total", LINK_SHARD);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "the ratio only formats a log line with two decimals, where the rounding of the casts does not show"
+        )]
         if let (Some(reads), Some(frames)) = (reads, frames)
             && reads > 0
             && frames > 0

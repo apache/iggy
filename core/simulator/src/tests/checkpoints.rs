@@ -16,6 +16,12 @@
 // under the License.
 
 use super::*;
+use crate::workload::{
+    FaultInjector, Workload,
+    actions::Action,
+    options::{ActionWeights, WorkloadOptions},
+    run_with_faults,
+};
 
 /// Partitions that every shard tick of `sim` visited, since its start.
 fn partition_tick_visits(sim: &Simulator) -> u64 {
@@ -186,31 +192,10 @@ fn given_registered_client_when_solo_replica_restarts_should_recover_session_fro
 /// at commit, so the promoted primary knows the watermark its predecessor
 /// established -- that inheritance is what this test proves.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn failover_retry_absorbed_by_partition_dedup() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
-    let replica_count: u8 = 5;
     let client_id: u128 = 1;
-    let network_opts = packet::PacketSimulatorOptions {
-        node_count: replica_count,
-        client_count: 1,
-        ..packet::PacketSimulatorOptions::default()
-    };
-
-    let mut sim = Simulator::new(
-        replica_count as usize,
-        std::iter::once(client_id),
-        network_opts,
-    );
-    let client = SimClient::new(client_id);
     let ns = IggyNamespace::new(1, 1, 0);
-    sim.init_partition(ns);
-    sim.register_client_with_primary(&client);
+    let (mut sim, client) = dedup_cluster(client_id, ns);
 
     // Same `(client, session, request)` for replay; mirrors SDK's
     // connection-loss retry.
@@ -321,6 +306,33 @@ fn failover_retry_absorbed_by_partition_dedup() {
         committed, offset_after_original,
         "duplicate must not append a second copy"
     );
+}
+
+/// A five-replica cluster with `client_id` registered and the partition `ns`
+/// initialized.
+fn dedup_cluster(client_id: u128, ns: IggyNamespace) -> (Simulator, SimClient) {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+
+    let replica_count: u8 = 5;
+    let network_opts = packet::PacketSimulatorOptions {
+        node_count: replica_count,
+        client_count: 1,
+        ..packet::PacketSimulatorOptions::default()
+    };
+
+    let mut sim = Simulator::new(
+        replica_count as usize,
+        std::iter::once(client_id),
+        network_opts,
+    );
+    let client = SimClient::new(client_id);
+    sim.init_partition(ns);
+    sim.register_client_with_primary(&client);
+    (sim, client)
 }
 
 /// With a positive crash probability
@@ -785,109 +797,7 @@ fn given_an_idle_cluster_that_loses_a_replica_when_ticks_visit_every_partition_s
 /// alongside the traces because a trace can match while the faults behind it
 /// differ.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn fault_runs_replay_from_their_seed() {
-    use crate::workload::{
-        FaultInjector, Workload,
-        actions::Action,
-        options::{ActionWeights, WorkloadOptions},
-        run_with_faults,
-    };
-
-    fn replica_visits(replica: &SimReplica) -> u64 {
-        replica
-            .shards
-            .iter()
-            .map(|shard| shard.metrics().partition_tick_visits_value())
-            .sum()
-    }
-
-    // `(replies, schedule_hash, crashes, restarts)` for one run, with ticks
-    // that visit every partition when `every_partition` is set, and the
-    // partition visits of its ticks after the first.
-    fn fault_run(seed: u64, every_partition: bool) -> ((u64, u64, u64, u64), u64) {
-        let replica_count: u8 = 3;
-        let client_id: u128 = 1;
-        let mut sim = Simulator::new(
-            usize::from(replica_count),
-            std::iter::once(client_id),
-            packet::PacketSimulatorOptions {
-                node_count: replica_count,
-                client_count: 1,
-                seed,
-                packet_loss_probability: 0.02,
-                ..packet::PacketSimulatorOptions::default()
-            },
-        );
-        if every_partition {
-            sim.visit_every_partition();
-        }
-        let client = SimClient::new(client_id);
-        let ns = server_common::sharding::IggyNamespace::new(1, 1, 0);
-        sim.init_partition(ns);
-        sim.register_client_with_primary(&client);
-
-        let mut options = WorkloadOptions::new(seed, replica_count, vec![ns]);
-        options.crash_per_tick_ratio = 0.02;
-        options.restart_per_tick_ratio = 0.08;
-        options.spare_primary = false;
-        options.weights = ActionWeights::new(&[
-            (Action::CreateStream, 30),
-            (Action::SendMessages, 50),
-            (Action::StoreConsumerOffset, 20),
-        ]);
-        let mut workload = Workload::new(options);
-        let mut injector = FaultInjector::new(seed, replica_count);
-        let clients = [client];
-        let mut invariants = crate::workload::invariants::Invariants::new();
-        let mut replies = 0;
-        let mut visits = 0;
-        // One tick per call, so the visits of each tick are read before a
-        // restart drops the shards of its replica and their counters.
-        for tick in 0..3_000 {
-            let before: Vec<_> = sim
-                .replicas
-                .iter()
-                .map(|replica| (replica.metadata_incarnation, replica_visits(replica)))
-                .collect();
-            replies += run_with_faults(
-                &mut sim,
-                &mut workload,
-                &clients,
-                1,
-                u64::MAX,
-                &mut injector,
-                &mut invariants,
-            );
-            // The invariants read every partition after a tick, so a read
-            // that woke them shows from the second tick on.
-            if tick > 0 {
-                visits += sim
-                    .replicas
-                    .iter()
-                    .zip(before)
-                    .map(|(replica, (incarnation, earlier))| {
-                        let counted = if replica.metadata_incarnation == incarnation {
-                            earlier
-                        } else {
-                            0
-                        };
-                        replica_visits(replica) - counted
-                    })
-                    .sum::<u64>();
-            }
-        }
-        (
-            (
-                replies,
-                sim.schedule_hash(),
-                injector.crashes(),
-                injector.restarts(),
-            ),
-            visits,
-        )
-    }
-
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -928,6 +838,100 @@ fn fault_runs_replay_from_their_seed() {
         "two seeds produced the same trace, so the seed is not reaching the \
          injector"
     );
+}
+
+fn replica_visits(replica: &SimReplica) -> u64 {
+    replica
+        .shards
+        .iter()
+        .map(|shard| shard.metrics().partition_tick_visits_value())
+        .sum()
+}
+
+// `(replies, schedule_hash, crashes, restarts)` for one run, with ticks
+// that visit every partition when `every_partition` is set, and the
+// partition visits of its ticks after the first.
+fn fault_run(seed: u64, every_partition: bool) -> ((u64, u64, u64, u64), u64) {
+    let replica_count: u8 = 3;
+    let client_id: u128 = 1;
+    let mut sim = Simulator::new(
+        usize::from(replica_count),
+        std::iter::once(client_id),
+        packet::PacketSimulatorOptions {
+            node_count: replica_count,
+            client_count: 1,
+            seed,
+            packet_loss_probability: 0.02,
+            ..packet::PacketSimulatorOptions::default()
+        },
+    );
+    if every_partition {
+        sim.visit_every_partition();
+    }
+    let client = SimClient::new(client_id);
+    let ns = server_common::sharding::IggyNamespace::new(1, 1, 0);
+    sim.init_partition(ns);
+    sim.register_client_with_primary(&client);
+
+    let mut options = WorkloadOptions::new(seed, replica_count, vec![ns]);
+    options.crash_per_tick_ratio = 0.02;
+    options.restart_per_tick_ratio = 0.08;
+    options.spare_primary = false;
+    options.weights = ActionWeights::new(&[
+        (Action::CreateStream, 30),
+        (Action::SendMessages, 50),
+        (Action::StoreConsumerOffset, 20),
+    ]);
+    let mut workload = Workload::new(options);
+    let mut injector = FaultInjector::new(seed, replica_count);
+    let clients = [client];
+    let mut invariants = crate::workload::invariants::Invariants::new();
+    let mut replies = 0;
+    let mut visits = 0;
+    // One tick per call, so the visits of each tick are read before a
+    // restart drops the shards of its replica and their counters.
+    for tick in 0..3_000 {
+        let before: Vec<_> = sim
+            .replicas
+            .iter()
+            .map(|replica| (replica.metadata_incarnation, replica_visits(replica)))
+            .collect();
+        replies += run_with_faults(
+            &mut sim,
+            &mut workload,
+            &clients,
+            1,
+            u64::MAX,
+            &mut injector,
+            &mut invariants,
+        );
+        // The invariants read every partition after a tick, so a read
+        // that woke them shows from the second tick on.
+        if tick > 0 {
+            visits += sim
+                .replicas
+                .iter()
+                .zip(before)
+                .map(|(replica, (incarnation, earlier))| {
+                    let counted = if replica.metadata_incarnation == incarnation {
+                        earlier
+                    } else {
+                        0
+                    };
+                    replica_visits(replica) - counted
+                })
+                .sum::<u64>();
+        }
+    }
+    (
+        (
+            replies,
+            sim.schedule_hash(),
+            injector.crashes(),
+            injector.restarts(),
+        ),
+        visits,
+    )
 }
 
 /// Committed streams as `(slab id, name)` on one replica.

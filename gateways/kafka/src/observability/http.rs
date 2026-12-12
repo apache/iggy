@@ -53,7 +53,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// The path that a container health check asks: `--check-ready` or `--check-live`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthCheck {
+    /// `--check-ready`: asks `/ready`.
     Ready,
+    /// `--check-live`: asks `/live`.
     Live,
 }
 
@@ -176,7 +178,7 @@ pub async fn check(addr: SocketAddr, health: HealthCheck) -> Result<(), String> 
             format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).await?;
+        let _: usize = stream.read_to_end(&mut response).await?;
         Ok::<_, io::Error>(response)
     };
     let response = match timeout(CHECK_TIMEOUT, exchange).await {
@@ -204,12 +206,18 @@ const fn reachable(addr: SocketAddr) -> SocketAddr {
     let ip = match addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
+        ip @ (IpAddr::V4(_) | IpAddr::V6(_)) => ip,
     };
     SocketAddr::new(ip, addr.port())
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use super::*;
 

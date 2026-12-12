@@ -64,7 +64,6 @@ fn takes_messages(owner: &IoTestShard) -> bool {
 }
 
 /// Store the live object of the fixture's topic.
-#[allow(clippy::future_not_send)]
 async fn publish(owner: &IoTestShard, objects: &Objects) {
     let key: TopicKey = owner
         .plane
@@ -97,7 +96,6 @@ async fn publish(owner: &IoTestShard, objects: &Objects) {
 }
 
 /// Run one pass and settle the read it started.
-#[allow(clippy::future_not_send)]
 async fn settled_pass(owner: &IoTestShard) {
     owner.on_check_topic_objects(IggyTimestamp::now());
     until(owner, |owner| owner.inbox_len() > 0).await;

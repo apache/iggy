@@ -32,9 +32,6 @@
 //! access log keeps every call with the cluster that made it, and the change
 //! log keeps the key of every put and delete that committed.
 
-// The clusters of a run share one thread, as the shards of a node do.
-#![allow(clippy::future_not_send)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::poll_fn;
@@ -48,7 +45,7 @@ use bytes::Bytes;
 use clock::Clock;
 use iggy_object_store::{
     DeleteOutcome, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, StoreCall, StoreIdentity,
+    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, PutOutcome, StoreCall, StoreIdentity,
     checked_crc32c, read_body, validate_delete, validate_key, validate_metadata, validate_prefix,
     validate_range,
 };
@@ -82,8 +79,8 @@ pub struct BucketFaults {
 /// One call that reached a bucket, in the order the calls arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
-    pub cluster: ClusterId,
-    pub call: StoreCall,
+    pub(crate) cluster: ClusterId,
+    pub(crate) call: StoreCall,
 }
 
 /// A bucket that the clusters of a run share. A clone is another handle to
@@ -161,11 +158,6 @@ impl SimBucket {
         }
     }
 
-    #[must_use]
-    pub fn owner(&self) -> ClusterId {
-        self.shared.owner
-    }
-
     /// The faults that calls draw from now on.
     pub fn set_faults(&self, faults: BucketFaults) {
         self.shared.faults.set(faults);
@@ -228,6 +220,7 @@ impl SimBucket {
     }
 
     /// Every key, in byte order.
+    #[cfg(test)]
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.shared.objects.borrow().keys()
@@ -253,6 +246,7 @@ impl SimBucket {
     }
 
     /// Every call so far, in the order the calls arrived.
+    #[cfg(test)]
     #[must_use]
     pub fn accesses(&self) -> Vec<Access> {
         self.shared.accesses.borrow().clone()
@@ -314,11 +308,6 @@ impl Shared {
 }
 
 impl BucketHandle {
-    #[must_use]
-    pub const fn cluster(&self) -> ClusterId {
-        self.cluster
-    }
-
     /// Log `call`, draw its faults, and wait out its latency and any stall.
     /// The error is the one the call fails with before it reaches the
     /// objects.
@@ -357,7 +346,7 @@ impl ObjectStore for BucketHandle {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
@@ -446,9 +435,9 @@ mod tests {
     use bytes::Bytes;
     use futures::executor::block_on;
     use iggy_object_store::{
-        ErrorClass, GeoLog, GeoPosition, InlineTierExecutor, ObjectPrefix, ObjectStore,
-        PartitionManifest, PositionHolder, PositionValue, PositionsKey, PositionsObject, PutBody,
-        PutMode, PutOptions, ReadOnlyStore, StoreCall, TierScope,
+        ErrorClass, GeoLog, GeoPosition, InlineTierExecutor, ManifestWriter, ObjectPrefix,
+        ObjectStore, PartitionManifest, PositionHolder, PositionValue, PositionsKey,
+        PositionsObject, PutBody, PutMode, PutOptions, ReadOnlyStore, StoreCall, TierScope,
     };
 
     use super::{Access, BucketFaults, BucketHandle, ClusterId, SimBucket};
@@ -459,7 +448,8 @@ mod tests {
     use iggy_binary_protocol::requests::cluster::WireClusterAction;
     use metadata::stm::placement_operation::PlacementPhase;
     use partitions::{
-        ExecutorManifestPublisher, ExecutorTopicObjects, ManifestPublisher, TopicObjects,
+        ExecutorManifestPublisher, ExecutorTopicObjects, ManifestBase, ManifestPublisher,
+        TopicObjects,
     };
 
     const OWNER: ClusterId = ClusterId(0);
@@ -567,7 +557,7 @@ mod tests {
         executor.advance_time(Duration::from_millis(30));
         settle(&mut executor);
 
-        assert!(matches!(*put.borrow(), Some(Ok(()))));
+        assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
     }
 
@@ -594,7 +584,7 @@ mod tests {
         );
         let scope = TierScope::new();
         let key = layout.manifest_key(&manifest(1).prefix);
-        block_on(publisher.publish(manifest(1), scope.token()))
+        block_on(publisher.publish(manifest(1), ManifestBase::Unread, scope.token()))
             .expect("job")
             .expect("initial manifest");
         let positions = ExecutorTopicObjects::new(
@@ -620,7 +610,10 @@ mod tests {
             ..BucketFaults::default()
         });
         let consumed = bucket.accesses().len();
-        let old = spawned(&mut executor, publisher.publish(manifest(2), scope.token()));
+        let old = spawned(
+            &mut executor,
+            publisher.publish(manifest(2), ManifestBase::Unread, scope.token()),
+        );
         await_accepted_put(&bucket, &mut executor, consumed, latency);
         assert!(old.borrow().is_none());
         bucket.set_faults(BucketFaults {
@@ -642,7 +635,7 @@ mod tests {
         bucket.set_faults(BucketFaults::default());
         let successor = evacuate_claimer(sim, &client);
         let new_position = store_position(successor, 9);
-        block_on(publisher.publish(manifest(3), scope.token()))
+        block_on(publisher.publish(manifest(3), ManifestBase::Unread, scope.token()))
             .expect("job")
             .expect("successor manifest");
         executor.advance_time(latency);
@@ -728,6 +721,8 @@ mod tests {
             trim_point: Some(floor),
             segments_keyed_by_both_offsets: true,
             segments: Vec::new(),
+            may_hold_unpublished_whole_batches: false,
+            writer: ManifestWriter::default(),
         }
     }
 
@@ -832,7 +827,7 @@ mod tests {
         bucket.heal();
         settle(&mut executor);
 
-        assert!(matches!(*put.borrow(), Some(Ok(()))));
+        assert!(matches!(*put.borrow(), Some(Ok(_))));
         assert_eq!(bucket.keys(), ["a/b"]);
     }
 

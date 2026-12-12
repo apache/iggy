@@ -210,7 +210,18 @@ update = false
 delete = false
 ```
 
-`poll_messages` requires `update` as well as `read` when `auto_commit` is true or the `next` strategy is used. The `next` strategy enables auto-commit automatically. Storing an offset requires `update`. Deleting an offset requires `delete`. PAT creation and deletion require `create` and `delete`, respectively.
+The permissions for consumer offsets and operation recovery depend on the version:
+
+| Operation | 0.6.0 | Edge |
+| --- | --- | --- |
+| `poll_messages` with `auto_commit` or the `next` strategy | `read` and `update` | `read` |
+| `store_consumer_offset` | `update` | `read` |
+| `delete_consumer_offset` | `delete` | `read` |
+| `resolve_operation`, `abandon_operation` | `create`, `update` or `delete` | `read`, `create`, `update` or `delete` |
+
+The `next` strategy enables auto-commit automatically. PAT creation and deletion require `create` and `delete`, respectively.
+
+The offset tools and auto-committing polls act on the consumer set in `iggy.consumer`. Give each MCP server a consumer that no application or other MCP server uses, because they would move each other's offsets. A numeric value is a consumer ID, so `7` and `007` share offsets.
 
 On top of this, the Iggy user account used by the MCP server has its own granular permissions. For production use, create a dedicated user with the minimum required permissions.
 

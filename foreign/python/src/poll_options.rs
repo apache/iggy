@@ -33,7 +33,7 @@ use crate::duration::{
 };
 
 /// When the offsets of the messages that a read returns are stored.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[gen_stub_pyclass_complex_enum]
 #[pyclass(eq, from_py_object)]
 pub enum CommitPolicy {
@@ -50,7 +50,7 @@ pub enum CommitPolicy {
 
 /// When `CommitPolicy.Auto` stores. It also stores on close, on shutdown and before a rebalance
 /// takes a partition away. A store only moves forward.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen, from_py_object)]
 pub struct AutoCommit {
@@ -58,7 +58,7 @@ pub struct AutoCommit {
 }
 
 /// The event on which `AutoCommit` also stores.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[gen_stub_pyclass_complex_enum]
 #[pyclass(eq, from_py_object)]
 pub enum CommitEvery {
@@ -100,6 +100,10 @@ impl AutoCommit {
     /// without `interval` and `every`, which would store only on close.
     #[new]
     #[pyo3(signature = (*, interval=None, every=None, after=None))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn new(
         #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
         interval: Option<Py<PyDelta>>,
@@ -173,6 +177,10 @@ impl CommitPolicy {
 #[gen_stub_pymethods]
 #[pymethods]
 impl CommitEvery {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __repr__(&self) -> String {
         commit_every_repr(match self {
             Self::Message() => Some(RustCommitEvery::Message),
@@ -297,12 +305,12 @@ impl PollOptions {
     ///
     /// Args:
     ///     count: The most messages in one read, over all partitions of a fetch.
-    ///     max_wait: How long the server waits for `min_count` messages, at most 600 seconds.
+    ///     `max_wait`: How long the server waits for `min_count` messages, at most 600 seconds.
     ///         `None` answers at once. A reader or a consumer with no wait on an idle topic
     ///         polls in a busy loop.
-    ///     min_count: The messages to wait for, from 1 to `count`, over all partitions of a
+    ///     `min_count`: The messages to wait for, from 1 to `count`, over all partitions of a
     ///         fetch.
-    ///     max_bytes: The most bytes in one read, over all partitions of a fetch. A message
+    ///     `max_bytes`: The most bytes in one read, over all partitions of a fetch. A message
     ///         larger than that comes alone.
     ///     commit: When offsets are stored. `None` stores none, as `CommitPolicy.Manual()`.
     ///
@@ -316,6 +324,10 @@ impl PollOptions {
         max_bytes=RustPollOptions::default().max_bytes,
         commit=None,
     ))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
     fn new(
         count: u32,
         #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
@@ -345,7 +357,7 @@ impl PollOptions {
 
     /// The most messages in one read, over all partitions of a fetch.
     #[getter]
-    fn count(&self) -> u32 {
+    const fn count(&self) -> u32 {
         self.inner.count
     }
 
@@ -358,13 +370,13 @@ impl PollOptions {
 
     /// The messages to wait for.
     #[getter]
-    fn min_count(&self) -> u32 {
+    const fn min_count(&self) -> u32 {
         self.inner.min_count
     }
 
     /// The most bytes in one read, over all partitions of a fetch.
     #[getter]
-    fn max_bytes(&self) -> u32 {
+    const fn max_bytes(&self) -> u32 {
         self.inner.max_bytes
     }
 

@@ -36,7 +36,7 @@ use futures::{Stream, StreamExt};
 use iggy_object_store::{
     CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage,
     ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode,
-    PutOptions, SweptUploads, validate_metadata,
+    PutOptions, PutOutcome, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
 use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
@@ -80,7 +80,10 @@ pub struct StoreCallPolicy {
     /// The longest such an attempt waits for an answer after its provider
     /// took the last piece.
     pub attempt_answer_timeout: Duration,
+    /// When a slow create-only put whose body is held in memory gets a
+    /// second attempt.
     pub second_attempts: SecondAttempts,
+    /// How a long-term segment goes up in parts.
     pub parts: PartsPolicy,
 }
 
@@ -149,10 +152,17 @@ impl SecondAttempts {
 /// did.
 #[derive(Debug, Clone, Default)]
 pub struct StoreWriter {
+    /// The replica of this node, a part of each put id.
     pub replica: u8,
+    /// The shard that puts, a part of each put id.
     pub shard: u16,
+    /// The layout of the root that the store puts under.
     pub layout: Option<KeyLayout>,
+    /// Where the store counts what its puts did.
     pub counters: TierStoreCounters,
+    /// The node's applied frontier, which refuses each put, delete and
+    /// sweep of uploads while the store writes of this node are fenced.
+    /// `None` refuses none.
     pub frontier: Option<Arc<AppliedFrontier>>,
 }
 
@@ -227,7 +237,7 @@ where
     B: MessageBus + Clone + 'static,
 {
     #[must_use]
-    pub fn new(provider: S, bus: B, policy: StoreCallPolicy, writer: StoreWriter) -> Self {
+    pub(crate) fn new(provider: S, bus: B, policy: StoreCallPolicy, writer: StoreWriter) -> Self {
         let ids = PutIds {
             replica: writer.replica,
             shard: writer.shard,
@@ -248,8 +258,9 @@ where
         }
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn provider(&self) -> &S {
+    pub(crate) const fn provider(&self) -> &S {
         &self.provider
     }
 
@@ -391,7 +402,7 @@ where
         }
         let id = self.ids.next()?;
         let mut tagged = options.clone();
-        tagged
+        let _: Option<String> = tagged
             .metadata
             .insert(PUT_ID_METADATA.to_owned(), format!("{id:032x}"));
         validate_metadata(&tagged.metadata)
@@ -449,7 +460,7 @@ where
         options: &PutOptions,
         stall: Duration,
         answer: Duration,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.watched(key, body, stall, answer, |watched| {
             self.provider.put(key, watched, options)
         })
@@ -464,7 +475,7 @@ where
         key: &str,
         body: &PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let Some(copy) = body.try_clone() else {
             return Err(ObjectStoreError::InvalidRequest(format!(
                 "the body of the put of {key:?} cannot be sent again"
@@ -490,7 +501,7 @@ where
         key: &str,
         body: &PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let budget = self.policy.max_attempts.max(1);
         let mut delay = self.policy.retry_delay;
         let mut reached = false;
@@ -498,7 +509,7 @@ where
         loop {
             let round = self.round(key, body, options, &mut reached, budget, &mut sent);
             let error = match round.await {
-                Ok(()) => return Ok(()),
+                Ok(stored) => return Ok(stored),
                 Err(error) => error,
             };
             if !worth_sending_again(&error, options) || sent >= budget {
@@ -532,7 +543,7 @@ where
         reached: &mut bool,
         budget: u32,
         sent: &mut u32,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let if_absent = options.mode == PutMode::IfAbsent;
         *sent += 1;
         let threshold = if if_absent && *sent < budget {
@@ -561,11 +572,11 @@ where
             *sent += 1;
         }
         match raced.result {
-            Ok(()) => {
+            Ok(stored) => {
                 if raced.by_second {
                     self.counters.record_second_attempt_win();
                 }
-                Ok(())
+                Ok(stored)
             }
             // The object under the key decides, and the other attempt is
             // dropped already, which cancels it.
@@ -575,10 +586,10 @@ where
                     None => parts::crc32c_in_strides(body).await,
                 };
                 match self.holder(key, body.len(), options, crc32c).await {
-                    Ok(Holder::Ours) => {
+                    Ok(Holder::Ours { etag }) => {
                         debug!(key, "tier store put found the object it stored");
                         self.counters.record_own_object_found();
-                        Ok(())
+                        Ok(PutOutcome::with_etag(etag))
                     }
                     Ok(Holder::Another | Holder::Nothing) => Err(refused),
                     Err(error) => Err(error),
@@ -703,7 +714,7 @@ where
             },
         };
         Ok(if stored == Some(crc32c) {
-            Holder::Ours
+            Holder::Ours { etag: held.etag }
         } else {
             Holder::Another
         })
@@ -715,7 +726,7 @@ where
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let timeout = self.policy.progress_timeout;
         self.attempt(key, body, options, timeout, timeout).await
     }
@@ -744,7 +755,7 @@ where
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let _mutation = self.admit_mutation()?;
         let Some(tagged) = self.tagged(&body, options) else {
             return self.put_once(key, body, options).await;
@@ -752,7 +763,9 @@ where
         if let Some(ranges) = self.parts_plan(&body, &tagged)
             && let Some(stored) = self.put_in_parts(key, &body, &tagged, &ranges).await
         {
-            return stored;
+            // A completion names no etag that every provider gives in the
+            // form of a read.
+            return stored.map(|()| PutOutcome::default());
         }
         self.put_repeatable(key, &body, &tagged).await
     }
@@ -859,8 +872,9 @@ struct Raced<T> {
 /// Who stored the object under a key, as a put that the store refused finds
 /// it.
 enum Holder {
-    /// An earlier attempt of the same put.
-    Ours,
+    /// An earlier attempt of the same put, which stored the object of this
+    /// etag.
+    Ours { etag: String },
     /// Another writer, or one that the put cannot tell from another.
     Another,
     /// Nobody: the key holds no object.
@@ -920,7 +934,24 @@ fn worth_another_attempt(error: &ObjectStoreError, options: &PutOptions) -> bool
         // The bytes are the same on every attempt, so they miss the caller's
         // CRC32C again.
         ObjectStoreError::ChecksumMismatch { .. } => options.crc32c.is_none(),
-        error => error.class() == ErrorClass::Transient,
+        ObjectStoreError::NotFound { .. }
+        | ObjectStoreError::PreconditionFailed { .. }
+        | ObjectStoreError::Throttled(_)
+        | ObjectStoreError::Unavailable(_)
+        | ObjectStoreError::Transport(_)
+        | ObjectStoreError::NotSent(_)
+        | ObjectStoreError::UploadConflict { .. }
+        | ObjectStoreError::Auth(_)
+        | ObjectStoreError::BucketNotFound(_)
+        | ObjectStoreError::Archived { .. }
+        | ObjectStoreError::Malformed(_)
+        | ObjectStoreError::InvalidRange { .. }
+        | ObjectStoreError::InvalidKey { .. }
+        | ObjectStoreError::InvalidRequest(_)
+        | ObjectStoreError::Unsupported(_)
+        | ObjectStoreError::ReadOnly { .. }
+        | ObjectStoreError::Body(_)
+        | _ => error.class() == ErrorClass::Transient,
     }
 }
 

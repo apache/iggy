@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Python bindings for the Apache Iggy client.
+
+/// Python client, SDK exception types, and type stub metadata.
 pub mod client;
+mod client_info;
 mod config;
 mod consumer;
 mod durability;
@@ -43,6 +47,7 @@ mod user_headers;
 use client::{
     ConnectionInfo, IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError,
 };
+use client_info::{ClientInfo, ClientInfoDetails, ConsumerGroupInfo};
 use config::{
     AutoLogin, HttpConfig, PendingOperationsConfig, QuicConfig, QuicReconnectionConfig, TcpConfig,
     TcpReconnectionConfig, WebSocketConfig, WebSocketFramingConfig, WebSocketReconnectionConfig,
@@ -180,6 +185,14 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PartitionsPage>()?;
     m.add_class::<ConsumerGroupsPage>()?;
     m.add_class::<UsersPage>()?;
+    register_metadata(m)?;
+    m.add_class::<ClientInfo>()?;
+    m.add_class::<ClientInfoDetails>()?;
+    m.add_class::<ConsumerGroupInfo>()?;
+    Ok(())
+}
+
+fn register_metadata(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MetadataChanges>()?;
     m.add_class::<MetadataChangeRecord>()?;
     m.add_class::<MetadataCurrentItem>()?;

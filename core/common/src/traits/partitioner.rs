@@ -37,6 +37,11 @@ use std::fmt::Debug;
 /// [`PartitioningKind::PartitionId`]: crate::PartitioningKind::PartitionId
 pub trait Partitioner: Send + Sync + Debug {
     /// Calculate a partition ID.
+    ///
+    /// # Errors
+    ///
+    /// The error of the implementation when it cannot pick a partition for
+    /// `messages`.
     fn calculate_partition_id(
         &self,
         stream_id: &Identifier,

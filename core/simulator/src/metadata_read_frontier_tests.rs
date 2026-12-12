@@ -45,8 +45,13 @@
 
 use super::*;
 use crate::client::SimClient;
+use crate::packet::Packet;
+use crate::partition_repair_driver_tests::{
+    send_messages_to, step_until_committed, step_until_true,
+};
 use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
 use iggy_binary_protocol::{Command, PrimaryRebalanceHeader, RoutedRequestHeader, WireDecode};
+use metadata::stm::stream::Streams;
 
 /// Replica 0 leads the metadata plane at view 0, so this one is a backup
 /// for the whole run and is the node the client re-homes onto.
@@ -58,7 +63,10 @@ const LAGGING: u8 = 1;
 ///
 /// The simulator's replicas carry the frontier's built-in default, since
 /// they are built without a `[cluster]` config to size it from.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`DEFAULT_READ_BUDGET` is 3 s and a tick is 10 ms, so the quotient is 300"
+)]
 const BUDGET_STEPS: u32 = (metadata::AppliedFrontier::DEFAULT_READ_BUDGET.as_millis()
     / shard::CONSENSUS_TICK_INTERVAL.as_millis()) as u32;
 
@@ -512,36 +520,22 @@ fn partition_members(sim: &Simulator, namespace: IggyNamespace) -> consensus::Re
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_three_member_partition_on_five_nodes_when_a_member_fails_should_commit_and_catch_up() {
     const REPLICAS: u8 = 5;
     let (mut sim, client, namespace) = placed_partition_cluster(REPLICAS, 3, 0xF2E5_0030);
     let members = partition_members(&sim, namespace);
     assert_eq!(members.nodes(), &[1, 3, 4]);
-    let primary = (0..REPLICAS)
-        .find(|replica| {
-            sim.partition_consensus_state(usize::from(*replica), namespace)
-                .is_some_and(|state| state.is_primary)
-        })
-        .expect("one member leads the partition");
+    let primary =
+        partition_primary(&sim, REPLICAS, namespace).expect("one member leads the partition");
     assert!(members.member(primary).is_some());
     let write = |sim: &mut Simulator, payload: &'static [u8]| {
-        super::tests::submit_and_wait_for_reply(
-            sim,
-            1,
-            primary,
-            client.send_messages(namespace, &[bytes::Bytes::from_static(payload)]),
-        )
-        .header()
-        .status
+        send_messages_to(sim, &client, primary, namespace, payload)
+            .header()
+            .status
     };
     assert_eq!(write(&mut sim, b"all members"), 0);
 
-    let filler = sim.replicas[0].shards[0]
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
+    let filler = metadata_streams(&sim, 0)
         .namespace_from_partition(
             &iggy_binary_protocol::WireIdentifier::named("freshness").unwrap(),
             &iggy_binary_protocol::WireIdentifier::named("filler").unwrap(),
@@ -550,24 +544,16 @@ fn given_a_three_member_partition_on_five_nodes_when_a_member_fails_should_commi
         .expect("the filler topic places the lowest nodes first");
     let filler_members = partition_members(&sim, filler);
     // The gauges count every partition, so the crash spares the filler's.
-    let backup = *members
-        .nodes()
-        .iter()
-        .find(|node| **node != primary && filler_members.member(**node).is_none())
+    let backup = spare_backup(&members, &filler_members, primary)
         .expect("a backup the filler does not store");
     let under_replicated = |sim: &Simulator| {
-        sim.replicas
-            .iter()
-            .enumerate()
-            .filter(|(replica, _)| !sim.is_crashed(u8::try_from(*replica).unwrap()))
-            .flat_map(|(_, replica)| replica.shards.iter())
-            .fold((0, 0), |(under, below), shard| {
-                let metrics = shard.metrics();
-                (
-                    under + metrics.partitions_under_replicated_value(),
-                    below + metrics.partitions_below_write_quorum_value(),
-                )
-            })
+        partition_gauges(
+            sim.replicas
+                .iter()
+                .enumerate()
+                .filter(|(replica, _)| !sim.is_crashed(u8::try_from(*replica).unwrap()))
+                .flat_map(|(_, replica)| replica.shards.iter()),
+        )
     };
     assert_eq!(under_replicated(&sim), (0, 0));
 
@@ -577,10 +563,8 @@ fn given_a_three_member_partition_on_five_nodes_when_a_member_fails_should_commi
         0,
         "a quorum of the members still commits"
     );
-    advance_freshness_time(
-        &mut sim,
-        consensus::MEMBER_LAG_MAX + shard::PARTITION_REPORT_INTERVAL,
-    );
+    let lag_expiry = consensus::MEMBER_LAG_MAX + shard::PARTITION_REPORT_INTERVAL;
+    advance_freshness_time(&mut sim, lag_expiry);
     assert_eq!(
         under_replicated(&sim),
         (1, 0),
@@ -593,11 +577,7 @@ fn given_a_three_member_partition_on_five_nodes_when_a_member_fails_should_commi
 
     sim.replica_restart(backup);
     assert!(
-        (0..SETUP_TOTAL_STEPS).any(|_| {
-            sim.step();
-            sim.partition_consensus_state(usize::from(backup), namespace)
-                .is_some_and(|state| state.commit_min >= committed)
-        }),
+        step_until_committed(&mut sim, backup, namespace, committed, SETUP_TOTAL_STEPS),
         "the restarted member catches up"
     );
     assert_eq!(
@@ -605,28 +585,19 @@ fn given_a_three_member_partition_on_five_nodes_when_a_member_fails_should_commi
         0,
         "the returned member acks again"
     );
+    let replicated = |sim: &Simulator| under_replicated(sim) == (0, 0);
     assert!(
-        (0..SETUP_TOTAL_STEPS).any(|_| {
-            sim.step();
-            under_replicated(&sim) == (0, 0)
-        }),
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, replicated),
         "the partition is fully replicated again"
     );
-    let outsiders: Vec<u8> = (0..REPLICAS)
-        .filter(|replica| members.member(*replica).is_none())
-        .collect();
+    let outsiders = non_members(&members, REPLICAS);
     for &replica in &outsiders {
         assert!(
             sim.partition_consensus_state(usize::from(replica), namespace)
                 .is_none(),
             "node {replica} stores no copy"
         );
-        let refused = super::tests::submit_and_wait_for_reply(
-            &mut sim,
-            1,
-            replica,
-            client.send_messages(namespace, &[bytes::Bytes::from_static(b"elsewhere")]),
-        );
+        let refused = send_messages_to(&mut sim, &client, replica, namespace, b"elsewhere");
         assert_eq!(
             refused.header().status,
             IggyError::NotPrimary.as_code(),
@@ -640,32 +611,83 @@ fn given_a_three_member_partition_on_five_nodes_when_a_member_fails_should_commi
         .expect("the primary hosts the partition")
         .view;
     for &replica in &outsiders {
-        let streams = sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata()
-            .mux_stm
-            .streams();
+        let streams = metadata_streams(&sim, replica);
         let status = streams
             .partition_status(namespace)
             .unwrap_or_else(|| panic!("node {replica} heard from the primary"));
         assert_eq!(status.view, view, "node {replica}");
         assert_eq!(status.messages_count, 3, "node {replica}");
-        let counted = streams.read(|inner| {
-            inner
-                .stats_registry
-                .partition_get(
-                    namespace.stream_id(),
-                    namespace.topic_id(),
-                    namespace.partition_id(),
-                )
-                .map(|stats| stats.messages_count_inconsistent())
-        });
+        let counted = messages_counted(streams, namespace);
         assert_eq!(
             counted,
             Some(3),
             "node {replica} counts the remote partition"
         );
     }
+}
+
+/// The member of `namespace` that leads it, among the first `replicas`.
+fn partition_primary(sim: &Simulator, replicas: u8, namespace: IggyNamespace) -> Option<u8> {
+    (0..replicas).find(|replica| {
+        sim.partition_consensus_state(usize::from(*replica), namespace)
+            .is_some_and(|state| state.is_primary)
+    })
+}
+
+/// A member of `members` other than `primary` that `filler_members` does not
+/// hold.
+fn spare_backup(
+    members: &consensus::ReplicaSet,
+    filler_members: &consensus::ReplicaSet,
+    primary: u8,
+) -> Option<u8> {
+    members
+        .nodes()
+        .iter()
+        .copied()
+        .find(|node| *node != primary && filler_members.member(*node).is_none())
+}
+
+/// The nodes among the first `replicas` that `members` does not hold.
+fn non_members(members: &consensus::ReplicaSet, replicas: u8) -> Vec<u8> {
+    (0..replicas)
+        .filter(|replica| members.member(*replica).is_none())
+        .collect()
+}
+
+/// The metadata streams of `replica`.
+fn metadata_streams(sim: &Simulator, replica: u8) -> &Streams {
+    sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+}
+
+/// The partitions under-replicated and below write quorum, summed over the
+/// gauges of `shards`.
+fn partition_gauges<'a>(shards: impl Iterator<Item = &'a Rc<Replica>>) -> (i64, i64) {
+    shards.fold((0, 0), |(under, below), shard| {
+        let metrics = shard.metrics();
+        (
+            under + metrics.partitions_under_replicated_value(),
+            below + metrics.partitions_below_write_quorum_value(),
+        )
+    })
+}
+
+/// The messages `streams` counts in the partition `namespace`.
+fn messages_counted(streams: &Streams, namespace: IggyNamespace) -> Option<u64> {
+    streams.read(|inner| {
+        inner
+            .stats_registry
+            .partition_get(
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+            )
+            .map(|stats| stats.messages_count_inconsistent())
+    })
 }
 
 /// The normal primary of `namespace` and its view, ignoring `skip`.
@@ -1016,7 +1038,6 @@ fn given_healthy_idle_three_and_five_node_clusters_when_partition_requests_arriv
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_five_node_split_when_the_bound_expires_should_fence_the_minority_and_keep_the_majority_available()
  {
     let (mut sim, client, namespace) = partition_freshness_cluster(5, 0xF2E5_0020);
@@ -1025,73 +1046,20 @@ fn given_a_five_node_split_when_the_bound_expires_should_fence_the_minority_and_
     for from in [2, 3, 4] {
         for to in [2, 3, 4] {
             *sim.network
-                .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) = Some(
-                |packet| {
-                    if packet.message.header().command == Command::PrimaryRebalance {
-                        let message: Message<PrimaryRebalanceHeader> =
-                            packet.message.deep_copy().try_into_typed().unwrap();
-                        let header = message.header();
-                        if header.view > 0 {
-                            eprintln!(
-                                "freshness packet {:?}->{:?}, deliverable tick {}, view {}, {:?}, quorum age ns {}",
-                                packet.from,
-                                packet.to,
-                                packet.ready_at,
-                                header.view,
-                                header.kind,
-                                header.quorum_age_ns,
-                            );
-                        }
-                    }
-                    false
-                },
-            );
+                .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) =
+                Some(log_primary_rebalance);
         }
     }
-    let mut previous = None;
-    let mut step = |sim: &mut Simulator| {
-        sim.step();
-        let state = [2, 3, 4].map(|node| {
-            let consensus = sim.metadata_consensus(node).unwrap();
-            (
-                consensus.view(),
-                consensus.status(),
-                partition_fresh(sim, u8::try_from(node).unwrap()),
-            )
-        });
-        if previous != Some(state) {
-            eprintln!(
-                "majority state at split tick +{}: {state:?}",
-                sim.network.current_tick() - split_tick,
-            );
-            previous = Some(state);
-        }
-    };
-    for minority in [0, 1] {
-        for majority in [2, 3, 4] {
-            sim.network.set_link_filter(
-                ProcessId::Replica(minority),
-                ProcessId::Replica(majority),
-                false,
-            );
-            sim.network.set_link_filter(
-                ProcessId::Replica(majority),
-                ProcessId::Replica(minority),
-                false,
-            );
-        }
-    }
-    for _ in 0..(std::time::Duration::from_secs(6).as_millis()
-        / shard::CONSENSUS_TICK_INTERVAL.as_millis())
-    {
+    let mut step = majority_state_tracer(split_tick);
+    split(&mut sim, [0, 1], [2, 3, 4]);
+    for _ in 0..ticks_in(std::time::Duration::from_secs(6)) {
         step(&mut sim);
     }
     assert!(
         partition_fresh(&sim, 0) && partition_fresh(&sim, 1),
         "a sub-K election must not clear existing credit"
     );
-    let before =
-        super::tests::submit_and_wait_for_reply(&mut sim, 1, 0, client.poll_messages(namespace, 1));
+    let before = poll_reply(&mut sim, &client, 0, namespace);
     assert_eq!(
         before.header().status,
         IggyError::TransientNotAccepted.as_code(),
@@ -1099,9 +1067,7 @@ fn given_a_five_node_split_when_the_bound_expires_should_fence_the_minority_and_
         sim.partition_consensus_state(0, namespace),
         partition_fresh(&sim, 0)
     );
-    for _ in 0..(std::time::Duration::from_secs(4).as_millis()
-        / shard::CONSENSUS_TICK_INTERVAL.as_millis())
-    {
+    for _ in 0..ticks_in(std::time::Duration::from_secs(4)) {
         step(&mut sim);
     }
     for replica in [0, 1] {
@@ -1109,23 +1075,13 @@ fn given_a_five_node_split_when_the_bound_expires_should_fence_the_minority_and_
             !partition_fresh(&sim, replica),
             "minority node{replica} credited without a quorum"
         );
-        let reply = super::tests::submit_and_wait_for_reply(
-            &mut sim,
-            1,
-            replica,
-            client.poll_messages(namespace, 1),
-        );
+        let reply = poll_reply(&mut sim, &client, replica, namespace);
         assert_eq!(
             reply.header().status,
             IggyError::TransientNotAccepted.as_code()
         );
     }
-    let old = sim.replicas[0].shards[0]
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
-        .unwrap();
+    let old = sim.metadata_consensus(0).unwrap();
     assert_ne!(
         old.status(),
         Status::Normal,
@@ -1167,19 +1123,9 @@ fn given_a_five_node_split_when_the_bound_expires_should_fence_the_minority_and_
                 )
             })
         );
-        let consensus = sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .unwrap();
+        let consensus = sim.metadata_consensus(usize::from(replica)).unwrap();
         assert!(consensus.view() > 0, "the majority must depose replica0");
-        let reply = super::tests::submit_and_wait_for_reply(
-            &mut sim,
-            1,
-            replica,
-            client.poll_messages(namespace, 1),
-        );
+        let reply = poll_reply(&mut sim, &client, replica, namespace);
         assert_ne!(
             reply.header().status,
             IggyError::TransientNotAccepted.as_code()
@@ -1187,6 +1133,91 @@ fn given_a_five_node_split_when_the_bound_expires_should_fence_the_minority_and_
         served |= reply.header().status == 0;
     }
     assert!(served, "the majority's partition primary must serve a read");
+}
+
+/// Log each `PrimaryRebalance` of a view above 0 on its way, and drop no
+/// packet.
+fn log_primary_rebalance(packet: &Packet) -> bool {
+    if packet.message.header().command == Command::PrimaryRebalance {
+        let message: Message<PrimaryRebalanceHeader> =
+            packet.message.deep_copy().try_into_typed().unwrap();
+        let header = message.header();
+        if header.view > 0 {
+            eprintln!(
+                "freshness packet {:?}->{:?}, deliverable tick {}, view {}, {:?}, quorum age ns {}",
+                packet.from,
+                packet.to,
+                packet.ready_at,
+                header.view,
+                header.kind,
+                header.quorum_age_ns,
+            );
+        }
+    }
+    false
+}
+
+/// A step that logs the view, status and partition credit of the majority
+/// each time they change, with the ticks since `split_tick`.
+fn majority_state_tracer(split_tick: u64) -> impl FnMut(&mut Simulator) {
+    let mut previous = None;
+    move |sim: &mut Simulator| {
+        sim.step();
+        let state = [2, 3, 4].map(|node| {
+            let consensus = sim.metadata_consensus(node).unwrap();
+            (
+                consensus.view(),
+                consensus.status(),
+                partition_fresh(sim, u8::try_from(node).unwrap()),
+            )
+        });
+        if previous != Some(state) {
+            eprintln!(
+                "majority state at split tick +{}: {state:?}",
+                sim.network.current_tick() - split_tick,
+            );
+            previous = Some(state);
+        }
+    }
+}
+
+/// Filter every link between `minority_nodes` and `majority_nodes`, both
+/// ways.
+fn split(sim: &mut Simulator, minority_nodes: [u8; 2], majority_nodes: [u8; 3]) {
+    for minority in minority_nodes {
+        for majority in majority_nodes {
+            sim.network.set_link_filter(
+                ProcessId::Replica(minority),
+                ProcessId::Replica(majority),
+                false,
+            );
+            sim.network.set_link_filter(
+                ProcessId::Replica(majority),
+                ProcessId::Replica(minority),
+                false,
+            );
+        }
+    }
+}
+
+/// The consensus ticks in `duration`.
+fn ticks_in(duration: std::time::Duration) -> u128 {
+    duration.as_millis() / shard::CONSENSUS_TICK_INTERVAL.as_millis()
+}
+
+/// Poll one message of `namespace` from `target` and wait for the reply.
+fn poll_reply(
+    sim: &mut Simulator,
+    client: &SimClient,
+    target: u8,
+    namespace: IggyNamespace,
+) -> Message<ReplyHeader> {
+    super::tests::submit_and_wait_for_reply(
+        sim,
+        client.client_id(),
+        target,
+        client.poll_messages(namespace, 1),
+    )
 }
 
 #[test]

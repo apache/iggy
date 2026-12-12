@@ -33,12 +33,12 @@ use crate::stm::user::{
 use consensus::{CLIENTS_TABLE_MAX, ClientTable, EXPIRED_SESSION_REQUEST_ID};
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireConsumerGroupCreatedBody, WireConsumerGroupDeletedBody, WireMemberJoinedBody,
-    WireMemberLeftReason, WireMetadataChangeStatus, WireMetadataCurrentItem,
-    WireMetadataCurrentPageToken, WirePartitionHandedOverBody, WirePartitionsChangedBody,
-    WirePermissionsUpdatedReason, WireSessionBody, WireSessionClosedBody, WireSessionClosedReason,
-    WireStreamDeletedBody, WireStreamKey, WireTokenBody, WireTokenDeletedBody,
-    WireTokenDeletedReason, WireTopicDeletedBody, WireTopicKey, WireUserIdentityBody,
-    WireUserPermissionsBody,
+    WireMemberLeftReason, WireMetadataChangeGroup, WireMetadataChangeStatus,
+    WireMetadataCurrentItem, WireMetadataCurrentPageToken, WirePartitionHandedOverBody,
+    WirePartitionsChangedBody, WirePermissionsUpdatedReason, WireSessionBody,
+    WireSessionClosedBody, WireSessionClosedReason, WireStreamDeletedBody, WireStreamKey,
+    WireTokenBody, WireTokenDeletedBody, WireTokenDeletedReason, WireTopicDeletedBody,
+    WireTopicKey, WireUserIdentityBody, WireUserPermissionsBody,
 };
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::permissions::{

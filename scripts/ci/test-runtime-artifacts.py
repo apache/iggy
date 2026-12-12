@@ -34,6 +34,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
+NO_QUORUM_START = "./.github/actions/utils/server-start-no-quorum"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
 SETUP_RUST = "./.github/actions/utils/setup-rust"
 CONFORMANCE_ACTION = REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml"
@@ -469,6 +470,20 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
+        self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+
+    def test_scaling_compatibility_inputs_select_the_check(self):
+        for path in (
+            "scripts/ci/scaling-compat.sh",
+            "core/integration/tests/server/geo_grow_partitions_fs.rs",
+            "core/integration/tests/server/mod.rs",
+            "core/integration/tests/server/raw_tcp.rs",
+            "core/sdk/src/session_owner.rs",
+            "core/object_store/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                plan = json.loads(self.select([path])["rust_plan"])
+                self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")
@@ -548,10 +563,15 @@ class RuntimeConsumers(unittest.TestCase):
         self.assertLess(runtime, corpus)
 
     def test_every_server_start_follows_a_runtime_download(self):
+        # server-start-no-quorum starts the binary that its caller downloads.
+        wrapper = Path(NO_QUORUM_START.removeprefix("./"), "action.yml")
         for path, steps in step_lists():
+            if path == wrapper:
+                continue
             uses = [step.get("uses") for step in steps]
-            if SERVER_START in uses:
-                self.assertIn(DOWNLOAD_RUNTIME, uses[:uses.index(SERVER_START)], path)
+            start = next((index for index, use in enumerate(uses) if use in (SERVER_START, NO_QUORUM_START)), None)
+            if start is not None:
+                self.assertIn(DOWNLOAD_RUNTIME, uses[:start], path)
 
     def test_every_rust_cache_restore_precedes_the_runtime_binaries(self):
         # A partial hit of the Rust cache deletes the files in target/debug,

@@ -279,7 +279,7 @@ struct ResponseVectorTests {
         let login = try Responses.loginRegister(body("response.login_register"))
         #expect(login.userID == 42)
         #expect(login.session == 100)
-        #expect(login.serverProtocolVersion == .current)
+        #expect(login.serverProtocolVersion.packed == golden.protocolVersion)
         #expect(login.serverVersion == "0.11.0")
         #expect(try Responses.identity(body("response.identity")) == IdentityInfo(userID: 42))
     }
@@ -345,6 +345,53 @@ struct ResponseVectorTests {
         #expect(metadata.nodes[1].status == .unreachable)
         #expect(metadata.nodes[1].tcpAddress == "[fd00::2]:8091")
         #expect(metadata.nodes[1].endpoints.quic == 0)
+    }
+
+    @Test func clusterIdentity() throws {
+        let identity = try Responses.clusterIdentity(body("response.cluster_identity"))
+        let uid = ClusterUID(UInt128Value(low: UInt64.max - 2, high: UInt64.max))
+        #expect(identity == ClusterIdentity(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid))
+        // An empty origin and a cleared marker read as nil. The uid bytes
+        // stay on the wire, as zeros.
+        let unset = try Responses.clusterIdentity(body("response.cluster_identity.unset"))
+        #expect(unset == ClusterIdentity(name: "prod-cluster", geoOrigin: nil, clusterUID: nil))
+
+        // `get_cluster_identity.rs` pins these bytes, so every SDK decodes
+        // the same reply.
+        let pinned: [UInt8] = [1, 0, 0, 0, 0x63, 2, 0, 0, 0, 0x64, 0x63, 1, 2, 1] + [UInt8](repeating: 0, count: 14)
+        #expect(pinned.count == 28)
+        let decoded = try Responses.clusterIdentity(pinned[...])
+        #expect(decoded == ClusterIdentity(name: "c", geoOrigin: "dc", clusterUID: ClusterUID(UInt128Value(0x0102))))
+
+        var unknownMarker = pinned
+        unknownMarker[11] = 2
+        #expect(throws: IggyError(.invalidCommand)) { try Responses.clusterIdentity(unknownMarker[...]) }
+        for end in 0..<pinned.count {
+            #expect(throws: IggyError(.invalidCommand), "\(end)") { try Responses.clusterIdentity(pinned[..<end]) }
+        }
+    }
+
+    /// A cluster uid reads and prints as exactly 32 hex characters, lowercase
+    /// when printed, as the Rust crate renders `ClusterUid`.
+    @Test func clusterUIDTextIsThirtyTwoHexCharacters() {
+        let small = ClusterUID(UInt128Value(0x0102))
+        let large = ClusterUID(UInt128Value(low: UInt64.max - 2, high: UInt64.max))
+        #expect(small.description == "00000000000000000000000000000102")
+        #expect(large.description == "fffffffffffffffffffffffffffffffd")
+        #expect(ClusterUID(UInt128Value(low: 0, high: 1)).description == "00000000000000010000000000000000")
+        #expect(ClusterUID(UInt128Value.zero).description == String(repeating: "0", count: 32))
+        for uid in [small, large] {
+            #expect(ClusterUID(uid.description) == uid)
+        }
+        #expect(ClusterUID("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD") == large)
+        let refused = [
+            "", "7", "0000000000000000000000000000010", "000000000000000000000000000001020", "+0000000000000000000000000000102",
+            "-0000000000000000000000000000102", "0x000000000000000000000000000102", "0000000000000000000000000000010g",
+            " 0000000000000000000000000000102",
+        ]
+        for text in refused {
+            #expect(ClusterUID(text) == nil, "\(text)")
+        }
     }
 
     @Test func optionSpecs() throws {

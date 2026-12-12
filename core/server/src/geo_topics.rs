@@ -235,7 +235,9 @@ impl Task {
             }
         }
         if !stopped && let Some((committed, tombstone_grace)) = sweep {
-            let _ = self.sweep(&committed, tombstone_grace).await;
+            // `Err` says the task's scope ended, and the task then ends the
+            // same way as after a full sweep.
+            let _: Option<()> = self.sweep(&committed, tombstone_grace).await.ok();
         }
         let mut state = self.state.borrow_mut();
         if state.running.as_ref().is_some_and(|(id, _)| *id == self.id) {
@@ -372,7 +374,7 @@ impl Task {
     fn record(&self, object: TopicObject) {
         let mut state = self.state.borrow_mut();
         if state.running.as_ref().is_some_and(|(id, _)| *id == self.id) {
-            state.stored.insert(object.key, object);
+            let _: Option<TopicObject> = state.stored.insert(object.key, object);
         }
     }
 }
@@ -415,7 +417,7 @@ impl Committed {
                     max_message_size,
                     now,
                 ) {
-                    objects.insert(object.key, object);
+                    let _: Option<TopicObject> = objects.insert(object.key, object);
                 }
             }
         }
@@ -472,6 +474,7 @@ fn topic_object(
         geo_mode: match topic.resolved.geo_mode.unwrap_or_default() {
             GeoMode::Geo => TopicGeoMode::Geo,
             GeoMode::GeoTiered => TopicGeoMode::GeoTiered,
+            GeoMode::GeoLink => TopicGeoMode::GeoLink,
         },
         created_at: topic.created_at.as_micros(),
         published_at: now.as_micros(),

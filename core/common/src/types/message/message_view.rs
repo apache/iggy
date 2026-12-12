@@ -17,7 +17,7 @@
 
 use super::HeaderValue;
 use super::message_boundaries::IggyMessageBoundaries;
-use super::message_header::*;
+use super::message_header::{IGGY_MESSAGE_HEADER_RANGE, IGGY_MESSAGE_HEADER_SIZE};
 use crate::IggyByteSize;
 use crate::Sizeable;
 use crate::error::IggyError;
@@ -42,6 +42,11 @@ impl<'a> IggyMessageView<'a> {
     /// Validates that the buffer is large enough to contain the full message
     /// (header + payload + user headers). All subsequent accessors can use
     /// direct indexing because this constructor guarantees the bounds.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::CannotReadMessagePayload`] when the buffer is shorter than
+    /// the header, or than the message that the header describes.
     pub fn new(buffer: &'a [u8]) -> Result<Self, IggyError> {
         if buffer.len() < IGGY_MESSAGE_HEADER_SIZE {
             return Err(IggyError::CannotReadMessagePayload);
@@ -69,11 +74,13 @@ impl<'a> IggyMessageView<'a> {
     }
 
     /// Returns an immutable header view.
+    #[must_use]
     pub fn header(&self) -> IggyMessageHeaderView<'_> {
         IggyMessageHeaderView::new(&self.buffer[0..IGGY_MESSAGE_HEADER_SIZE])
     }
 
     /// Returns an immutable slice of the user headers.
+    #[must_use]
     pub fn user_headers(&self) -> Option<&[u8]> {
         let header_length = self.header().user_headers_length();
         if header_length == 0 {
@@ -85,6 +92,13 @@ impl<'a> IggyMessageView<'a> {
     }
 
     /// Return instantiated user headers map
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderKind`] for an unknown kind code, and
+    /// [`IggyError::InvalidHeaderKey`] or [`IggyError::InvalidHeaderValue`] for a
+    /// field that does not fit its kind. Headers that do not decode at all count
+    /// as absent and log a warning.
     pub fn user_headers_map(&self) -> Result<Option<BTreeMap<HeaderKey, HeaderValue>>, IggyError> {
         if let Some(headers) = self.user_headers() {
             if let Err(e) = validate_user_headers(headers) {
@@ -102,12 +116,14 @@ impl<'a> IggyMessageView<'a> {
     }
 
     /// Returns the size of the entire message.
+    #[must_use]
     pub fn size(&self) -> usize {
         let header_view = self.header();
         IGGY_MESSAGE_HEADER_SIZE + header_view.payload_length() + header_view.user_headers_length()
     }
 
     /// Returns a reference to the payload portion.
+    #[must_use]
     pub fn payload(&self) -> &[u8] {
         let header_view = self.header();
         let payload_len = header_view.payload_length();
@@ -118,6 +134,7 @@ impl<'a> IggyMessageView<'a> {
 
     /// Calculates the checksum over the message (excluding the checksum field itself).
     /// This should be called only on server side.
+    #[must_use]
     pub fn calculate_checksum(&self) -> u64 {
         let checksum_field_size = size_of::<u64>();
         let size = self.size() - checksum_field_size;
@@ -142,7 +159,9 @@ pub struct IggyMessageViewIterator<'a> {
 }
 
 impl<'a> IggyMessageViewIterator<'a> {
-    pub fn new(buffer: &'a [u8]) -> Self {
+    /// An iterator that decodes the messages of `buffer` one after another.
+    #[must_use]
+    pub const fn new(buffer: &'a [u8]) -> Self {
         Self {
             buffer,
             position: 0,
@@ -150,6 +169,9 @@ impl<'a> IggyMessageViewIterator<'a> {
         }
     }
 
+    /// An iterator over a batch whose index entries are known, so `last`
+    /// reads the final message without decoding the ones before it.
+    #[must_use]
     pub fn new_with_boundaries(
         messages: &'a [u8],
         indexes: &'a [u8],
@@ -203,6 +225,7 @@ impl<'a> Iterator for IggyMessageViewIterator<'a> {
 mod tests {
     use super::*;
     use crate::IggyMessage;
+    use crate::types::message::message_header::IGGY_MESSAGE_HEADERS_LENGTH_OFFSET_RANGE;
     use bytes::Bytes;
     use std::str::FromStr;
 
@@ -262,7 +285,7 @@ mod tests {
             .unwrap();
         let mut buffer = message.to_bytes().to_vec();
         // Splice the malformed blob in and declare it in the fixed header.
-        let len = headers.len() as u32;
+        let len = u32::try_from(headers.len()).unwrap();
         buffer[IGGY_MESSAGE_HEADERS_LENGTH_OFFSET_RANGE].copy_from_slice(&len.to_le_bytes());
         buffer.extend_from_slice(&headers);
 
@@ -305,7 +328,7 @@ mod tests {
 
         let view = IggyMessageView::new(&buffer).unwrap();
 
-        assert!(view.payload().is_empty());
+        assert_eq!(view.payload(), b"");
         assert_eq!(view.header().payload_length(), 0);
         assert_eq!(view.size(), buffer.len());
         assert_eq!(view.user_headers_map().unwrap().unwrap(), user_headers);

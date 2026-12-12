@@ -39,40 +39,75 @@ use strum::{Display, EnumIter, EnumString, IntoStaticStr};
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum OptionKey {
+    /// Name of a stream or topic, unique within its parent.
     Name,
+    /// Name of a user, unique.
     Username,
+    /// Status of a user, active or inactive.
     Status,
+    /// Compression algorithm of a topic, stored and reported, not applied.
     CompressionAlgorithm,
+    /// How long a topic keeps a message.
     MessageExpiry,
+    /// Cap on the sealed segments of a whole topic.
     MaxTopicSize,
+    /// Size at which a topic seals a segment.
     SegmentSize,
+    /// When a send to a topic completes: replicated or persisted.
     Durability,
+    /// When an explicit consumer offset store or delete completes.
     ConsumerOffsetDurability,
+    /// Which partition changes a topic allows, fixed at creation.
     PartitionResizePolicy,
+    /// Message count at which a partition flushes its journal.
     MessagesRequiredToSave,
+    /// Byte count at which a partition flushes its journal.
     SizeOfMessagesRequiredToSave,
+    /// Whether a segment reserves its disk space when it opens.
     PreallocateSegments,
+    /// Number of nodes that store each partition of a topic.
     ReplicationFactor,
+    /// The data encryption key that a client sends for a stream, write-only.
     EncryptionKey,
+    /// A stream's key wrapped by the server, never returned.
     EncryptionKeyWrapped,
+    /// Who chose a stream's key, computed on reads.
     EncryptionKeySource,
+    /// Fingerprint of a stream's key, computed on reads.
     EncryptionKeyFingerprint,
+    /// Fingerprints of the keys that wrap a stream's key, computed on reads.
     EncryptionKekFingerprint,
+    /// Age at which a topic starts a new segment.
     SegmentMaxAge,
+    /// Whether a topic moves sealed segments to the object store.
     TieredStorage,
+    /// How long a tiered topic keeps an uploaded segment on local disk.
     LocalRetentionAge,
+    /// Cap on the uploaded segments that a tiered topic keeps on local disk.
     LocalRetentionSize,
+    /// Normal or geo, fixed at creation.
     TopicType,
+    /// How a geo topic writes its messages.
     GeoMode,
+    /// Longest wait of a geo topic's send for its upload to start.
     FreshUploadInterval,
+    /// Shortest time between two uploads of a geo topic's stored offsets.
     ConsumerOffsetUploadInterval,
+    /// How often a node uploads the changed positions of a geo topic.
     PositionsPublishInterval,
+    /// How long a deleted geo topic's tombstone and objects stay.
     TombstoneGrace,
+    /// How long a geo topic's group polls wait for the peers' positions after a start.
     PositionsResumeTimeout,
+    /// Longest wait between two long-term rewrites of a geo topic's partition.
     LongTermRewriteMaxInterval,
+    /// Memory that nodes keep for what a topic's reads fetch from the object store.
     ReadCacheSize,
+    /// Most bytes that readahead fetches in front of a sequential reader.
     ReadAhead,
+    /// The datacenter whose geo topics a shadow stream serves, computed on reads.
     ShadowOrigin,
+    /// Stored keys that a node must understand before it serves the resource.
     CriticalKeys,
 }
 

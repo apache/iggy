@@ -49,7 +49,6 @@ use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
-use iggy_binary_protocol::placement::PlacedBatch;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     KeyLayout, LongTermKey, ManifestSegment, ObjectPrefix, ObjectStore, PutParts, SegmentKey,
@@ -65,7 +64,7 @@ use crate::Partition;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::journal::MessageLookup;
 use crate::long_term::{LONG_TERM_SEGMENTS_MAX, LongTermLog, ObjectRegistration, REGISTER_OBJECT};
-use crate::placed_read::{BatchPiece, PlacedReadPlan, REWRITE_PACED_YIELD_BYTES};
+use crate::placed_read::{BatchPiece, LogBatch, PlacedReadPlan, REWRITE_PACED_YIELD_BYTES};
 use crate::poll_plan::DiskFault;
 use crate::remote_segments::{ReadPolicy, RemoteRange, RemoteSegments};
 use crate::rewrite_share::{RewriteBudget, RewriteShare};
@@ -89,6 +88,7 @@ const SUM_STRIDE_BYTES: usize = REWRITE_PACED_YIELD_BYTES;
 
 /// One rewrite, as the partition's owner captured it.
 pub struct SegmentRewrite {
+    /// The prefix of the partition incarnation's objects.
     pub prefix: ObjectPrefix,
     /// The first offset of the segment: the long-term floor plus one.
     pub start_offset: u64,
@@ -116,7 +116,9 @@ pub struct SegmentPlan {
 /// The offsets of the segment a plan found, which name its object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedSegment {
+    /// The first offset of the segment.
     pub start_offset: u64,
+    /// The last offset of the segment.
     pub end_offset: u64,
 }
 
@@ -133,6 +135,7 @@ pub enum RewriteStart {
     Rewrite(u64, SegmentRewrite, TierScopeToken),
 }
 
+/// Why a rewrite stored no segment.
 #[derive(Debug, thiserror::Error)]
 pub enum RewriteError {
     /// A batch could not be read, from the disk or from the object store.
@@ -140,11 +143,21 @@ pub enum RewriteError {
     Read(DiskFault),
     /// The batches read are not the run of offsets the segment needs.
     #[error("the batches read from offset {expected} continue at {found:?}")]
-    Gap { expected: u64, found: Option<u64> },
+    Gap {
+        /// The offset the next batch had to start at.
+        expected: u64,
+        /// The first offset of the batch that does not continue the run,
+        /// `None` when no batch was read.
+        found: Option<u64>,
+    },
     /// The batches end elsewhere than the registered segment does, so
     /// nothing is stored under offsets the log may never list.
     #[error("the batches end at offset {end_offset}, not where the registered segment ends")]
-    Unregistered { end_offset: u64 },
+    Unregistered {
+        /// The last offset of the batches read.
+        end_offset: u64,
+    },
+    /// The segment could not be stored.
     #[error(transparent)]
     Upload(UploadError),
 }
@@ -218,15 +231,10 @@ pub struct ExecutorLongTermWriter<E> {
 }
 
 impl<E> ExecutorLongTermWriter<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
-    }
-
-    /// The executor the rewrites go through.
-    #[must_use]
-    pub const fn executor(&self) -> &E {
-        &self.executor
     }
 }
 
@@ -313,6 +321,7 @@ impl SegmentRewrite {
             hash: hashes.blake3,
             crc32c: hashes.crc32c,
             source: HashSource::CommitPath,
+            starts_after_gap: false,
         };
         let log = Bytes::from(log);
         let index = Bytes::from(built.index);
@@ -400,7 +409,7 @@ async fn placed_batches(
     read: &PlacedReadPlan,
     start_offset: u64,
     up_to: u64,
-) -> Result<Vec<PlacedBatch>, RewriteError> {
+) -> Result<Vec<LogBatch>, RewriteError> {
     let query = MessageLookup::Offset {
         offset: start_offset,
         count: u32::MAX,
@@ -424,15 +433,17 @@ struct BuiltSegment {
 impl BuiltSegment {
     /// The segment of `batches`, which must hold every offset from
     /// `start_offset` on without a gap.
-    fn of(start_offset: u64, batches: &[PlacedBatch]) -> Result<Self, RewriteError> {
+    fn of(start_offset: u64, batches: &[LogBatch]) -> Result<Self, RewriteError> {
         let mut next_offset = start_offset;
         let mut built: Option<Self> = None;
         let mut index = SegmentIndex::default();
         for batch in batches {
-            let header = &batch.header;
+            let header = batch.header();
             // The bytes of the segment are sized by the headers and filled
             // by the placements, so the two have to agree.
-            if header.batch_length != BATCH_HEADER_SIZE as u64 + batch.placement.length {
+            if let LogBatch::Placed(placed) = batch
+                && header.batch_length != BATCH_HEADER_SIZE as u64 + placed.placement.length
+            {
                 return Err(RewriteError::Read(DiskFault::Unreadable));
             }
             if header.base_offset != next_offset || header.message_count == 0 {
@@ -694,7 +705,7 @@ where
     /// A replica that is not the primary cancels the rewrite it started, so
     /// a pass over a demoted replica is what stops it.
     pub fn begin_segment_rewrite(&mut self) -> Option<RewriteStart> {
-        if !self.places_batches() || !self.state_machines_current() {
+        if !self.keeps_long_term_log() || !self.state_machines_current() {
             *self.long_term_rewrites = LongTermRewrites::default();
             return None;
         }
@@ -890,7 +901,7 @@ where
     /// its batches: the primary is the one that rewrites them.
     #[must_use]
     pub fn long_term_lag(&self) -> u64 {
-        if !self.places_batches()
+        if !self.keeps_long_term_log()
             || !self.consensus().is_primary()
             || !self.holds_committed_messages()
         {
@@ -916,8 +927,8 @@ where
     /// [`Self::finish_backlog_walk`] with the returned number. What commits
     /// and floor advances change meanwhile is added to the walk's count.
     pub fn begin_backlog_walk(&mut self) -> Option<(u64, BacklogWalk)> {
-        let backlog = &self.long_term_backlog;
-        if !self.places_batches() || backlog.bytes.is_some() || backlog.walk.is_some() {
+        let current = &self.long_term_backlog;
+        if !self.keeps_long_term_log() || current.bytes.is_some() || current.walk.is_some() {
             return None;
         }
         let from = self
@@ -1032,6 +1043,11 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::ops::Range;
@@ -1040,13 +1056,14 @@ mod tests {
     use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, Placement};
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-        ObjectStoreError, PutBody, PutOptions,
+        ObjectStoreError, PutBody, PutOptions, PutOutcome,
     };
 
     use crate::placed_read::{PlacedSegment, REWRITE_YIELD_BYTES};
     use crate::poll_plan::PartitionDirResolution;
     use crate::rewrite_share::{ManualClock, RewriteClock};
     use crate::{ReadCache, ReadCacheSettings, RemoteObjects, RemoteSegments};
+    use iggy_binary_protocol::placement::PlacedBatch;
 
     fn batch(base_offset: u64, blob: &[u8]) -> PlacedBatch {
         let mut header = BatchHeader::new(0, 0, (BATCH_HEADER_SIZE + blob.len()) as u64, 1);
@@ -1069,7 +1086,8 @@ mod tests {
             .zip(&blobs)
             .map(|(at, blob)| batch(at, blob))
             .collect();
-        let built = BuiltSegment::of(0, &placed).unwrap();
+        let batches: Vec<_> = placed.iter().copied().map(LogBatch::Placed).collect();
+        let built = BuiltSegment::of(0, &batches).unwrap();
         let mut log = SegmentBytes::sized(built.size).unwrap();
         let (start, capacity) = (log.bytes.as_ptr(), log.bytes.capacity());
 
@@ -1166,6 +1184,7 @@ mod tests {
                     end_offset: last.base_offset,
                     max_timestamp: last.base_timestamp,
                     size: records.len() as u64,
+                    holds_placed: true,
                 }],
                 resident: Vec::new(),
                 remote: Some(remote),
@@ -1291,7 +1310,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.clock.waited(self.put_micros).await;
             self.store.put(key, body, options).await
         }
@@ -1430,7 +1449,7 @@ mod tests {
         placed.placement.length += 1;
 
         assert!(matches!(
-            BuiltSegment::of(0, &[placed]),
+            BuiltSegment::of(0, &[LogBatch::Placed(placed)]),
             Err(RewriteError::Read(DiskFault::Unreadable))
         ));
     }

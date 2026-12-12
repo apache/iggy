@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks that encoding, admitting, splitting, wrapping and parsing a stream
+//! encryption key frees no heap block that still holds a copy of the key. A
+//! global allocator scans each block that a watched thread frees.
+
+#![expect(
+    clippy::expect_used,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and reuses names for each step"
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,6 +223,10 @@ fn given_text_stream_key_when_parsing_should_free_no_copy_of_it() {
     assert_eq!(freed, 0);
 }
 
+#[expect(
+    unsafe_code,
+    reason = "a global allocator must be unsafe: each method forwards to System with the caller's layout"
+)]
 unsafe impl GlobalAlloc for FreedKeyProbe {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded with the caller's layout.
@@ -230,7 +244,11 @@ unsafe impl GlobalAlloc for FreedKeyProbe {
             // allocation, so all of its bytes are initialized.
             let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
             if holds_key(block) {
-                let _ = FREED_COPIES.try_with(|freed| freed.set(freed.get() + 1));
+                // A const `Cell` thread-local has no destructor, so this access
+                // does not fail.
+                let _: Option<()> = FREED_COPIES
+                    .try_with(|freed| freed.set(freed.get() + 1))
+                    .ok();
             }
         }
         // SAFETY: the block came from `alloc` above with this layout.

@@ -81,20 +81,24 @@ const READ_BYTES: u32 = 64 * 1024 * 1024;
 /// One record as the log returns it.
 #[derive(Debug, Clone)]
 pub struct LoggedRecord {
-    pub offset: u64,
-    pub id: u128,
+    pub(crate) offset: u64,
+    pub(crate) id: u128,
     /// When Iggy stored the record, in microseconds since the Unix epoch.
     pub timestamp: u64,
-    pub payload: Bytes,
+    pub(crate) payload: Bytes,
 }
 
 /// The call to Iggy that failed while preparing the coordinator log, named in
 /// [`BridgeError::CoordinatorLogCall`] with the permission it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinatorLogCall {
+    /// The read of a topic of the coordinator log.
     ReadTopic,
+    /// The create of a topic of the coordinator log.
     CreateTopic,
+    /// The read of the lease group of the coordinator log.
     ReadGroup,
+    /// The create of the lease group of the coordinator log.
     CreateGroup,
 }
 
@@ -204,22 +208,23 @@ impl IggyBridge {
             )));
         }
         check_log_topic(&stream_name, &found)?;
-        self.gateway_topic(
-            &stream_name,
-            &stream_id,
-            &LogTopic {
-                name: COORDINATOR_OWNER_TOPIC,
-                partitions: 1,
-                expiry: OWNER_EXPIRY,
-                max_size: MaxTopicSize::Unlimited,
-                durability: Durability::Replicated,
-                segment_bytes: Some(OWNER_SEGMENT_BYTES),
-            },
-            |call, source| {
-                coordinator_call_failed(call, &stream_name, COORDINATOR_OWNER_TOPIC, source)
-            },
-        )
-        .await?;
+        let _: TopicDetails = self
+            .gateway_topic(
+                &stream_name,
+                &stream_id,
+                &LogTopic {
+                    name: COORDINATOR_OWNER_TOPIC,
+                    partitions: 1,
+                    expiry: OWNER_EXPIRY,
+                    max_size: MaxTopicSize::Unlimited,
+                    durability: Durability::Replicated,
+                    segment_bytes: Some(OWNER_SEGMENT_BYTES),
+                },
+                |call, source| {
+                    coordinator_call_failed(call, &stream_name, COORDINATOR_OWNER_TOPIC, source)
+                },
+            )
+            .await?;
         self.lease_group(&stream_name, &stream_id, &log_topic, &group_id)
             .await?;
 
@@ -255,7 +260,8 @@ impl IggyBridge {
             match connect_client(&self.config).await {
                 Ok(client) => clients.push(client),
                 Err(error) => {
-                    join_all(clients.iter().map(sign_out_and_shut_down)).await;
+                    let _: Vec<Result<(), BridgeError>> =
+                        join_all(clients.iter().map(sign_out_and_shut_down)).await;
                     return Err(error);
                 }
             }

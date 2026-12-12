@@ -29,7 +29,9 @@ use consensus::{
 use iggy_binary_protocol::requests::partitions::{
     InstallConsumerGroupOwnerRequest, TransitionPartitionHistoryRequest,
 };
-use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader, WireDecode};
+use iggy_binary_protocol::{
+    Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode,
+};
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
 use journal::Journal;
 use journal::superblock::SuperblockStore;
@@ -48,6 +50,11 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    #[expect(
+        clippy::expect_used,
+        reason = "a 64-bit `usize` holds every `u32` consumer id; the server builds for 64-bit \
+                  targets only"
+    )]
     pub(super) fn apply_consumer_offset_commit(&self, pending: PendingConsumerOffsetCommit) {
         if keyed_by_group(pending.kind)
             && matches!(pending.mutation, PendingConsumerOffsetMutation::Delete)
@@ -114,10 +121,11 @@ where
             // the key present. Deletion is idempotent on every replica, while
             // admission still rejects a request for an already absent key.
             (ConsumerKind::Consumer, PendingConsumerOffsetMutation::Delete) => {
-                self.consumer_offsets.borrow_mut().remove(&key);
+                let _: Option<ConsumerOffset> = self.consumer_offsets.borrow_mut().remove(&key);
             }
             (ConsumerKind::ConsumerGroup, PendingConsumerOffsetMutation::Delete) => {
-                self.consumer_group_offsets
+                let _: Option<ConsumerOffset> = self
+                    .consumer_group_offsets
                     .borrow_mut()
                     .remove(&ConsumerGroupId(key));
             }
@@ -154,7 +162,6 @@ where
     /// Group ids that currently have a stored offset on this partition. Used by
     /// the reconciler to find offsets belonging to deleted consumer groups.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn consumer_group_offset_ids(&self) -> Vec<u64> {
         self.consumer_group_offsets
             .borrow()
@@ -215,7 +222,8 @@ where
     }
 
     pub(super) fn mark_consumer_group_offsets_dirty(&self) {
-        self.consumer_group_offsets_dirty
+        let _: bool = self
+            .consumer_group_offsets_dirty
             .borrow_mut()
             .insert(self.namespace());
     }
@@ -232,7 +240,11 @@ where
     /// offsets on this partition, so the join enrichment can tell an in-flight
     /// partition (committed < last-polled) from a never-polled/drained one.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a 64-bit `usize` holds every `u64`, so the key is the id itself; the server \
+                  builds for 64-bit targets only"
+    )]
     pub fn group_offset_state(&self, group_id: u64) -> (Option<u64>, Option<u64>) {
         let key = ConsumerGroupId(group_id as usize);
         let load = |offset: &ConsumerOffset| offset.offset.load(Ordering::Relaxed);
@@ -242,7 +254,6 @@ where
     }
 
     /// The FIFO owns capacity and replies until the local mutation's barrier settles.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn apply_consumer_offset_no_ack(
         &mut self,
         request_header: Box<RoutedRequestHeader>,
@@ -320,6 +331,11 @@ where
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`no_ack` had a head at the top, and only the async `deliver_no_ack_reply` and \
+                  `drive_quarantine_io` remove one"
+    )]
     pub(super) fn drive_no_ack(&mut self) -> NoAckStep {
         let Some(head) = self.no_ack.front() else {
             return NoAckStep::Pending;
@@ -390,6 +406,11 @@ where
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`no_ack` had a head at the top, and only the async `deliver_no_ack_reply` and \
+                  `drive_quarantine_io` remove one"
+    )]
     pub(super) fn capture_no_ack_phase(
         &mut self,
     ) -> Result<crate::io::PartitionIoJob<SB>, IggyError> {
@@ -410,12 +431,20 @@ where
                     NoAckPhase::DirectorySubmitted,
                 )
             }
-            _ => return Err(IggyError::CannotWriteToFile),
+            NoAckPhase::Validate
+            | NoAckPhase::OffsetSubmitted(_)
+            | NoAckPhase::DirectorySubmitted
+            | NoAckPhase::Reply(_) => return Err(IggyError::CannotWriteToFile),
         };
         self.no_ack.front_mut().expect("no_ack head exists").phase = submitted;
         Ok(job)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`no_ack` had a head at the top, and only the async `deliver_no_ack_reply` and \
+                  `drive_quarantine_io` remove one"
+    )]
     pub(super) fn accept_no_ack_phase(&mut self, result: crate::io::PartitionIoResult) {
         let Some(head) = self.no_ack.front() else {
             return;
@@ -443,12 +472,22 @@ where
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "both callers, `drive_no_ack` and `accept_no_ack_phase`, found a `no_ack` head, \
+                  and only the async `deliver_no_ack_reply` and `drive_quarantine_io` remove one"
+    )]
     fn publish_no_ack_effect(&mut self, effect: ConsumerOffsetEffect) {
         self.publish_consumer_offset_effect(effect);
         self.apply_consumer_offset_commit(effect.pending);
         self.no_ack.front_mut().expect("no_ack head exists").phase = NoAckPhase::Directory;
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`no_ack` had a head at the top, and only the async `deliver_no_ack_reply` and \
+                  `drive_quarantine_io` remove one"
+    )]
     pub(super) fn fail_no_ack(&mut self, error: IggyError, file_attempted: bool) {
         let Some(head) = self.no_ack.front() else {
             return;
@@ -538,6 +577,11 @@ where
 
     /// Whether `kind` holds `consumer_id`: the live map of a polled kind, or the
     /// durable table of an external group.
+    #[expect(
+        clippy::expect_used,
+        reason = "a 64-bit `usize` holds every `u32` consumer id; the server builds for 64-bit \
+                  targets only"
+    )]
     pub(super) fn offset_key_exists(&self, kind: ConsumerKind, consumer_id: u32) -> bool {
         let key = || usize::try_from(consumer_id).expect("u32 consumer id must fit usize");
         match kind {
@@ -623,6 +667,11 @@ where
         false
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a 64-bit `usize` holds every `u32` consumer id; the server builds for 64-bit \
+                  targets only"
+    )]
     pub(super) fn ensure_consumer_offset_exists(
         &self,
         kind: ConsumerKind,
@@ -686,7 +735,6 @@ where
             .any(ConsumerOffsetCapacity::is_uncertain)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn resynchronize_consumer_offset_reservations_inner(&mut self, from_tick: bool) {
         let current_view = self.consensus.view();
         let scan_state = (
@@ -755,8 +803,43 @@ where
         let expected = to_op
             .checked_sub(uncommitted_from)
             .map_or(0, |span| span.saturating_add(1));
-        let mut decode_failed =
+        let headers_missing =
             headers.keys().filter(|op| **op >= uncommitted_from).count() as u64 != expected;
+        let restage_failed = self.restage_offset_reservations(headers, &mut rebuilt);
+        let decode_failed = headers_missing || restage_failed;
+        self.pending_consumer_offset_commits = rebuilt;
+        if decode_failed {
+            for capacity in &self.consumer_offset_capacities {
+                capacity.mark_uncertain();
+            }
+        } else {
+            for kind in ConsumerKind::ALL {
+                let ids = self
+                    .pending_consumer_offset_commits
+                    .values()
+                    .filter(|pending| {
+                        pending.kind == kind
+                            && matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
+                    })
+                    .map(|pending| pending.consumer_id);
+                self.consumer_offset_capacity_for(kind)
+                    .rebuild(&self.durable_consumer_offsets, ids);
+            }
+        }
+        self.observed_view = current_view;
+        self.offset_reservations_scan_state = Some(scan_state);
+        // The shard tick retries uncertainty after journal or frontier progress.
+        self.offset_reservations_need_resync.set(false);
+    }
+
+    /// Re-arms the history and owner latches from `headers` and restages each
+    /// consumer offset prepare that `rebuilt` lacks. Returns whether a prepare
+    /// failed to decode, which ends the walk.
+    fn restage_offset_reservations(
+        &self,
+        headers: BTreeMap<u64, PrepareHeader>,
+        rebuilt: &mut HashMap<u64, PendingConsumerOffsetCommit>,
+    ) -> bool {
         for (op, header) in headers {
             if header.operation == Operation::TransitionPartitionHistory
                 && let Some(prepare) = self.log.journal().inner.repair_entry(op)
@@ -783,7 +866,7 @@ where
             }
             match self.restage_consumer_offset_from_journal(op) {
                 Ok(pending) => {
-                    rebuilt.insert(op, pending);
+                    let _: Option<PendingConsumerOffsetCommit> = rebuilt.insert(op, pending);
                 }
                 Err(error) => {
                     error!(
@@ -795,34 +878,11 @@ where
                         %error,
                         "failed to rebuild consumer offset reservations after view change"
                     );
-                    decode_failed = true;
-                    break;
+                    return true;
                 }
             }
         }
-        self.pending_consumer_offset_commits = rebuilt;
-        if decode_failed {
-            for capacity in &self.consumer_offset_capacities {
-                capacity.mark_uncertain();
-            }
-        } else {
-            for kind in ConsumerKind::ALL {
-                let ids = self
-                    .pending_consumer_offset_commits
-                    .values()
-                    .filter(|pending| {
-                        pending.kind == kind
-                            && matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
-                    })
-                    .map(|pending| pending.consumer_id);
-                self.consumer_offset_capacity_for(kind)
-                    .rebuild(&self.durable_consumer_offsets, ids);
-            }
-        }
-        self.observed_view = current_view;
-        self.offset_reservations_scan_state = Some(scan_state);
-        // The shard tick retries uncertainty after journal or frontier progress.
-        self.offset_reservations_need_resync.set(false);
+        false
     }
 
     pub(super) fn reclaim_phantom_offsets(&self, kind: ConsumerKind, map_count: usize) {
@@ -867,7 +927,7 @@ where
             .take(remaining)
             .collect();
         for (key, id) in phantoms {
-            offsets.borrow_mut().remove(&key);
+            let _: Option<ConsumerOffset> = offsets.borrow_mut().remove(&key);
             capacity.forget_inactive_provisional(id);
             // This cursor was never durable, so the consumer's next `Next`
             // poll restarts from offset 0 and redelivers. At-least-once

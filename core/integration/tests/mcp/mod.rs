@@ -186,7 +186,7 @@ async fn read_reply(lines: &mut Lines<BufReader<ChildStdout>>, id: u64) -> serde
 async fn should_list_tools(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let tools = mcp_client
-        .list_tools(Default::default())
+        .list_tools(Option::default())
         .await
         .expect("Failed to list tools");
 
@@ -287,7 +287,7 @@ async fn should_return_cluster_metadata(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let cluster: ClusterMetadata = invoke(&mcp_client, "get_cluster_metadata", None).await;
 
-    assert!(!cluster.name.is_empty());
+    assert_ne!(cluster.name, "");
     assert_eq!(cluster.nodes.len(), 2);
 }
 
@@ -614,7 +614,7 @@ async fn given_zero_partitions_when_creating_a_topic_should_allow_adding_partiti
     .await;
     assert_eq!(topic.partitions_count, 1);
     let tools = client
-        .list_tools(Default::default())
+        .list_tools(Option::default())
         .await
         .expect("tools list");
     let create = tools
@@ -782,7 +782,7 @@ async fn should_return_stats(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let stats: Stats = invoke(&mcp_client, "get_stats", None).await;
 
-    assert!(!stats.hostname.is_empty());
+    assert_ne!(stats.hostname, "");
     assert_eq!(stats.messages_count, 1);
 }
 
@@ -809,7 +809,7 @@ async fn should_handle_snapshot() {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let snapshot: Snapshot = invoke(&mcp_client, "snapshot", None).await;
 
-    assert!(!snapshot.0.is_empty());
+    assert_ne!(snapshot.0, [] as [u8; 0]);
 }
 
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
@@ -974,7 +974,7 @@ async fn should_create_personal_access_token() {
     )
     .await;
 
-    assert!(!token.token.is_empty());
+    assert_ne!(token.token, "");
 }
 
 #[tokio::test]
@@ -1033,7 +1033,7 @@ async fn given_cleaned_up_token_when_creating_it_again_should_issue_a_new_token(
     let second: RawPersonalAccessToken =
         invoke(&mcp_client, "create_personal_access_token", Some(create)).await;
 
-    assert!(!second.token.is_empty());
+    assert_ne!(second.token, "");
     assert_ne!(second.token, first.token);
 }
 
@@ -1266,12 +1266,6 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
     let messages: PolledMessages = invoke(&client, "poll_messages", Some(partition.clone())).await;
     assert_eq!(messages.messages.len(), 2, "Read-only polling must work");
 
-    let mut store = partition.clone();
-    store["offset"] = json!(1);
-    let mut auto_commit = partition.clone();
-    auto_commit["auto_commit"] = json!(true);
-    let mut next = partition.clone();
-    next["strategy"] = json!("next");
     let mut unexpected = Vec::new();
     for (method, mut arguments, permission) in [
         (
@@ -1283,20 +1277,6 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
             "delete_personal_access_token",
             json!({"name": seeds::names::PERSONAL_ACCESS_TOKEN}),
             "delete",
-        ),
-        ("store_consumer_offset", store, "update"),
-        ("delete_consumer_offset", partition.clone(), "delete"),
-        ("poll_messages", auto_commit, "update"),
-        ("poll_messages", next, "update"),
-        (
-            "resolve_operation",
-            json!({"operation_id": "1"}),
-            "write recovery",
-        ),
-        (
-            "abandon_operation",
-            json!({"operation_id": "1"}),
-            "write recovery",
         ),
     ] {
         let params = CallToolRequestParams::new(method.to_owned())
@@ -1316,8 +1296,57 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
     );
 
     let offset: Option<ConsumerOffsetInfo> =
-        invoke(&client, "get_consumer_offset", Some(partition)).await;
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
     assert_eq!(offset.expect("Seeded offset must remain").stored_offset, 0);
+
+    // The server's own consumer offsets need only read, as on the broker.
+    let mut store = partition.clone();
+    store["offset"] = json!(1);
+    invoke_empty(&client, "store_consumer_offset", Some(store)).await;
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
+    assert_eq!(offset.expect("Stored offset").stored_offset, 1);
+
+    invoke_empty(&client, "delete_consumer_offset", Some(partition.clone())).await;
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
+    assert!(offset.is_none(), "Deleted offset must be gone");
+
+    let mut auto_commit = partition.clone();
+    auto_commit["auto_commit"] = json!(true);
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(auto_commit)).await;
+    assert_eq!(messages.messages.len(), 2);
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
+    assert_eq!(offset.expect("Auto-committed offset").stored_offset, 1);
+
+    invoke_empty(&client, "delete_consumer_offset", Some(partition.clone())).await;
+    let mut next = partition.clone();
+    next["strategy"] = json!("next");
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(next)).await;
+    assert_eq!(messages.messages.len(), 2);
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition)).await;
+    assert_eq!(offset.expect("Next strategy offset").stored_offset, 1);
+
+    // Read starts offset writes, so it must also reach their recovery.
+    for method in ["resolve_operation", "abandon_operation"] {
+        let operation_id = u64::MAX.to_string();
+        let arguments = json!({"operation_id": operation_id});
+        let params = CallToolRequestParams::new(method.to_owned())
+            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+        let result = client.call_tool(params).await;
+        let Err(ServiceError::McpError(error)) = result else {
+            panic!("Expected an operation-not-retained error from {method}, got {result:?}");
+        };
+        assert_eq!(
+            error.data.expect("Recovery error data")["operation_id"],
+            operation_id,
+            "{method} must reach recovery with read permission, got {}",
+            error.message
+        );
+    }
+
     let tokens: Vec<PersonalAccessTokenInfo> =
         invoke(&client, "get_personal_access_tokens", None).await;
     assert_eq!(

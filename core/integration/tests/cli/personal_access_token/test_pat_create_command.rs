@@ -34,7 +34,7 @@ struct TestPatCreateCmd {
 }
 
 impl TestPatCreateCmd {
-    fn new(name: String, expiry: Option<Vec<String>>) -> Self {
+    const fn new(name: String, expiry: Option<Vec<String>>) -> Self {
         Self { name, expiry }
     }
 
@@ -61,14 +61,14 @@ impl IggyCmdTestCase for TestPatCreateCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let expiry = match &self.expiry {
-            Some(value) => {
+        let expiry = self.expiry.as_ref().map_or_else(
+            || String::from("without token expire time"),
+            |value| {
                 let duration: Duration = *value.join(" ").parse::<HumanDuration>().unwrap();
 
                 format!("token expire time: {}", format_duration(duration))
-            }
-            None => String::from("without token expire time"),
-        };
+            },
+        );
 
         let message = format!(
             "Executing create personal access token with name: {} and {}\nPersonal access token with name: {} and {} created\nToken: ",
@@ -87,7 +87,7 @@ impl IggyCmdTestCase for TestPatCreateCmd {
         assert!(token.is_some());
         let token = token.unwrap();
         if self.expiry.is_none() {
-            assert!(token.expiry_at.is_none())
+            assert!(token.expiry_at.is_none());
         }
 
         let delete = client.delete_personal_access_token(&self.name).await;
@@ -135,10 +135,10 @@ pub async fn should_be_successful_using_transport_ws() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["pat", "create", "--help"],
             format!(
                 r#"Create personal access token
@@ -176,19 +176,18 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["pat", "create", "-h"],
-            format!(
-                r#"Create personal access token
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["pat", "create", "-h"],
+        format!(
+            r"Create personal access token
 
 {USAGE_PREFIX} pat create [OPTIONS] <NAME> [EXPIRY]...
 
@@ -199,8 +198,7 @@ Arguments:
 Options:
   -s, --store-token  Store token in an underlying platform-specific secure store
   -h, --help         Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

@@ -263,6 +263,14 @@ impl ProducerDispatcher {
     /// ```
     ///
     /// [`ErrorCallback`]: crate::clients::producer_error_callback::ErrorCallback
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a public signature of a published crate"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the assert bounds max_buffer_size by Semaphore::MAX_PERMITS, which is a usize"
+    )]
     pub fn new(core: Arc<impl ProducerCoreBackend>, config: BackgroundConfig) -> Self {
         let num_shards = if config.num_shards == 0 {
             1
@@ -459,9 +467,9 @@ impl ProducerDispatcher {
         }
 
         let shard_message = ShardMessage {
-            messages,
             stream,
             topic,
+            messages,
             partitioning,
         };
         let batch_bytes = shard_message.get_size_bytes();
@@ -536,7 +544,9 @@ impl ProducerDispatcher {
             return;
         }
 
-        let _ = self.stop_tx.send(());
+        // A send fails only when every shard already stopped, and the loop below waits for
+        // each of them anyway.
+        let _: Option<usize> = self.stop_tx.send(()).ok();
 
         for shard in self.shards.drain(..) {
             if let Err(e) = shard.handle.await {
@@ -563,6 +573,11 @@ async fn call_error_callback(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
 mod tests {
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
@@ -642,7 +657,7 @@ mod tests {
     #[tokio::test]
     async fn test_dispatcher_supports_buffer_budget_above_u32_max() {
         let mock = MockProducerCoreBackend::new();
-        let budget_size = u32::MAX as u64 + 1;
+        let budget_size = u64::from(u32::MAX) + 1;
         let config = BackgroundConfig::builder()
             .max_buffer_size(budget_size.into())
             .build();
@@ -650,14 +665,14 @@ mod tests {
 
         assert_eq!(
             dispatcher.bytes_permit.available_permits(),
-            budget_size as usize
+            usize::try_from(budget_size).unwrap()
         );
         dispatcher.shutdown().await;
     }
 
     #[test]
     fn test_permit_count_rejects_batch_above_u32_max() {
-        let result = ProducerDispatcher::permit_count(IggyByteSize::from(u32::MAX as u64 + 1));
+        let result = ProducerDispatcher::permit_count(IggyByteSize::from(u64::from(u32::MAX) + 1));
 
         assert!(matches!(
             result,
@@ -740,7 +755,7 @@ mod tests {
 
         let dispatcher = ProducerDispatcher::new(Arc::new(mock), config);
 
-        let _block = dispatcher
+        let held_budget = dispatcher
             .bytes_permit
             .clone()
             .acquire_many_owned(msg.get_size_bytes().as_bytes_u32())
@@ -756,7 +771,7 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            drop(_block);
+            drop(held_budget);
         });
 
         let result = dispatcher
@@ -909,9 +924,10 @@ mod tests {
 
     impl ErrorCallback for PanicOnceErrorCallback {
         fn call(&self, _ctx: ErrorCtx) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-            if self.called.fetch_add(1, Ordering::SeqCst) == 0 {
-                panic!("first failure panics before returning a future");
-            }
+            assert!(
+                self.called.fetch_add(1, Ordering::SeqCst) != 0,
+                "first failure panics before returning a future"
+            );
             Box::pin(async {})
         }
     }

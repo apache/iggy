@@ -657,7 +657,7 @@ async fn mutate_owned_segments(
                     SegmentPosition::default(),
                     (2 * OWNED_BATCH_BYTES) as u64,
                     None,
-                    false,
+                    journal::partition_journal::SegmentBodies::Whole,
                 )
                 .await
         }
@@ -679,7 +679,12 @@ async fn assert_owned_segments(
     let checkpointed = match mutation {
         Mutation::Checkpoint if journal.checkpoint_op() == 2 => 2,
         Mutation::Reset if journal.checkpoint_op() == 2 => 0,
-        _ => 1,
+        Mutation::Append
+        | Mutation::CertifyView
+        | Mutation::Checkpoint
+        | Mutation::CheckpointBufferedTail
+        | Mutation::Truncate
+        | Mutation::Reset => 1,
     };
     assert_eq!(
         checkpoint,
@@ -694,7 +699,10 @@ async fn assert_owned_segments(
     let expected_head = match mutation {
         Mutation::Append => 3,
         Mutation::Truncate => 1,
-        _ => 2,
+        Mutation::CertifyView
+        | Mutation::Checkpoint
+        | Mutation::CheckpointBufferedTail
+        | Mutation::Reset => 2,
     };
     if completed {
         assert_eq!(journal.head(), expected_head, "{context}");

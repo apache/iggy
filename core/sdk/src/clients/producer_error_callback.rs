@@ -187,8 +187,7 @@ impl ErrorCallback for LogErrorCallback {
             let partitioning = ctx
                 .partitioning
                 .as_ref()
-                .map(|p| format!("{p:?}"))
-                .unwrap_or_else(|| "None".to_string());
+                .map_or_else(|| "None".to_string(), |p| format!("{p:?}"));
 
             error!(
                 cause = %ctx.cause,
