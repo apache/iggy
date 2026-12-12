@@ -28,8 +28,6 @@
     clippy::expect_used,
     clippy::panic,
     unused_results,
-    clippy::let_underscore_must_use,
-    clippy::let_underscore_untyped,
     reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
 )]
 
@@ -44,7 +42,7 @@ use iggy_common::IggyError;
 use message_bus::client_listener::RequestHandler;
 use message_bus::replica::io::{QuicServerCredentials, start_on_shard_zero};
 use message_bus::replica::listener::{MessageHandler, bind, run};
-use message_bus::transports::tls::self_signed_for_loopback;
+use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
 use message_bus::{IggyMessageBus, TlsServerCredentials};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
@@ -230,12 +228,8 @@ async fn given_shard_zero_when_started_with_defaults_should_bind_only_the_tcp_pl
     bus_zero.shutdown(Duration::from_secs(2)).await;
 }
 
-/// The QUIC plane builds its rustls config with the process-wide provider
-/// and, unlike the TLS planes, does not install one. The test installs no
-/// provider, so run alone, as nextest runs it, it fails if the start does
-/// not install one.
 #[compio::test]
-async fn given_only_quic_configured_when_starting_shard_zero_should_install_the_crypto_provider() {
+async fn given_no_preinstalled_provider_when_starting_shard_zero_should_bind_quic() {
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
     let on_message: MessageHandler = Rc::new(|_, _| {});
@@ -285,8 +279,7 @@ fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 
 #[compio::test]
 async fn shard_zero_binds_all_six_planes_when_configured() {
-    // Idempotent across same-process retries.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
 
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
@@ -367,7 +360,7 @@ async fn shard_zero_binds_all_six_planes_when_configured() {
 
 #[compio::test]
 async fn tcp_tls_listen_addr_without_credentials_rejected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
 
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
@@ -409,7 +402,7 @@ async fn tcp_tls_listen_addr_without_credentials_rejected() {
 
 #[compio::test]
 async fn wss_listen_addr_without_credentials_rejected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_default_crypto_provider();
 
     let bus_zero = Rc::new(IggyMessageBus::new(0));
     set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
