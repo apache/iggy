@@ -129,7 +129,7 @@ fn with_sources(error: &dyn Error) -> String {
 /// A TLS config that trusts no authority, for a client that dials only plain
 /// http.
 fn plain_http_tls_config() -> Result<rustls::ClientConfig, ObjectStoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| ObjectStoreError::Transport(error.to_string()))?
