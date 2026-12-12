@@ -537,7 +537,7 @@ GetMetadataChanges is code 17. It supports Earliest, Latest, After and Current s
 
 ### Shared memory link key
 
-GetIpcKey is code 23. The request body is empty. The reply is the key of the [shared memory link](/docs/server/networking#link-key) of the server as UTF-8, and it is empty when the link is off. A server without the command refuses it with `InvalidCommand` and keeps the connection.
+GetIpcKey is code 23. The request body is empty. The reply is the key of the [shared memory link](/docs/server/shared-memory-link#link-key) of the server as UTF-8, and it is empty when the link is off. A server without the command refuses it with `InvalidCommand` and keeps the connection.
 
 ### Cluster membership
 

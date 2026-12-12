@@ -90,7 +90,7 @@ Retry counts accept a non-negative 32-bit unsigned integer or `unlimited`. Malfo
 | `reestablish_after` | Stable connection duration that resets retry backoff | `5s` |
 | `heartbeat_interval` | Duration between heartbeats | `5s` |
 | `nodelay` | Enable `TCP_NODELAY` (`true`/`false`) | `false` |
-| `ipc` | Try to move the connection to a server on the same host to the [shared memory link](/docs/sdk/rust/intro#shared-memory-link) (`true`/`false`). A client keeps at most one connection on the link. Needs the Rust SDK built with the cargo feature `ipc`, on Linux. Otherwise the client logs one warning and uses TCP. A connection that cannot use the link stays on TCP | `false` |
+| `ipc` | Try to move the connection to a server on the same host to the [shared memory link](/docs/server/shared-memory-link#rust-client) (`true`/`false`). A client keeps at most one connection on the link. Needs the Rust SDK built with the cargo feature `ipc`, on Linux. Otherwise the client logs one warning and uses TCP. A connection that cannot use the link stays on TCP | `false` |
 
 ```text
 iggy://iggy:iggy@127.0.0.1:8090?tls=true&tls_domain=localhost&tls_ca_file=core/certs/iggy_ca_cert.pem&reconnection_max_retries=5&heartbeat_interval=3s&nodelay=true

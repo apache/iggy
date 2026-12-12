@@ -105,7 +105,7 @@ The transport subcommands are `tcp`, `quic`, `http`, and `websocket` (alias `ws`
 cargo r --bin iggy-bench -r -- pinned-producer tcp --server-address 127.0.0.1:8090
 ```
 
-`tcp` also takes `--ipc`, which moves the connection to the server on the same host to its [shared memory link](/docs/server/networking#shared-memory-link). In a cluster, the connections to the other servers use TCP. The link works on Linux only. The server has it on by default:
+`tcp` also takes `--ipc`, which moves the connection to the server on the same host to its [shared memory link](/docs/server/shared-memory-link). In a cluster, the connections to the other servers use TCP. The link works on Linux only. The server has it on by default:
 
 ```bash
 cargo r --bin iggy-bench -r -- pinned-producer tcp --ipc
