@@ -65,6 +65,10 @@ pub struct IggyTlsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, ConfigEnv)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one key of the configuration file"
+)]
 pub struct PermissionsConfig {
     pub create: bool,
     pub read: bool,
@@ -196,7 +200,7 @@ impl FmtDisplay for TelemetryTracesConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Display, Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Display, Copy, Clone)]
 #[serde(rename_all = "lowercase")]
 pub enum TelemetryTransport {
     #[strum(to_string = "grpc")]
@@ -209,8 +213,8 @@ impl FromStr for TelemetryTransport {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "grpc" => Ok(TelemetryTransport::Grpc),
-            "http" => Ok(TelemetryTransport::Http),
+            "grpc" => Ok(Self::Grpc),
+            "http" => Ok(Self::Http),
             _ => Err(format!("Invalid telemetry transport: {s}")),
         }
     }
@@ -234,7 +238,7 @@ impl Default for IggyConfig {
             address: "localhost:8090".to_owned(),
             username: DEFAULT_ROOT_USERNAME.to_owned(),
             password: DEFAULT_ROOT_PASSWORD.to_owned(),
-            token: "".to_owned(),
+            token: String::new(),
             consumer: "iggy-mcp".to_owned(),
             tls: IggyTlsConfig::default(),
         }
@@ -349,12 +353,8 @@ impl std::fmt::Display for IggyConfig {
             "{{ address: {}, username: {}, password: {}, token: {}, consumer: {}, tls: {} }}",
             self.address,
             self.username,
-            if !self.password.is_empty() {
-                "****"
-            } else {
-                ""
-            },
-            if !self.token.is_empty() { "****" } else { "" },
+            if self.password.is_empty() { "" } else { "****" },
+            if self.token.is_empty() { "" } else { "****" },
             self.consumer,
             self.tls
         )

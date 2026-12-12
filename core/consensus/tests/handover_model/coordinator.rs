@@ -347,7 +347,9 @@ impl CoordinatorModel {
     const fn record(world: &CoordinatorWorld) -> Option<&OperationRecord> {
         match world.groups[METADATA] {
             GroupPhase::Idle | GroupPhase::Proposed { .. } => world.source_record.as_ref(),
-            _ => world.target_record.as_ref(),
+            GroupPhase::Committed { .. }
+            | GroupPhase::Confirmed { .. }
+            | GroupPhase::Retired { .. } => world.target_record.as_ref(),
         }
     }
 
@@ -357,7 +359,9 @@ impl CoordinatorModel {
         match world.groups[METADATA] {
             GroupPhase::Idle => world.source_record.as_mut(),
             GroupPhase::Proposed { .. } => None,
-            _ => world.target_record.as_mut(),
+            GroupPhase::Committed { .. }
+            | GroupPhase::Confirmed { .. }
+            | GroupPhase::Retired { .. } => world.target_record.as_mut(),
         }
     }
 
@@ -435,7 +439,10 @@ impl CoordinatorModel {
         match next.groups[group] {
             GroupPhase::Idle => {}
             GroupPhase::Proposed { revision, .. } if revision <= recorded.revision => {}
-            _ => return None,
+            GroupPhase::Proposed { .. }
+            | GroupPhase::Committed { .. }
+            | GroupPhase::Confirmed { .. }
+            | GroupPhase::Retired { .. } => return None,
         }
         next.groups[group] = GroupPhase::Idle;
         if self.guarded(CoordinatorGuard::RevisionFence) {

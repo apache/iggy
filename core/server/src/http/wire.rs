@@ -28,7 +28,7 @@ use iggy_binary_protocol::requests::consumer_offsets::{
 use iggy_binary_protocol::requests::messages::{
     PollMessagesRequest, RawMessage, SendMessagesEncoder,
 };
-use iggy_binary_protocol::{AckLevel, Operation, RoutedRequestHeader};
+use iggy_binary_protocol::{AckLevel, Operation, RoutedRequestHeader, WireError};
 use iggy_common::get_consumer_offset::GetConsumerOffset;
 use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::store_consumer_offset::StoreConsumerOffset;
@@ -86,10 +86,18 @@ pub(in crate::http) fn encode_send_messages(
         &raw_messages,
     )
     .map_err(|error| match error {
-        iggy_binary_protocol::WireError::InvalidMessageTimestampDelta(delta) => {
+        WireError::InvalidMessageTimestampDelta(delta) => {
             IggyError::InvalidMessageTimestampDelta(delta)
         }
-        _ => IggyError::InvalidCommand,
+        WireError::UnexpectedEof { .. }
+        | WireError::InvalidUtf8 { .. }
+        | WireError::UnknownCommand(_)
+        | WireError::UnknownDiscriminant { .. }
+        | WireError::PayloadTooLarge { .. }
+        | WireError::RandomSourceUnavailable
+        | WireError::Validation(_)
+        | WireError::InvalidBatchChecksum { .. }
+        | WireError::InvalidMessageChecksum { .. } => IggyError::InvalidCommand,
     })?;
     Ok(buf.freeze())
 }
@@ -233,6 +241,10 @@ pub(in crate::http) fn build_request_message(
     let total = HEADER_SIZE + body.len();
     let mut message = Message::<RoutedRequestHeader>::new(total);
     message.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
+    #[expect(
+        clippy::expect_used,
+        reason = "`Message::new` zeroes a buffer aligned to `MESSAGE_ALIGN`, the slice is exactly one `RoutedRequestHeader`, and zero is a valid value of each field, `Command::Reserved` and `Operation::Reserved` included"
+    )]
     let header = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(
         &mut message.as_mut_slice()[..HEADER_SIZE],
     )
@@ -242,7 +254,12 @@ pub(in crate::http) fn build_request_message(
     header.client = client_id;
     header.session = session_id;
     header.request = request_id;
-    header.size = u32::try_from(total).expect("control-plane message size fits u32");
+    #[expect(
+        clippy::expect_used,
+        reason = "the u32 `size` of a request header states the whole frame, so a body that does not fit stops the build; each body is encoded from one HTTP request, whose body `http.max_request_size` caps at 256 MiB, and the widest growth found, a 48-byte message frame for the 15 bytes of a `{\"payload\":\"\"},` entry, keeps it far below 4 GiB"
+    )]
+    let size = u32::try_from(total).expect("control-plane message size fits u32");
+    header.size = size;
     message
 }
 
@@ -254,6 +271,10 @@ fn refuse_consumer_group(kind: ConsumerKind) -> Result<(), IggyError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use axum::extract::Query;

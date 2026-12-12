@@ -33,8 +33,9 @@ pub struct ConsumerOffsetInfo {
     pub stored_offset: u64,
 }
 
-/// The position after one delivered message. A commit stores its offset, so it covers all
-/// earlier messages of the partition. A checkpoint retains the partition incarnation and owner
+/// The position after one delivered message.
+///
+/// A commit stores its offset, so it covers all earlier messages of the partition. A checkpoint retains the partition incarnation and owner
 /// that delivered the message, so a commit after a change of the partition history fails. It
 /// serializes for logs but never deserializes: only the reader that delivered the message can
 /// commit it, so a stored checkpoint could never be committed. Store its offset instead.
@@ -59,12 +60,14 @@ pub struct ReaderStamp {
 impl Checkpoint {
     /// The checkpoint after the message at `offset`, delivered under `context`.
     #[doc(hidden)]
+    #[must_use]
     pub const fn new(partition_id: u32, offset: u64, context: PartitionContext) -> Self {
         Self::stamped(partition_id, offset, context, None)
     }
 
     /// The checkpoint after the message at `offset`, delivered by the reader of `stamp`.
     #[doc(hidden)]
+    #[must_use]
     pub const fn stamped(
         partition_id: u32,
         offset: u64,
@@ -80,22 +83,26 @@ impl Checkpoint {
     }
 
     /// The partition of the delivered message.
+    #[must_use]
     pub const fn partition_id(&self) -> u32 {
         self.partition_id
     }
 
     /// The offset of the delivered message, which a commit stores.
+    #[must_use]
     pub const fn offset(&self) -> u64 {
         self.offset
     }
 
     /// Partition incarnation and owner captured by the read. A delayed commit keeps both.
     #[doc(hidden)]
+    #[must_use]
     pub const fn context(&self) -> PartitionContext {
         self.context
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn stamp(&self) -> Option<ReaderStamp> {
         self.stamp
     }

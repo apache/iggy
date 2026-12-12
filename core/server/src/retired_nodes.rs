@@ -17,41 +17,246 @@
 
 use crate::storage_identity::publish_file;
 use compio::io::AsyncReadAtExt;
-use iggy_common::calculate_checksum;
+use iggy_common::{StorageIncarnation, calculate_checksum};
+use metadata::stm::cluster::ClusterState;
 use server_common::fatal::NoteDescriptorExhaustion;
+use shard::{node_bit, nodes_in};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const RETIRED_NODES_FILE: &str = "retired.nodes";
+const RETIRED_NODES_FILE: &str = "retired.nodes";
 const RETIRED_NODES_TEMPORARY_FILE: &str = "retired.nodes.tmp";
 /// "RTND".
 const MAGIC: u32 = 0x5254_4E44;
-const VERSION: u16 = 1;
-/// Magic, version, node bitmask and checksum.
-const ENCODED_LEN: usize = 4 + 2 + 4 + 8;
-const CHECKSUM_OFFSET: usize = ENCODED_LEN - 8;
+/// A slot bitmask only, as every release before identity-bound retirement wrote it.
+const STATIC_VERSION: u16 = 1;
+/// The slot bitmask, then each retired disk by slot and storage incarnation.
+const IDENTITY_VERSION: u16 = 2;
+/// Magic, version and slot bitmask.
+const HEAD_LEN: usize = 4 + 2 + 4;
+const CHECKSUM_LEN: usize = 8;
+/// Magic, version, slot bitmask and checksum.
+const STATIC_LEN: usize = HEAD_LEN + CHECKSUM_LEN;
+/// Slot and storage incarnation.
+const IDENTITY_LEN: usize = 1 + 16;
+const MAX_IDENTITIES: usize = u8::MAX as usize;
 
+/// Why the voters that this node retired as lost cannot be read, checked or
+/// written.
 #[derive(Debug, Error)]
 pub enum RetiredNodesError {
+    /// The record would list more retired disks than its one-byte count holds.
+    #[error("the retired voter record cannot hold more than {MAX_IDENTITIES} disk identities")]
+    TooManyIdentities,
+    /// Opening, reading or publishing `retired.nodes` failed.
     #[error("cannot read or write the retired voters at {path}: {source}")]
     Io {
+        /// The `retired.nodes` file.
         path: PathBuf,
+        /// What the operating system reported.
         #[source]
         source: std::io::Error,
     },
+    /// `retired.nodes` has a length out of range, or does not decode or
+    /// verify.
     #[error(
         "the retired voters at {path} do not verify. Boot is refused, as this node could \
          accept a voter whose old disk it retired. Restore the file from a backup of this node"
     )]
-    Corrupt { path: PathBuf },
+    Corrupt {
+        /// The `retired.nodes` file.
+        path: PathBuf,
+    },
 }
 
-/// The voters this node retired as lost, a node bitmask, zero when none were.
+/// The voters this node retired as lost.
+///
+/// A static fence refuses its slot whatever disk holds it, as the static
+/// roster binds no disk to a slot. An empty restart of that slot lifts it. A
+/// retired disk refuses its slot only while the cluster still names that disk
+/// there, and no restart lifts it: only another disk taking the slot does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RetiredVoters {
+    static_fences: u32,
+    disks: Vec<RetiredDisk>,
+}
+
+/// A disk this node retired as lost, at the slot it held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RetiredDisk {
+    pub slot: u8,
+    pub incarnation: StorageIncarnation,
+}
+
+impl RetiredVoters {
+    #[cfg(test)]
+    #[must_use]
+    pub const fn static_fences(&self) -> u32 {
+        self.static_fences
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn disks(&self) -> &[RetiredDisk] {
+        &self.disks
+    }
+
+    /// The slots this node refuses, given the disk the cluster names at each
+    /// slot in `occupants`.
+    #[must_use]
+    pub fn enforced(&self, occupants: &[(u8, StorageIncarnation)]) -> u32 {
+        self.disks
+            .iter()
+            .filter(|retired| occupants.contains(&(retired.slot, retired.incarnation)))
+            .fold(self.static_fences, |mask, retired| {
+                mask | node_bit(retired.slot)
+            })
+    }
+
+    /// These retirements after the slots in `retire` were retired and those in
+    /// `restore` restarted empty. A retired slot whose disk `occupants` names
+    /// retires that disk, any other fences the slot. An empty restart lifts a
+    /// static fence only.
+    #[must_use]
+    pub fn apply(&self, retire: u32, restore: u32, occupants: &[(u8, StorageIncarnation)]) -> Self {
+        let mut next = self.clone();
+        for slot in nodes_in(retire) {
+            match occupant(occupants, slot) {
+                Some(incarnation) => next.retire_disk(RetiredDisk { slot, incarnation }),
+                None => next.static_fences |= node_bit(slot),
+            }
+        }
+        next.static_fences &= !restore;
+        next
+    }
+
+    /// Bind each static fence of the roster's `roster` slots to the disk the
+    /// cluster bound there, as a dynamic configuration first names disks.
+    /// Returns the result and the slots whose disk is unknown, which stay
+    /// fenced until the static recovery of that slot ends.
+    #[must_use]
+    pub fn resolve(&self, roster: u8, occupants: &[(u8, StorageIncarnation)]) -> (Self, u32) {
+        let mut next = self.clone();
+        let mut blocked = 0;
+        for slot in nodes_in(self.static_fences) {
+            match occupant(occupants, slot).filter(|_| slot < roster) {
+                Some(incarnation) => {
+                    next.static_fences &= !node_bit(slot);
+                    next.retire_disk(RetiredDisk { slot, incarnation });
+                }
+                None => blocked |= node_bit(slot),
+            }
+        }
+        (next, blocked)
+    }
+
+    fn retire_disk(&mut self, disk: RetiredDisk) {
+        if let Err(position) = self.disks.binary_search(&disk) {
+            self.disks.insert(position, disk);
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, RetiredNodesError> {
+        let count =
+            u8::try_from(self.disks.len()).map_err(|_| RetiredNodesError::TooManyIdentities)?;
+        let version = if self.disks.is_empty() {
+            STATIC_VERSION
+        } else {
+            IDENTITY_VERSION
+        };
+        let mut bytes = Vec::with_capacity(STATIC_LEN + 1 + self.disks.len() * IDENTITY_LEN);
+        bytes.extend_from_slice(&MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&self.static_fences.to_le_bytes());
+        if version == IDENTITY_VERSION {
+            bytes.push(count);
+            for disk in &self.disks {
+                bytes.push(disk.slot);
+                bytes.extend_from_slice(&u128::from(disk.incarnation).to_le_bytes());
+            }
+        }
+        let checksum = calculate_checksum(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(CHECKSUM_LEN)?)?;
+        if body.get(0..4)? != MAGIC.to_le_bytes()
+            || checksum != calculate_checksum(body).to_le_bytes()
+        {
+            return None;
+        }
+        let version = u16::from_le_bytes(body.get(4..6)?.try_into().ok()?);
+        let static_fences = u32::from_le_bytes(body.get(6..HEAD_LEN)?.try_into().ok()?);
+        let disks = match version {
+            STATIC_VERSION if body.len() == HEAD_LEN => Vec::new(),
+            IDENTITY_VERSION => {
+                let count = usize::from(*body.get(HEAD_LEN)?);
+                let entries = body.get(HEAD_LEN + 1..)?;
+                if entries.len() != count * IDENTITY_LEN {
+                    return None;
+                }
+                entries
+                    .as_chunks::<IDENTITY_LEN>()
+                    .0
+                    .iter()
+                    .map(|entry| {
+                        Some(RetiredDisk {
+                            slot: entry[0],
+                            incarnation: StorageIncarnation::from(u128::from_le_bytes(
+                                entry.get(1..)?.try_into().ok()?,
+                            )),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            }
+            _ => return None,
+        };
+        Some(Self {
+            static_fences,
+            disks,
+        })
+    }
+}
+
+/// The disk the cluster names at each slot, empty while the static roster
+/// holds the metadata votes: there no disk is bound to a slot.
+#[must_use]
+pub(crate) fn disk_occupants(cluster: &ClusterState) -> Vec<(u8, StorageIncarnation)> {
+    let Some(configuration) = cluster.metadata_configuration() else {
+        return Vec::new();
+    };
+    let mut occupants: Vec<(u8, StorageIncarnation)> = configuration
+        .members
+        .iter()
+        .copied()
+        .zip(configuration.incarnations.iter().copied())
+        .chain(
+            cluster
+                .bound_nodes()
+                .map(|admission| (admission.slot.get(), admission.bound_incarnation)),
+        )
+        .chain(
+            (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX)).filter_map(|slot| {
+                cluster
+                    .static_binding(slot)
+                    .map(|incarnation| (slot, incarnation))
+            }),
+        )
+        .filter(|(_, incarnation)| incarnation.is_bound())
+        .collect();
+    occupants.sort_by_key(|(slot, _)| *slot);
+    occupants.dedup_by_key(|(slot, _)| *slot);
+    occupants
+}
+
+/// The voters this node retired as lost, none without a file.
 ///
 /// # Errors
 /// A present file that does not verify refuses boot.
-pub async fn load(directory: &Path) -> Result<u32, RetiredNodesError> {
+pub(crate) async fn load(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> {
     let path = directory.join(RETIRED_NODES_FILE);
     let io_error = |source| RetiredNodesError::Io {
         path: path.clone(),
@@ -62,28 +267,50 @@ pub async fn load(directory: &Path) -> Result<u32, RetiredNodesError> {
         .note_descriptor_exhaustion(|| format!("opening {}", path.display()))
     {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(RetiredVoters::default()),
         Err(error) => return Err(io_error(error)),
     };
     let length = file.metadata().await.map_err(io_error)?.len();
-    if length != ENCODED_LEN as u64 {
+    let max_len = STATIC_LEN + 1 + MAX_IDENTITIES * IDENTITY_LEN;
+    let Some(length) = usize::try_from(length)
+        .ok()
+        .filter(|length| (STATIC_LEN..=max_len).contains(length))
+    else {
         return Err(RetiredNodesError::Corrupt { path });
-    }
-    let (result, bytes) = file.read_exact_at(vec![0; ENCODED_LEN], 0).await.into();
+    };
+    let (result, bytes) = file.read_exact_at(vec![0; length], 0).await.into();
     result.map_err(io_error)?;
-    decode(&bytes).ok_or(RetiredNodesError::Corrupt { path })
+    RetiredVoters::decode(&bytes).ok_or(RetiredNodesError::Corrupt { path })
 }
 
-/// Durably replace the voters this node retired as lost with `nodes`.
+/// [`load`] without an await, for a caller that must not interleave with a
+/// writer between reading the file and acting on it.
+///
+/// # Errors
+/// A present file that does not verify, or an I/O error reading it.
+pub(crate) fn load_blocking(directory: &Path) -> Result<RetiredVoters, RetiredNodesError> {
+    let path = directory.join(RETIRED_NODES_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => RetiredVoters::decode(&bytes).ok_or(RetiredNodesError::Corrupt { path }),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(RetiredVoters::default()),
+        Err(source) => Err(RetiredNodesError::Io { path, source }),
+    }
+}
+
+/// Durably replace the voters this node retired as lost with `retired`. A set
+/// with no retired disk keeps the format every earlier release reads.
 ///
 /// # Errors
 /// An I/O error while publishing the file. The previous file then stands.
-pub async fn record(directory: &Path, nodes: u32) -> Result<(), RetiredNodesError> {
+pub(crate) async fn record(
+    directory: &Path,
+    retired: &RetiredVoters,
+) -> Result<(), RetiredNodesError> {
     publish_file(
         directory,
         RETIRED_NODES_FILE,
         RETIRED_NODES_TEMPORARY_FILE,
-        encode(nodes).to_vec(),
+        retired.encode()?,
     )
     .await
     .map_err(|source| RetiredNodesError::Io {
@@ -92,67 +319,171 @@ pub async fn record(directory: &Path, nodes: u32) -> Result<(), RetiredNodesErro
     })
 }
 
-fn encode(nodes: u32) -> [u8; ENCODED_LEN] {
-    let mut bytes = [0; ENCODED_LEN];
-    bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-    bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
-    bytes[6..10].copy_from_slice(&nodes.to_le_bytes());
-    let checksum = calculate_checksum(&bytes[..CHECKSUM_OFFSET]);
-    bytes[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
-    bytes
-}
-
-fn decode(bytes: &[u8]) -> Option<u32> {
-    let bytes: &[u8; ENCODED_LEN] = bytes.try_into().ok()?;
-    if bytes[0..4] != MAGIC.to_le_bytes()
-        || bytes[4..6] != VERSION.to_le_bytes()
-        || bytes[CHECKSUM_OFFSET..] != calculate_checksum(&bytes[..CHECKSUM_OFFSET]).to_le_bytes()
-    {
-        return None;
-    }
-    Some(u32::from_le_bytes(bytes[6..10].try_into().ok()?))
+fn occupant(occupants: &[(u8, StorageIncarnation)], slot: u8) -> Option<StorageIncarnation> {
+    occupants
+        .iter()
+        .find(|(occupied, _)| *occupied == slot)
+        .map(|(_, incarnation)| *incarnation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use tempfile::tempdir;
+
+    #[compio::test]
+    async fn given_a_reused_slot_when_the_identity_count_fills_should_preserve_every_durable_fence()
+    {
+        let directory = tempdir().unwrap();
+        let mut voters = RetiredVoters::default();
+        for incarnation in 1..=MAX_IDENTITIES {
+            let owners = [(1, disk(incarnation as u128))];
+            voters = voters.apply(node_bit(1), 0, &owners);
+            if incarnation == 33 || incarnation == MAX_IDENTITIES {
+                record(directory.path(), &voters).await.unwrap();
+                assert_eq!(load(directory.path()).await.unwrap(), voters);
+            }
+        }
+        let full = voters.apply(node_bit(1), 0, &[(1, disk(256))]);
+        assert!(matches!(
+            record(directory.path(), &full).await,
+            Err(RetiredNodesError::TooManyIdentities)
+        ));
+        let restored = load_blocking(directory.path()).unwrap();
+        assert_eq!(restored, voters);
+        assert_eq!(restored.enforced(&[(1, disk(1))]), node_bit(1));
+    }
 
     #[compio::test]
     async fn given_no_file_when_loading_should_retire_nothing() {
         let directory = tempdir().expect("temporary directory");
 
-        assert_eq!(load(directory.path()).await.expect("readable"), 0);
+        assert_eq!(
+            load(directory.path()).await.expect("readable"),
+            RetiredVoters::default()
+        );
     }
 
     #[compio::test]
     async fn given_a_recorded_set_when_replaced_and_loaded_should_return_the_last_one() {
         let directory = tempdir().expect("temporary directory");
+        let first = RetiredVoters::default().apply(1 << 2, 0, &[]);
+        let second =
+            first
+                .apply(1 << 4, 0, &[(31, disk(0x31))])
+                .apply(1 << 31, 0, &[(31, disk(0x31))]);
 
-        record(directory.path(), 1 << 2).await.expect("recorded");
-        record(directory.path(), (1 << 2) | (1 << 4))
-            .await
-            .expect("replaced");
+        record(directory.path(), &first).await.expect("recorded");
+        record(directory.path(), &second).await.expect("replaced");
 
-        assert_eq!(
-            load(directory.path()).await.expect("readable"),
-            (1 << 2) | (1 << 4)
-        );
+        assert_eq!(load(directory.path()).await.expect("readable"), second);
+        assert_eq!(load_blocking(directory.path()).expect("readable"), second);
         assert!(!directory.path().join(RETIRED_NODES_TEMPORARY_FILE).exists());
+    }
+
+    #[compio::test]
+    async fn given_a_static_mask_when_recording_should_keep_the_format_earlier_releases_read() {
+        let directory = tempdir().expect("temporary directory");
+        record(
+            directory.path(),
+            &RetiredVoters::default().apply(1 << 2, 0, &[]),
+        )
+        .await
+        .expect("recorded");
+        let bytes = std::fs::read(directory.path().join(RETIRED_NODES_FILE)).expect("written");
+
+        assert_eq!(bytes.len(), STATIC_LEN);
+        assert_eq!(bytes[4..6], STATIC_VERSION.to_le_bytes());
+        assert_eq!(bytes[6..10], (1u32 << 2).to_le_bytes());
     }
 
     #[compio::test]
     async fn given_a_damaged_file_when_loading_should_refuse_boot() {
         let directory = tempdir().expect("temporary directory");
-        record(directory.path(), 1 << 2).await.expect("recorded");
+        record(
+            directory.path(),
+            &RetiredVoters::default().apply(1 << 7, 0, &[(7, disk(0x07))]),
+        )
+        .await
+        .expect("recorded");
         let path = directory.path().join(RETIRED_NODES_FILE);
         let mut bytes = std::fs::read(&path).expect("written");
-        bytes[6] ^= 1;
+        bytes[12] ^= 1;
         std::fs::write(&path, bytes).expect("damaged");
 
         assert!(matches!(
             load(directory.path()).await,
             Err(RetiredNodesError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn given_a_static_mask_when_the_first_dynamic_configuration_names_disks_should_bind_known_slots_and_block_the_rest()
+     {
+        let static_mask = RetiredVoters::default().apply((1 << 0) | (1 << 2), 0, &[]);
+        let occupants = [(0, disk(0x10)), (7, disk(0x17)), (31, disk(0x1f))];
+
+        let (resolved, blocked) = static_mask.resolve(3, &occupants);
+
+        assert_eq!(resolved.static_fences(), 1 << 2);
+        assert_eq!(
+            resolved.disks(),
+            &[RetiredDisk {
+                slot: 0,
+                incarnation: disk(0x10),
+            }]
+        );
+        assert_eq!(blocked, 1 << 2, "slot 2 has no known disk and stays fenced");
+        assert_eq!(resolved.enforced(&occupants), (1 << 0) | (1 << 2));
+    }
+
+    #[test]
+    fn given_a_retired_disk_when_another_disk_takes_its_slot_or_the_old_one_reappears_should_refuse_only_the_old_one()
+     {
+        let before = [(0, disk(0x10)), (7, disk(0x17)), (31, disk(0x1f))];
+        let retired = RetiredVoters::default().apply(1 << 7, 0, &before);
+        assert_eq!(retired.enforced(&before), 1 << 7);
+
+        let restarted_empty = retired.apply(0, 1 << 7, &before);
+        assert_eq!(
+            restarted_empty.enforced(&before),
+            1 << 7,
+            "an empty restart must not clear the retirement of a disk the cluster still names"
+        );
+
+        let replaced = [(0, disk(0x10)), (7, disk(0x27)), (31, disk(0x1f))];
+        assert_eq!(
+            restarted_empty.enforced(&replaced),
+            0,
+            "a new disk at the slot is not the retired one"
+        );
+        assert_eq!(
+            restarted_empty.apply(0, 1 << 7, &replaced).disks(),
+            &[RetiredDisk {
+                slot: 7,
+                incarnation: disk(0x17),
+            }],
+            "the old disk stays retired in case it reappears"
+        );
+        assert_eq!(
+            restarted_empty.enforced(&before),
+            1 << 7,
+            "the old disk reappearing at its slot is refused again"
+        );
+    }
+
+    #[test]
+    fn given_static_retirements_when_a_node_restarts_empty_should_lift_its_fence() {
+        let retired = RetiredVoters::default().apply((1 << 1) | (1 << 2), 0, &[]);
+
+        let lifted = retired.apply(0, 1 << 2, &[]);
+
+        assert_eq!(lifted.static_fences(), 1 << 1);
+        assert_eq!(lifted.enforced(&[]), 1 << 1);
+    }
+
+    fn disk(incarnation: u128) -> StorageIncarnation {
+        StorageIncarnation::from(incarnation)
     }
 }

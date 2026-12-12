@@ -40,7 +40,7 @@ struct TestLoginOptions {
 }
 
 impl TestLoginOptions {
-    fn new(use_credentials: UseCredentials) -> Self {
+    const fn new(use_credentials: UseCredentials) -> Self {
         Self { use_credentials }
     }
 }
@@ -75,11 +75,12 @@ impl IggyCmdTestCase for TestLoginOptions {
     }
 
     fn provide_stdin_input(&self) -> Option<Vec<String>> {
-        match self.use_credentials {
-            UseCredentials::StdinInput | UseCredentials::StdinInputWithEnvCredentials => {
-                Some(vec![DEFAULT_ROOT_PASSWORD.to_string()])
-            }
-            _ => None,
+        if let UseCredentials::StdinInput | UseCredentials::StdinInputWithEnvCredentials =
+            self.use_credentials
+        {
+            Some(vec![DEFAULT_ROOT_PASSWORD.to_string()])
+        } else {
+            None
         }
     }
 
@@ -175,7 +176,7 @@ impl TestLoginOptionsWithEnvToken {
         }
     }
 
-    fn needs_valid_token(&self) -> bool {
+    const fn needs_valid_token(&self) -> bool {
         !matches!(
             self.scenario,
             EnvTokenScenario::InvalidEnvTokenOverridesEnvCredentials
@@ -237,7 +238,9 @@ impl IggyCmdTestCase for TestLoginOptionsWithEnvToken {
                     .success()
                     .stdout(starts_with("Executing list streams in table mode"));
             }
-            _ => {
+            EnvTokenScenario::TokenOnly
+            | EnvTokenScenario::FlagTokenOverridesEnvToken
+            | EnvTokenScenario::EnvTokenOverridesEnvCredentials => {
                 command_state
                     .success()
                     .stdout(starts_with("Executing me command\n"))

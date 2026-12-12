@@ -28,11 +28,16 @@ use strum::Display;
 /// yet, as node bitmasks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetirementChanges {
+    /// The nodes to add to the retired set, one bit per node id (see
+    /// [`node_bit`]).
     pub retire: u32,
+    /// The nodes to take out of the retired set: they restarted with an
+    /// empty metadata store.
     pub restore: u32,
 }
 
 impl RetirementChanges {
+    /// Whether there is nothing to persist.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.retire == 0 && self.restore == 0
@@ -46,7 +51,7 @@ impl RetirementChanges {
     }
 
     #[must_use]
-    pub const fn merge(self, other: Self) -> Self {
+    pub(crate) const fn merge(self, other: Self) -> Self {
         Self {
             retire: self.retire | other.retire,
             restore: self.restore | other.restore,
@@ -119,15 +124,14 @@ where
         consensus: &VsrConsensus<B>,
         header: &PrepareProgressHeader,
     ) {
-        if consensus.group() != METADATA_GROUP
-            || consensus.is_learner()
-            || header.replica >= consensus.replica_count()
-            || header.replica == consensus.replica()
-        {
+        // Frames name members, retirements name nodes.
+        let own = consensus.node_id();
+        let Some(&sender) = consensus.members().nodes().get(usize::from(header.replica)) else {
+            return;
+        };
+        if consensus.group() != METADATA_GROUP || consensus.is_learner() || sender == own {
             return;
         }
-        let own = consensus.replica();
-        let sender = header.replica;
         let retired = self.bus.retired_nodes();
         let pending = self.retirement_changes.get();
         match header.kind {
@@ -213,11 +217,11 @@ fn retirement_refusal<B: MessageBus>(
     asker: u8,
     node: u8,
 ) -> Option<RetirementRefusal> {
-    let voters = consensus.replica_count();
-    if node >= voters {
+    let members = consensus.members();
+    if members.member(node).is_none() {
         return Some(RetirementRefusal::NotAVoter);
     }
-    if node == consensus.replica() {
+    if node == consensus.node_id() {
         return Some(RetirementRefusal::ThisNode);
     }
     if node == asker {
@@ -226,15 +230,95 @@ fn retirement_refusal<B: MessageBus>(
     if bus.replica_is_up(node) {
         return Some(RetirementRefusal::Reachable);
     }
-    let roster = u32::try_from((1u64 << voters) - 1).unwrap_or(u32::MAX);
-    let left = usize::from(voters) - ((retired | node_bit(node)) & roster).count_ones() as usize;
+    let roster = members
+        .nodes()
+        .iter()
+        .fold(0, |roster, member| roster | node_bit(*member));
+    let left =
+        usize::from(members.len()) - ((retired | node_bit(node)) & roster).count_ones() as usize;
     (left < consensus.quorum_view_change()).then_some(RetirementRefusal::NoQuorumLeft)
 }
 
-fn node_bit(node: u8) -> u32 {
+/// The bit of `node` in a node mask.
+#[must_use]
+pub fn node_bit(node: u8) -> u32 {
     1u32.checked_shl(u32::from(node)).unwrap_or(0)
 }
 
-fn nodes_in(nodes: u32) -> impl Iterator<Item = u8> {
+/// The nodes a node mask names, in node order.
+pub fn nodes_in(nodes: u32) -> impl Iterator<Item = u8> {
     (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX)).filter(move |node| nodes & node_bit(*node) != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use consensus::{ConsensusClock, LocalPipeline, ReplicaSet};
+    use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
+    use server_common::MESSAGE_ALIGN;
+    use server_common::iobuf::Frozen;
+
+    #[test]
+    fn given_sparse_voters_when_asked_to_retire_a_node_should_judge_it_by_node_id() {
+        let consensus = VsrConsensus::with_members(
+            1,
+            7,
+            ReplicaSet::new(&[0, 7, 31]).expect("members"),
+            METADATA_GROUP,
+            LinksDown,
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        );
+
+        assert_eq!(retirement_refusal(&consensus, &LinksDown, 0, 0, 31), None);
+        assert_eq!(
+            retirement_refusal(&consensus, &LinksDown, 0, 0, 7),
+            Some(RetirementRefusal::ThisNode)
+        );
+        assert_eq!(
+            retirement_refusal(&consensus, &LinksDown, 0, 31, 31),
+            Some(RetirementRefusal::Asker)
+        );
+        assert_eq!(
+            retirement_refusal(&consensus, &LinksDown, 0, 0, 2),
+            Some(RetirementRefusal::NotAVoter)
+        );
+        assert_eq!(
+            retirement_refusal(&consensus, &LinksDown, node_bit(0), 7, 31),
+            Some(RetirementRefusal::NoQuorumLeft)
+        );
+    }
+
+    /// A bus whose replica links are all down.
+    struct LinksDown;
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the bus drops every frame, so its sends have nothing to await"
+    )]
+    impl MessageBus for LinksDown {
+        async fn send_to_client(
+            &self,
+            _client_id: u128,
+            _data: impl Into<BusMessage>,
+        ) -> Result<(), SendError> {
+            Ok(())
+        }
+
+        async fn send_to_replica(
+            &self,
+            _replica: u8,
+            _data: Frozen<MESSAGE_ALIGN>,
+        ) -> Result<(), SendError> {
+            Ok(())
+        }
+
+        fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
+        fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
+        fn track_background(&self, _handle: JoinHandle<()>) {}
+
+        fn replica_is_up(&self, _replica: u8) -> bool {
+            false
+        }
+    }
 }

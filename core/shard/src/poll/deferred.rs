@@ -70,7 +70,10 @@ const READ_BUDGET_PARTS: usize = 3;
 /// chunk of up to [`DISK_POLL_CHUNK_MAX`] whatever its reply size, so a
 /// smaller part would let polls with a small `max_bytes` start more reads than
 /// the budget can hold.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`DISK_POLL_CHUNK_MAX` is 1 MiB"
+)]
 const READ_PART_MIN_BYTES: usize = DISK_POLL_CHUNK_MAX as usize;
 const MAINTENANCE_BUDGET: usize = 16;
 /// A mirror that no wait named for this long ends its watch at the next push
@@ -85,7 +88,10 @@ pub const ANY_MESSAGE: u32 = 1;
 
 /// What the `max_bytes` of a read counts besides the batches of
 /// [`ReadyTarget::known_bytes`]: the poll response header.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`POLL_RESPONSE_HEADER_SIZE` is 40 bytes"
+)]
 pub const KNOWN_BYTES_SLACK: u32 = POLL_RESPONSE_HEADER_SIZE as u32;
 
 /// The history, the visibility and the view of a partition that a readiness
@@ -97,7 +103,9 @@ type Reading = (PollHistoryId, PollVisibility, u32, bool);
 /// without a binary session are charged to their authenticated user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PollQuotaIdentity {
+    /// A binary session, by its client id.
     Session(u128),
+    /// An HTTP caller without a binary session, by its user id.
     User(u32),
 }
 
@@ -105,11 +113,15 @@ pub enum PollQuotaIdentity {
 /// across its targets.
 #[derive(Debug, Clone)]
 pub struct DeferredPollContext {
+    /// The session of the caller, `None` for a caller without one.
     pub session: Option<SessionAttachment>,
+    /// The user of the caller.
     pub user_id: u32,
     /// What the credential of a caller without a session proved.
     pub credential: Option<CredentialProof>,
+    /// Whom the deferred poll quota charges.
     pub quota: PollQuotaIdentity,
+    /// Whether the read needs the primary of the partition.
     pub primary: bool,
 }
 
@@ -121,10 +133,15 @@ pub struct DeferredPollContext {
 /// both keeps the zero deadlines of `new` and expires at once.
 #[derive(Debug)]
 pub struct DeferredPollRequest {
+    /// The consumer that polls.
     pub consumer: PollingConsumer,
+    /// Where the poll starts and how many messages it reads.
     pub args: PollingArgs,
+    /// The metadata identity of the poll.
     pub metadata: PollMetadata,
+    /// The caller.
     pub context: DeferredPollContext,
+    /// The wait and size limits of the poll.
     pub options: DeferredPollOptions,
     /// The gate of a committing request that its client can cancel.
     pub commit_gate: Option<CommitGate>,
@@ -146,6 +163,8 @@ pub struct DeferredPollRequest {
 }
 
 impl DeferredPollRequest {
+    /// A request with zero deadlines, which expires at once unless the origin
+    /// sets them.
     #[must_use]
     pub const fn new(
         consumer: PollingConsumer,
@@ -240,6 +259,7 @@ impl CommitGate {
             .is_ok()
     }
 
+    /// Whether a cancel won.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst) & GATE_CANCELLED != 0
@@ -249,11 +269,15 @@ impl CommitGate {
 /// One partition of a readiness wait, resolved and authorized by the origin.
 #[derive(Debug, Clone)]
 pub struct ReadinessTarget {
+    /// The partition.
     pub namespace: IggyNamespace,
+    /// The id of the partition in its topic.
     pub partition_id: u32,
+    /// The consumer that waits.
     pub consumer: PollingConsumer,
     /// `Offset` or `Next`, the start point of a poll with the same strategy.
     pub strategy: PollingStrategy,
+    /// The metadata identity of the wait.
     pub metadata: PollMetadata,
 }
 
@@ -264,8 +288,10 @@ pub struct ReadinessTarget {
 /// `context` covers all of them.
 #[derive(Debug)]
 pub struct ReadinessWait {
-    pub context: DeferredPollContext,
+    pub(crate) context: DeferredPollContext,
+    /// The targets that the evaluator evaluates.
     pub targets: Vec<ReadinessTarget>,
+    /// Bus-clock micros at which the wait ends.
     pub deadline: u64,
     /// The evaluator answers once its targets hold this many messages, or
     /// at the deadline with the targets that hold any.
@@ -275,6 +301,7 @@ pub struct ReadinessWait {
 /// A target that holds messages at its start point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadyTarget {
+    /// The id of the partition in its topic.
     pub partition_id: u32,
     /// The offsets from the start through the committed offset. A start
     /// before the offsets that retention kept counts removed ones too, so
@@ -293,17 +320,17 @@ pub struct ReadyTarget {
 /// before a later watch of the same partition cannot change that watch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadinessWatch {
-    pub shard: u16,
-    pub seq: u64,
+    pub(crate) shard: u16,
+    pub(crate) seq: u64,
 }
 
 /// The state of a watched partition that its owner pushes. `None` means
 /// that the owner does not serve the partition.
 #[derive(Debug)]
 pub struct WatchedState {
-    pub namespace: IggyNamespace,
-    pub seq: u64,
-    pub state: Option<ServedState>,
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) seq: u64,
+    pub(crate) state: Option<ServedState>,
 }
 
 /// What a readiness evaluation reads from a partition.
@@ -335,7 +362,11 @@ impl ServedState {
 }
 
 /// The conditions on a partition that the checks of a read use.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "`check` tests each flag on its own to pick the error of a read, so two-variant \
+              enums would only rename `true` and `false`"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PartitionStatus {
     deleted: bool,
@@ -613,7 +644,7 @@ struct Signals {
 
 impl Signals {
     fn mark_changed(&mut self, namespace: IggyNamespace) {
-        self.changed.insert(namespace);
+        let _: bool = self.changed.insert(namespace);
         self.mark(namespace);
     }
 
@@ -775,7 +806,7 @@ impl State {
         if !watch.watchers.is_empty() {
             return false;
         }
-        self.watches.remove(&namespace);
+        let _: Option<Watch> = self.watches.remove(&namespace);
         true
     }
 
@@ -929,26 +960,32 @@ impl DeferredPolls {
         }
         for (watcher, states) in unavailable {
             if let Some(sender) = senders.get(usize::from(watcher)) {
-                let _ = sender.reply_sender().try_send(ShardFrame::lifecycle(
-                    LifecycleFrame::ReadinessUpdate {
+                // The shard closes, so nothing sends a refused update again.
+                let _: Option<()> = sender
+                    .reply_sender()
+                    .try_send(ShardFrame::lifecycle(LifecycleFrame::ReadinessUpdate {
                         from: shard,
                         states,
-                    },
-                ));
+                    }))
+                    .ok();
             }
         }
         state.pushes.clear();
         self.mirrors.borrow_mut().entries.clear();
-        self.metrics.readiness_watches.set(0);
+        let _: i64 = self.metrics.readiness_watches.set(0);
         for reply in state
             .waiters
             .values()
             .map(|waiter| &waiter.reply)
             .chain(state.readiness.values().map(|waiter| &waiter.reply))
         {
-            let _ = reply.try_send(PartitionReadReply::Rejected(
-                IggyError::TransientNotAccepted,
-            ));
+            // The last reply of each waiter, which its channel keeps a slot
+            // for: an error means that the requester stopped waiting.
+            let _: Option<()> = reply
+                .try_send(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ))
+                .ok();
         }
         state.waiters.clear();
         state.readiness.clear();
@@ -958,7 +995,7 @@ impl DeferredPolls {
         state.ready.clear();
         state.queued.clear();
         state.read_queue.clear();
-        self.metrics.pending.set(0);
+        let _: i64 = self.metrics.pending.set(0);
         *self.signals.borrow_mut() = Signals::default();
         self.statuses.borrow_mut().clear();
     }
@@ -999,7 +1036,7 @@ impl DeferredPolls {
     /// budget refuses again puts it back, at the same place.
     fn take_read_place(&self, id: u64, waiter: &mut Waiter) -> Option<u64> {
         let refused_at = waiter.refused_at.take()?;
-        self.state.borrow_mut().read_queue.remove(&(refused_at, id));
+        let _: bool = self.state.borrow_mut().read_queue.remove(&(refused_at, id));
         Some(refused_at)
     }
 
@@ -1021,22 +1058,29 @@ impl DeferredPolls {
             .flatten()
     }
 
+    /// Parks the waiter `id` until its next probe.
+    fn park(&self, id: u64, waiter: Waiter) {
+        let _: Option<Waiter> = self.state.borrow_mut().waiters.insert(id, waiter);
+    }
+
     /// Parks a waiter whose read found no room at `place` in the read queue.
     fn queue_read(&self, id: u64, mut waiter: Waiter, place: (u64, u64)) {
         waiter.refused_at = Some(place.0);
         let mut state = self.state.borrow_mut();
-        state.read_queue.insert(place);
-        state.waiters.insert(id, waiter);
+        let _: bool = state.read_queue.insert(place);
+        let _: Option<Waiter> = state.waiters.insert(id, waiter);
     }
 
     fn reserve_read(&self, bytes: usize) -> Result<ReadReservation, IggyError> {
         let config = *self.config.borrow();
-        self.inflight_bytes
+        let _: usize = self
+            .inflight_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 Self::with_read(&config, used, bytes)
             })
             .map_err(|_| IggyError::DeferredPollCapacityExceeded)?;
-        self.metrics
+        let _: i64 = self
+            .metrics
             .inflight_bytes
             .inc_by(i64::try_from(bytes).unwrap_or(i64::MAX));
         Ok(ReadReservation {
@@ -1064,7 +1108,7 @@ impl DeferredPolls {
     ) -> Vec<IggyNamespace> {
         let mut state = self.state.borrow_mut();
         for deadline in deadlines {
-            state.deadlines.remove(&(*deadline, id));
+            let _: bool = state.deadlines.remove(&(*deadline, id));
         }
         // The pump takes a waiter off `ready` before it finishes it, so only a
         // waiter that a wake queued again needs the scan.
@@ -1075,22 +1119,23 @@ impl DeferredPolls {
             state.read_queue.iter().all(|(_, queued)| *queued != id),
             "a probe takes the read place of a waiter before it removes the waiter"
         );
-        self.metrics.pending.dec();
+        let _: i64 = self.metrics.pending.dec();
         if let Some(count) = state.sessions.get_mut(&quota) {
             *count -= 1;
             if *count == 0 {
-                state.sessions.remove(&quota);
+                let _: Option<usize> = state.sessions.remove(&quota);
             }
         }
         let mut unwatched = Vec::new();
         for namespace in namespaces {
             let empty = state.partitions.get_mut(&namespace).is_some_and(|ids| {
-                ids.remove(&id);
+                let _: bool = ids.remove(&id);
                 ids.is_empty()
             });
             if empty {
-                state.partitions.remove(&namespace);
-                self.statuses.borrow_mut().remove(&namespace);
+                let _: Option<BTreeSet<u64>> = state.partitions.remove(&namespace);
+                let _: Option<(PartitionStatus, u32)> =
+                    self.statuses.borrow_mut().remove(&namespace);
                 if !state.watches.contains_key(&namespace) {
                     unwatched.push(namespace);
                 }
@@ -1121,8 +1166,9 @@ pub struct ReadReservation {
 
 impl Drop for ReadReservation {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
-        self.gauge
+        let _: usize = self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        let _: i64 = self
+            .gauge
             .dec_by(i64::try_from(self.bytes).unwrap_or(i64::MAX));
     }
 }
@@ -1134,10 +1180,13 @@ where
     M: StreamsFrontend,
     SB: SuperblockStore,
 {
+    /// Set the deferred poll limits of this shard.
     pub fn set_deferred_poll_config(&self, config: DeferredPollConfig) {
         *self.deferred_polls.config.borrow_mut() = config;
     }
 
+    /// The wait that a request asking for `wait_us` gets: at most the
+    /// configured maximum.
     pub fn deferred_wait_us(&self, wait_us: u64) -> u64 {
         self.deferred_polls.wait_us(wait_us)
     }
@@ -1306,7 +1355,6 @@ where
     }
 
     /// The pump services the admitted waiter at the top of its next turn.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn admit_deferred_poll(
         &self,
         namespace: IggyNamespace,
@@ -1339,7 +1387,7 @@ where
                 (request.context.quota, request.deadline),
                 [namespace],
             );
-            state.waiters.insert(
+            let _: Option<Waiter> = state.waiters.insert(
                 id,
                 Waiter {
                     namespace,
@@ -1360,8 +1408,11 @@ where
             Ok(())
         })();
         if let Err(error) = admission {
-            self.metrics.deferred_polls.rejected.inc();
-            let _ = reply.try_send(PartitionReadReply::Rejected(error));
+            let _: u64 = self.metrics.deferred_polls.rejected.inc();
+            // The only reply on this channel of one slot, as a refused
+            // admission parks no waiter: an error means that the requester
+            // stopped waiting.
+            let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
         }
     }
 
@@ -1415,7 +1466,6 @@ where
             })
     }
 
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn service_deferred_polls(&self) {
         for _ in 0..SERVICE_BUDGET {
             let now = self.bus.monotonic_micros();
@@ -1436,7 +1486,7 @@ where
                         let mut signals = self.deferred_polls.signals.borrow_mut();
                         let namespace = signals.dirty.pop_front();
                         let changed = namespace.is_some_and(|namespace| {
-                            signals.queued.remove(&namespace);
+                            let _: bool = signals.queued.remove(&namespace);
                             signals.changed.remove(&namespace)
                         });
                         (namespace, changed)
@@ -1481,14 +1531,15 @@ where
                         let state = &mut *state;
                         if let Some(watch) = state.watches.get(&namespace) {
                             for shard in &watch.parked {
-                                state.pushes.entry(*shard).or_default().insert(namespace);
+                                let _: bool =
+                                    state.pushes.entry(*shard).or_default().insert(namespace);
                             }
                         }
                     }
                     let next = state.ready.pop_front();
                     match next {
                         Some(id) => {
-                            state.queued.remove(&id);
+                            let _: bool = state.queued.remove(&id);
                         }
                         // A change that woke no waiter, such as one that only
                         // other shards watch, does not end the turn.
@@ -1499,8 +1550,8 @@ where
                 }
             };
             let Some(id) = next else { break };
-            let waiter = self.deferred_polls.state.borrow_mut().waiters.remove(&id);
-            if let Some(waiter) = waiter {
+            let poll_waiter = self.deferred_polls.state.borrow_mut().waiters.remove(&id);
+            if let Some(waiter) = poll_waiter {
                 self.probe_deferred_poll(id, waiter).await;
                 continue;
             }
@@ -1511,11 +1562,10 @@ where
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::future_not_send)]
     async fn probe_deferred_poll(&self, id: u64, mut waiter: Waiter) {
         let refused_at = self.deferred_polls.take_read_place(id, &mut waiter);
         if waiter.reply.is_disconnected() {
-            self.metrics.deferred_polls.cancelled.inc();
+            let _: u64 = self.metrics.deferred_polls.cancelled.inc();
             self.remove_deferred_poll(id, &waiter);
             return;
         }
@@ -1533,8 +1583,8 @@ where
         if self.bus.monotonic_micros() >= waiter.request.deadline {
             waiter.terminal = true;
             let mut state = self.deferred_polls.state.borrow_mut();
-            state.deadlines.remove(&(waiter.request.deadline, id));
-            state
+            let _: bool = state.deadlines.remove(&(waiter.request.deadline, id));
+            let _: bool = state
                 .deadlines
                 .insert((waiter.request.request_deadline, id));
         }
@@ -1542,11 +1592,7 @@ where
             visibility,
             self.deferred_polls.config.borrow().max_read_bytes,
         ) {
-            self.deferred_polls
-                .state
-                .borrow_mut()
-                .waiters
-                .insert(id, waiter);
+            self.deferred_polls.park(id, waiter);
             return;
         }
         // A busy budget only delays the read. The waiter keeps its last
@@ -1607,11 +1653,7 @@ where
             };
         waiter.last_visibility = Some(visibility);
         waiter.running = true;
-        self.deferred_polls
-            .state
-            .borrow_mut()
-            .waiters
-            .insert(id, waiter);
+        self.deferred_polls.park(id, waiter);
         self.bus.spawn(async move {
             let result = plan.execute_with_limit(max_bytes, max_selected_bytes).await;
             drop(cold);
@@ -1619,18 +1661,16 @@ where
         });
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_deferred_poll_completed(&self, id: u64, result: PollReadResult) {
         let waiter = self.deferred_polls.state.borrow_mut().waiters.remove(&id);
         if let Some(mut waiter) = waiter {
             waiter.running = false;
             self.accept_deferred_result(id, waiter, result).await;
         } else {
-            self.metrics.deferred_polls.late.inc();
+            let _: u64 = self.metrics.deferred_polls.late.inc();
         }
     }
 
-    #[allow(clippy::future_not_send)]
     async fn accept_deferred_result(&self, id: u64, mut waiter: Waiter, result: PollReadResult) {
         // The disconnect check sits right before the store, in `finish_deferred_poll`.
         if self.bus.monotonic_micros() >= waiter.request.request_deadline {
@@ -1706,7 +1746,7 @@ where
         };
         let changed = waiter.last_visibility != Some(visibility);
         let mut state = self.deferred_polls.state.borrow_mut();
-        state.waiters.insert(id, waiter);
+        let _: Option<Waiter> = state.waiters.insert(id, waiter);
         if changed {
             state.enqueue(id);
         }
@@ -1731,21 +1771,22 @@ where
         (quota, deadline): (PollQuotaIdentity, u64),
         namespaces: impl IntoIterator<Item = IggyNamespace>,
     ) {
-        self.metrics.deferred_polls.pending.inc();
+        let _: i64 = self.metrics.deferred_polls.pending.inc();
         *state.sessions.entry(quota).or_default() += 1;
-        state.deadlines.insert((deadline, id));
+        let _: bool = state.deadlines.insert((deadline, id));
         for namespace in namespaces {
             let ids = state.partitions.entry(namespace).or_default();
             // A change before the tick reaches the partition still counts.
             if ids.is_empty()
                 && let Some(current) = self.partition_status(namespace)
             {
-                self.deferred_polls
+                let _: Option<(PartitionStatus, u32)> = self
+                    .deferred_polls
                     .statuses
                     .borrow_mut()
                     .insert(namespace, current);
             }
-            ids.insert(id);
+            let _: bool = ids.insert(id);
             if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
                 partition.set_poll_notifier(Some(self.deferred_polls.notifier(namespace)));
             }
@@ -1761,12 +1802,16 @@ where
     }
 
     fn reject_deferred_poll(&self, id: u64, waiter: &Waiter, error: IggyError) {
-        self.metrics.deferred_polls.failed.inc();
+        let _: u64 = self.metrics.deferred_polls.failed.inc();
         self.remove_deferred_poll(id, waiter);
-        let _ = waiter.reply.try_send(PartitionReadReply::Rejected(error));
+        // The only reply on this channel of one slot, as the waiter is gone:
+        // an error means that the requester stopped waiting.
+        let _: Option<()> = waiter
+            .reply
+            .try_send(PartitionReadReply::Rejected(error))
+            .ok();
     }
 
-    #[allow(clippy::future_not_send)]
     async fn finish_deferred_poll(&self, id: u64, waiter: Waiter, result: PollReadResult) {
         if self.bus.monotonic_micros() >= waiter.request.request_deadline {
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotCommitted);
@@ -1778,7 +1823,7 @@ where
         }
         self.remove_deferred_poll(id, &waiter);
         if waiter.reply.is_disconnected() {
-            self.metrics.deferred_polls.cancelled.inc();
+            let _: u64 = self.metrics.deferred_polls.cancelled.inc();
             return;
         }
         // A read that stores nothing needs no gate. One that would commit after
@@ -1787,17 +1832,22 @@ where
             && let Some(gate) = &waiter.request.commit_gate
             && !gate.enter()
         {
-            self.metrics.deferred_polls.cancelled.inc();
-            let _ = waiter.reply.try_send(PartitionReadReply::Rejected(
-                IggyError::TransientNotAccepted,
-            ));
+            let _: u64 = self.metrics.deferred_polls.cancelled.inc();
+            // The only reply on this channel of one slot, as the waiter is
+            // gone: an error means that the requester stopped waiting.
+            let _: Option<()> = waiter
+                .reply
+                .try_send(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ))
+                .ok();
             return;
         }
         let before_deadline = self.bus.monotonic_micros() < waiter.request.deadline;
         if before_deadline {
-            self.metrics.deferred_polls.filled.inc();
+            let _: u64 = self.metrics.deferred_polls.filled.inc();
         } else {
-            self.metrics.deferred_polls.expired.inc();
+            let _: u64 = self.metrics.deferred_polls.expired.inc();
         }
         let next_offset = self.next_read_offset(waiter.namespace, &waiter.request.args, &result);
         self.accept_poll_result(waiter.namespace, result, waiter.reply, next_offset)
@@ -1854,16 +1904,18 @@ where
         let answer = self
             .park_readiness_wait(wait, reply)
             .unwrap_or_else(|error| {
-                self.metrics.deferred_polls.rejected.inc();
+                let _: u64 = self.metrics.deferred_polls.rejected.inc();
                 PartitionReadReply::Rejected(error)
             });
-        let _ = reply.try_send(answer);
+        // The channel keeps two slots for each evaluator, which answers at
+        // admission and at most once more: an error means that the wait ended.
+        let _: Option<()> = reply.try_send(answer).ok();
     }
 
     pub(crate) fn cancel_readiness_wait(&self, id: u64) {
         let waiter = self.deferred_polls.state.borrow_mut().readiness.remove(&id);
         if let Some(waiter) = waiter {
-            self.metrics.deferred_polls.cancelled.inc();
+            let _: u64 = self.metrics.deferred_polls.cancelled.inc();
             self.remove_readiness_wait(id, &waiter);
         }
     }
@@ -1909,9 +1961,9 @@ where
         let fires = waiter.fires();
         if fires || self.bus.monotonic_micros() >= waiter.wait.deadline {
             if fires {
-                self.metrics.deferred_polls.filled.inc();
+                let _: u64 = self.metrics.deferred_polls.filled.inc();
             } else {
-                self.metrics.deferred_polls.expired.inc();
+                let _: u64 = self.metrics.deferred_polls.expired.inc();
             }
             return Ok(PartitionReadReply::Ready {
                 shard: self.id,
@@ -1935,7 +1987,7 @@ where
             .iter()
             .map(|target| target.namespace)
             .collect();
-        state.readiness.insert(id, waiter);
+        let _: Option<ReadinessWaiter> = state.readiness.insert(id, waiter);
         drop(state);
         self.tell_mirror_owners(namespaces, true);
         Ok(PartitionReadReply::Ready {
@@ -1966,7 +2018,9 @@ where
         let start = match target.strategy.kind {
             PollingKind::Offset => target.strategy.value,
             PollingKind::Next => self.next_offset(target.namespace, target.consumer)?,
-            _ => return Err(IggyError::InvalidCommand),
+            PollingKind::Timestamp | PollingKind::First | PollingKind::Last => {
+                return Err(IggyError::InvalidCommand);
+            }
         };
         let available = match visibility.offset {
             Some(committed) if serves && start <= committed => {
@@ -2013,14 +2067,14 @@ where
 
     fn probe_readiness(&self, id: u64, mut waiter: ReadinessWaiter) {
         if waiter.reply.is_disconnected() {
-            self.metrics.deferred_polls.cancelled.inc();
+            let _: u64 = self.metrics.deferred_polls.cancelled.inc();
             self.remove_readiness_wait(id, &waiter);
             return;
         }
         let now = self.bus.monotonic_micros();
         let answer = match self.evaluate_readiness_waiter(&mut waiter) {
             Ok(()) if waiter.fires() => {
-                self.metrics.deferred_polls.filled.inc();
+                let _: u64 = self.metrics.deferred_polls.filled.inc();
                 self.record_push_to_fire(&waiter, now);
                 Some(PartitionReadReply::Ready {
                     shard: self.id,
@@ -2031,7 +2085,7 @@ where
             // An expired wait reads what it has. The origin answers one
             // without data itself.
             Ok(()) if now >= waiter.wait.deadline => {
-                self.metrics.deferred_polls.expired.inc();
+                let _: u64 = self.metrics.deferred_polls.expired.inc();
                 let partitions = waiter.ready();
                 (!partitions.is_empty()).then(|| PartitionReadReply::Ready {
                     shard: self.id,
@@ -2040,7 +2094,8 @@ where
                 })
             }
             Ok(()) => {
-                self.deferred_polls
+                let _: Option<ReadinessWaiter> = self
+                    .deferred_polls
                     .state
                     .borrow_mut()
                     .readiness
@@ -2048,13 +2103,16 @@ where
                 return;
             }
             Err(error) => {
-                self.metrics.deferred_polls.failed.inc();
+                let _: u64 = self.metrics.deferred_polls.failed.inc();
                 Some(PartitionReadReply::Rejected(error))
             }
         };
         self.remove_readiness_wait(id, &waiter);
         if let Some(answer) = answer {
-            let _ = waiter.reply.try_send(answer);
+            // The channel keeps two slots for each evaluator, which answers at
+            // admission and at most once more: an error means that the wait
+            // ended.
+            let _: Option<()> = waiter.reply.try_send(answer).ok();
         }
     }
 
@@ -2067,9 +2125,9 @@ where
         };
         let evaluated = self.evaluate_readiness_waiter(&mut waiter);
         if self.bus.monotonic_micros() >= waiter.wait.deadline {
-            self.metrics.deferred_polls.expired.inc();
+            let _: u64 = self.metrics.deferred_polls.expired.inc();
         } else {
-            self.metrics.deferred_polls.cancelled.inc();
+            let _: u64 = self.metrics.deferred_polls.cancelled.inc();
         }
         self.remove_readiness_wait(id, &waiter);
         evaluated.map(|()| waiter.ready())
@@ -2185,7 +2243,7 @@ where
                     if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
                         partition.set_poll_notifier(Some(Rc::clone(&notifier)));
                     }
-                    self.metrics.deferred_polls.readiness_watches.inc();
+                    let _: i64 = self.metrics.deferred_polls.readiness_watches.inc();
                     entry.insert(Watch {
                         watchers: Vec::new(),
                         parked: BTreeSet::new(),
@@ -2204,9 +2262,9 @@ where
                 None => entry.watchers.push(watch),
             }
             if let PollingConsumer::ConsumerGroup(group, _) = target.consumer {
-                entry.groups.insert(group as u64);
+                let _: bool = entry.groups.insert(group as u64);
             }
-            state
+            let _: bool = state
                 .pushes
                 .entry(watch.shard)
                 .or_default()
@@ -2289,7 +2347,7 @@ where
                 };
                 match lane.try_send(ShardFrame::lifecycle(update)) {
                     Ok(()) => {
-                        self.metrics.deferred_polls.readiness_pushes.inc_by(pushed);
+                        let _: u64 = self.metrics.deferred_polls.readiness_pushes.inc_by(pushed);
                         false
                     }
                     Err(TrySendError::Full(_)) => true,
@@ -2303,7 +2361,7 @@ where
                 let namespaces: Vec<_> = state.watches.keys().copied().collect();
                 for namespace in namespaces {
                     if state.unwatch(namespace, |candidate| candidate.shard == watcher) {
-                        self.metrics.deferred_polls.readiness_watches.dec();
+                        let _: i64 = self.metrics.deferred_polls.readiness_watches.dec();
                         if !state.partitions.contains_key(&namespace) {
                             idle.push(namespace);
                         }
@@ -2340,7 +2398,7 @@ where
                     && self.served_state(namespace, &watch.groups) != watch.last
                 {
                     for shard in &watch.parked {
-                        state.pushes.entry(*shard).or_default().insert(namespace);
+                        let _: bool = state.pushes.entry(*shard).or_default().insert(namespace);
                     }
                 }
             }
@@ -2377,7 +2435,7 @@ where
                 if state.unwatch(namespace, |watcher| {
                     watcher.shard == from && watcher.seq == seq
                 }) {
-                    self.metrics.deferred_polls.readiness_watches.dec();
+                    let _: i64 = self.metrics.deferred_polls.readiness_watches.dec();
                     if !state.partitions.contains_key(&namespace) {
                         idle.push(namespace);
                     }
@@ -2410,10 +2468,10 @@ where
                 continue;
             }
             if parked {
-                watch.parked.insert(from);
-                state.pushes.entry(from).or_default().insert(namespace);
+                let _: bool = watch.parked.insert(from);
+                let _: bool = state.pushes.entry(from).or_default().insert(namespace);
             } else {
-                watch.parked.remove(&from);
+                let _: bool = watch.parked.remove(&from);
             }
         }
     }
@@ -2460,18 +2518,18 @@ where
         self.tell_mirror_owners(idle, false);
     }
 
-    /// Tells the owners of the mirrors of `namespaces` whose interest is not
+    /// Tells the owners of the mirrors of `mirrored` whose interest is not
     /// `parked` yet that this shard now holds a parked wait on them, or no
     /// longer does. A mirror changes its interest only if the inbox of its
     /// owner takes the frame, so that the next sweep or push repeats a
     /// refused one.
-    fn tell_mirror_owners(&self, namespaces: Vec<IggyNamespace>, parked: bool) {
-        if namespaces.is_empty() {
+    fn tell_mirror_owners(&self, mirrored: Vec<IggyNamespace>, parked: bool) {
+        if mirrored.is_empty() {
             return;
         }
         let mut mirrors = self.deferred_polls.mirrors.borrow_mut();
         let mut owners: BTreeMap<u16, Vec<(IggyNamespace, u64)>> = BTreeMap::new();
-        for namespace in namespaces {
+        for namespace in mirrored {
             if let Some(mirror) = mirrors.entries.get(&namespace)
                 && mirror.interest != parked
             {
@@ -2519,7 +2577,7 @@ where
         if sender.try_send(ShardFrame::lifecycle(unwatch)).is_ok() {
             let mut mirrors = self.deferred_polls.mirrors.borrow_mut();
             for namespace in namespaces {
-                mirrors.entries.remove(&namespace);
+                let _: Option<Mirror> = mirrors.entries.remove(&namespace);
             }
         }
     }
@@ -2657,5 +2715,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "deferred_tests.rs"]
+#[path = "deferred_tests/mod.rs"]
 mod tests;

@@ -204,8 +204,14 @@ impl NumaTopology {
 /// One shard's home: which CPU cores it may run on, and which NUMA
 /// node its memory should sit near (`None` means do not pin memory).
 #[derive(Debug, Clone)]
-// The only readers are the Linux-gated bind paths below.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "outside the tests, the only readers of the fields are the Linux-gated bind \
+                  paths below"
+    )
+)]
 pub struct ShardInfo {
     pub cpu_set: HashSet<usize>,
     pub numa_node: Option<usize>,
@@ -216,7 +222,7 @@ impl ShardInfo {
     /// does nothing (no-op). Empty core set also does nothing.
     #[cfg_attr(
         not(target_os = "linux"),
-        allow(
+        expect(
             clippy::unused_self,
             clippy::unnecessary_wraps,
             reason = "Keep the same API as the fallible Linux binding implementation"
@@ -255,7 +261,7 @@ impl ShardInfo {
     /// On non-Linux this does nothing (no-op), mirroring [`Self::bind_cpu`].
     #[cfg_attr(
         not(target_os = "linux"),
-        allow(
+        expect(
             clippy::unused_self,
             clippy::unnecessary_wraps,
             reason = "Keep the same API as the fallible Linux binding implementation"

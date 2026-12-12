@@ -44,6 +44,12 @@ pub struct ReleaseCompatibility {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use message_bus::replica::handshake::MAX_COMPATIBLE_RELEASES;
@@ -67,7 +73,7 @@ mod tests {
         storage_marker: crate::STORAGE_FORMAT,
         min_readable_snapshot_version:
             metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-        snapshot_version: metadata::stm::snapshot::SNAPSHOT_FORMAT_VERSION,
+        snapshot_version: metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
         client_table_magic: consensus::client_table::CLIENT_TABLE_MAGIC,
         state_manifest_magic: consensus::state_manifest::STATE_MANIFEST_MAGIC,
     };
@@ -269,11 +275,19 @@ mod tests {
             (
                 iggy_binary_protocol::REPLICA_WIRE_REVISION,
                 metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
-                metadata::stm::snapshot::SNAPSHOT_FORMAT_VERSION,
+                metadata::stm::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION,
                 consensus::client_table::CLIENT_TABLE_MAGIC,
                 consensus::state_manifest::STATE_MANIFEST_MAGIC
             ),
-            (8, 21, 22, *b"ICT6", *b"ISM1")
+            (14, 21, 26, *b"ICT6", *b"ISM1")
+        );
+        assert_eq!(
+            (
+                consensus::artifact_kind::METADATA_SNAPSHOT,
+                consensus::artifact_kind::CLIENT_TABLE,
+                consensus::artifact_kind::METADATA_STREAM_SEGMENT
+            ),
+            (0, 1, 5)
         );
     }
 

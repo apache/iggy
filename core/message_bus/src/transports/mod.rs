@@ -96,7 +96,11 @@ use std::net::SocketAddr;
 /// Inbound listener. The accept loops in [`crate::replica::listener`]
 /// and [`crate::client_listener`] invoke `accept` inside a `select!`
 /// against the bus-wide shutdown token.
-#[allow(async_fn_in_trait)]
+#[expect(
+    async_fn_in_trait,
+    reason = "implementors and callers run on one compio shard thread, so the futures need \
+              no `Send` bound"
+)]
 pub trait TransportListener {
     /// Connection type produced by this listener.
     type Conn: TransportConn;
@@ -170,7 +174,11 @@ pub struct ActorContext {
 ///
 /// `'static` so the conn can move into a `compio::runtime::spawn`'d
 /// task.
-#[allow(async_fn_in_trait)]
+#[expect(
+    async_fn_in_trait,
+    reason = "implementors and callers run on one compio shard thread, so the futures need \
+              no `Send` bound"
+)]
 pub trait TransportConn: 'static {
     /// Take ownership of the connection, drive its internal reader and
     /// writer tasks until shutdown, EOF, or an unrecoverable I/O error.
@@ -191,4 +199,73 @@ pub trait TransportConn: 'static {
     /// internally; the join handle's `Result<()>` is the bus's only
     /// signal that the conn ended.
     async fn run(self, ctx: ActorContext);
+}
+
+/// Drives a pump into a failed write with more frames queued than one batch
+/// holds, so the `batch_len` of the failure warning shows the batch size.
+#[cfg(test)]
+pub(crate) mod batch_test_support {
+    use super::ActorContext;
+    use crate::framing;
+    use crate::lifecycle::{BusMessage, FusedShutdown, Shutdown};
+    use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
+    use server_common::Message;
+    use server_common::tracing_capture::LoggedEvent;
+    use std::os::fd::RawFd;
+
+    pub const MAX_BATCH: usize = 2;
+    /// One more than [`MAX_BATCH`], so a correct pump writes two batches.
+    pub const QUEUED_FRAMES: usize = 3;
+
+    /// A pump context with [`QUEUED_FRAMES`] frames in its mailbox and the
+    /// sender dropped, so a pump whose writes succeed ends once they are out.
+    pub fn context_with_queued_frames() -> ActorContext {
+        let (out_tx, out_rx) = async_channel::bounded::<BusMessage>(QUEUED_FRAMES);
+        for _ in 0..QUEUED_FRAMES {
+            let frame = Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut GenericHeader| {
+                    header.command = Command::Prepare;
+                    header.size = u32::try_from(HEADER_SIZE).expect("a header fits in u32");
+                },
+            );
+            out_tx
+                .try_send(frame.into_frozen().into())
+                .expect("the mailbox holds every queued frame");
+        }
+        let (in_tx, _in_rx) = async_channel::bounded::<Message<GenericHeader>>(1);
+        let (shutdown, token) = Shutdown::new();
+        ActorContext {
+            in_tx,
+            rx: out_rx,
+            shutdown: FusedShutdown::single(token),
+            conn_shutdown: shutdown,
+            max_batch: MAX_BATCH,
+            max_message_size: framing::MAX_MESSAGE_SIZE,
+            label: "test",
+            peer: "test".to_owned(),
+        }
+    }
+
+    /// Every later write on `fd` fails with `EPIPE`, while reads still wait
+    /// for the peer.
+    #[expect(
+        unsafe_code,
+        reason = "shutdown(2) changes only the state of the socket that the caller's stream \
+                  owns and keeps open"
+    )]
+    pub fn shut_down_writes(fd: RawFd) {
+        // SAFETY: shutdown(2) changes only the state of the socket that the
+        // caller's stream owns and keeps open.
+        let rc = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
+        assert_eq!(rc, 0, "SHUT_WR: {}", std::io::Error::last_os_error());
+    }
+
+    /// The `batch_len` of every warning about a failed write.
+    pub fn failed_write_batch_lens(events: &[LoggedEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .filter_map(|event| event.field("batch_len"))
+            .collect()
+    }
 }

@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -25,7 +31,7 @@ use std::time::Duration;
 use consensus::{LocalPipeline, MetadataHandle, PartitionsHandle, VsrConsensus};
 use futures::channel::oneshot;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
-use iggy_common::{Durability, IggyError, PartitionStats, PollingStrategy};
+use iggy_common::{Durability, IggyByteSize, IggyError, PartitionStats, PollingStrategy};
 use message_bus::{
     BusMessage, ConnectionLostFn, JoinHandle, MessageBus, ReplicaForwardFn, SendError,
 };
@@ -55,7 +61,6 @@ use crate::{
 /// The closed reply channel must prevent admission so a later Next can return
 /// the unseen messages. Timeout racing with admission is a separate case.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_auto_commit_poll_when_completion_arrives_after_timeout_should_return_unseen_messages_on_next()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -214,7 +219,6 @@ async fn given_auto_commit_poll_when_completion_arrives_after_timeout_should_ret
 /// bytes are evicted and spawned futures are captured without execution. This
 /// proves dispatch ordering; the partition tests separately cover real disk I/O.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_reserved_completion_capacity_when_disk_polls_arrive_should_reject_until_owner_dequeues()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -353,6 +357,59 @@ async fn given_reserved_completion_capacity_when_disk_polls_arrive_should_reject
 }
 
 #[compio::test]
+async fn given_unreadable_messages_when_an_immediate_poll_reads_them_should_reply_with_the_error() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let bus = PollTestBus::default();
+    let mut owner = owner_with_messages(&bus, namespace).await;
+    let (owner_sender, _owner_inbox, _owner_replies) = shard_channel(0, 2, 1);
+    owner.attach_senders(vec![owner_sender]);
+    evict_messages_for_disk_dispatch(&owner, namespace);
+    let partitions = owner.plane.partitions();
+    // The partition has no files, so no read finds the bytes of this segment.
+    partitions
+        .get_mut_by_ns(&namespace)
+        .expect("fixture partition exists")
+        .log
+        .active_segment_mut()
+        .size = IggyByteSize::from(1);
+    let (reply, replies) = channel(1);
+
+    owner
+        .on_partition_read(
+            namespace,
+            PartitionRead::Poll {
+                metadata: None,
+                consumer,
+                args: PollingArgs::new(PollingStrategy::next(), 3, true),
+            },
+            reply,
+            None,
+        )
+        .await;
+    let read = bus.spawned_tasks.borrow_mut().pop().expect("a disk read");
+    read.await;
+    let completion = owner
+        .poll_completions
+        .try_recv()
+        .expect("the read reached its owner");
+    owner.on_poll_completed(*completion).await;
+
+    let reply = replies.try_recv();
+    assert!(
+        matches!(
+            reply,
+            Ok(PartitionReadReply::Rejected(IggyError::CannotReadMessage))
+        ),
+        "an empty poll would leave the consumer waiting, got {reply:?}"
+    );
+    let (stored_offset, _) = partitions
+        .consumer_offset_read(&namespace, consumer)
+        .expect("fixture partition exists");
+    assert_eq!(stored_offset, None, "a refused poll stores no offset");
+}
+
+#[compio::test]
 async fn given_missing_owner_route_when_disk_poll_arrives_should_reject_before_dispatch() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let bus = PollTestBus::default();
@@ -469,6 +526,7 @@ async fn given_unbuilt_partition_when_reading_primary_should_answer_after_insert
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -729,7 +787,9 @@ async fn given_held_poll_handed_back_when_another_incarnation_is_built_before_it
             ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
                 read, reply, hold, ..
             }) => Some((read, reply, hold)),
-            _ => None,
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_) => None,
         })
         .expect("the build hands the held poll back to the inbox");
     assert_eq!(
@@ -839,6 +899,7 @@ async fn given_older_incarnation_here_when_reading_primary_should_answer_after_t
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -886,6 +947,7 @@ async fn given_older_incarnation_in_teardown_when_reading_should_hold_until_the_
     assert!(matches!(
         lookups.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -956,6 +1018,7 @@ async fn given_fence_of_an_older_incarnation_when_reading_primary_should_answer_
     assert!(matches!(
         replies.try_recv(),
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -1044,6 +1107,7 @@ async fn given_older_incarnation_here_when_looking_up_the_primary_now_should_nam
     assert!(matches!(
         look_up().await,
         Ok(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0
         })
@@ -2084,7 +2148,6 @@ fn frontier_without_fresh_metadata(bus: &PollTestBus) -> AppliedFrontier {
 }
 
 /// Sends a `Primary` read to the pump handler of `owner`.
-#[allow(clippy::future_not_send)]
 async fn read_primary(
     owner: &PollTestShard,
     namespace: IggyNamespace,
@@ -2203,7 +2266,6 @@ type PollTestShard = IggyShard<PollTestBus, (), (), PollTestMetadata, PapayaShar
 /// Commit four messages at offsets 0 through 3 while retaining their bytes in
 /// the resident journal. The regression controls completion acceptance, so
 /// setup needs neither disk files nor a running shard pump.
-#[allow(clippy::future_not_send)]
 async fn owner_with_messages(bus: &PollTestBus, namespace: IggyNamespace) -> PollTestShard {
     let shard_id = ShardId::new(0);
     let (partition, config) = partition_with_messages(bus, namespace, &["x"; 4]).await;
@@ -2236,7 +2298,6 @@ pub struct PollTestBus {
     pub(crate) spawned_tasks: Rc<RefCell<Vec<CapturedTask>>>,
 }
 
-#[allow(clippy::future_not_send)]
 impl MessageBus for PollTestBus {
     fn monotonic_micros(&self) -> u64 {
         self.now.get()

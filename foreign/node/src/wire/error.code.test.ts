@@ -138,3 +138,10 @@ it('translates the cluster membership error range', () => {
   assert.equal(translateErrorCode(15007), 'Cluster admission refused');
   assert.equal(translateErrorCode(15008), 'Cluster admission expiry is outside the allowed TTL window');
 });
+
+it('reports why release activation or cancellation was refused', () => {
+  assert.equal(translateErrorCode(15053), 'Release activation requires authenticated replica links');
+  assert.equal(translateErrorCode(15054), 'Release activation source level differs from the active cluster level');
+  assert.equal(translateErrorCode(15055), 'Release activation cancellation closed when dispatch was authorized');
+  assert.equal(translateErrorCode(15056), 'No node claims the store root required for release activation');
+});

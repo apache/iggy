@@ -95,12 +95,12 @@ under the License.
         <div class="mr-auto flex gap-2" transition:fade={{ duration: 50 }}>
           <Button variant="containedRed">
             <Icon name="trash" />
-            Delete selected</Button
-          >
+            Delete selected
+          </Button>
           <Button variant="contained">
             <Icon name="shieldLock" />
-            Change permissions</Button
-          >
+            Change permissions
+          </Button>
         </div>
       {/if}
 

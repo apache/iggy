@@ -109,6 +109,7 @@ pub struct FreshListCursor {
 /// One scope for a sweep to list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshListRequest {
+    /// The scope to list.
     pub scope: FreshListScope,
     /// Where the last sweep stopped, `None` to list from the first key.
     pub resume: Option<FreshListCursor>,
@@ -131,6 +132,7 @@ pub enum FreshListEnd {
 /// The objects of one scope that a listing found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshListedScope {
+    /// The scope listed.
     pub scope: FreshListScope,
     /// The object the listing went on after, `None` when it started at the
     /// first key.
@@ -138,6 +140,7 @@ pub struct FreshListedScope {
     /// The ids of the objects, in the order of their keys: by the shard
     /// that wrote them, then ascending.
     pub objects: Vec<u128>,
+    /// How the listing of the scope ended.
     pub end: FreshListEnd,
 }
 
@@ -165,6 +168,7 @@ impl FreshListedScope {
 /// The fresh objects of one replica that a sweep listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FreshListing {
+    /// What the listing of each scope found.
     pub scopes: Vec<FreshListedScope>,
     /// Bytes the listed objects hold together.
     pub bytes: u64,
@@ -220,38 +224,57 @@ pub struct FreshDeleted {
 pub type FreshDeleteOutcome = Result<FreshDeleted, TierJobCancelled>;
 
 /// The long-term floor of each placing partition of a replica, by its
-/// namespace and its incarnation, as a sweep found them. A proof row of a
-/// batch above the floor of its partition keeps its object.
+/// namespace and its incarnation, as a sweep found them.
+///
+/// It also holds the placing partitions that the replica does not hold. A
+/// proof row keeps its object when its batch is above the floor of its
+/// partition, or when its partition is one of those.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProofFloors(BTreeMap<(u64, u64), Option<u64>>);
+pub struct ProofFloors {
+    local: BTreeMap<(u64, u64), Option<u64>>,
+    remote: BTreeSet<(u64, u64)>,
+}
 
 impl ProofFloors {
     /// The partition of `namespace` and `created_revision` has its long-term
     /// floor at `floor`, `None` before its first long-term segment.
     pub fn insert(&mut self, namespace: IggyNamespace, created_revision: u64, floor: Option<u64>) {
-        self.0.insert((namespace.inner(), created_revision), floor);
+        let _: Option<Option<u64>> = self
+            .local
+            .insert((namespace.inner(), created_revision), floor);
+    }
+
+    /// Makes every proof row of the partition of `namespace` and
+    /// `created_revision` keep its object. This is for a placing partition
+    /// that this replica does not hold, because only its holders know its
+    /// floor.
+    pub fn retain_remote(&mut self, namespace: IggyNamespace, created_revision: u64) {
+        let _: bool = self.remote.insert((namespace.inner(), created_revision));
     }
 
     /// Take the floors `other` found as well.
     pub fn extend(&mut self, other: Self) {
-        self.0.extend(other.0);
+        self.local.extend(other.local);
+        self.remote.extend(other.remote);
     }
 
+    /// Whether it holds no floor and no partition that
+    /// [`Self::retain_remote`] kept.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.local.is_empty() && self.remote.is_empty()
     }
 
-    /// Whether `index` holds a proof row of a batch that no long-term
-    /// segment of a partition here holds yet. A row of a partition this
-    /// replica does not hold, or of another incarnation of it, keeps
-    /// nothing.
+    /// Whether `index` holds a proof row that keeps its object: a row of a
+    /// partition that [`Self::retain_remote`] kept, or of a batch that no
+    /// long-term segment of its partition holds yet. A row of any other
+    /// partition, or of another incarnation of one, keeps nothing.
     #[must_use]
     pub fn needs(&self, index: &FreshIndex) -> bool {
         index.directory().iter().any(|row| {
-            self.0
-                .get(&(row.namespace, row.created_revision))
-                .is_some_and(|floor| {
+            let partition = (row.namespace, row.created_revision);
+            self.remote.contains(&partition)
+                || self.local.get(&partition).is_some_and(|floor| {
                     let held_below = floor.map_or(0, |floor| floor.saturating_add(1));
                     index
                         .proofs_of(row)
@@ -293,12 +316,14 @@ pub struct ExecutorFreshSweeper<E> {
 }
 
 impl<E> ExecutorFreshSweeper<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
     }
 
     /// The executor the jobs go through.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn executor(&self) -> &E {
         &self.executor
@@ -519,7 +544,7 @@ impl FreshSweep {
         for listed in &listing.scopes {
             match &listed.end {
                 FreshListEnd::Truncated(continuation) => {
-                    self.cursors.insert(
+                    let _: Option<FreshListCursor> = self.cursors.insert(
                         listed.scope,
                         FreshListCursor {
                             continuation: continuation.clone(),
@@ -530,7 +555,7 @@ impl FreshSweep {
                 // A scope that failed starts over: what the store gave for
                 // its next page may be what it refuses.
                 FreshListEnd::Complete | FreshListEnd::Failed => {
-                    self.cursors.remove(&listed.scope);
+                    let _: Option<FreshListCursor> = self.cursors.remove(&listed.scope);
                 }
             }
         }
@@ -555,7 +580,7 @@ impl FreshSweep {
         });
         let mut found_unnamed = 0;
         for id in objects.difference(in_use) {
-            self.unnamed.entry(*id).or_insert_with(|| {
+            let _: &mut IggyTimestamp = self.unnamed.entry(*id).or_insert_with(|| {
                 found_unnamed += 1;
                 now
             });
@@ -573,8 +598,20 @@ impl FreshSweep {
     /// Forget the objects a delete removed.
     pub fn forget(&mut self, deleted: &[u128]) {
         for id in deleted {
-            self.unnamed.remove(id);
+            let _: Option<IggyTimestamp> = self.unnamed.remove(id);
         }
+    }
+
+    /// Whether `listing`, planned from this state, went over every key of
+    /// each scope from the first to the last and found no object.
+    #[must_use]
+    pub fn found_nothing(&self, listing: &FreshListing) -> bool {
+        self.cursors.is_empty()
+            && !listing.scopes.is_empty()
+            && listing
+                .scopes
+                .iter()
+                .all(|scope| scope.end == FreshListEnd::Complete && scope.objects.is_empty())
     }
 
     /// Objects that nothing names and that are still in the store as far as
@@ -584,6 +621,7 @@ impl FreshSweep {
         self.unnamed.len()
     }
 
+    /// Whether the sweeps know of no such object.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.unnamed.is_empty()
@@ -632,7 +670,7 @@ where
     /// batches, which names none.
     #[must_use]
     pub fn fresh_objects_in_use(&self) -> Option<FreshObjectsInUse> {
-        self.places_batches().then(|| FreshObjectsInUse {
+        self.keeps_long_term_log().then(|| FreshObjectsInUse {
             plan: self.placed_read_plan(None),
             floor: self.long_term_floor(),
         })
@@ -659,7 +697,7 @@ where
     pub fn proof_floors(&self) -> ProofFloors {
         let mut floors = ProofFloors::default();
         for (namespace, partition) in self.stored() {
-            if partition.places_batches() && !self.is_tombstoned(namespace) {
+            if partition.keeps_long_term_log() && !self.is_tombstoned(namespace) {
                 floors.insert(
                     *namespace,
                     partition.created_revision(),
@@ -684,7 +722,7 @@ where
         // Asked of every partition before any read is planned: one that
         // cannot tell makes all the plans useless.
         for (namespace, partition) in self.stored() {
-            if !partition.places_batches() {
+            if !partition.keeps_long_term_log() {
                 continue;
             }
             if !self.is_tombstoned(namespace) && partition.holds_its_placed_batches() {
@@ -703,6 +741,11 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::PartitionsConfig;
@@ -1177,6 +1220,39 @@ mod tests {
     }
 
     #[test]
+    fn given_a_listing_when_asking_whether_it_found_nothing_should_need_every_key_from_the_first() {
+        let fresh = FreshSweep::default();
+        let object = id(REPLICA, 1);
+        let replica = FreshListScope::Replica;
+        let cases = [
+            (listing(&[]), true),
+            (listing(&[object]), false),
+            (listing_of(replica, None, &[], truncated()), false),
+            (listing_of(replica, None, &[], FreshListEnd::Failed), false),
+            (FreshListing::default(), false),
+        ];
+        for (listed, expected) in cases {
+            assert_eq!(fresh.found_nothing(&listed), expected, "{listed:?}");
+        }
+
+        let mut resumed = FreshSweep::default();
+        due(
+            &mut resumed,
+            &listing_of(replica, None, &[object], truncated()),
+            at(100),
+        );
+        assert!(
+            !resumed.found_nothing(&listing_of(
+                replica,
+                Some(object),
+                &[],
+                FreshListEnd::Complete
+            )),
+            "a listing that went on after an earlier one"
+        );
+    }
+
+    #[test]
     fn given_deleted_objects_when_forgetting_should_drop_them() {
         let mut sweep = FreshSweep::default();
         due(
@@ -1356,6 +1432,8 @@ mod tests {
         let delete =
             |floor| sweeper.delete(vec![small, large], floors(floor), TierScope::new().token());
 
+        let deleted = delete(None).await.unwrap();
+        assert_eq!(deleted.kept, [small, large], "a group moved away keeps all");
         let deleted = delete(Some(9)).await.unwrap();
         assert_eq!(deleted.kept, [small, large]);
         assert_eq!(deleted.failed, NONE);

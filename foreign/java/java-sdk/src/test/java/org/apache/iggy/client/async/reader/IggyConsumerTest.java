@@ -313,6 +313,38 @@ class IggyConsumerTest {
         assertThat(transport.events).isEmpty();
     }
 
+    /** A geo consumer waits for a batch and takes only what it yields, so the rest counts at no shutdown. */
+    @Test
+    void shouldCountOnlyThePolledMessagesOfAnAwaitedBatchAtShutdown() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, auto(CommitAfter.DELIVERY));
+        assertThat(consumer.poll()).isEmpty();
+        CompletableFuture<Void> arrival = consumer.awaitHeld();
+        transport.nextRead().answer(section(1, 3, 4, 5));
+        arrival.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(transport.stores).isEmpty();
+
+        assertThat(consumer.poll().orElseThrow().checkpoint().offset()).isEqualTo(BigInteger.valueOf(3));
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.stores).containsExactly(new Store(1, 3));
+    }
+
+    /** Under OnRead the read stored the whole batch, so the shutdown moves back to the last polled message. */
+    @Test
+    void shouldMoveTheOffsetBackToTheLastPolledMessageAtShutdownUnderOnRead() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        IggyConsumer consumer = consumer(transport, WAIT.withCommit(CommitPolicy.onRead()));
+        CompletableFuture<Void> arrival = consumer.awaitHeld();
+        transport.nextRead().answer(section(1, 0, 1, 2, 3));
+        arrival.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        consumer.poll().orElseThrow();
+
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(transport.stores).containsExactly(new Store(1, 0));
+    }
+
     /** Leaves a batch queued in the reader: its read answers a {@code next()} that the caller cancelled. */
     private static void queue(IggyConsumer consumer, FakeTransport transport, FetchedMessages section)
             throws InterruptedException {
@@ -322,7 +354,7 @@ class IggyConsumerTest {
         read.answer(section);
     }
 
-    private static PollOptions auto(CommitAfter after) {
+    static PollOptions auto(CommitAfter after) {
         return WAIT.withCommit(
                 CommitPolicy.auto(new AutoCommit(Optional.empty(), Optional.of(CommitEvery.message()), after)));
     }

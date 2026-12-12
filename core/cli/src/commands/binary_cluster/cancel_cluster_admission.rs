@@ -15,24 +15,39 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{cluster_revision, print_result};
+use super::print_result;
 use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
-use iggy_common::{CancelClusterAdmission, Client, ClusterRequestId};
+use iggy_common::{
+    CancelClusterAdmission, Client, ClusterOperationKind, ClusterOperationSelector,
+    ClusterRequestId, PageQuery,
+};
 use tracing::{Level, event};
 
+/// Cancels a pending admission and revokes its grant.
 pub struct CancelClusterAdmissionCmd {
     operation_id: u64,
     request_id: Option<ClusterRequestId>,
+    expected_revision: Option<u64>,
     quiet_mode: bool,
 }
 
 impl CancelClusterAdmissionCmd {
-    pub fn new(operation_id: u64, request_id: Option<ClusterRequestId>, quiet_mode: bool) -> Self {
+    /// Creates the command for the admission `operation_id`.
+    ///
+    /// `request_id` repeats an earlier attempt. Quiet mode prints only the retry hint to stdout.
+    #[must_use]
+    pub const fn new(
+        operation_id: u64,
+        request_id: Option<ClusterRequestId>,
+        expected_revision: Option<u64>,
+        quiet_mode: bool,
+    ) -> Self {
         Self {
             operation_id,
             request_id,
+            expected_revision,
             quiet_mode,
         }
     }
@@ -41,7 +56,7 @@ impl CancelClusterAdmissionCmd {
 #[async_trait]
 impl CliCommand for CancelClusterAdmissionCmd {
     fn explain(&self) -> String {
-        format!("cancel cluster admission: {}", self.operation_id)
+        format!("cancel cluster operation {}", self.operation_id)
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
@@ -49,27 +64,52 @@ impl CliCommand for CancelClusterAdmissionCmd {
             Some(id) => id,
             None => ClusterRequestId::generate()?,
         };
-        let members = cluster_revision(client).await?;
-        print_result(
-            self.quiet_mode,
-            format_args!("Repeat a lost request with --request-id {request_id}"),
-        );
+        let operation = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(self.operation_id),
+                &PageQuery::default(),
+            )
+            .await
+            .context("Read the cluster operation before cancelling it")?;
+        let activation = operation.kind == ClusterOperationKind::ReleaseActivation;
+        let expected_revision = match (self.expected_revision, self.request_id, activation) {
+            (Some(revision), _, _) => revision,
+            (None, Some(_), true) => anyhow::bail!(
+                "Repeat an activation cancellation with its original --expected-revision"
+            ),
+            (None, _, _) => operation.revision,
+        };
+        if activation || self.expected_revision.is_some() {
+            print_result(
+                self.quiet_mode,
+                format_args!(
+                    "Repeat a lost request with --request-id {request_id} --expected-revision {expected_revision}"
+                ),
+            );
+        } else {
+            print_result(
+                self.quiet_mode,
+                format_args!("Repeat a lost request with --request-id {request_id}"),
+            );
+        }
         let committed = client
             .cancel_cluster_admission(&CancelClusterAdmission {
                 request_id,
-                expected_revision: members.revision,
+                expected_revision,
                 operation_id: self.operation_id,
             })
             .await
             .with_context(|| {
-                format!(
-                    "Problem cancelling cluster admission: {}",
-                    self.operation_id
-                )
+                format!("Problem cancelling cluster operation {}", self.operation_id)
             })?;
 
+        let kind = if activation {
+            "release activation"
+        } else {
+            "admission"
+        };
         event!(target: PRINT_TARGET, Level::INFO,
-            "Cluster admission {} cancelled{}",
+            "Cluster {kind} {} cancelled{}",
             self.operation_id,
             if committed.existing { ", cancelled before" } else { "" }
         );

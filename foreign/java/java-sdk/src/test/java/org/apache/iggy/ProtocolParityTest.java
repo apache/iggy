@@ -53,9 +53,12 @@ class ProtocolParityTest {
     // A unit, tuple or struct variant at the indent of the enum body, up to its explicit discriminant.
     private static final Pattern RUST_ERROR_VARIANT =
             Pattern.compile("(?ms)^ {4}([A-Z][A-Za-z0-9]*)(?:\\([^\\n]*\\)| \\{.*?^ {4}\\})? = ([0-9_]+),$");
-    // The SDK has no snapshot, segment or cluster membership API, so it never sends these.
+    // The SDK has no snapshot, segment, geo positions, shadow partition or cluster membership API, so it never
+    // sends these.
     private static final Set<String> UNSENT_COMMAND_CODES = Set.of(
             "GET_SNAPSHOT_FILE_CODE",
+            "GET_GEO_POSITIONS_CODE",
+            "GET_SHADOW_PARTITION_CODE",
             "DELETE_SEGMENTS_CODE",
             "GET_CLUSTER_MEMBERS_CODE",
             "GET_CLUSTER_OPERATION_CODE",
@@ -70,6 +73,7 @@ class ProtocolParityTest {
             Map.entry(CommandCode.System.UPDATE_RESOURCE, "UPDATE_RESOURCE_CODE"),
             Map.entry(CommandCode.System.GET_METADATA_CHANGES, "GET_METADATA_CHANGES_CODE"),
             Map.entry(CommandCode.System.RETIRE_GEO_ORIGIN, "RETIRE_GEO_ORIGIN_CODE"),
+            Map.entry(CommandCode.System.GET_CLUSTER_IDENTITY, "GET_CLUSTER_IDENTITY_CODE"),
             Map.entry(CommandCode.System.GET_ME, "GET_ME_CODE"),
             Map.entry(CommandCode.System.GET_CLIENT, "GET_CLIENT_CODE"),
             Map.entry(CommandCode.System.GET_ALL_CLIENTS, "GET_CLIENTS_CODE"),
@@ -90,6 +94,7 @@ class ProtocolParityTest {
             Map.entry(CommandCode.Messages.POLL, "POLL_MESSAGES_CODE"),
             Map.entry(CommandCode.Messages.SEND, "SEND_MESSAGES_CODE"),
             Map.entry(CommandCode.Messages.GET_PARTITION_ROUTE, "GET_PARTITION_ROUTE_CODE"),
+            Map.entry(CommandCode.Messages.GET_PARTITION_EPOCH_ROUTE, "GET_PARTITION_EPOCH_ROUTE_CODE"),
             Map.entry(CommandCode.Messages.POLL_DEFERRED, "POLL_MESSAGES_DEFERRED_CODE"),
             Map.entry(CommandCode.Messages.CANCEL_DEFERRED_REQUEST, "CANCEL_DEFERRED_REQUEST_CODE"),
             Map.entry(CommandCode.Messages.FETCH_MESSAGES, "FETCH_MESSAGES_CODE"),

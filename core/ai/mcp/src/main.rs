@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The Iggy MCP server.
+//!
+//! It offers the Iggy API as Model Context Protocol tools, over stdio or HTTP.
+
 use ::configs::{
     ConfigEnvMappings, ConfigProvider, MCP_CONFIG_PATH_ENV, MCP_ENV_PATH_ENV, MCP_RUNTIME_ENV_VARS,
     print_env_var_names,
@@ -82,9 +86,11 @@ fn print_config_env_vars() -> std::io::Result<()> {
 }
 
 async fn run() -> Result<(), McpRuntimeError> {
-    let standard_font = FIGlet::standard().unwrap();
-    let figure = standard_font.convert("Iggy MCP Server");
-    eprintln!("{}", figure.unwrap());
+    if let Ok(standard_font) = FIGlet::standard()
+        && let Some(figure) = standard_font.convert("Iggy MCP Server")
+    {
+        eprintln!("{figure}");
+    }
 
     if let Ok(env_path) = std::env::var(MCP_ENV_PATH_ENV) {
         if dotenvy::from_path(&env_path).is_ok() {
@@ -105,7 +111,7 @@ async fn run() -> Result<(), McpRuntimeError> {
         .await
         .map_err(McpRuntimeError::Configuration)?;
 
-    let telemetry = log::init_logging(&config.telemetry, config.transport, VERSION);
+    let telemetry = log::init_logging(&config.telemetry, config.transport, VERSION)?;
     let result = run_service(config).await;
     if let Some(telemetry) = telemetry {
         telemetry.shutdown().await;
@@ -215,7 +221,11 @@ async fn run_service(config: McpServerConfig) -> Result<(), McpRuntimeError> {
 }
 
 #[derive(Debug, Copy, Clone)]
-pub struct Permissions {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag for each permission of the configuration"
+)]
+pub(crate) struct Permissions {
     create: bool,
     read: bool,
     update: bool,
@@ -224,18 +234,20 @@ pub struct Permissions {
 }
 
 impl Permissions {
-    pub fn ensure_recovery(&self) -> Result<(), ErrorData> {
-        if self.create || self.update || self.delete {
+    /// Recovery only touches operations this process started, and `read` can
+    /// start offset writes and committing polls.
+    pub fn ensure_recovery(self) -> Result<(), ErrorData> {
+        if self.read || self.create || self.update || self.delete {
             Ok(())
         } else {
             Err(ErrorData::invalid_request(
-                "Insufficient 'write recovery' permissions",
+                "Insufficient 'recovery' permissions",
                 None,
             ))
         }
     }
 
-    pub fn ensure_read(&self) -> Result<(), ErrorData> {
+    pub fn ensure_read(self) -> Result<(), ErrorData> {
         if self.read {
             Ok(())
         } else {
@@ -246,7 +258,7 @@ impl Permissions {
         }
     }
 
-    pub fn ensure_create(&self) -> Result<(), ErrorData> {
+    pub fn ensure_create(self) -> Result<(), ErrorData> {
         if self.create {
             Ok(())
         } else {
@@ -257,7 +269,7 @@ impl Permissions {
         }
     }
 
-    pub fn ensure_update(&self) -> Result<(), ErrorData> {
+    pub fn ensure_update(self) -> Result<(), ErrorData> {
         if self.update {
             Ok(())
         } else {
@@ -268,7 +280,7 @@ impl Permissions {
         }
     }
 
-    pub fn ensure_delete(&self) -> Result<(), ErrorData> {
+    pub fn ensure_delete(self) -> Result<(), ErrorData> {
         if self.delete {
             Ok(())
         } else {
@@ -279,7 +291,7 @@ impl Permissions {
         }
     }
 
-    pub fn ensure_admin(&self) -> Result<(), ErrorData> {
+    pub fn ensure_admin(self) -> Result<(), ErrorData> {
         if self.admin {
             Ok(())
         } else {

@@ -37,17 +37,22 @@ use crate::shell::consensus_timers;
 use compio::fs::create_dir_all;
 use configs::server::ServerConfig;
 use consensus::{
-    FreshGroupStart, GroupConfiguration, JoinMode, LocalPipeline, RecordedConfiguration,
-    ReplicaSet, VsrConsensus, VsrRestore, VsrState, fresh_group_start,
+    AuthorizedTransition, ConfigurationEpoch, ConfigurationError, ConfigurationMismatch,
+    FreshGroupStart, GroupAuthority, GroupConfiguration, JoinMode, LearnerSet, LocalPipeline,
+    RecordedConfiguration, ReplicaSet, RestoredRole, VsrConsensus, VsrRestore, VsrState,
+    fresh_group_start,
 };
 use iggy_common::{
-    IggyByteSize, IggyError, IggyTimestamp, PartitionStats, TopicRuntimeOptions, calculate_checksum,
+    IggyByteSize, IggyError, IggyTimestamp, PartitionStats, StorageIncarnation,
+    TopicRuntimeOptions, calculate_checksum,
 };
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
 use journal::partition_journal::SegmentPosition;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::IggyMessageBus;
 use metadata::impls::recovery::IdentityMismatch;
+
+use metadata::stm::cluster::{MovePhase, MoveRecord};
 use metadata::stm::stream::Partition;
 use metadata::{IdentityField, ReplicaIdentity};
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
@@ -56,15 +61,17 @@ use partitions::{
     ChainLoss, ChainLost, IggyPartition, IggyPartitions, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
     PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
-    StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
-    create_partition_file_hierarchy, ensure_initial_segment, holds_neither_chain_nor_log,
-    hydrate_partition_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_placed_segments, load_tiered_segments, rebuild_front, recover_consumer_offsets,
+    RevisionRecord, StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets,
+    copy_has_prior_life, create_partition_file_hierarchy, ensure_initial_segment,
+    holds_neither_chain_nor_log, hydrate_partition_log, load_long_term_segments,
+    load_persisted_segments, load_persisted_segments_with_checkpoint, load_tiered_segments,
+    read_gap_start, rebuild_front, recover_consumer_offsets,
 };
 use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -195,42 +202,264 @@ fn decode_partition_superblock(
     Ok(recovered_state)
 }
 
+/// The voters a partition copy runs with, as committed metadata names them:
+/// the committed assignment and the move metadata authorized for the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupPlacement {
+    /// The configuration of the committed assignment.
+    pub committed: GroupConfiguration,
+    /// The first view of `committed` past epoch 0. `None` at epoch 0, where
+    /// the creation view seeds the group.
+    pub committed_view: Option<u32>,
+    /// The open move, with the first view of its target once its cut committed.
+    pub transition: Option<(AuthorizedTransition, Option<u32>)>,
+}
+
+impl From<ReplicaSet> for GroupPlacement {
+    fn from(members: ReplicaSet) -> Self {
+        Self {
+            committed: GroupConfiguration::derived(members),
+            committed_view: None,
+            transition: None,
+        }
+    }
+}
+
+impl GroupPlacement {
+    /// The placement metadata holds for `partition` in a cluster of `nodes`
+    /// static nodes, with `transition` its move in progress.
+    ///
+    /// # Errors
+    /// A stored configuration no group can run.
+    pub fn committed(
+        partition: &Partition,
+        transition: Option<&MoveRecord>,
+        nodes: u8,
+    ) -> Result<Self, ConfigurationError> {
+        let committed = if partition.configuration_epoch == 0 {
+            GroupConfiguration::derived(partition.replica_set(nodes))
+        } else {
+            partition.configuration(nodes)?
+        };
+        let transition = match transition.map(|record| (record, record.phase)) {
+            Some((record, MovePhase::Staging)) => Some((
+                AuthorizedTransition {
+                    target: GroupConfiguration::try_from(&record.target)?,
+                    cut_committed: false,
+                },
+                None,
+            )),
+            Some((record, MovePhase::CutCommitted { target_view, .. })) => Some((
+                AuthorizedTransition {
+                    target: GroupConfiguration::try_from(&record.target)?,
+                    cut_committed: true,
+                },
+                Some(target_view),
+            )),
+            _ => None,
+        };
+        Ok(Self {
+            committed,
+            committed_view: (partition.configuration_epoch != 0).then_some(partition.epoch_view),
+            transition,
+        })
+    }
+
+    /// Whether `node` copies the group as a learner of its open move, which
+    /// adds `node` to a committed configuration that does not hold it.
+    #[must_use]
+    pub fn stages(&self, node: u8) -> bool {
+        self.committed.members().member(node).is_none()
+            && self
+                .transition
+                .is_some_and(|(transition, _)| transition.target.members().member(node).is_some())
+    }
+
+    /// The number of voters of the committed configuration.
+    #[must_use]
+    pub const fn replica_count(&self) -> u8 {
+        self.committed.members().len()
+    }
+
+    /// The configuration this node runs, the first view it starts from,
+    /// `None` for the creation view, and the learners of the group when this
+    /// node stages it, judged against the record it holds.
+    ///
+    /// A static group's record must hold exactly the derived configuration.
+    /// Past epoch 0 or during a move, the record is judged against committed
+    /// metadata only, see [`GroupAuthority::restore`].
+    ///
+    /// # Errors
+    /// A record that committed metadata does not name for this node.
+    pub fn resolve(
+        &self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+        node: u8,
+        storage: StorageIncarnation,
+        recorded: Option<&RecordedConfiguration>,
+    ) -> Result<ResolvedGroup, ConfigurationMismatch> {
+        if self.committed.epoch() == ConfigurationEpoch::STATIC && self.transition.is_none() {
+            RecordedConfiguration {
+                group: namespace.inner(),
+                partition_incarnation,
+                configuration: self.committed,
+            }
+            .check_restored(node, recorded)?;
+            return Ok(ResolvedGroup::voter(&self.committed, None));
+        }
+        let authority = GroupAuthority {
+            group: namespace.inner(),
+            partition_incarnation,
+            committed: self.committed,
+            transition: self.transition.map(|(transition, _)| transition),
+        };
+        match authority.restore(node, storage, recorded)? {
+            RestoredRole::Voter(configuration) if configuration == self.committed => {
+                Ok(ResolvedGroup::voter(&configuration, self.committed_view))
+            }
+            RestoredRole::Voter(configuration) => Ok(ResolvedGroup::voter(
+                &configuration,
+                self.transition.and_then(|(_, target_view)| target_view),
+            )),
+            RestoredRole::Learner(configuration) => {
+                let learners = self
+                    .transition
+                    .and_then(|(transition, _)| {
+                        LearnerSet::incoming(&configuration.members(), &transition.target).ok()
+                    })
+                    .ok_or(ConfigurationMismatch::LocalNodeMissing { node })?;
+                Ok(ResolvedGroup {
+                    configuration,
+                    view_floor: self.committed_view,
+                    learners: Some(learners),
+                })
+            }
+            RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
+        }
+    }
+}
+
+/// What a partition copy runs as, resolved from committed metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGroup {
+    /// The configuration that this copy votes in, or copies without a vote
+    /// when `learners` is set: the committed one, or the target of the open
+    /// move.
+    pub configuration: GroupConfiguration,
+    /// The first view of `configuration`, `None` for the creation view.
+    pub view_floor: Option<u32>,
+    /// The learners of the group when this copy stages it as one of them.
+    pub learners: Option<LearnerSet>,
+}
+
+impl ResolvedGroup {
+    const fn voter(configuration: &GroupConfiguration, view_floor: Option<u32>) -> Self {
+        Self {
+            configuration: *configuration,
+            view_floor,
+            learners: None,
+        }
+    }
+}
+
 /// Refuse a durable record of another group, or of a configuration the
 /// committed assignment does not name, before consensus is built from it.
 /// The committed assignment is the independent source: the record cannot
-/// vouch for its own member order.
+/// vouch for its own member order. Returns the configuration this node runs
+/// and the first view it starts from, `None` for the creation view.
 fn validate_recorded_group(
     partition_dir: &str,
-    state: &VsrState,
+    state: Option<&VsrState>,
     namespace: IggyNamespace,
     created_revision: u64,
     self_replica_id: u8,
-    members: ReplicaSet,
-) -> Result<(), ServerError> {
-    state
-        .validate_group(namespace.inner(), created_revision)
-        .map_err(|source| ServerError::PartitionSuperblockUndecodable {
-            dir: PathBuf::from(partition_dir),
-            source,
-        })?;
-    RecordedConfiguration {
-        group: namespace.inner(),
-        partition_incarnation: created_revision,
-        configuration: GroupConfiguration::derived(members),
+    storage: Option<StorageIncarnation>,
+    placement: &GroupPlacement,
+) -> Result<ResolvedGroup, ServerError> {
+    if let Some(state) = state {
+        state
+            .validate_group(namespace.inner(), created_revision)
+            .map_err(|source| ServerError::PartitionSuperblockUndecodable {
+                dir: PathBuf::from(partition_dir),
+                source,
+            })?;
     }
-    .check_restored(self_replica_id, state.configuration.as_deref())
-    .map_err(|mismatch| {
-        let IdentityMismatch {
-            field,
-            expected,
-            found,
-        } = mismatch.into();
-        ServerError::PartitionSuperblockIdentityMismatch {
-            dir: PathBuf::from(partition_dir),
-            field,
-            expected,
-            found,
-        }
+    placement
+        .resolve(
+            namespace,
+            created_revision,
+            self_replica_id,
+            storage.unwrap_or_default(),
+            state.and_then(|state| state.configuration.as_deref()),
+        )
+        .map_err(|mismatch| {
+            let IdentityMismatch {
+                field,
+                expected,
+                found,
+            } = mismatch.into();
+            ServerError::PartitionSuperblockIdentityMismatch {
+                dir: PathBuf::from(partition_dir),
+                field,
+                expected,
+                found,
+            }
+        })
+}
+
+/// The consensus of a partition copy that runs `resolved`. A static voter
+/// keeps the epoch 0 constructor.
+fn partition_consensus(
+    cluster_id: u128,
+    self_replica_id: u8,
+    resolved: ResolvedGroup,
+    namespace: IggyNamespace,
+    bus: Rc<IggyMessageBus>,
+    pipeline: LocalPipeline,
+    restore: VsrRestore<'_>,
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
+    let configuration = resolved.configuration;
+    if let Some(learners) = resolved.learners {
+        return VsrConsensus::restored_learner(
+            cluster_id,
+            self_replica_id,
+            configuration,
+            learners,
+            namespace.inner(),
+            bus,
+            pipeline,
+            restore,
+        )
+        .map_err(|source| ServerError::PartitionConfiguration {
+            namespace_raw: namespace.inner(),
+            source,
+        });
+    }
+    if configuration.epoch() == ConfigurationEpoch::STATIC {
+        return Ok(VsrConsensus::restored(
+            cluster_id,
+            self_replica_id,
+            configuration.members(),
+            namespace.inner(),
+            bus,
+            pipeline,
+            restore,
+        ));
+    }
+    VsrConsensus::restored_voter(
+        cluster_id,
+        self_replica_id,
+        configuration,
+        LearnerSet::default(),
+        namespace.inner(),
+        bus,
+        pipeline,
+        restore,
+    )
+    .map_err(|source| ServerError::PartitionConfiguration {
+        namespace_raw: namespace.inner(),
+        source,
     })
 }
 
@@ -260,6 +489,9 @@ pub struct StorageDates {
     /// The first metadata op the disk proved.
     pub birth: Option<u64>,
     legacy_epoch_us: Option<u64>,
+    /// The disk this node runs on, which a configuration past epoch 0 binds
+    /// to its slot. `None` before the caller read the storage identity.
+    pub incarnation: Option<StorageIncarnation>,
 }
 
 impl StorageDates {
@@ -268,8 +500,10 @@ impl StorageDates {
     /// [`ServerError::PartitionStorageRevisionIo`] when the revision or birth record is.
     pub async fn read(system_path: &str) -> Result<Self, ServerError> {
         Ok(Self {
+            incarnation: None,
             legacy_epoch_us: partitions::read_revision_record(system_path, LEGACY_STORAGE_EPOCH)
                 .await
+                .map(|recorded| recorded.map(|recorded| recorded.revision))
                 .map_err(|source| ServerError::PartitionCreatedRevisionIo {
                     dir: PathBuf::from(system_path),
                     source,
@@ -313,6 +547,20 @@ impl StorageDates {
     }
 }
 
+/// The partition that a load recovers, and where: the config and storage dates
+/// of this node, the partition and its committed metadata, its stats and topic
+/// options, and the cluster and replica ids of this node.
+pub struct PartitionLoad<'a> {
+    pub config: &'a ServerConfig,
+    pub dates: StorageDates,
+    pub namespace: IggyNamespace,
+    pub partition_stats: Arc<PartitionStats>,
+    pub partition_metadata: &'a Partition,
+    pub topic_runtime: TopicRuntimeOptions,
+    pub cluster_id: u128,
+    pub self_replica_id: u8,
+}
+
 /// Recover an owned partition from its on-disk state.
 ///
 /// Shared by boot and the reconciler so a partition this replica committed
@@ -331,227 +579,73 @@ impl StorageDates {
 /// local log may have left the disk, unless `store_view` answers the request
 /// that error names. It then rebuilds the chain from the view, or refuses the
 /// partition when the view does not account for every offset below its log.
-#[allow(clippy::too_many_arguments)]
 pub async fn load_partition_or_fence(
-    config: &ServerConfig,
-    dates: StorageDates,
-    namespace: IggyNamespace,
-    partition_stats: Arc<PartitionStats>,
-    partition_metadata: &Partition,
-    topic_runtime: TopicRuntimeOptions,
-    cluster_id: u128,
-    self_replica_id: u8,
-    members: ReplicaSet,
+    load: PartitionLoad<'_>,
+    placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
     store_view: Option<&StoreView>,
 ) -> Result<LoadedPartition, ServerError> {
+    let placement: GroupPlacement = placement.into();
     let mut chain = ChainRecovery::Kept;
     let partition = Box::pin(load_or_fence(
-        config,
-        dates,
-        namespace,
-        partition_stats,
-        partition_metadata,
-        topic_runtime,
-        cluster_id,
-        self_replica_id,
-        members,
-        bus,
-        partitions,
-        store_view,
-        &mut chain,
+        load, placement, bus, partitions, store_view, &mut chain,
     ))
     .await?;
     Ok((partition, chain))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn load_or_fence(
-    config: &ServerConfig,
-    dates: StorageDates,
-    namespace: IggyNamespace,
-    partition_stats: Arc<PartitionStats>,
-    partition_metadata: &Partition,
-    topic_runtime: TopicRuntimeOptions,
-    cluster_id: u128,
-    self_replica_id: u8,
-    members: ReplicaSet,
+    load: PartitionLoad<'_>,
+    placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
     store_view: Option<&StoreView>,
     chain: &mut ChainRecovery,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
-    let replica_count = members.len();
+    let scope = LoadScope {
+        load,
+        placement: placement.into(),
+        partitions,
+    };
+    let PartitionLoad {
+        config,
+        dates,
+        namespace,
+        partition_metadata,
+        topic_runtime,
+        ..
+    } = scope.load;
+    let replica_count = scope.placement.replica_count();
     let created_revision = partition_metadata.created_revision;
-    let refusal_view = || {
-        refused_partition_view(
-            config,
-            namespace,
-            partition_metadata,
-            cluster_id,
-            self_replica_id,
-            members,
-        )
-    };
-    let refuse = async || -> Result<(), ServerError> {
-        let view = refusal_view().await?;
-        partitions.refuse(namespace, created_revision);
-        if let Some(view) = view {
-            partitions.set_refused_view(namespace, created_revision, view);
-        }
-        Ok(())
-    };
-    match partition_retirement_fence(&config.get_system_path(), namespace).await {
-        Ok(Some(recorded)) if recorded > created_revision => return Ok(None),
-        Ok(Some(recorded)) if recorded == created_revision => {
-            warn!(
-                namespace_raw = namespace.inner(),
-                created_revision, "partition remains offline under its durable retirement fence"
-            );
-            let view = refusal_view().await?;
-            partitions.fence(namespace, created_revision);
-            if let Some(view) = view {
-                partitions.set_refused_view(namespace, created_revision, view);
-            }
-            return Ok(None);
-        }
-        Err(ref error @ ServerError::PartitionRetirementFenceIo { ref source, .. })
-            if source.kind() == std::io::ErrorKind::InvalidData =>
-        {
-            error!(%error, namespace_raw = namespace.inner(), "unreadable retirement fence; refusing partition");
-            refuse().await?;
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-        Ok(_) => {}
+    if scope.check_retirement_fence().await?.is_break() {
+        return Ok(None);
     }
     if dates.revision == Some(STORAGE_REVISION_PENDING) {
         return Ok(None);
     }
     let initialization_dir = partition_initialization_path(&config.get_system_path(), namespace);
-    let initialization = partitions::read_created_revision(&initialization_dir).await;
+    let ControlFlow::Continue(initialization) =
+        scope.read_initialization(&initialization_dir).await?
+    else {
+        return Ok(None);
+    };
     let prepares_dir = Path::new(&config.get_partition_path(
         namespace.stream_id(),
         namespace.topic_id(),
         namespace.partition_id(),
     ))
     .join(format!("prepares-{created_revision}"));
-    let missing_record = matches!(initialization, Ok(None))
-        || matches!(initialization, Ok(Some(revision)) if revision < created_revision);
-    match initialization {
-        Ok(Some(recorded)) if recorded > created_revision => return Ok(None),
-        Err(source) if source.kind() == std::io::ErrorKind::InvalidData => {
-            error!(%source, namespace_raw = namespace.inner(), "unreadable initialization record; refusing partition");
-            refuse().await?;
-            return Ok(None);
-        }
-        Err(source) => {
-            return Err(ServerError::PartitionCreatedRevisionIo {
-                dir: PathBuf::from(initialization_dir),
-                source,
-            });
-        }
-        Ok(_) => {}
-    }
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
-    let directory = config.get_partition_path(stream_id, topic_id, namespace.partition_id());
-    partitions::install_backup::recover(Path::new(&directory))
-        .await
-        .map_err(|source| ServerError::PartitionSuperblockIo {
-            dir: PathBuf::from(&directory),
-            source,
-        })?;
-    let revision_io = |source| ServerError::PartitionCreatedRevisionIo {
-        dir: PathBuf::from(&directory),
-        source,
+    let partition_path = config.get_partition_path(stream_id, topic_id, namespace.partition_id());
+    let ControlFlow::Continue(marker) = scope
+        .read_marker(&partition_path, initialization.is_some())
+        .await?
+    else {
+        return Ok(None);
     };
-    let unmarked = match partitions::read_created_revision(&directory).await {
-        // A delete that did not finish before a restart left this directory,
-        // and a later create reused its ids. Nothing in it belongs to the
-        // committed partition, so it goes, marker last. The load below then
-        // joins as a probing backup like any other load, not as the `Init`
-        // member of a fresh build, which counts toward quorums at once and is
-        // safe only if this replica never served the group.
-        Ok(Some(recorded)) if recorded < created_revision => {
-            warn!(
-                stream_id,
-                topic_id,
-                partition_id = partition_metadata.id,
-                partition_dir = directory,
-                recorded_revision = recorded,
-                created_revision,
-                "deleting a partition directory left behind by a deleted incarnation"
-            );
-            partitions::delete_partitions_from_disk(
-                stream_id,
-                topic_id,
-                namespace.partition_id(),
-                partitions.config(),
-            )
-            .await?;
-            true
-        }
-        // Local metadata trails the create that made this directory. Not a
-        // tombstone: the reconciler retries once a commit moves metadata on.
-        Ok(Some(recorded)) if recorded > created_revision => {
-            warn!(
-                stream_id,
-                topic_id,
-                partition_id = partition_metadata.id,
-                partition_dir = directory,
-                recorded_revision = recorded,
-                created_revision,
-                "partition directory belongs to a newer incarnation than local metadata; \
-                 deferring its load"
-            );
-            return Ok(None);
-        }
-        Ok(Some(_)) => false,
-        Ok(None) => {
-            let path = directory.clone();
-            let nonempty = run_blocking("iggy-partition-scan", move || {
-                std::fs::read_dir(path)
-                    .and_then(|mut entries| entries.next().transpose())
-                    .map(|entry| entry.is_some())
-            })
-            .await;
-            match nonempty {
-                Ok(true) => warn!(
-                    stream_id,
-                    topic_id,
-                    partition_id = partition_metadata.id,
-                    partition_dir = directory,
-                    created_revision,
-                    "adopting a nonempty partition directory without created.revision; \
-                     if this namespace was deleted and recreated, delete and recreate it again \
-                     only if its messages can be discarded; see core/server/README.md"
-                ),
-                Ok(false) => {}
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => return Err(revision_io(source)),
-            }
-            true
-        }
-        // Same policy as an undecodable superblock: one group goes dark, the
-        // node stays up, and every byte stays where it is.
-        Err(source) if source.kind() == std::io::ErrorKind::InvalidData => {
-            error!(
-                stream_id,
-                topic_id,
-                partition_id = partition_metadata.id,
-                partition_dir = directory,
-                %source,
-                "cannot tell which incarnation this partition directory belongs to; \
-                 tombstoning the partition instead of serving it"
-            );
-            refuse().await?;
-            return Ok(None);
-        }
-        Err(source) => return Err(revision_io(source)),
-    };
-    if missing_record
+    if initialization.is_none()
         && dates.missing_copy_needs_recovery(
             partition_metadata.created_op,
             partition_metadata.created_at.as_micros(),
@@ -567,39 +661,11 @@ async fn load_or_fence(
         // The reconciler reaches here for a copy of a wider group, and boot only
         // on a single-node server. A load would take the empty log for a new
         // member's and let it elect, so a wider group rebuilds instead.
-        if replica_count > 1 {
-            return Box::pin(build_partition_fresh(
-                config,
-                dates,
-                partitions.config(),
-                namespace,
-                partition_stats,
-                created_revision,
-                partition_metadata.created_op,
-                partition_metadata.created_at.as_micros(),
-                topic_runtime,
-                cluster_id,
-                self_replica_id,
-                members,
-                partition_metadata.created_view,
-                bus,
-            ))
-            .await
-            .map(Some);
-        }
-        error!(
-            namespace_raw = namespace.inner(),
-            created_revision,
-            "this node alone stores the partition, and its storage began after the \
-             partition was created without any record of it: refusing to serve it from \
-             offset 0; delete and recreate the topic to accept the loss"
-        );
-        refuse().await?;
-        return Ok(None);
+        return scope.rebuild_or_refuse_lost_copy(bus).await;
     }
     // Both durability policies persist consensus files. Fence the incarnation
     // before loading; only Persisted requires the hierarchy barrier below.
-    if unmarked {
+    if marker.is_none() {
         create_partition_file_hierarchy(
             stream_id,
             topic_id,
@@ -610,249 +676,663 @@ async fn load_or_fence(
         if topic_runtime.durability.is_persisted()
             || topic_runtime.consumer_offset_durability.is_persisted()
         {
-            persist_partition_hierarchy(&directory, &config.get_system_path()).await?;
+            persist_partition_hierarchy(&partition_path, &config.get_system_path()).await?;
         }
-        record_created_revision(&directory, created_revision).await?;
+        record_created_revision(&partition_path, created_revision).await?;
     }
-    // Heap-pinned: the loader's and the rebuilder's futures side by side
-    // outgrow clippy's `large_futures` cap, and this runs once per partition.
-    let loaded = match Box::pin(load_partition(
-        config,
-        dates,
-        partitions.config(),
-        namespace,
-        Arc::clone(&partition_stats),
-        partition_metadata,
-        topic_runtime,
-        cluster_id,
-        self_replica_id,
-        members,
-        Rc::clone(&bus),
-        store_view,
+    let loaded = scope.load_rebuilding_chain(&bus, store_view, chain).await;
+    // Heap-pinned: it holds the loaded partition across the awaits of a
+    // refusal, which outgrows clippy's `large_futures` cap.
+    Box::pin(scope.settle_load(
+        loaded,
+        [
+            (&partition_path, marker),
+            (&initialization_dir, initialization),
+        ],
+        &bus,
+        chain,
     ))
     .await
-    {
-        // Once, and without the view: the chain is on disk now, and recovery
-        // checks it by the rules of any other chain.
-        Err(ServerError::PartitionChainRebuilt { .. }) => {
-            *chain = ChainRecovery::Rebuilt;
-            Box::pin(load_partition(
+}
+
+/// One load of [`load_or_fence`]: the copy, its placement, and the registry
+/// that tombstones or fences the copy.
+struct LoadScope<'a> {
+    load: PartitionLoad<'a>,
+    placement: GroupPlacement,
+    partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
+}
+
+impl LoadScope<'_> {
+    /// The view to record for a tombstoned or fenced copy, see
+    /// [`refused_partition_view`].
+    async fn refusal_view(&self) -> Result<Option<u32>, ServerError> {
+        let PartitionLoad {
+            config,
+            dates,
+            namespace,
+            partition_metadata,
+            cluster_id,
+            self_replica_id,
+            ..
+        } = self.load;
+        refused_partition_view(
+            config,
+            namespace,
+            partition_metadata,
+            cluster_id,
+            self_replica_id,
+            dates.incarnation,
+            self.placement,
+        )
+        .await
+    }
+
+    /// Tombstone the copy, and record the view to answer it at.
+    async fn refuse(&self) -> Result<(), ServerError> {
+        let namespace = self.load.namespace;
+        let created_revision = self.load.partition_metadata.created_revision;
+        let view = self.refusal_view().await?;
+        self.partitions.refuse(namespace, created_revision);
+        if let Some(view) = view {
+            self.partitions
+                .set_refused_view(namespace, created_revision, view);
+        }
+        Ok(())
+    }
+
+    /// Keep the copy offline under its durable retirement fence. A fence of
+    /// a newer incarnation leaves the copy alone, a fence of this one fences
+    /// it, and an unreadable fence tombstones it. `Break` when the copy does
+    /// not load.
+    async fn check_retirement_fence(&self) -> Result<ControlFlow<()>, ServerError> {
+        let PartitionLoad {
+            config,
+            namespace,
+            partition_metadata,
+            ..
+        } = self.load;
+        let created_revision = partition_metadata.created_revision;
+        match partition_retirement_fence(&config.get_system_path(), namespace).await {
+            Ok(Some(recorded)) if recorded > created_revision => Ok(ControlFlow::Break(())),
+            Ok(Some(recorded)) if recorded == created_revision => {
+                warn!(
+                    namespace_raw = namespace.inner(),
+                    created_revision,
+                    "partition remains offline under its durable retirement fence"
+                );
+                let view = self.refusal_view().await?;
+                self.partitions.fence(namespace, created_revision);
+                if let Some(view) = view {
+                    self.partitions
+                        .set_refused_view(namespace, created_revision, view);
+                }
+                Ok(ControlFlow::Break(()))
+            }
+            Err(ref error @ ServerError::PartitionRetirementFenceIo { ref source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                error!(%error, namespace_raw = namespace.inner(), "unreadable retirement fence; refusing partition");
+                self.refuse().await?;
+                Ok(ControlFlow::Break(()))
+            }
+            Err(error) => Err(error),
+            Ok(_) => Ok(ControlFlow::Continue(())),
+        }
+    }
+
+    /// The initialization record of this incarnation in `initialization_dir`.
+    /// `Break` when the copy does not load: the record names a newer
+    /// incarnation, or it is unreadable and the copy is tombstoned.
+    async fn read_initialization(
+        &self,
+        initialization_dir: &str,
+    ) -> Result<ControlFlow<(), Option<RevisionRecord>>, ServerError> {
+        let PartitionLoad {
+            namespace,
+            partition_metadata,
+            ..
+        } = self.load;
+        let created_revision = partition_metadata.created_revision;
+        let initialization =
+            partitions::read_revision_record(initialization_dir, partitions::CREATED_REVISION_FILE)
+                .await;
+        match initialization {
+            Ok(Some(recorded)) if recorded.revision > created_revision => {
+                Ok(ControlFlow::Break(()))
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::InvalidData => {
+                error!(%source, namespace_raw = namespace.inner(), "unreadable initialization record; refusing partition");
+                self.refuse().await?;
+                Ok(ControlFlow::Break(()))
+            }
+            Err(source) => Err(ServerError::PartitionCreatedRevisionIo {
+                dir: PathBuf::from(initialization_dir),
+                source,
+            }),
+            // Past here, only a record that this incarnation initialized here.
+            Ok(recorded) => Ok(ControlFlow::Continue(
+                recorded.filter(|recorded| recorded.revision == created_revision),
+            )),
+        }
+    }
+
+    /// The `created.revision` record in the directory of the copy at
+    /// `partition_path`, read after an interrupted install backup is
+    /// recovered. A record of an older incarnation deletes the directory and
+    /// reads as none. `Break` when the copy does not load now: the directory
+    /// belongs to a newer incarnation, or its record is unreadable and the
+    /// copy is tombstoned.
+    async fn read_marker(
+        &self,
+        partition_path: &str,
+        initialized: bool,
+    ) -> Result<ControlFlow<(), Option<RevisionRecord>>, ServerError> {
+        let PartitionLoad {
+            namespace,
+            partition_metadata,
+            ..
+        } = self.load;
+        let created_revision = partition_metadata.created_revision;
+        let stream_id = namespace.stream_id();
+        let topic_id = namespace.topic_id();
+        partitions::install_backup::recover(Path::new(partition_path))
+            .await
+            .map_err(|source| ServerError::PartitionSuperblockIo {
+                dir: PathBuf::from(partition_path),
+                source,
+            })?;
+        let revision_io = |source| ServerError::PartitionCreatedRevisionIo {
+            dir: PathBuf::from(partition_path),
+            source,
+        };
+        let marker = partitions::read_revision_record(
+            partition_path,
+            partitions::CREATED_REVISION_FILE,
+        )
+        .await
+        .and_then(|marker| {
+            // Initialization is recorded only after the directory names the
+            // same revision, so an older one here now is damage, and not the
+            // leftover that the delete below is for.
+            if initialized && marker.is_some_and(|marker| marker.revision < created_revision) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "created.revision names an older incarnation than the initialization record",
+                ));
+            }
+            Ok(marker)
+        });
+        match marker {
+            // A delete that did not finish before a restart left this directory,
+            // and a later create reused its ids. Nothing in it belongs to the
+            // committed partition, so it goes, marker last. The load below then
+            // joins as a probing backup like any other load, not as the `Init`
+            // member of a fresh build, which counts toward quorums at once and is
+            // safe only if this replica never served the group.
+            Ok(Some(recorded)) if recorded.revision < created_revision => {
+                warn!(
+                    stream_id,
+                    topic_id,
+                    partition_id = partition_metadata.id,
+                    partition_dir = partition_path,
+                    recorded_revision = recorded.revision,
+                    created_revision,
+                    "deleting a partition directory left behind by a deleted incarnation"
+                );
+                partitions::delete_partitions_from_disk(
+                    stream_id,
+                    topic_id,
+                    namespace.partition_id(),
+                    self.partitions.config(),
+                )
+                .await?;
+                Ok(ControlFlow::Continue(None))
+            }
+            // Local metadata trails the create that made this directory. Not a
+            // tombstone: the reconciler retries once a commit moves metadata on.
+            Ok(Some(recorded)) if recorded.revision > created_revision => {
+                warn!(
+                    stream_id,
+                    topic_id,
+                    partition_id = partition_metadata.id,
+                    partition_dir = partition_path,
+                    recorded_revision = recorded.revision,
+                    created_revision,
+                    "partition directory belongs to a newer incarnation than local metadata; \
+                     deferring its load"
+                );
+                Ok(ControlFlow::Break(()))
+            }
+            Ok(Some(recorded)) => Ok(ControlFlow::Continue(Some(recorded))),
+            Ok(None) => {
+                self.warn_unmarked_directory(partition_path)
+                    .await
+                    .map_err(revision_io)?;
+                Ok(ControlFlow::Continue(None))
+            }
+            // Same policy as an undecodable superblock: one group goes dark, the
+            // node stays up, and every byte stays where it is.
+            Err(source) if source.kind() == std::io::ErrorKind::InvalidData => {
+                error!(
+                    stream_id,
+                    topic_id,
+                    partition_id = partition_metadata.id,
+                    partition_dir = partition_path,
+                    %source,
+                    "cannot tell which incarnation this partition directory belongs to; \
+                     tombstoning the partition instead of serving it"
+                );
+                self.refuse().await?;
+                Ok(ControlFlow::Break(()))
+            }
+            Err(source) => Err(revision_io(source)),
+        }
+    }
+
+    /// Warn that the load adopts the files in the directory at
+    /// `partition_path`, which holds no `created.revision`.
+    async fn warn_unmarked_directory(&self, partition_path: &str) -> std::io::Result<()> {
+        let PartitionLoad {
+            namespace,
+            partition_metadata,
+            ..
+        } = self.load;
+        let created_revision = partition_metadata.created_revision;
+        let stream_id = namespace.stream_id();
+        let topic_id = namespace.topic_id();
+        let path = partition_path.to_owned();
+        let nonempty = run_blocking("iggy-partition-scan", move || {
+            std::fs::read_dir(path)
+                .and_then(|mut entries| entries.next().transpose())
+                .map(|entry| entry.is_some())
+        })
+        .await;
+        match nonempty {
+            Ok(true) => warn!(
+                stream_id,
+                topic_id,
+                partition_id = partition_metadata.id,
+                partition_dir = partition_path,
+                created_revision,
+                "adopting a nonempty partition directory without created.revision; \
+                 if this namespace was deleted and recreated, delete and recreate it again \
+                 only if its messages can be discarded; see core/server/README.md"
+            ),
+            Ok(false) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(source),
+        }
+        Ok(())
+    }
+
+    /// Build the copy fresh, see [`build_partition_fresh`].
+    async fn build_fresh(
+        &self,
+        bus: Rc<IggyMessageBus>,
+    ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+        let PartitionLoad {
+            config,
+            dates,
+            namespace,
+            partition_metadata,
+            topic_runtime,
+            cluster_id,
+            self_replica_id,
+            ..
+        } = self.load;
+        Box::pin(build_partition_fresh(
+            config,
+            dates,
+            self.partitions.config(),
+            FreshPartition {
+                namespace,
+                stats: Arc::clone(&self.load.partition_stats),
+                created_revision: partition_metadata.created_revision,
+                created_op: partition_metadata.created_op,
+                created_at_us: partition_metadata.created_at.as_micros(),
+                runtime_options: topic_runtime,
+                cluster_id,
+                self_replica_id,
+            },
+            self.placement,
+            partition_metadata.created_view,
+            bus,
+        ))
+        .await
+        .map(Some)
+    }
+
+    /// Rebuild fresh the copy of a wider group that lost its history with
+    /// its storage. A sole copy has no member to restore it from, so it is
+    /// tombstoned.
+    async fn rebuild_or_refuse_lost_copy(
+        &self,
+        bus: Rc<IggyMessageBus>,
+    ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+        let namespace = self.load.namespace;
+        let created_revision = self.load.partition_metadata.created_revision;
+        if self.placement.replica_count() > 1 {
+            return self.build_fresh(bus).await;
+        }
+        error!(
+            namespace_raw = namespace.inner(),
+            created_revision,
+            "this node alone stores the partition, and its storage began after the \
+             partition was created without any record of it: refusing to serve it from \
+             offset 0; delete and recreate the topic to accept the loss"
+        );
+        self.refuse().await?;
+        Ok(None)
+    }
+
+    /// Load the copy, and once more without `store_view` after the load
+    /// rebuilt its lost chain from the store.
+    async fn load_rebuilding_chain(
+        &self,
+        bus: &Rc<IggyMessageBus>,
+        store_view: Option<&StoreView>,
+        chain: &mut ChainRecovery,
+    ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
+        let PartitionLoad {
+            config,
+            dates,
+            namespace,
+            partition_metadata,
+            topic_runtime,
+            cluster_id,
+            self_replica_id,
+            ..
+        } = self.load;
+        // Heap-pinned: the loader's and the rebuilder's futures side by side
+        // outgrow clippy's `large_futures` cap, and this runs once per partition.
+        match Box::pin(load_partition(
+            PartitionLoad {
                 config,
                 dates,
-                partitions.config(),
                 namespace,
-                Arc::clone(&partition_stats),
+                partition_stats: Arc::clone(&self.load.partition_stats),
                 partition_metadata,
                 topic_runtime,
                 cluster_id,
                 self_replica_id,
-                members,
-                Rc::clone(&bus),
-                None,
-            ))
-            .await
-        }
-        loaded => loaded,
-    };
-    match loaded {
-        Ok(partition) => Ok(Some(partition)),
-        // ONE damaged local chain must not take the node down. The shapes
-        // this refuses are structural -- what a failed state-transfer
-        // quarantine leaves behind, or damage the recovery walk proved
-        // inside a segment. What follows depends on whether a peer can
-        // restore the data. With peers, the segment files are fenced
-        // aside (keeping the superblock so the group cannot re-enter
-        // view 0), the group is materialised fresh, and the ordinary
-        // rejoin path (repair, then state transfer on a refused floor)
-        // refills it. Single-replica, only a chain-shape refusal whose
-        // planned chain provably holds ZERO recoverable bytes still
-        // fences and rebuilds: nothing servable is at stake, so an empty
-        // rebuild hides no loss. The verdict variant alone is not that
-        // evidence -- a hole and an orphan empty segment both fire over
-        // fully populated chains -- which is why the gate reads the byte
-        // total the refusal carries. Every other refusal tombstones,
-        // leaving its files exactly where they are: a rebuilt empty
-        // partition answers polls exactly like a healthy empty one and
-        // hides the loss, while an unrouted namespace is a failure an
-        // operator can see.
-        Err(ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
-            dir,
-            reason,
-            ..
-        })) => {
-            // A rebuilt chain that recovery refuses counts as a refusal too.
-            if *chain == ChainRecovery::Rebuilt
-                || matches!(reason, PartitionRecoveryRefusal::ChainLost { .. })
-            {
-                *chain = ChainRecovery::Refused;
+            },
+            self.partitions.config(),
+            self.placement,
+            Rc::clone(bus),
+            store_view,
+        ))
+        .await
+        {
+            // Once, and without the view: the chain is on disk now, and recovery
+            // checks it by the rules of any other chain.
+            Err(ServerError::PartitionChainRebuilt { .. }) => {
+                *chain = ChainRecovery::Rebuilt;
+                Box::pin(load_partition(
+                    PartitionLoad {
+                        config,
+                        dates,
+                        namespace,
+                        partition_stats: Arc::clone(&self.load.partition_stats),
+                        partition_metadata,
+                        topic_runtime,
+                        cluster_id,
+                        self_replica_id,
+                    },
+                    self.partitions.config(),
+                    self.placement,
+                    Rc::clone(bus),
+                    None,
+                ))
+                .await
             }
-            let partition_dir = dir.to_string_lossy().into_owned();
-            let rebuild_for_rejoin = replica_count > 1
-                || matches!(
-                    reason,
-                    PartitionRecoveryRefusal::Hole {
-                        recoverable_bytes: 0,
-                        ..
-                    } | PartitionRecoveryRefusal::EmptyNonTailSegment {
-                        recoverable_bytes: 0,
-                        ..
+            loaded => loaded,
+        }
+    }
+
+    /// The copy after its load: the loaded partition, with a checksum put on
+    /// each record of `records` that has none, or what a failed load leaves
+    /// of the copy. A refused chain fences and rebuilds or tombstones it, see
+    /// [`Self::rebuild_refused_chain`], and an untrustworthy history mark or
+    /// consensus state tombstones it.
+    async fn settle_load(
+        &self,
+        loaded: Result<IggyPartition<Rc<IggyMessageBus>>, ServerError>,
+        records: [(&str, Option<RevisionRecord>); 2],
+        bus: &Rc<IggyMessageBus>,
+        chain: &mut ChainRecovery,
+    ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+        let PartitionLoad {
+            namespace,
+            partition_metadata,
+            ..
+        } = self.load;
+        let created_revision = partition_metadata.created_revision;
+        let stream_id = namespace.stream_id();
+        let topic_id = namespace.topic_id();
+        let replica_count = self.placement.replica_count();
+        match loaded {
+            Ok(partition) => {
+                // Its files loaded as the committed incarnation, so the records that
+                // name it hold the right revision to put a checksum on.
+                for (directory, record) in records {
+                    if record.is_some_and(|record| !record.checked) {
+                        add_revision_checksum(directory, created_revision).await;
                     }
+                }
+                Ok(Some(partition))
+            }
+            // ONE damaged local chain must not take the node down. The shapes
+            // this refuses are structural -- what a failed state-transfer
+            // quarantine leaves behind, or damage the recovery walk proved
+            // inside a segment. What follows depends on whether a peer can
+            // restore the data. With peers, the segment files are fenced
+            // aside (keeping the superblock so the group cannot re-enter
+            // view 0), the group is materialised fresh, and the ordinary
+            // rejoin path (repair, then state transfer on a refused floor)
+            // refills it. Single-replica, only a chain-shape refusal whose
+            // planned chain provably holds ZERO recoverable bytes still
+            // fences and rebuilds: nothing servable is at stake, so an empty
+            // rebuild hides no loss. The verdict variant alone is not that
+            // evidence -- a hole and an orphan empty segment both fire over
+            // fully populated chains -- which is why the gate reads the byte
+            // total the refusal carries. Every other refusal tombstones,
+            // leaving its files exactly where they are: a rebuilt empty
+            // partition answers polls exactly like a healthy empty one and
+            // hides the loss, while an unrouted namespace is a failure an
+            // operator can see.
+            Err(ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
+                dir,
+                reason,
+                ..
+            })) => self.rebuild_refused_chain(dir, reason, bus, chain).await,
+            // No guess about a damaged history mark is safe. One lets a copy that
+            // lost its history acknowledge, the other lets its group start empty.
+            Err(ref error @ ServerError::PartitionCreatedRevisionIo { ref source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                error!(%error, namespace_raw = namespace.inner(), "unreadable history mark; refusing partition");
+                self.load.partition_stats.zero_out_all();
+                self.refuse().await?;
+                Ok(None)
+            }
+            // An untrustworthy superblock fences ONE group, not the node. The
+            // segment files stay exactly where they are -- unlike a refused
+            // chain, the data on disk is not the thing in doubt -- so there is
+            // nothing to quarantine and nothing to rebuild: rebuilding fresh
+            // would hand this replica a view-0 identity while a record it
+            // cannot read says otherwise. Tombstoned, the namespace stays
+            // unmaterialised and unrouted, the reconciler backs off, and an
+            // operator has every byte plus a message naming the directory.
+            Err(
+                error @ (ServerError::PartitionSuperblockVersionUnknown { .. }
+                | ServerError::PartitionSuperblockUnverifiable { .. }
+                | ServerError::PartitionSuperblockUndecodable { .. }
+                | ServerError::PartitionSuperblockIdentityMismatch { .. }
+                | ServerError::PartitionViewBelowCreation { .. }
+                | ServerError::PartitionWalViewBelowCreation { .. }),
+            ) => {
+                error!(
+                    stream_id,
+                    topic_id,
+                    partition_id = partition_metadata.id,
+                    %error,
+                    "cannot trust this partition's durable consensus state; tombstoning the \
+                     partition instead of serving it"
                 );
+                self.load.partition_stats.zero_out_all();
+                self.refuse().await?;
+                Ok(None)
+            }
+            Err(ServerError::PartitionSuperblockIo { dir, source })
+                if is_descriptor_exhaustion(&source) =>
+            {
+                Err(ServerError::PartitionSuperblockIo { dir, source })
+            }
+            Err(error @ ServerError::PartitionSuperblockIo { .. }) if replica_count == 1 => {
+                error!(%error, stream_id, topic_id, partition_id = partition_metadata.id, "Cannot read singleton partition superblock, tombstoning partition");
+                self.load.partition_stats.zero_out_all();
+                self.refuse().await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fence the refused segment chain in `dir` aside and rebuild the copy
+    /// fresh, when a peer can restore its data or the chain holds no
+    /// recoverable byte. Otherwise, or when the fence fails, tombstone the
+    /// copy and leave its files in place.
+    async fn rebuild_refused_chain(
+        &self,
+        dir: PathBuf,
+        reason: PartitionRecoveryRefusal,
+        bus: &Rc<IggyMessageBus>,
+        chain: &mut ChainRecovery,
+    ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+        let PartitionLoad {
+            namespace,
+            partition_metadata,
+            ..
+        } = self.load;
+        let stream_id = namespace.stream_id();
+        let topic_id = namespace.topic_id();
+        let replica_count = self.placement.replica_count();
+        // A rebuilt chain that recovery refuses counts as a refusal too.
+        if *chain == ChainRecovery::Rebuilt
+            || matches!(reason, PartitionRecoveryRefusal::ChainLost { .. })
+        {
+            *chain = ChainRecovery::Refused;
+        }
+        let partition_dir = dir.to_string_lossy().into_owned();
+        let rebuild_for_rejoin = replica_count > 1
+            || matches!(
+                reason,
+                PartitionRecoveryRefusal::Hole {
+                    recoverable_bytes: 0,
+                    ..
+                } | PartitionRecoveryRefusal::EmptyNonTailSegment {
+                    recoverable_bytes: 0,
+                    ..
+                }
+            );
+        error!(
+            stream_id,
+            topic_id,
+            partition_id = partition_metadata.id,
+            partition_dir,
+            %reason,
+            "refusing the recovered segment chain"
+        );
+        // A pass-A refusal folded nothing into the stats (recovery
+        // counts only accepted chains), but the hydrate-reopen refusal
+        // arrives after a fully counted load, so clear them either way.
+        self.load.partition_stats.zero_out_all();
+        if !rebuild_for_rejoin {
+            // No quarantine here, mirroring the superblock arm below:
+            // a tombstone is only durable if its cause is. Fencing the
+            // chain aside would leave the next boot zero segments to
+            // walk, so it would re-seed from the surviving superblock,
+            // plant a fresh segment, and serve the partition empty
+            // with no refusal logged. Left at their real paths, the
+            // same files re-derive this verdict (and this log line)
+            // every boot, and the reconciler's tombstone gate keeps
+            // the namespace away from a fresh build, whose
+            // initial-segment open would truncate the oldest refused
+            // segment in place. The one refusal whose cause is NOT
+            // durable is `StorageSizeMismatch`: it fires from the
+            // reopen right after recovery truncated the same file, so
+            // the next boot re-walks the already-truncated bytes and,
+            // unless the length diverges again, accepts the chain
+            // instead of re-tombstoning -- acceptable for an
+            // assertion that the filesystem lied about a length.
+            // `%reason` repeated on purpose: this is the line an
+            // operator greps to enumerate dark partitions, so it has
+            // to carry the verdict on its own.
             error!(
                 stream_id,
                 topic_id,
                 partition_id = partition_metadata.id,
                 partition_dir,
                 %reason,
-                "refusing the recovered segment chain"
+                "no peer replica holds this partition's data; leaving the refused \
+                 segment files in place and tombstoning it instead of serving it \
+                 empty"
             );
-            // A pass-A refusal folded nothing into the stats (recovery
-            // counts only accepted chains), but the hydrate-reopen refusal
-            // arrives after a fully counted load, so clear them either way.
-            partition_stats.zero_out_all();
-            if !rebuild_for_rejoin {
-                // No quarantine here, mirroring the superblock arm below:
-                // a tombstone is only durable if its cause is. Fencing the
-                // chain aside would leave the next boot zero segments to
-                // walk, so it would re-seed from the surviving superblock,
-                // plant a fresh segment, and serve the partition empty
-                // with no refusal logged. Left at their real paths, the
-                // same files re-derive this verdict (and this log line)
-                // every boot, and the reconciler's tombstone gate keeps
-                // the namespace away from a fresh build, whose
-                // initial-segment open would truncate the oldest refused
-                // segment in place. The one refusal whose cause is NOT
-                // durable is `StorageSizeMismatch`: it fires from the
-                // reopen right after recovery truncated the same file, so
-                // the next boot re-walks the already-truncated bytes and,
-                // unless the length diverges again, accepts the chain
-                // instead of re-tombstoning -- acceptable for an
-                // assertion that the filesystem lied about a length.
-                // `%reason` repeated on purpose: this is the line an
-                // operator greps to enumerate dark partitions, so it has
-                // to carry the verdict on its own.
+            self.refuse().await?;
+            return Ok(None);
+        }
+        if replica_count > 1 {
+            partitions::state_transfer::mark_materialization_missing(
+                &partition_dir,
+                partition_metadata.created_revision,
+            )
+            .await
+            .map_err(|error| {
+                error!(%error, "cannot persist missing-materialization fence");
+                ServerError::Iggy(Box::new(IggyError::CannotSyncFile))
+            })?;
+        }
+        match partitions::state_transfer::quarantine_partition_files(
+            &partition_dir,
+            (replica_count > 1).then_some(partition_metadata.created_revision),
+        )
+        .await
+        {
+            Ok(fenced_dir) => error!(
+                stream_id,
+                topic_id,
+                partition_id = partition_metadata.id,
+                fenced_dir,
+                "quarantined the refused segment files; they are kept for inspection"
+            ),
+            Err(error) => {
+                // NOT rebuilt: `build_partition_fresh` reaches
+                // `ensure_initial_segment`, which opens segment 0 with
+                // `file_exists = false` and TRUNCATES whatever the
+                // failed quarantine left behind. The likeliest failures
+                // (suffix cap exhausted, `create_dir_all`) move zero
+                // files, so rebuilding would destroy the oldest segment
+                // on the first attempt while the higher-offset survivors
+                // keep refusing every boot -- a loop that never
+                // terminates and eats the chain one segment at a time.
+                // Tombstone instead: the namespace stays unmaterialised
+                // and unrouted, the reconciler backs off, and an
+                // operator still has every byte.
                 error!(
                     stream_id,
                     topic_id,
                     partition_id = partition_metadata.id,
                     partition_dir,
-                    %reason,
-                    "no peer replica holds this partition's data; leaving the refused \
-                     segment files in place and tombstoning it instead of serving it \
-                     empty"
+                    %error,
+                    "failed to quarantine the refused segment files; leaving this \
+                     partition tombstoned rather than rebuilding over them"
                 );
-                refuse().await?;
+                self.refuse().await?;
                 return Ok(None);
             }
-            if replica_count > 1 {
-                partitions::state_transfer::mark_materialization_missing(
-                    &partition_dir,
-                    partition_metadata.created_revision,
-                )
-                .await
-                .map_err(|error| {
-                    error!(%error, "cannot persist missing-materialization fence");
-                    ServerError::Iggy(Box::new(IggyError::CannotSyncFile))
-                })?;
-            }
-            match partitions::state_transfer::quarantine_partition_files(
-                &partition_dir,
-                (replica_count > 1).then_some(partition_metadata.created_revision),
-            )
-            .await
-            {
-                Ok(fenced_dir) => error!(
-                    stream_id,
-                    topic_id,
-                    partition_id = partition_metadata.id,
-                    fenced_dir,
-                    "quarantined the refused segment files; they are kept for inspection"
-                ),
-                Err(error) => {
-                    // NOT rebuilt: `build_partition_fresh` reaches
-                    // `ensure_initial_segment`, which opens segment 0 with
-                    // `file_exists = false` and TRUNCATES whatever the
-                    // failed quarantine left behind. The likeliest failures
-                    // (suffix cap exhausted, `create_dir_all`) move zero
-                    // files, so rebuilding would destroy the oldest segment
-                    // on the first attempt while the higher-offset survivors
-                    // keep refusing every boot -- a loop that never
-                    // terminates and eats the chain one segment at a time.
-                    // Tombstone instead: the namespace stays unmaterialised
-                    // and unrouted, the reconciler backs off, and an
-                    // operator still has every byte.
-                    error!(
-                        stream_id,
-                        topic_id,
-                        partition_id = partition_metadata.id,
-                        partition_dir,
-                        %error,
-                        "failed to quarantine the refused segment files; leaving this \
-                         partition tombstoned rather than rebuilding over them"
-                    );
-                    refuse().await?;
-                    return Ok(None);
-                }
-            }
-            Box::pin(build_partition_fresh(
-                config,
-                dates,
-                partitions.config(),
-                namespace,
-                Arc::clone(&partition_stats),
-                partition_metadata.created_revision,
-                partition_metadata.created_op,
-                partition_metadata.created_at.as_micros(),
-                topic_runtime,
-                cluster_id,
-                self_replica_id,
-                members,
-                partition_metadata.created_view,
-                Rc::clone(&bus),
-            ))
-            .await
-            .map(Some)
         }
-        // An untrustworthy superblock fences ONE group, not the node. The
-        // segment files stay exactly where they are -- unlike a refused
-        // chain, the data on disk is not the thing in doubt -- so there is
-        // nothing to quarantine and nothing to rebuild: rebuilding fresh
-        // would hand this replica a view-0 identity while a record it
-        // cannot read says otherwise. Tombstoned, the namespace stays
-        // unmaterialised and unrouted, the reconciler backs off, and an
-        // operator has every byte plus a message naming the directory.
-        Err(
-            error @ (ServerError::PartitionSuperblockVersionUnknown { .. }
-            | ServerError::PartitionSuperblockUnverifiable { .. }
-            | ServerError::PartitionSuperblockUndecodable { .. }
-            | ServerError::PartitionSuperblockIdentityMismatch { .. }
-            | ServerError::PartitionViewBelowCreation { .. }
-            | ServerError::PartitionWalViewBelowCreation { .. }),
-        ) => {
-            error!(
-                stream_id,
-                topic_id,
-                partition_id = partition_metadata.id,
-                %error,
-                "cannot trust this partition's durable consensus state; tombstoning the \
-                 partition instead of serving it"
-            );
-            partition_stats.zero_out_all();
-            refuse().await?;
-            Ok(None)
-        }
-        Err(ServerError::PartitionSuperblockIo { dir, source })
-            if is_descriptor_exhaustion(&source) =>
-        {
-            Err(ServerError::PartitionSuperblockIo { dir, source })
-        }
-        Err(error @ ServerError::PartitionSuperblockIo { .. }) if replica_count == 1 => {
-            error!(%error, stream_id, topic_id, partition_id = partition_metadata.id, "Cannot read singleton partition superblock, tombstoning partition");
-            partition_stats.zero_out_all();
-            refuse().await?;
-            Ok(None)
-        }
-        Err(error) => Err(error),
+        self.build_fresh(Rc::clone(bus)).await
     }
 }
 
@@ -866,9 +1346,11 @@ pub async fn refused_partition_view(
     partition: &Partition,
     cluster_id: u128,
     node: u8,
-    members: ReplicaSet,
+    storage: Option<StorageIncarnation>,
+    placement: impl Into<GroupPlacement>,
 ) -> Result<Option<u32>, ServerError> {
-    if members.len() == 1 {
+    let placement: GroupPlacement = placement.into();
+    if placement.replica_count() == 1 {
         return Ok(None);
     }
     let directory = config.get_partition_path(
@@ -885,41 +1367,46 @@ pub async fn refused_partition_view(
     let identity = ReplicaIdentity {
         cluster: cluster_id,
         replica_id: node,
-        replica_count: members.len(),
+        replica_count: placement.replica_count(),
     };
+    let view_floor = placement
+        .committed_view
+        .unwrap_or(partition.created_view)
+        .max(partition.created_view);
     if let Ok(Some(state)) =
         decode_partition_superblock(latest, &directory, identity, partition.created_view)
         && validate_recorded_group(
             &directory,
-            &state,
+            Some(&state),
             namespace,
             partition.created_revision,
             node,
-            members,
+            storage,
+            &placement,
         )
         .is_ok()
     {
-        return Ok(Some(state.view.max(partition.created_view)));
+        return Ok(Some(state.view.max(view_floor)));
     }
-    Ok(Some(partition.created_view))
+    Ok(Some(view_floor))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn load_partition(
-    config: &ServerConfig,
-    dates: StorageDates,
+    load: PartitionLoad<'_>,
     partitions_config: &PartitionsConfig,
-    namespace: IggyNamespace,
-    stats: Arc<PartitionStats>,
-    partition_metadata: &Partition,
-    runtime_options: TopicRuntimeOptions,
-    cluster_id: u128,
-    self_replica_id: u8,
-    members: ReplicaSet,
+    placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     store_view: Option<&StoreView>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    let replica_count = members.len();
+    let PartitionLoad {
+        config,
+        namespace,
+        partition_metadata,
+        topic_runtime: runtime_options,
+        ..
+    } = load;
+    let placement: GroupPlacement = placement.into();
+    let replica_count = placement.replica_count();
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
@@ -944,79 +1431,8 @@ async fn load_partition(
             return Err(chain_lost(&partition_dir, namespace, lost));
         }
     }
-    // (view, log_view) come from the group's durable superblock when present;
-    // a present but unverifiable record already refused boot inside
-    // `open_partition_superblock`.
-    let (superblock, recovered_state) = open_partition_superblock(
-        &partition_dir,
-        ReplicaIdentity {
-            cluster: cluster_id,
-            replica_id: self_replica_id,
-            replica_count,
-        },
-        partition_metadata.created_view,
-    )
-    .await?;
-    if let Some(state) = &recovered_state {
-        validate_recorded_group(
-            &partition_dir,
-            state,
-            namespace,
-            partition_metadata.created_revision,
-            self_replica_id,
-            members,
-        )?;
-    }
-
-    // A recovered partition lost its journal state with the process: the
-    // partition journal is in-memory and segments carry no op numbers, so
-    // this replica cannot know the group's (op, commit) even when the
-    // superblock restored its view. In a cluster it boots as a
-    // quorum-invisible backup and probes for the current view
-    // (`RequestStartView`): the view's primary answers with a `StartView`,
-    // journal repair fills the rejoin window, and the commit floor settles
-    // at the serving peer's retention point. The probe re-broadcasts on its
-    // timeout, so it needs no live mesh at boot. Single-replica groups
-    // have no peer to ask and keep the plain init.
-    let join = if replica_count > 1 {
-        JoinMode::ProbeAsBackup {
-            await_state_transfer: false,
-        }
-    } else {
-        JoinMode::Init
-    };
-    // Request queue holds 2x the prepare depth (buffered requests drain as
-    // prepares commit); depth is the per-partition `[partition]` knob.
-    let prepare_queue_depth = config.partition.prepare_queue_depth;
-    let timers = consensus_timers(config);
-    let consensus = VsrConsensus::restored(
-        cluster_id,
-        self_replica_id,
-        members,
-        namespace.inner(),
-        bus,
-        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
-        VsrRestore {
-            timers: &timers,
-            durable_view: recovered_state
-                .as_ref()
-                .map(|state| (state.view, state.log_view)),
-            view_fallback: Some(partition_metadata.created_view),
-            seed_view: None,
-            incarnation: Some(rand::random::<u128>() | 1),
-            join,
-        },
-    );
-    consensus.set_recovery_election_allowed(first_initialization);
-    let pending = replica_count > 1
-        && history_record_pending(config, namespace, partition_metadata.created_revision).await?;
-    consensus.set_copy_history(consensus::CopyHistory::from_storage(
-        !pending,
-        dates.copy_predates_disk(
-            partition_metadata.created_op,
-            partition_metadata.created_at.as_micros(),
-        ),
-    ));
+    let (consensus, superblock, recovered_state) =
+        load_consensus(&load, &placement, &partition_dir, first_initialization, bus).await?;
 
     // No prepare-timestamp floor is restored here: the partition consensus
     // journal is non-durable today, so there is no persisted head to observe
@@ -1028,71 +1444,14 @@ async fn load_partition(
 
     let wal_directory =
         Path::new(&partition_dir).join(format!("prepares-{}", partition_metadata.created_revision));
-    let wal_error = |source: std::io::Error| match source.kind() {
-        std::io::ErrorKind::InvalidData
-        | std::io::ErrorKind::UnexpectedEof
-        | std::io::ErrorKind::NotFound => {
-            ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
-                dir: PathBuf::from(&partition_dir),
-                stream_id: namespace.stream_id(),
-                topic_id: namespace.topic_id(),
-                partition_id: namespace.partition_id(),
-                reason: PartitionRecoveryRefusal::PrepareWal {
-                    directory: wal_directory.clone(),
-                    source,
-                },
-            })
-        }
-        _ => ServerError::PartitionPrepareWalIo {
-            dir: wal_directory.clone(),
-            source,
-        },
-    };
-    let recovered_persistence = {
-        let directory = wal_directory.clone();
-        if replica_count == 1
-            && !first_initialization
-            && !journal::PartitionPrepareJournal::has_published_frontier(&directory)
-                .await
-                .map_err(wal_error)?
-        {
-            return Err(wal_error(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "existing singleton partition is missing its prepare WAL frontier",
-            )));
-        }
-        if replica_count > 1 && !first_initialization {
-            PartitionPersistence::fence_missing_history(
-                &directory,
-                partition_metadata.created_revision,
-            )
-            .await
-            .map_err(wal_error)?;
-        }
-        let (persistence, prepares) = PartitionPersistence::open_with_capacity(
-            &directory,
-            namespace.inner(),
-            partition_metadata.created_revision,
-            partitions::WalStorage::default(),
-            config.partition.wal_bytes_max.as_bytes_u64(),
-            runtime_options
-                .preallocate_segments
-                .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
-        )
-        .await
-        .map_err(wal_error)?;
-        if let Some(log_view) = persistence.certified_log_view()
-            && log_view != 0
-            && log_view < partition_metadata.created_view
-        {
-            return Err(ServerError::PartitionWalViewBelowCreation {
-                dir: directory,
-                log_view,
-                created_view: partition_metadata.created_view,
-            });
-        }
-        (persistence, prepares)
-    };
+    let recovered_persistence = recover_prepare_wal(
+        &load,
+        replica_count,
+        first_initialization,
+        &partition_dir,
+        &wal_directory,
+    )
+    .await?;
     let segment_checkpoint = recovered_persistence.0.segment_checkpoint();
     let history_published = !first_initialization && recovered_persistence.0.recovered_frontier();
     // A retry of a failed first build finds that build's frontier and waits for
@@ -1103,108 +1462,31 @@ async fn load_partition(
         recovered_state.is_some(),
         recovered_persistence.0.recovered_frontier(),
     );
-    let mut partition = IggyPartition::new(stats.clone(), consensus);
-    partition
-        .register_builtin_state_machines()
-        .map_err(ServerError::PartitionStateMachines)?;
-    partition.set_runtime_options(runtime_options);
-    // The chain file comes with the partition of a tiered topic, and a chain
-    // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
-        partition.enable_tiering(partitions::object_prefix(
-            namespace,
-            partition_metadata.created_revision,
-        ));
-    }
-    partition.set_superblock(superblock, recovered_state.as_ref());
-    // Recovered partitions honor the same config-surfaced ring ceilings as the
-    // fresh-create path (build_partition_fresh). Retention is already off for
-    // single-replica groups, so this only sizes the multi-replica ring.
-    partition.log.journal().inner.set_ring_caps(
-        config.partition.evicted_ring_capacity,
-        config.partition.evicted_ring_bytes_max.as_bytes_u64(),
-    );
-    partition.set_dedup_clients_max(config.partition.dedup_clients_max);
-    partition.set_consumer_offsets_max(config.partition.consumer_offsets_max);
-    partition.set_offset_reservation_lease(config.partition.offset_reservation_lease);
-    partition.set_partition_dir(partition_dir.clone());
-    partition.set_created_revision(partition_metadata.created_revision);
-    partition.set_free_space_reserve(crate::sysinfo_probe::free_space_reserve());
+    let mut partition = new_loaded_partition(
+        &load,
+        consensus,
+        superblock,
+        recovered_state.as_ref(),
+        partition_dir.clone(),
+    )?;
     partition
         .restore_retry_checkpoint(recovered_persistence.0.checkpoint_op())
         .await
-        .map_err(wal_error)?;
-    let recovered = recover_partition_segments(
-        partitions_config,
-        namespace,
-        runtime_options,
-        &stats,
-        segment_checkpoint,
-    )
-    .await?;
-    // Only a directory this incarnation initialized and wrote history to:
-    // the store may extend a local log backwards, and never stands in for one.
-    let lost_chain = (keeps_chain(runtime_options)
-        && recovered.chain.is_none()
-        && history_published)
-        .then(|| LostChain {
-            front: recovered
-                .segments
-                .first()
-                .map(|recovered| recovered.segment.start_offset),
-            stems_without_log: recovered.stems_without_log.clone(),
-            watermark: partition_metadata.deleted_up_to_offset,
-            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
-            namespace,
-            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
-        });
-    hydrate_partition_log(
+        .map_err(|source| prepare_wal_error(&partition_dir, namespace, &wal_directory, source))?;
+    let lost_chain = recover_loaded_log(
         &mut partition,
+        &load,
+        partitions_config,
         &partition_dir,
-        stream_id,
-        topic_id,
-        partition_id,
-        recovered,
+        recovered_state.as_ref(),
+        segment_checkpoint,
+        history_published,
     )
     .await?;
-
-    partition.created_at = partition_metadata.created_at;
-    restore_partition_offsets(&mut partition, recovered_state.as_ref(), segment_checkpoint);
-
-    recover_consumer_offsets(&mut partition, partitions_config, namespace).await?;
-    if !partition.log.has_segments() {
-        ensure_initial_segment(
-            &mut partition,
-            partitions_config,
-            namespace,
-            segment_checkpoint.is_some(),
-        )
-        .await?;
-    }
 
     open_partition_persistence(&mut partition, config, Some(recovered_persistence)).await?;
     if let Some(lost) = lost_chain {
-        // The floor is known only now: advances the WAL holds past its
-        // checkpoint count, as a replica may have evicted on them.
-        let floor = partition.recovered_tiered_floor();
-        match lost.decide(floor) {
-            ChainLoss::Fresh => {}
-            ChainLoss::Refuse(refusal) => {
-                partition.stats.zero_out_all();
-                return Err(chain_lost(&partition_dir, namespace, refusal));
-            }
-            ChainLoss::Rebuild => {
-                let rebuilt =
-                    rebuild_lost_chain(&partition, &partition_dir, &lost, floor, store_view).await;
-                partition.stats.zero_out_all();
-                rebuilt?;
-                return Err(ServerError::PartitionChainRebuilt {
-                    stream_id,
-                    topic_id,
-                    partition_id,
-                });
-            }
-        }
+        settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
     }
     ensure_initial_segment(&mut partition, partitions_config, namespace, true).await?;
     if replica_count == 1 && !partition.durability().is_persisted() {
@@ -1230,11 +1512,343 @@ async fn load_partition(
     Ok(partition)
 }
 
+/// Open the superblock of a copy that loads from its directory, judge the
+/// group record in it, and build the consensus of the copy from both.
+async fn load_consensus(
+    load: &PartitionLoad<'_>,
+    placement: &GroupPlacement,
+    partition_dir: &str,
+    first_initialization: bool,
+    bus: Rc<IggyMessageBus>,
+) -> Result<
+    (
+        VsrConsensus<Rc<IggyMessageBus>>,
+        Rc<PingPongSuperblock>,
+        Option<VsrState>,
+    ),
+    ServerError,
+> {
+    let PartitionLoad {
+        config,
+        dates,
+        namespace,
+        partition_metadata,
+        cluster_id,
+        self_replica_id,
+        ..
+    } = *load;
+    let replica_count = placement.replica_count();
+    // (view, log_view) come from the group's durable superblock when present;
+    // a present but unverifiable record already refused boot inside
+    // `open_partition_superblock`.
+    let (superblock, recovered_state, resolved) = open_recorded_group(
+        partition_dir,
+        ReplicaIdentity {
+            cluster: cluster_id,
+            replica_id: self_replica_id,
+            replica_count,
+        },
+        partition_metadata.created_view,
+        namespace,
+        partition_metadata.created_revision,
+        dates.incarnation,
+        placement,
+    )
+    .await?;
+    let view_floor = resolved.view_floor;
+
+    // WAL replay can restore local prepares, but a clustered replica still needs to learn the current view.
+    let join = if replica_count > 1 {
+        JoinMode::ProbeAsBackup {
+            await_state_transfer: false,
+        }
+    } else {
+        JoinMode::Init
+    };
+    // Request queue holds 2x the prepare depth (buffered requests drain as
+    // prepares commit); depth is the per-partition `[partition]` knob.
+    let prepare_queue_depth = config.partition.prepare_queue_depth;
+    let timers = consensus_timers(config);
+    let consensus = partition_consensus(
+        cluster_id,
+        self_replica_id,
+        resolved,
+        namespace,
+        bus,
+        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
+        VsrRestore {
+            timers: &timers,
+            durable_view: recovered_state
+                .as_ref()
+                .map(|state| (state.view, state.log_view)),
+            view_fallback: Some(view_floor.unwrap_or(partition_metadata.created_view)),
+            seed_view: None,
+            incarnation: Some(rand::random::<u128>() | 1),
+            join,
+        },
+    )?;
+    consensus.set_recovery_election_allowed(first_initialization);
+    let pending = replica_count > 1
+        && history_record_pending(config, namespace, partition_metadata.created_revision).await?;
+    consensus.set_copy_history(consensus::CopyHistory::from_storage(
+        !pending,
+        dates.copy_predates_disk(
+            partition_metadata.created_op,
+            partition_metadata.created_at.as_micros(),
+        ),
+    ));
+    Ok((consensus, superblock, recovered_state))
+}
+
+/// Open the prepare WAL of a loaded copy in `wal_directory`, once a
+/// singleton proved that it holds its frontier, and a member of a wider
+/// group fenced the history that it misses.
+async fn recover_prepare_wal(
+    load: &PartitionLoad<'_>,
+    replica_count: u8,
+    first_initialization: bool,
+    partition_dir: &str,
+    wal_directory: &Path,
+) -> Result<
+    (
+        Rc<PartitionPersistence>,
+        Vec<server_common::Message<iggy_binary_protocol::PrepareHeader>>,
+    ),
+    ServerError,
+> {
+    let PartitionLoad {
+        config,
+        namespace,
+        partition_metadata,
+        topic_runtime: runtime_options,
+        ..
+    } = *load;
+    let wal_error =
+        |source: std::io::Error| prepare_wal_error(partition_dir, namespace, wal_directory, source);
+    let directory = wal_directory.to_path_buf();
+    if replica_count == 1
+        && !first_initialization
+        && !journal::PartitionPrepareJournal::has_published_frontier(&directory)
+            .await
+            .map_err(wal_error)?
+    {
+        return Err(wal_error(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "existing singleton partition is missing its prepare WAL frontier",
+        )));
+    }
+    if replica_count > 1 && !first_initialization {
+        PartitionPersistence::fence_missing_history(
+            &directory,
+            partition_metadata.created_revision,
+        )
+        .await
+        .map_err(wal_error)?;
+    }
+    let (persistence, prepares) = PartitionPersistence::open_with_capacity(
+        &directory,
+        namespace.inner(),
+        partition_metadata.created_revision,
+        partitions::WalStorage::default(),
+        config.partition.wal_bytes_max.as_bytes_u64(),
+        runtime_options
+            .preallocate_segments
+            .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+    )
+    .await
+    .map_err(wal_error)?;
+    if let Some(log_view) = persistence.certified_log_view()
+        && log_view != 0
+        && log_view < partition_metadata.created_view
+    {
+        return Err(ServerError::PartitionWalViewBelowCreation {
+            dir: directory,
+            log_view,
+            created_view: partition_metadata.created_view,
+        });
+    }
+    Ok((persistence, prepares))
+}
+
+/// The error of the prepare WAL in `wal_directory` that failed with
+/// `source`: a refusal of the recovery when the WAL holds bad or missing
+/// data, an I/O error otherwise.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "io::ErrorKind is non-exhaustive, and every kind not named here is an I/O failure of the prepare WAL"
+)]
+fn prepare_wal_error(
+    partition_dir: &str,
+    namespace: IggyNamespace,
+    wal_directory: &Path,
+    source: std::io::Error,
+) -> ServerError {
+    match source.kind() {
+        std::io::ErrorKind::InvalidData
+        | std::io::ErrorKind::UnexpectedEof
+        | std::io::ErrorKind::NotFound => {
+            ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
+                dir: PathBuf::from(partition_dir),
+                stream_id: namespace.stream_id(),
+                topic_id: namespace.topic_id(),
+                partition_id: namespace.partition_id(),
+                reason: PartitionRecoveryRefusal::PrepareWal {
+                    directory: wal_directory.to_path_buf(),
+                    source,
+                },
+            })
+        }
+        _ => ServerError::PartitionPrepareWalIo {
+            dir: wal_directory.to_path_buf(),
+            source,
+        },
+    }
+}
+
+/// The partition of a loaded copy around `consensus`, with its state
+/// machines, its topic options, its superblock and its configuration.
+fn new_loaded_partition(
+    load: &PartitionLoad<'_>,
+    consensus: VsrConsensus<Rc<IggyMessageBus>>,
+    superblock: Rc<PingPongSuperblock>,
+    recovered_state: Option<&VsrState>,
+    partition_dir: String,
+) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
+    let PartitionLoad {
+        config,
+        namespace,
+        partition_metadata,
+        topic_runtime: runtime_options,
+        ..
+    } = *load;
+    let mut partition = IggyPartition::new(load.partition_stats.clone(), consensus);
+    partition
+        .register_builtin_state_machines()
+        .map_err(ServerError::PartitionStateMachines)?;
+    partition.set_runtime_options(runtime_options);
+    // The chain file comes with the partition of a tiered topic, and a chain
+    // that a crash left short of a record is completed here.
+    if runtime_options.tiered_storage {
+        partition.enable_tiering(partitions::object_prefix(
+            namespace,
+            partition_metadata.created_revision,
+        ));
+    }
+    partition.set_superblock(superblock, recovered_state);
+    configure_partition(
+        &mut partition,
+        config,
+        partition_dir,
+        partition_metadata.created_revision,
+    );
+    Ok(partition)
+}
+
+/// Recover the segments, the offsets and the consumer offsets of a loaded
+/// copy into `partition`. Returns what the load knows of the chain when the
+/// topic keeps one and the copy found none, see [`LostChain`].
+async fn recover_loaded_log(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    load: &PartitionLoad<'_>,
+    partitions_config: &PartitionsConfig,
+    partition_dir: &str,
+    recovered_state: Option<&VsrState>,
+    segment_checkpoint: Option<SegmentPosition>,
+    history_published: bool,
+) -> Result<Option<LostChain>, ServerError> {
+    let PartitionLoad {
+        namespace,
+        partition_metadata,
+        topic_runtime: runtime_options,
+        ..
+    } = *load;
+    let recovered = recover_partition_segments(
+        partitions_config,
+        namespace,
+        runtime_options,
+        &load.partition_stats,
+        segment_checkpoint,
+    )
+    .await?;
+    // Only a directory this incarnation initialized and wrote history to:
+    // the store may extend a local log backwards, and never stands in for one.
+    let lost_chain = (keeps_chain(runtime_options)
+        && recovered.chain.is_none()
+        && history_published)
+        .then(|| LostChain {
+            front: recovered
+                .segments
+                .first()
+                .map(|recovered| recovered.segment.start_offset),
+            stems_without_log: recovered.stems_without_log.clone(),
+            watermark: partition_metadata.deleted_up_to_offset,
+            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
+            namespace,
+            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+        });
+    hydrate_partition_log(
+        partition,
+        partition_dir,
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+        recovered,
+    )
+    .await?;
+
+    partition.created_at = partition_metadata.created_at;
+    restore_partition_offsets(partition, recovered_state, segment_checkpoint);
+
+    recover_consumer_offsets(partition, partitions_config, namespace).await?;
+    if !partition.log.has_segments() {
+        ensure_initial_segment(
+            partition,
+            partitions_config,
+            namespace,
+            segment_checkpoint.is_some(),
+        )
+        .await?;
+    }
+    Ok(lost_chain)
+}
+
+/// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
+/// store and fail the load with [`ServerError::PartitionChainRebuilt`], so
+/// that the caller loads the copy again. See [`LostChain::decide`].
+async fn settle_lost_chain(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    partition_dir: &str,
+    lost: &LostChain,
+    store_view: Option<&StoreView>,
+) -> Result<(), ServerError> {
+    // The floor is known only now: advances the WAL holds past its
+    // checkpoint count, as a replica may have evicted on them.
+    let floor = partition.recovered_tiered_floor();
+    match lost.decide(floor) {
+        ChainLoss::Fresh => Ok(()),
+        ChainLoss::Refuse(refusal) => {
+            partition.stats.zero_out_all();
+            Err(chain_lost(partition_dir, lost.namespace, refusal))
+        }
+        ChainLoss::Rebuild => {
+            let rebuilt =
+                rebuild_lost_chain(partition, partition_dir, lost, floor, store_view).await;
+            partition.stats.zero_out_all();
+            rebuilt?;
+            Err(ServerError::PartitionChainRebuilt {
+                stream_id: lost.namespace.stream_id(),
+                topic_id: lost.namespace.topic_id(),
+                partition_id: lost.namespace.partition_id(),
+            })
+        }
+    }
+}
+
 /// Whether the partitions of a topic with `runtime_options` keep a chain file
-/// that lists their evicted segments. A partition that places its batches
-/// keeps its long-term log instead.
+/// that lists their evicted segments. A partition that keeps the long-term
+/// log keeps that instead.
 const fn keeps_chain(runtime_options: TopicRuntimeOptions) -> bool {
-    runtime_options.tiered_storage && !runtime_options.places_batches
+    runtime_options.tiered_storage && !runtime_options.keeps_long_term_log()
 }
 
 /// What a load knows of a tiered partition that found no chain file.
@@ -1294,7 +1908,7 @@ async fn rebuild_lost_chain(
         })
         .map(|segment| (segment.start_offset, segment.end_offset))
         .collect();
-    let request = StoreViewRequest {
+    let view_request = StoreViewRequest {
         prefix: lost.prefix,
         from: local.first_kept(),
         front,
@@ -1306,10 +1920,11 @@ async fn rebuild_lost_chain(
         partition_id: namespace.partition_id(),
         request: Box::new(request),
     };
-    let Some(view) = store_view.filter(|view| view.request == request) else {
-        return Err(missing(request));
+    let Some(view) = store_view.filter(|view| view.request == view_request) else {
+        return Err(missing(view_request));
     };
     let anchors = read_anchors(partition_dir, &lost.stems_without_log, front).await?;
+    let front_gap_start = read_front_gap_start(partition, partition_dir).await?;
     let rebuilt = match rebuild_front(
         view,
         &RebuildInput {
@@ -1318,6 +1933,7 @@ async fn rebuild_lost_chain(
             anchors: &anchors,
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
+            front_gap_start,
         },
     ) {
         Ok(rebuilt) => rebuilt,
@@ -1332,7 +1948,7 @@ async fn rebuild_lost_chain(
                 "the object store did not answer for a segment that the rebuild of a lost \
                  segment chain needs; it is read again"
             );
-            return Err(missing(request));
+            return Err(missing(view_request));
         }
     };
     match &view.manifest {
@@ -1391,6 +2007,32 @@ async fn read_anchors(
         anchors.extend(anchor.map(|anchor| (start, anchor)));
     }
     Ok(anchors)
+}
+
+/// Where the gap before the first local segment of `partition` starts, as
+/// its first batch records it, when recovery found the segment marked.
+async fn read_front_gap_start(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    partition_dir: &str,
+) -> Result<Option<u64>, ServerError> {
+    let (Some(segment), Some(storage)) = (
+        partition.log.segments().first(),
+        partition.log.storages().first(),
+    ) else {
+        return Ok(None);
+    };
+    let (Some(messages_path), _) = storage.segment_and_index_paths() else {
+        return Ok(None);
+    };
+    if !segment.starts_after_gap {
+        return Ok(None);
+    }
+    read_gap_start(&messages_path, segment.start_offset)
+        .await
+        .map_err(|source| ServerError::PartitionChainRebuildIo {
+            dir: PathBuf::from(partition_dir),
+            source,
+        })
 }
 
 /// The refusal of a partition whose lost chain leaves `refusal` unaccounted
@@ -1493,11 +2135,12 @@ async fn recover_partition_segments(
     let partition_id = namespace.partition_id();
     let segment_size = runtime_options.effective_segment_size();
     let persisted = runtime_options.durability.is_persisted();
-    let recovered = if runtime_options.places_batches {
-        load_placed_segments(
+    let recovered = if runtime_options.keeps_long_term_log() {
+        load_long_term_segments(
             partitions_config,
             namespace,
             segment_size,
+            persisted,
             stats,
             checkpoint,
         )
@@ -1537,6 +2180,20 @@ async fn recover_partition_segments(
     })
 }
 
+/// The partition that a fresh build creates: its namespace and stats, the
+/// revision, op and time of its creation, its topic options, and the cluster
+/// and replica ids of this node.
+pub struct FreshPartition {
+    pub namespace: IggyNamespace,
+    pub stats: Arc<PartitionStats>,
+    pub created_revision: u64,
+    pub created_op: u64,
+    pub created_at_us: u64,
+    pub runtime_options: TopicRuntimeOptions,
+    pub cluster_id: u128,
+    pub self_replica_id: u8,
+}
+
 /// Materialise a brand-new [`IggyPartition`] for a namespace that has no on-disk state yet.
 ///
 /// Counterpart to [`load_partition_or_fence`], which hydrates from
@@ -1571,24 +2228,165 @@ async fn recover_partition_segments(
 ///
 /// Returns [`ServerError`] when directory creation, superblock recovery,
 /// segment provisioning, or the first offset-reservation claim fails.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn build_partition_fresh(
     config: &ServerConfig,
     dates: StorageDates,
     partitions_config: &PartitionsConfig,
-    namespace: IggyNamespace,
-    stats: Arc<PartitionStats>,
-    created_revision: u64,
-    created_op: u64,
-    created_at_us: u64,
-    runtime_options: TopicRuntimeOptions,
-    cluster_id: u128,
-    self_replica_id: u8,
-    members: ReplicaSet,
+    fresh: FreshPartition,
+    placement: impl Into<GroupPlacement>,
     created_view: u32,
     bus: Rc<IggyMessageBus>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    let replica_count = members.len();
+    let placement: GroupPlacement = placement.into();
+    let replica_count = placement.replica_count();
+    let history = fresh_history(config, dates, &fresh, &placement).await?;
+    let FreshPartition {
+        namespace,
+        stats,
+        created_revision,
+        runtime_options,
+        cluster_id,
+        self_replica_id,
+        ..
+    } = fresh;
+    let partition_dir = create_fresh_directory(
+        config,
+        partitions_config,
+        namespace,
+        created_revision,
+        runtime_options,
+        replica_count == 1 && !history.first_initialization,
+    )
+    .await?;
+
+    // The hierarchy create above guarantees the directory exists; recover this
+    // group's durable (view, log_view) before choosing how to join, so a
+    // restart materialization resumes from the view it last recorded instead
+    // of re-entering an older one.
+    let (superblock, recovered_state, resolved) = open_recorded_group(
+        &partition_dir,
+        ReplicaIdentity {
+            cluster: cluster_id,
+            replica_id: self_replica_id,
+            replica_count,
+        },
+        created_view,
+        namespace,
+        created_revision,
+        dates.incarnation,
+        &placement,
+    )
+    .await?;
+    let created_view = resolved.view_floor.unwrap_or(created_view);
+
+    // The external initialization record, including after directory loss,
+    // distinguishes a prior participant from a fresh group member. Prior
+    // participants probe before counting toward quorums.
+    let durable_view = recovered_state
+        .as_ref()
+        .map(|state| (state.view, state.log_view));
+    // Shared with the simulator's `init_partition`, which cannot call this
+    // builder; see `fresh_group_start`.
+    let FreshGroupStart {
+        view_fallback,
+        seed_view,
+        join,
+    } = fresh_group_start(history.restarted, durable_view, created_view);
+    // Request queue holds 2x the prepare depth (buffered requests drain as
+    // prepares commit); depth is the per-partition `[partition]` knob.
+    let prepare_queue_depth = config.partition.prepare_queue_depth;
+    let timers = crate::shell::consensus_timers(config);
+    let consensus = partition_consensus(
+        cluster_id,
+        self_replica_id,
+        resolved,
+        namespace,
+        bus,
+        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
+        VsrRestore {
+            timers: &timers,
+            durable_view,
+            view_fallback,
+            // Placement chooses this group's initial view independently of
+            // metadata leadership. Use its committed assignment: a late
+            // materializer must not invent a higher empty history that could
+            // outrank acknowledged entries in the next view change.
+            seed_view,
+            incarnation: Some(rand::random::<u128>() | 1),
+            join,
+        },
+    )?;
+
+    let mut partition = IggyPartition::new(stats, consensus);
+    partition
+        .register_builtin_state_machines()
+        .map_err(ServerError::PartitionStateMachines)?;
+    partition
+        .consensus()
+        .set_recovery_election_allowed(history.first_initialization && !history.awaits_history);
+    partition.set_runtime_options(runtime_options);
+    // The chain file comes with the partition of a tiered topic, and a chain
+    // that a crash left short of a record is completed here.
+    if runtime_options.tiered_storage {
+        partition.enable_tiering(partitions::object_prefix(namespace, created_revision));
+    }
+    partition.set_superblock(superblock, recovered_state.as_ref());
+    configure_partition(&mut partition, config, partition_dir, created_revision);
+    partition.created_at = IggyTimestamp::now();
+    partition.offset.store(0, Ordering::Release);
+    partition.dirty_offset.store(0, Ordering::Relaxed);
+    partition.set_offset_space_used(false);
+    debug_assert!(
+        !partition.log.has_segments(),
+        "fresh partition must not carry recovered segments"
+    );
+
+    finish_fresh_partition(
+        &mut partition,
+        config,
+        partitions_config,
+        namespace,
+        created_revision,
+        recovered_state.as_ref(),
+        &history,
+    )
+    .await?;
+    Ok(partition)
+}
+
+/// How a fresh copy joins the history of its group, see [`fresh_history`].
+struct FreshHistory {
+    /// No initialization record of this incarnation is on the disk.
+    first_initialization: bool,
+    /// The copy waits for a member that holds the group's history.
+    awaits_history: bool,
+    /// What the copy holds of the group's history: none while the
+    /// missing-copy mark is on the disk.
+    copy_history: consensus::CopyHistory,
+    /// A copy of a wider group that served it before, or waits for its
+    /// history: it probes before it counts toward quorums.
+    restarted: bool,
+}
+
+/// Refuse a fresh build of a copy that its retirement fence forbids, or
+/// that a sole member lost with its storage. Otherwise decide whether the
+/// copy waits for a member that holds the group's history, and mark the
+/// copy missing on the disk while it does.
+async fn fresh_history(
+    config: &ServerConfig,
+    dates: StorageDates,
+    fresh: &FreshPartition,
+    placement: &GroupPlacement,
+) -> Result<FreshHistory, ServerError> {
+    let FreshPartition {
+        namespace,
+        created_revision,
+        created_op,
+        created_at_us,
+        self_replica_id,
+        ..
+    } = *fresh;
+    let replica_count = placement.replica_count();
     if partition_retirement_fence(&config.get_system_path(), namespace)
         .await?
         .is_some_and(|recorded| recorded >= created_revision)
@@ -1627,13 +2425,40 @@ pub async fn build_partition_fresh(
              of it: waiting for a member that kept its history"
         );
     }
+    // A first copy of a group past epoch 0 joins history the group already
+    // committed, so it waits for a member that holds it like a lost copy does.
+    let joins_history = first_initialization
+        && (placement.committed.epoch() != ConfigurationEpoch::STATIC
+            || placement.stages(self_replica_id));
+    let awaits_history = lost_with_storage || joins_history;
     let history_pending =
-        mark_history_pending(config, namespace, created_revision, lost_with_storage).await?;
+        mark_history_pending(config, namespace, created_revision, awaits_history).await?;
     let history_gone = history_pending && dates.copy_predates_disk(created_op, created_at_us);
+    let restarted = replica_count > 1 && (!first_initialization || awaits_history);
+    Ok(FreshHistory {
+        first_initialization,
+        awaits_history,
+        copy_history: consensus::CopyHistory::from_storage(!history_pending, history_gone),
+        restarted,
+    })
+}
 
+/// Create the directory hierarchy of a fresh copy and fence its incarnation
+/// in it, once a restarted singleton (`singleton_restart`) proved that it
+/// still holds its prepare WAL frontier. Returns the partition directory.
+async fn create_fresh_directory(
+    config: &ServerConfig,
+    partitions_config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    created_revision: u64,
+    runtime_options: TopicRuntimeOptions,
+    singleton_restart: bool,
+) -> Result<String, ServerError> {
+    let stream_id = namespace.stream_id();
+    let topic_id = namespace.topic_id();
+    let partition_id = namespace.partition_id();
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
-    let restarted = replica_count > 1 && (!first_initialization || lost_with_storage);
-    if replica_count == 1 && !first_initialization {
+    if singleton_restart {
         let directory = Path::new(&partition_dir).join(format!("prepares-{created_revision}"));
         if !journal::PartitionPrepareJournal::has_published_frontier(&directory)
             .await
@@ -1671,107 +2496,22 @@ pub async fn build_partition_fresh(
     // Replicated also persists consensus files, so the incarnation fence is
     // required even when the hierarchy barrier above is skipped.
     record_created_revision(&partition_dir, created_revision).await?;
+    Ok(partition_dir)
+}
 
-    // The hierarchy create above guarantees the directory exists; recover this
-    // group's durable (view, log_view) before choosing how to join, so a
-    // restart materialization resumes from the view it last recorded instead
-    // of re-entering an older one.
-    let (superblock, recovered_state) = open_partition_superblock(
-        &partition_dir,
-        ReplicaIdentity {
-            cluster: cluster_id,
-            replica_id: self_replica_id,
-            replica_count,
-        },
-        created_view,
-    )
-    .await?;
-    if let Some(state) = &recovered_state {
-        validate_recorded_group(
-            &partition_dir,
-            state,
-            namespace,
-            created_revision,
-            self_replica_id,
-            members,
-        )?;
-    }
-
-    // The external initialization record, including after directory loss,
-    // distinguishes a prior participant from a fresh group member. Prior
-    // participants probe before counting toward quorums.
-    let durable_view = recovered_state
-        .as_ref()
-        .map(|state| (state.view, state.log_view));
-    // Shared with the simulator's `init_partition`, which cannot call this
-    // builder; see `fresh_group_start`.
-    let FreshGroupStart {
-        view_fallback,
-        seed_view,
-        join,
-    } = fresh_group_start(restarted, durable_view, created_view);
-    // Request queue holds 2x the prepare depth (buffered requests drain as
-    // prepares commit); depth is the per-partition `[partition]` knob.
-    let prepare_queue_depth = config.partition.prepare_queue_depth;
-    let timers = crate::shell::consensus_timers(config);
-    let consensus = VsrConsensus::restored(
-        cluster_id,
-        self_replica_id,
-        members,
-        namespace.inner(),
-        bus,
-        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
-        VsrRestore {
-            timers: &timers,
-            durable_view,
-            view_fallback,
-            // Placement chooses this group's initial view independently of
-            // metadata leadership. Use its committed assignment: a late
-            // materializer must not invent a higher empty history that could
-            // outrank acknowledged entries in the next view change.
-            seed_view,
-            incarnation: Some(rand::random::<u128>() | 1),
-            join,
-        },
-    );
-
-    let mut partition = IggyPartition::new(stats, consensus);
-    partition
-        .register_builtin_state_machines()
-        .map_err(ServerError::PartitionStateMachines)?;
-    partition
-        .consensus()
-        .set_recovery_election_allowed(first_initialization && !lost_with_storage);
-    partition.set_runtime_options(runtime_options);
-    // The chain file comes with the partition of a tiered topic, and a chain
-    // that a crash left short of a record is completed here.
-    if runtime_options.tiered_storage {
-        partition.enable_tiering(partitions::object_prefix(namespace, created_revision));
-    }
-    partition.set_superblock(superblock, recovered_state.as_ref());
-    // Surface the evicted-ring ceilings from config onto the fresh journal.
-    // IggyPartition::new has already disabled retention for single-replica
-    // groups (nobody to serve), so this only sizes the multi-replica ring; the
-    // caps are inert while retention is off.
-    partition.log.journal().inner.set_ring_caps(
-        config.partition.evicted_ring_capacity,
-        config.partition.evicted_ring_bytes_max.as_bytes_u64(),
-    );
-    partition.set_dedup_clients_max(config.partition.dedup_clients_max);
-    partition.set_consumer_offsets_max(config.partition.consumer_offsets_max);
-    partition.set_offset_reservation_lease(config.partition.offset_reservation_lease);
-    partition.set_partition_dir(partition_dir);
-    partition.set_created_revision(created_revision);
-    partition.set_free_space_reserve(crate::sysinfo_probe::free_space_reserve());
-    partition.created_at = IggyTimestamp::now();
-    partition.offset.store(0, Ordering::Release);
-    partition.dirty_offset.store(0, Ordering::Relaxed);
-    partition.set_offset_space_used(false);
-    debug_assert!(
-        !partition.log.has_segments(),
-        "fresh partition must not carry recovered segments"
-    );
-
+/// The last steps of [`build_partition_fresh`]: the offset frontier, the
+/// consumer offsets and the initial segment, the first offset-reservation
+/// claim, the persistence, the clamp of the consumer offsets, the history of
+/// the copy and its initialization record.
+async fn finish_fresh_partition(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    partitions_config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    created_revision: u64,
+    recovered_state: Option<&VsrState>,
+    history: &FreshHistory,
+) -> Result<(), ServerError> {
     // A "fresh" build is also how a FENCED partition comes back (the shard
     // tombstones it and the reconciler rebuilds through here), and the fence
     // deliberately leaves the superblock in place, so the recorded frontier is
@@ -1790,10 +2530,10 @@ pub async fn build_partition_fresh(
     // A multi-replica group that acks before it persists takes no anchor: its
     // record can name offsets that the group lost, and a rebuild anchored at
     // them refuses every state transfer below them.
-    partition.restore_offset_frontier(recovered_state.as_ref());
+    partition.restore_offset_frontier(recovered_state);
 
-    recover_consumer_offsets(&mut partition, partitions_config, namespace).await?;
-    ensure_initial_segment(&mut partition, partitions_config, namespace, false).await?;
+    recover_consumer_offsets(partition, partitions_config, namespace).await?;
+    ensure_initial_segment(partition, partitions_config, namespace, false).await?;
 
     // Claim the first offset-reservation block HERE so no send ever pays the
     // create, write, file fsync, rename and directory fsync of a first claim
@@ -1835,32 +2575,76 @@ pub async fn build_partition_fresh(
         // recovering it.
         partition.stats.zero_out_all();
         return Err(ServerError::PartitionOffsetReservationClaim {
-            stream_id,
-            topic_id,
-            partition_id,
+            stream_id: namespace.stream_id(),
+            topic_id: namespace.topic_id(),
+            partition_id: namespace.partition_id(),
             namespace_raw: namespace.inner(),
         });
     }
 
-    open_partition_persistence(&mut partition, config, None).await?;
+    open_partition_persistence(partition, config, None).await?;
     // A rebuilt single-replica partition keeps its prepare WAL, and the replay above restores
     // its data. The clamp is durable, so it must not run below that data.
-    if let Err(error) = clamp_consumer_offsets(&partition, namespace).await {
+    if let Err(error) = clamp_consumer_offsets(partition, namespace).await {
         partition.stats.zero_out_all();
         return Err(error.into());
     }
-    partition
-        .consensus()
-        .set_copy_history(consensus::CopyHistory::from_storage(
-            !history_pending,
-            history_gone,
-        ));
+    partition.consensus().set_copy_history(history.copy_history);
     if let Err(error) = record_partition_initialization(config, namespace, created_revision).await {
         partition.stats.zero_out_all();
         return Err(error);
     }
-    partition.fence_restarted_copy(restarted);
-    Ok(partition)
+    partition.fence_restarted_copy(history.restarted);
+    Ok(())
+}
+
+/// Open the superblock of the copy in `partition_dir`, see
+/// [`open_partition_superblock`], and judge the group record it holds, see
+/// [`validate_recorded_group`].
+async fn open_recorded_group(
+    partition_dir: &str,
+    identity: ReplicaIdentity,
+    created_view: u32,
+    namespace: IggyNamespace,
+    created_revision: u64,
+    storage: Option<StorageIncarnation>,
+    placement: &GroupPlacement,
+) -> Result<(Rc<PingPongSuperblock>, Option<VsrState>, ResolvedGroup), ServerError> {
+    let (superblock, recovered_state) =
+        open_partition_superblock(partition_dir, identity, created_view).await?;
+    let resolved = validate_recorded_group(
+        partition_dir,
+        recovered_state.as_ref(),
+        namespace,
+        created_revision,
+        identity.replica_id,
+        storage,
+        placement,
+    )?;
+    Ok((superblock, recovered_state, resolved))
+}
+
+/// Apply the `[partition]` limits of `config` to `partition`, and record its
+/// directory and incarnation. A loaded and a fresh partition get the same.
+/// `IggyPartition::new` disables retention for single-replica groups
+/// (nobody to serve), so the ring caps size only a multi-replica ring, and
+/// are inert while retention is off.
+fn configure_partition(
+    partition: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &ServerConfig,
+    partition_dir: String,
+    created_revision: u64,
+) {
+    partition.log.journal().inner.set_ring_caps(
+        config.partition.evicted_ring_capacity,
+        config.partition.evicted_ring_bytes_max.as_bytes_u64(),
+    );
+    partition.set_dedup_clients_max(config.partition.dedup_clients_max);
+    partition.set_consumer_offsets_max(config.partition.consumer_offsets_max);
+    partition.set_offset_reservation_lease(config.partition.offset_reservation_lease);
+    partition.set_partition_dir(partition_dir);
+    partition.set_created_revision(created_revision);
+    partition.set_free_space_reserve(crate::sysinfo_probe::free_space_reserve());
 }
 
 /// Mark a missing copy before publishing its initialization record. True
@@ -1897,7 +2681,7 @@ async fn history_record_pending(
     let directory = partition_initialization_path(&config.get_system_path(), namespace);
     partitions::read_revision_record(&directory, HISTORY_PENDING_FILE)
         .await
-        .map(|marked| marked == Some(created_revision))
+        .map(|marked| marked.is_some_and(|marked| marked.revision == created_revision))
         .map_err(|source| ServerError::PartitionCreatedRevisionIo {
             dir: PathBuf::from(directory),
             source,
@@ -1943,6 +2727,7 @@ pub async fn partition_retirement_fence(
     let directory = partition_initialization_path(system_path, namespace);
     partitions::read_revision_record(&directory, RETIREMENT_FENCE_FILE)
         .await
+        .map(|recorded| recorded.map(|recorded| recorded.revision))
         .map_err(|source| ServerError::PartitionRetirementFenceIo {
             dir: PathBuf::from(directory),
             source,
@@ -2133,6 +2918,15 @@ async fn record_created_revision(
         })
 }
 
+/// Write the [`partitions::CREATED_REVISION_FILE`] in `directory` again, with
+/// the checksum that a server before it left out. A failure changes nothing the
+/// partition needs, and the next load tries again.
+async fn add_revision_checksum(directory: &str, created_revision: u64) {
+    if let Err(error) = record_created_revision(directory, created_revision).await {
+        warn!(%error, "cannot add a checksum to created.revision; the next load tries again");
+    }
+}
+
 /// Open a partition's prepare WAL with the budget and the group-commit delay
 /// this server was configured with.
 async fn open_partition_persistence(
@@ -2179,3005 +2973,4 @@ async fn persist_partition_hierarchy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
-    use configs::server::ServerConfig;
-    use consensus::{ConfigurationEpoch, Sequencer};
-    use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
-    use iggy_binary_protocol::requests::system::SessionIdentity;
-    use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode};
-    use iggy_common::{ConsumerKind, StorageIncarnation};
-    use journal::DurableAppend;
-    use journal::superblock::SuperblockStore;
-    use nix::errno::Errno;
-    use nix::sys::resource::{Resource, getrlimit, setrlimit};
-    use partitions::PartitionPathLayout;
-    use server_common::Message;
-    use server_common::send_messages::{
-        IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
-    };
-    use server_common::sharding::ShardId;
-    use std::fs::Permissions;
-    use std::future::poll_fn;
-    use std::os::unix::fs::PermissionsExt;
-    use std::pin::pin;
-    use std::process::Stdio;
-
-    const CLUSTER: u128 = 7;
-    const REPLICA: u8 = 1;
-    const REPLICAS: u8 = 3;
-    const OFFSETS_MAGIC: &[u8; 4] = b"ICO1";
-    const OFFSETS_VERSION: u8 = 9;
-    const RETRY_CHECKPOINT_MAGIC: &[u8; 4] = b"IRP2";
-
-    #[compio::test]
-    async fn given_uninitialized_singleton_when_booting_should_finish_initialization() {
-        Box::pin(assert_uninitialized_partition_recovers(1)).await;
-    }
-
-    #[compio::test]
-    async fn given_a_partition_created_inside_clock_skew_when_recovering_the_disk_should_use_the_metadata_revision()
-     {
-        const REVISION: u64 = 7;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for (cutoff, loaded, requires_transfer) in [
-            (STORAGE_REVISION_PENDING, false, false),
-            (REVISION, true, true),
-            (REVISION - 1, true, false),
-        ] {
-            let root = tempfile::tempdir().expect("data directory");
-            let config = solo_config(&root);
-            let partitions = solo_partitions(&config);
-            std::fs::create_dir_all(config.get_system_path()).expect("system directory");
-            record_storage_revision(&config.get_system_path(), cutoff)
-                .await
-                .expect("record recovery revision");
-            let (partition, _) = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition {
-                    created_op: REVISION,
-                    ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
-                },
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(REPLICAS),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .expect("check partition storage");
-            assert_eq!(partition.is_some(), loaded);
-            if let Some(partition) = partition {
-                assert_eq!(partition.requires_state_transfer(), requires_transfer);
-                assert_eq!(
-                    partition.consensus().awaits_recovery_view(),
-                    requires_transfer
-                );
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_legacy_epoch_when_loading_a_missing_singleton_should_preserve_the_clock_skew_allowance()
-     {
-        const EPOCH: u64 = 20_000_000;
-        for (created_at, served) in [(EPOCH - 10_000_001, false), (EPOCH - 10_000_000, true)] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let partitions = solo_partitions(&config);
-            let system = config.get_system_path();
-            std::fs::create_dir_all(&system).unwrap();
-            partitions::write_revision_record(&system, LEGACY_STORAGE_EPOCH, EPOCH)
-                .await
-                .unwrap();
-            date_storage_older_than_its_records(&system).await.unwrap();
-            record_storage_revision(&system, 9).await.unwrap();
-            let namespace = IggyNamespace::new(1, 1, 0);
-            let (loaded, _) = load_partition_or_fence(
-                &config,
-                StorageDates::read(&system).await.unwrap(),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition {
-                    created_op: 7,
-                    ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
-                },
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(1),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .unwrap();
-            assert_eq!(loaded.is_some(), served);
-            assert_eq!(partitions.is_tombstoned(&namespace), !served);
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_damaged_storage_revision_when_reading_should_refuse_the_record() {
-        let root = tempfile::tempdir().expect("system directory");
-        let directory = root.path().to_str().expect("directory path");
-        record_storage_revision(directory, 23)
-            .await
-            .expect("publish revision");
-        let path = root.path().join(STORAGE_REVISION_FILE);
-        let mut bytes = std::fs::read(&path).expect("record");
-        bytes[8] = 0;
-        std::fs::write(path, bytes).expect("damage the cutoff");
-        assert!(storage_revision(directory).await.is_err());
-    }
-
-    #[compio::test]
-    async fn given_a_damaged_storage_birth_when_reading_should_refuse_the_record() {
-        let root = tempfile::tempdir().expect("system directory");
-        let directory = root.path().to_str().expect("directory path");
-        record_storage_revision(directory, 23)
-            .await
-            .expect("publish revision");
-        let path = root.path().join(STORAGE_BIRTH_FILE);
-        let mut bytes = std::fs::read(&path).expect("record");
-        bytes[0] ^= 1;
-        std::fs::write(path, bytes).expect("damage the birth");
-        assert!(StorageDates::read(directory).await.is_err());
-    }
-
-    #[compio::test]
-    async fn given_a_first_proof_when_its_revision_cannot_be_published_should_have_dated_the_disk()
-    {
-        let root = tempfile::tempdir().expect("system directory");
-        let directory = root.path().to_str().expect("directory path");
-        std::fs::create_dir(root.path().join(format!("{STORAGE_REVISION_FILE}.tmp")))
-            .expect("block the revision publish");
-
-        assert!(record_storage_revision(directory, 23).await.is_err());
-
-        let dates = StorageDates::read(directory).await.expect("storage dates");
-        assert_eq!((dates.revision, dates.birth), (None, Some(23)));
-    }
-
-    #[compio::test]
-    async fn given_a_disk_older_than_its_storage_records_when_building_a_copy_it_lacks_should_report_it_never_built()
-     {
-        const REVISION: u64 = 7;
-        const CUTOFF: u64 = 9;
-        let root = tempfile::tempdir().expect("data directory");
-        let config = solo_config(&root);
-        std::fs::create_dir_all(config.get_system_path()).expect("system directory");
-        date_storage_older_than_its_records(&config.get_system_path())
-            .await
-            .expect("date the upgraded disk");
-        record_storage_revision(&config.get_system_path(), CUTOFF)
-            .await
-            .expect("first proof after the upgrade");
-
-        let partition = build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(&config),
-            IggyNamespace::new(1, 1, 0),
-            Arc::new(PartitionStats::default()),
-            REVISION,
-            CUTOFF,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
-            ReplicaSet::all(REPLICAS),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .expect("build the copy");
-
-        assert!(!partition.consensus().holds_history_record());
-        assert!(
-            !partition.consensus().history_gone(),
-            "a copy this upgraded disk never built is not one a replaced disk held"
-        );
-    }
-
-    #[compio::test]
-    async fn given_a_foreign_legacy_partition_without_a_wal_when_recovering_should_withhold_its_vote()
-     {
-        let root = tempfile::tempdir().expect("data directory");
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let revision = 17;
-        let source = config.get_partition_path(2, 3, 0);
-        let directory = config.get_partition_path(1, 1, 0);
-        let (store, _) = open_partition_superblock(&source, test_identity(), 0)
-            .await
-            .expect("foreign superblock");
-        let legacy = VsrState {
-            commit_max: 0,
-            ..recorded_state(1, 1)
-        };
-        store
-            .write(&legacy.to_bytes())
-            .await
-            .expect("foreign durable view");
-        drop(store);
-        std::fs::create_dir_all(
-            std::path::Path::new(&directory)
-                .parent()
-                .expect("topic directory"),
-        )
-        .expect("target directory");
-        std::fs::rename(&source, &directory).expect("misplaced partition directory");
-        std::fs::create_dir_all(config.get_system_path()).expect("system directory");
-        record_storage_revision(&config.get_system_path(), revision)
-            .await
-            .expect("recovered metadata head");
-        let partitions = solo_partitions(&config);
-        let (partition, _) = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), revision, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            &partitions,
-            None,
-        )
-        .await
-        .expect("open for recovery");
-        let partition = partition.expect("fenced recovery member");
-        assert!(partition.requires_state_transfer());
-        assert!(partition.consensus().awaits_recovery_view());
-        assert!(!partition.consensus().recovery_election_allowed());
-    }
-
-    #[compio::test]
-    async fn given_uninitialized_replica_when_booting_should_finish_initialization() {
-        Box::pin(assert_uninitialized_partition_recovers(REPLICAS)).await;
-    }
-
-    async fn assert_uninitialized_partition_recovers(replica_count: u8) {
-        const REVISION: u64 = 7;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for interrupted in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let partitions = solo_partitions(&config);
-            let directory = config.get_partition_path(1, 1, 0);
-            if interrupted {
-                create_partition_file_hierarchy(1, 1, 0, partitions.config())
-                    .await
-                    .unwrap();
-                record_created_revision(&directory, REVISION).await.unwrap();
-                open_partition_superblock(
-                    &directory,
-                    ReplicaIdentity {
-                        cluster: CLUSTER,
-                        replica_id: 0,
-                        replica_count,
-                    },
-                    0,
-                )
-                .await
-                .unwrap();
-            }
-            let recovered = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(replica_count),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap()
-            .expect("a partition that never initialized must finish its committed creation");
-            assert!(
-                !recovered.requires_state_transfer(),
-                "first initialization has no missing history to transfer; interrupted={interrupted}"
-            );
-            assert!(
-                journal::PartitionPrepareJournal::has_published_frontier(
-                    &Path::new(&directory).join(format!("prepares-{REVISION}"))
-                )
-                .await
-                .unwrap()
-            );
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_copy_restored_from_before_its_initialization_record_when_loading_should_recover_its_view()
-     {
-        const REVISION: u64 = 7;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let root = tempfile::tempdir().expect("data directory");
-        let config = solo_config(&root);
-        let partitions = solo_partitions(&config);
-        let built = build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            partitions.config(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            REVISION,
-            0,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .expect("first build");
-        assert!(!built.consensus().awaits_recovery_view());
-        drop(built);
-        std::fs::remove_dir_all(partition_initialization_path(
-            &config.get_system_path(),
-            namespace,
-        ))
-        .expect("an image taken before the initialization record");
-
-        let (loaded, _) = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            &partitions,
-            None,
-        )
-        .await
-        .expect("load the restored image");
-
-        let loaded = loaded.expect("a copy with its prepare WAL loads");
-        assert!(
-            loaded.consensus().awaits_recovery_view(),
-            "a published WAL frontier proves an earlier life that may have acknowledged"
-        );
-        assert!(
-            loaded.consensus().is_storage_recovering(),
-            "its votes stay untrusted until it holds a proven log"
-        );
-    }
-
-    #[compio::test]
-    async fn given_initialized_partition_when_directory_lost_should_preserve_recovery_fence() {
-        const REVISION: u64 = 7;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for replica_count in [1, REPLICAS] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let partitions = solo_partitions(&config);
-            let initialized = build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                partitions.config(),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                REVISION,
-                0,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(replica_count),
-                0,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap();
-            drop(initialized);
-            std::fs::remove_dir_all(config.get_partition_path(1, 1, 0)).unwrap();
-            let recovered = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(replica_count),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap();
-            if replica_count == 1 {
-                assert!(
-                    recovered.is_none(),
-                    "a singleton must not hide lost history"
-                );
-            } else {
-                assert!(recovered.unwrap().requires_state_transfer());
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn given_storage_younger_than_an_unrecorded_partition_when_loading_should_refuse_a_singleton_and_rebuild_a_wider_member_as_lost()
-     {
-        const REVISION: u64 = 7;
-        const CUTOFF: u64 = 9;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for stale_record in [false, true] {
-            for (replica_count, birth, created_op, served, lost) in [
-                (1, CUTOFF, CUTOFF, false, true),
-                (1, CUTOFF - 1, CUTOFF, true, false),
-                (1, CUTOFF, CUTOFF + 1, true, false),
-                (REPLICAS, CUTOFF, CUTOFF, true, true),
-                (REPLICAS, CUTOFF, CUTOFF + 1, true, false),
-            ] {
-                let root = tempfile::tempdir().unwrap();
-                let config = solo_config(&root);
-                let partitions = solo_partitions(&config);
-                std::fs::create_dir_all(config.get_system_path()).unwrap();
-                for revision in [birth, STORAGE_REVISION_PENDING, CUTOFF] {
-                    record_storage_revision(&config.get_system_path(), revision)
-                        .await
-                        .unwrap();
-                }
-                if stale_record {
-                    let directory = config.get_partition_path(1, 1, 0);
-                    std::fs::create_dir_all(&directory).unwrap();
-                    record_created_revision(&directory, REVISION - 1)
-                        .await
-                        .unwrap();
-                    record_partition_initialization(&config, namespace, REVISION - 1)
-                        .await
-                        .unwrap();
-                }
-                let loaded = load_partition_or_fence(
-                    &config,
-                    StorageDates::read(&config.get_system_path())
-                        .await
-                        .expect("storage dates"),
-                    namespace,
-                    Arc::new(PartitionStats::default()),
-                    &Partition {
-                        created_op,
-                        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
-                    },
-                    TopicRuntimeOptions::default(),
-                    CLUSTER,
-                    0,
-                    ReplicaSet::all(replica_count),
-                    Rc::new(IggyMessageBus::new(0)),
-                    &partitions,
-                    None,
-                )
-                .await
-                .map(|(partition, _)| partition)
-                .unwrap();
-                let context = format!(
-                    "replicas={replica_count} birth={birth} created_op={created_op} stale={stale_record}"
-                );
-                assert_eq!(loaded.is_some(), served, "{context}");
-                if served && replica_count == 1 {
-                    assert!(
-                        !partition_needs_initialization(&config, namespace, REVISION)
-                            .await
-                            .unwrap(),
-                        "{context}"
-                    );
-                }
-                assert_eq!(partitions.is_tombstoned(&namespace), !served, "{context}");
-                if let Some(partition) = loaded
-                    && replica_count > 1
-                {
-                    assert_eq!(partition.requires_state_transfer(), lost, "{context}");
-                    assert_eq!(
-                        partition.consensus().recovery_election_allowed(),
-                        !lost,
-                        "{context}: a lost copy elects nothing on its empty log"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The reconciler's path: a partition whose directory went with the
-    /// storage reaches the fresh build. Boot's loader sends it there too.
-    #[compio::test]
-    async fn given_storage_younger_than_an_unrecorded_partition_when_building_fresh_should_refuse_a_singleton_and_keep_a_wider_member_out_of_elections()
-     {
-        const REVISION: u64 = 7;
-        const CUTOFF: u64 = 9;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for (replica_count, birth, created_op, built, lost) in [
-            (1, CUTOFF, CUTOFF, false, true),
-            (1, CUTOFF - 1, CUTOFF, true, false),
-            (1, CUTOFF, CUTOFF + 1, true, false),
-            (REPLICAS, CUTOFF, CUTOFF, true, true),
-            (REPLICAS, CUTOFF, CUTOFF + 1, true, false),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            std::fs::create_dir_all(config.get_system_path()).unwrap();
-            for revision in [birth, STORAGE_REVISION_PENDING, CUTOFF] {
-                record_storage_revision(&config.get_system_path(), revision)
-                    .await
-                    .unwrap();
-            }
-            let result = build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &solo_partitions_config(&config),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                REVISION,
-                created_op,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(replica_count),
-                0,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await;
-            let context = format!("replicas={replica_count} birth={birth} created_op={created_op}");
-            match result {
-                Ok(partition) => {
-                    assert!(built, "{context}");
-                    if replica_count == 1 {
-                        assert!(
-                            !partition_needs_initialization(&config, namespace, REVISION)
-                                .await
-                                .unwrap(),
-                            "{context}"
-                        );
-                    }
-                    assert_eq!(partition.requires_state_transfer(), lost, "{context}");
-                    assert_eq!(
-                        partition.consensus().recovery_election_allowed(),
-                        !lost,
-                        "{context}"
-                    );
-                }
-                Err(error) => {
-                    assert!(!built, "{context}");
-                    assert!(
-                        matches!(error, ServerError::PartitionLostWithStorage { .. }),
-                        "{context}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// A lost wider member's copy of a partition its disk saw created reports
-    /// no history record, so a roster that never initialized the partition can
-    /// elect it fresh, until the mark is cleared before its first
-    /// acknowledgement. A copy possibly lost with an earlier disk reports that separately.
-    #[compio::test]
-    async fn given_a_lost_wider_member_when_built_should_hold_no_history_record_until_its_mark_is_cleared()
-     {
-        const REVISION: u64 = 7;
-        const CUTOFF: u64 = 9;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let mut lost_config = None;
-        for (created_op, birth, lost, gone) in [
-            (CUTOFF + 1, CUTOFF, false, false),
-            (CUTOFF, CUTOFF - 1, true, false),
-            (CUTOFF, CUTOFF, true, true),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            std::fs::create_dir_all(config.get_system_path()).unwrap();
-            for revision in [birth, CUTOFF] {
-                record_storage_revision(&config.get_system_path(), revision)
-                    .await
-                    .unwrap();
-            }
-            let partition = build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &solo_partitions_config(&config),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                REVISION,
-                created_op,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(REPLICAS),
-                0,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                partition.consensus().holds_history_record(),
-                !lost,
-                "created at {created_op}, disk born at {birth}"
-            );
-            assert_eq!(partition.consensus().history_gone(), gone);
-            assert_ne!(partition.consensus().incarnation(), 0);
-            assert_eq!(
-                history_record_pending(&config, namespace, REVISION)
-                    .await
-                    .unwrap(),
-                lost
-            );
-            if lost {
-                lost_config = Some((root, config));
-            }
-        }
-        let (_root, config) = lost_config.expect("the lost case ran");
-
-        assert!(
-            mark_history_pending(&config, namespace, REVISION, false)
-                .await
-                .unwrap(),
-            "the next boot reads the mark the lost build left next to its record"
-        );
-        assert!(
-            !history_record_pending(&config, namespace, REVISION + 1)
-                .await
-                .unwrap(),
-            "a mark names one incarnation"
-        );
-        clear_history_pending(&config.get_system_path(), namespace)
-            .await
-            .unwrap();
-        assert!(
-            !mark_history_pending(&config, namespace, REVISION, false)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[compio::test]
-    async fn given_an_absent_history_mark_when_retrying_clear_should_require_its_directory_to_sync()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let system_path = root.path().to_str().unwrap();
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let directory = partition_initialization_path(system_path, namespace);
-        assert!(clear_history_pending(system_path, namespace).await.is_err());
-        std::fs::create_dir_all(directory).unwrap();
-        clear_history_pending(system_path, namespace).await.unwrap();
-    }
-
-    /// The prepare WAL publishes its frontier as it opens, and a copy with a
-    /// frontier and no record boots as a first initialization. A lost build
-    /// that stops there must already have marked that it holds no history.
-    #[compio::test]
-    async fn given_a_lost_wider_member_when_its_build_stops_at_the_prepare_wal_should_have_marked_it()
-     {
-        const REVISION: u64 = 7;
-        const CUTOFF: u64 = 9;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        std::fs::create_dir_all(config.get_system_path()).unwrap();
-        for revision in [CUTOFF - 1, CUTOFF] {
-            record_storage_revision(&config.get_system_path(), revision)
-                .await
-                .unwrap();
-        }
-        let partition_dir = config.get_partition_path(
-            namespace.stream_id(),
-            namespace.topic_id(),
-            namespace.partition_id(),
-        );
-        std::fs::create_dir_all(&partition_dir).unwrap();
-        std::fs::write(
-            Path::new(&partition_dir).join(format!("prepares-{REVISION}")),
-            b"not a directory",
-        )
-        .unwrap();
-
-        let result = build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            REVISION,
-            CUTOFF,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
-            ReplicaSet::all(REPLICAS),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await;
-        assert!(result.is_err(), "the prepare WAL cannot open over a file");
-        assert!(
-            history_record_pending(&config, namespace, REVISION)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[compio::test]
-    async fn given_initialized_singleton_when_rebuilding_lost_directory_should_refuse() {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        drop(build_solo_partition(&config).await.unwrap());
-        std::fs::remove_dir_all(config.get_partition_path(1, 1, 0)).unwrap();
-        assert!(
-            build_solo_partition(&config).await.is_err(),
-            "reconciliation must not bypass the initialized partition's missing-history fence"
-        );
-    }
-
-    #[compio::test]
-    async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creation_floor() {
-        const CREATED_VIEW: u32 = 2;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for (use_loader, old_view) in [
-            (true, None),
-            (false, None),
-            (true, Some(CREATED_VIEW - 1)),
-            (false, Some(CREATED_VIEW - 1)),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let directory = config.get_partition_path(1, 1, 0);
-            let partitions_config = solo_partitions_config(&config);
-            let fresh = build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &partitions_config,
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                CREATED_VIEW,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap();
-            assert_eq!(fresh.consensus().view(), CREATED_VIEW);
-            assert!(fresh.consensus().needs_superblock_persist());
-            drop(fresh);
-
-            std::fs::remove_dir_all(Path::new(&directory).join("prepares-0")).unwrap();
-
-            if let Some(view) = old_view {
-                let (store, _) = open_partition_superblock(&directory, test_identity(), 0)
-                    .await
-                    .unwrap();
-                let state = VsrState {
-                    commit_max: 0,
-                    ..recorded_state(view, 0)
-                };
-                store.write(&state.to_bytes()).await.unwrap();
-            }
-
-            let recovered = if use_loader {
-                Box::pin(load_partition(
-                    &config,
-                    StorageDates::read(&config.get_system_path())
-                        .await
-                        .expect("storage dates"),
-                    &partitions_config,
-                    namespace,
-                    Arc::new(PartitionStats::default()),
-                    &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
-                    TopicRuntimeOptions::default(),
-                    CLUSTER,
-                    REPLICA,
-                    ReplicaSet::all(REPLICAS),
-                    Rc::new(IggyMessageBus::new(0)),
-                    None,
-                ))
-                .await
-            } else {
-                build_partition_fresh(
-                    &config,
-                    StorageDates::read(&config.get_system_path())
-                        .await
-                        .expect("storage dates"),
-                    &partitions_config,
-                    namespace,
-                    Arc::new(PartitionStats::default()),
-                    0,
-                    0,
-                    0,
-                    TopicRuntimeOptions::default(),
-                    CLUSTER,
-                    REPLICA,
-                    ReplicaSet::all(REPLICAS),
-                    CREATED_VIEW,
-                    Rc::new(IggyMessageBus::new(0)),
-                )
-                .await
-            }
-            .unwrap();
-            assert_eq!(
-                recovered.consensus().status(),
-                consensus::Status::Recovering
-            );
-            assert_eq!(
-                recovered.consensus().log_view(),
-                0,
-                "creation metadata must not certify the recovered log"
-            );
-            assert!(recovered.consensus().needs_superblock_persist());
-            assert_eq!(recovered.consensus().view(), CREATED_VIEW);
-            assert!(recovered.persist_superblock_if_needed().await);
-            assert!(!recovered.consensus().needs_superblock_persist());
-            drop(recovered);
-            let (_, recorded) =
-                open_partition_superblock(&directory, test_identity(), CREATED_VIEW)
-                    .await
-                    .unwrap();
-            let recorded = recorded.unwrap();
-            assert_eq!(recorded.view, CREATED_VIEW);
-            assert_eq!(recorded.log_view, 0);
-        }
-    }
-
-    #[compio::test]
-    async fn given_durable_state_below_creation_view_when_loading_should_refuse_unchanged() {
-        const CREATED_VIEW: u32 = 2;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for state in [recorded_state(1, 1), recorded_state(3, 1)] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let directory = config.get_partition_path(1, 1, 0);
-            let (store, _) = open_partition_superblock(&directory, test_identity(), 0)
-                .await
-                .unwrap();
-            store.write(&state.to_bytes()).await.unwrap();
-            drop(store);
-            let partitions = solo_partitions(&config);
-            let loaded = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap();
-            assert!(loaded.is_none());
-            assert!(partitions.is_tombstoned(&namespace));
-            let (_, recovered) = open_partition_superblock(&directory, test_identity(), 0)
-                .await
-                .unwrap();
-            assert_eq!(
-                recovered,
-                Some(state),
-                "refusal must preserve contradictory durable state"
-            );
-            assert!(!Path::new(&format!("{directory}.fenced.0")).exists());
-            assert!(matches!(
-                build_partition_fresh(
-                    &config,
-                    StorageDates::read(&config.get_system_path())
-                        .await
-                        .expect("storage dates"),
-                    partitions.config(),
-                    namespace,
-                    Arc::new(PartitionStats::default()),
-                    0,
-                    0,
-                    0,
-                    TopicRuntimeOptions::default(),
-                    CLUSTER,
-                    REPLICA,
-                    ReplicaSet::all(REPLICAS),
-                    CREATED_VIEW,
-                    Rc::new(IggyMessageBus::new(0)),
-                )
-                .await,
-                Err(ServerError::PartitionViewBelowCreation { .. }),
-            ));
-        }
-    }
-
-    #[compio::test]
-    async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unchanged() {
-        const CREATED_VIEW: u32 = 2;
-        const LOG_VIEW: u32 = 1;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let directory = config.get_partition_path(1, 1, 0);
-        let wal = Path::new(&directory).join("prepares-0");
-        create_dir_all(&directory).await.unwrap();
-        let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .unwrap();
-        journal.certify_log_view(LOG_VIEW, 0, 0).await.unwrap();
-        drop(journal);
-        let partitions = solo_partitions(&config);
-        let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW);
-        let runtime = TopicRuntimeOptions {
-            durability: iggy_common::Durability::Persisted,
-            preallocate_segments: Some(false),
-            ..Default::default()
-        };
-        let result = Box::pin(load_partition(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            partitions.config(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &metadata,
-            runtime,
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            None,
-        ))
-        .await;
-        assert!(matches!(
-            result,
-            Err(ServerError::PartitionWalViewBelowCreation {
-                dir,
-                log_view: LOG_VIEW,
-                created_view: CREATED_VIEW,
-            }) if dir == wal
-        ));
-        let loaded = load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &metadata,
-            runtime,
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            &partitions,
-            None,
-        )
-        .await
-        .map(|(partition, _)| partition)
-        .unwrap();
-        assert!(loaded.is_none());
-        assert!(partitions.is_tombstoned(&namespace));
-        assert!(!Path::new(&format!("{directory}.fenced.0")).exists());
-        let journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .unwrap();
-        assert_eq!(journal.certified_log_view(), Some(LOG_VIEW));
-    }
-
-    #[compio::test]
-    async fn given_a_record_under_another_configuration_when_loading_should_tombstone_before_consensus()
-     {
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let configured = |group: u64, writer: u8, nodes: &[u8]| {
-            let incarnations: Vec<_> = nodes
-                .iter()
-                .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
-                .collect();
-            VsrState {
-                replica_id: writer,
-                configuration: Some(Box::new(RecordedConfiguration {
-                    group,
-                    partition_incarnation: 0,
-                    configuration: GroupConfiguration::new(
-                        ConfigurationEpoch::from(1),
-                        ReplicaSet::new(nodes).expect("members"),
-                        &incarnations,
-                    )
-                    .expect("configuration"),
-                })),
-                ..recorded_state(1, 1)
-            }
-        };
-        let static_record = |writer: u8| VsrState {
-            replica_id: writer,
-            ..recorded_state(1, 1)
-        };
-        let cases = [
-            // Identical members reordered: member indices move, the count stays.
-            (static_record(1), 1, vec![2, 0, 1], true),
-            (
-                configured(namespace.inner(), 1, &[0, 1, 2]),
-                1,
-                vec![2, 0, 1],
-                true,
-            ),
-            // The middle member removed and a new one added: node 2 moves from
-            // member 2 to member 1 in a group of the same size.
-            (
-                configured(namespace.inner(), 2, &[0, 1, 2]),
-                2,
-                vec![0, 2, 3],
-                true,
-            ),
-            // A record copied from another group of the same size.
-            (
-                configured(IggyNamespace::new(1, 1, 1).inner(), 1, &[0, 1, 2]),
-                1,
-                vec![0, 1, 2],
-                true,
-            ),
-            (static_record(1), 1, vec![0, 1, 2], false),
-        ];
-        for (case, (record, self_node, members, refused)) in cases.into_iter().enumerate() {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let directory = config.get_partition_path(1, 1, 0);
-            let identity = ReplicaIdentity {
-                replica_id: self_node,
-                ..test_identity()
-            };
-            let (store, _) = open_partition_superblock(&directory, identity, 0)
-                .await
-                .unwrap();
-            store.write(&record.to_bytes()).await.unwrap();
-            drop(store);
-            open_partition_superblock(&directory, identity, 0)
-                .await
-                .expect("cluster, node id and group size alone accept the record");
-            let partitions = solo_partitions(&config);
-
-            let loaded = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                self_node,
-                ReplicaSet::new(&members).unwrap(),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap();
-
-            assert_eq!(loaded.is_none(), refused, "case {case}");
-            assert_eq!(partitions.is_tombstoned(&namespace), refused, "case {case}");
-            if let Some(loaded) = loaded {
-                assert!(loaded.requires_state_transfer());
-                assert!(!loaded.consensus().recovery_election_allowed());
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn given_directory_of_an_older_incarnation_when_loading_should_delete_it_and_probe() {
-        const LEFTOVER_REVISION: u64 = 1;
-        const CREATED_REVISION: u64 = 2;
-        const CREATED_VIEW: u32 = 2;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let directory = config.get_partition_path(1, 1, 0);
-        drop(build_incarnation(&config, LEFTOVER_REVISION, CREATED_VIEW).await);
-        // The deleted incarnation had moved past its creation view, so its
-        // superblock passes the creation floor and only the marker tells.
-        let leftover_view = CREATED_VIEW + 3;
-        let (store, _) = open_partition_superblock(&directory, test_identity(), 0)
-            .await
-            .unwrap();
-        store
-            .write(&recorded_state(leftover_view, leftover_view).to_bytes())
-            .await
-            .unwrap();
-        drop(store);
-        let partitions = solo_partitions(&config);
-
-        let partition = load_incarnation(&config, &partitions, CREATED_REVISION, CREATED_VIEW)
-            .await
-            .expect("a dead incarnation's directory must not fence the new one");
-        assert_eq!(
-            partition.consensus().view(),
-            CREATED_VIEW,
-            "the dead incarnation's view must not be adopted"
-        );
-        assert_eq!(
-            partition.consensus().status(),
-            consensus::Status::Recovering,
-            "a replica that found a leftover must not count toward quorums before a peer answers"
-        );
-        assert_eq!(partition.consensus().log_view(), 0);
-        drop(partition);
-        assert!(!partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)));
-        assert_eq!(
-            partitions::read_created_revision(&directory).await.unwrap(),
-            Some(CREATED_REVISION)
-        );
-        let (_, recorded) = open_partition_superblock(&directory, test_identity(), 0)
-            .await
-            .unwrap();
-        assert!(recorded.is_none_or(|state| state.view == CREATED_VIEW));
-    }
-
-    #[compio::test]
-    async fn given_directory_of_a_newer_incarnation_when_loading_should_defer_until_metadata_catches_up()
-     {
-        const COMMITTED_REVISION: u64 = 2;
-        const DIRECTORY_REVISION: u64 = 3;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let directory = config.get_partition_path(1, 1, 0);
-        drop(build_incarnation(&config, DIRECTORY_REVISION, 0).await);
-        let segment = solo_partitions_config(&config).get_messages_path(1, 1, 0, 0);
-        let partitions = solo_partitions(&config);
-
-        assert!(
-            load_incarnation(&config, &partitions, COMMITTED_REVISION, 0)
-                .await
-                .is_none()
-        );
-        assert!(
-            !partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)),
-            "a deferral must leave the namespace for a later pass"
-        );
-        assert_eq!(
-            partitions::read_created_revision(&directory).await.unwrap(),
-            Some(DIRECTORY_REVISION)
-        );
-        assert!(Path::new(&segment).exists());
-
-        assert!(
-            load_incarnation(&config, &partitions, DIRECTORY_REVISION, 0)
-                .await
-                .is_some(),
-            "once metadata names the directory's incarnation, it loads"
-        );
-    }
-
-    #[compio::test]
-    async fn given_retirement_fence_when_restarting_should_require_a_new_incarnation() {
-        const REVISION: u64 = 7;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        drop(build_incarnation(&config, REVISION, 0).await);
-        record_partition_retirement_fence(&config.get_system_path(), namespace, REVISION)
-            .await
-            .unwrap();
-        for directory_lost in [false, true] {
-            if directory_lost {
-                std::fs::remove_dir_all(config.get_partition_path(1, 1, 0)).unwrap();
-            }
-            let partitions = solo_partitions(&config);
-            assert!(
-                load_incarnation(&config, &partitions, REVISION, 0)
-                    .await
-                    .is_none()
-            );
-            assert_eq!(partitions.failed_revision(&namespace), Some(REVISION));
-            assert!(matches!(
-                build_partition_fresh(
-                    &config,
-                    StorageDates::read(&config.get_system_path())
-                        .await
-                        .expect("storage dates"),
-                    &solo_partitions_config(&config),
-                    namespace,
-                    Arc::new(PartitionStats::default()),
-                    REVISION,
-                    0,
-                    0,
-                    TopicRuntimeOptions::default(),
-                    CLUSTER,
-                    REPLICA,
-                    ReplicaSet::all(REPLICAS),
-                    0,
-                    Rc::new(IggyMessageBus::new(0)),
-                )
-                .await,
-                Err(ServerError::PartitionRetirementFenced { .. })
-            ));
-        }
-        drop(build_incarnation(&config, REVISION + 1, 0).await);
-        assert!(
-            load_incarnation(&config, &solo_partitions(&config), REVISION + 1, 0)
-                .await
-                .is_some()
-        );
-    }
-
-    #[compio::test]
-    async fn given_corrupt_retirement_fence_when_restarting_should_refuse_partition() {
-        const REVISION: u64 = 7;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        drop(build_incarnation(&config, REVISION, 0).await);
-        let directory = partition_initialization_path(&config.get_system_path(), namespace);
-        let (superblock, _) =
-            open_partition_superblock(&config.get_partition_path(1, 1, 0), test_identity(), 0)
-                .await
-                .unwrap();
-        superblock
-            .write(&recorded_state(13, 13).to_bytes())
-            .await
-            .unwrap();
-        drop(superblock);
-        std::fs::write(Path::new(&directory).join(RETIREMENT_FENCE_FILE), b"torn").unwrap();
-        let partitions = solo_partitions(&config);
-        assert!(
-            load_incarnation(&config, &partitions, REVISION, 0)
-                .await
-                .is_none()
-        );
-        assert_eq!(partitions.refused_view(&namespace, REVISION), Some(13));
-        assert!(
-            record_partition_retirement_fence(&config.get_system_path(), namespace, REVISION)
-                .await
-                .is_err()
-        );
-    }
-
-    #[compio::test]
-    async fn given_an_unreadable_superblock_when_loading_should_tombstone_only_a_singleton() {
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for count in [1, REPLICAS] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let partitions = solo_partitions(&config);
-            let directory = config.get_partition_path(1, 1, 0);
-            std::fs::create_dir_all(Path::new(&directory).join("superblock.a")).unwrap();
-            record_created_revision(&directory, 7).await.unwrap();
-            let loaded = load_partition_or_fence(
-                &config,
-                StorageDates::default(),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(count),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await;
-            if count == 1 {
-                assert!(matches!(loaded, Ok((None, _))));
-            } else {
-                assert!(matches!(
-                    loaded,
-                    Err(ServerError::PartitionSuperblockIo { .. })
-                ));
-            }
-            assert_eq!(partitions.is_tombstoned(&namespace), count == 1);
-        }
-    }
-
-    #[compio::test]
-    async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_error_without_tombstoning()
-     {
-        const OUTCOME_ENV: &str = "IGGY_TEST_SUPERBLOCK_DESCRIPTOR_OUTCOME";
-        // Only stdin, stdout and stderr sit below this limit, so every open fails.
-        const STANDARD_STREAMS: u64 = 3;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let Some(outcome) = std::env::var_os(OUTCOME_ENV) else {
-            // The descriptor limit binds the whole process, so the load runs in a child.
-            let directory = tempfile::tempdir().expect("tempdir");
-            let outcome = directory.path().join("outcome");
-            let probe = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args([
-                    "--exact",
-                    "partition_helpers::tests::given_no_free_descriptor_when_loading_a_singleton_should_return_the_error_without_tombstoning",
-                ])
-                .env(OUTCOME_ENV, &outcome)
-                .stdin(Stdio::null())
-                .output()
-                .expect("run the descriptor probe");
-            assert!(
-                probe.status.success(),
-                "descriptor probe failed: {}",
-                String::from_utf8_lossy(&probe.stderr)
-            );
-            assert_eq!(
-                std::fs::read_to_string(outcome).expect("read the probe outcome"),
-                format!("{:?}", (Some(Errno::EMFILE as i32), false))
-            );
-            return;
-        };
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let partitions = solo_partitions(&config);
-        let directory = config.get_partition_path(1, 1, 0);
-        std::fs::create_dir_all(&directory).expect("partition directory");
-        record_created_revision(&directory, 7)
-            .await
-            .expect("record the created revision");
-        // Opening the superblock sweeps this file right before it reads the first slot.
-        let leftover = Path::new(&directory).join("superblock.a.tmp");
-        std::fs::write(&leftover, b"").expect("leave a temporary slot");
-        let (soft_limit, hard_limit) =
-            getrlimit(Resource::RLIMIT_NOFILE).expect("descriptor limit");
-        let mut exhausted = false;
-        let partition = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0);
-        let mut load = pin!(load_partition_or_fence(
-            &config,
-            StorageDates::default(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &partition,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
-            ReplicaSet::all(1),
-            Rc::new(IggyMessageBus::new(0)),
-            &partitions,
-            None,
-        ));
-        let loaded = poll_fn(|context| {
-            if !exhausted && !leftover.exists() {
-                setrlimit(Resource::RLIMIT_NOFILE, STANDARD_STREAMS, hard_limit)
-                    .expect("lower the descriptor limit");
-                exhausted = true;
-            }
-            load.as_mut().poll(context)
-        })
-        .await;
-        setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit)
-            .expect("restore the descriptor limit");
-        let superblock_error = match loaded {
-            Err(ServerError::PartitionSuperblockIo { source, .. }) => source.raw_os_error(),
-            _ => None,
-        };
-        std::fs::write(
-            outcome,
-            format!(
-                "{:?}",
-                (superblock_error, partitions.is_tombstoned(&namespace))
-            ),
-        )
-        .expect("write the probe outcome");
-    }
-
-    #[compio::test]
-    async fn given_a_refused_copy_when_reading_its_superblock_should_report_its_own_view_or_the_creation_view()
-     {
-        const CREATED_VIEW: u32 = 5;
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let partition = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, CREATED_VIEW);
-        let own_record = recorded_state(13, 13).to_bytes();
-        let foreign_identity = VsrState {
-            cluster: CLUSTER + 1,
-            ..recorded_state(13, 13)
-        };
-        let foreign_group = VsrState {
-            configuration: Some(Box::new(RecordedConfiguration {
-                group: IggyNamespace::new(1, 2, 0).inner(),
-                partition_incarnation: partition.created_revision,
-                configuration: GroupConfiguration::derived(ReplicaSet::all(REPLICAS)),
-            })),
-            ..recorded_state(13, 13)
-        };
-        let flip_checksum: fn(&mut [u8]) = |bytes| {
-            let last = bytes.len() - 1;
-            bytes[last] ^= 1;
-        };
-        let unknown_version: fn(&mut [u8]) = |bytes| bytes[5] ^= 1;
-        for (case, record, damage, expected_view) in [
-            ("absent", None, None, CREATED_VIEW),
-            ("own record", Some(own_record.clone()), None, 13),
-            (
-                "checksum damage",
-                Some(own_record.clone()),
-                Some(flip_checksum),
-                CREATED_VIEW,
-            ),
-            (
-                "unknown format",
-                Some(own_record),
-                Some(unknown_version),
-                CREATED_VIEW,
-            ),
-            (
-                "foreign identity",
-                Some(foreign_identity.to_bytes()),
-                None,
-                CREATED_VIEW,
-            ),
-            (
-                "foreign group",
-                Some(foreign_group.to_bytes()),
-                None,
-                CREATED_VIEW,
-            ),
-            ("undecodable", Some(vec![0]), None, CREATED_VIEW),
-            (
-                "below creation",
-                Some(recorded_state(13, 1).to_bytes()),
-                None,
-                CREATED_VIEW,
-            ),
-        ] {
-            let root = tempfile::tempdir().expect("tempdir");
-            let config = solo_config(&root);
-            let directory = config.get_partition_path(1, 1, 0);
-            if let Some(record) = record {
-                let (superblock, _) = open_partition_superblock(&directory, test_identity(), 0)
-                    .await
-                    .expect("open the superblock");
-                superblock
-                    .write(&record)
-                    .await
-                    .expect("write the first slot");
-                superblock.write(&record).await.expect("write the record");
-            }
-            if let Some(damage) = damage {
-                let path = Path::new(&directory).join("superblock.a");
-                let mut bytes = std::fs::read(&path).expect("read the slot");
-                damage(&mut bytes);
-                std::fs::write(path, bytes).expect("damage one slot");
-            }
-            let view = refused_partition_view(
-                &config,
-                namespace,
-                &partition,
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-            )
-            .await
-            .expect("read the refused superblock");
-            assert_eq!(view, Some(expected_view), "{case}");
-        }
-    }
-
-    #[compio::test]
-    async fn given_no_recorded_revision_when_loading_should_record_the_committed_one() {
-        const CREATED_REVISION: u64 = 4;
-        for directory_exists in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let directory = config.get_partition_path(1, 1, 0);
-            if directory_exists {
-                // What an older server leaves: the same files, no marker.
-                drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-                std::fs::remove_file(Path::new(&directory).join(partitions::CREATED_REVISION_FILE))
-                    .unwrap();
-            }
-            let partitions = solo_partitions(&config);
-
-            assert!(
-                load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-                    .await
-                    .is_some()
-            );
-            assert_eq!(
-                partitions::read_created_revision(&directory).await.unwrap(),
-                Some(CREATED_REVISION)
-            );
-        }
-    }
-
-    #[compio::test]
-    async fn given_unreadable_recorded_revision_when_loading_should_tombstone_in_place() {
-        const CREATED_REVISION: u64 = 1;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let directory = config.get_partition_path(1, 1, 0);
-        drop(build_incarnation(&config, CREATED_REVISION, 0).await);
-        let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
-        std::fs::write(&marker, [0u8; 3]).unwrap();
-        let partitions = solo_partitions(&config);
-
-        assert!(
-            load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-                .await
-                .is_none()
-        );
-        assert!(partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)));
-        assert_eq!(std::fs::read(&marker).unwrap(), [0u8; 3]);
-        assert!(Path::new(&solo_partitions_config(&config).get_messages_path(1, 1, 0, 0)).exists());
-    }
-
-    #[compio::test]
-    async fn given_a_failed_hierarchy_sync_when_loading_should_leave_the_directory_unmarked() {
-        const CREATED_REVISION: u64 = 1;
-        const NOT_LISTABLE: u32 = 0o300;
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let directory = config.get_partition_path(1, 1, 0);
-        let parent = Path::new(&directory)
-            .parent()
-            .expect("a partition directory has a parent");
-        std::fs::create_dir_all(parent).unwrap();
-        let mode = std::fs::metadata(parent).unwrap().permissions().mode();
-        std::fs::set_permissions(parent, Permissions::from_mode(NOT_LISTABLE)).unwrap();
-        // Root opens the directory anyway, so nothing would fail its sync.
-        let blocked = std::fs::read_dir(parent).is_err();
-        let partitions = solo_partitions(&config);
-
-        let failed = try_load_incarnation(&config, &partitions, CREATED_REVISION, 0).await;
-        let marker = partitions::read_created_revision(&directory).await.unwrap();
-        std::fs::set_permissions(parent, Permissions::from_mode(mode)).unwrap();
-        if !blocked {
-            return;
-        }
-
-        assert!(failed.is_err(), "the parent directory cannot be synced");
-        assert_eq!(
-            marker, None,
-            "a marker must prove that the hierarchy sync finished"
-        );
-        assert!(
-            load_incarnation(&config, &partitions, CREATED_REVISION, 0)
-                .await
-                .is_some(),
-            "the retry repeats the sync"
-        );
-        assert_eq!(
-            partitions::read_created_revision(&directory).await.unwrap(),
-            Some(CREATED_REVISION)
-        );
-    }
-
-    #[compio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn given_creation_floor_when_replaying_certified_wal_should_preserve_history_and_view() {
-        const CREATED_VIEW: u32 = 2;
-        const LOG_VIEW: u32 = 5;
-        const PAYLOAD: &[u8] = b"certified-history";
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let runtime = TopicRuntimeOptions {
-            durability: iggy_common::Durability::Persisted,
-            preallocate_segments: Some(false),
-            ..Default::default()
-        };
-        for durable_view in [None, Some(LOG_VIEW + 1)] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            let partitions_config = solo_partitions_config(&config);
-            let fresh = build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &partitions_config,
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                runtime,
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                CREATED_VIEW,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap();
-            assert!(!fresh.requires_state_transfer());
-            assert_eq!(fresh.consensus().log_view(), CREATED_VIEW);
-            drop(fresh);
-            let directory = config.get_partition_path(1, 1, 0);
-            let mut messages = IggyMessages::with_capacity(1);
-            messages.push(IggyMessage {
-                header: IggyMessageHeader::default(),
-                payload: Bytes::from_static(PAYLOAD),
-                user_headers: None,
-            });
-            let batch = SendMessagesOwned::from_messages(namespace, &messages).unwrap();
-            let total = size_of::<PrepareHeader>() + batch.header.total_size();
-            let mut prepare = Message::<PrepareHeader>::new(total);
-            let body = &mut prepare.as_mut_slice()[size_of::<PrepareHeader>()..];
-            batch.header.encode_into(body);
-            body[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
-            let prepare = prepare.transmute_header(|_, header: &mut PrepareHeader| {
-                header.command = Command::Prepare;
-                header.operation = Operation::SendMessages;
-                header.cluster = CLUSTER;
-                header.group = namespace.inner();
-                header.view = LOG_VIEW;
-                header.op = 1;
-                header.commit = 1;
-                header.size = u32::try_from(total).unwrap();
-                header.checksum = header.identity_checksum();
-            });
-            let checksum = prepare.header().checksum;
-            let wal = Path::new(&directory).join("prepares-0");
-            let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-                .await
-                .unwrap();
-            journal.append(prepare.into_frozen()).await.unwrap();
-            journal
-                .certify_log_view(LOG_VIEW, 1, checksum)
-                .await
-                .unwrap();
-            drop(journal);
-            if let Some(view) = durable_view {
-                let (store, _) =
-                    open_partition_superblock(&directory, test_identity(), CREATED_VIEW)
-                        .await
-                        .unwrap();
-                let state = VsrState {
-                    commit_max: 1,
-                    ..recorded_state(view, LOG_VIEW)
-                };
-                store.write(&state.to_bytes()).await.unwrap();
-            }
-            let recovered = Box::pin(load_partition(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &partitions_config,
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
-                runtime,
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                Rc::new(IggyMessageBus::new(0)),
-                None,
-            ))
-            .await
-            .unwrap();
-            assert_eq!(
-                recovered.consensus().view(),
-                durable_view.unwrap_or(LOG_VIEW)
-            );
-            assert_eq!(recovered.consensus().log_view(), LOG_VIEW);
-            assert_eq!(recovered.consensus().sequencer().current_sequence(), 1);
-            assert_eq!(recovered.consensus().commit_max(), 1);
-            assert!(!recovered.requires_state_transfer());
-            let stored = recovered.log.journal().inner.repair_entry(1).unwrap();
-            assert!(
-                stored
-                    .as_slice()
-                    .windows(PAYLOAD.len())
-                    .any(|bytes| bytes == PAYLOAD)
-            );
-            drop(recovered);
-            let journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-                .await
-                .unwrap();
-            assert_eq!(journal.certified_log_view(), Some(LOG_VIEW));
-            assert_eq!(journal.head(), 1);
-        }
-    }
-
-    #[compio::test]
-    async fn missing_or_corrupt_retry_checkpoints_fence_only_the_partition() {
-        let namespace = IggyNamespace::new(1, 1, 0);
-        for checkpoint in [None, Some(b"corrupt receipt checkpoint".as_slice())] {
-            let root = tempfile::tempdir().unwrap();
-            let config = solo_config(&root);
-            drop(build_solo_partition(&config).await.unwrap());
-            let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
-            let wal = directory.join("prepares-0");
-            let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-                .await
-                .unwrap();
-            let identity = SessionIdentity {
-                client_id: 1,
-                session: 1,
-                metadata_watermark: 2,
-            };
-            let body = identity.to_bytes();
-            let total = size_of::<PrepareHeader>() + body.len();
-            let mut prepare = Message::<PrepareHeader>::new(total);
-            prepare.as_mut_slice()[size_of::<PrepareHeader>()..].copy_from_slice(&body);
-            let prepare = prepare.transmute_header(|_, header: &mut PrepareHeader| {
-                header.command = Command::Prepare;
-                header.operation = Operation::RetireSession;
-                header.cluster = CLUSTER;
-                header.group = namespace.inner();
-                header.op = 1;
-                header.retry_capacity = u32::try_from(config.partition.dedup_clients_max).unwrap();
-                header.client = message_bus::AUTO_COMMIT_CLIENT_ID;
-                header.session = 1;
-                header.request = identity.metadata_watermark;
-                header.size = u32::try_from(total).unwrap();
-                header.checksum = header.identity_checksum();
-            });
-            journal.append(prepare.into_frozen()).await.unwrap();
-            journal.checkpoint(1).await.unwrap();
-            drop(journal);
-            if let Some(checkpoint) = checkpoint {
-                std::fs::write(wal.join("receipts-1.checkpoint"), checkpoint).unwrap();
-            }
-            let partitions = solo_partitions(&config);
-            let outcome = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(1),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap();
-            assert!(
-                outcome.is_none(),
-                "unusable retry protection must refuse this partition"
-            );
-            assert!(wal.exists(), "refusal must retain the WAL evidence");
-            if let Some(checkpoint) = checkpoint {
-                assert_eq!(
-                    std::fs::read(wal.join("receipts-1.checkpoint")).unwrap(),
-                    checkpoint
-                );
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserve_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        drop(build_solo_partition(&config).await.unwrap());
-        let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
-        let log_path = directory.join("00000000000000000000.log");
-        let mut messages = IggyMessages::with_capacity(1);
-        messages.push(IggyMessage {
-            header: IggyMessageHeader::default(),
-            payload: Bytes::from_static(b"retained-without-retry-history"),
-            user_headers: None,
-        });
-        let batch = SendMessagesOwned::from_messages(namespace, &messages).unwrap();
-        let mut bytes = vec![0; batch.header.total_size()];
-        batch.header.encode_into(&mut bytes);
-        bytes[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
-        std::fs::write(&log_path, &bytes).unwrap();
-        std::fs::remove_dir_all(directory.join("prepares-0")).unwrap();
-
-        for _ in 0..2 {
-            let partitions = solo_partitions(&config);
-            let recovered = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-                TopicRuntimeOptions::default(),
-                CLUSTER,
-                0,
-                ReplicaSet::all(1),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap();
-            assert!(
-                recovered.is_none(),
-                "missing retry history must fence the partition"
-            );
-            assert_eq!(std::fs::read(&log_path).unwrap(), bytes);
-            assert!(!directory.join("prepares-0").exists());
-        }
-    }
-
-    /// The store may hold every segment this partition ever stored, and
-    /// still only a prefix of what it acknowledged, so a tiered partition
-    /// whose disk lost every `.log` is not rebuilt from it.
-    #[compio::test]
-    async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_refuse_without_planting_a_segment()
-     {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let runtime = TopicRuntimeOptions {
-            tiered_storage: true,
-            preallocate_segments: Some(false),
-            ..TopicRuntimeOptions::default()
-        };
-        drop(
-            build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &solo_partitions_config(&config),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                runtime,
-                CLUSTER,
-                0,
-                ReplicaSet::all(1),
-                0,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap(),
-        );
-        let partitions_config = solo_partitions_config(&config);
-        let directory = config.get_partition_path(1, 1, 0);
-        let log_path = partitions_config.get_messages_path(1, 1, 0, 0);
-        std::fs::remove_file(&log_path).unwrap();
-        assert!(!Path::new(&partitions::segment_chain::chain_path(&directory)).exists());
-        let view = StoreView {
-            request: StoreViewRequest {
-                prefix: partitions::object_prefix(namespace, 0),
-                from: 0,
-                front: 100,
-                local_sealed: Vec::new(),
-            },
-            listed: BTreeMap::new(),
-            logs: BTreeMap::new(),
-            manifest: ManifestRead::Absent,
-        };
-
-        for store_view in [None, Some(&view)] {
-            let partitions = solo_partitions(&config);
-            let (partition, chain) = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-                runtime,
-                CLUSTER,
-                0,
-                ReplicaSet::all(1),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                store_view,
-            )
-            .await
-            .unwrap();
-
-            assert!(partition.is_none());
-            assert_eq!(chain, ChainRecovery::Refused);
-            assert!(partitions.is_tombstoned(&namespace));
-            assert!(!Path::new(&log_path).exists(), "a segment was planted");
-            assert!(
-                !Path::new(&partitions::segment_chain::chain_path(&directory)).exists(),
-                "a chain was created"
-            );
-            assert!(
-                Path::new(&partitions_config.get_index_path(1, 1, 0, 0)).exists(),
-                "the index the loader found was swept"
-            );
-        }
-    }
-
-    #[compio::test]
-    async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let mut parent = 0;
-        let prepares = [0, 1].map(|offset| {
-            let prepare = send_prepare(&config, offset + 1, parent, offset);
-            parent = prepare.header().checksum;
-            prepare
-        });
-        let tail_body = prepares[1].as_slice()[size_of::<PrepareHeader>()..].to_vec();
-        // One batch fills a segment, so the second batch starts the next one.
-        let segment_size = IggyByteSize::from(tail_body.len() as u64);
-        let runtime = TopicRuntimeOptions {
-            durability: iggy_common::Durability::Persisted,
-            segment_size: Some(segment_size),
-            preallocate_segments: Some(false),
-            ..Default::default()
-        };
-        drop(
-            build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &solo_partitions_config(&config),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                runtime,
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                0,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap(),
-        );
-        let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
-        let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .unwrap();
-        for prepare in prepares {
-            journal.append(prepare.into_frozen()).await.unwrap();
-        }
-        let mut protection = OFFSETS_MAGIC.to_vec();
-        protection.push(OFFSETS_VERSION);
-        // next_offset, emptied_at, required_metadata_frontier
-        for value in [1_u64, 0, 0] {
-            protection.extend_from_slice(&value.to_le_bytes());
-        }
-        protection.extend_from_slice(
-            &u32::try_from(config.partition.dedup_clients_max)
-                .unwrap()
-                .to_le_bytes(),
-        );
-        protection.extend_from_slice(&[0; (ConsumerKind::COUNT + 1) * size_of::<u32>()]);
-        protection.extend_from_slice(&0_u32.to_le_bytes());
-        protection.push(0);
-        protection.extend_from_slice(&0_u32.to_le_bytes());
-        protection.push(0);
-        protection.extend_from_slice(&0_u128.to_le_bytes());
-        protection.extend_from_slice(&0_u32.to_le_bytes());
-        protection.extend_from_slice(&0_u64.to_le_bytes());
-        protection.extend_from_slice(&0_u32.to_le_bytes());
-        protection
-            .extend_from_slice(&consensus::state_artifact_checksum(&protection).to_le_bytes());
-        let mut checkpoint = RETRY_CHECKPOINT_MAGIC.to_vec();
-        checkpoint.extend_from_slice(&namespace.inner().to_le_bytes());
-        checkpoint.extend_from_slice(&0_u64.to_le_bytes());
-        checkpoint.extend_from_slice(&1_u64.to_le_bytes());
-        checkpoint.extend_from_slice(&protection);
-        checkpoint
-            .extend_from_slice(&consensus::state_artifact_checksum(&checkpoint).to_le_bytes());
-        std::fs::write(wal.join("receipts-1.checkpoint"), checkpoint).unwrap();
-        journal.checkpoint(1).await.unwrap();
-        drop(journal);
-        let partitions_config = solo_partitions_config(&config);
-        std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
-        std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
-        let partitions = solo_partitions(&config);
-        let partition = Box::pin(load_partition(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            partitions.config(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            runtime,
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            None,
-        ))
-        .await
-        .unwrap();
-        assert_eq!(partition.log.active_segment().start_offset, 1);
-        assert_eq!(partition.log.active_segment().size.as_bytes_u64(), 0);
-        assert!(partition.log.messages_writers().last().unwrap().is_none());
-        assert_eq!(
-            std::fs::read(partitions_config.get_messages_path(1, 1, 0, 1)).unwrap(),
-            tail_body
-        );
-        drop(partition);
-        let recovered = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .unwrap();
-        assert_eq!(recovered.head(), 2);
-        assert_eq!(
-            recovered.prepares().await.unwrap()[1].as_slice()[size_of::<PrepareHeader>()..],
-            tail_body
-        );
-    }
-
-    #[compio::test]
-    async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() {
-        let root = tempfile::tempdir().unwrap();
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let runtime = TopicRuntimeOptions {
-            durability: iggy_common::Durability::Persisted,
-            preallocate_segments: Some(false),
-            ..Default::default()
-        };
-        drop(
-            build_partition_fresh(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                &solo_partitions_config(&config),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                0,
-                0,
-                0,
-                runtime,
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                0,
-                Rc::new(IggyMessageBus::new(0)),
-            )
-            .await
-            .unwrap(),
-        );
-        let directory = config.get_partition_path(1, 1, 0);
-        let (store, _) = open_partition_superblock(&directory, test_identity(), 0)
-            .await
-            .unwrap();
-        let state = recorded_state(3, 2);
-        store.write(&state.to_bytes()).await.unwrap();
-        drop(store);
-        let frontier = Path::new(&directory).join("prepares-0/frontier");
-        let mut corrupt = std::fs::read(&frontier).unwrap();
-        // Every slot: the frontier alternates between two of them, and one
-        // damaged copy is recoverable by design, so damaging a single slot
-        // would open the partition instead of fencing it.
-        for slot in corrupt.chunks_mut(journal::partition_journal::PARTITION_WAL_BLOCK_SIZE) {
-            slot[0] ^= u8::MAX;
-        }
-        std::fs::write(&frontier, &corrupt).unwrap();
-        let partitions = solo_partitions(&config);
-        let metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
-
-        for _ in 0..2 {
-            let partition = load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &metadata,
-                runtime,
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            )
-            .await
-            .map(|(partition, _)| partition)
-            .unwrap()
-            .unwrap();
-            assert!(partition.requires_state_transfer());
-            assert!(partition.consensus().view() >= state.view);
-            let (_, recovered) = open_partition_superblock(&directory, test_identity(), 0)
-                .await
-                .unwrap();
-            assert_eq!(recovered.as_ref(), Some(&state));
-        }
-        assert_eq!(
-            std::fs::read(format!("{directory}.fenced.0/prepares-0/frontier")).unwrap(),
-            corrupt,
-        );
-    }
-
-    fn recorded_state(view: u32, log_view: u32) -> VsrState {
-        VsrState {
-            cluster: CLUSTER,
-            replica_id: REPLICA,
-            replica_count: REPLICAS,
-            view,
-            log_view,
-            commit_max: 42,
-            checkpoint_op: 0,
-            checkpoint_checksum: 0,
-            offset_frontier: 0,
-            offset_reserved: 0,
-            adopted_view: None,
-            storage_recovering: false,
-            configuration: None,
-        }
-    }
-
-    /// The solo shape the reservation is scoped to, with a claim already
-    /// recorded and nothing flushed behind it.
-    fn reserved_solo_state(reserved: u64) -> VsrState {
-        VsrState {
-            replica_id: 0,
-            replica_count: 1,
-            commit_max: 0,
-            offset_reserved: reserved,
-            ..recorded_state(0, 0)
-        }
-    }
-
-    fn partition_dir(root: &tempfile::TempDir) -> String {
-        root.path().join("partition").to_string_lossy().into_owned()
-    }
-
-    const fn test_identity() -> ReplicaIdentity {
-        ReplicaIdentity {
-            cluster: CLUSTER,
-            replica_id: REPLICA,
-            replica_count: REPLICAS,
-        }
-    }
-
-    /// The offset reservation is solo-only, so every test that touches it builds
-    /// under this identity.
-    const fn solo_identity() -> ReplicaIdentity {
-        ReplicaIdentity {
-            cluster: CLUSTER,
-            replica_id: 0,
-            replica_count: 1,
-        }
-    }
-
-    fn solo_config(root: &tempfile::TempDir) -> ServerConfig {
-        ServerConfig {
-            path: root.path().to_string_lossy().into_owned(),
-            ..ServerConfig::default()
-        }
-    }
-
-    async fn build_solo_partition(
-        config: &ServerConfig,
-    ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-        build_partition_fresh(
-            config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(config),
-            IggyNamespace::new(1, 1, 0),
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
-            ReplicaSet::all(1),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-    }
-
-    /// Rooted where `solo_config` puts the server's own paths, so the builder's
-    /// segment and offset directories land beside the superblock.
-    fn solo_partitions_config(config: &ServerConfig) -> PartitionsConfig {
-        PartitionsConfig {
-            messages_required_to_save: 1,
-            size_of_messages_required_to_save: IggyByteSize::from(1024_u64),
-            validate_checksum: true,
-            segment_size: IggyByteSize::from(1_048_576_u64),
-            preallocate_segments: false,
-            key_context: Arc::default(),
-            path_layout: PartitionPathLayout {
-                streams_root: config.get_streams_path(),
-            },
-        }
-    }
-
-    /// The container the loader tombstones into.
-    fn solo_partitions(config: &ServerConfig) -> IggyPartitions<Rc<IggyMessageBus>> {
-        IggyPartitions::new(ShardId::new(0), solo_partitions_config(config))
-    }
-
-    /// Builds partition 1/1/0 of a three-replica group fresh for the
-    /// incarnation created at `created_revision`.
-    async fn build_incarnation(
-        config: &ServerConfig,
-        created_revision: u64,
-        created_view: u32,
-    ) -> IggyPartition<Rc<IggyMessageBus>> {
-        build_partition_fresh(
-            config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(config),
-            IggyNamespace::new(1, 1, 0),
-            Arc::new(PartitionStats::default()),
-            created_revision,
-            0,
-            0,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            created_view,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .unwrap()
-    }
-
-    /// Loads partition 1/1/0 the way boot does, with committed metadata naming
-    /// the incarnation created at `created_revision`.
-    async fn load_incarnation(
-        config: &ServerConfig,
-        partitions: &IggyPartitions<Rc<IggyMessageBus>>,
-        created_revision: u64,
-        created_view: u32,
-    ) -> Option<IggyPartition<Rc<IggyMessageBus>>> {
-        try_load_incarnation(config, partitions, created_revision, created_view)
-            .await
-            .unwrap()
-    }
-
-    async fn try_load_incarnation(
-        config: &ServerConfig,
-        partitions: &IggyPartitions<Rc<IggyMessageBus>>,
-        created_revision: u64,
-        created_view: u32,
-    ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
-        let namespace = IggyNamespace::new(1, 1, 0);
-        load_partition_or_fence(
-            config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(
-                0,
-                namespace.inner(),
-                IggyTimestamp::now(),
-                created_revision,
-                created_view,
-            ),
-            TopicRuntimeOptions {
-                durability: iggy_common::Durability::Persisted,
-                consumer_offset_durability: iggy_common::Durability::Persisted,
-                ..TopicRuntimeOptions::default()
-            },
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            partitions,
-            None,
-        )
-        .await
-        .map(|(partition, _)| partition)
-    }
-
-    /// The reservation the partition left on disk, which is the only copy a
-    /// restart or a first send can read.
-    async fn recorded_reservation(dir: &str) -> u64 {
-        let (_store, recorded) = open_partition_superblock(dir, solo_identity(), 0)
-            .await
-            .expect("reopen the partition superblock");
-        recorded
-            .expect("a partition that recorded a reservation")
-            .offset_reserved
-    }
-
-    /// The create claims the first lease block, so the DURABLE record covers the
-    /// first send before it arrives. Asserting on the returned partition alone
-    /// would pass with no claim at all: the inline fence at the mint writes the
-    /// same block on the first send, which is exactly what this moves off the
-    /// append path.
-    #[compio::test]
-    async fn given_a_fresh_solo_partition_when_building_should_record_its_first_claim() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let dir = config.get_partition_path(1, 1, 0);
-
-        let partition = build_solo_partition(&config)
-            .await
-            .expect("build a fresh partition");
-        drop(partition);
-
-        assert_eq!(
-            recorded_reservation(&dir).await,
-            1 + u64::from(config.partition.offset_reservation_lease.get()),
-            "the create must leave a full lease block covering offset 0 on disk"
-        );
-    }
-
-    /// A rebuild that reads a reservation back must NAME its planted segment for
-    /// the append point. Named 0, the segment takes the first append's
-    /// `base_offset` of N instead, `rposition(|s| s.start_offset <= offset)`
-    /// routes every poll for `0..N-1` into it, and the next boot makes that
-    /// durable.
-    #[compio::test]
-    async fn given_a_recorded_reservation_when_building_fresh_should_plant_at_the_append_point() {
-        const RESERVED: u64 = 65_537;
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let dir = config.get_partition_path(1, 1, 0);
-
-        let (store, recovered) = open_partition_superblock(&dir, solo_identity(), 0)
-            .await
-            .expect("open a fresh partition superblock");
-        assert!(recovered.is_none());
-        store
-            .write(&reserved_solo_state(RESERVED).to_bytes())
-            .await
-            .expect("record the reservation");
-        drop(store);
-
-        let partition = build_solo_partition(&config)
-            .await
-            .expect("rebuild the partition over its recorded reservation");
-
-        assert_eq!(
-            partition.mint_frontier(),
-            RESERVED,
-            "the append point must resume above every offset the reservation covered"
-        );
-        assert_eq!(
-            partition.offset_frontier(),
-            0,
-            "nothing was flushed, so the committed frontier names no data"
-        );
-
-        let planted: Vec<String> = std::fs::read_dir(&dir)
-            .expect("list the partition dir")
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                (path.extension()? == "log")
-                    .then(|| path.file_name()?.to_str().map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
-        assert_eq!(
-            planted,
-            vec![format!("{RESERVED:0>20}.log")],
-            "the initial segment must be named for the append point, not offset 0"
-        );
-
-        drop(partition);
-        assert_eq!(
-            recorded_reservation(&dir).await,
-            RESERVED,
-            "a rebuild resumes ON its recorded reservation, so re-claiming here would \
-             burn a lease block and two fsyncs per rebuild"
-        );
-    }
-
-    /// One-message `SendMessages` prepare of partition 1/1/0 stamped at
-    /// `base_offset`, in the shape the partition WAL accepts.
-    fn send_prepare(
-        config: &ServerConfig,
-        op: u64,
-        parent: u128,
-        base_offset: u64,
-    ) -> Message<PrepareHeader> {
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let mut messages = IggyMessages::with_capacity(1);
-        messages.push(IggyMessage {
-            header: IggyMessageHeader::default(),
-            payload: Bytes::from_static(b"payload"),
-            user_headers: None,
-        });
-        let mut batch = SendMessagesOwned::from_messages(namespace, &messages).unwrap();
-        batch.header.base_offset = base_offset;
-        batch.header.batch_checksum = batch.header.checksum_for_blob(&batch.blob);
-        let total = size_of::<PrepareHeader>() + batch.header.total_size();
-        let mut prepare = Message::<PrepareHeader>::new(total);
-        let body = &mut prepare.as_mut_slice()[size_of::<PrepareHeader>()..];
-        batch.header.encode_into(body);
-        body[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
-        prepare.transmute_header(|_, header: &mut PrepareHeader| {
-            header.command = Command::Prepare;
-            header.operation = Operation::SendMessages;
-            header.cluster = CLUSTER;
-            header.group = namespace.inner();
-            header.op = op;
-            header.retry_capacity = u32::try_from(config.partition.dedup_clients_max).unwrap();
-            header.client = message_bus::AUTO_COMMIT_CLIENT_ID;
-            header.session = 1;
-            header.request = op;
-            header.parent = parent;
-            header.size = u32::try_from(total).unwrap();
-            header.checksum = header.identity_checksum();
-        })
-    }
-
-    /// A group that acks before it persists can record a frontier over a tail
-    /// that a crash then takes from this replica. Boot must leave the append
-    /// point on the log it recovered: the WAL only extends its own segment
-    /// tail, so a batch minted at the recorded frontier fences the partition.
-    #[compio::test]
-    async fn given_a_frontier_above_the_recovered_log_when_loading_a_replicated_durability_group_should_mint_at_the_wal_tail()
-     {
-        const RECOVERED_MESSAGES: u64 = 10;
-        const LOST_MESSAGES: u64 = 3;
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let dir = config.get_partition_path(1, 1, 0);
-        drop(build_incarnation(&config, 0, 0).await);
-        let wal = Path::new(&dir).join("prepares-0");
-        let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .expect("open the partition WAL");
-        let mut parent = 0;
-        for offset in 0..RECOVERED_MESSAGES {
-            let prepare = send_prepare(&config, offset + 1, parent, offset);
-            parent = prepare.header().checksum;
-            journal
-                .append(prepare.into_frozen())
-                .await
-                .expect("the WAL keeps the batch");
-        }
-        drop(journal);
-        let (store, _) = open_partition_superblock(&dir, test_identity(), 0)
-            .await
-            .expect("open the partition superblock");
-        store
-            .write(
-                &VsrState {
-                    commit_max: 0,
-                    offset_frontier: RECOVERED_MESSAGES + LOST_MESSAGES,
-                    ..recorded_state(0, 0)
-                }
-                .to_bytes(),
-            )
-            .await
-            .expect("record the frontier");
-        drop(store);
-
-        let partitions = solo_partitions(&config);
-        let mut partition = Box::pin(load_partition(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            partitions.config(),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            None,
-        ))
-        .await
-        .expect("load the partition");
-        let mint_frontier = partition.mint_frontier();
-        let op = RECOVERED_MESSAGES + 1;
-        partitions::Partition::append_messages(
-            &mut partition,
-            send_prepare(&config, op, parent, 0),
-        )
-        .await
-        .expect("the primary mints the next batch");
-        let minted = partition
-            .log
-            .journal()
-            .inner
-            .repair_entry(op)
-            .expect("the minted batch is journaled");
-        drop(partition);
-
-        let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .expect("reopen the partition WAL");
-        journal
-            .append(minted)
-            .await
-            .expect("the WAL must take the first batch a primary mints after boot");
-        assert_eq!(
-            mint_frontier, RECOVERED_MESSAGES,
-            "the recovered log sets the append point, not the recorded frontier"
-        );
-    }
-
-    /// Boot moves a refused chain of a wider group aside, and the rebuilt
-    /// replica waits for a state transfer. A persisted group anchors the
-    /// rebuild at its recorded frontier. A group that acks before it persists
-    /// must not: its record can name offsets that a crash took from every
-    /// member, and a replica at them refuses every offer of a group that
-    /// resumed below, so a group of two never commits again.
-    #[compio::test]
-    async fn given_a_recorded_frontier_when_rebuilding_a_refused_chain_of_a_wider_group_should_anchor_only_a_persisted_durability_group()
-     {
-        const FRONTIER: u64 = 13;
-        for (durability, anchor) in [
-            (iggy_common::Durability::Persisted, FRONTIER),
-            (iggy_common::Durability::Replicated, 0),
-        ] {
-            let root = tempfile::tempdir().expect("tempdir");
-            let config = solo_config(&root);
-            let partitions_config = solo_partitions_config(&config);
-            let namespace = IggyNamespace::new(1, 1, 0);
-            let dir = config.get_partition_path(1, 1, 0);
-            drop(build_incarnation(&config, 0, 0).await);
-            // Without a WAL that owns the tail, an empty segment below another
-            // one is a chain that boot refuses.
-            std::fs::remove_dir_all(Path::new(&dir).join("prepares-0")).expect("remove the WAL");
-            std::fs::File::create(partitions_config.get_messages_path(1, 1, 0, 1))
-                .expect("second empty segment log");
-            let (store, _) = open_partition_superblock(&dir, test_identity(), 0)
-                .await
-                .expect("open the partition superblock");
-            store
-                .write(
-                    &VsrState {
-                        commit_max: 0,
-                        offset_frontier: FRONTIER,
-                        ..recorded_state(0, 0)
-                    }
-                    .to_bytes(),
-                )
-                .await
-                .expect("record the frontier");
-            drop(store);
-
-            let partitions = solo_partitions(&config);
-            let partition = Box::pin(load_partition_or_fence(
-                &config,
-                StorageDates::read(&config.get_system_path())
-                    .await
-                    .expect("storage dates"),
-                namespace,
-                Arc::new(PartitionStats::default()),
-                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-                TopicRuntimeOptions {
-                    durability,
-                    ..TopicRuntimeOptions::default()
-                },
-                CLUSTER,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-                Rc::new(IggyMessageBus::new(0)),
-                &partitions,
-                None,
-            ))
-            .await
-            .map(|(partition, _)| partition)
-            .expect("boot rebuilds the refused chain")
-            .expect("the rebuilt partition");
-
-            assert!(
-                std::fs::metadata(format!("{dir}.fenced.0")).is_ok(),
-                "{durability:?}: boot did not refuse the chain, so this is not a rebuild"
-            );
-            assert!(partition.requires_state_transfer(), "{durability:?}");
-            assert_eq!(partition.offset_frontier(), anchor, "{durability:?}");
-            assert_eq!(partition.mint_frontier(), anchor, "{durability:?}");
-            assert_eq!(
-                partition.log.active_segment().start_offset,
-                anchor,
-                "{durability:?}: the chain must be planted where the counters resume"
-            );
-        }
-    }
-
-    /// A stored consumer offset can name a message that only the WAL holds.
-    /// The clamp removes an offset above everything the partition minted, in
-    /// its file too, so the loader must replay the WAL before it clamps.
-    #[compio::test]
-    async fn given_a_stored_consumer_offset_inside_wal_data_when_loading_should_keep_the_offset() {
-        const WAL_MESSAGES: u64 = 10;
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let partitions_config = solo_partitions_config(&config);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        drop(build_incarnation(&config, 0, 0).await);
-        let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
-        let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-            .await
-            .expect("open the partition WAL");
-        let mut parent = 0;
-        for offset in 0..WAL_MESSAGES {
-            let prepare = send_prepare(&config, offset + 1, parent, offset);
-            parent = prepare.header().checksum;
-            journal
-                .append(prepare.into_frozen())
-                .await
-                .expect("the WAL keeps the batch");
-        }
-        drop(journal);
-        let offset_file = store_consumer_offset(&partitions_config).await;
-
-        let partition = Box::pin(load_partition(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &partitions_config,
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            REPLICA,
-            ReplicaSet::all(REPLICAS),
-            Rc::new(IggyMessageBus::new(0)),
-            None,
-        ))
-        .await
-        .expect("load the partition");
-
-        assert_eq!(partition.mint_frontier(), WAL_MESSAGES);
-        assert_eq!(
-            partition
-                .consumer_offsets
-                .borrow()
-                .get(&STORED_CONSUMER_ID)
-                .map(|offset| offset.offset.load(Ordering::Relaxed)),
-            Some(STORED_OFFSET),
-            "boot clamped an offset inside the WAL data"
-        );
-        assert!(Path::new(&offset_file).exists());
-    }
-
-    /// Boot moves a refused chain of a wider group aside, and the rebuilt
-    /// replica waits for a state transfer with counters at 0. Its stored
-    /// consumer offsets are its only proof that the group committed a message,
-    /// so the rebuild must not clamp them away.
-    #[compio::test]
-    async fn given_a_stored_consumer_offset_when_rebuilding_a_refused_chain_of_a_wider_group_should_keep_the_offset()
-     {
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let partitions_config = solo_partitions_config(&config);
-        let dir = config.get_partition_path(1, 1, 0);
-        drop(build_incarnation(&config, 0, 0).await);
-        // Without a WAL that owns the tail, an empty segment below another one
-        // is a chain that boot refuses.
-        std::fs::remove_dir_all(Path::new(&dir).join("prepares-0")).expect("remove the WAL");
-        std::fs::File::create(partitions_config.get_messages_path(1, 1, 0, 1))
-            .expect("second empty segment log");
-        let offset_file = store_consumer_offset(&partitions_config).await;
-
-        let partitions = solo_partitions(&config);
-        let partition = load_incarnation(&config, &partitions, 0, 0)
-            .await
-            .expect("boot rebuilds the refused chain");
-
-        assert!(
-            std::fs::metadata(format!("{dir}.fenced.0")).is_ok(),
-            "boot did not refuse the chain, so this is not a rebuild"
-        );
-        assert!(partition.requires_state_transfer());
-        assert_eq!(
-            partition.occupied_consumer_offset_count(ConsumerKind::Consumer),
-            1
-        );
-        assert!(
-            Path::new(&offset_file).exists(),
-            "the rebuild removed the offset file of a replica that waits for a transfer"
-        );
-    }
-
-    const STORED_CONSUMER_ID: usize = 7;
-    const STORED_OFFSET: u64 = 4;
-
-    /// Stores offset [`STORED_OFFSET`] for consumer [`STORED_CONSUMER_ID`] of
-    /// partition 1/1/0 and returns the path of its file.
-    async fn store_consumer_offset(partitions_config: &PartitionsConfig) -> String {
-        let offset_file = format!(
-            "{}/{STORED_CONSUMER_ID}",
-            partitions_config.get_consumer_offsets_path(1, 1, 0)
-        );
-        partitions::offset_storage::persist_offset(&offset_file, STORED_OFFSET, true)
-            .await
-            .expect("store the consumer offset");
-        offset_file
-    }
-
-    /// The loader's fence-and-rebuild arm is the claim's SECOND caller. A
-    /// refused claim is a failed superblock write, not damage, so it has to come
-    /// back as an error every caller can retry: absorbing it into a tombstone
-    /// here would darken the namespace for the life of the process over a fault
-    /// the next attempt may not even hit.
-    #[compio::test]
-    async fn given_a_failing_claim_when_rebuilding_a_fenced_chain_should_refuse_not_tombstone() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let config = solo_config(&root);
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let dir = config.get_partition_path(1, 1, 0);
-        std::fs::create_dir_all(&dir).expect("partition dir");
-        let partitions_config = solo_partitions_config(&config);
-        // Two empty segments make the first a NON-tail empty, the refusal a solo
-        // group rebuilds through (zero recoverable bytes) instead of tombstoning
-        // where it stands.
-        for start_offset in [0, 1] {
-            std::fs::File::create(partitions_config.get_messages_path(1, 1, 0, start_offset))
-                .expect("empty segment log");
-        }
-        drop(
-            journal::PartitionPrepareJournal::open(
-                &Path::new(&dir).join("prepares-0"),
-                namespace.inner(),
-                0,
-            )
-            .await
-            .unwrap(),
-        );
-
-        let stats = Arc::new(PartitionStats::default());
-        let partitions = solo_partitions(&config);
-        let partition_metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
-        let mut loaded = Box::pin(load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::clone(&stats),
-            &partition_metadata,
-            TopicRuntimeOptions::default(),
-            CLUSTER,
-            0,
-            ReplicaSet::all(1),
-            Rc::new(IggyMessageBus::new(0)),
-            &partitions,
-            None,
-        ));
-        // Segment provisioning finishes before the claim's detached file-open
-        // task can run. Removing its directory here fails only that claim.
-        loop {
-            assert!(
-                futures::poll!(&mut loaded).is_pending(),
-                "the loader must reach the claim before completing"
-            );
-            if stats.segments_count_inconsistent() == 1 {
-                break;
-            }
-            server_common::yield_to_reactor().await;
-        }
-        let unavailable = root.path().join("unavailable-partition");
-        std::fs::rename(&dir, &unavailable).expect("make the claim's directory unavailable");
-        let loaded = loaded.await.map(|(partition, _)| partition);
-        std::fs::rename(&unavailable, &dir).expect("restore the partition directory");
-
-        match loaded {
-            Err(ServerError::PartitionOffsetReservationClaim { .. }) => {}
-            Err(other) => panic!("expected the claim's own refusal, got {other}"),
-            Ok(Some(_)) => panic!("the missing directory must fail the rebuild's claim"),
-            Ok(None) => panic!("a refused claim must reach the caller, not be absorbed here"),
-        }
-        assert!(
-            std::fs::metadata(format!("{dir}.fenced.0")).is_ok(),
-            "the quarantine must have run, or this asserts on the wrong arm"
-        );
-        assert!(
-            !partitions.is_tombstoned(&namespace),
-            "a transient write failure must leave the namespace materialisable"
-        );
-        assert_eq!(
-            stats.segments_count_inconsistent(),
-            0,
-            "the rebuild counted its initial segment before the claim refused, and the \
-             retry counts the same file again"
-        );
-    }
-
-    #[compio::test]
-    async fn given_fresh_partition_dir_when_superblock_opened_should_yield_no_state() {
-        let root = tempfile::tempdir().expect("tempdir");
-        // A not-yet-materialized directory must open as fresh, not error: the
-        // helper creates it, since a follower can reach load before its first
-        // segment write.
-        let (_store, recovered) =
-            open_partition_superblock(&partition_dir(&root), test_identity(), 0)
-                .await
-                .expect("open a fresh partition superblock");
-        assert!(
-            recovered.is_none(),
-            "an empty superblock is a fresh group, never an error"
-        );
-    }
-
-    #[compio::test]
-    async fn given_recorded_view_when_superblock_reopened_should_recover_state() {
-        for (view, log_view, created_view) in [(3, 2, 2), (2, 0, 2), (0, 0, 0)] {
-            let root = tempfile::tempdir().expect("tempdir");
-            let dir = partition_dir(&root);
-            let (store, recovered) = open_partition_superblock(&dir, test_identity(), created_view)
-                .await
-                .expect("first open");
-            assert!(recovered.is_none());
-            let state = recorded_state(view, log_view);
-            store
-                .write(&state.to_bytes())
-                .await
-                .expect("record the advanced view");
-            drop(store);
-
-            let (_store, recovered) =
-                open_partition_superblock(&dir, test_identity(), created_view)
-                    .await
-                    .expect("reopen after a restart");
-            assert_eq!(
-                recovered,
-                Some(state),
-                "a restarted partition must recover exactly its recorded state"
-            );
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_configured_record_when_a_crash_hits_each_publish_boundary_should_resolve_one_generation_or_refuse()
-     {
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let incarnations: Vec<_> = (0..3)
-            .map(|node| StorageIncarnation::from(100 + node))
-            .collect();
-        let static_record = recorded_state(1, 1);
-        let configured = VsrState {
-            configuration: Some(Box::new(RecordedConfiguration {
-                group: namespace.inner(),
-                partition_incarnation: 0,
-                configuration: GroupConfiguration::new(
-                    ConfigurationEpoch::from(1),
-                    ReplicaSet::all(REPLICAS),
-                    &incarnations,
-                )
-                .expect("configuration"),
-            })),
-            ..recorded_state(2, 2)
-        };
-        let root = tempfile::tempdir().expect("tempdir");
-        let dir = partition_dir(&root);
-        let (store, _) = open_partition_superblock(&dir, test_identity(), 0)
-            .await
-            .expect("first open");
-        store
-            .write(&static_record.to_bytes())
-            .await
-            .expect("static record");
-        drop(store);
-
-        // Before the rename only a temporary file holds the configured record.
-        std::fs::write(
-            Path::new(&dir).join("superblock.b.tmp"),
-            &configured.to_bytes()[..40],
-        )
-        .expect("torn temporary file");
-        let (store, recovered) = open_partition_superblock(&dir, test_identity(), 0)
-            .await
-            .expect("reopen after a crash before the rename");
-        assert_eq!(recovered.as_ref(), Some(&static_record));
-        assert!(!Path::new(&dir).join("superblock.b.tmp").exists());
-
-        // After the rename the configured record is the one generation, and
-        // the static assignment refuses to vote under it.
-        store
-            .write(&configured.to_bytes())
-            .await
-            .expect("configured record");
-        drop(store);
-        let (_, recovered) = open_partition_superblock(&dir, test_identity(), 0)
-            .await
-            .expect("reopen after the rename");
-        assert_eq!(recovered.as_ref(), Some(&configured));
-        assert!(matches!(
-            validate_recorded_group(
-                &dir,
-                recovered.as_ref().expect("recovered"),
-                namespace,
-                0,
-                REPLICA,
-                ReplicaSet::all(REPLICAS),
-            ),
-            Err(ServerError::PartitionSuperblockIdentityMismatch {
-                field: IdentityField::ConfigurationEpoch,
-                ..
-            })
-        ));
-
-        // A newest slot that no longer verifies never falls back to the older one.
-        let newest = Path::new(&dir).join("superblock.b");
-        let mut bytes = std::fs::read(&newest).expect("newest slot");
-        let last = bytes.len() - 1;
-        bytes[last] ^= 1;
-        std::fs::write(&newest, bytes).expect("corrupt the newest slot");
-        assert!(matches!(
-            open_partition_superblock(&dir, test_identity(), 0).await,
-            Err(ServerError::PartitionSuperblockUnverifiable { .. })
-        ));
-    }
-
-    #[compio::test]
-    async fn given_foreign_cluster_record_when_superblock_opened_should_refuse_boot() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let dir = partition_dir(&root);
-        let (store, _) = open_partition_superblock(&dir, test_identity(), 0)
-            .await
-            .expect("first open");
-        let foreign = VsrState {
-            cluster: CLUSTER + 1,
-            ..recorded_state(1, 1)
-        };
-        store
-            .write(&foreign.to_bytes())
-            .await
-            .expect("record a foreign identity");
-        drop(store);
-
-        let refused = open_partition_superblock(&dir, test_identity(), 0).await;
-
-        match refused {
-            Err(ServerError::PartitionSuperblockIdentityMismatch { field, .. }) => {
-                assert_eq!(field, IdentityField::Cluster);
-            }
-            Err(other) => panic!("expected an identity mismatch, got {other}"),
-            Ok(_) => panic!("a copied or misplaced partition directory must refuse boot"),
-        }
-    }
-}
+mod tests;

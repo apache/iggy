@@ -69,7 +69,7 @@ impl Advertisement {
     clippy::unused_async,
     reason = "the shared handler signature, kept until a handler awaits the bridge"
 )]
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,

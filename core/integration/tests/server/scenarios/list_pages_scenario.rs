@@ -21,7 +21,6 @@ use crate::server::scenarios::create_client;
 use crate::server::scenarios::permissions_scenario::assert_error_code;
 use iggy::prelude::*;
 use integration::harness::{TestHarness, login_root};
-use std::cell::Cell;
 
 const STREAM: &str = "pages-stream";
 const TOPIC: &str = "pages-topic";
@@ -341,8 +340,8 @@ async fn assert_walks_across_deletes(client: &IggyClient) {
         .await
         .expect("delete the stream during the walk");
     assert_error_code(
-        client.get_topics_page(&parent, &next).await,
-        IggyError::StreamIdNotFound(Identifier::default()),
+        &client.get_topics_page(&parent, &next).await,
+        &IggyError::StreamIdNotFound(Identifier::default()),
         "a topics page after its stream was deleted",
     );
 }
@@ -358,13 +357,13 @@ async fn assert_page_refusals(
         ..PageQuery::default()
     };
     assert_error_code(
-        root.get_partitions_page(stream_id, topic_id, &empty).await,
-        IggyError::InvalidCommand,
+        &root.get_partitions_page(stream_id, topic_id, &empty).await,
+        &IggyError::InvalidCommand,
         "a limit of 0",
     );
     assert_error_code(
-        root.get_streams_page(&empty.into()).await,
-        IggyError::InvalidCommand,
+        &root.get_streams_page(&empty.into()).await,
+        &IggyError::InvalidCommand,
         "a limit of 0",
     );
     let first = NamedPageQuery::from(PageQuery {
@@ -381,23 +380,25 @@ async fn assert_page_refusals(
         ..PageQuery::default()
     });
     assert_error_code(
-        root.get_streams_page(&other_order).await,
-        IggyError::InvalidCommand,
+        &root.get_streams_page(&other_order).await,
+        &IggyError::InvalidCommand,
         "an id cursor in a creation walk",
     );
     let missing_topic = Identifier::named("pages-missing-topic").unwrap();
     let missing_topic_error =
         IggyError::TopicIdNotFound(Identifier::default(), Identifier::default());
     assert_error_code(
-        root.get_partitions_page(stream_id, &missing_topic, &PageQuery::default())
+        &root
+            .get_partitions_page(stream_id, &missing_topic, &PageQuery::default())
             .await,
-        missing_topic_error.clone(),
+        &missing_topic_error.clone(),
         "the partitions of a missing topic",
     );
     assert_error_code(
-        root.get_consumer_groups_page(stream_id, &missing_topic, &NamedPageQuery::default())
+        &root
+            .get_consumer_groups_page(stream_id, &missing_topic, &NamedPageQuery::default())
             .await,
-        missing_topic_error,
+        &missing_topic_error,
         "the consumer groups of a missing topic",
     );
 
@@ -430,22 +431,22 @@ async fn assert_page_refusals(
         assert_eq!(page.expect(what), (0, false), "{what}");
     }
     assert_error_code(
-        reader
+        &reader
             .get_partitions_page(stream_id, topic_id, &query)
             .await,
-        IggyError::Unauthorized,
+        &IggyError::Unauthorized,
         "a partitions page without the permission to read the topic",
     );
     assert_error_code(
-        reader
+        &reader
             .get_consumer_groups_page(stream_id, topic_id, &named)
             .await,
-        IggyError::Unauthorized,
+        &IggyError::Unauthorized,
         "a consumer groups page without the permission to read the topic",
     );
     assert_error_code(
-        reader.get_users_page(&named).await,
-        IggyError::Unauthorized,
+        &reader.get_users_page(&named).await,
+        &IggyError::Unauthorized,
         "a users page without the permission to read users",
     );
     root.delete_user(&Identifier::named(READER).unwrap())
@@ -486,10 +487,11 @@ async fn create_user(client: &IggyClient, username: &str) {
 async fn assert_walks<T, Fut>(
     by_id: &[&str],
     by_created: &[&str],
-    name: impl Fn(&T) -> &str,
-    mut read_page: impl FnMut(PageQuery) -> Fut,
+    name: impl Fn(&T) -> &str + Sync,
+    mut read_page: impl FnMut(PageQuery) -> Fut + Send,
 ) where
-    Fut: Future<Output = Result<Page<T>, IggyError>>,
+    T: Send,
+    Fut: Future<Output = Result<Page<T>, IggyError>> + Send,
 {
     for (order, ascending) in [(PageOrder::Id, by_id), (PageOrder::Created, by_created)] {
         for descending in [false, true] {
@@ -539,18 +541,19 @@ async fn walk_partitions(
 /// Every page from `first` on, as the items and the pages read.
 async fn walk<T, Fut>(
     first: PageQuery,
-    mut read_page: impl FnMut(PageQuery) -> Fut,
+    mut read_page: impl FnMut(PageQuery) -> Fut + Send,
 ) -> (Vec<T>, usize)
 where
-    Fut: Future<Output = Result<Page<T>, IggyError>>,
+    T: Send,
+    Fut: Future<Output = Result<Page<T>, IggyError>> + Send,
 {
-    let pages = Cell::new(0);
+    let mut pages = 0;
     let items = first
         .read_to_end(|query| {
-            pages.set(pages.get() + 1);
+            pages += 1;
             read_page(query)
         })
         .await
         .expect("every page reads");
-    (items, pages.get())
+    (items, pages)
 }

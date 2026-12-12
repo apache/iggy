@@ -26,12 +26,18 @@ pub enum BenchmarkNumericParameter {
     /// Single value
     Value(u32),
     /// Range of values (inclusive)
-    Range { min: u32, max: u32 },
+    Range {
+        /// Lowest value.
+        min: u32,
+        /// Highest value. A parsed range has it above `min`, else it is a single value.
+        max: u32,
+    },
 }
 
 impl BenchmarkNumericParameter {
     /// Gets the minimum value (for Range) or the single value (for Value)
-    pub fn min(&self) -> u32 {
+    #[must_use]
+    pub const fn min(&self) -> u32 {
         match self {
             Self::Value(v) => *v,
             Self::Range { min, .. } => *min,
@@ -39,7 +45,8 @@ impl BenchmarkNumericParameter {
     }
 
     /// Gets the maximum value (for Range) or the single value (for Value)
-    pub fn max(&self) -> u32 {
+    #[must_use]
+    pub const fn max(&self) -> u32 {
         match self {
             Self::Value(v) => *v,
             Self::Range { max, .. } => *max,
@@ -47,6 +54,7 @@ impl BenchmarkNumericParameter {
     }
 
     /// Gets a value: either single value or random within the range
+    #[must_use]
     pub fn get(&self) -> u32 {
         match self {
             Self::Value(v) => *v,
@@ -55,7 +63,8 @@ impl BenchmarkNumericParameter {
     }
 
     /// Checks if the numeric parameter is a single value
-    pub fn is_fixed(&self) -> bool {
+    #[must_use]
+    pub const fn is_fixed(&self) -> bool {
         matches!(self, Self::Value(_))
     }
 }
@@ -91,11 +100,15 @@ impl<'de> Deserialize<'de> for BenchmarkNumericParameter {
             serde_json::Value::Number(n) => {
                 let num = n
                     .as_u64()
+                    .and_then(|num| u32::try_from(num).ok())
                     .ok_or_else(|| D::Error::custom("Invalid numeric value"))?;
-                Ok(BenchmarkNumericParameter::Value(num as u32))
+                Ok(Self::Value(num))
             }
             serde_json::Value::String(s) => s.parse().map_err(D::Error::custom),
-            _ => Err(D::Error::custom("Expected number or string")),
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_) => Err(D::Error::custom("Expected number or string")),
         }
     }
 }
@@ -122,15 +135,15 @@ impl FromStr for BenchmarkNumericParameter {
             }
 
             if min == max {
-                Ok(BenchmarkNumericParameter::Value(min))
+                Ok(Self::Value(min))
             } else {
-                Ok(BenchmarkNumericParameter::Range { min, max })
+                Ok(Self::Range { min, max })
             }
         } else {
             let value = s
                 .parse::<u32>()
                 .map_err(|e| format!("Invalid value: {e}"))?;
-            Ok(BenchmarkNumericParameter::Value(value))
+            Ok(Self::Value(value))
         }
     }
 }
@@ -162,7 +175,7 @@ mod tests {
                 assert_eq!(min, 100);
                 assert_eq!(max, 200);
             }
-            _ => panic!("Expected Range variant"),
+            BenchmarkNumericParameter::Value(_) => panic!("Expected Range variant"),
         }
     }
 

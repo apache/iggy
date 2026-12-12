@@ -15,10 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#![allow(clippy::cast_precision_loss)]
-#![allow(clippy::cast_possible_truncation)]
-#![allow(clippy::cast_sign_loss)]
-
 use super::TimeSeriesCalculation;
 use crate::analytics::record::BenchmarkRecord;
 use bench_report::time_series::{TimePoint, TimeSeries, TimeSeriesKind};
@@ -39,6 +35,10 @@ impl ThroughputCalculation for MBThroughputCalculator {
         current.user_data_bytes.saturating_sub(prev.user_data_bytes)
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+    )]
     fn calculate_throughput(&self, bytes: u64, bucket_size_us: u64) -> f64 {
         (bytes as f64) / 1_000_000.0 / (bucket_size_us as f64 / 1_000_000.0)
     }
@@ -56,6 +56,10 @@ impl ThroughputCalculation for MessageThroughputCalculator {
         current.messages.saturating_sub(prev.messages)
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+    )]
     fn calculate_throughput(&self, messages: u64, bucket_size_us: u64) -> f64 {
         (messages as f64) / (bucket_size_us as f64 / 1_000_000.0)
     }
@@ -77,6 +81,18 @@ impl<T: ThroughputCalculation> ThroughputTimeSeriesCalculator<T> {
 }
 
 impl<T: ThroughputCalculation> TimeSeriesCalculation for ThroughputTimeSeriesCalculator<T> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "`f64` holds integers up to 2^53 exactly, far above the counts, bytes and microseconds of one run"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the bucket count is the run time over the sampling time, far below `usize::MAX`, and an allocated value is at most its `u64` delta"
+    )]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "an allocated value is a share of a delta, so it is never negative"
+    )]
     fn calculate(&self, records: &[BenchmarkRecord], bucket_size: IggyDuration) -> TimeSeries {
         if records.len() < 2 {
             return TimeSeries {

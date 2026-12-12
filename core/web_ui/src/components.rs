@@ -15,18 +15,91 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
+use web_sys::HtmlElement;
+use web_sys::wasm_bindgen::JsCast;
 
-use crate::Route;
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::settings::UiSettings;
+use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
     use_context()
 }
 
-pub fn api_client(session: Signal<Option<Session>>) -> ApiClient {
-    ApiClient::new(session.read().as_ref())
+/// Bumped by the refresh timer and the Refresh button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshTick(pub Signal<u64>);
+
+/// Cancels a load of `page` that is still running when a dialog opens, and
+/// starts it again when the dialog closes. The refresh tick does not start a
+/// load under a dialog, but one can start just before it opens, and the first
+/// load of a page can still be running. Pages render their dialogs from the
+/// loaded data, so that load, if it failed or no longer listed the item, would
+/// unmount the dialog. A cancelled resource keeps its last value.
+pub fn use_hold_under_dialog<D: 'static, T: 'static>(
+    dialog: Signal<Option<D>>,
+    mut page: Resource<T>,
+) {
+    let mut held = use_signal(|| false);
+    let _: Effect = use_effect(move || {
+        let open = dialog.read().is_some();
+        if open && page.pending() {
+            page.cancel();
+            held.set(true);
+        } else if !open && *held.peek() {
+            held.set(false);
+            // A save that closed the dialog can already have restarted it.
+            if !page.pending() {
+                page.restart();
+            }
+        }
+    });
+}
+
+/// This browser's preferences, restored at start and saved by the settings
+/// page.
+pub fn use_settings() -> Signal<UiSettings> {
+    use_context()
+}
+
+pub fn use_api() -> Api {
+    Api {
+        session: use_session(),
+        refresh: use_context::<RefreshTick>().0,
+    }
+}
+
+/// Builds API clients for the signed-in session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Api {
+    session: Signal<Option<Session>>,
+    refresh: Signal<u64>,
+}
+
+impl Api {
+    pub const fn session(&self) -> Signal<Option<Session>> {
+        self.session
+    }
+
+    /// Calling this inside a resource also subscribes the resource to the
+    /// refresh tick, which is how every page reloads its data.
+    pub fn client(&self) -> ApiClient {
+        let _tick = (self.refresh)();
+        ApiClient::tracked(self.session.read().as_ref())
+    }
+}
+
+/// Both logo variants are rendered and the stylesheet shows the one that
+/// suits the theme, so following the system theme needs no script.
+#[component]
+pub fn Logo(class: String) -> Element {
+    rsx! {
+        img { class: "{class} logo-on-dark", src: LOGO_ON_DARK, alt: "Apache Iggy" }
+        img { class: "{class} logo-on-light", src: LOGO_ON_LIGHT, alt: "Apache Iggy" }
+    }
 }
 
 /// How many [`Modal`]s are mounted. The dashboard layout makes the sidebar
@@ -79,20 +152,34 @@ pub fn Loading() -> Element {
 /// except while `busy`: closing drops the form's request, and the page would
 /// not reload to show what the server did with it. The page that renders it
 /// makes its own content inert, and the layout does the same for the sidebar.
+/// Closing returns focus to the element that had it when the dialog opened.
+/// A dialog without a field to focus sets `focus_on_open`, so Escape reaches
+/// it and Tab starts inside it.
 #[component]
 pub fn Modal(
     title: String,
     on_close: EventHandler<()>,
     children: Element,
     #[props(default)] busy: bool,
+    #[props(default)] wide: bool,
+    #[props(default)] focus_on_open: bool,
 ) -> Element {
     let OpenModals(mut open_modals) = use_context();
+    let opener = use_hook(focused_element);
     // Counted after mount, because a write during render warns in Dioxus.
-    use_effect(move || *open_modals.write() += 1);
+    let _: Effect = use_effect(move || *open_modals.write() += 1);
     use_drop(move || {
         // The layout can drop the count first when it unmounts.
         if let Ok(mut open) = open_modals.try_write() {
             *open = open.saturating_sub(1);
+        }
+        // Deferred until the page has applied this render, because the
+        // opener is still inert while the dialog is being removed.
+        if let Some(opener) = opener {
+            let _: Task = spawn_forever(async move {
+                // Focus only saves the user a step, so a failure is ignored.
+                let _: Option<()> = opener.focus().ok();
+            });
         }
     });
     let close = move || {
@@ -113,10 +200,15 @@ pub fn Modal(
             // Focusable, so a click inside keeps focus in the dialog and the
             // backdrop still hears Escape.
             div {
-                class: "modal",
+                class: if wide { "modal wide" } else { "modal" },
                 role: "dialog",
                 aria_modal: "true",
                 tabindex: "-1",
+                onmounted: move |event| async move {
+                    if focus_on_open {
+                        focus_on_mount(event).await;
+                    }
+                },
                 onclick: move |event| event.stop_propagation(),
                 h2 { "{title}" }
                 {children}
@@ -233,7 +325,7 @@ pub fn ErrorView(error: ApiError) -> Element {
 
     // Reactive on the prop, because a mounted view can change from another
     // error to a 401 without remounting.
-    use_effect(use_reactive!(|unauthorized| {
+    let _: Effect = use_effect(use_reactive!(|unauthorized| {
         if unauthorized {
             end_session(session);
         }
@@ -248,7 +340,16 @@ pub fn ErrorView(error: ApiError) -> Element {
 /// attribute only once per page, so a dialog opened later needs this.
 pub async fn focus_on_mount(event: MountedEvent) {
     // Focus only saves the user a click, so a failure to focus is ignored.
-    let _ = event.set_focus(true).await;
+    let _: Option<()> = event.set_focus(true).await.ok();
+}
+
+/// The element that has focus now, if it can take focus again later.
+fn focused_element() -> Option<HtmlElement> {
+    web_sys::window()?
+        .document()?
+        .active_element()?
+        .dyn_into::<HtmlElement>()
+        .ok()
 }
 
 /// Drops a session the server no longer accepts. The dashboard layout then

@@ -1,0 +1,56 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Iggy_SDK.Examples.Shared/Iggy_SDK.Examples.Shared.csproj" />
+  </Folder>
+  <Folder Name="/src/Basic/">
+    <Project Path="src/Basic/Iggy_SDK.Examples.Basic.Consumer/Iggy_SDK.Examples.Basic.Consumer.csproj" />
+    <Project Path="src/Basic/Iggy_SDK.Examples.Basic.Producer/Iggy_SDK.Examples.Basic.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/GettingStarted/">
+    <Project Path="src/GettingStarted/Iggy_SDK.Examples.GettingStarted.Consumer/Iggy_SDK.Examples.GettingStarted.Consumer.csproj" />
+    <Project Path="src/GettingStarted/Iggy_SDK.Examples.GettingStarted.Producer/Iggy_SDK.Examples.GettingStarted.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/MessageEnvelope/">
+    <Project Path="src/MessageEnvelope/Iggy_SDK.Examples.MessageEnvelope.Consumer/Iggy_SDK.Examples.MessageEnvelope.Consumer.csproj" />
+    <Project Path="src/MessageEnvelope/Iggy_SDK.Examples.MessageEnvelope.Producer/Iggy_SDK.Examples.MessageEnvelope.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/MessageHeaders/">
+    <Project Path="src/MessageHeaders/Iggy_SDK.Examples.MessageHeaders.Consumer/Iggy_SDK.Examples.MessageHeaders.Consumer.csproj" />
+    <Project Path="src/MessageHeaders/Iggy_SDK.Examples.MessageHeaders.Producer/Iggy_SDK.Examples.MessageHeaders.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/MultiTenant/">
+    <Project Path="src/MultiTenant/Iggy_SDK.Examples.MultiTenant.Consumer/Iggy_SDK.Examples.MultiTenant.Consumer.csproj" />
+    <Project Path="src/MultiTenant/Iggy_SDK.Examples.MultiTenant.Producer/Iggy_SDK.Examples.MultiTenant.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/NewSdk/">
+    <Project Path="src/NewSdk/Iggy_SDK.Examples.NewSdk.Consumer/Iggy_SDK.Examples.NewSdk.Consumer.csproj" />
+    <Project Path="src/NewSdk/Iggy_SDK.Examples.NewSdk.Producer/Iggy_SDK.Examples.NewSdk.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/SinkDataProducer/">
+    <Project Path="src/SinkDataProducer/Iggy_SDK.Examples.SinkDataProducer.Producer/Iggy_SDK.Examples.SinkDataProducer.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/TcpTls/">
+    <Project Path="src/TcpTls/Iggy_SDK.Examples.TcpTls.Consumer/Iggy_SDK.Examples.TcpTls.Consumer.csproj" />
+    <Project Path="src/TcpTls/Iggy_SDK.Examples.TcpTls.Producer/Iggy_SDK.Examples.TcpTls.Producer.csproj" />
+  </Folder>
+  <Project Path="../../foreign/csharp/Iggy_SDK/Iggy_SDK.csproj" />
+</Solution>

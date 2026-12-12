@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The embedded `core/server/config.toml` ([`SERVER_CONFIG`]) and the
+//! `Default` impls of the shared sections, read from it.
+
 use iggy_common::IggyDuration;
 
 use super::http::{HttpConfig, HttpCorsConfig, HttpJwtConfig, HttpMetricsConfig, HttpTlsConfig};
@@ -27,12 +30,23 @@ use super::system::{EncryptionConfig, LoggingConfig, RuntimeConfig};
 
 static_toml::static_toml! {
     // static_toml resolves relative to CARGO_MANIFEST_DIR (core/configs/).
+    // The macro puts this attribute on the type module it generates from
+    // the TOML keys, not on the static.
+    #[expect(
+        missing_docs,
+        clippy::trailing_empty_array,
+        reason = "static_toml generates one undocumented type per TOML key, and an empty TOML array becomes a [(); 0] field"
+    )]
     pub static SERVER_CONFIG = include_toml!("../server/config.toml");
 }
 
 impl Default for MessagesMaintenanceConfig {
-    fn default() -> MessagesMaintenanceConfig {
-        MessagesMaintenanceConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             cleaner_enabled: SERVER_CONFIG.data_maintenance.messages.cleaner_enabled,
             interval: SERVER_CONFIG
                 .data_maintenance
@@ -45,8 +59,12 @@ impl Default for MessagesMaintenanceConfig {
 }
 
 impl Default for HttpConfig {
-    fn default() -> HttpConfig {
-        HttpConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.http.enabled,
             address: SERVER_CONFIG.http.address.parse().unwrap(),
             max_request_size: SERVER_CONFIG.http.max_request_size.parse().unwrap(),
@@ -60,8 +78,8 @@ impl Default for HttpConfig {
 }
 
 impl Default for HttpCorsConfig {
-    fn default() -> HttpCorsConfig {
-        HttpCorsConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.http.cors.enabled,
             allowed_methods: SERVER_CONFIG
                 .http
@@ -98,8 +116,12 @@ impl Default for HttpCorsConfig {
 }
 
 impl Default for HttpJwtConfig {
-    fn default() -> HttpJwtConfig {
-        HttpJwtConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             algorithm: SERVER_CONFIG.http.jwt.algorithm.parse().unwrap(),
             issuer: SERVER_CONFIG.http.jwt.issuer.parse().unwrap(),
             audience: SERVER_CONFIG.http.jwt.audience.parse().unwrap(),
@@ -129,8 +151,8 @@ impl Default for HttpJwtConfig {
 }
 
 impl Default for HttpMetricsConfig {
-    fn default() -> HttpMetricsConfig {
-        HttpMetricsConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.http.metrics.enabled,
             endpoint: SERVER_CONFIG.http.metrics.endpoint.parse().unwrap(),
             topic_gauges: SERVER_CONFIG.http.metrics.topic_gauges,
@@ -139,8 +161,8 @@ impl Default for HttpMetricsConfig {
 }
 
 impl Default for HttpTlsConfig {
-    fn default() -> HttpTlsConfig {
-        HttpTlsConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.http.tls.enabled,
             cert_file: SERVER_CONFIG.http.tls.cert_file.parse().unwrap(),
             key_file: SERVER_CONFIG.http.tls.key_file.parse().unwrap(),
@@ -149,8 +171,13 @@ impl Default for HttpTlsConfig {
 }
 
 impl Default for PersonalAccessTokenConfig {
-    fn default() -> PersonalAccessTokenConfig {
-        PersonalAccessTokenConfig {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
+        Self {
             max_tokens_per_user: SERVER_CONFIG.personal_access_token.max_tokens_per_user as u32,
             cleaner: PersonalAccessTokenCleanerConfig::default(),
         }
@@ -158,8 +185,12 @@ impl Default for PersonalAccessTokenConfig {
 }
 
 impl Default for PersonalAccessTokenCleanerConfig {
-    fn default() -> PersonalAccessTokenCleanerConfig {
-        PersonalAccessTokenCleanerConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.personal_access_token.cleaner.enabled,
             interval: SERVER_CONFIG
                 .personal_access_token
@@ -172,8 +203,12 @@ impl Default for PersonalAccessTokenCleanerConfig {
 }
 
 impl Default for HeartbeatConfig {
-    fn default() -> HeartbeatConfig {
-        HeartbeatConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.heartbeat.enabled,
             interval: SERVER_CONFIG.heartbeat.interval.parse().unwrap(),
         }
@@ -181,8 +216,12 @@ impl Default for HeartbeatConfig {
 }
 
 impl Default for ConsumerGroupConfig {
-    fn default() -> ConsumerGroupConfig {
-        ConsumerGroupConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             heartbeat_interval: SERVER_CONFIG
                 .consumer_group
                 .heartbeat_interval
@@ -198,16 +237,20 @@ impl Default for ConsumerGroupConfig {
 }
 
 impl Default for RuntimeConfig {
-    fn default() -> RuntimeConfig {
-        RuntimeConfig {
+    fn default() -> Self {
+        Self {
             path: SERVER_CONFIG.runtime.path.parse().unwrap(),
         }
     }
 }
 
 impl Default for LoggingConfig {
-    fn default() -> LoggingConfig {
-        LoggingConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             path: SERVER_CONFIG.logging.path.parse().unwrap(),
             level: SERVER_CONFIG.logging.level.parse().unwrap(),
             file_enabled: SERVER_CONFIG.logging.file_enabled,
@@ -224,6 +267,10 @@ impl Default for LoggingConfig {
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 pub(crate) fn default_sysinfo_print_interval() -> IggyDuration {
     SERVER_CONFIG
         .logging
@@ -233,8 +280,8 @@ pub(crate) fn default_sysinfo_print_interval() -> IggyDuration {
 }
 
 impl Default for EncryptionConfig {
-    fn default() -> EncryptionConfig {
-        EncryptionConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.encryption.enabled,
             key: SERVER_CONFIG.encryption.key.parse().unwrap(),
             previous_keys: Vec::new(),
@@ -244,7 +291,16 @@ impl Default for EncryptionConfig {
 }
 
 impl Default for MemoryPoolConfig {
-    fn default() -> MemoryPoolConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
         Self {
             enabled: SERVER_CONFIG.memory_pool.enabled,
             size: SERVER_CONFIG.memory_pool.size.parse().unwrap(),
@@ -254,8 +310,8 @@ impl Default for MemoryPoolConfig {
 }
 
 impl Default for TelemetryConfig {
-    fn default() -> TelemetryConfig {
-        TelemetryConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.telemetry.enabled,
             service_name: SERVER_CONFIG.telemetry.service_name.parse().unwrap(),
             logs: TelemetryLogsConfig::default(),
@@ -265,8 +321,12 @@ impl Default for TelemetryConfig {
 }
 
 impl Default for TelemetryLogsConfig {
-    fn default() -> TelemetryLogsConfig {
-        TelemetryLogsConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             transport: SERVER_CONFIG.telemetry.logs.transport.parse().unwrap(),
             endpoint: SERVER_CONFIG.telemetry.logs.endpoint.parse().unwrap(),
         }
@@ -274,8 +334,12 @@ impl Default for TelemetryLogsConfig {
 }
 
 impl Default for TelemetryTracesConfig {
-    fn default() -> TelemetryTracesConfig {
-        TelemetryTracesConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             transport: SERVER_CONFIG.telemetry.traces.transport.parse().unwrap(),
             endpoint: SERVER_CONFIG.telemetry.traces.endpoint.parse().unwrap(),
         }

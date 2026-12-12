@@ -39,6 +39,10 @@ impl BenchmarkCache {
             .map(|loaded| (loaded.path.clone(), loaded.stamp))
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the load stores the `report.json` path inside a run directory, so it has a parent"
+    )]
     pub fn get_benchmark_path(&self, uuid: &Uuid) -> Option<PathBuf> {
         self.runs()
             .reports
@@ -53,11 +57,11 @@ impl BenchmarkCache {
             .map(|loaded| loaded.report.clone())
     }
 
-    pub fn get_summaries(&self) -> Arc<Vec<BenchmarkSummary>> {
+    pub fn get_summaries(&self) -> Arc<[BenchmarkSummary]> {
         Arc::clone(&self.runs().summaries)
     }
 
-    pub fn series(&self) -> &SeriesCache {
+    pub const fn series(&self) -> &SeriesCache {
         &self.series
     }
 

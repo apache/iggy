@@ -16,7 +16,11 @@
 // under the License.
 
 //! Shared scope constants - compiled into each integration test binary via `#[path]`.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use iggy_gateway_kafka::protocol::api::BrokerAdvertise;
 
@@ -45,6 +49,7 @@ pub const SCOPED_API_KEYS: &[(i16, &str, i16, i16)] = &[
     (22, "InitProducerId", 0, 5),
     (32, "DescribeConfigs", 1, 4),
     (33, "AlterConfigs", 0, 2),
+    (35, "DescribeLogDirs", 1, 5),
     (37, "CreatePartitions", 0, 3),
     (42, "DeleteGroups", 0, 2),
     (44, "IncrementalAlterConfigs", 0, 1),

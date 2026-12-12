@@ -19,7 +19,9 @@ use dioxus::prelude::*;
 
 use crate::Route;
 use crate::api::ApiError;
-use crate::components::{Crumb, ErrorView, Loading, PageHeader, Stat, api_client, use_session};
+use crate::components::{
+    Crumb, ErrorView, Loading, PageHeader, Stat, use_api, use_hold_under_dialog,
+};
 use crate::format;
 use crate::forms::{NewStreamForm, NewTopicForm, StreamSettingsForm};
 use crate::models::{Stream, StreamDetails};
@@ -35,10 +37,10 @@ enum StreamDialog {
 
 #[component]
 pub fn Streams() -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut creating = use_signal(|| false);
     let mut streams = use_resource(move || async move {
-        let mut streams = api_client(session).streams().await?;
+        let mut streams = api.client().streams().await?;
         streams.sort_by_key(|stream| stream.id);
         Ok::<_, ApiError>(streams)
     });
@@ -57,8 +59,8 @@ pub fn Streams() -> Element {
         }
         if creating() {
             NewStreamForm {
-                on_close: move |_| creating.set(false),
-                on_created: move |_| {
+                on_close: move |()| creating.set(false),
+                on_created: move |()| {
                     creating.set(false);
                     streams.restart();
                 },
@@ -118,13 +120,13 @@ pub fn StreamPage(stream_id: u32) -> Element {
 
 #[component]
 fn StreamView(stream_id: u32) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut dialog = use_signal(|| None::<StreamDialog>);
-    let mut stream =
-        use_resource(move || async move { api_client(session).stream(stream_id).await });
-    let close = move |_| dialog.set(None);
+    let mut stream = use_resource(move || async move { api.client().stream(stream_id).await });
+    use_hold_under_dialog(dialog, stream);
+    let close = move |()| dialog.set(None);
     // Cleared before the reload, so no action opens on the old stream.
-    let saved = move |_| {
+    let saved = move |()| {
         dialog.set(None);
         stream.clear();
         stream.restart();

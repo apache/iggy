@@ -33,7 +33,7 @@ struct TestClusterMetadataCmd {
 }
 
 impl TestClusterMetadataCmd {
-    fn new(output_mode: TestClusterMetadataCmdOutput) -> Self {
+    const fn new(output_mode: TestClusterMetadataCmdOutput) -> Self {
         Self { output_mode }
     }
 }
@@ -115,69 +115,71 @@ pub async fn should_be_successful_list_mode() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["cluster", "metadata", "--help"],
-            format!(
-                r#"Get cluster metadata
+    let iggy_cmd_test = IggyCmdTest::help_message();
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["cluster", "metadata", "--help"],
+        format!(
+            r"Get cluster metadata
 
 {USAGE_PREFIX} cluster metadata [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  [default: table] [possible values: table, list]
   -h, --help                   Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["cluster", "metadata", "-h"],
-            format!(
-                r#"Get cluster metadata
+    let iggy_cmd_test = IggyCmdTest::help_message();
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["cluster", "metadata", "-h"],
+        format!(
+            r"Get cluster metadata
 
 {USAGE_PREFIX} cluster metadata [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  [default: table] [possible values: table, list]
   -h, --help                   Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_cluster_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["cluster", "--help"],
-            format!(
-                r#"cluster operations
+    let iggy_cmd_test = IggyCmdTest::help_message();
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["cluster", "--help"],
+        format!(
+            r"cluster operations
 
 {USAGE_PREFIX} cluster <COMMAND>
 
 Commands:
-  metadata   Get cluster metadata [alias: m]
-  members    List the cluster's nodes and what the answering node observed of them [alias: mem]
-  operation  Show a cluster operation, the one in progress by default [alias: op]
-  admit      Admit a node absent from the static roster as a nonvoting learner [alias: a]
-  cancel     Cancel a pending admission and revoke its grant
-  help       Print this message or the help of the given subcommand(s)
+  metadata          Get cluster metadata [alias: m]
+  members           List the cluster's nodes and what the answering node observed of them [alias: mem]
+  operation         Show a cluster operation, the one in progress by default [alias: op]
+  admit             Admit a node absent from the static roster as a nonvoting learner [alias: a]
+  cancel            Cancel a pending admission, or stop a placement operation
+  move              Move one partition to another ordered set of as many nodes
+  evacuate          Move every copy off a node, then retire it
+  redistribute      Spread copies onto nodes that joined with their disks recorded
+  replace           Move every copy of a node to a spare node that stores nothing
+  maintain          Open a maintenance window on a node and assess whether it may stop
+  promote-voters    Make bound learners voters of the metadata group
+  remove-voter      Take one node out of the voters of the metadata group
+  activate-release  Activate a release behavior level
+  help              Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

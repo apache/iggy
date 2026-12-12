@@ -19,6 +19,17 @@
 //! report a group with no members on the coordinator whose offsets are in Iggy, as Kafka keeps
 //! such a group and reports it as `Empty`. `DeleteGroups` and `OffsetDelete` delete those offsets.
 //! Responses are decoded by hand for the reason that `create_topics_real_bridge_tests.rs` gives.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -728,8 +739,17 @@ async fn given_iggy_unreachable_should_answer_from_the_live_groups_once_a_scan_f
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     let state = connected_state(&server).await;
-    join(&state, "live-app").await;
-    drop(server);
+    join_with(
+        &state,
+        &JoinGroupParams {
+            group_id: "live-app",
+            session_timeout_ms: 60_000,
+            rebalance_timeout_ms: 60_000,
+            ..JoinGroupParams::default()
+        },
+    )
+    .await;
+    let _port_guard = server.stop();
 
     assert_eq!(
         list(&state, &["Stable"], &[]).await,

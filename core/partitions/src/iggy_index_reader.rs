@@ -291,6 +291,11 @@ impl IggyIndexReader {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use compio::io::AsyncWriteAtExt;

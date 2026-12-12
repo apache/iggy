@@ -18,9 +18,7 @@
 use dioxus::prelude::*;
 
 use crate::Route;
-use crate::components::{
-    ConfirmDelete, DangerZone, FormActions, Modal, api_client, focus_on_mount, use_session,
-};
+use crate::components::{ConfirmDelete, DangerZone, FormActions, Modal, focus_on_mount, use_api};
 use crate::format;
 use crate::models::{CreateTopic, ResourceOptions, TopicUpdate};
 
@@ -46,7 +44,7 @@ pub fn NewTopicForm(
     on_close: EventHandler<()>,
     on_created: EventHandler<()>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut name = use_signal(String::new);
     let mut partitions = use_signal(|| "1".to_owned());
     let mut compression = use_signal(|| "none".to_owned());
@@ -68,7 +66,7 @@ pub fn NewTopicForm(
                     .map_err(|invalid| invalid.to_string())?;
                 Ok((name, count))
             });
-        let (ResourceName(name), InitialPartitionsCount(partitions_count)) = match parsed {
+        let (ResourceName(valid_name), InitialPartitionsCount(partitions_count)) = match parsed {
             Ok(parsed) => parsed,
             Err(invalid) => {
                 error.set(Some(invalid));
@@ -80,7 +78,7 @@ pub fn NewTopicForm(
             algorithm => algorithm.to_owned(),
         };
         let topic = CreateTopic {
-            name,
+            name: valid_name,
             partitions_count,
             options: non_blank_options([
                 ("compression_algorithm", compression_algorithm),
@@ -89,10 +87,10 @@ pub fn NewTopicForm(
             ]),
         };
         let created = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).create_topic(stream_id, &topic),
+            api.client().create_topic(stream_id, &topic),
         )
         .await;
         if created.is_ok() {
@@ -170,7 +168,7 @@ pub fn TopicSettingsForm(
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let navigator = navigator();
     // Taken once at mount, so a refreshed topic cannot make an untouched
     // field look edited and revert someone else's change.
@@ -218,10 +216,10 @@ pub fn TopicSettingsForm(
             return;
         }
         let saved = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).update_topic(stream_id, topic_id, &update),
+            api.client().update_topic(stream_id, topic_id, &update),
         )
         .await;
         if saved.is_ok() {
@@ -229,17 +227,17 @@ pub fn TopicSettingsForm(
         }
     };
 
-    let delete = move |_| async move {
+    let delete = move |()| async move {
         let deleted = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).delete_topic(stream_id, topic_id),
+            api.client().delete_topic(stream_id, topic_id),
         )
         .await;
         match deleted {
             Ok(()) => {
-                navigator.replace(Route::StreamPage { stream_id });
+                let _: Option<_> = navigator.replace(Route::StreamPage { stream_id });
             }
             Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
             Err(_) => {}
@@ -252,8 +250,8 @@ pub fn TopicSettingsForm(
                 title: "Delete topic",
                 error: error(),
                 hint: DELETE_UNCONFIRMED_HINT,
-                on_close: move |_| {
-                    navigator.replace(Route::StreamPage { stream_id });
+                on_close: move |()| {
+                    let _: Option<_> = navigator.replace(Route::StreamPage { stream_id });
                 },
             }
         };
@@ -264,9 +262,9 @@ pub fn TopicSettingsForm(
             Modal { title: "Delete topic {topic_name}", on_close, busy: busy(),
                 ConfirmDelete {
                     title: "Delete topic",
-                    confirm_text: topic_name.clone(),
+                    confirm_text: topic_name,
                     on_confirm: delete,
-                    on_cancel: move |_| deleting.set(false),
+                    on_cancel: move |()| deleting.set(false),
                     busy: busy(),
                     error: error(),
                 }
@@ -331,7 +329,7 @@ pub fn TopicSettingsForm(
                 warning: "Deleting a topic removes all its partitions and messages.",
                 label: "Delete topic",
                 disabled: busy(),
-                on_click: move |_| {
+                on_click: move |()| {
                     error.set(None);
                     deleting.set(true);
                 },
@@ -352,7 +350,7 @@ pub fn AddPartitionsForm(
     on_saved: EventHandler<()>,
     on_unconfirmed: EventHandler<u32>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut count = use_signal(|| "1".to_owned());
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -369,10 +367,10 @@ pub fn AddPartitionsForm(
             }
         };
         let added = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).create_partitions(stream_id, topic_id, to_add),
+            api.client().create_partitions(stream_id, topic_id, to_add),
         )
         .await;
         match added {
@@ -390,7 +388,7 @@ pub fn AddPartitionsForm(
                 title: "Add partitions",
                 error: error(),
                 hint: PARTITIONS_UNCONFIRMED_HINT,
-                on_close: move |_| on_unconfirmed.call(expected),
+                on_close: move |()| on_unconfirmed.call(expected),
             }
         };
     }
@@ -435,22 +433,23 @@ pub fn DeletePartitionsForm(
     on_saved: EventHandler<()>,
     on_unconfirmed: EventHandler<u32>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut count = use_signal(|| "1".to_owned());
     let mut confirmed_count = use_signal(|| None::<u32>);
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut unconfirmed = use_signal(|| None::<u32>);
 
-    let delete = move |_| async move {
+    let delete = move |()| async move {
         let Some(to_delete) = confirmed_count() else {
             return;
         };
         let deleted = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).delete_partitions(stream_id, topic_id, to_delete),
+            api.client()
+                .delete_partitions(stream_id, topic_id, to_delete),
         )
         .await;
         match deleted {
@@ -468,7 +467,7 @@ pub fn DeletePartitionsForm(
                 title: "Delete partitions",
                 error: error(),
                 hint: PARTITIONS_UNCONFIRMED_HINT,
-                on_close: move |_| on_unconfirmed.call(expected),
+                on_close: move |()| on_unconfirmed.call(expected),
             }
         };
     }
@@ -485,7 +484,7 @@ pub fn DeletePartitionsForm(
                     title: "Delete {noun}",
                     confirm_text: format!("{topic_name}/partitions"),
                     on_confirm: delete,
-                    on_cancel: move |_| confirmed_count.set(None),
+                    on_cancel: move |()| confirmed_count.set(None),
                     busy: busy(),
                     error: error(),
                 }

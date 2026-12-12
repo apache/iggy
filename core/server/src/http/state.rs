@@ -22,7 +22,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,7 +34,7 @@ use configs::server::ServerConfig;
 use consensus::{Consensus, MetadataHandle, VsrConsensus};
 use futures::channel::oneshot;
 use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
-use iggy_common::{ClusterMetadata, IggyError, IggyTimestamp};
+use iggy_common::{ClusterIdentity, ClusterMetadata, IggyError, IggyTimestamp};
 use message_bus::InstanceToken;
 use message_bus::MessageBus;
 use metadata::MetadataSubmitError;
@@ -48,7 +48,7 @@ use crate::consumer_group::lease::{ConsumerGroupLiveness, SessionActivity};
 use crate::dispatch::session_ops::{submit_logout_on_owner, submit_register_on_owner};
 use crate::external_auth::{AccountRejection, validate_provisioned_account};
 use crate::http::admission::RelayTargets;
-use crate::http::error::{AuthError, ReadError, primary_redirect_location};
+use crate::http::error::{AuthError, ReadError, primary_http_socket, primary_redirect_location};
 use crate::http::relay_proof::RelayKey;
 
 use crate::http::jwt::{JwtManager, TrustedIssuer};
@@ -342,55 +342,75 @@ impl HttpInner {
     /// build) is treated as not-primary so a linearizable read fails closed
     /// rather than serving possibly-stale local state as authoritative.
     pub(in crate::http) fn is_metadata_primary(&self) -> bool {
-        self.shard
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .is_some_and(VsrConsensus::is_primary)
+        self.metadata_primary_node() == Some(self.shard.replica_topology().self_replica_id)
     }
 
     /// True when this node is both in normal status and the primary. Used
     /// by the ext-auth gate to block callouts during view changes, matching
     /// the binary transport path in `session_ops::is_metadata_primary`.
     pub(in crate::http) fn is_normal_primary(&self) -> bool {
+        self.is_metadata_primary()
+            && self
+                .shard
+                .plane
+                .metadata()
+                .consensus
+                .as_ref()
+                .is_some_and(VsrConsensus::is_normal)
+    }
+
+    pub(in crate::http) fn metadata_primary_node(&self) -> Option<u8> {
+        let metadata = self.shard.plane.metadata();
+        let consensus = metadata.consensus.as_ref()?;
+        metadata.mux_stm.streams().read(|streams| {
+            streams
+                .cluster
+                .removed_metadata_voter(consensus.node_id())
+                .map(|record| record.primary_node)
+                .or_else(|| consensus.advertised_primary_node())
+        })
+    }
+
+    pub(in crate::http) fn node_http_socket(&self, node: u8) -> Option<SocketAddr> {
+        self.admitted_http_socket(node)
+            .or_else(|| primary_http_socket(&self.roster, node))
+    }
+
+    fn admitted_http_socket(&self, node: u8) -> Option<SocketAddr> {
         self.shard
             .plane
             .metadata()
-            .consensus
-            .as_ref()
-            .is_some_and(|c| c.is_normal() && c.is_primary())
+            .mux_stm
+            .streams()
+            .read(|streams| {
+                let endpoint = &streams
+                    .cluster
+                    .bound_nodes()
+                    .find(|peer| peer.slot.get() == node)?
+                    .endpoint;
+                let ip = endpoint.replica_endpoint()?.ip();
+                (endpoint.http != 0).then(|| SocketAddr::new(ip, endpoint.http))
+            })
     }
 
-    /// Grade a linearizable read that reached a follower: redirect (307) to the
-    /// current VSR primary's HTTP address when it resolves from the roster, else
-    /// fail closed to the 503. The target is the roster node whose `replica_id`
-    /// equals `primary_index(view)`; an absent consensus, an unmatched id, or a
-    /// port-less node all fall back to [`ReadError::NotPrimary`]. `client_ip`
-    /// picks the primary's advertised address from its per-client-network
-    /// selectors, so the redirected client lands on the address for its own
-    /// network.
     pub(in crate::http) fn not_primary_read_error(
         &self,
         path_and_query: &str,
         client_ip: Option<IpAddr>,
     ) -> ReadError {
-        let location = self
-            .shard
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .and_then(|consensus| {
-                let primary_index = consensus.primary_index(consensus.view());
-                primary_redirect_location(
-                    &self.roster,
-                    primary_index,
-                    self.forward.scheme,
-                    path_and_query,
-                    client_ip,
-                )
-            });
+        let location = self.metadata_primary_node().and_then(|primary| {
+            self.admitted_http_socket(primary)
+                .map(|address| format!("{}://{address}{path_and_query}", self.forward.scheme))
+                .or_else(|| {
+                    primary_redirect_location(
+                        &self.roster,
+                        primary,
+                        self.forward.scheme,
+                        path_and_query,
+                        client_ip,
+                    )
+                })
+        });
         location.map_or(ReadError::NotPrimary, ReadError::RedirectToPrimary)
     }
 
@@ -409,7 +429,7 @@ impl HttpInner {
         expiry: u64,
     ) -> Result<Rc<HttpSession>, AuthError> {
         loop {
-            ensure_active_user(&self.shard, user_id, &credential)?;
+            let _: u64 = ensure_active_user(&self.shard, user_id, &credential)?;
             let now = self.shard.bus.realtime_micros();
             if let Some(session) = self.live_session(key, now) {
                 return Ok(session);
@@ -444,7 +464,9 @@ impl HttpInner {
                     // Another first-request is registering this credential.
                     // Park until it finishes (its guard wakes us on drop),
                     // then loop to re-check the table for what it installed.
-                    let _ = waiter.await;
+                    // The leader never sends: its guard drops the sender, so
+                    // the wait always ends in `Canceled`.
+                    let _: Option<()> = waiter.await.ok();
                 }
                 BarrierEntry::Lead(_guard) => {
                     // The guard reserves local capacity across Register and
@@ -452,7 +474,8 @@ impl HttpInner {
                     let fresh = self
                         .register_session(key.to_owned(), user_id, credential, expiry)
                         .await?;
-                    self.sessions
+                    let _: Option<Rc<HttpSession>> = self
+                        .sessions
                         .borrow_mut()
                         .insert(key.to_owned(), Rc::clone(&fresh));
                     return Ok(fresh);
@@ -645,7 +668,7 @@ impl HttpInner {
         // `client_seq`, so an HTTP session id can never collide with a TCP
         // virtual client's and the shard-0 tag (top 16 bits == 0) is preserved.
         let client_id = coordinator.mint_shard_zero_client_id();
-        self.metrics.session_registers.inc();
+        let _: u64 = self.metrics.session_registers.inc();
         // Shared Register entry point; on shard 0 (always, for HTTP) it runs
         // `submit_register_in_process` directly on the metadata owner.
         //
@@ -767,31 +790,37 @@ impl HttpInner {
     /// registry entry. Runs outside the `sessions` borrow.
     fn teardown_reply_targets(&self, torn: Vec<(u128, InstanceToken)>) {
         for (client_id, token) in torn {
-            self.shard
+            let _: bool = self
+                .shard
                 .bus
                 .clients()
                 .remove_if_token_matches(client_id, token);
         }
     }
 
-    /// Build the live [`ClusterMetadata`] for `GET /cluster/metadata` through the
-    /// shared [`ClusterRoster`] assembly. The leader marking comes from this
-    /// shard's consensus view; the HTTP listener is shard-0-only, so consensus is
-    /// always present and every roster read carries real leader/follower roles.
-    /// `client_ip` picks each node's advertised address from its
-    /// per-client-network selectors.
     pub(in crate::http) fn build_cluster_metadata(
         &self,
         client_ip: Option<IpAddr>,
     ) -> ClusterMetadata {
-        let primary_index = self
-            .shard
-            .plane
-            .metadata()
+        let metadata = self.shard.plane.metadata();
+        let primary = metadata
             .consensus
             .as_ref()
-            .and_then(consensus::VsrConsensus::advertised_primary_index);
-        self.roster.cluster_metadata(primary_index, client_ip)
+            .and_then(consensus::VsrConsensus::advertised_primary_node);
+        metadata.mux_stm.streams().read(|streams| {
+            self.roster.voter_metadata(
+                &streams.cluster,
+                self.shard.replica_topology().self_replica_id,
+                primary,
+                client_ip,
+            )
+        })
+    }
+
+    /// Build the [`ClusterIdentity`] for `GET /cluster/identity`, the same
+    /// answer as the binary `GetClusterIdentity` read.
+    pub(in crate::http) fn build_cluster_identity(&self) -> ClusterIdentity {
+        self.roster.identity(own_cluster_uid(&self.shard))
     }
 }
 
@@ -829,7 +858,7 @@ pub(in crate::http) fn insert_view_header(state: &HttpInner, mut response: Respo
     if let Some(consensus) = state.shard.plane.metadata().consensus.as_ref() {
         // Fill-if-absent: a relayed response already carries the serving
         // primary's view, which must not be overwritten with this follower's.
-        response
+        let _: &mut HeaderValue = response
             .headers_mut()
             .entry(VIEW_HEADER)
             .or_insert(HeaderValue::from(consensus.view()));
@@ -837,12 +866,13 @@ pub(in crate::http) fn insert_view_header(state: &HttpInner, mut response: Respo
     // Same fill-if-absent rule, and for the same reason: the relay needs the
     // op the SERVING node had applied, not this one's (see
     // [`APPLIED_OP_HEADER`]).
-    response
-        .headers_mut()
-        .entry(APPLIED_OP_HEADER)
-        .or_insert(HeaderValue::from(
-            state.shard.plane.metadata().applied_frontier().get(),
-        ));
+    let _: &mut HeaderValue =
+        response
+            .headers_mut()
+            .entry(APPLIED_OP_HEADER)
+            .or_insert(HeaderValue::from(
+                state.shard.plane.metadata().applied_frontier().get(),
+            ));
     response
 }
 
@@ -868,6 +898,10 @@ pub(in crate::http) fn ensure_active_user(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::{MetadataWatermarks, register_submit_auth_error, validate_provisioned_account};
     use crate::external_auth::AccountRejection;

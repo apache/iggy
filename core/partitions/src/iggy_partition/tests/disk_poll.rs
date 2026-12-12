@@ -16,7 +16,10 @@
 // under the License.
 
 use super::*;
+use crate::poll_plan::PollTier;
 use crate::remote_segments::IndexFetchFence;
+use iggy_binary_protocol::batch::BatchHeader;
+use iggy_common::{IggyTimestamp, PollingStrategy};
 
 /// Fail-closed disk read: an unreadable EARLIER segment must stop the walk
 /// (return `Faulted`) rather than skip forward and serve a LATER segment's
@@ -818,12 +821,14 @@ async fn read_disk_resolves_oversized_index_without_materializing() {
     }
 
     // Every entry below the target points at byte 0 (the poison prefix),
-    // so only an exact lower-bound hit on the last entry reads the batch.
+    // so only an exact lower-bound hit on the last entry reads the batch. That
+    // entry names the batch, as a written index does.
+    let timestamp = BatchHeader::decode(&batch).unwrap().base_timestamp;
     let mut index_bytes =
         Vec::with_capacity(usize::try_from(entry_count * index_size).expect("fits in usize"));
     for entry in 0..entry_count {
         index_bytes.extend_from_slice(&entry.to_le_bytes());
-        index_bytes.extend_from_slice(&entry.to_le_bytes());
+        index_bytes.extend_from_slice(&timestamp.to_le_bytes());
         let position = if entry == target_offset {
             prefix_len
         } else {
@@ -980,4 +985,90 @@ async fn given_empty_payloads_on_disk_when_polling_should_serve_each_frame() {
     let payloads: Vec<&[u8]> = decoded.iter().map(|message| message.payload).collect();
     assert_eq!(payloads, [b"".as_slice(), b"after".as_slice()]);
     assert_eq!(decoded.iter().next().unwrap().header.payload_length, 0);
+}
+
+#[compio::test]
+async fn given_a_local_index_entry_that_names_a_later_batch_when_polling_should_refuse_it() {
+    let (directory, mut partition) = Box::pin(partition_with_sealed_segments(&segment_records(
+        RECEIVER_OPS,
+    )))
+    .await;
+    let log = std::fs::read(directory.path().join(format!("{:020}.log", 0))).unwrap();
+    let first = BatchHeader::decode(&log).unwrap();
+    let second_position = first.total_size() as u64;
+    let second = BatchHeader::decode(&log[usize::try_from(second_position).unwrap()..]).unwrap();
+    assert_eq!((first.base_offset, second.base_offset), (0, 1));
+
+    // Damage after boot: each entry starts the walk at the second batch for a
+    // poll that the first batch answers.
+    let wrong_offset = IggyIndex::new(first.base_offset, first.base_timestamp, second_position);
+    let wrong_timestamp = IggyIndex::new(second.base_offset, 0, second_position);
+    let polls = [
+        (wrong_offset, PollingStrategy::offset(0)),
+        (
+            wrong_timestamp,
+            PollingStrategy::timestamp(IggyTimestamp::from(0)),
+        ),
+    ];
+    for (entry, strategy) in polls {
+        damage_index(directory.path(), &mut partition, 0, &entry);
+        assert_polls_refused(&mut partition, strategy).await;
+    }
+}
+
+#[compio::test]
+async fn given_a_local_index_entry_past_its_segment_when_nothing_follows_should_refuse_the_poll() {
+    let (directory, mut partition) = Box::pin(partition_with_sealed_segments(&segment_records(
+        2 * BATCHES_PER_SEGMENT,
+    )))
+    .await;
+    let start_offset = BATCHES_PER_SEGMENT;
+    assert_eq!(partition.log.segments()[1].start_offset, start_offset);
+    // With later bytes, the walk would compare the entry with their first
+    // batch and fail the poll there.
+    assert_eq!(partition.log.active_segment().size, IggyByteSize::default());
+    let segment_end = std::fs::metadata(directory.path().join(format!("{start_offset:020}.log")))
+        .unwrap()
+        .len();
+
+    for position in [segment_end, u64::MAX] {
+        let entry = IggyIndex::new(start_offset, 0, position);
+        damage_index(directory.path(), &mut partition, start_offset, &entry);
+        assert_polls_refused(&mut partition, PollingStrategy::offset(start_offset)).await;
+    }
+}
+
+/// Make `entry` the only one in the index of the sealed segment at
+/// `start_offset`, and have the next poll read it.
+fn damage_index(
+    directory: &Path,
+    partition: &mut IggyPartition<IggyMessageBus>,
+    start_offset: u64,
+    entry: &IggyIndex,
+) {
+    std::fs::write(
+        directory.join(format!("{start_offset:020}.index")),
+        IggyIndexCache::serialize(entry),
+    )
+    .unwrap();
+    partition.log.invalidate_sealed_read_state();
+}
+
+async fn assert_polls_refused(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    strategy: PollingStrategy,
+) {
+    // The second poll resolves the entry from the index the first kept.
+    for _ in 0..2 {
+        let args = PollingArgs::new(strategy, 10, false);
+        let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+        assert!(matches!(plan.tier, PollTier::Disk { .. }));
+        let result = plan.execute().await;
+        assert_eq!(result.message_count, 0);
+        assert_eq!(result.read_error, Some(IggyError::CannotReadMessage));
+        assert_eq!(
+            partition.complete_poll(result).err(),
+            Some(IggyError::CannotReadMessage)
+        );
+    }
 }

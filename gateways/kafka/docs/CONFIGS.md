@@ -13,11 +13,11 @@ With the bridge off, these APIs answer `NOT_CONTROLLER` (41) and do not read or 
 
 ## Authorization
 
-When SASL is on, `AlterConfigs` and `IncrementalAlterConfigs` require the `manage_topics` (or
-`manage_streams`) Iggy permission on the authenticated principal. A principal without it gets
-`TOPIC_AUTHORIZATION_FAILED` (29) for every resource in the request, and `update_topic` is never
-called. With SASL off, the request has no principal, and nothing is gated here.
-`DescribeConfigs` tests no permission of its own. `CreateTopics` has no gate yet.
+When SASL is on, `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` require the
+`manage_topics` (or `manage_streams`) Iggy permission on the authenticated principal. A principal
+without it gets `TOPIC_AUTHORIZATION_FAILED` (29) for every topic or resource in the request, and
+Iggy is never called. With SASL off, the request has no principal, and nothing is gated here.
+`DescribeConfigs` tests no permission of its own.
 
 ## The keys
 
@@ -93,6 +93,11 @@ writes a size cap takes the same lock.
 The lock covers one gateway. Another gateway or an Iggy client can change the cap or the
 partition count at the same time. A partition can then keep a smaller share. Set
 `retention.bytes` again then.
+
+A geo topic is the exception. Iggy keeps the `max_topic_size` it was created with, so
+`CreatePartitions` adds its partitions without a raise, and each partition keeps a smaller share.
+A describe then reports the cap divided by the new partition count: a geo topic that doubles its
+partitions reports half its earlier `retention.bytes`.
 
 ### `segment.bytes`
 
@@ -303,7 +308,7 @@ An admin client sends the describe of a broker to that broker, so each gateway a
 | `log.segment.bytes` | `1073741824` | 5 |
 | `message.max.bytes` | The largest batch that Produce takes | 5 |
 | `min.insync.replicas` | The majority of `default.replication.factor`. `1` before the first read | 4 after the first read, else 5 |
-| `num.partitions` | `1`, the count that `CreateTopics` gives for `-1`. Auto topic creation uses `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | 5 |
+| `num.partitions` | `IGGY_KAFKA_TOPIC_PARTITIONS`, `1` by default. Auto topic creation and a `CreateTopics` that sends `-1` both create this many partitions | 4 when set, else 5 |
 | `unclean.leader.election.enable` | `false` | 5 |
 
 Every entry is read only, because the gateway changes no broker configuration. At startup, the

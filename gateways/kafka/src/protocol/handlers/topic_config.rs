@@ -241,7 +241,7 @@ pub fn find_duplicate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Has
     let mut duplicates = HashSet::new();
     for name in names {
         if !seen.insert(name) {
-            duplicates.insert(name);
+            let _: bool = duplicates.insert(name);
         }
     }
     duplicates
@@ -360,7 +360,20 @@ pub fn alter_denial(
 pub fn name_reason(error: &BridgeError) -> String {
     match error {
         BridgeError::InvalidKafkaTopicName { reason, .. } => reason.clone(),
-        _ => "invalid topic name".to_string(),
+        BridgeError::InvalidConfig(_)
+        | BridgeError::Iggy(_)
+        | BridgeError::Timeout
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::InvalidPartitionCount { .. }
+        | BridgeError::ShadowTopic { .. }
+        | BridgeError::InternalTopic { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. } => "invalid topic name".to_string(),
     }
 }
 
@@ -385,7 +398,23 @@ pub fn bridge_failure(error: &BridgeError, handler: &str, action: &str) -> (i16,
             tracing::warn!(%error, "{handler} {action} exceeded the bridge deadline");
             (code, None)
         }
-        other => {
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(%error, "{handler} refused: the topic is internal");
+            (code, Some(StrBytes::from(error.to_string())))
+        }
+        other @ (BridgeError::InvalidConfig(_)
+        | BridgeError::Iggy(_)
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::InvalidKafkaTopicName { .. }
+        | BridgeError::InvalidPartitionCount { .. }
+        | BridgeError::ShadowTopic { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. }) => {
             tracing::error!(%other, "{handler} failed while {action} topic configuration");
             (
                 code,
@@ -643,7 +672,7 @@ pub fn plan_create<'a>(
             }
             TopicKeyKind::MaxMessageBytes => within_largest_batch(key, value, context)?,
             TopicKeyKind::Ignored | TopicKeyKind::Fixed { .. } => {
-                key.check(value).map_err(|refusal| refused(key, refusal))?;
+                let _: ConfigValue = key.check(value).map_err(|refusal| refused(key, refusal))?;
             }
             TopicKeyKind::TopicType => settings.topic_type = Some(topic_type(key, value)?),
         }
@@ -660,7 +689,7 @@ fn last_of_each_name<'a>(
     let configs: Vec<(&str, Option<&str>)> = configs.into_iter().collect();
     let mut last = HashMap::with_capacity(configs.len());
     for (index, (name, _)) in configs.iter().enumerate() {
-        last.insert(*name, index);
+        let _: Option<usize> = last.insert(*name, index);
     }
     configs
         .iter()
@@ -752,21 +781,21 @@ pub fn plan_incremental(
     };
     let mut update = TopicConfigUpdate::default();
     for op in ops {
-        let key = topic_key(op.name);
+        let known_key = topic_key(op.name);
         match op.operation {
             ConfigOperation::Set => {
-                let key = key.ok_or_else(|| ConfigFault::UnknownKey(op.name.to_string()))?;
+                let key = known_key.ok_or_else(|| ConfigFault::UnknownKey(op.name.to_string()))?;
                 plan_set(&mut update, key, op.value.unwrap_or_default(), &planned)?;
             }
             ConfigOperation::Delete => {
-                if let Some(key) = key {
+                if let Some(key) = known_key {
                     plan_delete(&mut update, key, topic, context, keeps_records)?;
                 }
             }
             ConfigOperation::Append | ConfigOperation::Subtract => {
                 let append = op.operation == ConfigOperation::Append;
                 let values = op.value.unwrap_or_default();
-                let list = key
+                let list = known_key
                     .filter(|key| key.config_type == ConfigType::List)
                     .and_then(|key| Some((key, key.default_list_after(append, values)?)));
                 let Some((key, list)) = list else {
@@ -819,7 +848,7 @@ fn plan_set(
                 RetentionBytes::PerPartition(bytes) if bytes < topic.segment_size => {
                     Some((bytes, topic.segment_size))
                 }
-                _ => None,
+                RetentionBytes::Unlimited | RetentionBytes::PerPartition(_) => None,
             };
         }
         TopicKeyKind::SegmentBytes => {
@@ -847,7 +876,7 @@ fn plan_set(
         }
         TopicKeyKind::MaxMessageBytes => within_largest_batch(key, value, planned.context)?,
         TopicKeyKind::Ignored | TopicKeyKind::Fixed { .. } => {
-            key.check(value).map_err(|refusal| refused(key, refusal))?;
+            let _: ConfigValue = key.check(value).map_err(|refusal| refused(key, refusal))?;
         }
         TopicKeyKind::TopicType => {
             if topic_type(key, value)? != topic.topic_type {
@@ -913,7 +942,7 @@ fn plan_delete(
 
 /// The type that `iggy.topic.type` names.
 fn topic_type(key: &TopicKey, value: &str) -> Result<TopicType, ConfigFault> {
-    key.check(value).map_err(|refusal| refused(key, refusal))?;
+    let _: ConfigValue = key.check(value).map_err(|refusal| refused(key, refusal))?;
     value
         .trim()
         .parse()
@@ -1103,6 +1132,10 @@ fn invalid(key: &TopicKey, value: &str, reason: impl Into<String>) -> ConfigFaul
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use iggy::prelude::{IggyByteSize, MaxTopicSize};
 

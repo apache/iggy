@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! How a Kafka topic name maps to an Iggy stream and topic, the shadows of geo topics included.
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -226,7 +228,7 @@ impl Shadows {
         topics: impl IntoIterator<Item = String>,
     ) {
         let topics = topics.into_iter().collect();
-        self.streams.insert(stream, ShadowStream { origin, topics });
+        let _: Option<ShadowStream> = self.streams.insert(stream, ShadowStream { origin, topics });
     }
 
     /// The datacenter of shadow stream `stream`, `None` for a stream of this datacenter.
@@ -253,8 +255,8 @@ impl Shadows {
 /// The Iggy stream and topic of one Kafka topic name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IggyNames {
-    pub stream: String,
-    pub topic: String,
+    pub(crate) stream: String,
+    pub(crate) topic: String,
     /// The datacenter whose geo topic this topic copies, `None` for a topic of this datacenter.
     pub origin: Option<String>,
 }
@@ -262,14 +264,14 @@ pub struct IggyNames {
 /// The shadow that a name `<origin>.<kafka topic>` would name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowCandidate<'a> {
-    pub origin: &'a str,
-    pub stream: String,
-    pub topic: &'a str,
+    pub(crate) origin: &'a str,
+    pub(crate) stream: String,
+    pub(crate) topic: &'a str,
 }
 
 impl ShadowCandidate<'_> {
     #[must_use]
-    pub fn names(&self) -> IggyNames {
+    pub(crate) fn names(&self) -> IggyNames {
         IggyNames {
             stream: self.stream.clone(),
             topic: self.topic.to_owned(),
@@ -284,7 +286,9 @@ impl ShadowCandidate<'_> {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TopicOverride {
+    /// The Iggy stream of the Kafka topic.
     pub stream: String,
+    /// The Iggy topic of the Kafka topic.
     pub topic: String,
 }
 
@@ -306,7 +310,18 @@ pub struct TopicOverride {
 pub struct TopicMapping {
     default_stream: String,
     topics: HashMap<String, TopicOverride>,
+    /// The stream of the cluster id: `default_stream` with `.meta` appended.
+    meta_stream: String,
+    /// Whether [`CONSUMER_OFFSETS_TOPIC`] resolves to [`CONSUMER_OFFSETS_IGGY_TOPIC`] in
+    /// `meta_stream`. See [`Self::with_consumer_offsets`].
+    consumer_offsets: bool,
 }
+
+/// Kafka's internal topic of group offset commits. See `IggyBridge::append_consumer_offsets`.
+pub const CONSUMER_OFFSETS_TOPIC: &str = "__consumer_offsets";
+
+/// The Iggy topic, in the stream of the cluster id, that serves [`CONSUMER_OFFSETS_TOPIC`].
+pub const CONSUMER_OFFSETS_IGGY_TOPIC: &str = "consumer_offsets";
 
 /// Unchecked shadow of [`TopicMapping`], `Deserialize`'s only target - never constructed by hand,
 /// never exposed. `TopicMapping::from_toml_str` is the sole path from TOML to a validated
@@ -410,7 +425,47 @@ impl TopicMapping {
         Ok(Self {
             default_stream,
             topics,
+            meta_stream,
+            consumer_offsets: false,
         })
+    }
+
+    /// This mapping, with [`CONSUMER_OFFSETS_TOPIC`] resolving to [`CONSUMER_OFFSETS_IGGY_TOPIC`]
+    /// in the stream of the cluster id, where no override can point.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::InvalidConfig`] when an override maps [`CONSUMER_OFFSETS_TOPIC`], which the
+    /// gateway then serves itself.
+    pub fn with_consumer_offsets(mut self) -> Result<Self, BridgeError> {
+        if self.topics.contains_key(CONSUMER_OFFSETS_TOPIC) {
+            return Err(BridgeError::InvalidConfig(format!(
+                "topic mapping overrides '{CONSUMER_OFFSETS_TOPIC}', which the gateway serves \
+                 itself with IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true; remove the override or \
+                 turn the topic off"
+            )));
+        }
+        self.consumer_offsets = true;
+        Ok(self)
+    }
+
+    /// Whether the gateway serves [`CONSUMER_OFFSETS_TOPIC`].
+    #[must_use]
+    pub const fn serves_consumer_offsets(&self) -> bool {
+        self.consumer_offsets
+    }
+
+    /// Whether `kafka_topic` is [`CONSUMER_OFFSETS_TOPIC`] and the gateway serves it. Kafka
+    /// clients only read it: a write to it is refused.
+    #[must_use]
+    pub fn is_consumer_offsets(&self, kafka_topic: &str) -> bool {
+        self.consumer_offsets && kafka_topic == CONSUMER_OFFSETS_TOPIC
+    }
+
+    /// The stream of the cluster id, which holds the gateway's own topics.
+    #[must_use]
+    pub fn meta_stream(&self) -> &str {
+        &self.meta_stream
     }
 
     /// The Iggy stream a Kafka topic with no explicit override resolves to.
@@ -434,6 +489,9 @@ impl TopicMapping {
     /// against one that never gets an override entry can't be ruled out ahead of time.
     #[must_use]
     pub fn resolve<'a>(&'a self, kafka_topic: &'a str) -> (&'a str, &'a str) {
+        if self.is_consumer_offsets(kafka_topic) {
+            return (self.meta_stream.as_str(), CONSUMER_OFFSETS_IGGY_TOPIC);
+        }
         self.topics.get(kafka_topic).map_or_else(
             || (self.default_stream.as_str(), kafka_topic),
             |over| (over.stream.as_str(), over.topic.as_str()),
@@ -446,11 +504,19 @@ impl TopicMapping {
     /// topic that no Kafka name lists.
     #[must_use]
     pub fn kafka_topic_of<'a>(&'a self, stream: &str, topic: &'a str) -> Option<&'a str> {
+        if self.consumer_offsets
+            && stream == self.meta_stream
+            && topic == CONSUMER_OFFSETS_IGGY_TOPIC
+        {
+            return Some(CONSUMER_OFFSETS_TOPIC);
+        }
         if let Some(kafka_topic) = self.override_of(stream, topic) {
             return Some(kafka_topic);
         }
+        // A raw Iggy topic named `__consumer_offsets` loses the name to the gateway's own.
         (stream == self.default_stream
             && !self.topics.contains_key(topic)
+            && !self.is_consumer_offsets(topic)
             && is_valid_kafka_topic_name(topic))
         .then_some(topic)
     }
@@ -574,6 +640,12 @@ impl TopicMapping {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use super::*;
 
@@ -930,9 +1002,71 @@ mod tests {
         let mapping = TopicMapping {
             default_stream: "kafka".to_string(),
             topics,
+            meta_stream: "kafka.meta".to_string(),
+            consumer_offsets: false,
         };
         assert!(mapping.aliases_an_override("orders_v2"));
+
         assert!(!mapping.aliases_an_override("orders"));
+    }
+
+    #[test]
+    fn given_consumer_offsets_when_served_should_resolve_it_in_the_meta_stream() {
+        let mapping = TopicMapping::new("kafka".to_string(), HashMap::new()).expect("valid");
+        assert!(!mapping.serves_consumer_offsets());
+        assert!(!mapping.is_consumer_offsets(CONSUMER_OFFSETS_TOPIC));
+        assert_eq!(
+            mapping.resolve(CONSUMER_OFFSETS_TOPIC),
+            ("kafka", CONSUMER_OFFSETS_TOPIC),
+            "off, the name resolves as any other"
+        );
+        assert_eq!(
+            mapping.kafka_topic_of("kafka.meta", CONSUMER_OFFSETS_IGGY_TOPIC),
+            None
+        );
+
+        let mapping = mapping
+            .with_consumer_offsets()
+            .expect("no override takes the name");
+        assert!(mapping.serves_consumer_offsets());
+        assert!(mapping.is_consumer_offsets(CONSUMER_OFFSETS_TOPIC));
+        assert!(!mapping.is_consumer_offsets("orders"));
+        assert_eq!(
+            mapping.resolve(CONSUMER_OFFSETS_TOPIC),
+            ("kafka.meta", CONSUMER_OFFSETS_IGGY_TOPIC)
+        );
+        assert_eq!(mapping.resolve("orders"), ("kafka", "orders"));
+        assert_eq!(
+            mapping.kafka_topic_of("kafka.meta", CONSUMER_OFFSETS_IGGY_TOPIC),
+            Some(CONSUMER_OFFSETS_TOPIC)
+        );
+        assert_eq!(
+            mapping.kafka_topic_of("kafka", CONSUMER_OFFSETS_IGGY_TOPIC),
+            Some("consumer_offsets")
+        );
+        assert_eq!(
+            mapping.kafka_topic_of("kafka", CONSUMER_OFFSETS_TOPIC),
+            None,
+            "a raw Iggy topic of that name does not list under it"
+        );
+    }
+
+    #[test]
+    fn given_an_override_of_consumer_offsets_when_serving_it_should_refuse_the_mapping() {
+        let mut topics = HashMap::new();
+        topics.insert(
+            CONSUMER_OFFSETS_TOPIC.to_string(),
+            TopicOverride {
+                stream: "billing".to_string(),
+                topic: "offsets".to_string(),
+            },
+        );
+        let mapping = TopicMapping::new("kafka".to_string(), topics).expect("valid");
+        let refused = mapping.with_consumer_offsets();
+        assert!(
+            matches!(refused, Err(BridgeError::InvalidConfig(ref reason)) if reason.contains(CONSUMER_OFFSETS_TOPIC)),
+            "{refused:?}"
+        );
     }
 
     #[test]

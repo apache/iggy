@@ -161,13 +161,13 @@ pub async fn should_print_more_rows_than_one_page() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["partition", "list", "--help"],
             format!(
-                r#"List partitions for the specified topic ID
+                r"List partitions for the specified topic ID
 and stream ID.
 
 Stream ID can be specified as a stream name or ID
@@ -213,22 +213,22 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["partition", "list", "-h"],
             format!(
-                r#"List partitions for the specified topic ID
+                r"List partitions for the specified topic ID
 and stream ID.
 
 {USAGE_PREFIX} partition list [OPTIONS] <STREAM_ID> <TOPIC_ID>
@@ -243,10 +243,10 @@ Options:
       --limit <N>              Print at most N rows
       --after <CURSOR>         Print the rows after this cursor
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 fn ids(range: RangeInclusive<u32>) -> Vec<String> {

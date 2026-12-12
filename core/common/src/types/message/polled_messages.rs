@@ -64,13 +64,16 @@ pub struct PolledMessages {
 }
 
 impl PolledMessages {
+    /// A batch without messages, of partition 0 at offset 0.
+    #[must_use]
     pub fn empty() -> Self {
         Self::new(PartitionContext::default(), 0, 0, 0, Vec::new())
     }
 
     /// A batch that no request read, so it has no request start.
     #[doc(hidden)]
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         context: PartitionContext,
         partition_id: u32,
         current_offset: u64,
@@ -106,23 +109,23 @@ impl PolledMessages {
     }
 
     #[doc(hidden)]
-    pub fn context(&self) -> PartitionContext {
+    pub const fn context(&self) -> PartitionContext {
         self.context
     }
 
     /// Records the start of the request that read a batch decoded from JSON.
     #[doc(hidden)]
-    pub fn set_request_start(&mut self, start: &PollingStrategy) {
+    pub const fn set_request_start(&mut self, start: &PollingStrategy) {
         self.request_start = Some(*start);
     }
 
     #[doc(hidden)]
-    pub fn stamp(&self) -> Option<ReaderStamp> {
+    pub const fn stamp(&self) -> Option<ReaderStamp> {
         self.stamp
     }
 
     #[doc(hidden)]
-    pub fn set_stamp(&mut self, stamp: ReaderStamp) {
+    pub const fn set_stamp(&mut self, stamp: ReaderStamp) {
         self.stamp = Some(stamp);
     }
 
@@ -178,7 +181,7 @@ impl PolledMessages {
         PollingStrategy::continuation(self.partition_id, start.kind, start.value, self.context)
     }
 
-    fn checkpoint_of(&self, message: &IggyMessage) -> Checkpoint {
+    const fn checkpoint_of(&self, message: &IggyMessage) -> Checkpoint {
         Checkpoint::stamped(
             self.partition_id,
             message.header.offset,
@@ -204,6 +207,10 @@ impl PolledMessages {
 
     /// [`Self::from_bytes`], keeping the records of a reply that does not decode.
     #[doc(hidden)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a public signature of a published crate"
+    )]
     pub fn decode(bytes: Bytes, strategy: &PollingStrategy) -> Result<Self, DecodeError> {
         let (header, consumed) = PollMessagesResponseHeader::decode(&bytes)
             .map_err(|_| DecodeError::without_record(IggyError::InvalidNumberEncoding))?;
@@ -214,7 +221,7 @@ impl PolledMessages {
             context,
         } = header;
         let records = bytes.slice(consumed..);
-        let messages = messages_from_batches(records.clone(), count)?;
+        let messages = messages_from_batches(&records, count)?;
 
         Ok(Self {
             context,
@@ -226,6 +233,13 @@ impl PolledMessages {
             stamp: None,
             records: Some(records),
         })
+    }
+
+    #[cfg(feature = "reader-diagnostics")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn encoded_records_len(&self) -> Option<usize> {
+        self.records.as_ref().map(Bytes::len)
     }
 
     /// The record of the message at `index` as the reply carried it, for a message that does
@@ -285,7 +299,7 @@ pub fn record_at(records: &Bytes, index: usize) -> Option<UndecodedRecord> {
 /// values. Payload and user-header `Bytes` are zero-copy slices of the
 /// response buffer.
 pub(super) fn messages_from_batches(
-    buffer: Bytes,
+    buffer: &Bytes,
     count: u32,
 ) -> Result<Vec<IggyMessage>, DecodeError> {
     let whole = |error| DecodeError {
@@ -299,7 +313,7 @@ pub(super) fn messages_from_batches(
         return Err(whole(IggyError::InvalidMessagesCount));
     }
     let mut messages = Vec::with_capacity(count as usize);
-    for record in Records::new(&buffer) {
+    for record in Records::new(buffer) {
         let record = record?;
         if messages.len() == count as usize {
             return Err(DecodeError {

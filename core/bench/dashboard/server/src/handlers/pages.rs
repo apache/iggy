@@ -27,7 +27,7 @@ use crate::public_url::PublicUrl;
 use actix_web::body;
 use actix_web::http::header::{CacheControl, CacheDirective, ContentType, HeaderName, LOCATION};
 use actix_web::http::{Method, StatusCode};
-use actix_web::{HttpRequest, HttpResponse, Route, guard, web};
+use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, Route, guard, web};
 use bench_dashboard_frontend::{START_DATA_ID, StartData, ssr};
 use bench_dashboard_shared::config::DashboardConfig;
 use bench_dashboard_shared::head::{HEAD_END, HEAD_START, PUBLIC_URL_META, PageHead};
@@ -37,6 +37,7 @@ use bench_dashboard_shared::omb::summary::OmbRunList;
 use bench_dashboard_shared::pages::{ExploreScope, is_page_path, run_path};
 use bench_dashboard_shared::summary::BenchmarkSummary;
 use std::fs;
+use std::num::NonZero;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -77,14 +78,14 @@ pub struct SiteState {
 /// thread for each CPU. A request that finds every slot taken waits for one until the deadline of
 /// its render.
 pub fn render_slots() -> Arc<Semaphore> {
-    let threads = thread::available_parallelism().map_or(1, |threads| threads.get());
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
     Arc::new(Semaphore::new(threads))
 }
 
 /// Registers the page routes. Register them before the static files, because the static files
 /// match every path.
 pub fn configure(config: &mut web::ServiceConfig) {
-    config
+    let _: &mut web::ServiceConfig = config
         .service(web::resource("/").route(get_or_head().to(overview_page)))
         .service(web::resource("/explore").route(get_or_head().to(explore_page)))
         .service(web::resource("/methodology").route(get_or_head().to(methodology_page)))
@@ -128,8 +129,7 @@ async fn overview_page(state: web::Data<SiteState>, req: HttpRequest) -> HttpRes
 /// list, so its head is the head of the scope.
 async fn explore_page(state: web::Data<SiteState>, req: HttpRequest) -> HttpResponse {
     let pairs = web::Query::<Vec<(String, String)>>::from_query(req.query_string())
-        .map(web::Query::into_inner)
-        .unwrap_or_default();
+        .map_or_default(web::Query::into_inner);
     let scope = ExploreScope::of_query(pairs);
     let summaries = state.runs.get_summaries();
     let head = PageHead::explore(&summaries, &state.config, scope);
@@ -208,9 +208,9 @@ async fn omb_run_page(
         .zip(text.parse::<OmbRunId>().ok())
         .and_then(|(list, id)| Some((list, list.runs.iter().find(|run| run.id == id)?)));
     match found {
-        Some((list, run)) => {
+        Some((run_list, run)) => {
             let head = PageHead::omb_run(run);
-            let start = || StartData::omb_run_page(run, list);
+            let start = || StartData::omb_run_page(run, run_list);
             rendered_page(&state, &req, &head, start).await
         }
         None => app_page(&state, StatusCode::NOT_FOUND, &PageHead::not_found()).await,
@@ -257,10 +257,10 @@ fn moved_permanently(path: &str, query: &str) -> HttpResponse {
 
 /// The frontend app with `status` and the tags of `head`. The browser renders the page.
 async fn app_page(state: &SiteState, status: StatusCode, head: &PageHead) -> HttpResponse {
-    match read_index(state).await {
-        Some(html) => page_response(state, status, head, html, None),
-        None => HttpResponse::InternalServerError().finish(),
-    }
+    let Some(html) = read_index(state).await else {
+        return HttpResponse::InternalServerError().finish();
+    };
+    page_response(state, status, head, html, None)
 }
 
 /// The page at the path of `req`, rendered to HTML from `start`, the data that the page reads. The
@@ -407,11 +407,11 @@ fn page_response(
     let origin = state.public_url.as_ref().map(PublicUrl::as_str);
     let html = fill_page(html, origin, &head.tags(origin).to_string(), body);
     let mut response = HttpResponse::build(status);
-    response
+    let _: &mut HttpResponseBuilder = response
         .insert_header(ContentType::html())
         .insert_header(CacheControl(vec![CacheDirective::NoCache]));
     if let Some(robots) = head.robots {
-        response.insert_header((X_ROBOTS_TAG, robots));
+        let _: &mut HttpResponseBuilder = response.insert_header((X_ROBOTS_TAG, robots));
     }
     response.body(html)
 }
@@ -458,13 +458,11 @@ fn fill_page(
         )
     });
     let head = format!("{origin}{HEAD_START}\n{}\n{HEAD_END}", tags.trim_end());
-    match replace_between(&page, HEAD_START, HEAD_END, &head) {
-        Some(page) => page.into_bytes(),
-        None => {
-            warn!("The frontend page has no {HEAD_START} and {HEAD_END}, so it keeps its own head");
-            page.into_bytes()
-        }
-    }
+    let Some(filled) = replace_between(&page, HEAD_START, HEAD_END, &head) else {
+        warn!("The frontend page has no {HEAD_START} and {HEAD_END}, so it keeps its own head");
+        return page.into_bytes();
+    };
+    filled.into_bytes()
 }
 
 /// `page` with the part from `start` to `end`, both included, replaced by `replacement`. `None` when
@@ -480,7 +478,11 @@ fn replace_between(page: &str, start: &str, end: &str, replacement: &str) -> Opt
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+pub mod tests {
     use super::*;
     use crate::config;
     use crate::omb::test_fixtures::{FIXTURE_OMB_RESULTS_DIR, RC1_DEFAULT};
@@ -501,10 +503,9 @@ pub(crate) mod tests {
     use url::form_urlencoded;
 
     const FIXTURE_RESULTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/results");
-    pub(crate) const SHIPPED_CONFIG: &str =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../dashboard.toml");
-    pub(crate) const CLUSTER_RUN: &str = "48587edc-6d6b-4ab5-8316-c64be4a65135";
-    pub(crate) const TWO_PRODUCERS_RUN: &str = "b5c560ad-1ad2-49f0-88dd-c29db75126aa";
+    pub const SHIPPED_CONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../dashboard.toml");
+    pub const CLUSTER_RUN: &str = "48587edc-6d6b-4ab5-8316-c64be4a65135";
+    pub const TWO_PRODUCERS_RUN: &str = "b5c560ad-1ad2-49f0-88dd-c29db75126aa";
     /// No fixture run has it.
     const MISSING_RUN: &str = "00000000-0000-4000-8000-000000000000";
     /// The page up to the head comments, and from them to the end.
@@ -517,7 +518,7 @@ pub(crate) mod tests {
     const ORIGIN: &str = "https://benchmarks.iggy.apache.org";
 
     /// A frontend build with only `index.html` and one asset, as `frontend/dist` has them.
-    pub(crate) struct FrontendDist {
+    pub struct FrontendDist {
         dir: TempDir,
     }
 
@@ -543,11 +544,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn site_state(
-        dist: &FrontendDist,
-        public_url: Option<&str>,
-        with_omb: bool,
-    ) -> SiteState {
+    pub fn site_state(dist: &FrontendDist, public_url: Option<&str>, with_omb: bool) -> SiteState {
         let config = config::load(Path::new(SHIPPED_CONFIG)).expect("the shipped config is valid");
         let runs = BenchmarkCache::new(FIXTURE_RESULTS_DIR.into(), config.thresholds);
         runs.load().expect("the fixture results load");
@@ -744,10 +741,10 @@ pub(crate) mod tests {
             let response = test::call_service(&app, request(Method::GET, "/").to_request()).await;
 
             let body = String::from_utf8(test::read_body(response).await.to_vec()).expect("UTF-8");
-            let expected = match &meta {
-                Some(meta) => format!("{APP_START}{meta}\n{HEAD_START}\n"),
-                None => format!("{APP_START}{HEAD_START}\n"),
-            };
+            let expected = meta.as_ref().map_or_else(
+                || format!("{APP_START}{HEAD_START}\n"),
+                |meta| format!("{APP_START}{meta}\n{HEAD_START}\n"),
+            );
             assert!(body.starts_with(&expected), "{body}");
             assert_eq!(body.contains(PUBLIC_URL_META), meta.is_some(), "{body}");
         }
@@ -990,7 +987,7 @@ pub(crate) mod tests {
         let state = site_state(&dist, Some(ORIGIN), true);
         let summaries = state.runs.get_summaries();
         let every_run = StartData {
-            summaries: Some(summaries.as_ref().clone()),
+            summaries: Some(summaries.to_vec()),
             config: Some(state.config.as_ref().clone()),
             ..StartData::default()
         };
@@ -1043,7 +1040,7 @@ pub(crate) mod tests {
     /// machine, its workload without the rate limit, and its workload on another machine. The
     /// fixture runs alone share no machine, so their pages have no history and no related runs.
     fn runs_around_cluster_run(state: &SiteState) -> Vec<BenchmarkSummary> {
-        let mut summaries = state.runs.get_summaries().as_ref().clone();
+        let mut summaries = state.runs.get_summaries().to_vec();
         let cluster = summaries
             .iter()
             .find(|run| run.uuid.to_string() == CLUSTER_RUN)
@@ -1089,7 +1086,7 @@ pub(crate) mod tests {
                 .expect("the start data has the page runs")
                 .runs
                 .iter()
-                .map(|run| run.uuid)
+                .map(|page_run| page_run.uuid)
                 .collect();
             if run.uuid.to_string() == CLUSTER_RUN {
                 assert_eq!(
@@ -1252,8 +1249,7 @@ pub(crate) mod tests {
             let list = state
                 .omb_runs
                 .as_ref()
-                .map(|omb_runs| omb_runs.run_list().as_ref().clone())
-                .unwrap_or_default();
+                .map_or_default(|omb_runs| omb_runs.run_list().as_ref().clone());
             let expected = StartData {
                 omb_runs: Some(list.clone()),
                 ..StartData::default()
@@ -1436,6 +1432,10 @@ pub(crate) mod tests {
     }
 
     #[actix_web::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "`slot` moves into `within`, and `freed` holds its permit only to the last assert"
+    )]
     async fn given_render_past_deadline_when_it_ends_later_should_free_its_slot_only_then() {
         let slots = Arc::new(Semaphore::new(1));
         let slot = Arc::clone(&slots).try_acquire_owned().expect("a free slot");

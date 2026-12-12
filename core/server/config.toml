@@ -743,16 +743,17 @@ skip_shard_zero_for_replicas = true
 
 # TCP links to each peer replica, at most the shard count. Link j carries the
 # frames of the shards in range j, so more links spread replication over more
-# shards. Every node must run the same value: the replica handshake refuses a
-# peer that differs. Shard counts may differ between nodes. A range with fewer
+# shards. Every node must use the same effective count. If nodes with different
+# shard counts derive different values, set a common count. A range with fewer
 # shards than there are peers puts links to two peers on one shard. With
 # skip_shard_zero_for_replicas on, range 0 keeps its links off shard 0, so it
 # needs one shard more than there are peers.
-replica_connections_per_peer = 1
+# Leave commented for automatic sizing from the allocated shards and cluster roster.
+# Uncomment to use exactly one link per peer. An environment override takes precedence.
+# replica_connections_per_peer = 1
 
 # When the server runs more than one shard, exclude shard 0 from client
-# placement. Off by default: client connections are short-lived and benefit
-# from shard-0 parallelism more than replicas do.
+# placement. By default, every shard can accept delegated client sockets.
 skip_shard_zero_for_clients = false
 
 # Place no partition on shard 0, so a stall of the metadata plane there cannot
@@ -818,9 +819,10 @@ skip_shard_zero_for_partitions = false
 # Every 'address' must be routable from inside its own 'client_cidr':
 # leader-aware SDK clients redial whatever address metadata advertises,
 # so a selector pointing at a host its own clients cannot reach strands
-# them mid-redirect. Prefer literal IPs over hostnames - the SDKs differ
-# in how they compare an advertised hostname against the address they
-# dialed, and a mismatch costs a reconnect on every fresh connect.
+# them mid-redirect. Prefer literal IPs over hostnames. Some SDKs resolve
+# an advertised hostname and compare its addresses with the address their
+# connection reached. Others compare only the spelling. A mismatch costs a
+# reconnect on every fresh connect.
 #
 # Note for rolling upgrades: older server binaries reject a TOML config
 # containing 'advertised_addresses' but silently ignore the equivalent
@@ -1111,6 +1113,18 @@ change_log_activity_capacity = 16384
 # plane), a pipeline exists per partition, so raising this multiplies pinned
 # request-buffer memory by the partition count. Keep it modest.
 [partition]
+# Boot sizes partition budgets against the smaller of host RAM and the cgroup memory limit, with 25% reserved for the rest of the process.
+# In cluster mode, boot also reserves memory for concurrent received transfers. Receive concurrency targets half the host or cgroup memory, with at least one slot and at most four per owning shard.
+# Of the remaining memory, journal_memory_node_bytes_max and wal_reload_node_bytes_max are each capped at 50%. repair_memory_bytes_max is capped at 25%.
+# transfer_served_cache_bytes_max is capped at 25% divided by the number of owning shards. Smaller configured values stay unchanged.
+# Boot logs each reduction and the effective partition_transfer_admission_cap per owning shard. A cap below two also emits a warning.
+# These budgets do not impose a hard limit on total process memory.
+# If a maximum-size transfer cannot fit alongside the other budgets, boot warns and continues with one receive slot instead of rejecting a low-memory replica.
+# In that case, boot budgets half the host or cgroup memory for receives and sizes the other partition budgets from the remaining 25%, after the process reserve.
+# With 512 MiB and two owning shards, the journal and WAL reload budgets are 64 MiB each, repair gets 32 MiB, and each serving cache gets 16 MiB.
+# This preserves startup for small workloads. A received transfer still holds its whole artifact in RAM, so a large transfer can exhaust memory.
+# Boot does not lower transfer_artifact_bytes_max because it must accept the largest legal segment.
+
 # Retention is per topic, set at CreateTopic and readable on GetTopic:
 #   max_topic_size   - delete oldest sealed segments past this size
 #                      ("unlimited" when unset)
@@ -1307,7 +1321,7 @@ evicted_ring_bytes_max = "64 MiB"
 # Must be > 0, and the share must be at least 1 byte.
 # Past its share, a shard sheds in three steps on each tick:
 # 1. The rings that grew earliest release batches to their segments, until
-#    the shard is one eighth under the share.
+#    the shard is one eighth or 1 MiB under the share, whichever is less.
 # 2. The partitions whose committed ops waited longest get a flush through
 #    their commit point. The flush moves those ops to the ring, where step 1
 #    releases their batches. A flush that cannot start, for example in a view
@@ -1357,7 +1371,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # state-transfer chunk requests. PER SHARD, and shard count defaults to core
 # count, so the process-wide high-water is this times the core count on top of
 # page cache -- keep that product in mind before raising it. The default is a
-# FIXED 2176 MiB: two sealed segments at the built-in 1 GiB segment ceiling,
+# 2176 MiB before boot-time lowering: two sealed segments at the built-in 1 GiB segment ceiling,
 # each of which can close one whole message_bus.max_message_size past its
 # target, which is why it is not 2 GiB. That ceiling is a compile-time
 # constant: no config key moves it, and a per-topic segment_size is refused
@@ -1365,7 +1379,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # floor(this / max(partition.transfer_artifact_bytes_max, 1 GiB + 64 MiB)),
 # minimum one. So raising transfer_artifact_bytes_max without raising this
 # lowers concurrency and can take it to one, serialising rejoins; boot warns
-# when it drops below two.
+# when it drops below two, including after boot-time lowering, and logs the effective cap.
 # Below one segment a single rejoining node thrashes the cache by itself and
 # every miss re-reads and re-hashes a whole segment to serve one 256 KiB chunk.
 # Running under the budget costs re-reads, not failures.
@@ -1374,7 +1388,7 @@ transfer_served_cache_bytes_max = "2176 MiB"
 
 # Alloc ceiling for ONE received state-transfer artifact, per shard. The
 # receiver holds it resident through verify, walk and staging write, and up to
-# four transfers run at once. MUST cover the largest segment any topic may be
+# four transfers run per owning shard, subject to the node-wide receive limit set at boot. MUST cover the largest segment any topic may be
 # created with (a fixed 1 GiB, since segment_size is a per-topic option now)
 # plus message_bus.max_message_size, because a segment may close one whole batch
 # past its cap: under that, a legal segment is refused, the whole manifest with
@@ -1896,6 +1910,50 @@ handshake_grace = "10 s"
 # partitions wait for the positions of every peer.
 # A geo topic can set its own with the topic option of the same name.
 #positions_resume_timeout = "10 s"
+# How the link pulls the geo_link topics of the peers in [geo.peers.link], the
+# same for every peer. Each shard reads, with FetchMessages, the partitions of
+# the linked shadow topics whose log this node leads, one read per origin node
+# that leads them.
+# How long the origin holds a read that finds no new message. The origin
+# shortens a longer wait to its own sharding.deferred_poll_max_wait. A read
+# returns as soon as one of its partitions has a message, so this does not
+# delay messages. At most 10 min.
+#link_read_wait = "5 s"
+# The most bytes of messages one read returns over all of its partitions.
+#link_read_bytes = "16 MiB"
+# The most bytes of messages of one partition in one read. At most
+# link_read_bytes.
+#link_partition_read_bytes = "1 MiB"
+# The most partitions of one origin node that one read names. From 1 to 1000.
+#link_partitions_per_read = 32
+# How many reads of one partition the link keeps at the origin at once. With
+# more than one, the reads of a partition form a chain that the origin answers
+# in turn: each read starts where the one before it ends, so a message that
+# commits while an answer travels to this node finds the next read already
+# waiting at the origin, and a partition gets up to this many reads of
+# link_partition_read_bytes per round trip. 1 sends the next read of a
+# partition only after the answer to the last one came back, which delays a
+# message by up to one round trip under load. Each read waits at the origin as
+# a deferred poll of this node's session, which the origin's
+# deferred_poll_max_pending_per_session bounds. From 1 to 32.
+#link_reads_in_flight = 4
+# How often, at most, the link stores on the origin the offset up to which
+# each linked shadow partition holds the origin's messages, as an offset of
+# the origin topic's consumer group "__link_<this origin>". The origin keeps
+# every message above it, so a lagging or stopped peer holds the origin's
+# retention.
+#link_position_interval = "1 s"
+# How much longer than a geo_link topic's message_expiry the position of a
+# peer keeps the messages that the peer did not pull yet. Past it, retention
+# removes them whatever the peer's position, and the peer skips them when it
+# returns. Only the primary of each partition reads it. No effect on a topic
+# that never expires. "0 s" keeps nothing past the expiry.
+#link_hold_max_age = "7 days"
+# How many bytes more than its share of max_topic_size each partition of a
+# geo_link topic keeps for a peer that did not pull them yet. "unlimited", the
+# default, lets the peers hold the size without limit. No effect on a topic
+# without a max_topic_size.
+#link_hold_max_size = "unlimited"
 # The cluster_uid of a cluster that lost every disk, as the store identity
 # object "<prefix>/meta/identity" names it, whose geo topics this cluster
 # takes back from that store. Only replica 0 reads it: set it there, in the
@@ -1911,6 +1969,15 @@ handshake_grace = "10 s"
 # names, at the offsets their writer expected: false takes back exactly the
 # messages the store proves committed and drops the rest.
 #recover_unproven = true
+# Whether the recovery takes the geo_link topics back while a linked peer
+# gives no answer. Only the shadow topics of the peers hold the messages a
+# geo_link topic committed past its last sealed segment in the store, and any
+# peer may hold the most. With false, the default, the recovery waits: it
+# restores nothing, retries every 5 s and logs why, until every peer answers.
+# With true it takes the longest tail of the peers that answered, or restarts
+# at the end of the store, and the shadows that hold more report
+# "origin_lost_tail". Set it only once those peers cannot come back.
+#recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
 # puts, deletes or creates an object there, so read-only credentials are
@@ -1928,10 +1995,17 @@ handshake_grace = "10 s"
 # until it restarts. A peer that does not answer never stops the boot. The
 # gauges geo_peer_identity_verified and geo_peer_unreachable show each peer by
 # its origin.
+#
+# A peer has a store, a link or both. The store serves the peer's topics in
+# the geo mode, and the link, [geo.peers.link] below, pulls its topics in the
+# geo_link mode. A peer with only one of them serves only the topics of that
+# mode.
 #[[geo.peers]]
 # The peer's own geo.origin.
 #origin = "dc-b"
-# "fs" (a directory), "s3" or "gcs".
+# "fs" (a directory), "s3" or "gcs". "none", the default, is a peer that this
+# cluster only dials: it needs [geo.peers.link], takes none of the store keys
+# below, and this cluster follows none of its topics in the geo mode.
 #backend = "s3"
 # The peer's tiered_storage.prefix.
 #prefix = "iggy"
@@ -1956,6 +2030,40 @@ handshake_grace = "10 s"
 # node keeps fetching.
 #access_key_id = ""
 #secret_access_key = ""
+# An IAM role, usually of the peer's AWS account, that the node assumes with
+# STS AssumeRole, signed with the credentials above, to read an s3 peer. The
+# role trusts the node's role and grants s3:GetObject and s3:ListBucket on
+# the peer's bucket (and kms:Decrypt on its own KMS key, if any), and the
+# node's role may call sts:AssumeRole on it. STS is the one of the peer's
+# region unless AWS_ENDPOINT_URL_STS is set. external_id is the ExternalId
+# that the role's trust policy asks for, if any. Empty reads with the
+# credentials above directly. Only for the s3 backend. With keep_copy, the
+# node reads the peer's segments with the role and writes them itself, never
+# copying them inside the store.
+#role_arn = ""
+#external_id = ""
+# Keep a copy of every long-term segment that this peer publishes in this
+# cluster's own bucket, under "<prefix>/meta/peers/<origin>/", and serve the
+# peer's shadow topics from it, so they keep serving what the peer published
+# while the peer's whole region, its bucket too, is down. The primary of each
+# shadow partition copies each new segment as soon as it reads the manifest
+# that lists it, whether a consumer reads it or not, and the shadow serves the
+# segment once it is copied: the peer's data is stored twice and crosses
+# between the regions once, and new messages reach the shadow later by the
+# time of the copy. A segment whose copy keeps failing for 30 s is served from
+# the peer's bucket anyway. The copy follows the trims that the shadow topic
+# commits, and leaves with the shadow topic. Messages the peer did not publish
+# are not in it. It needs a [tiered_storage] backend on this node. Off by
+# default (IGGY_GEO_PEERS_0_KEEP_COPY for the first peer).
+#keep_copy = false
+# The topics of this peer that the copy holds, with the names the peer gives
+# them: "<stream>/<topic>", or "<stream>/*" for every topic of the stream. The
+# others are read from the peer's bucket as without keep_copy, and only the
+# listed ones are stored twice. Empty, the default, holds every topic. Needs
+# keep_copy = true. A topic that leaves the list has its copy deleted after
+# [tiered_storage] orphan_grace. As an environment variable:
+# IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'.
+#keep_copy_topics = []
 # The gcs backend: the peer's bucket and how this node gets a token that
 # reads it, with the keys of [tiered_storage.gcs]. The Storage Object Viewer
 # role is enough. A peer's token never holds up the boot.
@@ -1964,6 +2072,59 @@ handshake_grace = "10 s"
 #endpoint = ""
 #auth = "auto"
 #service_account_key = ""
+# The link to the peer: how this cluster dials it to pull the topics that the
+# peer writes in the geo_link mode. The link is a client of the peer. It
+# connects to the TCP listeners that the peer's nodes serve clients on, logs
+# in as a user of the peer, and checks that the cluster it reached has the
+# origin above. Without addresses, the default, the peer has no link: this
+# cluster adopts the geo_link topics it finds in the peer's store and pulls
+# nothing into them until a link is set.
+#[geo.peers.link]
+# Where the link first connects: the client TCP listener of some of the peer's
+# nodes, each as "host:port", at most 32. The link learns the other nodes from
+# the peer. As an environment variable:
+# IGGY_GEO_PEERS_0_LINK_ADDRESSES='["dc-b-1.example.com:8090"]'.
+#addresses = ["dc-b-1.example.com:8090", "dc-b-2.example.com:8090"]
+# The user of the peer cluster that the link logs in as, and its password, or
+# a personal access token of such a user. With both, the link logs in with the
+# token. The user needs the permission to read the peer's geo topics and to
+# manage them: the link creates its consumer group on each of them and stores
+# its position there, and a group whose name starts with __link_ on a geo_link
+# topic takes the permission that deletes the topic's segments. Set the
+# password or the token in the environment, for the first peer with
+# IGGY_GEO_PEERS_0_LINK_PASSWORD or IGGY_GEO_PEERS_0_LINK_TOKEN, rather than in
+# this file. The printed configuration never shows them.
+#username = ""
+#password = ""
+#token = ""
+# How long the link waits for a connection to one address, the TLS handshake
+# included, before it tries the next.
+#connect_timeout = "5 s"
+# How long the link waits for the answer to one request before it drops the
+# connection. A pull waits on the peer for new messages for less than this.
+# At least 1 s.
+#request_timeout = "30 s"
+# The cluster_uid of the cluster that recovered the peer after it lost every
+# disk, as 32 lowercase hex digits: successor_cluster_uid of the recovery
+# report, which this node's warning names too. The link follows that cluster,
+# and no other, as the successor of the peer's cluster. A cluster restored from
+# a copy of the peer's bucket claims the same succession, and only the
+# operator can tell the two apart when this cluster does not read the peer's
+# bucket. Empty, the default, follows no successor of a peer that this cluster
+# only dials. For a peer whose bucket it reads, the recovery record there
+# proves the successor, and a set value must name the same cluster. As an
+# environment variable: IGGY_GEO_PEERS_0_LINK_ACCEPT_SUCCESSOR_UID.
+#accept_successor_uid = ""
+# TLS of the link. Turn it on when the peer's TCP listeners use TLS. ca_file
+# is a PEM file of the certificate authorities that sign the certificates of
+# the peer's nodes; empty verifies against the public authorities that the
+# server is built with. domain is the name that the certificate of every node
+# of the peer must carry; empty verifies each node against the host the link
+# dialled.
+#[geo.peers.link.tls]
+#enabled = false
+#ca_file = ""
+#domain = ""
 
 # This node's own client-facing identity, used when 'cluster.enabled' is false.
 [node]
@@ -1990,5 +2151,9 @@ handshake_grace = "10 s"
 # cluster the same disk size, or watch 'data_disk_below_free_space_reserve' on
 # each node.
 #
-# "0" disables the reserve.
+# "0" disables the reserve, and its metrics are absent. While the data disk
+# reports no size, as ramfs and a tmpfs mounted with size=0 do, the reserve
+# refuses nothing, 'data_disk_below_free_space_reserve' is 0, and
+# 'data_disk_free_bytes' is absent. That gauge is also absent before the
+# first sample of the disk.
 free_space_reserve = "1 GiB"

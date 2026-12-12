@@ -25,8 +25,11 @@ use bytes::{BufMut, BytesMut};
 /// Wire format: `[stream_id:WireIdentifier][topic_id:WireIdentifier][partitions_count:u32_le]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePartitionsRequest {
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Partitions to add.
     pub partitions_count: u32,
 }
 

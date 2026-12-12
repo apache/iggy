@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 use super::*;
 use configs::cluster::ClusterJoinConfig;
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
@@ -114,6 +123,37 @@ async fn given_a_seed_that_lists_the_joiner_as_a_member_when_joining_should_refu
         JoinRecord::load(directory.path()).expect("read record"),
         None
     );
+}
+
+#[compio::test]
+async fn given_a_joiner_when_preflighting_should_require_an_existing_admission_without_contacting_the_seed()
+ {
+    let directory = tempdir().unwrap();
+    let authority = ModelAuthority::new(SLOT);
+    let seed = spawn_seed(CLUSTER_SECRET, authority.clone()).await;
+    let config = joiner_config(&directory, &[seed]);
+    assert!(matches!(
+        inspect_join_record(&config, Some(SLOT)).await,
+        Err(JoinError::NotAdmitted { slot: SLOT, .. })
+    ));
+    assert_eq!(authority.calls.get(), 0);
+    assert!(!directory.path().join(JOIN_RECORD_FILE).exists());
+    assert!(!directory.path().join(STORAGE_IDENTITY_FILE).exists());
+
+    let admitted = admit(&directory, seed).await;
+    let calls = authority.calls.get();
+    let mut offline = joiner_config(&directory, &[unreachable_seed().await]);
+    offline.cluster.join.secret.clear();
+    assert_eq!(
+        inspect_join_record(&offline, Some(SLOT)).await.unwrap(),
+        Some(admitted)
+    );
+    offline.cluster.join.enabled = false;
+    assert!(matches!(
+        inspect_join_record(&offline, Some(SLOT)).await,
+        Err(JoinError::AdmittedNodeRequiresLearner { slot: SLOT })
+    ));
+    assert_eq!(authority.calls.get(), calls);
 }
 
 #[compio::test]
@@ -474,7 +514,7 @@ impl ModelAuthority {
 }
 
 impl JoinAuthority for ModelAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         self.calls.set(self.calls.get() + 1);
         let verifier = SECRET_HEX
             .parse::<JoinGrantSecret>()
@@ -503,6 +543,7 @@ impl JoinAuthority for ModelAuthority {
             return JoinDecision::Pending;
         }
         JoinDecision::Accepted(JoinAcceptance {
+            configuration: None,
             slot: self.slot,
             endpoint: self.endpoint,
             directory_revision: 5,
@@ -519,8 +560,9 @@ struct MisdirectedAuthority {
 }
 
 impl JoinAuthority for MisdirectedAuthority {
-    fn decide(&self, _request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, _request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         JoinDecision::Accepted(JoinAcceptance {
+            configuration: None,
             slot: self.slot,
             endpoint: self.endpoint.parse().expect("endpoint"),
             directory_revision: 5,
@@ -533,7 +575,7 @@ impl JoinAuthority for MisdirectedAuthority {
 struct SelfListingAuthority;
 
 impl JoinAuthority for SelfListingAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         let mut members = members();
         members.push(DirectoryMember {
             slot: request.slot,
@@ -541,6 +583,7 @@ impl JoinAuthority for SelfListingAuthority {
             endpoint: request.endpoint,
         });
         JoinDecision::Accepted(JoinAcceptance {
+            configuration: None,
             slot: request.slot,
             endpoint: request.endpoint,
             directory_revision: 5,
@@ -559,7 +602,6 @@ fn members() -> Vec<DirectoryMember> {
         .collect()
 }
 
-#[allow(clippy::future_not_send)]
 async fn admit(directory: &TempDir, seed: SocketAddr) -> JoinRecord {
     join_with(&joiner_config(directory, &[seed]), Some(SLOT), SCHEDULE)
         .await
@@ -589,7 +631,6 @@ fn joiner_config(directory: &TempDir, seeds: &[SocketAddr]) -> ServerConfig {
 
 /// A seed's replica listener: shard 0 serves join links and drops every
 /// static link, which no test opens.
-#[allow(clippy::future_not_send)]
 async fn spawn_seed(cluster_secret: &str, authority: Rc<dyn JoinAuthority>) -> SocketAddr {
     let config = shipped_config();
     let bus = Rc::new(IggyMessageBus::new(0));
@@ -619,7 +660,6 @@ async fn spawn_seed(cluster_secret: &str, authority: Rc<dyn JoinAuthority>) -> S
 /// A listener on the path to a seed that answers every join hello with a
 /// reject challenge carrying `status`. No MAC covers a reject, so anyone who
 /// can reach the joiner can send one.
-#[allow(clippy::future_not_send)]
 async fn spawn_forged_seed(status: HandshakeStatus) -> SocketAddr {
     let (bound, address) = listener::bind("127.0.0.1:0".parse().expect("loopback"))
         .await
@@ -643,18 +683,16 @@ async fn spawn_forged_seed(status: HandshakeStatus) -> SocketAddr {
     address
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn forged_reject(cluster_id: u128, status: HandshakeStatus) -> Message<GenericHeader> {
     Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, header: &mut GenericHeader| {
         header.command = Command::ReplicaChallenge;
         header.cluster = cluster_id;
-        header.size = HEADER_SIZE as u32;
+        header.size = u32::try_from(HEADER_SIZE).unwrap();
         header.reserved_command[auth::STATUS_OFFSET] = status as u8;
     })
 }
 
 /// An address nothing listens on.
-#[allow(clippy::future_not_send)]
 async fn unreachable_seed() -> SocketAddr {
     let (bound, address) = listener::bind("127.0.0.1:0".parse().expect("loopback"))
         .await

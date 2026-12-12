@@ -429,10 +429,12 @@ fn cache_facts(stats: &BenchmarkServerStats) -> Option<FactGroup> {
     ];
     let accesses = hits.saturating_add(misses);
     if accesses > 0 {
-        facts.push(fact(
-            "Hit ratio",
-            usage_text(hits as f64 / accesses as f64 * PERCENT),
-        ));
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a ratio for display: above 2^52 accesses the loss is far below the shown digits"
+        )]
+        let hit_ratio = hits as f64 / accesses as f64;
+        facts.push(fact("Hit ratio", usage_text(hit_ratio * PERCENT)));
     }
     Some(FactGroup {
         title: "Cache",
@@ -749,7 +751,7 @@ mod tests {
         let mut summary = serde_json::to_value(group_summary()).expect("a summary serializes");
         let fields = summary.as_object_mut().expect("a summary is a JSON object");
         for field in ["min_latency_ms", "max_latency_ms", "std_dev_latency_ms"] {
-            fields.remove(field);
+            let _: Option<serde_json::Value> = fields.remove(field);
         }
         let group: BenchmarkGroupMetricsSummary =
             serde_json::from_value(summary).expect("a summary of an old report parses");

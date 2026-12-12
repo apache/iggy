@@ -22,6 +22,9 @@ use crate::store::{MAX_KEY_LEN, MAX_KEY_SEGMENTS, validate_key};
 
 const META: &str = "meta";
 const MANIFEST: &str = "manifest.bin";
+const MANIFEST_VERSION: &str = "manifest-";
+const MANIFEST_VERSION_EXTENSION: &str = "bin";
+const REMOVAL_MARKER: &str = "removing";
 const IDENTITY: &str = "identity";
 const FRESH: &str = "fresh";
 const UPLOADS: &str = "uploads";
@@ -38,8 +41,11 @@ const FRESH_SHARD_DIGITS: usize = 4;
 const TOPICS: &str = "topics";
 const POSITIONS: &str = "positions";
 const RECOVERY: &str = "recovery";
+const RECOVERED: &str = "recovered";
 const RECOVERY_RECORD: &str = "record";
 const RECOVERY_REPORT: &str = "report.json";
+const PEERS: &str = "peers";
+const PROBES: &str = "probes";
 /// Decimal digits of `u64::MAX`: the most that an id takes, and the width of
 /// a zero-padded offset.
 const U64_DIGITS: usize = 20;
@@ -64,9 +70,14 @@ const MAX_ROOT_SEGMENTS: usize = MAX_KEY_SEGMENTS - MOST_SUFFIX_SEGMENTS;
 /// incarnations apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectPrefix {
+    /// The id of the partition's stream, as the prefix was recorded.
     pub stream_id: u64,
+    /// The id of the partition's topic, as the prefix was recorded.
     pub topic_id: u64,
+    /// The id of the partition in its topic.
     pub partition_id: u64,
+    /// The metadata revision that created the partition, unique across the
+    /// cluster.
     pub created_revision: u64,
 }
 
@@ -80,8 +91,10 @@ pub enum SegmentObject {
 }
 
 impl SegmentObject {
+    /// Both objects of a segment, the `.log` first.
     pub const ALL: [Self; 2] = [Self::Log, Self::Index];
 
+    /// The extension of the object's key, without the dot: `log` or `index`.
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
@@ -94,8 +107,11 @@ impl SegmentObject {
 /// The parts of a segment object's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SegmentKey {
+    /// The partition incarnation of the segment.
     pub prefix: ObjectPrefix,
+    /// The offset of the segment's first message.
     pub start_offset: u64,
+    /// Which of the segment's two objects the key names.
     pub object: SegmentObject,
 }
 
@@ -106,8 +122,12 @@ pub struct SegmentKey {
 /// and the partition count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TopicKey {
+    /// The origin's id of the topic's stream.
     pub stream_id: u64,
+    /// The origin's id of the topic.
     pub topic_id: u64,
+    /// The metadata revision at which the origin created the topic and its
+    /// partitions.
     pub created_revision: u64,
 }
 
@@ -133,9 +153,13 @@ impl TopicKey {
 /// of one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LongTermKey {
+    /// The partition incarnation of the segment.
     pub prefix: ObjectPrefix,
+    /// The offset of the segment's first message.
     pub start_offset: u64,
+    /// The offset of the segment's last message.
     pub end_offset: u64,
+    /// Which of the segment's two objects the key names.
     pub object: SegmentObject,
 }
 
@@ -149,6 +173,7 @@ pub struct LongTermKey {
 /// {root}/{stream_id}/{topic_id}/{partition_id}/{created_revision}/{start_offset:020}-{end_offset:020}.index
 /// {root}/meta/{stream_id}/{topic_id}/{partition_id}/{created_revision}/manifest.bin
 /// {root}/meta/identity
+/// {root}/meta/probes/{replica:02x}
 /// {root}/meta/fresh/{replica:02x}/{object_id:032x}
 /// {root}/meta/topics/{stream_id}/{topic_id}/{created_revision}
 /// ```
@@ -159,7 +184,7 @@ pub struct LongTermKey {
 /// accepts a key of the other kind. Ids are decimal and never `meta`, so no
 /// segment key falls under `{root}/meta/`.
 /// Under `{root}/meta/`, a manifest key goes on with an id, and `identity`,
-/// `fresh` and `topics` are not ids, so no two kinds share a key. The
+/// `probes`, `fresh` and `topics` are not ids, so no two kinds share a key. The
 /// cluster's identity is not part of any key: the store identity object
 /// under [`Self::identity_key`] claims the root for one cluster.
 ///
@@ -207,6 +232,8 @@ impl KeyLayout {
         Err(ObjectStoreError::InvalidKey { key: root, reason })
     }
 
+    /// The root that every key of the layout starts with, without a trailing
+    /// `/`.
     #[must_use]
     pub fn root(&self) -> &str {
         &self.root
@@ -226,6 +253,8 @@ impl KeyLayout {
         )
     }
 
+    /// The key of a segment object: the incarnation prefix, then the start
+    /// offset in 20 digits and the object's extension.
     #[must_use]
     pub fn segment_key(&self, key: &SegmentKey) -> String {
         format!(
@@ -237,6 +266,9 @@ impl KeyLayout {
         )
     }
 
+    /// The key of a long-term segment object: the incarnation prefix, then
+    /// the start and the end offset in 20 digits each and the object's
+    /// extension.
     #[must_use]
     pub fn long_term_key(&self, key: &LongTermKey) -> String {
         format!(
@@ -249,6 +281,8 @@ impl KeyLayout {
         )
     }
 
+    /// The key of the manifest of the incarnation, under the `meta` segment
+    /// of the root.
     #[must_use]
     pub fn manifest_key(&self, prefix: &ObjectPrefix) -> String {
         format!(
@@ -259,6 +293,84 @@ impl KeyLayout {
             prefix.partition_id,
             prefix.created_revision
         )
+    }
+
+    /// The listing prefix of the versions of the manifest of the incarnation
+    /// that [`Self::manifest_version_key`] builds, with a trailing `/`.
+    #[must_use]
+    pub fn manifest_versions_prefix(&self, prefix: &ObjectPrefix) -> String {
+        format!(
+            "{}/{META}/{}/{}/{}/{}/",
+            self.root,
+            prefix.stream_id,
+            prefix.topic_id,
+            prefix.partition_id,
+            prefix.created_revision
+        )
+    }
+
+    /// The key of `version` of a manifest of the incarnation that is stored
+    /// once per version, by a create-only put, so a writer that read an older
+    /// version cannot replace a newer one. The highest version is current.
+    #[must_use]
+    pub fn manifest_version_key(&self, prefix: &ObjectPrefix, version: u64) -> String {
+        format!(
+            "{}{MANIFEST_VERSION}{version:0width$}.{MANIFEST_VERSION_EXTENSION}",
+            self.manifest_versions_prefix(prefix),
+            width = U64_DIGITS
+        )
+    }
+
+    /// The incarnation and the version that a key of
+    /// [`Self::manifest_version_key`] names, `None` for any other key.
+    #[must_use]
+    pub fn parse_manifest_version_key(&self, key: &str) -> Option<(ObjectPrefix, u64)> {
+        let mut parts = key
+            .strip_prefix(self.root.as_str())?
+            .strip_prefix('/')?
+            .strip_prefix(META)?
+            .strip_prefix('/')?
+            .split('/');
+        let prefix = ObjectPrefix {
+            stream_id: parse_id(parts.next()?)?,
+            topic_id: parse_id(parts.next()?)?,
+            partition_id: parse_id(parts.next()?)?,
+            created_revision: parse_id(parts.next()?)?,
+        };
+        let version = parts
+            .next()?
+            .strip_prefix(MANIFEST_VERSION)?
+            .strip_suffix(MANIFEST_VERSION_EXTENSION)?
+            .strip_suffix('.')
+            .and_then(parse_offset)?;
+        parts.next().is_none().then_some((prefix, version))
+    }
+
+    /// The key of the marker that the removal of the incarnation's objects
+    /// stores before it deletes any of them, beside the versions of its
+    /// manifest. No version key is this key.
+    #[must_use]
+    pub fn removal_marker_key(&self, prefix: &ObjectPrefix) -> String {
+        format!("{}{REMOVAL_MARKER}", self.manifest_versions_prefix(prefix))
+    }
+
+    /// The incarnation that a key of [`Self::removal_marker_key`] names,
+    /// `None` for any other key.
+    #[must_use]
+    pub fn parse_removal_marker_key(&self, key: &str) -> Option<ObjectPrefix> {
+        let mut parts = key
+            .strip_prefix(self.root.as_str())?
+            .strip_prefix('/')?
+            .strip_prefix(META)?
+            .strip_prefix('/')?
+            .split('/');
+        let prefix = ObjectPrefix {
+            stream_id: parse_id(parts.next()?)?,
+            topic_id: parse_id(parts.next()?)?,
+            partition_id: parse_id(parts.next()?)?,
+            created_revision: parse_id(parts.next()?)?,
+        };
+        (parts.next()? == REMOVAL_MARKER && parts.next().is_none()).then_some(prefix)
     }
 
     /// The listing prefix of the manifests of every partition incarnation of
@@ -306,6 +418,14 @@ impl KeyLayout {
     #[must_use]
     pub fn identity_key(&self) -> String {
         format!("{}/{META}/{IDENTITY}", self.root)
+    }
+
+    /// The key of the object that the checks of conditional writes of
+    /// `replica` put and delete, see [`crate::check_conditional_writes`]. No
+    /// id of a stream is `probes`, so no manifest key is under it.
+    #[must_use]
+    pub fn probe_key(&self, replica: u8) -> String {
+        format!("{}/{META}/{PROBES}/{replica:02x}", self.root)
     }
 
     /// The key of the fresh object `object_id`: an object that holds the
@@ -429,6 +549,48 @@ impl KeyLayout {
             || self.is_meta_key(key)
     }
 
+    /// The layout of the copy that this cluster keeps of the published data
+    /// of the geo peer `origin`: `{root}/meta/peers/{origin}`. Below it the
+    /// keys are the peer's own, built by the same layout, so a reader of the
+    /// peer's root reads the copy with this one in its place.
+    ///
+    /// The copy lives under `meta`, so a reader of this root takes its keys
+    /// for metadata of no partition here. No stream id is `peers`, so no
+    /// manifest key of this root is under it.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::InvalidKey`] when `origin` is not one segment of a
+    /// key, or when the copy root leaves no room for the longest key under it.
+    pub fn peer_copy_root(&self, origin: &str) -> Result<Self, ObjectStoreError> {
+        let root = format!("{}/{META}/{PEERS}/{origin}", self.root);
+        validate_key(&root)?;
+        let reason = if origin.is_empty() || origin.contains('/') {
+            "names an origin that is not one segment of a key"
+        } else if root.len() > MAX_ROOT_LEN {
+            "is longer than 892 bytes, the most that a root can take"
+        } else if root.split('/').count() > MAX_ROOT_SEGMENTS {
+            "has more than 248 segments, the most that a root can take"
+        } else {
+            return Ok(Self { root });
+        };
+        Err(ObjectStoreError::InvalidKey { key: root, reason })
+    }
+
+    /// The listing prefix of every copy of a geo peer under the root, with a
+    /// trailing `/`.
+    #[must_use]
+    pub fn peer_copies_prefix(&self) -> String {
+        format!("{}/{META}/{PEERS}/", self.root)
+    }
+
+    /// The listing prefix of the manifests under the root, with a trailing
+    /// `/`. It holds every manifest key that [`Self::manifest_key`] builds,
+    /// and other objects of `meta` too.
+    #[must_use]
+    pub fn meta_prefix(&self) -> String {
+        format!("{}/{META}/", self.root)
+    }
+
     /// The listing prefix of what the recovery of the cluster
     /// `retired_cluster_uid` stored under the root, with a trailing `/`. No
     /// id of a stream is `recovery`, so no manifest key is under it.
@@ -451,19 +613,51 @@ impl KeyLayout {
         )
     }
 
-    /// The key of what the recovery of `retired_cluster_uid` took of the
-    /// partition incarnation `prefix`. Its four ids share one segment, so
-    /// the key is no longer and has no more segments than a long-term
-    /// segment's.
+    /// The listing prefix of the plans and tail pages that the cluster
+    /// `successor_cluster_uid` stored in a recovery, with a trailing `/`. Two
+    /// clusters that recover the same retired cluster write under prefixes
+    /// of their own, so the one that loses cannot replace what the other's
+    /// record leads to. No id of a stream is `recovered`, so no manifest key
+    /// is under it.
     #[must_use]
-    pub fn recovery_plan_key(&self, retired_cluster_uid: u128, prefix: &ObjectPrefix) -> String {
+    pub fn recovered_prefix(&self, successor_cluster_uid: u128) -> String {
         format!(
-            "{}{}-{}-{}-{}",
-            self.recovery_prefix(retired_cluster_uid),
+            "{}/{META}/{RECOVERED}/{successor_cluster_uid:0width$x}/",
+            self.root,
+            width = FRESH_ID_DIGITS
+        )
+    }
+
+    /// The key of what the recovery by `successor_cluster_uid` took of the
+    /// partition incarnation `prefix`. Its ids are in hex, so the key is no
+    /// longer than a long-term segment's.
+    #[must_use]
+    pub fn recovery_plan_key(&self, successor_cluster_uid: u128, prefix: &ObjectPrefix) -> String {
+        format!(
+            "{}{:x}-{:x}-{:x}-{:x}",
+            self.recovered_prefix(successor_cluster_uid),
             prefix.stream_id,
             prefix.topic_id,
             prefix.partition_id,
             prefix.created_revision
+        )
+    }
+
+    /// The key of the tail page `page` that the attempt `attempt` of the
+    /// recovery by `successor_cluster_uid` stored. Each attempt writes keys
+    /// of its own, which its plan names, so no later put changes a page that
+    /// a stored plan lists. The page index, a `u32` at most, is in hex.
+    #[must_use]
+    pub fn recovery_tail_key(
+        &self,
+        successor_cluster_uid: u128,
+        attempt: u128,
+        page: usize,
+    ) -> String {
+        format!(
+            "{}{attempt:0width$x}.tail-{page:08x}",
+            self.recovered_prefix(successor_cluster_uid),
+            width = FRESH_ID_DIGITS
         )
     }
 
@@ -670,6 +864,98 @@ mod tests {
 
     fn layout() -> KeyLayout {
         KeyLayout::new("tenant/iggy").unwrap()
+    }
+
+    #[test]
+    fn given_a_manifest_version_when_building_its_key_should_parse_back_and_sort_by_version() {
+        let copy = layout().peer_copy_root("dc-b").unwrap();
+        let first = copy.manifest_version_key(&PREFIX, 9);
+        let second = copy.manifest_version_key(&PREFIX, 10);
+
+        assert_eq!(
+            first,
+            "tenant/iggy/meta/peers/dc-b/meta/1/22/0/4096/manifest-00000000000000000009.bin"
+        );
+        assert!(first.starts_with(&copy.manifest_versions_prefix(&PREFIX)));
+        assert!(first < second, "keys list in version order");
+        assert_eq!(copy.parse_manifest_version_key(&first), Some((PREFIX, 9)));
+        assert_eq!(copy.parse_manifest_version_key(&second), Some((PREFIX, 10)));
+        assert_eq!(
+            copy.parse_manifest_version_key(&copy.manifest_key(&PREFIX)),
+            None
+        );
+        assert_eq!(copy.parse_manifest_key(&first), None);
+        assert_eq!(layout().parse_manifest_version_key(&first), None);
+        assert_eq!(
+            copy.parse_manifest_version_key(&format!("{first}.tmp")),
+            None
+        );
+    }
+
+    #[test]
+    fn given_a_removal_marker_when_building_its_key_should_parse_back_and_never_as_a_version() {
+        let copy = layout().peer_copy_root("dc-b").unwrap();
+        let marker = copy.removal_marker_key(&PREFIX);
+
+        assert_eq!(
+            marker,
+            "tenant/iggy/meta/peers/dc-b/meta/1/22/0/4096/removing"
+        );
+        assert!(marker.starts_with(&copy.manifest_versions_prefix(&PREFIX)));
+        assert_eq!(copy.parse_removal_marker_key(&marker), Some(PREFIX));
+        assert_eq!(copy.parse_manifest_version_key(&marker), None);
+        assert_eq!(copy.parse_manifest_key(&marker), None);
+        assert_eq!(
+            copy.parse_removal_marker_key(&copy.manifest_version_key(&PREFIX, 1)),
+            None
+        );
+        assert_eq!(layout().parse_removal_marker_key(&marker), None);
+    }
+
+    #[test]
+    fn given_a_peer_copy_root_when_building_keys_should_keep_the_peers_layout_under_meta() {
+        let copy = layout().peer_copy_root("dc-b").unwrap();
+        let long_term = LongTermKey {
+            prefix: PREFIX,
+            start_offset: 0,
+            end_offset: 9,
+            object: SegmentObject::Log,
+        };
+
+        assert_eq!(copy.root(), "tenant/iggy/meta/peers/dc-b");
+        assert_eq!(
+            copy.long_term_key(&long_term),
+            "tenant/iggy/meta/peers/dc-b/1/22/0/4096/00000000000000000000-00000000000000000009.log"
+        );
+        assert_eq!(
+            copy.manifest_key(&PREFIX),
+            "tenant/iggy/meta/peers/dc-b/meta/1/22/0/4096/manifest.bin"
+        );
+        assert_eq!(
+            copy.parse_manifest_key(&copy.manifest_key(&PREFIX)),
+            Some(PREFIX)
+        );
+        assert!(
+            copy.manifest_key(&PREFIX)
+                .starts_with(&layout().peer_copies_prefix())
+        );
+        // The own root takes every key of the copy for metadata of no
+        // partition here.
+        for key in [copy.long_term_key(&long_term), copy.manifest_key(&PREFIX)] {
+            assert!(layout().is_meta_key(&key), "{key}");
+            assert_eq!(layout().parse_long_term_key(&key), None, "{key}");
+            assert_eq!(layout().parse_manifest_key(&key), None, "{key}");
+        }
+        for origin in ["", "dc/b"] {
+            assert!(layout().peer_copy_root(origin).is_err(), "{origin:?}");
+        }
+        let segment = "a".repeat(MAX_KEY_SEGMENT_LEN);
+        let long_root = KeyLayout::new(format!(
+            "{segment}/{segment}/{segment}/{segment}/{}",
+            "a".repeat(75)
+        ))
+        .unwrap();
+        assert!(long_root.peer_copy_root("dc-b").is_err());
     }
 
     #[test]
@@ -961,6 +1247,20 @@ mod tests {
     }
 
     #[test]
+    fn given_probe_key_when_parsing_should_be_a_meta_key_of_no_other_kind() {
+        let layout = layout();
+        let key = layout.probe_key(u8::MAX);
+
+        assert!(validate_key(&key).is_ok(), "{key}");
+        assert!(layout.is_meta_key(&key));
+        assert_eq!(layout.parse_segment_key(&key), None);
+        assert_eq!(layout.parse_long_term_key(&key), None);
+        assert_eq!(layout.parse_manifest_key(&key), None);
+        assert_eq!(layout.parse_fresh_key(&key), None);
+        assert_ne!(key, layout.identity_key());
+    }
+
+    #[test]
     fn given_built_keys_when_parsing_should_round_trip() {
         for start_offset in [0, 1, 1_000, u64::MAX] {
             for object in SegmentObject::ALL {
@@ -1132,7 +1432,7 @@ mod tests {
         root
     }
 
-    fn widest_keys(layout: &KeyLayout) -> [String; 5] {
+    fn widest_keys(layout: &KeyLayout) -> [String; 6] {
         let index = layout.long_term_key(&LongTermKey {
             prefix: WIDEST,
             start_offset: u64::MAX,
@@ -1149,6 +1449,7 @@ mod tests {
             layout.manifest_key(&WIDEST),
             topic,
             layout.recovery_plan_key(u128::MAX, &WIDEST),
+            layout.recovery_tail_key(u128::MAX, u128::MAX, u32::MAX as usize),
             layout.recovery_report_key(u128::MAX),
         ]
     }

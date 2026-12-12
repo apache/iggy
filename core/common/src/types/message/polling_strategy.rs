@@ -34,7 +34,7 @@ const DEFAULT_POLLING_STRATEGY_VALUE: u64 = 0;
 /// - `Last` - start polling from the last message in the partition.
 /// - `Next` - start polling from the next message after the last polled message based on the stored consumer offset.
 #[serde_as]
-#[derive(Debug, Serialize, Deserialize, PartialEq, Copy, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
 pub struct PollingStrategy {
     /// Kind of the polling strategy.
     #[serde_as(as = "DisplayFromStr")]
@@ -75,7 +75,8 @@ impl Display for PollingStrategy {
 
 impl PollingStrategy {
     /// Poll messages from the specified offset.
-    pub fn offset(value: u64) -> Self {
+    #[must_use]
+    pub const fn offset(value: u64) -> Self {
         Self {
             context: None,
             partition_id: None,
@@ -85,6 +86,7 @@ impl PollingStrategy {
     }
 
     /// Poll messages from the specified timestamp.
+    #[must_use]
     pub fn timestamp(value: IggyTimestamp) -> Self {
         Self {
             context: None,
@@ -95,7 +97,8 @@ impl PollingStrategy {
     }
 
     /// Poll messages from the first message in the partition.
-    pub fn first() -> Self {
+    #[must_use]
+    pub const fn first() -> Self {
         Self {
             context: None,
             partition_id: None,
@@ -105,7 +108,8 @@ impl PollingStrategy {
     }
 
     /// Poll messages from the last message in the partition.
-    pub fn last() -> Self {
+    #[must_use]
+    pub const fn last() -> Self {
         Self {
             context: None,
             partition_id: None,
@@ -120,7 +124,8 @@ impl PollingStrategy {
     /// A missing response to a poll with automatic commits can leave it ahead
     /// of messages the caller received. See the
     /// [poll recovery contract](crate::MessageClient::poll_messages) before retrying.
-    pub fn next() -> Self {
+    #[must_use]
+    pub const fn next() -> Self {
         Self {
             context: None,
             partition_id: None,
@@ -137,11 +142,13 @@ impl PollingStrategy {
     }
 
     /// Returns default value of the polling strategy.
-    pub fn default_value() -> u64 {
+    #[must_use]
+    pub const fn default_value() -> u64 {
         DEFAULT_POLLING_STRATEGY_VALUE
     }
 
     /// Returns default kind of the polling strategy.
+    #[must_use]
     pub fn default_kind() -> PollingKind {
         PollingKind::default()
     }
@@ -149,7 +156,8 @@ impl PollingStrategy {
     /// A continuation of `partition_id` from `kind` and `value`, under the `context` that
     /// served the batch before it.
     #[doc(hidden)]
-    pub fn continuation(
+    #[must_use]
+    pub const fn continuation(
         partition_id: u32,
         kind: PollingKind,
         value: u64,
@@ -164,7 +172,8 @@ impl PollingStrategy {
     }
 
     #[doc(hidden)]
-    pub fn context(&self) -> Option<PartitionContext> {
+    #[must_use]
+    pub const fn context(&self) -> Option<PartitionContext> {
         self.context
     }
 
@@ -180,7 +189,8 @@ impl PollingStrategy {
 
     /// The partition of a continuation. `None` for a strategy of any partition.
     #[doc(hidden)]
-    pub fn partition_id(&self) -> Option<u32> {
+    #[must_use]
+    pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
     }
 
@@ -190,7 +200,7 @@ impl PollingStrategy {
     /// # Errors
     /// [`IggyError::InvalidCommand`] for a continuation of another partition.
     #[doc(hidden)]
-    pub fn validate_partition(&self, partition_id: u32) -> Result<(), IggyError> {
+    pub const fn validate_partition(&self, partition_id: u32) -> Result<(), IggyError> {
         match self.partition_id {
             Some(bound) if bound != partition_id => Err(IggyError::InvalidCommand),
             _ => Ok(()),
@@ -198,6 +208,10 @@ impl PollingStrategy {
     }
 }
 
+#[expect(
+    clippy::ref_option,
+    reason = "serde's `skip_serializing_if` passes the field as `&Option<PartitionContext>`"
+)]
 fn names_no_history(context: &Option<PartitionContext>) -> bool {
     context.and_then(PartitionContext::non_zero).is_none()
 }

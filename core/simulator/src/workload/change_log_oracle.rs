@@ -18,9 +18,11 @@
 use crate::Simulator;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::primitives::metadata_changes::{
-    WireConsumerGroupItemBody, WireMemberItemBody, WireMetadataChange, WireMetadataChangeStatus,
-    WireMetadataCurrentItem, WirePartitionsItemBody, WireSessionBody, WireStreamBody,
-    WireTokenBody, WireTopicItemBody, WireTopicKey, WireUserBody,
+    WireConsumerGroupDeletedBody, WireConsumerGroupItemBody, WireMemberItemBody,
+    WireMetadataChange, WireMetadataChangeStatus, WireMetadataCurrentItem,
+    WirePartitionHandedOverBody, WirePartitionsChangedBody, WirePartitionsItemBody,
+    WireSessionBody, WireStreamBody, WireStreamDeletedBody, WireTokenBody, WireTopicDeletedBody,
+    WireTopicItemBody, WireTopicKey, WireUserBody, WireUserIdentityBody, WireUserPermissionsBody,
 };
 use iggy_common::{
     MetadataChangeClass, MetadataChangeStart, MetadataChangesQuery, MetadataCurrentPageToken,
@@ -32,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// Per tick, on one live replica: no change record above the applied
 /// frontier, and the newest record op never moves back within one
 /// incarnation.
-pub(crate) fn check_change_log_head(
+pub fn check_change_log_head(
     sim: &Simulator,
     replica_idx: u8,
     heads: &mut HashMap<u8, (u128, u64)>,
@@ -64,7 +66,7 @@ pub(crate) fn check_change_log_head(
 
 /// At quiesce: live replicas hold byte-identical records for every operation
 /// they all applied and all still retain. Returns the records compared.
-pub(crate) fn assert_change_logs_agree(sim: &Simulator, live: &[usize], seed: u64) -> usize {
+pub fn assert_change_logs_agree(sim: &Simulator, live: &[usize], seed: u64) -> usize {
     let logs: Vec<(usize, u64, ChangeLogSnapshot)> = live
         .iter()
         .filter_map(|&replica_idx| {
@@ -123,7 +125,7 @@ pub(crate) fn assert_change_logs_agree(sim: &Simulator, live: &[usize], seed: u6
 /// leader's current state pages, entities the harness seeded without a
 /// committed operation aside. Returns the items compared, zero when the log
 /// already evicted history the mirror needs.
-pub(crate) fn assert_change_log_projection(sim: &Simulator, leader: usize, seed: u64) -> usize {
+pub fn assert_change_log_projection(sim: &Simulator, leader: usize, seed: u64) -> usize {
     let metadata = sim.replicas[leader].shards[0].plane.metadata();
     let log = metadata.change_log().snapshot();
     if (
@@ -210,19 +212,12 @@ struct Mirror {
 }
 
 impl Mirror {
-    #[allow(clippy::too_many_lines)]
     fn apply(&mut self, change: WireMetadataChange) {
         match change {
             WireMetadataChange::StreamCreated(body) | WireMetadataChange::StreamUpdated(body) => {
                 self.streams.insert(body.key.stream_id, body);
             }
-            WireMetadataChange::StreamDeleted(deleted) => {
-                let stream_id = deleted.key.stream_id;
-                self.streams.remove(&stream_id);
-                self.topics.retain(|key, _| key.0 != stream_id);
-                self.groups.retain(|key, _| key.0 != stream_id);
-                self.members.retain(|key, _| key.0 != stream_id);
-            }
+            WireMetadataChange::StreamDeleted(deleted) => self.delete_stream(&deleted),
             WireMetadataChange::TopicCreated(body) | WireMetadataChange::TopicUpdated(body) => {
                 self.topics.insert(
                     (body.key.stream.stream_id, body.key.topic_id),
@@ -237,25 +232,8 @@ impl Mirror {
                     ),
                 );
             }
-            WireMetadataChange::TopicDeleted(deleted) => {
-                let topic = (deleted.key.stream.stream_id, deleted.key.topic_id);
-                self.topics.remove(&topic);
-                self.groups.retain(|key, _| (key.0, key.1) != topic);
-                self.members.retain(|key, _| (key.0, key.1) != topic);
-            }
-            WireMetadataChange::PartitionsChanged(changed) => {
-                let topic = (changed.topic.stream.stream_id, changed.topic.topic_id);
-                if let Some((_, partitions_count)) = self.topics.get_mut(&topic) {
-                    *partitions_count = changed.partitions_count;
-                }
-                for (key, member) in &mut self.members {
-                    if (key.0, key.1) == topic {
-                        member.partition_ids.retain(|partition_id| {
-                            !changed.removed_partition_ids.contains(partition_id)
-                        });
-                    }
-                }
-            }
+            WireMetadataChange::TopicDeleted(deleted) => self.delete_topic(&deleted),
+            WireMetadataChange::PartitionsChanged(changed) => self.change_partitions(&changed),
             WireMetadataChange::ConsumerGroupCreated(created) => {
                 self.groups.insert(
                     (
@@ -270,15 +248,7 @@ impl Mirror {
                     },
                 );
             }
-            WireMetadataChange::ConsumerGroupDeleted(deleted) => {
-                let group = (
-                    deleted.topic.stream.stream_id,
-                    deleted.topic.topic_id,
-                    deleted.group_id,
-                );
-                self.groups.remove(&group);
-                self.members.retain(|key, _| (key.0, key.1, key.2) != group);
-            }
+            WireMetadataChange::ConsumerGroupDeleted(deleted) => self.delete_group(&deleted),
             WireMetadataChange::ConsumerGroupMemberJoined(joined) => {
                 self.members.insert(
                     (
@@ -305,38 +275,14 @@ impl Mirror {
                 ));
             }
             WireMetadataChange::ConsumerGroupPartitionHandedOver(handed) => {
-                let group = (
-                    handed.topic.stream.stream_id,
-                    handed.topic.topic_id,
-                    handed.group_id,
-                );
-                for (key, member) in &mut self.members {
-                    if (key.0, key.1, key.2) != group {
-                        continue;
-                    }
-                    member
-                        .partition_ids
-                        .retain(|partition_id| *partition_id != handed.partition_id);
-                    if Some(key.3) == handed.member_id {
-                        member.partition_ids.push(handed.partition_id);
-                        member.partition_ids.sort_unstable();
-                    }
-                }
+                self.hand_over_partition(&handed);
             }
             WireMetadataChange::UserCreated(body) | WireMetadataChange::UserUpdated(body) => {
                 self.users.insert(body.key.user_id, body);
             }
-            WireMetadataChange::UserDeleted(deleted) => {
-                let user_id = deleted.key.user_id;
-                self.users.remove(&user_id);
-                self.tokens.retain(|key, _| key.0 != user_id);
-            }
+            WireMetadataChange::UserDeleted(deleted) => self.delete_user(&deleted),
             WireMetadataChange::UserPasswordChanged(_) => {}
-            WireMetadataChange::UserPermissionsUpdated(updated) => {
-                if let Some(user) = self.users.get_mut(&updated.key.user_id) {
-                    user.permissions = updated.permissions;
-                }
-            }
+            WireMetadataChange::UserPermissionsUpdated(updated) => self.update_permissions(updated),
             WireMetadataChange::PersonalAccessTokenCreated(token) => {
                 self.tokens
                     .insert((token.user.user_id, token.name.as_str().to_owned()), token);
@@ -351,6 +297,77 @@ impl Mirror {
             WireMetadataChange::SessionClosed(closed) => {
                 self.sessions.remove(&closed.client_id);
             }
+        }
+    }
+
+    fn delete_stream(&mut self, deleted: &WireStreamDeletedBody) {
+        let stream_id = deleted.key.stream_id;
+        self.streams.remove(&stream_id);
+        self.topics.retain(|key, _| key.0 != stream_id);
+        self.groups.retain(|key, _| key.0 != stream_id);
+        self.members.retain(|key, _| key.0 != stream_id);
+    }
+
+    fn delete_topic(&mut self, deleted: &WireTopicDeletedBody) {
+        let topic = (deleted.key.stream.stream_id, deleted.key.topic_id);
+        self.topics.remove(&topic);
+        self.groups.retain(|key, _| (key.0, key.1) != topic);
+        self.members.retain(|key, _| (key.0, key.1) != topic);
+    }
+
+    fn change_partitions(&mut self, changed: &WirePartitionsChangedBody) {
+        let topic = (changed.topic.stream.stream_id, changed.topic.topic_id);
+        if let Some((_, partitions_count)) = self.topics.get_mut(&topic) {
+            *partitions_count = changed.partitions_count;
+        }
+        for (key, member) in &mut self.members {
+            if (key.0, key.1) == topic {
+                member
+                    .partition_ids
+                    .retain(|partition_id| !changed.removed_partition_ids.contains(partition_id));
+            }
+        }
+    }
+
+    fn delete_group(&mut self, deleted: &WireConsumerGroupDeletedBody) {
+        let group = (
+            deleted.topic.stream.stream_id,
+            deleted.topic.topic_id,
+            deleted.group_id,
+        );
+        self.groups.remove(&group);
+        self.members.retain(|key, _| (key.0, key.1, key.2) != group);
+    }
+
+    fn hand_over_partition(&mut self, handed: &WirePartitionHandedOverBody) {
+        let group = (
+            handed.topic.stream.stream_id,
+            handed.topic.topic_id,
+            handed.group_id,
+        );
+        for (key, member) in &mut self.members {
+            if (key.0, key.1, key.2) != group {
+                continue;
+            }
+            member
+                .partition_ids
+                .retain(|partition_id| *partition_id != handed.partition_id);
+            if Some(key.3) == handed.member_id {
+                member.partition_ids.push(handed.partition_id);
+                member.partition_ids.sort_unstable();
+            }
+        }
+    }
+
+    fn delete_user(&mut self, deleted: &WireUserIdentityBody) {
+        let user_id = deleted.key.user_id;
+        self.users.remove(&user_id);
+        self.tokens.retain(|key, _| key.0 != user_id);
+    }
+
+    fn update_permissions(&mut self, updated: WireUserPermissionsBody) {
+        if let Some(user) = self.users.get_mut(&updated.key.user_id) {
+            user.permissions = updated.permissions;
         }
     }
 

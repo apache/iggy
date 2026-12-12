@@ -461,7 +461,7 @@ async fn given_one_session_when_producing_concurrently_should_not_cross_talk(
 
     let produces = (0..CONCURRENT_PRODUCES).map(|i| {
         let http = &http;
-        let partition_id = (i as u32) % CONCURRENT_PARTITIONS;
+        let partition_id = u32::try_from(i).unwrap() % CONCURRENT_PARTITIONS;
         async move {
             let message = text_message(i as u128 + 1, format!("concurrent-{i}"));
             let response = http
@@ -487,7 +487,7 @@ async fn given_one_session_when_producing_concurrently_should_not_cross_talk(
     let mut produced: HashMap<u32, HashSet<String>> = HashMap::new();
     for i in 0..CONCURRENT_PRODUCES {
         produced
-            .entry((i as u32) % CONCURRENT_PARTITIONS)
+            .entry(u32::try_from(i).unwrap() % CONCURRENT_PARTITIONS)
             .or_default()
             .insert(format!("concurrent-{i}"));
     }
@@ -1059,7 +1059,7 @@ async fn given_ack_none_when_denied_before_the_partition_should_answer_the_deny(
 /// inline fence at the mint writes the same block on the first send, so both
 /// routes still commit with the create-time claim deleted;
 /// `given_a_fresh_solo_partition_when_building_should_record_its_first_claim`
-/// in `core/server/src/partition_helpers.rs` reads the durable record and is
+/// in `core/server/src/partition_helpers/tests.rs` reads the durable record and is
 /// the test that fails without it.
 ///
 /// Both partitions are produced to exactly once, so a per-partition regression
@@ -1428,7 +1428,7 @@ async fn given_independent_durability_policies_when_producing_should_attest_mess
                     &topic,
                     PARTITION_ID,
                     0,
-                    queries.len() as u32,
+                    u32::try_from(queries.len()).unwrap(),
                 )
                 .await
                 && polled.messages.len() == queries.len()
@@ -1584,7 +1584,7 @@ async fn given_malformed_update_body_when_putting_should_reject_invalid_command(
             r#"{"message_expiry":"1 day","reset":["message_expiry"]}"#,
             None,
         ),
-        (path, r#"{}"#, None),
+        (path, r"{}", None),
         (
             stream_path,
             r#"{"name":"renamed","options":{}}"#,

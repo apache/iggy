@@ -229,18 +229,31 @@ public final class TopicOptions {
          * Normal or geo, fixed at create. Left unset, the topic is normal.
          *
          * <p>A geo topic needs an object store on every node of the cluster: while one is not ready, the
-         * server refuses {@link TopicType#GEO} with {@code FEATURE_UNAVAILABLE}. A geo topic refuses tiered
-         * storage and an encrypted stream, and keeps its name, options and partition count.
+         * server refuses {@link TopicType#GEO} with {@code FEATURE_UNAVAILABLE}. A geo topic refuses an
+         * encrypted stream and a {@code tiered_storage} other than what its mode fixes, keeps its name and
+         * options, and can add partitions but never delete one.
          */
         public Builder topicType(TopicType type) {
             return set(TopicOptionKey.TOPIC_TYPE, HeaderValue.fromString(type.value()));
         }
 
         /**
-         * How a geo topic writes its messages, fixed at create. Left unset, a geo topic uses {@link GeoMode#GEO}.
+         * How a geo topic writes its messages. Left unset, a geo topic uses {@link GeoMode#GEO}.
          *
-         * <p>The server refuses {@link GeoMode#GEO_TIERED} with {@code FEATURE_UNAVAILABLE} for now. A normal
-         * topic has no mode, so the server refuses one there with {@code INVALID_OPTION_VALUE}.
+         * <p>{@link GeoMode#GEO} uploads a batch to the object store before it commits. {@link GeoMode#GEO_TIERED}
+         * replicates it first and writes it to the object store later. {@link GeoMode#GEO_LINK}
+         * replicates it first and tiers sealed segments into the cluster's own store later, and the other
+         * datacenters pull the committed messages over a link between the clusters. It needs a cluster with a
+         * {@code [geo] origin}.
+         *
+         * <p>A {@link GeoMode#GEO_LINK} topic has {@code tiered_storage} fixed to {@code true}: the server
+         * refuses {@code tieredStorage(false)} with {@code INVALID_OPTION_VALUE}. The other modes fix
+         * {@code tiered_storage} to {@code false}. Every mode fixes both durability keys to {@code persisted},
+         * and the server ignores the durability a create asks for.
+         *
+         * <p>A topic update switches a geo topic between {@link GeoMode#GEO} and {@link GeoMode#GEO_TIERED}.
+         * Every other change of mode is refused with {@code INVALID_OPTION_VALUE}. A normal topic has no mode, so the server refuses one there
+         * with {@code INVALID_OPTION_VALUE}.
          */
         public Builder geoMode(GeoMode mode) {
             return set(TopicOptionKey.GEO_MODE, HeaderValue.fromString(mode.value()));

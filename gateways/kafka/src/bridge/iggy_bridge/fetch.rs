@@ -24,6 +24,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::future::join_all;
 use iggy::prelude::{
     Client, Consumer, IggyClient, IggyError, MIN_DEFERRED_POLL_MAX_BYTES, MessageClient, Partition,
     PollOptions, PolledMessages, PollingStrategy, TopicClient,
@@ -42,7 +43,11 @@ use crate::bridge::error::BridgeError;
 
 /// The byte cap of a poll of one message: the smallest Iggy takes. The first message comes
 /// whatever its size, and a larger cap only makes its owner reserve more read budget.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`MIN_DEFERRED_POLL_MAX_BYTES` sums three fixed header sizes, a few hundred bytes, \
+              so it fits `u32`"
+)]
 pub const ONE_MESSAGE_MAX_BYTES: u32 = MIN_DEFERRED_POLL_MAX_BYTES as u32;
 
 /// Re-checks that run at once on one slot's client. With the polls of the request that holds the
@@ -172,7 +177,7 @@ impl LazyClient {
     /// No timeout. The SDK ends a call by its 30 s read deadline, and a new connection opened
     /// before that could send ahead of it.
     pub(super) async fn retire(&self, client: &IggyClient) {
-        self.0.lock().await.take();
+        let _: Option<Arc<IggyClient>> = self.0.lock().await.take();
         if let Err(error) = client.shutdown().await {
             tracing::debug!(%error, "failed to shut down a retired Iggy client");
         }
@@ -213,7 +218,7 @@ impl LazyClient {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, client))
         {
-            held.take();
+            let _: Option<Arc<IggyClient>> = held.take();
         }
     }
 
@@ -240,7 +245,7 @@ impl LazyClient {
     /// a call still running on it. Leaves a client that is connecting right now.
     pub(super) fn discard(&self) {
         if let Ok(mut held) = self.0.try_lock() {
-            held.take();
+            let _: Option<Arc<IggyClient>> = held.take();
         }
     }
 
@@ -252,17 +257,15 @@ impl LazyClient {
         sign_out_and_shut_down(&client).await
     }
 
-    /// Closes each client that connected, and returns the first error. A client that fails to
-    /// shut down stops none of the others.
+    /// Closes each client that connected, all at once, and returns the first error. A client that
+    /// is slow to sign out or fails to shut down holds up none of the others.
     pub(super) async fn close_all(
         clients: impl IntoIterator<Item = &Self>,
     ) -> Result<(), BridgeError> {
-        let mut closed = Ok(());
-        for client in clients {
-            let shutdown = client.close().await;
-            closed = closed.and(shutdown);
-        }
-        closed
+        join_all(clients.into_iter().map(Self::close))
+            .await
+            .into_iter()
+            .fold(Ok(()), Result::and)
     }
 }
 
@@ -318,6 +321,22 @@ pub struct PartitionProbe {
     pub average_size: u64,
     /// 0 when retention removed every message, or when the server has no stats for the partition.
     pub messages_count: u64,
+    /// The history of the partition that Iggy read. It changes when the topic is deleted and
+    /// made again under the same name. See `PartitionContext::incarnation`.
+    pub incarnation: u64,
+}
+
+/// The end of a partition that a record wait saw in Iggy, before a probe shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenEnd {
+    pub partition: u32,
+    /// The offset after the last record of the partition.
+    pub end: u64,
+    /// The history of the partition that served the wait. The end applies only to a probe of the
+    /// same history.
+    pub incarnation: u64,
+    /// The stored bytes of the records that the wait read, on average.
+    pub record_size: u64,
 }
 
 impl PartitionProbe {
@@ -342,6 +361,7 @@ impl From<&Partition> for PartitionProbe {
                 .checked_div(partition.messages_count)
                 .unwrap_or(0),
             messages_count: partition.messages_count,
+            incarnation: partition.context.incarnation,
         }
     }
 }
@@ -365,6 +385,45 @@ impl TopicProbe {
     #[must_use]
     pub fn partitions_count(&self) -> u32 {
         u32::try_from(self.partitions.len()).unwrap_or(u32::MAX)
+    }
+
+    /// This probe with the high watermark of each partition in `ends` raised to its end there,
+    /// for records that the probe does not show yet. `None` if no end is past the probe, and then
+    /// nothing is copied.
+    ///
+    /// An end applies only to a partition of the same history. The records past the probe count
+    /// at the size of the record that the wait read, as the next probe would count them. So a
+    /// raise of a raised probe weighs each newly seen record in.
+    #[must_use]
+    pub fn with_ends(&self, ends: &[SeenEnd]) -> Option<Self> {
+        let mut raised: Option<Self> = None;
+        for seen in ends {
+            let Ok(index) = self
+                .partitions
+                .binary_search_by_key(&seen.partition, |&(id, _)| id)
+            else {
+                continue;
+            };
+            let probe = self.partitions[index].1;
+            let same_history = seen.incarnation == probe.incarnation;
+            if !same_history || seen.end <= probe.high_watermark {
+                continue;
+            }
+            let added = seen.end - probe.high_watermark;
+            let messages_count = probe.messages_count.saturating_add(added);
+            let bytes = probe
+                .messages_count
+                .saturating_mul(probe.average_size)
+                .saturating_add(added.saturating_mul(seen.record_size.max(1)));
+            let partitions = &mut raised.get_or_insert_with(|| self.clone()).partitions;
+            partitions[index].1 = PartitionProbe {
+                high_watermark: seen.end,
+                average_size: (bytes / messages_count).max(1),
+                messages_count,
+                incarnation: probe.incarnation,
+            };
+        }
+        raised
     }
 }
 
@@ -539,6 +598,84 @@ mod tests {
             .build()
             .expect("building a client dials nothing");
         Arc::new(client)
+    }
+
+    fn probe_of(high_watermark: u64, average_size: u64, messages_count: u64) -> PartitionProbe {
+        PartitionProbe {
+            high_watermark,
+            average_size,
+            messages_count,
+            incarnation: 0,
+        }
+    }
+
+    fn seen(partition: u32, end: u64) -> SeenEnd {
+        SeenEnd {
+            partition,
+            end,
+            incarnation: 0,
+            record_size: 40,
+        }
+    }
+
+    #[test]
+    fn given_ends_past_the_probe_should_raise_only_those_partitions() {
+        let probe: TopicProbe = [(0, probe_of(5, 100, 5)), (1, probe_of(7, 100, 7))]
+            .into_iter()
+            .collect();
+        let raised = probe
+            .with_ends(&[seen(0, 9), seen(1, 7), seen(2, 4)])
+            .expect("partition 0 is past the probe");
+        // Five messages of 100 bytes, and four new ones of 40.
+        assert_eq!(raised.get(0), Some(probe_of(9, 73, 9)));
+        assert_eq!(raised.get(1), Some(probe_of(7, 100, 7)), "not past it");
+        assert_eq!(raised.get(2), None, "no such partition");
+        assert_eq!(
+            probe.with_ends(&[seen(1, 6)]),
+            None,
+            "nothing past the probe"
+        );
+    }
+
+    #[test]
+    fn given_an_end_past_an_empty_partition_should_hold_a_message_of_the_size_read() {
+        let probe: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
+        let raised = probe.with_ends(&[seen(0, 1)]).expect("past the probe");
+        assert_eq!(raised.get(0), Some(probe_of(1, 40, 1)));
+    }
+
+    #[test]
+    fn given_a_larger_record_past_a_raised_probe_should_weigh_it_in() {
+        // A 64-byte record on an empty partition, then one of 4 KiB before the next probe.
+        let empty: TopicProbe = std::iter::once((0, probe_of(0, 0, 0))).collect();
+        let first = empty
+            .with_ends(&[SeenEnd {
+                record_size: 64,
+                ..seen(0, 1)
+            }])
+            .expect("past the probe");
+        let second = first
+            .with_ends(&[SeenEnd {
+                record_size: 4096,
+                ..seen(0, 2)
+            }])
+            .expect("past the raised probe");
+        assert_eq!(
+            second.get(0),
+            Some(probe_of(2, 2080, 2)),
+            "4160 bytes in all"
+        );
+    }
+
+    #[test]
+    fn given_an_end_of_another_history_should_leave_the_probe_alone() {
+        // The topic was deleted and made again under the same name.
+        let probe: TopicProbe = std::iter::once((0, probe_of(1, 100, 1))).collect();
+        let old = SeenEnd {
+            incarnation: 7,
+            ..seen(0, 50)
+        };
+        assert_eq!(probe.with_ends(&[old]), None);
     }
 
     #[tokio::test]
@@ -800,11 +937,24 @@ mod tests {
     }
 
     #[test]
+    fn given_a_partition_history_when_probed_should_keep_it() {
+        let partition = Partition {
+            context: iggy::prelude::PartitionContext {
+                incarnation: 7,
+                ..iggy::prelude::PartitionContext::default()
+            },
+            ..partition(4, 5, 500)
+        };
+        assert_eq!(PartitionProbe::from(&partition).incarnation, 7);
+    }
+
+    #[test]
     fn given_partitions_in_any_order_when_looked_up_should_find_each_by_id() {
         let probe = |high_watermark| PartitionProbe {
             high_watermark,
             average_size: 1,
             messages_count: high_watermark,
+            incarnation: 0,
         };
         let topic: TopicProbe = [(2, probe(20)), (0, probe(0)), (5, probe(50))]
             .into_iter()

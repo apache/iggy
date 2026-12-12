@@ -22,28 +22,63 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode,
-    PutOptions,
+    PutOptions, PutOutcome,
 };
 
 /// One call that reached a [`RecordingStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreCall {
-    Put { key: String, mode: PutMode },
-    GetRange { key: String, range: Range<u64> },
-    Head { key: String },
-    Delete { keys: Vec<String> },
-    List { prefix: String },
+    /// A put, with its body and metadata left out.
+    Put {
+        /// The key of the put.
+        key: String,
+        /// The condition of the put.
+        mode: PutMode,
+    },
+    /// A ranged read.
+    GetRange {
+        /// The key of the read.
+        key: String,
+        /// The range that the read asked for.
+        range: Range<u64>,
+    },
+    /// A head.
+    Head {
+        /// The key of the head.
+        key: String,
+    },
+    /// A batch delete.
+    Delete {
+        /// The keys of the batch, in the order given.
+        keys: Vec<String>,
+    },
+    /// One page of a listing.
+    List {
+        /// The prefix of the listing.
+        prefix: String,
+    },
+    /// A server-side copy, with or without an admission check.
+    Copy {
+        /// The key of the source object.
+        from: String,
+        /// The key of the new object.
+        to: String,
+    },
 }
 
 impl StoreCall {
-    /// Whether the call can change the store: a put, conditional or not, or
-    /// a delete.
+    /// Whether the call can change the store: a put, conditional or not, a
+    /// delete or a copy.
     #[must_use]
     pub const fn mutates(&self) -> bool {
-        matches!(self, Self::Put { .. } | Self::Delete { .. })
+        matches!(
+            self,
+            Self::Put { .. } | Self::Delete { .. } | Self::Copy { .. }
+        )
     }
 }
 
@@ -55,6 +90,7 @@ pub struct StoreCalls {
 }
 
 impl StoreCalls {
+    /// Every call so far, in the order the store got them.
     #[must_use]
     pub fn all(&self) -> Vec<StoreCall> {
         self.calls.borrow().clone()
@@ -86,6 +122,7 @@ pub struct RecordingStore<S> {
 }
 
 impl<S> RecordingStore<S> {
+    /// A store that records each call before it passes it to `inner`.
     #[must_use]
     pub fn new(inner: S) -> Self {
         Self {
@@ -107,7 +144,7 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.calls.push(StoreCall::Put {
             key: key.to_owned(),
             mode: options.mode.clone(),
@@ -147,9 +184,44 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         });
         self.inner.list(request).await
     }
+
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.calls.push(StoreCall::Copy {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        self.inner.copy_from(source, from, to, size).await
+    }
+
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.calls.push(StoreCall::Copy {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        self.inner
+            .copy_from_admitted(source, from, to, size, admits)
+            .await
+    }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use bytes::Bytes;
     use futures::executor::block_on;

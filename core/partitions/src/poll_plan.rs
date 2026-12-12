@@ -500,6 +500,7 @@ impl PollReadResult {
         self
     }
 
+    /// Messages the read selected.
     #[must_use]
     pub const fn message_count(&self) -> u32 {
         self.message_count
@@ -537,20 +538,24 @@ impl PollReadResult {
         self.read_error.take().map_or_else(|| Ok(self), Err)
     }
 
-    /// The error of a read that the object store failed for good before it
-    /// matched anything.
+    /// The error of a read that failed for good before it matched anything:
+    /// the data on disk is damaged, or the object store refused it.
     ///
     /// A poll without a status on its reply shows a failed read as an empty
     /// one, which a consumer waits out. This one never reads again, so the
     /// owner refuses the poll with it instead, once the read's history and
     /// owner prove to be the ones it still serves.
     #[must_use]
-    pub fn tiered_read_failure(&self) -> Option<IggyError> {
-        self.read_error
-            .clone()
-            .filter(|error| matches!(error, IggyError::TieredReadFailed))
+    pub fn permanent_read_failure(&self) -> Option<IggyError> {
+        self.read_error.clone().filter(|error| {
+            matches!(
+                error,
+                IggyError::CannotReadMessage | IggyError::TieredReadFailed
+            )
+        })
     }
 
+    /// Whether a consumer or a consumer group polled.
     #[must_use]
     pub const fn consumer_kind(&self) -> ConsumerKind {
         match self.context.consumer {
@@ -651,13 +656,9 @@ impl PollPlan {
 
     /// Read the captured snapshot without changing consumer progress.
     /// The owner decides whether legacy prefix results or strict errors apply.
-    ///
-    /// TODO(partitions): the legacy poll reply has no error channel, so a disk
-    /// fault reaches the consumer as an ordinary empty poll. Fair for a
-    /// transient IO fault, wrong for a batch that failed its own checksum: data
-    /// damaged at rest never reads again, so the consumer waits forever.
-    /// Surfacing it needs a status on the poll reply, an SDK-visible change on
-    /// every client. Deferred polls report it through [`PollReadResult::checked`].
+    /// Deferred polls report every failure through [`PollReadResult::checked`].
+    /// Immediate polls report one that no retry reads past, through
+    /// [`PollReadResult::permanent_read_failure`], and show any other as empty.
     pub async fn execute(self) -> PollReadResult {
         self.execute_with_limit(usize::MAX, usize::MAX).await
     }
@@ -962,6 +963,22 @@ impl DiskWalk {
         })
     }
 
+    /// Charge the fragments that one chunk pushed from `first` on: the
+    /// allocations they keep alive and their descriptors to `retained_bytes`,
+    /// their bytes to `selected_bytes`.
+    fn charge_chunk_fragments(&mut self, first: usize, chunk: &Frozen<4096>) {
+        // Detached from the pump, so the ratio alone bounds the copy.
+        unpin_sparse_source(&mut self.fragments, first, chunk, usize::MAX);
+        let added = &self.fragments[first..];
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_add(charge_allocations(&mut self.charged, added))
+            .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
+        self.selected_bytes = self
+            .selected_bytes
+            .saturating_add(added.iter().map(Fragment::len).sum());
+    }
+
     fn starting_at(position: u64, skipped: u32) -> Self {
         Self {
             position,
@@ -1093,17 +1110,9 @@ impl DiskReadPlan {
         // miss or load failure keeps `start_position` (the pre-existing
         // full-scan fallback). An active first segment keeps its
         // resident-index-resolved `start_position` untouched.
-        let resolved = match self.segments.first() {
-            Some(first) => {
-                match self
-                    .resolve_sealed_start(first, query, partition_dir, max_bytes)
-                    .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(fault) => return DiskReadOutcome::Faulted(fault),
-                }
-            }
-            None => None,
+        let resolved = match self.resolve_start(query, partition_dir, max_bytes).await {
+            Ok(resolved) => resolved,
+            Err(fault) => return DiskReadOutcome::Faulted(fault),
         };
         let position = resolved.map_or(self.start_position, |entry| entry.position);
         // The index is sparse, so the entry it resolved can sit a whole flush
@@ -1120,7 +1129,11 @@ impl DiskReadPlan {
             _ => 0,
         };
         let mut walk = DiskWalk::starting_at(position, skipped);
-        walk.unproven_entry = resolved.filter(|_| self.starts_remote());
+        // An entry that names a later batch would start the walk past messages
+        // the poll asked for. Boot checks a local index, but not damage after
+        // boot, and a fetch checks only that a remote entry stays inside its
+        // segment. So the walk proves the entry it starts from.
+        walk.unproven_entry = resolved;
         walk.max_bytes = max_bytes;
         walk.max_selected_bytes = max_selected_bytes;
         // Set when an open/read retry exhausts. The walk breaks immediately so
@@ -1188,22 +1201,6 @@ impl DiskReadPlan {
         self.outcome(walk, fault, count)
     }
 
-    /// Whether the walk starts in a remote segment.
-    ///
-    /// Such a segment is read on its index's word, and the most a fetch can
-    /// check of an index object is that it stays inside the segment. An entry
-    /// that names a later batch would start the walk past messages the poll
-    /// asked for, so the walk proves the entry it starts from.
-    fn starts_remote(&self) -> bool {
-        matches!(
-            self.segments.first(),
-            Some(DiskSegment {
-                source: SegmentSource::Remote(_),
-                ..
-            })
-        )
-    }
-
     /// What a finished walk amounts to.
     fn outcome(&self, walk: DiskWalk, fault: Option<DiskFault>, count: u32) -> DiskReadOutcome {
         // Segments past the snapshot hold what the walk did not reach, so
@@ -1235,7 +1232,12 @@ impl DiskReadPlan {
     /// so narrowing it to a `usize` cannot truncate. The chunk itself is not
     /// bounded by `DISK_POLL_CHUNK_MAX`: a batch wider than the ceiling grows
     /// past it below.
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`len` is clipped to the segment's persisted bytes and `floor` to four reads \
+                  of them, byte counts of one file that a 64-bit `usize` holds whole; the \
+                  server builds for 64-bit targets only"
+    )]
     async fn walk_segment(
         &self,
         bytes: &SegmentBytes<'_>,
@@ -1281,7 +1283,7 @@ impl DiskReadPlan {
                     namespace_raw = self.namespace_raw,
                     offset = entry.offset,
                     position = entry.position,
-                    "remote poll: an index entry does not name the batch at its position"
+                    "disk poll: an index entry does not name the batch at its position"
                 );
                 return SegmentWalk::Faulted(DiskFault::Unreadable);
             }
@@ -1294,9 +1296,7 @@ impl DiskReadPlan {
                 &chunk,
                 query,
                 count,
-                &mut walk.matched,
-                &mut walk.fragments,
-                &mut walk.last_matching_offset,
+                walk,
                 // Bytes that crossed a network are checked whatever the knob
                 // says: nothing else stands between the store and a consumer.
                 if self.validate_checksum || matches!(bytes, SegmentBytes::Remote { .. }) {
@@ -1306,21 +1306,7 @@ impl DiskReadPlan {
                 },
                 self.namespace_raw,
             );
-            // Detached from the pump, so the ratio alone bounds the copy.
-            unpin_sparse_source(
-                &mut walk.fragments,
-                fragments_before_chunk,
-                &chunk,
-                usize::MAX,
-            );
-            let added = &walk.fragments[fragments_before_chunk..];
-            walk.retained_bytes = walk
-                .retained_bytes
-                .saturating_add(charge_allocations(&mut walk.charged, added))
-                .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
-            walk.selected_bytes = walk
-                .selected_bytes
-                .saturating_add(added.iter().map(Fragment::len).sum());
+            walk.charge_chunk_fragments(fragments_before_chunk, &chunk);
             if walk.matched > 0 && walk.retained_bytes > walk.max_bytes {
                 walk.limited = true;
                 return SegmentWalk::Limited;
@@ -1607,6 +1593,38 @@ impl DiskReadPlan {
         Ok(file)
     }
 
+    /// [`Self::resolve_sealed_start`] of the first segment, refusing an entry
+    /// past the end of it. The walk skips a segment that ends before its start
+    /// position, so such an entry would hide every message of the segment.
+    async fn resolve_start(
+        &self,
+        query: MessageLookup,
+        partition_dir: &str,
+        max_bytes: usize,
+    ) -> Result<Option<IggyIndex>, DiskFault> {
+        let Some(first) = self.segments.first() else {
+            return Ok(None);
+        };
+        let resolved = self
+            .resolve_sealed_start(first, query, partition_dir, max_bytes)
+            .await?;
+        if let Some(entry) = resolved
+            && entry.position >= first.persisted
+        {
+            error!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                namespace_raw = self.namespace_raw,
+                offset = entry.offset,
+                position = entry.position,
+                persisted = first.persisted,
+                "disk poll: an index entry points past the end of its segment"
+            );
+            return Err(DiskFault::Unreadable);
+        }
+        Ok(resolved)
+    }
+
     /// Resolve the start byte for the poll's target segment from its sparse
     /// index. An index at or under [`SEALED_INDEX_RESIDENT_MAX_BYTES`] loads
     /// whole on the first sealed poll and is cached on the shared handle; a
@@ -1813,9 +1831,10 @@ impl DiskReadPlan {
     /// Read one chunk for a disk poll, retrying transient IO failures.
     #[cfg_attr(
         not(feature = "poll-diagnostics"),
-        allow(
+        expect(
             clippy::needless_pass_by_ref_mut,
-            reason = "The mutable reference is needed to update counters when poll diagnostics are enabled"
+            reason = "The mutable reference is needed to update counters when poll diagnostics are \
+                      enabled"
         )
     )]
     async fn read_chunk_with_retry(
@@ -1891,7 +1910,7 @@ fn resolve_index_position(index: &IggyIndexCache, query: MessageLookup) -> Optio
 
 /// Whether the batch that starts `chunk`, read at the entry's position, is the
 /// one `entry` was written for.
-fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
+pub fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
     BatchHeader::decode(chunk).is_ok_and(|header| {
         header.base_offset == entry.offset && header.base_timestamp == entry.timestamp
     })
@@ -1922,14 +1941,11 @@ fn charge_allocations<'a>(
 /// chunk, pushing matching fragments. Returns bytes consumed: the start
 /// of the first batch that did not fully fit in the chunk (the caller
 /// re-reads from there), or the chunk end when everything decoded.
-#[allow(clippy::too_many_arguments)]
 fn walk_disk_chunk(
     chunk: &Frozen<4096>,
     query: MessageLookup,
     count: u32,
-    matched: &mut u32,
-    fragments: &mut PollFragments<4096>,
-    last_matching_offset: &mut Option<u64>,
+    walk: &mut DiskWalk,
     integrity: BatchIntegrity,
     namespace_raw: u64,
 ) -> ChunkWalk {
@@ -1937,7 +1953,7 @@ fn walk_disk_chunk(
     let mut cursor = 0usize;
     let mut needed = 0usize;
 
-    while *matched < count && cursor + COMMAND_HEADER_SIZE <= bytes.len() {
+    while walk.matched < count && cursor + COMMAND_HEADER_SIZE <= bytes.len() {
         let batch = match batch::decode_batch_slice_with(&bytes[cursor..], integrity) {
             Ok(batch) => batch,
             Err(WireError::InvalidBatchChecksum {
@@ -1980,13 +1996,13 @@ fn walk_disk_chunk(
         };
         let total_size = batch.header.total_size();
 
-        if let Some(selection) = select_batch_slice(&batch, query, *matched) {
+        if let Some(selection) = select_batch_slice(&batch, query, walk.matched) {
             // On disk a batch is the bare `[256B header][blob]`, so the batch
             // base is the chunk cursor (no preceding prepare header).
             push_selected_batch_fragments(
-                fragments,
-                last_matching_offset,
-                matched,
+                &mut walk.fragments,
+                &mut walk.last_matching_offset,
+                &mut walk.matched,
                 chunk,
                 cursor,
                 &batch,
@@ -2016,6 +2032,11 @@ struct ChunkWalk {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::Bytes;

@@ -46,6 +46,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     case manageClusterResolved = 77
     /// A replicated bind of a joining node's disk the server proposes itself.
     case bindClusterNode = 78
+    case reportClusterTransition = 79
 
     case createStream = 128
     // 129 was updateStream. The server keeps the code retired.

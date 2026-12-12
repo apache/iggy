@@ -17,7 +17,7 @@
 
 import { EventEmitter } from 'node:events';
 import type {
-  ClientConfig, ClientConfigOrString, ClientCredentials, CommandResponse,
+  ClientConfig, ClientConfigOrString, ClientCredentials, CommandResponse, ConnectionInfo,
   PasswordCredentials, RawClient, SendCommandOptions, TokenCredentials
 } from './client.type.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
@@ -121,7 +121,7 @@ const TOPIC_DISCOVERY_RESETS = new Set<number>([
   COMMAND_CODE.CreatePartitions, COMMAND_CODE.DeletePartitions
 ]);
 const READ_COMMANDS = new Set<number>([
-  COMMAND_CODE.Ping, COMMAND_CODE.GetStats, COMMAND_CODE.GetClusterMetadata,
+  COMMAND_CODE.Ping, COMMAND_CODE.GetStats, COMMAND_CODE.GetClusterMetadata, COMMAND_CODE.GetClusterIdentity,
   COMMAND_CODE.DescribeOptions, COMMAND_CODE.GetMetadataChanges, COMMAND_CODE.GetMe,
   COMMAND_CODE.GetClient, COMMAND_CODE.GetClients, COMMAND_CODE.GetUser, COMMAND_CODE.GetUsers,
   COMMAND_CODE.GetAccessTokens, COMMAND_CODE.GetPartitionRoute, COMMAND_CODE.GetOffset,
@@ -210,8 +210,9 @@ export class CommandResponseStream extends EventEmitter {
    */
   private signInCredentials?: ClientCredentials;
   /**
-   * Raised by each sign-in and sign-out of the caller. A call continues under
-   * a new session only while the lineage it started with is unchanged.
+   * Raised by each sign-in, sign-out and disconnect of the caller. A call
+   * continues under a new session only while the lineage it started with is
+   * unchanged.
    */
   private sessionLineage = 0;
   private knownEndpoints: Endpoint[] = [];
@@ -1262,6 +1263,9 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private async connectBootstrap(deadline: number, signal: AbortSignal): Promise<IggyConnection> {
+    // A caller that already gave up must not start a dial that nobody waits for.
+    signal.throwIfAborted();
+    if (deadline <= Date.now()) throw new VsrResponseTimeoutError(0);
     if (this.bootstrap?.connected && !this.bootstrapPromise) return this.bootstrap;
     if (!this.bootstrapPromise) {
       const generation = this.routingGeneration;
@@ -1332,7 +1336,8 @@ export class CommandResponseStream extends EventEmitter {
       await this.drive(LOGOUT.code, LOGOUT.serialize(), {}, deadline,
         AbortSignal.any([signal, this.sessionLifetime.signal]), lineage);
     this.ensureLineage(lineage, command);
-    this.resetSession();
+    // A client without a session signs in on the link that `connect` dialed.
+    if (this.isAuthenticated || this.vsrSession.hasActivity) this.resetSession();
     const generation = this.routingGeneration;
     const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
     const prepared = prepareVsrCommand(command, body, this.vsrSession.bindSecret);
@@ -1538,11 +1543,11 @@ export class CommandResponseStream extends EventEmitter {
       await waitWithin(admitted, deadline, signal);
       return await pending;
     } catch (error) {
-      if (lineage === this.lineage) {
-        this.sessionLineage += 1;
-        this.signInCredentials = undefined;
-        this.resetSession();
-      }
+      // A later sign-in, sign-out or disconnect of the caller ends this one with 40, whatever stage it waits at.
+      this.ensureLineage(lineage, command);
+      this.sessionLineage += 1;
+      this.signInCredentials = undefined;
+      this.resetSession();
       if (error instanceof VsrResponseTimeoutError)
         throw responseError(command, TRANSIENT_NOT_ACCEPTED);
       throw error;
@@ -1617,6 +1622,50 @@ export class CommandResponseStream extends EventEmitter {
     // A link that used its budget reports whether a heartbeat restarts it.
     for (const slot of this.replicas.values())
       if (slot.restartable) slot.failure = this.budgetFailure(slot);
+  }
+
+  /**
+   * Dials the configured endpoint now, unless the client is signed in. Calls
+   * dial and sign in on demand, so a client needs this only to fail early, or
+   * to dial again after `disconnect`. It does not sign in, and the next
+   * sign-in uses the link. An aborted signal or a passed deadline dials
+   * nothing.
+   */
+  async connect(options: SendCommandOptions = {}): Promise<void> {
+    const release = this.hold();
+    const deadline = options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
+    const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    try {
+      if (!this.isAuthenticated) await this.connectBootstrap(deadline, signal);
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Closes every link and ends the session, and keeps the client. Each earlier
+   * call and sign-in ends. The next call signs in again with the credentials
+   * of the last sign-in, unless the disconnect ended that one. As in the Rust
+   * SDK, a write whose outcome is unknown leaves the client, because no later
+   * session can replay it, and its lane is free. A committing read whose
+   * outcome is unknown blocks its partition until it is abandoned.
+   */
+  disconnect(): void {
+    this.sessionLineage += 1;
+    // A later call starts a sign-in of its own and does not wait for an ended one.
+    this.authenticationPromise = undefined;
+    this.resetSession();
+  }
+
+  /**
+   * The transport and the address of the node that the client talks to: the
+   * metadata primary once the roster of the session names it, else the
+   * configured endpoint. A single node is the endpoint that the client dials.
+   */
+  connectionInfo(): ConnectionInfo {
+    const primary = this.metadataReplica === undefined ? undefined : this.replicas.get(this.metadataReplica);
+    const { host, port } = primary?.dialEndpoint ?? this.configuredEndpoint;
+    return { protocol: 'tcp', serverAddress: host.includes(':') ? `[${host}]:${port}` : `${host}:${port}` };
   }
 
   getReadStream() {

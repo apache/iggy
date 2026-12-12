@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! A simulated client of the cluster. [`SimClient`] builds requests and
+//! sends nothing itself: the simulator submits what it builds.
+
 use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::codes::{
@@ -23,6 +26,7 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest, JoinConsumerGroupRequest,
     LeaveConsumerGroupRequest,
@@ -101,6 +105,8 @@ pub const SIM_ROTATED_WRAP_SET: [u8; WRAPPED_STREAM_KEY_LENGTH] = [
 ];
 
 // TODO: Proper client which implements the full client SDK API
+/// One simulated client: builds its request messages and keeps the request
+/// ids, message ids, session and partition contexts that a real client keeps.
 pub struct SimClient {
     client_id: u128,
     /// Monotonic `1, 2, 3, …` request ids shared by every replicated op,
@@ -132,6 +138,7 @@ pub struct SimClient {
 }
 
 impl SimClient {
+    /// A client with id `client_id`, no session and no request sent yet.
     #[must_use]
     pub const fn new(client_id: u128) -> Self {
         Self {
@@ -168,7 +175,7 @@ impl SimClient {
     }
 
     #[must_use]
-    pub const fn client_id(&self) -> u128 {
+    pub(crate) const fn client_id(&self) -> u128 {
         self.client_id
     }
 
@@ -278,7 +285,11 @@ impl SimClient {
     ///
     /// # Panics
     /// Panics if the register request buffer is invalid.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the frame is one header and a `RegisterRequest` body of `REGISTER_REQUEST_BYTES` \
+                  (56) bytes"
+    )]
     pub fn register(&self) -> Message<RoutedRequestHeader> {
         let header_size = std::mem::size_of::<RoutedRequestHeader>();
         let registration = RegisterRequest {
@@ -327,7 +338,12 @@ impl SimClient {
     /// # Panics
     /// Panics if a credential exceeds the wire name/secret bounds or the
     /// request buffer is invalid.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the frame is one header and a login body of a version, three wire names of at \
+                  most 255 bytes each, a bind secret, no client context and a password, which the \
+                  encoder asserts within 255 bytes in debug builds"
+    )]
     pub fn login(&self, username: &str, password: &str) -> Message<RoutedRequestHeader> {
         let body = LoginRegisterRequest {
             version_info: ClientVersionInfo {
@@ -456,6 +472,18 @@ impl SimClient {
         partitions_count: u32,
     ) -> Message<RoutedRequestHeader> {
         self.create_topic_with_factor(stream, name, partitions_count, None)
+    }
+
+    /// Moves the copies of a partition to the nodes `movement` names.
+    #[must_use]
+    pub fn move_partition(
+        &self,
+        movement: &iggy_common::MoveClusterPartition,
+    ) -> Message<RoutedRequestHeader> {
+        self.build_request(
+            Operation::ManageCluster,
+            &ManageClusterRequest::from(movement).to_bytes(),
+        )
     }
 
     /// [`Self::create_topic`] with an explicit replication factor; `None`
@@ -919,7 +947,10 @@ impl SimClient {
     ///
     /// # Panics
     /// Panics if the request buffer is invalid.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a sim request carries one request body, far below the 4 GiB of a `u32` size"
+    )]
     fn non_replicated_request(
         &self,
         code: u32,
@@ -957,7 +988,11 @@ impl SimClient {
     ///
     /// # Panics
     /// Panics if the session is unbound or the request buffer is invalid.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a sim client uses the low 32 bits of its client id as its numeric consumer id, \
+                  which the wire holds as a u32"
+    )]
     pub fn poll_messages(&self, group: IggyNamespace, count: u32) -> Message<RoutedRequestHeader> {
         let (stream_id, topic_id, partition_id) = namespace_ids(group);
         let body = PollMessagesRequest {
@@ -984,7 +1019,11 @@ impl SimClient {
     ///
     /// # Panics
     /// Panics if the session is unbound or the request buffer is invalid.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a sim client uses the low 32 bits of its client id as its numeric consumer id, \
+                  which the wire holds as a u32"
+    )]
     pub fn deferred_poll_messages(
         &self,
         group: IggyNamespace,
@@ -1046,7 +1085,6 @@ impl SimClient {
     /// # Panics
     /// Panics if `partitions` is empty, the session is unbound or the request
     /// buffer is invalid.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn fetch_messages(
         &self,
         partitions: &[IggyNamespace],
@@ -1058,6 +1096,10 @@ impl SimClient {
         let first = *partitions.first().expect("a fetch names a partition");
         let (stream_id, topic_id, _) = namespace_ids(first);
         let contexts = self.partition_contexts.borrow();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a partition id is a field of at most 20 bits of the packed namespace"
+        )]
         let targets = partitions
             .iter()
             .map(|namespace| {
@@ -1072,6 +1114,11 @@ impl SimClient {
             })
             .collect();
         drop(contexts);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a sim client uses the low 32 bits of its client id as its numeric consumer \
+                      id, which the wire holds as a u32"
+        )]
         let body = FetchMessagesRequest {
             consumer: WireConsumer::consumer(WireIdentifier::Numeric(self.client_id as u32)),
             stream_id,
@@ -1243,7 +1290,11 @@ impl SimClient {
             .expect("request buffer must contain a valid request message")
     }
 
-    fn build_request(&self, operation: Operation, payload: &[u8]) -> Message<RoutedRequestHeader> {
+    pub(crate) fn build_request(
+        &self,
+        operation: Operation,
+        payload: &[u8],
+    ) -> Message<RoutedRequestHeader> {
         let header_size = std::mem::size_of::<RoutedRequestHeader>();
         let total_size = header_size + payload.len();
 
@@ -1264,7 +1315,10 @@ impl SimClient {
             .expect("request buffer must contain a valid request message")
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a sim request carries one request body, far below the 4 GiB of a `u32` size"
+    )]
     fn header(&self, operation: Operation, group: u64, total_size: usize) -> RoutedRequestHeader {
         RoutedRequestHeader {
             command: iggy_binary_protocol::Command::Request,

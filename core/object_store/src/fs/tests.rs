@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use std::fmt::Debug;
 use std::future;
 use std::rc::Rc;
@@ -148,6 +156,39 @@ fn given_object_when_reading_its_file_should_find_header_then_body_on_block_boun
     assert_eq!(&file[..8], b"IGGY-OBJ");
     assert_eq!(file.len(), 4096 + 10);
     assert_eq!(&file[4096..], b"body bytes");
+}
+
+/// Each put returns the etag that its object's header holds, whatever its
+/// mode, so the next `IfMatch` put needs no read.
+#[test]
+fn given_puts_of_each_mode_when_putting_should_return_the_etag_of_the_stored_object() {
+    let (_directory, store) = store();
+    let put = |mode: PutMode| {
+        let store = &store;
+        async move {
+            let options = PutOptions {
+                mode,
+                ..PutOptions::default()
+            };
+            let etag = store
+                .put("a/object", PutBody::from_bytes("body"), &options)
+                .await
+                .expect("put")
+                .etag
+                .expect("the put names its etag");
+            assert_eq!(store.head("a/object").await.expect("head").etag, etag);
+            etag
+        }
+    };
+
+    shard_runtime().block_on(async {
+        let created = put(PutMode::IfAbsent).await;
+        let replaced = put(PutMode::IfMatch(created.clone())).await;
+        let overwritten = put(PutMode::Overwrite).await;
+
+        assert_ne!(created, replaced);
+        assert_ne!(replaced, overwritten);
+    });
 }
 
 #[test]
@@ -323,6 +364,20 @@ fn given_runtime_dropped_with_put_in_flight_when_calling_again_should_remove_scr
     });
 
     assert!(names(&parent).is_empty(), "{:?}", names(&parent));
+}
+
+#[test]
+fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
+    let (directory, store) = store();
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"first").await;
+        put(&store, "a/object", b"second").await;
+        let deleted = store.delete(&keys(&["a/object", "a/missing"])).await;
+
+        assert!(deleted.is_ok(), "{deleted:?}");
+    });
+
+    assert_eq!(names(&directory.path().join("a")), Vec::<String>::new());
 }
 
 #[test]

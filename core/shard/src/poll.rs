@@ -41,6 +41,7 @@ use consensus::client_table::SessionAttachment;
 use consensus::{Consensus, MetadataHandle, PartitionsHandle, is_partition_receipt_operation};
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
+use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, RoutedRequestHeader};
 use iggy_common::{IggyError, IggyTimestamp};
@@ -65,7 +66,9 @@ pub mod timeout_tests;
 /// accepting consumer progress, including after detached poll I/O.
 #[derive(Debug)]
 pub struct ConsumerAttachment {
+    /// The session of the consumer.
     pub session: SessionAttachment,
+    /// The metadata identity of the poll.
     pub metadata: PollMetadata,
 }
 
@@ -142,7 +145,19 @@ impl HeldRead {
     fn cost(&self) -> usize {
         match &self.read {
             PartitionRead::ConsumerOffsetsOnPrimary { reads, .. } => reads.len().max(1),
-            _ => 1,
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::UnboundPollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => 1,
         }
     }
 }
@@ -270,7 +285,6 @@ where
     /// the deadline of `hold`, the end that its requester or an earlier hold
     /// of the read set. A read that an earlier hold handed back to the inbox
     /// runs only on the incarnation that the hold waited for.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(crate) async fn on_partition_read(
         &self,
         namespace: IggyNamespace,
@@ -291,9 +305,13 @@ where
                         .with_partition(&namespace, IggyPartition::created_revision)
                 });
             if incarnation.is_some_and(|incarnation| incarnation != waited_for) {
-                let _ = reply.try_send(PartitionReadReply::Rejected(
-                    IggyError::TransientNotAccepted,
-                ));
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply
+                    .try_send(PartitionReadReply::Rejected(
+                        IggyError::TransientNotAccepted,
+                    ))
+                    .ok();
                 return;
             }
         }
@@ -312,30 +330,15 @@ where
             return;
         }
         if let PartitionRead::ConsumerOffsetsOnPrimary { reads, .. } = read {
-            let _ = reply.try_send(self.consumer_offsets_reply(reads));
+            // The only reply on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply.try_send(self.consumer_offsets_reply(reads)).ok();
             return;
         }
         if matches!(read, PartitionRead::Primary | PartitionRead::PrimaryNow) {
-            // The caller of `PrimaryNow` serves at the primary that the answer
-            // names. A primary here that still starts refuses that read, and
-            // so does the owner for an older incarnation of the ids.
-            let cannot_serve = matches!(read, PartitionRead::PrimaryNow)
-                && self
-                    .plane
-                    .partitions()
-                    .with_partition(&namespace, |partition| {
-                        self.superseding_revision(namespace, partition)
-                            .or_else(|| Self::starting_revision(partition))
-                    })
-                    .flatten()
-                    .is_some();
-            let answer = if cannot_serve {
-                PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
-            } else {
-                self.primary_read_reply(namespace)
-                    .unwrap_or(PartitionReadReply::NotFound)
-            };
-            let _ = reply.try_send(answer);
+            // The only reply on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply.try_send(self.primary_answer(namespace, &read)).ok();
             return;
         }
         let partitions = self.plane.partitions();
@@ -348,8 +351,11 @@ where
                     .flatten()
             });
             if let Some(created_revision) = failed_revision {
-                let _ = reply
-                    .try_send(PartitionReadReply::SessionRetirementFailed { created_revision });
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply
+                    .try_send(PartitionReadReply::SessionRetirementFailed { created_revision })
+                    .ok();
                 return;
             }
         }
@@ -368,70 +374,58 @@ where
                 .then_some(IggyError::TransientNotAccepted)
             });
         if let Some(error) = rejection {
-            let _ = reply.try_send(PartitionReadReply::Rejected(error));
+            // The only reply on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
             return;
         }
-        let (read, attachment) = match read {
-            PartitionRead::PollOnPrimary {
-                consumer,
-                args,
-                attachment,
-            } => (
-                PartitionRead::Poll {
-                    consumer,
-                    args,
-                    metadata: None,
-                },
-                Some(PollAttachment::Bound(attachment)),
-            ),
-            PartitionRead::UnboundPollOnPrimary {
-                consumer,
-                args,
-                user_id,
-                credential,
-                metadata,
-            } => (
-                PartitionRead::Poll {
-                    consumer,
-                    args,
-                    metadata: None,
-                },
-                Some(PollAttachment::Unbound {
-                    user_id,
-                    credential,
-                    metadata,
-                }),
-            ),
-            read => (read, None),
-        };
+        self.serve_partition_read(namespace, read, reply).await;
+    }
+
+    /// The answer to a [`PartitionRead::Primary`] or a
+    /// [`PartitionRead::PrimaryNow`] of `namespace`.
+    fn primary_answer(&self, namespace: IggyNamespace, read: &PartitionRead) -> PartitionReadReply {
+        // The caller of `PrimaryNow` serves at the primary that the answer
+        // names. A primary here that still starts refuses that read, and
+        // so does the owner for an older incarnation of the ids.
+        let cannot_serve = matches!(read, PartitionRead::PrimaryNow)
+            && self
+                .plane
+                .partitions()
+                .with_partition(&namespace, |partition| {
+                    self.superseding_revision(namespace, partition)
+                        .or_else(|| Self::starting_revision(partition))
+                })
+                .flatten()
+                .is_some();
+        if cannot_serve {
+            PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
+        } else {
+            self.primary_read_reply(namespace)
+                .unwrap_or(PartitionReadReply::NotFound)
+        }
+    }
+
+    /// Runs a read that no hold, fence or batch took and that this shard did
+    /// not refuse. A poll answers on its own, the other reads here.
+    async fn serve_partition_read(
+        &self,
+        namespace: IggyNamespace,
+        read: PartitionRead,
+        reply: Sender<PartitionReadReply>,
+    ) {
+        let partitions = self.plane.partitions();
+        let (read, attachment) = split_poll_attachment(read);
         let result = match read {
             PartitionRead::SessionsRetired {
                 ended,
                 retired_through,
                 created_revision,
-            } => partitions
-                .with_partition(&namespace, |partition| {
-                    (partition.created_revision() == created_revision).then(|| {
-                        PartitionReadReply::SessionsRetired(
-                            partition.sessions_retired(&ended, retired_through),
-                        )
-                    })
-                })
-                .flatten()
-                .unwrap_or(PartitionReadReply::NotFound),
+            } => self.sessions_retired_reply(namespace, &ended, retired_through, created_revision),
             PartitionRead::RetirementDebt {
                 created_revision,
                 debt_op,
-            } => partitions
-                .with_partition(&namespace, |partition| {
-                    (partition.created_revision() == created_revision).then(|| {
-                        PartitionReadReply::RetirementDebt(
-                            partition.observe_retirement_debt(debt_op),
-                        )
-                    })
-                })
-                .flatten()
-                .unwrap_or(PartitionReadReply::NotFound),
+            } => self.retirement_debt_reply(namespace, created_revision, debt_op),
             PartitionRead::DeferredPoll(_) => unreachable!("deferred admission handled above"),
             PartitionRead::Primary | PartitionRead::PrimaryNow => {
                 unreachable!("primary read answered above")
@@ -447,43 +441,7 @@ where
                 {
                     None => PartitionReadReply::NotFound,
                     Some(plan) if plan.needs_off_pump_io() => {
-                        plan.read_store_with(|| self.partition_read_settings(namespace));
-                        let route_failure = self.senders.get(usize::from(self.id)).map_or(
-                            Some(crate::metrics::frame_drop_reason::UNROUTABLE),
-                            |sender| {
-                                sender
-                                    .is_disconnected()
-                                    .then_some(crate::metrics::frame_drop_reason::DISCONNECTED)
-                            },
-                        );
-                        if let Some(reason) = route_failure {
-                            completion::reject(&reply, self.metrics.frame_drop_metrics(), reason);
-                            return;
-                        }
-                        let Ok(cold) = self.poll_completions.admit(plan.reads_remote()) else {
-                            completion::reject(
-                                &reply,
-                                self.metrics.frame_drop_metrics(),
-                                crate::metrics::frame_drop_reason::FULL,
-                            );
-                            return;
-                        };
-                        let plan = plan.with_deadline(self.bus.monotonic_now() + COLD_POLL_BUDGET);
-                        let Some(completion) = self
-                            .poll_completions
-                            .try_reserve(namespace, reply, attachment)
-                        else {
-                            return;
-                        };
-                        #[cfg(feature = "poll-diagnostics")]
-                        tracing::debug!(
-                            target: "iggy.shard.poll_diagnostics",
-                            namespace_raw = namespace.inner(),
-                            phase = "dispatch",
-                            tier = "disk",
-                            "partition poll dispatch"
-                        );
-                        self.bus.spawn(read_poll(namespace, plan, completion, cold));
+                        self.dispatch_disk_poll(namespace, plan, reply, attachment);
                         return;
                     }
                     Some(plan) => {
@@ -525,20 +483,9 @@ where
                     current_offset: 0,
                 }
             }
-            PartitionRead::ExternalGroupOffsetOnPrimary { group, .. } => match group {
-                ExternalGroupRead::Group(group_id) => {
-                    partitions.external_group_offset_read(&namespace, group_id)
-                }
-                ExternalGroupRead::Missing(name) => {
-                    partitions.external_position_read(&namespace, name)
-                }
+            PartitionRead::ExternalGroupOffsetOnPrimary { group, .. } => {
+                self.external_group_offset_reply(namespace, group)
             }
-            .map_or(PartitionReadReply::NotFound, |(stored, current_offset)| {
-                PartitionReadReply::ConsumerOffset {
-                    stored,
-                    current_offset,
-                }
-            }),
             PartitionRead::GroupOffsetState { group_id } => partitions
                 .group_offset_state(&namespace, group_id)
                 .map_or(PartitionReadReply::NotFound, |(last_polled, committed)| {
@@ -547,20 +494,143 @@ where
                         committed,
                     }
                 }),
-            PartitionRead::ResolveSegmentDeleteOffset { count } => partitions
-                .segment_delete_resolution(&namespace, count)
-                .map_or(
-                    PartitionReadReply::NotFound,
-                    |(up_to_offset, lagging, created_revision)| {
-                        PartitionReadReply::SegmentDeleteOffset {
-                            up_to_offset,
-                            lagging,
-                            created_revision,
-                        }
-                    },
-                ),
+            PartitionRead::ResolveSegmentDeleteOffset { count } => {
+                self.segment_delete_offset_reply(namespace, count)
+            }
         };
-        let _ = reply.try_send(result);
+        // The only reply on this channel of one slot: an error means that the
+        // requester stopped waiting.
+        let _: Option<()> = reply.try_send(result).ok();
+    }
+
+    /// The reply to a [`PartitionRead::SessionsRetired`].
+    fn sessions_retired_reply(
+        &self,
+        namespace: IggyNamespace,
+        ended: &[SessionIdentity],
+        retired_through: u64,
+        created_revision: u64,
+    ) -> PartitionReadReply {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                (partition.created_revision() == created_revision).then(|| {
+                    PartitionReadReply::SessionsRetired(
+                        partition.sessions_retired(ended, retired_through),
+                    )
+                })
+            })
+            .flatten()
+            .unwrap_or(PartitionReadReply::NotFound)
+    }
+
+    /// The reply to a [`PartitionRead::RetirementDebt`].
+    fn retirement_debt_reply(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        debt_op: u64,
+    ) -> PartitionReadReply {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                (partition.created_revision() == created_revision).then(|| {
+                    PartitionReadReply::RetirementDebt(partition.observe_retirement_debt(debt_op))
+                })
+            })
+            .flatten()
+            .unwrap_or(PartitionReadReply::NotFound)
+    }
+
+    /// Starts the read of a poll that needs I/O off the pump. The result comes
+    /// back to the pump through the completion lane. The poll is rejected when
+    /// the lane cannot take it.
+    fn dispatch_disk_poll(
+        &self,
+        namespace: IggyNamespace,
+        plan: PollPlan,
+        reply: Sender<PartitionReadReply>,
+        attachment: Option<PollAttachment>,
+    ) {
+        plan.read_store_with(|| self.partition_read_settings(namespace));
+        let route_failure = self.senders.get(usize::from(self.id)).map_or(
+            Some(crate::metrics::frame_drop_reason::UNROUTABLE),
+            |sender| {
+                sender
+                    .is_disconnected()
+                    .then_some(crate::metrics::frame_drop_reason::DISCONNECTED)
+            },
+        );
+        if let Some(reason) = route_failure {
+            completion::reject(&reply, self.metrics.frame_drop_metrics(), reason);
+            return;
+        }
+        let Ok(cold) = self.poll_completions.admit(plan.reads_remote()) else {
+            completion::reject(
+                &reply,
+                self.metrics.frame_drop_metrics(),
+                crate::metrics::frame_drop_reason::FULL,
+            );
+            return;
+        };
+        let plan = plan.with_deadline(self.bus.monotonic_now() + COLD_POLL_BUDGET);
+        let Some(completion) = self
+            .poll_completions
+            .try_reserve(namespace, reply, attachment)
+        else {
+            return;
+        };
+        #[cfg(feature = "poll-diagnostics")]
+        tracing::debug!(
+            target: "iggy.shard.poll_diagnostics",
+            namespace_raw = namespace.inner(),
+            phase = "dispatch",
+            tier = "disk",
+            "partition poll dispatch"
+        );
+        self.bus.spawn(read_poll(namespace, plan, completion, cold));
+    }
+
+    /// The reply to a [`PartitionRead::ExternalGroupOffsetOnPrimary`].
+    fn external_group_offset_reply(
+        &self,
+        namespace: IggyNamespace,
+        group: ExternalGroupRead,
+    ) -> PartitionReadReply {
+        let partitions = self.plane.partitions();
+        match group {
+            ExternalGroupRead::Group(group_id) => {
+                partitions.external_group_offset_read(&namespace, group_id)
+            }
+            ExternalGroupRead::Missing(name) => partitions.external_position_read(&namespace, name),
+        }
+        .map_or(PartitionReadReply::NotFound, |(stored, current_offset)| {
+            PartitionReadReply::ConsumerOffset {
+                stored,
+                current_offset,
+            }
+        })
+    }
+
+    /// The reply to a [`PartitionRead::ResolveSegmentDeleteOffset`].
+    fn segment_delete_offset_reply(
+        &self,
+        namespace: IggyNamespace,
+        count: u32,
+    ) -> PartitionReadReply {
+        self.plane
+            .partitions()
+            .segment_delete_resolution(&namespace, count)
+            .map_or(
+                PartitionReadReply::NotFound,
+                |(up_to_offset, lagging, created_revision)| {
+                    PartitionReadReply::SegmentDeleteOffset {
+                        up_to_offset,
+                        lagging,
+                        created_revision,
+                    }
+                },
+            )
     }
 
     /// Ends the holds of `namespace` when its partition can serve: after the
@@ -617,16 +687,18 @@ where
     /// for a run to reach it, and a poll that runs then can commit an offset
     /// whose messages nobody receives.
     fn release_held_reads(&self, namespace: IggyNamespace) {
-        let held = self.held_reads.borrow_mut().take(namespace);
+        let released = self.held_reads.borrow_mut().take(namespace);
         let built = self
             .plane
             .partitions()
             .with_partition(&namespace, IggyPartition::created_revision);
         let now = self.bus.monotonic_micros();
-        for held in held {
+        for held in released {
             if matches!(held.read, PartitionRead::Primary) {
                 let answer = self.lookup_answer(namespace, held.created_revision);
-                let _ = held.reply.try_send(answer);
+                // The only reply on this channel of one slot: an error means that the
+                // requester stopped waiting.
+                let _: Option<()> = held.reply.try_send(answer).ok();
             } else if held.deadline <= now {
                 self.metrics.record_partition_held_read_expired();
                 self.answer_unheld(namespace, held);
@@ -674,9 +746,14 @@ where
                 .get(self.id as usize)
                 .is_some_and(|sender| sender.try_send(frame).is_ok());
         if !sent {
-            let _ = refused.try_send(PartitionReadReply::Rejected(
-                IggyError::TransientNotAccepted,
-            ));
+            // The only reply on this channel of one slot, since the frame that
+            // carried the other sender was not sent: an error means that the
+            // requester stopped waiting.
+            let _: Option<()> = refused
+                .try_send(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ))
+                .ok();
         }
     }
 
@@ -725,9 +802,14 @@ where
     pub(crate) fn reject_held_reads(&self) {
         let held = self.held_reads.borrow_mut().take_all();
         for read in held.into_values().flatten() {
-            let _ = read.reply.try_send(PartitionReadReply::Rejected(
-                IggyError::TransientNotAccepted,
-            ));
+            // The only reply on this channel of one slot: an error means that the
+            // requester stopped waiting.
+            let _: Option<()> = read
+                .reply
+                .try_send(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                ))
+                .ok();
         }
     }
 
@@ -748,6 +830,7 @@ where
                         && consensus.primary_index(view) == consensus.replica())
                 {
                     PartitionReadReply::Primary {
+                        configuration_epoch: consensus.configuration_epoch(),
                         view,
                         primary: consensus.primary_node(view),
                     }
@@ -757,8 +840,8 @@ where
             })
     }
 
-    /// The namespace and `created_revision` to hold `read` under, when its
-    /// partition cannot serve it yet and will without a new request.
+    /// The namespace and `created_revision` to hold `partition_read` under,
+    /// when its partition cannot serve it yet and will without a new request.
     ///
     /// A client reaches this node through the lookup that another member
     /// answered after its own start, so a read can arrive before the build
@@ -768,13 +851,13 @@ where
     /// [`Self::superseding_revision`].
     fn read_hold(
         &self,
-        namespace: IggyNamespace,
-        read: &PartitionRead,
+        read_namespace: IggyNamespace,
+        partition_read: &PartitionRead,
     ) -> Option<(IggyNamespace, u64)> {
         if self.shutting_down.get() {
             return None;
         }
-        let lookup = matches!(read, PartitionRead::Primary);
+        let lookup = matches!(partition_read, PartitionRead::Primary);
         let hold = |namespace: IggyNamespace, needs_primary: bool| {
             // One lookup for a partition that is here, which every read
             // finds but the first ones after a create. A lookup of the
@@ -797,8 +880,8 @@ where
                 .unwrap_or_else(|| self.awaited_build(namespace))
                 .map(|created_revision| (namespace, created_revision))
         };
-        match read {
-            PartitionRead::Primary => hold(namespace, true),
+        match partition_read {
+            PartitionRead::Primary => hold(read_namespace, true),
             PartitionRead::ConsumerOffsetsOnPrimary { reads, hold_until } => {
                 // A batch past its hold end is answered at once, so its
                 // entries need no lookup.
@@ -809,10 +892,22 @@ where
             }
             PartitionRead::DeferredPoll(request) => request
                 .holdable
-                .then(|| hold(namespace, request.context.primary))
+                .then(|| hold(read_namespace, request.context.primary))
                 .flatten(),
-            read if read.reads_messages_or_offset() => hold(namespace, read.requires_primary()),
-            _ => None,
+            read @ (PartitionRead::PrimaryNow
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::UnboundPollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }) => read
+                .reads_messages_or_offset()
+                .then(|| hold(read_namespace, read.requires_primary()))
+                .flatten(),
         }
     }
 
@@ -874,7 +969,7 @@ where
         .then(|| partition.created_revision())
     }
 
-    /// Holds `read` until the partition of `namespace` can serve it, or
+    /// Holds `partition_read` until the partition of `namespace` can serve it, or
     /// answers it at once when a cap is spent or its requester left no time
     /// for a hold. A read with a `hold_deadline` keeps it: the end that its
     /// requester set, or the end of the hold before this one.
@@ -882,7 +977,7 @@ where
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
-        read: PartitionRead,
+        partition_read: PartitionRead,
         reply: Sender<PartitionReadReply>,
         hold_deadline: Option<u64>,
     ) {
@@ -891,7 +986,7 @@ where
         let mut deadline = hold_deadline.unwrap_or_else(|| now.saturating_add(hold));
         // The requester of these reads stops its wait at a moment of its own,
         // and it must get the answer of the owner before that.
-        match &read {
+        match &partition_read {
             PartitionRead::ConsumerOffsetsOnPrimary { hold_until, .. } => {
                 deadline = deadline.min(*hold_until);
             }
@@ -902,19 +997,30 @@ where
                         .saturating_sub(FETCH_REPLY_MARGIN_US),
                 );
             }
-            _ => {}
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::UnboundPollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {}
         }
-        let read = HeldRead {
-            read,
+        let held_read = HeldRead {
+            read: partition_read,
             reply,
             created_revision,
             deadline,
         };
         if deadline <= now {
-            self.answer_unheld(namespace, read);
+            self.answer_unheld(namespace, held_read);
             return;
         }
-        let refused = self.held_reads.borrow_mut().hold(namespace, read);
+        let refused = self.held_reads.borrow_mut().hold(namespace, held_read);
         if let Some(read) = refused {
             self.metrics.record_partition_held_read_refused();
             tracing::debug!(
@@ -940,9 +1046,25 @@ where
             {
                 self.consumer_offsets_reply(reads)
             }
-            _ => PartitionReadReply::Rejected(IggyError::TransientNotAccepted),
+            PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::UnboundPollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
+            }
         };
-        let _ = held.reply.try_send(answer);
+        // The only reply on this channel of one slot: an error means that the
+        // requester stopped waiting.
+        let _: Option<()> = held.reply.try_send(answer).ok();
     }
 
     /// The answer to a held lookup: that of the partition that is here when
@@ -960,7 +1082,6 @@ where
 
     /// The condition of this shard that refuses `read` of `namespace` before
     /// it runs, if any.
-    #[allow(clippy::too_many_lines)]
     fn partition_read_rejection(
         &self,
         namespace: IggyNamespace,
@@ -986,6 +1107,13 @@ where
                     }
                 }
                 if partition.requires_state_transfer() || partition.read_history_is_changing() {
+                    return Some(IggyError::TransientNotAccepted);
+                }
+                // A learner holds history it was only served, and a sealed
+                // source hands the partition to its target at the cut.
+                if read.reads_messages_or_offset()
+                    && (partition.consensus().is_learner() || partition.sealed_source())
+                {
                     return Some(IggyError::TransientNotAccepted);
                 }
                 // The merged log of a new view can hold a message append or an
@@ -1115,7 +1243,6 @@ where
     /// replication, which may suspend. Another shard can disconnect after the
     /// check, so delivery is not guaranteed and admitted progress is not rolled
     /// back if the reply fails.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_poll_completed(&self, completion: PollCompleted) {
         let PollCompleted {
             namespace,
@@ -1189,7 +1316,9 @@ where
                 }
             });
             if let Err(error) = authorization {
-                let _ = reply.try_send(PartitionReadReply::Rejected(error));
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
                 return;
             }
         }
@@ -1197,7 +1326,6 @@ where
             .await;
     }
 
-    #[allow(clippy::future_not_send)]
     async fn accept_poll_result(
         &self,
         namespace: IggyNamespace,
@@ -1218,13 +1346,17 @@ where
                 // The owner has admitted progress, but the offset may still be
                 // queued. Release the reply before waiting for replication.
                 // A poll reply does not acknowledge a durable offset commit.
-                let _ = reply.try_send(PartitionReadReply::Poll {
-                    context,
-                    fragments,
-                    current_offset,
-                    encryptor,
-                    next_offset,
-                });
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply
+                    .try_send(PartitionReadReply::Poll {
+                        context,
+                        fragments,
+                        current_offset,
+                        encryptor,
+                        next_offset,
+                    })
+                    .ok();
                 if let Some(replication) = replication {
                     partitions
                         .replicate_poll_completion(&namespace, replication)
@@ -1235,9 +1367,60 @@ where
                 if matches!(error, IggyError::TooManyConsumerOffsets) {
                     self.metrics.record_consumer_offset_denied(consumer_kind);
                 }
-                let _ = reply.try_send(PartitionReadReply::Rejected(error));
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
             }
         }
+    }
+}
+
+/// `read` as a [`PartitionRead::Poll`] and the attachment of a poll on the
+/// primary. Any other read comes back as it is.
+fn split_poll_attachment(read: PartitionRead) -> (PartitionRead, Option<PollAttachment>) {
+    match read {
+        PartitionRead::PollOnPrimary {
+            consumer,
+            args,
+            attachment,
+        } => (
+            PartitionRead::Poll {
+                consumer,
+                args,
+                metadata: None,
+            },
+            Some(PollAttachment::Bound(attachment)),
+        ),
+        PartitionRead::UnboundPollOnPrimary {
+            consumer,
+            args,
+            user_id,
+            credential,
+            metadata,
+        } => (
+            PartitionRead::Poll {
+                consumer,
+                args,
+                metadata: None,
+            },
+            Some(PollAttachment::Unbound {
+                user_id,
+                credential,
+                metadata,
+            }),
+        ),
+        read @ (PartitionRead::Primary
+        | PartitionRead::PrimaryNow
+        | PartitionRead::DeferredPoll(_)
+        | PartitionRead::SessionsRetired { .. }
+        | PartitionRead::RetirementDebt { .. }
+        | PartitionRead::Poll { .. }
+        | PartitionRead::ConsumerOffset { .. }
+        | PartitionRead::ConsumerOffsetOnPrimary { .. }
+        | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+        | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+        | PartitionRead::GroupOffsetState { .. }
+        | PartitionRead::ResolveSegmentDeleteOffset { .. }) => (read, None),
     }
 }
 
@@ -1270,7 +1453,6 @@ fn group_owner_rejection(
 
 /// Read an owned snapshot without borrowing the partition or changing progress.
 /// The completion sender returns the result to the owner for acceptance.
-#[allow(clippy::future_not_send)]
 async fn read_poll(
     namespace: IggyNamespace,
     plan: PollPlan,

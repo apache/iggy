@@ -20,7 +20,7 @@
 use async_broadcast::{Receiver, Sender, broadcast};
 use iggy_common::DiagnosticEvent;
 
-pub(crate) const DIAGNOSTIC_EVENT_CAPACITY: usize = 1000;
+pub const DIAGNOSTIC_EVENT_CAPACITY: usize = 1000;
 
 /// Creates the channel a client publishes its diagnostic events on.
 ///
@@ -30,7 +30,7 @@ pub(crate) const DIAGNOSTIC_EVENT_CAPACITY: usize = 1000;
 /// and the next publish waits forever, inside the connect or disconnect that
 /// sent it. In overflow mode a full channel drops its oldest event instead: a
 /// subscriber that falls behind loses old events, never the newest ones.
-pub(crate) fn diagnostic_event_channel() -> (Sender<DiagnosticEvent>, Receiver<DiagnosticEvent>) {
+pub fn diagnostic_event_channel() -> (Sender<DiagnosticEvent>, Receiver<DiagnosticEvent>) {
     let (mut sender, receiver) = broadcast(DIAGNOSTIC_EVENT_CAPACITY);
     sender.set_overflow(true);
 
@@ -38,6 +38,10 @@ pub(crate) fn diagnostic_event_channel() -> (Sender<DiagnosticEvent>, Receiver<D
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

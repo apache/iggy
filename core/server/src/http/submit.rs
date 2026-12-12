@@ -38,7 +38,8 @@ use tracing::warn;
 
 use crate::dispatch::ClientOrigin;
 use crate::dispatch::partition::{
-    PartitionAdmission, dispatch_partition_request, resolve_delete_segments_truncate,
+    PartitionAdmission, PartitionRequester, dispatch_partition_request,
+    resolve_delete_segments_truncate,
 };
 use crate::dispatch::session_ops::submit_logout_on_owner;
 use crate::dispatch::submit::{
@@ -144,7 +145,7 @@ pub(in crate::http) async fn submit_committed(
         }
         // A failed send means the handler died mid-await; the submit itself
         // already completed, which is the invariant that matters.
-        let _ = result_slot.send(result);
+        let _: Option<()> = result_slot.send(result).ok();
     })
     .detach();
     // `Canceled` = the task was dropped before sending (runtime teardown), a
@@ -212,6 +213,10 @@ pub(in crate::http) async fn submit_committed(
 /// after the gate is released, and it ends at `partition_wait_end` at the
 /// latest. The create is committed by then, so the reply leaves unchanged and
 /// a request that follows it can find a partition that is not built yet.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a submit is answered with a `Reply` or an `Eviction`, and every other `Command` is refused as `InvalidCommand`"
+)]
 async fn submit_gated(
     shard: &Rc<ServerShard>,
     cluster: &ClusterConfig,
@@ -221,7 +226,7 @@ async fn submit_gated(
     partition_wait_end: Instant,
 ) -> Result<(RoutedRequestHeader, Message<GenericHeader>, Option<String>), WriteError> {
     let mut next_request_id = session.gate.lock().await;
-    ensure_active_user(shard, session.user_id, &session.credential)
+    let _: u64 = ensure_active_user(shard, session.user_id, &session.credential)
         .map_err(WriteError::Rejected)?;
     // Burn the id at stamp time: every exit below (rewrite rejection,
     // unresolved delete-segments, unanswered submit, exhausted transient
@@ -338,11 +343,12 @@ async fn submit_gated(
             if let Some(create) = &create {
                 // A wait that ends here drops its reply receivers only: the
                 // owners end their holds as they do after a read timeout.
-                let _ = compio::time::timeout(
+                let _: Option<()> = compio::time::timeout(
                     partition_wait_end.saturating_duration_since(Instant::now()),
                     await_created_partitions(shard, create, &reply),
                 )
-                .await;
+                .await
+                .ok();
             }
             Ok((request_header, reply, raw_token))
         }
@@ -392,7 +398,8 @@ pub(in crate::http) async fn logout_session(state: &HttpInner, session: &Rc<Http
     compio::runtime::spawn(async move {
         let result =
             submit_logout_on_owner(&shard, vsr_client_id, vsr_session, LOGOUT_REQUEST_ID).await;
-        let _ = result_slot.send(result);
+        // A failed send means the handler was dropped; the Logout still ran.
+        let _: Option<()> = result_slot.send(result).ok();
     })
     .detach();
     match done.await {
@@ -455,19 +462,38 @@ pub(in crate::http) async fn partition_write_replicated(
     deadline: Instant,
 ) -> Result<(Frozen<MESSAGE_ALIGN>, ReplyHeader), PartitionWriteError> {
     partition_write(
-        state, session, operation, body, namespace, context, deadline, &mut None,
+        state,
+        session,
+        PartitionWrite {
+            operation,
+            body,
+            namespace,
+            context,
+        },
+        deadline,
+        &mut None,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One write to a partition: its operation, its body, and the partition and
+/// metadata it was resolved against.
+struct PartitionWrite<'a> {
+    operation: Operation,
+    body: &'a [u8],
+    namespace: IggyNamespace,
+    context: PartitionContext,
+}
+
 async fn partition_write(
     state: &HttpInner,
     session: &HttpSession,
-    operation: Operation,
-    body: &[u8],
-    namespace: IggyNamespace,
-    context: PartitionContext,
+    PartitionWrite {
+        operation,
+        body,
+        namespace,
+        context,
+    }: PartitionWrite<'_>,
     deadline: Instant,
     dispatched: &mut Option<oneshot::Sender<Result<(), PartitionWriteError>>>,
 ) -> Result<(Frozen<MESSAGE_ALIGN>, ReplyHeader), PartitionWriteError> {
@@ -485,7 +511,7 @@ async fn partition_write(
     ensure_in_process_reply_target(state, session);
     let request_id = {
         let mut next_id = session.data_gate.lock().await;
-        ensure_active_user(&state.shard, session.user_id, &session.credential)
+        let _: u64 = ensure_active_user(&state.shard, session.user_id, &session.credential)
             .map_err(PartitionWriteError::Rejected)?;
         let request_id = *next_id;
         *next_id = next_id
@@ -526,10 +552,12 @@ async fn partition_write(
             let admission = dispatch_partition_request(
                 &state.shard,
                 message,
-                session.client_id,
-                session.session,
-                ClientOrigin::capture(&state.shard.bus, session.client_id),
-                Some(session.user_id),
+                PartitionRequester {
+                    vsr_client_id: session.client_id,
+                    bound_session: session.session,
+                    origin: ClientOrigin::capture(&state.shard.bus, session.client_id),
+                    acting_user_id: Some(session.user_id),
+                },
                 Some((session.client_id, attachment)),
                 Some(namespace),
                 None,
@@ -538,7 +566,9 @@ async fn partition_write(
             admitted = admission == PartitionAdmission::Admitted;
             // A deny is already in the reply slot, so NoAck answers it below.
             if admitted && let Some(dispatched) = dispatched.take() {
-                let _ = dispatched.send(Ok(()));
+                // A failed send means the caller stopped waiting; the write
+                // goes on.
+                let _: Option<()> = dispatched.send(Ok(())).ok();
             }
             receiver.await
         })
@@ -579,16 +609,19 @@ pub(in crate::http) async fn produce_unacked(
         let result = partition_write(
             &state,
             &session,
-            Operation::SendMessages,
-            &body,
-            namespace,
-            context,
+            PartitionWrite {
+                operation: Operation::SendMessages,
+                body: &body,
+                namespace,
+                context,
+            },
             deadline,
             &mut sent,
         )
         .await;
         if let Some(sent) = sent {
-            let _ = sent.send(result.map(|_| ()));
+            // A failed send means the caller stopped waiting.
+            let _: Option<()> = sent.send(result.map(|_| ())).ok();
         } else if let Err(error) = result {
             tracing::debug!(
                 ?error,
@@ -625,6 +658,10 @@ fn ensure_in_process_reply_target(state: &HttpInner, session: &HttpSession) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::consumer_group::lease::SessionActivity;
@@ -933,6 +970,7 @@ mod tests {
 
         built
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })
@@ -1001,6 +1039,7 @@ mod tests {
         };
         owner
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })

@@ -162,6 +162,11 @@ pub fn load_pem(cert_path: &Path, key_path: &Path) -> io::Result<TlsServerCreden
 /// platform-level RNG failure and would not be a recoverable error
 /// in any caller this helper is intended for (tests, dev loops).
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "rcgen fails only when the platform RNG fails; the callers are tests and the boot \
+              of a `self_signed` listener, where the panic stops the node before any traffic"
+)]
 pub fn self_signed_for_loopback() -> TlsServerCredentials {
     let (cert_chain, key_der) = server_common::generate_self_signed_certificate("localhost")
         .expect("rcgen self-signed certificate generation must not fail in test/dev paths");
@@ -271,10 +276,16 @@ pub fn install_default_crypto_provider() {
     // is already installed (either by us on a prior call or by another
     // crate in the workspace). Either outcome is a successful no-op
     // for the caller.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _: Option<()> = rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use rustls::RootCertStore;
@@ -378,5 +389,30 @@ mod tests {
         // Key file is empty.
         let err = load_pem(cert_file.path(), key_file.path()).expect_err("must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn given_ca_file_when_loading_should_accept_only_a_file_with_a_certificate() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
+        let ca_file = tempfile::NamedTempFile::new().expect("tempfile ca");
+        std::fs::write(ca_file.path(), cert.cert.pem()).expect("write ca");
+        let roots = load_ca_pem(ca_file.path()).expect("one trust anchor");
+        assert_eq!(roots.len(), 1);
+
+        let empty = tempfile::NamedTempFile::new().expect("tempfile empty");
+        let err = load_ca_pem(empty.path()).expect_err("a file without a certificate");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn given_server_credentials_when_debug_formatted_should_redact_the_key() {
+        let credentials = self_signed_for_loopback();
+        assert_eq!(
+            format!("{credentials:?}"),
+            format!(
+                "TlsServerCredentials {{ cert_chain_len: {}, key_der: \"<redacted>\" }}",
+                credentials.cert_chain.len()
+            )
+        );
     }
 }

@@ -49,6 +49,8 @@ std::optional<GeoMode> GeoModeFromFfi(bool has_geo_mode, ffi::GeoMode geo_mode) 
             return GeoMode::Geo;
         case ffi::GeoMode::GeoTiered:
             return GeoMode::GeoTiered;
+        case ffi::GeoMode::GeoLink:
+            return GeoMode::GeoLink;
     }
     throw IggyException("Unknown geo mode");
 }
@@ -118,6 +120,10 @@ rust::Vec<std::uint8_t> TextToFfiBytes(const std::string &text) {
 }
 
 }  // namespace
+
+ConnectionInfo ConnectionInfo::FromFfi(ffi::ConnectionInfo info) {
+    return ConnectionInfo(std::string(info.protocol), std::string(info.server_address));
+}
 
 LoginInfo LoginInfo::FromFfi(ffi::LoginInfo login_info) {
     std::optional<std::string> access_token;

@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use iggy_object_store::{ManifestSegment, SEGMENT_HASH_LEN};
 
 use super::{

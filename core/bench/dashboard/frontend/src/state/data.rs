@@ -44,6 +44,10 @@ pub struct DashboardData {
     pub summaries: Loadable<Vec<BenchmarkSummary>>,
     pub config: Loadable<DashboardConfig>,
     /// The runs that came with the page of one run. Only that page reads them.
+    #[expect(
+        clippy::rc_buffer,
+        reason = "`runs_of` hands this `Rc` out as the `Rc<Vec<_>>` of a `Loadable<Vec<_>>`"
+    )]
     pub page_runs: Option<PageRuns<Uuid, Rc<Vec<BenchmarkSummary>>>>,
     /// Fetches each part that is not loaded or on its way.
     pub reload: Callback<()>,
@@ -79,7 +83,7 @@ pub fn data_provider(props: &DataProviderProps) -> Html {
     let reload = {
         let summaries = summaries.clone();
         let config = config.clone();
-        use_callback((), move |(), _| {
+        use_callback((), move |(), ()| {
             fetch_once(
                 summaries.clone(),
                 Rc::clone(&summaries_asked),
@@ -130,6 +134,10 @@ impl DashboardData {
 /// The data of a page that reads every run. The first call fetches what is not loaded yet.
 #[hook]
 pub fn use_dashboard_data() -> DashboardData {
+    #[expect(
+        clippy::expect_used,
+        reason = "`shell` puts every page below DataProvider, so the context is there"
+    )]
     let data = use_context::<DashboardData>().expect("DataProvider wraps the router");
     {
         let reload = data.reload.clone();
@@ -142,6 +150,10 @@ pub fn use_dashboard_data() -> DashboardData {
 /// every run only when the runs of this page did not come with it.
 #[hook]
 pub fn use_run_data(id: Option<Uuid>) -> DashboardData {
+    #[expect(
+        clippy::expect_used,
+        reason = "`shell` puts every page below DataProvider, so the context is there"
+    )]
     let data = use_context::<DashboardData>().expect("DataProvider wraps the router");
     {
         let reload = data.reload.clone();
@@ -172,7 +184,7 @@ pub fn fetch_once<T: 'static, F: Future<Output = Result<T>> + 'static>(
     fetch_into(state, async move {
         let value = request.await;
         if value.is_err() {
-            asked.replace(false);
+            *asked.borrow_mut() = false;
         }
         value
     });

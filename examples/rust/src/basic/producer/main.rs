@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Sends batches of text messages with the low-level client API. Run
+//! `basic-consumer` to read them. `--help` lists the flags.
+
 use iggy::prelude::*;
 use iggy_examples::shared::args::Args;
 use iggy_examples::shared::system;
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
+use tokio::time::Instant;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -31,7 +35,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("basic-producer");
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
     info!(
         "Basic producer has started, selected transport: {}",
@@ -42,21 +46,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = IggyClient::new(client);
     client.connect().await?;
     if args.transport == TransportProtocol::Http.as_str() {
-        client.login_user(&args.username, &args.password).await?;
+        let _: IdentityInfo = client.login_user(&args.username, &args.password).await?;
     }
     system::init_by_producer(&args, &client).await?;
     produce_messages(&args, &client).await
 }
 
 async fn produce_messages(args: &Args, client: &dyn Client) -> Result<(), Box<dyn Error>> {
-    let interval = args.get_interval();
+    let interval = args.get_interval()?;
 
     info!(
         "Messages will be sent to stream: {}, topic: {}, partition: {} with interval {}.",
         args.stream_id,
         args.topic_id,
         args.partition_id,
-        interval.map_or("none".to_string(), |i| i.as_human_time_string())
+        interval.map_or_else(|| "none".to_string(), |i| i.as_human_time_string())
     );
     let stream_id = args.stream_id.clone().try_into()?;
     let topic_id = args.topic_id.clone().try_into()?;
@@ -71,7 +75,7 @@ async fn produce_messages(args: &Args, client: &dyn Client) -> Result<(), Box<dy
         }
 
         if let Some(interval) = &mut interval {
-            interval.tick().await;
+            let _: Instant = interval.tick().await;
         }
 
         let mut messages = Vec::new();
@@ -83,7 +87,7 @@ async fn produce_messages(args: &Args, client: &dyn Client) -> Result<(), Box<dy
             messages.push(message);
             sent_messages.push(payload);
         }
-        client
+        let _: SendMessagesResponse = client
             .send_messages(&stream_id, &topic_id, &partitioning, &mut messages)
             .await?;
         sent_batches += 1;

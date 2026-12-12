@@ -40,8 +40,8 @@ pub enum UserStatus {
 impl From<UserStatus> for RustUserStatus {
     fn from(status: UserStatus) -> Self {
         match status {
-            UserStatus::Active => RustUserStatus::Active,
-            UserStatus::Inactive => RustUserStatus::Inactive,
+            UserStatus::Active => Self::Active,
+            UserStatus::Inactive => Self::Inactive,
         }
     }
 }
@@ -49,8 +49,8 @@ impl From<UserStatus> for RustUserStatus {
 impl From<RustUserStatus> for UserStatus {
     fn from(status: RustUserStatus) -> Self {
         match status {
-            RustUserStatus::Active => UserStatus::Active,
-            RustUserStatus::Inactive => UserStatus::Inactive,
+            RustUserStatus::Active => Self::Active,
+            RustUserStatus::Inactive => Self::Inactive,
         }
     }
 }
@@ -74,10 +74,14 @@ impl TokenInfo {
 
     /// Unix-seconds expiry of the HTTP access token.
     #[getter]
-    pub fn expiry(&self) -> u64 {
+    pub const fn expiry(&self) -> u64 {
         self.expiry
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "Python calls this redacted representation on a token instance"
+    )]
     fn __repr__(&self) -> String {
         "TokenInfo(token=..., expiry=...)".to_owned()
     }
@@ -101,7 +105,7 @@ impl From<RustIdentityInfo> for IdentityInfo {
 impl IdentityInfo {
     /// The unique identifier (numeric) of the authenticated user.
     #[getter]
-    pub fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> u32 {
         self.inner.user_id
     }
 
@@ -140,7 +144,7 @@ impl From<RustUserInfo> for UserInfo {
 impl UserInfo {
     /// The unique identifier (numeric) of the user.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -159,7 +163,7 @@ impl UserInfo {
     /// The username of the user.
     #[getter]
     pub fn username(&self) -> String {
-        self.inner.username.to_string()
+        self.inner.username.clone()
     }
 
     /// Options the creating client set explicitly. No user key exists yet,
@@ -197,7 +201,7 @@ impl From<RustUserInfoDetails> for UserInfoDetails {
 impl UserInfoDetails {
     /// The unique identifier (numeric) of the user.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -216,7 +220,7 @@ impl UserInfoDetails {
     /// The username of the user.
     #[getter]
     pub fn username(&self) -> String {
-        self.inner.username.to_string()
+        self.inner.username.clone()
     }
 
     /// The permissions of the user, or `None` when the user has none assigned.
@@ -242,4 +246,18 @@ impl UserInfoDetails {
     pub fn derived_options<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, UserHeaders>> {
         options_by_provenance(py, &self.inner.options, false)
     }
+}
+
+/// A personal access token. The token value itself is returned only once,
+/// when the token is created, so it is not part of this info.
+#[derive(PartialEq, Eq)]
+#[gen_stub_pyclass]
+#[pyclass(eq, frozen)]
+pub struct PersonalAccessTokenInfo {
+    /// The unique name of the token.
+    #[pyo3(get)]
+    pub(crate) name: String,
+    /// Expiry in microseconds since the Unix epoch, `None` for a token that never expires.
+    #[pyo3(get)]
+    pub(crate) expiry: Option<u64>,
 }

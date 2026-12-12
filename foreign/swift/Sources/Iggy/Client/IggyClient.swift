@@ -21,10 +21,11 @@ import Logging
 ///
 /// The client speaks the consensus wire protocol, the only protocol the
 /// server accepts. One client owns one connection and is safe to share
-/// between tasks: requests are serialized on the connection, so a single
-/// client feeds many producers and consumers. In a cluster, polls and
-/// offset writes go to each partition's primary over a second connection
-/// bound to the same session.
+/// between tasks. The connection carries the polls that the server holds
+/// until a message arrives, and next to them the other requests of the
+/// client, one after another, so a single client feeds many producers and
+/// consumers. In a cluster, polls and offset writes go to each partition's
+/// primary, over one more connection to it bound to the same session.
 ///
 /// ```swift
 /// let client = IggyClient(address: "localhost:8090", autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
@@ -45,10 +46,18 @@ import Logging
 /// over a fresh one when it provably never reached the log, or under its own
 /// request id when the reconnect binds the same session. Otherwise a
 /// replicated write whose outcome is unknown fails with
-/// ``IggyErrorCode/transientNotCommitted``. The other SDKs keep such
-/// a write in a retained-operation registry and fail it with
-/// ``IggyErrorCode/operationUncertain``. This SDK does not retain replicated
-/// writes, so it keeps `transientNotCommitted` for them. A read with
+/// ``IggyErrorCode/operationUncertain``, as in the other SDKs. The client keeps
+/// the write with its frame under the request number of the frame, and every
+/// later write of its lane fails with ``IggyErrorCode/laneBlocked`` until
+/// ``resolveOperation(_:timeout:)`` or ``abandonOperation(_:)``. The metadata
+/// writes share one lane, and the sends and offset writes of one partition
+/// share another. A caller cancelled after its write went out gets
+/// `CancellationError`, and the client keeps the write in the same way. A
+/// write of a session that ended fails with
+/// ``IggyErrorCode/transientNotCommitted``, as no replay can prove its
+/// outcome, and so does an offset store or delete, which the client does not
+/// keep. The writes in flight and the kept writes share the limits of
+/// ``ClientConfiguration/pendingOperations``. A read with
 /// ``CommitPolicy/onRead`` that lost its reply fails with
 /// ``IggyErrorCode/fetchProgressUncertain`` and blocks the progress of its
 /// partitions until ``abandonOperation(_:)``. A ``PartitionReader`` repairs
@@ -96,9 +105,12 @@ public final class IggyClient: Sendable {
     // MARK: Lifecycle
 
     /// Connects to the server, signing in when auto-login is configured and
-    /// settling on the cluster leader. Does nothing when already connected.
+    /// settling on the cluster leader. Does nothing when already connected,
+    /// but lets the client dial again the connections to the primaries of a
+    /// cluster that closed while automatic reconnection was disabled.
     public func connect() async throws {
         try await core.connectByCaller()
+        core.pollRouter.forgetLostConnections()
         await core.startHeartbeat { [weak self] in
             guard let self else {
                 return false
@@ -190,15 +202,47 @@ public final class IggyClient: Sendable {
         try await core.logout()
     }
 
-    /// Lifts the block that a committing poll or fetch with an unknown
-    /// outcome left on its partitions, and accepts that outcome as unknown.
-    /// It sends nothing and does not read the poll again. Pass the
-    /// `operationID` of ``IggyErrorCode/fetchProgressUncertain`` or
-    /// ``IggyErrorCode/partitionLaneBlocked``. A poll with `next` then reads
-    /// on from whatever the server stored. An operation the client does not
-    /// block under fails with ``IggyErrorCode/operationNotRetained``.
+    /// Lifts the block that an operation with an unknown outcome left, and
+    /// accepts that outcome as unknown. It sends nothing. Pass the
+    /// `operationID` of ``IggyErrorCode/operationUncertain`` or
+    /// ``IggyErrorCode/laneBlocked`` for a write, whose lane then takes writes
+    /// again. Pass the `operationID` of
+    /// ``IggyErrorCode/fetchProgressUncertain`` or
+    /// ``IggyErrorCode/partitionLaneBlocked`` for a committing poll or fetch,
+    /// which is not read again: a poll with `next` then reads on from whatever
+    /// the server stored. An operation the client does not block under fails
+    /// with ``IggyErrorCode/operationNotRetained``.
     public func abandonOperation(_ operationID: UInt128Value) throws {
+        if core.retainedWrites.release(operationID) {
+            return
+        }
         try core.pollRouter.abandonFetch(operationID)
+    }
+
+    /// Replays a write whose outcome is unknown under its own request id until
+    /// its final answer, as `resolve_operation` in the Rust SDK. Pass the
+    /// `operationID` of ``IggyErrorCode/operationUncertain`` or
+    /// ``IggyErrorCode/laneBlocked``. The server answers the replay from its
+    /// reply cache if the write committed, so the write takes effect once. The
+    /// call returns once the write committed, and throws the answer of the
+    /// server when it refused the write for good. Either way the lane of the
+    /// write takes writes again, and a later call for the same write gives the
+    /// same result without a replay.
+    ///
+    /// The resolution runs until `timeout` as the Rust SDK does, also past the
+    /// request timeout of the client: every replay, reconnect and wait for the
+    /// connection ends by then. A write whose outcome is still unknown after
+    /// `timeout` stays, and the call fails with
+    /// ``IggyErrorCode/operationUncertain`` again. An operation
+    /// that the client does not keep, such as a write of a session that ended
+    /// or a committing read, fails with ``IggyErrorCode/operationNotRetained``.
+    /// A `timeout` that is not positive fails with
+    /// ``IggyErrorCode/invalidConfiguration``.
+    public func resolveOperation(_ operationID: UInt128Value, timeout: Duration = .seconds(30)) async throws {
+        guard timeout > .zero else {
+            throw IggyError(.invalidConfiguration, context: "the timeout of a resolution must be positive")
+        }
+        try await core.resolveOperation(operationID, deadline: .now + timeout)
     }
 
     // MARK: Raw requests
@@ -386,6 +430,16 @@ extension IggyClient {
     /// a signed-in session.
     public func getClusterMetadata() async throws -> ClusterMetadata {
         try Responses.clusterMetadata(try await send(.getClusterMetadata)[...])
+    }
+
+    /// What tells this cluster apart from every other one: its name, its geo
+    /// origin and its ``ClusterIdentity/clusterUID``. Any node answers, from
+    /// its configuration and the id of the metadata change log, so the answer
+    /// of one cluster never differs between its nodes. Requires a signed-in
+    /// session, and no permission.
+    public func getClusterIdentity() async throws -> ClusterIdentity {
+        let lineage = try await requireAuthenticated()
+        return try Responses.clusterIdentity(try await send(.getClusterIdentity, lineage: lineage)[...])
     }
 
     /// Retires the geo peer `origin`, a datacenter that never returns. The

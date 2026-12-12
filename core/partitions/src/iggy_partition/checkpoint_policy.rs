@@ -271,7 +271,7 @@ where
             && !self.checkpoint_in_progress()
             && self.has_uncheckpointed_commits();
         let Some(persistence) = self.persistence.as_ref().filter(|_| requested) else {
-            self.release_checkpoint_hold();
+            let _: bool = self.release_checkpoint_hold();
             return false;
         };
         self.checkpoint_policy.requested.set(Some(trigger));

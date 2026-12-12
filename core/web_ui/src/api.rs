@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,9 +25,9 @@ use web_sys::RequestRedirect;
 
 use crate::auth::Session;
 use crate::models::{
-    CreatePartitions, CreateStream, CreateTopic, DeletePartitions, IdentityInfo, LoginUser,
-    PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, TopicDetails, TopicUpdate,
-    UserInfoDetails,
+    CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions, IdentityInfo,
+    LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, Topic,
+    TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
 };
 
 /// Empty by default so requests go to the server that served the UI. Set at
@@ -35,7 +38,7 @@ const API_BASE_URL: &str = match option_env!("IGGY_WEB_UI_API_URL") {
     None => "",
 };
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
     /// The session is not valid any more.
     #[error("session expired or not authorized")]
@@ -70,16 +73,37 @@ impl ApiError {
     }
 }
 
+thread_local! {
+    static REQUESTS_IN_FLIGHT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Counts the clients from `ApiClient::tracked` that are still alive. The
+/// refresh timer waits for zero, so a tick never cancels a slow reload.
+pub fn requests_in_flight() -> u32 {
+    REQUESTS_IN_FLIGHT.get()
+}
+
 /// Thin client for the server's HTTP API, scoped to one session.
 #[derive(Debug, Clone, Default)]
 pub struct ApiClient {
     access_token: Option<String>,
+    _in_flight: Option<Rc<InFlight>>,
 }
 
 impl ApiClient {
     pub fn new(session: Option<&Session>) -> Self {
         Self {
             access_token: session.map(|session| session.access_token.clone()),
+            _in_flight: None,
+        }
+    }
+
+    /// A client that counts as in flight until it is dropped, which also
+    /// covers a request whose resource was cancelled.
+    pub fn tracked(session: Option<&Session>) -> Self {
+        Self {
+            _in_flight: Some(Rc::new(InFlight::start())),
+            ..Self::new(session)
         }
     }
 
@@ -92,6 +116,31 @@ impl ApiClient {
 
     pub async fn logout(&self) -> Result<(), ApiError> {
         let response = self.send(Request::delete(&url("/users/logout"))).await?;
+        check_status(response).await.map(drop)
+    }
+
+    /// One page of users in ID order. `cursor` is the `next` of the page
+    /// before, `None` for the first page.
+    pub async fn users_page(
+        &self,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<UserInfo>, ApiError> {
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_owned()));
+        }
+        self.get("/users", &query).await
+    }
+
+    pub async fn create_user(&self, user: &CreateUser) -> Result<(), ApiError> {
+        let response = self.send_json(Request::post(&url("/users")), user).await?;
+        check_status(response).await.map(drop)
+    }
+
+    pub async fn update_user(&self, user_id: u32, update: &UserUpdate) -> Result<(), ApiError> {
+        let path = format!("/users/{user_id}");
+        let response = self.send_json(Request::put(&url(&path)), update).await?;
         check_status(response).await.map(drop)
     }
 
@@ -109,6 +158,10 @@ impl ApiClient {
 
     pub async fn stream(&self, stream_id: u32) -> Result<StreamDetails, ApiError> {
         self.get(&format!("/streams/{stream_id}"), &[]).await
+    }
+
+    pub async fn topics(&self, stream_id: u32) -> Result<Vec<Topic>, ApiError> {
+        self.get(&format!("/streams/{stream_id}/topics"), &[]).await
     }
 
     pub async fn topic(&self, stream_id: u32, topic_id: u32) -> Result<TopicDetails, ApiError> {
@@ -278,6 +331,22 @@ impl ApiClient {
             Some(token) => builder.header("Authorization", &format!("Bearer {token}")),
             None => builder,
         }
+    }
+}
+
+#[derive(Debug)]
+struct InFlight;
+
+impl InFlight {
+    fn start() -> Self {
+        REQUESTS_IN_FLIGHT.set(REQUESTS_IN_FLIGHT.get() + 1);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        REQUESTS_IN_FLIGHT.set(REQUESTS_IN_FLIGHT.get() - 1);
     }
 }
 

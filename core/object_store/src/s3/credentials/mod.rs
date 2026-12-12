@@ -31,7 +31,9 @@
 //! node reads them before it signs a request, so one refresh reaches every
 //! shard.
 
+mod assume_role;
 mod imds;
+mod sts;
 mod web_identity;
 
 use std::fmt;
@@ -42,11 +44,13 @@ use std::time::SystemTime;
 use arc_swap::ArcSwapOption;
 use chrono::DateTime;
 
+use super::AwsPartition;
 pub use super::sigv4::Credentials;
 pub use crate::credentials::{
     CredentialError, CredentialRequest, CredentialResponse, CredentialTransport, HttpTransport,
     MIN_REFRESH_WAIT, REFRESH_MARGIN, next_refresh,
 };
+pub use assume_role::AssumeRole;
 pub use imds::InstanceMetadata;
 pub use web_identity::WebIdentity;
 
@@ -67,6 +71,7 @@ pub struct SharedCredentials {
 /// Credentials that a source handed out, and when they expire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedCredentials {
+    /// The keys that sign the requests of the store.
     pub credentials: Credentials,
     /// `None` for credentials that never expire.
     pub expires_at: Option<SystemTime>,
@@ -146,7 +151,10 @@ impl CredentialSource {
     ///
     /// Web identity needs `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
     /// It takes `AWS_ROLE_SESSION_NAME` and `AWS_ENDPOINT_URL_STS` when they
-    /// are set, and otherwise uses STS in `region`. The metadata service is
+    /// are set, and otherwise uses STS in `region`, in the domain of its AWS
+    /// partition. A region of no partition that [`AwsPartition`] knows
+    /// leaves the endpoint empty, and each fetch fails and asks for
+    /// `AWS_ENDPOINT_URL_STS`. The metadata service is
     /// at `AWS_EC2_METADATA_SERVICE_ENDPOINT` when that is set.
     ///
     /// Returns `None` when `AWS_EC2_METADATA_DISABLED` is `true` and no other
@@ -169,7 +177,8 @@ impl CredentialSource {
                 session_name: env("AWS_ROLE_SESSION_NAME")
                     .unwrap_or_else(|| DEFAULT_SESSION_NAME.to_owned()),
                 endpoint: env("AWS_ENDPOINT_URL_STS")
-                    .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com")),
+                    .or_else(|| AwsPartition::sts_endpoint(region.trim()))
+                    .unwrap_or_default(),
             }));
         }
         if env("AWS_EC2_METADATA_DISABLED").is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -281,6 +290,30 @@ mod tests {
                 endpoint: DEFAULT_METADATA_ENDPOINT.to_owned(),
             }))
         );
+    }
+
+    #[test]
+    fn given_regions_of_other_partitions_when_selecting_web_identity_should_use_their_sts() {
+        let web_identity = env(&[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/token"),
+            ("AWS_ROLE_ARN", "arn:aws-cn:iam::123456789012:role/iggy"),
+        ]);
+        let sts = |region: &str| {
+            CredentialSource::select(None, region, &web_identity)
+                .as_ref()
+                .and_then(CredentialSource::endpoint)
+                .map(str::to_owned)
+        };
+
+        assert_eq!(
+            sts("cn-north-1").as_deref(),
+            Some("https://sts.cn-north-1.amazonaws.com.cn")
+        );
+        assert_eq!(
+            sts("us-iso-east-1").as_deref(),
+            Some("https://sts.us-iso-east-1.c2s.ic.gov")
+        );
+        assert_eq!(sts("eu-isoe-west-1").as_deref(), Some(""));
     }
 
     #[test]

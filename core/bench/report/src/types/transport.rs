@@ -18,18 +18,23 @@
 use derive_more::derive::Display;
 use serde::{Deserialize, Serialize};
 
+/// The transport that the benchmark clients used to reach the server.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Display, Default, Hash)]
 pub enum BenchmarkTransport {
+    /// The binary protocol over TCP.
     #[default]
     #[display("TCP")]
     #[serde(rename = "tcp")]
     Tcp,
+    /// The REST API over HTTP.
     #[display("HTTP")]
     #[serde(rename = "http")]
     Http,
+    /// The binary protocol over QUIC.
     #[display("QUIC")]
     #[serde(rename = "quic")]
     Quic,
+    /// The binary protocol over WebSocket.
     #[display("WEBSOCKET")]
     #[serde(rename = "websocket")]
     WebSocket,

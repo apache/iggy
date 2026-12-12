@@ -77,16 +77,22 @@ pub const EXPORTER_LABEL: &[u8] = b"iggy replica psk binding";
 /// reject reason, so a zeroed (`Ok`) challenge carries `nonce_a` + `mac_a` while
 /// a reject carries the reason here and leaves the nonce/MAC regions zero.
 pub const STATUS_OFFSET: usize = NONCE_LEN + MAC_LEN;
+/// Offset of the build identity in the `reserved_command` of a handshake
+/// frame, right past the status byte.
 pub const IDENTITY_OFFSET: usize = STATUS_OFFSET + 1;
+/// Length of a build identity: a BLAKE3 hash of the protocol version, the
+/// replica wire revision, the release and the storage format.
 pub const IDENTITY_LEN: usize = 32;
 /// Offset of the [`LinkPlacement`] fields in a `ReplicaHello` frame's
 /// `reserved_command`, right past the build identity.
 pub const PLACEMENT_OFFSET: usize = IDENTITY_OFFSET + IDENTITY_LEN;
-pub const PLACEMENT_LEN: usize = 2 * size_of::<u16>();
+/// Length of the [`LinkPlacement`] fields: two little-endian `u16`.
+pub(crate) const PLACEMENT_LEN: usize = 2 * size_of::<u16>();
 const _: () = assert!(PLACEMENT_OFFSET + PLACEMENT_LEN <= RESERVED_COMMAND_LEN);
 /// Start of the heartbeat timings in the hello and the challenge.
 pub const HEARTBEAT_OFFSET: usize = PLACEMENT_OFFSET + PLACEMENT_LEN;
-pub const HEARTBEAT_LEN: usize = HeartbeatTimings::FIELDS * size_of::<u32>();
+/// Length of the heartbeat timings: five little-endian `u32`.
+pub(crate) const HEARTBEAT_LEN: usize = HeartbeatTimings::FIELDS * size_of::<u32>();
 const _: () = assert!(HEARTBEAT_OFFSET + HEARTBEAT_LEN <= RESERVED_COMMAND_LEN);
 
 /// Domain separation tag mixed into every MAC transcript.
@@ -146,6 +152,8 @@ pub fn read_mac(reserved_command: &[u8; RESERVED_COMMAND_LEN]) -> [u8; MAC_LEN] 
     mac
 }
 
+/// Extract the build identity from
+/// `reserved_command[IDENTITY_OFFSET..IDENTITY_OFFSET + IDENTITY_LEN]`.
 #[must_use]
 pub fn read_identity(reserved_command: &[u8; RESERVED_COMMAND_LEN]) -> [u8; IDENTITY_LEN] {
     let mut identity = [0; IDENTITY_LEN];
@@ -170,7 +178,9 @@ pub fn has_nonce(reserved_command: &[u8; RESERVED_COMMAND_LEN]) -> bool {
 /// fields are part of the MAC transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkPlacement {
+    /// Number of links the node keeps to each peer.
     pub links: u16,
+    /// Index of the link this connection carries, below `links`.
     pub link: u16,
 }
 
@@ -211,10 +221,15 @@ impl LinkPlacement {
 /// Each side refuses the link if a value differs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeartbeatTimings {
+    /// `cluster.commit_heartbeat_grid`.
     pub grid_ms: u32,
+    /// `cluster.commit_busy_heartbeat_interval`.
     pub busy_interval_ms: u32,
+    /// `cluster.commit_busy_heartbeat_timeout`.
     pub busy_timeout_ms: u32,
+    /// `cluster.commit_idle_heartbeat_interval`.
     pub idle_interval_ms: u32,
+    /// `cluster.commit_idle_heartbeat_timeout`.
     pub idle_timeout_ms: u32,
 }
 
@@ -284,8 +299,11 @@ impl HeartbeatTimings {
 /// A heartbeat option that differs between this node and a peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeartbeatMismatch {
+    /// Config key of the option, for example `cluster.commit_heartbeat_grid`.
     pub option: &'static str,
+    /// Value on this node, in milliseconds.
     pub ours_ms: u32,
+    /// Value on the peer, in milliseconds.
     pub peer_ms: u32,
 }
 
@@ -415,35 +433,53 @@ impl ChannelBinding {
 
 /// The fields bound into a handshake MAC. Identical on both peers.
 pub struct Transcript {
+    /// BLAKE3 hash of the complete hello frame the dialer sent.
     pub hello_hash: Hash,
+    /// The build identity the link runs under.
     pub binary_identity: [u8; IDENTITY_LEN],
+    /// Link count and link index the hello announced.
     pub placement: LinkPlacement,
+    /// Cluster id both ends share.
     pub cluster_id: u128,
+    /// Replica id of the dialer, the lower id of a replica link;
+    /// `JOIN_DIALER_ID` on a join link.
     pub dialer_id: u8,
+    /// Replica id of the acceptor.
     pub acceptor_id: u8,
+    /// Random nonce of the dialer, from the hello.
     pub nonce_d: [u8; NONCE_LEN],
+    /// Random nonce of the acceptor, from the challenge.
     pub nonce_a: [u8; NONCE_LEN],
+    /// What ties the MACs to the channel, see [`ChannelBinding`].
     pub binding: ChannelBinding,
+    /// Fields that only a join link or a directory link binds.
     pub extension: Option<LinkExtension>,
 }
 
+/// Extra transcript fields of a link that is not between two roster nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkExtension {
+    /// A join link: the operation and storage incarnation of the joiner.
     Join(JoinHello),
+    /// A link with a directory peer: the storage incarnations of both ends.
     Directory(DirectoryBinding),
 }
 
 /// Storage incarnations authenticated by a directory link, zero for a static voter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectoryBinding {
+    /// Storage incarnation of the dialer.
     pub dialer_incarnation: u128,
+    /// Storage incarnation of the acceptor.
     pub acceptor_incarnation: u128,
 }
 
 /// Which end of a join link sent a frame that follows the finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinFrameSender {
+    /// The node that asks to join; it dials the link.
     Joiner,
+    /// The cluster member that answers; it accepts the link.
     Seed,
 }
 
@@ -570,42 +606,43 @@ impl ReplicaAuth {
 
     fn mac(key: &[u8; 32], dir: u8, transcript: &Transcript) -> Hash {
         let mut hasher = blake3::Hasher::new_keyed(key);
-        hasher.update(DOMAIN_TAG);
-        absorb_transcript(&mut hasher, transcript);
-        hasher.update(&[dir]);
-        hasher.finalize()
+        absorb_transcript(hasher.update(DOMAIN_TAG), transcript);
+        hasher.update(&[dir]).finalize()
     }
 
     fn frame_mac(key: &[u8; 32], dir: u8, transcript: &Transcript, body: &[u8]) -> Hash {
         let mut hasher = blake3::Hasher::new_keyed(key);
-        hasher.update(JOIN_FRAME_TAG);
-        absorb_transcript(&mut hasher, transcript);
-        hasher.update(&[dir]);
-        hasher.update(&(body.len() as u64).to_le_bytes());
-        hasher.update(body);
-        hasher.finalize()
+        absorb_transcript(hasher.update(JOIN_FRAME_TAG), transcript);
+        hasher
+            .update(&[dir])
+            .update(&(body.len() as u64).to_le_bytes())
+            .update(body)
+            .finalize()
     }
 }
 
 fn absorb_transcript(hasher: &mut blake3::Hasher, transcript: &Transcript) {
-    hasher.update(transcript.hello_hash.as_bytes());
-    hasher.update(&transcript.binary_identity);
-    hasher.update(&transcript.placement.to_le_bytes());
-    hasher.update(&transcript.cluster_id.to_le_bytes());
-    hasher.update(&[transcript.dialer_id, transcript.acceptor_id]);
-    hasher.update(&transcript.nonce_d);
-    hasher.update(&transcript.nonce_a);
-    hasher.update(&[transcript.binding.mode()]);
-    hasher.update(transcript.binding.exporter());
+    let _: &mut blake3::Hasher = hasher
+        .update(transcript.hello_hash.as_bytes())
+        .update(&transcript.binary_identity)
+        .update(&transcript.placement.to_le_bytes())
+        .update(&transcript.cluster_id.to_le_bytes())
+        .update(&[transcript.dialer_id, transcript.acceptor_id])
+        .update(&transcript.nonce_d)
+        .update(&transcript.nonce_a)
+        .update(&[transcript.binding.mode()])
+        .update(transcript.binding.exporter());
     if let Some(LinkExtension::Join(join)) = transcript.extension {
-        hasher.update(&[JOIN_MODE]);
-        hasher.update(&join.operation_id.to_le_bytes());
-        hasher.update(&join.storage_incarnation.to_le_bytes());
+        let _: &mut blake3::Hasher = hasher
+            .update(&[JOIN_MODE])
+            .update(&join.operation_id.to_le_bytes())
+            .update(&join.storage_incarnation.to_le_bytes());
     }
     if let Some(LinkExtension::Directory(directory)) = transcript.extension {
-        hasher.update(&[DIRECTORY_MODE]);
-        hasher.update(&directory.dialer_incarnation.to_le_bytes());
-        hasher.update(&directory.acceptor_incarnation.to_le_bytes());
+        let _: &mut blake3::Hasher = hasher
+            .update(&[DIRECTORY_MODE])
+            .update(&directory.dialer_incarnation.to_le_bytes())
+            .update(&directory.acceptor_incarnation.to_le_bytes());
     }
 }
 
@@ -932,6 +969,53 @@ mod tests {
     #[test]
     fn random_nonces_differ() {
         assert_ne!(random_nonce().unwrap(), random_nonce().unwrap());
+    }
+
+    #[test]
+    fn given_heartbeat_timings_when_written_should_lay_out_five_little_endian_words() {
+        let timings = HeartbeatTimings {
+            grid_ms: 0x0102_0304,
+            busy_interval_ms: 0x1112_1314,
+            busy_timeout_ms: 0x2122_2324,
+            idle_interval_ms: 0x3132_3334,
+            idle_timeout_ms: 0x4142_4344,
+        };
+        let mut reserved = [0u8; RESERVED_COMMAND_LEN];
+        timings.write(&mut reserved);
+        assert_eq!(
+            reserved[HEARTBEAT_OFFSET..HEARTBEAT_OFFSET + HEARTBEAT_LEN],
+            [
+                0x04, 0x03, 0x02, 0x01, 0x14, 0x13, 0x12, 0x11, 0x24, 0x23, 0x22, 0x21, 0x34, 0x33,
+                0x32, 0x31, 0x44, 0x43, 0x42, 0x41,
+            ]
+        );
+        assert!(
+            reserved[..HEARTBEAT_OFFSET]
+                .iter()
+                .chain(&reserved[HEARTBEAT_OFFSET + HEARTBEAT_LEN..])
+                .all(|&byte| byte == 0),
+            "the timings must not overlap any other field"
+        );
+        assert_eq!(HeartbeatTimings::read(&reserved), timings);
+    }
+
+    #[test]
+    fn given_each_status_when_labeled_should_use_its_stable_name() {
+        for (status, label) in [
+            (HandshakeStatus::Ok, "ok"),
+            (HandshakeStatus::UnknownCommand, "unknown_command"),
+            (HandshakeStatus::ClusterMismatch, "cluster_mismatch"),
+            (HandshakeStatus::DirectionalRule, "directional_rule"),
+            (HandshakeStatus::AuthRequired, "auth_required"),
+            (HandshakeStatus::MacMismatch, "mac_mismatch"),
+            (HandshakeStatus::IncompatibleBuild, "incompatible_build"),
+            (HandshakeStatus::LinkCountMismatch, "link_count_mismatch"),
+            (HandshakeStatus::PlacementMismatch, "placement_mismatch"),
+            (HandshakeStatus::HeartbeatMismatch, "heartbeat_mismatch"),
+            (HandshakeStatus::JoinRequiresAuth, "join_requires_auth"),
+        ] {
+            assert_eq!(status.as_str(), label);
+        }
     }
 
     #[test]

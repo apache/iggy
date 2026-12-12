@@ -244,7 +244,7 @@ impl IggyConsumer {
     }
 
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[IggyConsumer]", imports=("collections.abc")))]
-    fn __aenter__<'py>(this: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn __aenter__(this: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         future_into_py(py, async move { Ok(this) })
     }
 
@@ -304,6 +304,10 @@ impl IggyConsumer {
     /// Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
     /// the callback.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "keep the guard through the operation it serializes"
+    )]
     fn consume_messages<'a>(
         &self,
         py: Python<'a>,
@@ -317,7 +321,7 @@ impl IggyConsumer {
         let consuming = self.consuming.clone();
         let locals = get_current_locals(py)?;
         let callback_context = locals.context(py).call_method0("copy")?;
-        callback_context.call_method1(
+        let _: Bound<'_, PyAny> = callback_context.call_method1(
             "run",
             (consuming_callback(py)?.getattr("set")?, self.owner()),
         )?;
@@ -368,9 +372,9 @@ impl IggyConsumer {
                     Either::Right((requested, run)) => {
                         // A closed receiver only means consuming has already stopped, so the
                         // result of the run is the one worth reporting.
-                        let _ = stop.send(());
+                        let _: Option<()> = stop.send(()).ok();
                         let outcome = run.await;
-                        requested?;
+                        let _: Py<PyAny> = requested?;
                         outcome
                     }
                 },
@@ -379,14 +383,11 @@ impl IggyConsumer {
                 Ok(()) => Ok(()),
                 // A run that a callback ended raises the exception of that callback.
                 Err(error) if error.error == IggyError::CannotReadMessage => {
-                    match failure
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    let mut callback_failure =
+                        failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    Err(callback_failure
                         .take()
-                    {
-                        Some(callback_error) => Err(callback_error),
-                        None => Err(to_read_error(error)),
-                    }
+                        .unwrap_or_else(|| to_read_error(error)))
                 }
                 Err(error) => Err(to_read_error(error)),
             }
@@ -406,7 +407,7 @@ impl IggyConsumer {
         py: Python<'_>,
     ) -> PyResult<impl Future<Output = PyResult<()>> + use<>> {
         refuse_in_callback(py, self.owner(), "shutdown()")?;
-        self.stopping.send_replace(true);
+        let _: bool = self.stopping.send_replace(true);
         let inner = self.inner.clone();
         Ok(async move {
             inner
@@ -479,10 +480,10 @@ pub enum Consumer {
 impl TryFrom<&Consumer> for RustConsumer {
     type Error = PyErr;
 
-    fn try_from(value: &Consumer) -> PyResult<RustConsumer> {
+    fn try_from(value: &Consumer) -> PyResult<Self> {
         Ok(match value {
-            Consumer::Single { id } => RustConsumer::new(Identifier::try_from(id)?),
-            Consumer::Group { id } => RustConsumer::group(Identifier::try_from(id)?),
+            Consumer::Single { id } => Self::new(Identifier::try_from(id)?),
+            Consumer::Group { id } => Self::group(Identifier::try_from(id)?),
         })
     }
 }
@@ -501,19 +502,19 @@ pub struct ConsumerOffsetInfo {
 impl ConsumerOffsetInfo {
     /// The partition of the offset.
     #[getter]
-    fn partition_id(&self) -> u32 {
+    const fn partition_id(&self) -> u32 {
         self.partition_id
     }
 
     /// The offset of the last message of the partition when the offset was read.
     #[getter]
-    fn current_offset(&self) -> u64 {
+    const fn current_offset(&self) -> u64 {
         self.current_offset
     }
 
     /// The stored offset.
     #[getter]
-    fn stored_offset(&self) -> u64 {
+    const fn stored_offset(&self) -> u64 {
         self.stored_offset
     }
 
@@ -542,25 +543,25 @@ impl From<RustConsumerGroup> for ConsumerGroup {
 impl ConsumerGroup {
     /// Gets the unique identifier (numeric) of the consumer group.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
     /// Gets the name of the consumer group.
     #[getter]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     /// Gets the number of partitions the consumer group is consuming.
     #[getter]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
     /// Gets the number of members in the consumer group.
     #[getter]
-    pub fn members_count(&self) -> u32 {
+    pub const fn members_count(&self) -> u32 {
         self.inner.members_count
     }
 }
@@ -582,25 +583,25 @@ impl From<RustConsumerGroupDetails> for ConsumerGroupDetails {
 impl ConsumerGroupDetails {
     /// Gets the unique identifier (numeric) of the consumer group.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
     /// Gets the name of the consumer group.
     #[getter]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     /// Gets the number of partitions the consumer group is consuming.
     #[getter]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
     /// Gets the number of members in the consumer group.
     #[getter]
-    pub fn members_count(&self) -> u32 {
+    pub const fn members_count(&self) -> u32 {
         self.inner.members_count
     }
 
@@ -638,13 +639,13 @@ impl From<&RustConsumerGroupMember> for ConsumerGroupMember {
 impl ConsumerGroupMember {
     /// Gets the unique identifier (numeric) of the consumer group member.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
     /// Gets the number of partitions the consumer group member is consuming.
     #[getter]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -692,7 +693,7 @@ impl ReceiveMessageIterator {
         .await
     }
 
-    pub fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+    pub const fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 }
@@ -705,6 +706,10 @@ struct PyCallbackConsumer {
 }
 
 impl MessageConsumer for PyCallbackConsumer {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "keep the guard through the operation it serializes"
+    )]
     async fn consume(&self, received: ReceivedMessage) -> Result<(), IggyError> {
         let callback = self.callback.clone();
         let task_locals = self.task_locals.lock().await.clone();

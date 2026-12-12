@@ -15,26 +15,33 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// TCP/TLS Producer Example
-//
-// Demonstrates how to produce messages to an Iggy server over a TLS-encrypted
-// TCP connection using custom certificates from core/certs/.
-//
-// Prerequisites:
-//   Start the Iggy server with TLS enabled:
-//     IGGY_TCP_TLS_ENABLED=true \
-//     IGGY_TCP_TLS_CERT_FILE=core/certs/iggy_cert.pem \
-//     IGGY_TCP_TLS_KEY_FILE=core/certs/iggy_key.pem \
-//     cargo run --bin iggy-server -- --with-default-root-credentials
-//   Use local test certificates and credentials with disposable development state.
-//   Environment credentials take precedence; recovered credentials are unchanged.
-//
-// Run this example (from repo root):
-//   cargo run --example tcp-tls-producer -p iggy_examples
+//! TCP/TLS Producer Example
+//!
+//! Demonstrates how to produce messages to an Iggy server over a TLS-encrypted
+//! TCP connection using custom certificates from `core/certs/`.
+//!
+//! Prerequisites: start the Iggy server with TLS enabled.
+//!
+//! ```text
+//! IGGY_TCP_TLS_ENABLED=true \
+//! IGGY_TCP_TLS_CERT_FILE=core/certs/iggy_cert.pem \
+//! IGGY_TCP_TLS_KEY_FILE=core/certs/iggy_key.pem \
+//! cargo run --bin iggy-server -- --with-default-root-credentials
+//! ```
+//!
+//! Use local test certificates and credentials with disposable development state.
+//! Environment credentials take precedence; recovered credentials are unchanged.
+//!
+//! Run this example (from repo root):
+//!
+//! ```text
+//! cargo run --example tcp-tls-producer -p iggy_examples
+//! ```
 
 use iggy::prelude::*;
 use std::error::Error;
 use std::str::FromStr;
+use tokio::time::Instant;
 use tracing::{info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -49,7 +56,7 @@ const BATCHES_LIMIT: u32 = 5;
 async fn main() -> Result<(), Box<dyn Error>> {
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
 
     // Build a TCP client with TLS enabled.
@@ -65,37 +72,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
 
     client.connect().await?;
-    client
+    let _: IdentityInfo = client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
         .await?;
     info!("Connected and logged in over TLS.");
 
-    let (stream_id, topic_id) = init_system(&client).await;
+    let (stream_id, topic_id) = init_system(&client).await?;
     produce_messages(&client, stream_id, topic_id).await
 }
 
-async fn init_system(client: &IggyClient) -> (u32, u32) {
-    let stream = match client
+async fn init_system(client: &IggyClient) -> Result<(u32, u32), Box<dyn Error>> {
+    let stream = if let Ok(stream) = client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
         .await
     {
-        Ok(stream) => {
-            info!("Stream was created.");
-            stream
-        }
-        Err(_) => {
-            warn!("Stream already exists and will not be created again.");
-            client
-                .get_stream(&Identifier::named(STREAM_NAME).unwrap())
-                .await
-                .unwrap()
-                .expect("Failed to get stream")
-        }
+        info!("Stream was created.");
+        stream
+    } else {
+        warn!("Stream already exists and will not be created again.");
+        client
+            .get_stream(&Identifier::named(STREAM_NAME)?)
+            .await?
+            .ok_or("Failed to get stream")?
     };
 
-    let topic = match client
+    let topic = if let Ok(topic) = client
         .create_topic(
-            &Identifier::named(STREAM_NAME).unwrap(),
+            &Identifier::named(STREAM_NAME)?,
             TOPIC_NAME,
             &TopicCreateOptions {
                 partitions_count: Some(1),
@@ -105,24 +108,20 @@ async fn init_system(client: &IggyClient) -> (u32, u32) {
         )
         .await
     {
-        Ok(topic) => {
-            info!("Topic was created.");
-            topic
-        }
-        Err(_) => {
-            warn!("Topic already exists and will not be created again.");
-            client
-                .get_topic(
-                    &Identifier::named(STREAM_NAME).unwrap(),
-                    &Identifier::named(TOPIC_NAME).unwrap(),
-                )
-                .await
-                .unwrap()
-                .expect("Failed to get topic")
-        }
+        info!("Topic was created.");
+        topic
+    } else {
+        warn!("Topic already exists and will not be created again.");
+        client
+            .get_topic(
+                &Identifier::named(STREAM_NAME)?,
+                &Identifier::named(TOPIC_NAME)?,
+            )
+            .await?
+            .ok_or("Failed to get topic")?
     };
 
-    (stream.id, topic.id)
+    Ok((stream.id, topic.id))
 }
 
 async fn produce_messages(
@@ -152,7 +151,7 @@ async fn produce_messages(
             return Ok(());
         }
 
-        interval.tick().await;
+        let _: Instant = interval.tick().await;
         let mut messages = Vec::new();
         for _ in 0..messages_per_batch {
             current_id += 1;
@@ -160,10 +159,10 @@ async fn produce_messages(
             let message = IggyMessage::from_str(&payload)?;
             messages.push(message);
         }
-        client
+        let _: SendMessagesResponse = client
             .send_messages(
-                &Identifier::named(STREAM_NAME).unwrap(),
-                &Identifier::named(TOPIC_NAME).unwrap(),
+                &Identifier::named(STREAM_NAME)?,
+                &Identifier::named(TOPIC_NAME)?,
                 &partitioning,
                 &mut messages,
             )

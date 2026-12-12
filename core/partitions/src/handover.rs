@@ -1,0 +1,695 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The handover machine, which moves a partition group from one
+//! configuration of replicas to another.
+//!
+//! The source primary drains the writes it accepted and commits a
+//! [`GroupCut`], the last command of the source configuration. The target
+//! replicas enter the target configuration from the cut, and the first
+//! target primary commits a [`GroupConfirm`], the first command of the
+//! target configuration.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use consensus::{
+    ConfigurationEpoch, EntryError, GroupConfiguration, LocalPipeline, REPLICAS_MAX, ReplicaSet,
+    Sequencer,
+};
+use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
+use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_common::StorageIncarnation;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::Message;
+
+use crate::state_machine::{
+    Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
+    PartitionStateMachine,
+};
+use crate::{IggyPartition, SegmentLocation};
+
+#[cfg(test)]
+mod tests;
+
+/// The handover machine's id in snapshots, stable within a storage format.
+pub const HANDOVER_MACHINE: MachineId = MachineId(5);
+
+/// The command kind of a [`GroupCut`], stable within a storage format.
+pub const CUT_GROUP: CommandKind = CommandKind(10);
+
+/// The command kind of a [`GroupConfirm`], stable within a storage format.
+pub const CONFIRM_GROUP: CommandKind = CommandKind(11);
+
+/// How long the source primary waits for accepted work to settle before it
+/// gives up a drain and admits writes again.
+pub const HANDOVER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
+
+/// `authorized_op u64 | source_epoch u64 | target_epoch u64 | designated u8 | count u8`.
+const CUT_FIXED_SIZE: usize = 3 * size_of::<u64>() + 2;
+/// Node id and storage incarnation of one target member.
+const CUT_MEMBER_SIZE: usize = 1 + size_of::<u128>();
+/// `authorized_op u64 | target_epoch u64`, little-endian.
+pub const CONFIRM_PAYLOAD_SIZE: usize = 2 * size_of::<u64>();
+
+/// The last command of a source configuration. No op of the source group
+/// follows it, and the target configuration starts from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCut {
+    /// The metadata op that authorized the transition, its identity.
+    pub authorized_op: u64,
+    /// The epoch of the source configuration, which the cut ends. The group
+    /// refuses a cut whose source epoch is not the epoch it runs.
+    pub source_epoch: ConfigurationEpoch,
+    /// The target voters in member order, each bound to its disk.
+    pub target: GroupConfiguration,
+    /// Member index of the target's first primary.
+    pub designated: u8,
+}
+
+impl GroupCut {
+    fn encoded_size(&self) -> usize {
+        CUT_FIXED_SIZE + usize::from(self.target.members().len()) * CUT_MEMBER_SIZE
+    }
+
+    /// The command payload: `authorized_op`, the source and target epochs,
+    /// `designated` and the member count, then the node id and the storage
+    /// incarnation of each target member, little-endian.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let members = self.target.members();
+        let mut payload = Vec::with_capacity(self.encoded_size());
+        payload.extend_from_slice(&self.authorized_op.to_le_bytes());
+        payload.extend_from_slice(&u64::from(self.source_epoch).to_le_bytes());
+        payload.extend_from_slice(&u64::from(self.target.epoch()).to_le_bytes());
+        payload.push(self.designated);
+        payload.push(members.len());
+        for (node, incarnation) in members.nodes().iter().zip(self.target.incarnations()) {
+            payload.push(*node);
+            payload.extend_from_slice(&u128::from(*incarnation).to_le_bytes());
+        }
+        payload
+    }
+
+    /// The confirmation that the first primary of the target commits for
+    /// this cut.
+    #[must_use]
+    pub const fn confirm(&self) -> GroupConfirm {
+        GroupConfirm {
+            authorized_op: self.authorized_op,
+            target_epoch: self.target.epoch(),
+        }
+    }
+
+    /// The node id of the target's first primary.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn designated_node(&self) -> u8 {
+        self.target.members().nodes()[usize::from(self.designated)]
+    }
+}
+
+impl TryFrom<&[u8]> for GroupCut {
+    type Error = HandoverDecodeError;
+
+    fn try_from(payload: &[u8]) -> Result<Self, Self::Error> {
+        let malformed = HandoverDecodeError {
+            kind: CUT_GROUP,
+            length: payload.len(),
+        };
+        let (fixed, member_bytes) = payload.split_at_checked(CUT_FIXED_SIZE).ok_or(malformed)?;
+        let read = |at: usize| u64::from_le_bytes(fixed[at..at + 8].try_into().unwrap_or([0; 8]));
+        let authorized_op = read(0);
+        let source_epoch = ConfigurationEpoch::from(read(8));
+        let target_epoch = ConfigurationEpoch::from(read(16));
+        let designated = fixed[24];
+        let count = usize::from(fixed[25]);
+        if count == 0
+            || count > REPLICAS_MAX
+            || usize::from(designated) >= count
+            || member_bytes.len() != count * CUT_MEMBER_SIZE
+            || target_epoch <= source_epoch
+        {
+            return Err(malformed);
+        }
+        let (nodes, incarnations): (Vec<u8>, Vec<StorageIncarnation>) = member_bytes
+            .as_chunks::<CUT_MEMBER_SIZE>()
+            .0
+            .iter()
+            .map(|member| {
+                let mut incarnation = [0; size_of::<u128>()];
+                incarnation.copy_from_slice(&member[1..]);
+                (
+                    member[0],
+                    StorageIncarnation::from(u128::from_le_bytes(incarnation)),
+                )
+            })
+            .unzip();
+        let members = ReplicaSet::new(&nodes).map_err(|_| malformed)?;
+        let target =
+            GroupConfiguration::new(target_epoch, members, &incarnations).map_err(|_| malformed)?;
+        Ok(Self {
+            authorized_op,
+            source_epoch,
+            target,
+            designated,
+        })
+    }
+}
+
+/// The first command of a target configuration. Its commit under the target's
+/// quorum proves enough targets entered with the source history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupConfirm {
+    /// The metadata op that authorized the transition, the same as in the
+    /// cut it confirms.
+    pub authorized_op: u64,
+    /// The epoch of the target configuration, which the group runs once the
+    /// confirmation applies.
+    pub target_epoch: ConfigurationEpoch,
+}
+
+impl GroupConfirm {
+    /// The command payload: `authorized_op` and `target_epoch`,
+    /// little-endian.
+    #[must_use]
+    pub fn encode(&self) -> [u8; CONFIRM_PAYLOAD_SIZE] {
+        let mut payload = [0; CONFIRM_PAYLOAD_SIZE];
+        payload[..8].copy_from_slice(&self.authorized_op.to_le_bytes());
+        payload[8..].copy_from_slice(&u64::from(self.target_epoch).to_le_bytes());
+        payload
+    }
+}
+
+impl TryFrom<&[u8]> for GroupConfirm {
+    type Error = HandoverDecodeError;
+
+    fn try_from(payload: &[u8]) -> Result<Self, Self::Error> {
+        let malformed = HandoverDecodeError {
+            kind: CONFIRM_GROUP,
+            length: payload.len(),
+        };
+        let payload: &[u8; CONFIRM_PAYLOAD_SIZE] = payload.try_into().map_err(|_| malformed)?;
+        let (authorized_op, target_epoch) = payload.split_at(8);
+        Ok(Self {
+            authorized_op: u64::from_le_bytes(authorized_op.try_into().map_err(|_| malformed)?),
+            target_epoch: ConfigurationEpoch::from(u64::from_le_bytes(
+                target_epoch.try_into().map_err(|_| malformed)?,
+            )),
+        })
+    }
+}
+
+/// A handover command payload that does not decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoverDecodeError {
+    kind: CommandKind,
+    length: usize,
+}
+
+impl fmt::Display for HandoverDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "malformed handover command of kind {} and {} bytes",
+            self.kind, self.length
+        )
+    }
+}
+
+impl std::error::Error for HandoverDecodeError {}
+
+/// Why a replica cannot enter the target of its group's cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoverEntryError {
+    /// The group committed no cut that a target still has to confirm.
+    NoOpenCut,
+    /// This replica already left the source configuration.
+    NotInSource {
+        /// The configuration epoch this replica runs.
+        installed: ConfigurationEpoch,
+        /// The epoch of the source configuration, which the cut ends.
+        source: ConfigurationEpoch,
+    },
+    /// Consensus refused to enter the target configuration.
+    Consensus(EntryError),
+}
+
+impl From<EntryError> for HandoverEntryError {
+    fn from(error: EntryError) -> Self {
+        Self::Consensus(error)
+    }
+}
+
+impl fmt::Display for HandoverEntryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoOpenCut => f.write_str("the group committed no open cut"),
+            Self::NotInSource { installed, source } => write!(
+                f,
+                "replica runs configuration epoch {installed}, the cut ends epoch {source}"
+            ),
+            Self::Consensus(error) => write!(f, "{error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for HandoverEntryError {}
+
+/// A cut the group committed, with the op it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedCut {
+    /// The op of the group's log that holds the cut.
+    pub op: u64,
+    /// The cut as its command carried it.
+    pub cut: GroupCut,
+}
+
+/// Which configuration the group's committed history runs in, and the cut
+/// that ends it while a move is open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Handover {
+    epoch: ConfigurationEpoch,
+    cut: Option<AppliedCut>,
+    confirmed: bool,
+}
+
+impl Handover {
+    /// The epoch of the configuration that committed the latest history.
+    #[must_use]
+    pub const fn epoch(&self) -> ConfigurationEpoch {
+        self.epoch
+    }
+
+    /// The committed cut no target confirmed yet.
+    #[must_use]
+    pub fn open_cut(&self) -> Option<AppliedCut> {
+        self.cut.filter(|_| !self.confirmed)
+    }
+
+    /// The latest committed cut, confirmed or not. `None` before the first
+    /// cut of the group.
+    #[must_use]
+    pub const fn last_cut(&self) -> Option<AppliedCut> {
+        self.cut
+    }
+
+    /// The latest committed cut, once a target confirmed it.
+    #[must_use]
+    pub fn confirmed_cut(&self) -> Option<AppliedCut> {
+        self.cut.filter(|_| self.confirmed)
+    }
+}
+
+impl PartitionStateMachine for Handover {
+    fn id(&self) -> MachineId {
+        HANDOVER_MACHINE
+    }
+
+    fn command_kinds(&self) -> &[CommandKind] {
+        &[CUT_GROUP, CONFIRM_GROUP]
+    }
+
+    fn apply(&mut self, op: u64, command: MachineCommand<'_>) -> Applied {
+        if command.kind == CUT_GROUP {
+            let Ok(cut) = GroupCut::try_from(command.payload) else {
+                return Applied::Refused;
+            };
+            if self.open_cut().is_some() || cut.source_epoch != self.epoch {
+                return Applied::Refused;
+            }
+            self.cut = Some(AppliedCut { op, cut });
+            self.confirmed = false;
+            return Applied::Changed;
+        }
+        let Ok(confirm) = GroupConfirm::try_from(command.payload) else {
+            return Applied::Refused;
+        };
+        match self.open_cut() {
+            Some(open) if open.cut.confirm() == confirm => {
+                self.confirmed = true;
+                self.epoch = confirm.target_epoch;
+                Applied::Changed
+            }
+            _ => Applied::Refused,
+        }
+    }
+
+    fn snapshot_size(&self) -> usize {
+        if !self.holds_state() {
+            return 0;
+        }
+        size_of::<u64>()
+            + 1
+            + self
+                .cut
+                .as_ref()
+                .map_or(0, |applied| size_of::<u64>() + applied.cut.encoded_size())
+    }
+
+    fn snapshot_into(&self, out: &mut Vec<u8>) {
+        if !self.holds_state() {
+            return;
+        }
+        out.extend_from_slice(&u64::from(self.epoch).to_le_bytes());
+        out.push(u8::from(self.confirmed));
+        if let Some(applied) = &self.cut {
+            out.extend_from_slice(&applied.op.to_le_bytes());
+            out.extend_from_slice(&applied.cut.encode());
+        }
+    }
+
+    fn holds_state(&self) -> bool {
+        self.epoch != ConfigurationEpoch::STATIC || self.cut.is_some()
+    }
+
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), MachineRestoreError> {
+        let malformed = MachineRestoreError {
+            reason: "a handover snapshot holds an epoch, a confirmation flag and an optional cut",
+        };
+        if snapshot.is_empty() {
+            *self = Self::default();
+            return Ok(());
+        }
+        let (epoch, rest) = snapshot.split_first_chunk::<8>().ok_or(malformed)?;
+        let (confirmed, rest) = rest.split_first().ok_or(malformed)?;
+        let cut = match rest {
+            [] => None,
+            rest => {
+                let (op, cut) = rest.split_first_chunk::<8>().ok_or(malformed)?;
+                Some(AppliedCut {
+                    op: u64::from_le_bytes(*op),
+                    cut: GroupCut::try_from(cut).map_err(|_| malformed)?,
+                })
+            }
+        };
+        if *confirmed > 1 || (cut.is_none() && *confirmed == 1) {
+            return Err(malformed);
+        }
+        *self = Self {
+            epoch: ConfigurationEpoch::from(u64::from_le_bytes(*epoch)),
+            cut,
+            confirmed: *confirmed == 1,
+        };
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// The handover machine, `None` on a partition that does not register it.
+    #[must_use]
+    pub fn handover(&self) -> Option<&Handover> {
+        self.state_machine::<Handover>(HANDOVER_MACHINE)
+    }
+
+    /// The cut that seals the source configuration: the committed one no
+    /// target confirmed, else one the journal holds above the commit point.
+    #[must_use]
+    pub fn open_cut(&self) -> Option<GroupCut> {
+        if let Some(open) = self.handover()?.open_cut() {
+            return Some(open.cut);
+        }
+        let journal = &self.log.journal().inner;
+        let uncommitted = self.consensus().commit_min().saturating_add(1)..;
+        journal
+            .command_ops_in(uncommitted)
+            .into_iter()
+            .find_map(|op| {
+                let prepare = journal.repair_entry(op)?;
+                let command =
+                    MachineCommand::decode(prepare.as_slice().get(HEADER_SIZE..)?).ok()?;
+                (command.kind == CUT_GROUP)
+                    .then(|| GroupCut::try_from(command.payload).ok())
+                    .flatten()
+            })
+    }
+
+    /// The latest committed cut with the header of its prepare, which carries
+    /// the checksum and view a report names. `None` when the journal no
+    /// longer holds the prepare, as after a state transfer.
+    #[must_use]
+    pub fn committed_cut(&self) -> Option<(AppliedCut, PrepareHeader)> {
+        let applied = self.handover()?.last_cut()?;
+        let header = self.log.journal().inner.header_by_op(applied.op)?;
+        Some((applied, header))
+    }
+
+    /// Advance the commit point to `cut_op` unless an op this copy journaled
+    /// above it fails to chain down from the cut that metadata recorded, so a
+    /// divergent suffix never applies. Holes stay for repair to fill. Returns
+    /// whether it advanced.
+    pub fn commit_through_cut(&self, cut_op: u64, cut_checksum: u128) -> bool {
+        let journal = &self.log.journal().inner;
+        let mut expected = Some(cut_checksum);
+        for op in (self.consensus().commit_max().saturating_add(1)..=cut_op).rev() {
+            expected = match journal.header_by_op(op) {
+                Some(header) if expected == Some(header.checksum) => Some(header.parent),
+                Some(_) => return false,
+                None => None,
+            };
+        }
+        self.consensus().advance_commit_max(cut_op);
+        true
+    }
+
+    /// Why the primary refuses `message` while its group moves, if it does.
+    /// The source takes nothing after its cut, the target nothing but the
+    /// cut's confirmation, and a draining source nothing but the cut.
+    pub(crate) fn handover_refusal(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+    ) -> Option<&'static str> {
+        let _: &Handover = self.handover()?;
+        let command = (message.header().operation == Operation::StateMachineCommand)
+            .then(|| MachineCommand::decode(message.body()).ok())
+            .flatten();
+        let epoch = ConfigurationEpoch::from(self.consensus().configuration_epoch());
+        if let Some(cut) = self.open_cut() {
+            if epoch == cut.target.epoch() {
+                let confirms = command.is_some_and(|command| {
+                    command.kind == CONFIRM_GROUP
+                        && GroupConfirm::try_from(command.payload) == Ok(cut.confirm())
+                });
+                return (!confirms).then_some("partition group waits for its move's confirmation");
+            }
+            return Some("partition group sealed its configuration for a move");
+        }
+        let cuts = command.is_some_and(|command| command.kind == CUT_GROUP);
+        match (self.handover_drain, cuts) {
+            (Some(_), false) => Some("partition group drains for a move"),
+            (Some(deadline), true)
+                if self.consensus().message_bus().monotonic_now() >= deadline =>
+            {
+                Some("the partition drain deadline has passed")
+            }
+            (None, true) => Some("a cut needs a drained partition group"),
+            _ => None,
+        }
+    }
+
+    /// Close admission to writes so the accepted ones settle before the cut.
+    /// `deadline` is on the bus's monotonic clock.
+    pub const fn begin_handover_drain(&mut self, deadline: Instant) {
+        self.handover_drain = Some(deadline);
+    }
+
+    /// Admit writes again, after a drain gave up, its cut committed or the replica left the source.
+    pub const fn end_handover_drain(&mut self) {
+        self.handover_drain = None;
+    }
+
+    /// When the drain that [`Self::begin_handover_drain`] began gives up, on
+    /// the bus's monotonic clock: the cut is refused from then on. `None`
+    /// while no drain runs.
+    #[must_use]
+    pub const fn handover_drain_deadline(&self) -> Option<Instant> {
+        self.handover_drain
+    }
+
+    /// # Errors
+    /// Returns the first evicted segment this copy cannot verify, or an unverified root.
+    pub fn handover_store_check(
+        &self,
+    ) -> impl Future<Output = Result<(), PartitionStoreBlocker>> + 'static + use<B, SB> {
+        let remote = self.remote_segments().cloned();
+        let prefix = self.object_prefix();
+        let records = self
+            .log
+            .segments()
+            .iter()
+            .filter(|segment| segment.location == SegmentLocation::Remote)
+            .map(|segment| {
+                self.sealed_segment_record(segment.start_offset).ok_or(
+                    PartitionStoreBlocker::UnreadableSegment {
+                        start_offset: segment.start_offset,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>();
+        async move {
+            let records = records?;
+            if !records.is_empty() {
+                let (Some(remote), Some(prefix)) = (remote, prefix) else {
+                    return Err(PartitionStoreBlocker::UnverifiedRoot);
+                };
+                if let Some(start_offset) = remote.unreadable_segment(prefix, records).await {
+                    return Err(PartitionStoreBlocker::UnreadableSegment { start_offset });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The confirmed cut, for this copy to report to metadata as its witness.
+    /// `None` until the group confirms its cut, and while
+    /// [`Self::history_is_busy`] or [`Self::read_history_is_changing`].
+    #[must_use]
+    pub fn witnessed_cut(&self) -> Option<AppliedCut> {
+        if self.history_is_busy() || self.read_history_is_changing() {
+            return None;
+        }
+        self.handover()?.confirmed_cut()
+    }
+
+    /// Whether this copy is the source of a committed cut that it has not
+    /// left. The target serves the partition from the cut on, so this copy
+    /// serves no read either.
+    #[must_use]
+    pub fn sealed_source(&self) -> bool {
+        self.handover()
+            .and_then(Handover::open_cut)
+            .is_some_and(|open| {
+                ConfigurationEpoch::from(self.consensus().configuration_epoch())
+                    == open.cut.source_epoch
+            })
+    }
+
+    /// Records that learner `node` was served this group's history through `op`.
+    pub fn note_staged(&self, node: u8, op: u64) {
+        let mut staged = self.staged_learners.borrow_mut();
+        let through = staged.get_or_insert_default().entry(node).or_default();
+        *through = (*through).max(op);
+    }
+
+    /// Records that learner `node` took this group's view. The view carries no
+    /// op, so it is all the committed history only while nothing is committed.
+    pub fn note_view_served(&self, node: u8) {
+        if self.consensus().commit_min() == 0 {
+            self.note_staged(node, 0);
+        }
+    }
+
+    /// Whether learner `node` was served the committed history of this group
+    /// up to at most `lag` ops.
+    #[must_use]
+    pub fn learner_staged(&self, node: u8, lag: u64) -> bool {
+        let commit = self.consensus().commit_min();
+        self.staged_learners
+            .borrow()
+            .as_ref()
+            .and_then(|staged| staged.get(&node))
+            .is_some_and(|through| through.saturating_add(lag) >= commit)
+    }
+
+    /// Forgets the progress of every node `stages` no longer names.
+    pub fn retain_staged(&self, stages: impl Fn(u8) -> bool) {
+        let mut progress = self.staged_learners.borrow_mut();
+        if let Some(learners) = progress.as_mut() {
+            learners.retain(|node, _| stages(*node));
+            if learners.is_empty() {
+                *progress = None;
+            }
+        }
+    }
+
+    /// Whether every write the source accepted settled, so its cut can follow.
+    #[must_use]
+    pub fn handover_drained(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.commit_min() == consensus.sequencer().current_sequence()
+            && consensus.with_pipeline(LocalPipeline::is_empty)
+            && !self.history_is_busy()
+    }
+
+    /// A request committing `cut`, for the drained primary's `on_request`.
+    ///
+    /// # Errors
+    /// Returns an error when the command exceeds the command size limit,
+    /// which a cut of at most [`REPLICAS_MAX`] members never does.
+    pub fn cut_request(
+        &self,
+        cut: &GroupCut,
+        request: u64,
+    ) -> Result<Message<RoutedRequestHeader>, CommandEncodeError> {
+        self.command_request(CUT_GROUP, &cut.encode(), request)
+    }
+
+    /// A request committing the confirmation of `cut`, for the target's
+    /// first primary.
+    ///
+    /// # Errors
+    /// As [`Self::cut_request`].
+    pub fn confirm_request(
+        &self,
+        cut: &GroupCut,
+        request: u64,
+    ) -> Result<Message<RoutedRequestHeader>, CommandEncodeError> {
+        self.command_request(CONFIRM_GROUP, &cut.confirm().encode(), request)
+    }
+}
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus + Clone,
+    SB: SuperblockStore,
+{
+    /// Enter the target of the cut this replica committed, at `target_view`,
+    /// the first view of the target that metadata recorded with the cut.
+    /// The caller persists the superblock before the replica votes, as for
+    /// any view change.
+    ///
+    /// # Errors
+    /// If no cut is open, this replica already left the source, or consensus
+    /// refuses the entry.
+    pub fn enter_cut_target(&mut self, target_view: u32) -> Result<GroupCut, HandoverEntryError> {
+        let open = self
+            .handover()
+            .and_then(Handover::open_cut)
+            .ok_or(HandoverEntryError::NoOpenCut)?;
+        let installed = ConfigurationEpoch::from(self.consensus().configuration_epoch());
+        if installed != open.cut.source_epoch {
+            return Err(HandoverEntryError::NotInSource {
+                installed,
+                source: open.cut.source_epoch,
+            });
+        }
+        self.consensus_mut()
+            .enter_configuration(open.cut.target, target_view)?;
+        // The open cut seals the group until its confirmation, so the drain is over.
+        self.end_handover_drain();
+        Ok(open.cut)
+    }
+}

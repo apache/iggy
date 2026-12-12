@@ -18,9 +18,7 @@
 use dioxus::prelude::*;
 
 use crate::Route;
-use crate::components::{
-    ConfirmDelete, DangerZone, FormActions, Modal, api_client, focus_on_mount, use_session,
-};
+use crate::components::{ConfirmDelete, DangerZone, FormActions, Modal, focus_on_mount, use_api};
 use crate::format;
 use crate::models::{CreateStream, ResourceOptions};
 
@@ -34,7 +32,7 @@ const DELETE_UNCONFIRMED_HINT: &str = "The server did not confirm the delete, an
 
 #[component]
 pub fn NewStreamForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut name = use_signal(String::new);
     let mut encryption_key = use_signal(String::new);
     let busy = use_signal(|| false);
@@ -54,10 +52,10 @@ pub fn NewStreamForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -
             options: non_blank_options([("encryption_key", encryption_key())]),
         };
         let created = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).create_stream(&stream),
+            api.client().create_stream(&stream),
         )
         .await;
         if created.is_ok() {
@@ -108,7 +106,7 @@ pub fn StreamSettingsForm(
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let navigator = navigator();
     // Taken once at mount, so a refreshed `stream_name` cannot make the
     // untouched name look edited and revert someone else's rename.
@@ -135,10 +133,10 @@ pub fn StreamSettingsForm(
             }
         };
         let renamed = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).rename_stream(stream_id, &next_name),
+            api.client().rename_stream(stream_id, &next_name),
         )
         .await;
         if renamed.is_ok() {
@@ -146,17 +144,17 @@ pub fn StreamSettingsForm(
         }
     };
 
-    let delete = move |_| async move {
+    let delete = move |()| async move {
         let deleted = run_request(
-            session,
+            api.session(),
             busy,
             error,
-            api_client(session).delete_stream(stream_id),
+            api.client().delete_stream(stream_id),
         )
         .await;
         match deleted {
             Ok(()) => {
-                navigator.replace(Route::Streams {});
+                let _: Option<_> = navigator.replace(Route::Streams {});
             }
             Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
             Err(_) => {}
@@ -169,8 +167,8 @@ pub fn StreamSettingsForm(
                 title: "Delete stream",
                 error: error(),
                 hint: DELETE_UNCONFIRMED_HINT,
-                on_close: move |_| {
-                    navigator.replace(Route::Streams {});
+                on_close: move |()| {
+                    let _: Option<_> = navigator.replace(Route::Streams {});
                 },
             }
         };
@@ -181,9 +179,9 @@ pub fn StreamSettingsForm(
             Modal { title: "Delete stream {stream_name}", on_close, busy: busy(),
                 ConfirmDelete {
                     title: "Delete stream",
-                    confirm_text: stream_name.clone(),
+                    confirm_text: stream_name,
                     on_confirm: delete,
-                    on_cancel: move |_| deleting.set(false),
+                    on_cancel: move |()| deleting.set(false),
                     busy: busy(),
                     error: error(),
                 }
@@ -234,7 +232,7 @@ pub fn StreamSettingsForm(
                 warning: "Deleting a stream removes all its topics and messages.",
                 label: "Delete stream",
                 disabled: busy(),
-                on_click: move |_| {
+                on_click: move |()| {
                     error.set(None);
                     deleting.set(true);
                 },

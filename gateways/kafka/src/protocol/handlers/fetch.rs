@@ -17,7 +17,7 @@
 
 //! Fetch (API key 1).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
@@ -33,12 +33,12 @@ use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, Partition
 use kafka_protocol::messages::{FetchRequest, FetchResponse};
 use kafka_protocol::protocol::Encodable;
 use kafka_protocol::records::Record;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::bridge::iggy_bridge::{
-    FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, TopicProbe,
+    FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionProbe, SeenEnd, TopicProbe,
 };
 use crate::bridge::topic_map::validate_kafka_topic_name;
 use crate::bridge::{BridgeError, IggyBridge};
@@ -55,12 +55,15 @@ use crate::protocol::handlers::{
     CODEC_OFF_WORKER_BYTES, COPY_OFF_WORKER_BYTES, decode_guarded, decode_request, encode_message,
     off_worker, respond_or_close,
 };
-use crate::protocol::probe_board::{PROBE_INTERVAL, Snapshot, recent};
+use crate::protocol::probe_board::{
+    Inbox, Mailbox, PROBE_INTERVAL, Run, Snapshot, WaitFrom, WaitGuard,
+};
+use crate::protocol::record_watch;
 use crate::records::{
     BATCH_HEADER_BYTES, RecordCodecError, encode_batch, from_iggy, record_size_bound,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_FETCH,
     min_version: 4,
     max_version: 12,
@@ -231,9 +234,9 @@ async fn fetch(
     let give_up_at = started + REQUEST_DEADLINE;
     let fetch = Fetch::new(bridge, state, connection, request, give_up_at);
     // A shared probe will do: an offset past it goes to a poll, not straight to a 1.
-    let since = recent(started);
-    let mut probes = fetch.probe_all(since).await;
-    let (mut answers, mut slot) = fetch.read(&probes).await;
+    let since = state.probe_board.recent(started);
+    let probes = fetch.probe_all(since).await;
+    let (mut answers, mut slot) = fetch.read(&probes, &Runs::new()).await;
     if waits(request, &answers) {
         // No slot while it waits.
         drop(slot);
@@ -242,11 +245,11 @@ async fn fetch(
             .map(|answer| retried_at_once(answer.error_code))
             .collect();
         let wait_until = started + fetch.max_wait;
-        probes = fetch
+        let (probes, runs) = fetch
             .wait(probes, &held, request.min_bytes, since, wait_until)
             .await;
         // Kafka reads again when the wait ends, too.
-        (answers, slot) = fetch.read(&probes).await;
+        (answers, slot) = fetch.read(&probes, &runs).await;
     }
     (group(request, &fetch.wanted, answers), slot)
 }
@@ -311,6 +314,27 @@ fn stale_topics(snapshots: &[Option<Arc<Snapshot>>], since: Instant) -> Vec<usiz
 fn round(turn: usize, count: usize) -> impl Iterator<Item = usize> {
     let start = turn.saturating_mul(MAX_ROUND_TOPICS) % count.max(1);
     (start..start + MAX_ROUND_TOPICS.min(count)).map(move |topic| topic % count)
+}
+
+/// Whether records of history `incarnation` come from another history of their partition than
+/// `probe`, as when the topic was deleted and made again under its name between the two. A
+/// history of 0 is unknown.
+const fn other_history(incarnation: u64, probe: PartitionProbe) -> bool {
+    incarnation != 0 && probe.incarnation != 0 && incarnation != probe.incarnation
+}
+
+/// Raises `in_hand` to the ends of partitions that a record wait saw past it, in the same
+/// partition history. In a cluster, the probe can read a node that lags, and the read then gets
+/// the records from the primary. Whether it raised a watermark.
+fn raise_to_seen(in_hand: &mut core::result::Result<InHand, i16>, seen: &[SeenEnd]) -> bool {
+    let Ok(in_hand) = in_hand else {
+        return false;
+    };
+    let Some(raised) = in_hand.probe.with_ends(seen) else {
+        return false;
+    };
+    in_hand.probe = Arc::new(raised);
+    true
 }
 
 /// Waits for the next gateway write to any of the topics behind `writes`, then returns the topics
@@ -429,12 +453,90 @@ impl<'a> Fetch<'a> {
         let now = Instant::now();
         snapshots
             .into_iter()
-            .map(|snapshot| {
-                snapshot.map_or(Err(ERROR_NOT_LEADER_OR_FOLLOWER), |snapshot| {
+            .zip(&self.topics)
+            .map(|(snapshot, &topic)| {
+                let mut in_hand = snapshot.map_or(Err(ERROR_NOT_LEADER_OR_FOLLOWER), |snapshot| {
                     readable(&snapshot, now)
-                })
+                });
+                if self.bridge.record_waits_on() {
+                    let _: bool = raise_to_seen(&mut in_hand, &board.seen(topic, now));
+                }
+                in_hand
             })
             .collect()
+    }
+
+    /// Where each partition that waits waits from, by topic: its fetch offset, or the end of its
+    /// probe past it, since a Fetch that still waits there wants more records. Each with the
+    /// history of the partition in the probe. `held` marks the partitions that do not wait.
+    fn wait_offsets(&self, held: &[bool], probes: &Probes) -> Vec<Vec<WaitFrom>> {
+        let mut waits: Vec<Vec<WaitFrom>> = vec![Vec::new(); self.topics.len()];
+        for (want, _) in self.wanted.iter().zip(held).filter(|&(_, &held)| !held) {
+            if let (Ok(at), Ok(offset)) = (&want.probe_at, u64::try_from(want.fetch_offset)) {
+                let probe = probes[at.topic]
+                    .as_ref()
+                    .ok()
+                    .and_then(|in_hand| in_hand.probe.get(at.index));
+                waits[at.topic].push(WaitFrom {
+                    partition: at.index,
+                    offset: offset.max(probe.map_or(0, |probe| probe.high_watermark)),
+                    incarnation: probe.map_or(0, |probe| probe.incarnation),
+                });
+            }
+        }
+        waits
+    }
+
+    /// Registers each partition that waits on the probe board, so that the record watch of its
+    /// topic waits in Iggy from there, notifies `wake`, and puts the records that it reads in
+    /// `mailbox`. Keeps each guard of `waits`, by topic index, whose offsets have not changed. See
+    /// [`Self::wait_offsets`].
+    fn wait_on(
+        &self,
+        waits: &mut BTreeMap<usize, WaitGuard>,
+        held: &[bool],
+        probes: &Probes,
+        (wake, mailbox): (&Arc<Notify>, &Arc<Mailbox>),
+    ) {
+        let board = &self.state.probe_board;
+        for (topic, partitions) in self.wait_offsets(held, probes).into_iter().enumerate() {
+            if partitions.is_empty() {
+                continue;
+            }
+            if waits
+                .get(&topic)
+                .is_some_and(|waiting| waiting.partitions() == partitions)
+            {
+                continue;
+            }
+            // The new guard first, so the topic never looks free of waits in between.
+            let inbox = Inbox::new(Arc::clone(mailbox), topic);
+            let guard = board.wait_on(self.topics[topic], partitions, wake, Some(&inbox));
+            drop(waits.insert(topic, guard));
+        }
+    }
+
+    /// Where the records that record waits read for this Fetch go: a run for each partition that
+    /// waits, from its fetch offset on, up to its `partition_max_bytes` and [`MAX_POLL_COUNT`]
+    /// records, and at most the size of the response in all. With record waits off, a mailbox
+    /// that keeps nothing. See [`Mailbox`].
+    fn mailbox(&self, held: &[bool]) -> Mailbox {
+        if !self.bridge.record_waits_on() {
+            return Mailbox::default();
+        }
+        let reads = self
+            .wanted
+            .iter()
+            .zip(held)
+            .filter(|&(_, &held)| !held)
+            .filter_map(|(want, _)| {
+                let at = want.probe_at.ok()?;
+                let offset = u64::try_from(want.fetch_offset).ok()?;
+                let budget = want.max_bytes.min(self.response_bytes);
+                Some(((at.topic, at.index), offset, budget))
+            });
+        let most = usize::try_from(MAX_POLL_COUNT).unwrap_or(usize::MAX);
+        Mailbox::new(self.response_bytes, most, reads)
     }
 
     /// `topic`'s probe from the board, started at `since` or later. `None` if none comes by
@@ -483,14 +585,22 @@ impl<'a> Fetch<'a> {
     /// Probes until the bytes waiting reach `min_bytes`, a partition fails, or `wait_until`
     /// passes. Holds no slot while it waits.
     ///
-    /// Each [`PROBE_INTERVAL`], a round probes the next [`MAX_ROUND_TOPICS`] topics. A gateway
-    /// write to a topic probes it at once. A topic not probed keeps its last probe.
+    /// Each probe interval of the board, [`PROBE_INTERVAL`] by default, a round probes the next
+    /// [`MAX_ROUND_TOPICS`] topics. A gateway write to a topic probes it at once, unless the record
+    /// waits in Iggy cover the Fetch there (see [`WaitGuard::covered`]). Such a write stays open
+    /// until the waits see records of its topic after it, and it probes when they stop covering the
+    /// Fetch first. A record that the record watch of a topic sees past a partition that waits
+    /// wakes it with no probe, and a write to another partition wakes nothing. A topic not probed
+    /// keeps its last probe.
     ///
     /// `held` marks partitions that answered 6 or -1. They wait it out and end no wait.
     ///
     /// `probed_since` is the oldest start of a fresh probe in hand. A write that ended after it may
     /// not show in the probes, and subscribing marks it seen, so those topics probe at once. An
     /// older probe, kept when a refresh failed, is stale by the first round.
+    ///
+    /// Returns the probes, and the records that record waits read for the Fetch, which the read
+    /// after the wait serves with no poll.
     async fn wait(
         &self,
         mut probes: Probes,
@@ -498,61 +608,191 @@ impl<'a> Fetch<'a> {
         min_bytes: i32,
         probed_since: Instant,
         wait_until: Instant,
-    ) -> Probes {
+    ) -> (Probes, Runs) {
+        let board = &self.state.probe_board;
         if held.iter().all(|&held| held) {
             sleep_until(wait_until).await;
-            return self.probe_all(recent(Instant::now())).await;
+            return (
+                self.probe_all(board.recent(Instant::now())).await,
+                Runs::new(),
+            );
         }
         let min_bytes = u64::try_from(min_bytes).unwrap_or(0);
-        let board = &self.state.probe_board;
         let mut writes: Vec<_> = self
             .topics
             .iter()
             .map(|&topic| board.writes(topic))
             .collect();
+        let wake = Arc::new(Notify::new());
+        let mut waits = BTreeMap::new();
+        // With record waits off, no watch marks an end, wakes a Fetch or reads records for it.
+        let watched = self.bridge.record_waits_on();
+        let mailbox = Arc::new(self.mailbox(held));
+        if watched {
+            self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
+            // After the waits, so a watch that ends meanwhile sees them. While no place is free,
+            // the other topics keep to the probe rounds. See `record_watch`.
+            let shares = self
+                .connection
+                .record_watch_shares(self.bridge.record_watches_per_connection());
+            for &topic in waits.keys() {
+                if !record_watch::start(self.bridge, board, self.topics[topic], shares) {
+                    break;
+                }
+            }
+        }
         let mut missed = writes_since(&writes, probed_since);
+        let mut left = LeftWrites::default();
         let mut turn = 0;
         // Kept across write wakes, so steady writes to one topic do not stop the rounds.
-        let mut round_at = (Instant::now() + PROBE_INTERVAL).min(wait_until);
+        let mut round_at = (Instant::now() + board.interval()).min(wait_until);
+        // A record that a watch saw before the waits were on the board marked its end there.
+        let mut seen_first = watched;
         while Instant::now() < wait_until {
-            let written = if missed.is_empty() {
+            let cause = if seen_first {
+                seen_first = false;
+                Woke::Missed
+            } else if missed.is_empty() {
                 tokio::select! {
-                    () = sleep_until(round_at) => None,
-                    written = next_writes(&mut writes) => Some(written),
+                    () = sleep_until(round_at) => Woke::Round,
+                    written = next_writes(&mut writes) => Woke::Written(written),
+                    () = wake.notified() => Woke::Seen,
                 }
             } else {
-                Some(std::mem::take(&mut missed))
+                Woke::Written(std::mem::take(&mut missed))
             };
-            let timed = written.is_none();
-            // A write needs a probe that started after it. A round needs one newer than the last.
-            let due = written.unwrap_or_else(|| {
-                turn += 1;
-                let since = recent(Instant::now());
-                round(turn - 1, self.topics.len())
-                    .map(|topic| (topic, since))
-                    .collect()
-            });
+            let timed = matches!(cause, Woke::Round);
+            // A write needs a probe that started after it, unless the record waits cover the Fetch
+            // there: they read the records of the write and wake it with them. A round needs a
+            // probe newer than the last.
+            let due = match cause {
+                Woke::Missed | Woke::Seen => Vec::new(),
+                Woke::Written(written) => left.leave_covered(written, &waits),
+                Woke::Round => {
+                    turn += 1;
+                    let since = board.recent(Instant::now());
+                    round(turn - 1, self.topics.len())
+                        .map(|topic| (topic, since))
+                        .collect()
+                }
+            };
+            // Whether a probe or a record wait brought news.
+            let mut fresh = false;
             for (topic, since) in due {
                 // A probe late for the round still lands on the board for the next Fetch.
                 let probe = self.probe_topic(self.topics[topic], since, wait_until);
                 if let Some(snapshot) = probe.await {
+                    left.probed(topic, snapshot.started);
                     probes[topic] = readable(&snapshot, Instant::now());
+                    fresh = true;
                 }
             }
             if timed {
-                round_at = (Instant::now() + PROBE_INTERVAL).min(wait_until);
+                round_at = (Instant::now() + board.interval()).min(wait_until);
             }
-            if ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
+            let now = Instant::now();
+            for (&topic, wait) in &waits {
+                fresh |= raise_to_seen(&mut probes[topic], &wait.seen(now));
+                left.settle(topic, wait);
+            }
+            // The probes in hand already fell short, so only news can make the wait ready. Their
+            // size estimate can reach `min_bytes` while the read did not, and a wake with nothing
+            // new, as when a record wait ends with no records, must not end the wait on it.
+            if fresh && ready(&self.wanted, held, &probes, self.response_bytes, min_bytes) {
                 break;
             }
+            missed.extend(left.lapsed(&waits));
+            if watched {
+                self.wait_on(&mut waits, held, &probes, (&wake, &mailbox));
+            }
         }
-        probes
+        drop(waits);
+        (probes, mailbox.take())
     }
 
-    /// One answer per requested partition, in request order, and the read slot, if taken.
-    async fn read(&self, probes: &Probes) -> (Vec<PartitionData>, Option<FetchSlot>) {
-        Reader::new(self).read_all(probes).await
+    /// One answer per requested partition, in request order, and the read slot, if taken. A
+    /// partition with a run of records in `runs` from its offset on serves them with no first
+    /// poll.
+    async fn read(&self, probes: &Probes, runs: &Runs) -> (Vec<PartitionData>, Option<FetchSlot>) {
+        Reader::new(self).read_all(probes, runs).await
     }
+}
+
+/// The records that record waits read for a waiting Fetch, by topic index and partition. See
+/// [`Mailbox`].
+type Runs = HashMap<(usize, u32), Run>;
+
+/// The gateway writes that a waiting Fetch left to the record waits that cover it, by topic index
+/// and partition, each with the end of the newest. See [`WaitGuard::covered`].
+///
+/// A write names only its topic, so it stays open on each partition that the Fetch waits on there,
+/// until a record wait sees records of that partition after it, or a probe of the topic that
+/// started after it lands. One whose partition the waits stop covering first goes to a probe.
+#[derive(Debug, Default)]
+struct LeftWrites(HashMap<(usize, u32), Instant>);
+
+impl LeftWrites {
+    /// Leaves each write of `written`, a topic and the end of the write, whose topic `waits`
+    /// cover to the record waits. Returns the others, which need a probe that started after them.
+    fn leave_covered(
+        &mut self,
+        written: Vec<(usize, Instant)>,
+        waits: &BTreeMap<usize, WaitGuard>,
+    ) -> Vec<(usize, Instant)> {
+        let mut due = Vec::new();
+        for (topic, at) in written {
+            let Some(wait) = waits.get(&topic).filter(|wait| wait.covered()) else {
+                due.push((topic, at));
+                continue;
+            };
+            for from in wait.partitions() {
+                let newest = self.0.entry((topic, from.partition)).or_insert(at);
+                *newest = (*newest).max(at);
+            }
+        }
+        due
+    }
+
+    /// Settles the writes to `topic` with a probe of it that started at `started`, each that
+    /// ended before it.
+    fn probed(&mut self, topic: usize, started: Instant) {
+        self.0
+            .retain(|&(written, _), &mut at| written != topic || started < at);
+    }
+
+    /// Settles the write to each partition of `topic` on which the record waits behind `wait` saw
+    /// records after it.
+    fn settle(&mut self, topic: usize, wait: &WaitGuard) {
+        self.0.retain(|&(written, partition), &mut at| {
+            written != topic || !wait.records_since(partition, at)
+        });
+    }
+
+    /// Takes out each write on a partition that `waits` no longer cover, as after its record wait
+    /// failed. Returns each topic of those, with the newest write, for a probe that starts after
+    /// it.
+    fn lapsed(&mut self, waits: &BTreeMap<usize, WaitGuard>) -> Vec<(usize, Instant)> {
+        let mut lapsed: BTreeMap<usize, Instant> = BTreeMap::new();
+        for ((topic, _), at) in self.0.extract_if(|&(topic, partition), _| {
+            !waits.get(&topic).is_some_and(|wait| wait.covers(partition))
+        }) {
+            let newest = lapsed.entry(topic).or_insert(at);
+            *newest = (*newest).max(at);
+        }
+        lapsed.into_iter().collect()
+    }
+}
+
+/// What woke a waiting Fetch.
+enum Woke {
+    /// Nothing: the first look, for records that a watch saw before the Fetch waited.
+    Missed,
+    /// A record watch saw a record past a partition that the Fetch waits on.
+    Seen,
+    /// Gateway writes to these topics, each with the time that it ended.
+    Written(Vec<(usize, Instant)>),
+    /// The probe round.
+    Round,
 }
 
 /// One requested partition.
@@ -779,6 +1019,77 @@ struct PollOutcome {
     page: Page,
 }
 
+/// The run of `runs` that holds the records from the offset of the partition at `position` on, in
+/// the history of its probe.
+fn kept_run<'r>(position: &Position, runs: &'r Runs) -> Option<&'r Run> {
+    let (Position::Behind { at, offset, probe }
+    | Position::Unsure { at, offset, probe }
+    | Position::Loading { at, offset, probe }) = *position
+    else {
+        return None;
+    };
+    let run = runs.get(&(at.topic, at.index))?;
+    // After the topic was made again under its name, the read polls the history of the probe.
+    (run.covers(offset) && !other_history(run.incarnation(), probe)).then_some(run)
+}
+
+/// The records of a kept run, as the answer of a poll that goes out now: at least one, and no
+/// more than `budget` bytes and [`MAX_POLL_COUNT`] records hold, as a poll of that size returns.
+/// `None` when its first page does not decode: the partition then polls in its turn.
+///
+/// The probe can be newer than the records, as after a probe round. The answer then reaches the
+/// end of the partition in the probe, so the read polls on for the records past the run.
+fn kept_outcome(run: &Run, budget: usize, probe: PartitionProbe) -> Option<PollOutcome> {
+    // Each page decodes whole, whatever offset the Fetch reads from.
+    let heavy = run.stored() >= CODEC_OFF_WORKER_BYTES;
+    let mut records = off_worker(heavy, || run_records(run))?;
+    let mut bytes = 0usize;
+    let fits = records
+        .messages
+        .iter()
+        .take(usize::try_from(MAX_POLL_COUNT).unwrap_or(usize::MAX))
+        .take_while(|message| {
+            bytes = bytes.saturating_add(stored_bytes(message));
+            bytes <= budget
+        })
+        .count()
+        .max(1);
+    records.messages.truncate(fits);
+    records.count = u32::try_from(records.messages.len()).unwrap_or(u32::MAX);
+    records.current_offset = records
+        .current_offset
+        .max(probe.high_watermark.saturating_sub(1));
+    Some(PollOutcome {
+        asked: Instant::now(),
+        page: Page::Polled(Ok(records)),
+    })
+}
+
+/// The records of `run` from the offset of its Fetch on, page after page. A page that does not
+/// decode ends them. `None` when the first page holds none or does not decode.
+fn run_records(run: &Run) -> Option<PolledMessages> {
+    let (first, rest) = run.pages().split_first()?;
+    let mut records = first.records_from(run.offset())?;
+    let mut next = first.next();
+    for page in rest {
+        let Some(more) = page.records_from(next) else {
+            break;
+        };
+        next = page.next();
+        records.current_offset = records.current_offset.max(more.current_offset);
+        records.messages.extend(more.messages);
+    }
+    Some(records)
+}
+
+/// Whether `answer` carries records.
+fn has_records(answer: &PartitionData) -> bool {
+    answer
+        .records
+        .as_ref()
+        .is_some_and(|records| !records.is_empty())
+}
+
 /// What one poll of a partition brought.
 enum Page {
     /// Iggy answered, with records or a refusal, or [`BridgeError::Timeout`] when it did not
@@ -829,29 +1140,48 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// One answer per requested partition, in request order, and the slot, if taken.
-    async fn read_all(mut self, probes: &Probes) -> (Vec<PartitionData>, Option<FetchSlot>) {
+    /// One answer per requested partition, in request order, and the slot, if taken. A partition
+    /// with a run in `runs` from its offset on serves its records in place of its first poll.
+    ///
+    /// The slot bounds the reads that decode and encode records at once, so a read takes one for
+    /// kept records too.
+    async fn read_all(
+        mut self,
+        probes: &Probes,
+        runs: &Runs,
+    ) -> (Vec<PartitionData>, Option<FetchSlot>) {
         let fetch = self.fetch;
         let positions: Vec<Position> = fetch
             .wanted
             .iter()
             .map(|want| self.place(want, probes))
             .collect();
+        // Decoded only in their turn, so a run past the budget costs nothing.
+        let kept: Vec<Option<&Run>> = if runs.is_empty() {
+            Vec::new()
+        } else {
+            positions
+                .iter()
+                .map(|position| kept_run(position, runs))
+                .collect()
+        };
         let plan = plan_first_polls(
             &fetch.wanted,
             &positions,
+            &kept,
             self.bytes_left,
             self.owes_first_record,
         );
         let mut ahead = ReadAhead::new(plan);
-        if ahead.has_polls() {
+        if ahead.has_polls() || kept.iter().any(Option::is_some) {
             // With no slot by the deadline, each read finds none in its turn either.
-            self.client().await;
+            let _: Option<FetchClient> = self.client().await;
         }
         let mut answers = Vec::with_capacity(fetch.wanted.len());
         let mut empty = Vec::new();
         for (index, (want, position)) in fetch.wanted.iter().zip(positions).enumerate() {
             self.start_ahead(&mut ahead, index);
+            let run = kept.get(index).copied().flatten();
             let read = match position {
                 Position::Refused(code) => Read::Done(refused(want.partition, code)),
                 Position::CaughtUp { at, probe } => {
@@ -860,12 +1190,18 @@ impl<'a> Reader<'a> {
                 }
                 Position::Behind { at, offset, probe } => {
                     let polled = Polled::new(offset, probe.high_watermark);
-                    let first = ahead.take(index).await;
+                    let first = match self.kept(want, probe, run) {
+                        Some(outcome) => Some(outcome),
+                        None => ahead.take(index).await,
+                    };
                     self.read(want, at, offset, probe, polled, first).await
                 }
                 Position::Unsure { at, offset, probe }
                 | Position::Loading { at, offset, probe } => {
-                    let first = ahead.take(index).await;
+                    let first = match self.kept(want, probe, run) {
+                        Some(outcome) => Some(outcome),
+                        None => ahead.take(index).await,
+                    };
                     self.settle(want, at, offset, probe, first).await
                 }
             };
@@ -880,9 +1216,13 @@ impl<'a> Reader<'a> {
         }
         if !empty.is_empty() {
             // The probes can wait behind other probes, and every Fetch needs a slot to poll. The
-            // next read takes one again.
-            self.slot = None;
+            // next read takes one again. So does this read, for the records that it serves: the
+            // slot bounds the responses that are built at once.
+            let serves = self.slot.take().is_some() && answers.iter().any(has_records);
             self.decide(&mut answers, &empty).await;
+            if serves {
+                self.slot = fetch.bridge.fetch_slot(fetch.give_up_at).await;
+            }
         }
         (answers, self.slot)
     }
@@ -1001,13 +1341,30 @@ impl<'a> Reader<'a> {
         self.slot.as_ref().map(FetchSlot::client)
     }
 
+    /// The records of `run`, which record waits read, for `want` in its turn, in place of its
+    /// first poll. `None` without a run or a slot, or when its budget can serve no record: the
+    /// read then decodes nothing it would not serve, as it polls for nothing.
+    fn kept(
+        &self,
+        want: &Wanted<'_>,
+        probe: PartitionProbe,
+        run: Option<&Run>,
+    ) -> Option<PollOutcome> {
+        let run = run.filter(|_| self.slot.is_some())?;
+        let budget = want.max_bytes.min(self.bytes_left);
+        if !worth_polling(self.owes_first_record, budget, probe.average_size) {
+            return None;
+        }
+        kept_outcome(run, budget, probe)
+    }
+
     /// Ends this connection's spell at `at`: it just read there in range.
     fn placed(&self, want: &Wanted<'_>, at: ProbeAt) {
         forget_unplaced(&self.fetch.connection.unplaced, want.topic, at.index);
     }
 
     /// Polls one partition that has records waiting, and answers with what its budget holds.
-    /// `first` stands in for its first poll.
+    /// `first_poll` stands in for its first poll.
     async fn read(
         &mut self,
         want: &Wanted<'_>,
@@ -1015,7 +1372,7 @@ impl<'a> Reader<'a> {
         offset: u64,
         probe: PartitionProbe,
         mut polled: Polled,
-        mut first: Option<PollOutcome>,
+        mut first_poll: Option<PollOutcome>,
     ) -> Read {
         let budget = want.max_bytes.min(self.bytes_left);
         if worth_polling(self.owes_first_record, budget, probe.average_size) {
@@ -1024,7 +1381,7 @@ impl<'a> Reader<'a> {
                 let page_at = (polled.next, probe.high_watermark);
                 let PollOutcome { asked, page } = self
                     .poll_or(
-                        first.take(),
+                        first_poll.take(),
                         want.topic,
                         at.index,
                         page_at,
@@ -1032,6 +1389,15 @@ impl<'a> Reader<'a> {
                     )
                     .await;
                 match page {
+                    // The topic was made again under its name since the probe. Its pages and the
+                    // high watermark of the probe must not mix, so the consumer reads it again.
+                    Page::Polled(Ok(page)) if other_history(page.context().incarnation, probe) => {
+                        if polled.messages.is_empty() {
+                            let code = ERROR_NOT_LEADER_OR_FOLLOWER;
+                            return Read::Done(refused(want.partition, code));
+                        }
+                        break;
+                    }
                     Page::Stalled if polled.messages.is_empty() => {
                         return Read::Done(refused(want.partition, ERROR_NOT_LEADER_OR_FOLLOWER));
                     }
@@ -1127,6 +1493,10 @@ impl<'a> Reader<'a> {
         match page {
             Page::Unread => Read::Done(unread),
             Page::Stalled => Read::Done(refused(want.partition, ERROR_NOT_LEADER_OR_FOLLOWER)),
+            // As in `Self::read`.
+            Page::Polled(Ok(page)) if other_history(page.context().incarnation, probe) => {
+                Read::Done(refused(want.partition, ERROR_NOT_LEADER_OR_FOLLOWER))
+            }
             Page::Polled(Err(error)) => Read::Done(self.refuse(want, at, offset, &error)),
             Page::Polled(Ok(page)) if !page.messages.is_empty() => {
                 let mut polled = Polled::new(offset, probe.high_watermark);
@@ -1195,7 +1565,7 @@ impl<'a> Reader<'a> {
             EmptyPoll::Unproven => return read.unproven(want.partition, after),
             // The poll found nothing, so 6 within the grace or past it.
             EmptyPoll::Loading => {
-                sight_loading(&fetch.state.loading, topic, index, now);
+                let _: bool = sight_loading(&fetch.state.loading, topic, index, now);
                 ERROR_NOT_LEADER_OR_FOLLOWER
             }
             EmptyPoll::NotReady => {
@@ -1227,7 +1597,7 @@ impl<'a> Reader<'a> {
     ) -> PartitionData {
         let code = refusal(want.topic, error);
         if code == ERROR_UNKNOWN_SERVER_ERROR {
-            hold(
+            let _: bool = hold(
                 &self.fetch.connection.stuck_offsets,
                 want.topic,
                 at.index,
@@ -1298,16 +1668,21 @@ struct PlannedPoll {
 /// expects it to serve: one the probe cannot place may serve nothing, and the polls of the next
 /// partitions must not wait for it. [`ReadAhead`] runs at most [`POLLS_AT_ONCE`] ahead, so a read
 /// holds at most that many pages more than it serves.
+///
+/// A partition with a `kept` run, records that record waits read, plans no poll and lowers the
+/// budget by them. `kept` holds one entry per partition, or none when no partition has a run.
 fn plan_first_polls(
     wanted: &[Wanted<'_>],
     positions: &[Position],
+    kept: &[Option<&Run>],
     mut bytes_left: usize,
     mut owes_first_record: bool,
 ) -> Vec<Option<PlannedPoll>> {
     wanted
         .iter()
         .zip(positions)
-        .map(|(want, position)| {
+        .enumerate()
+        .map(|(index, (want, position))| {
             let (at, offset, probe, behind) = match *position {
                 Position::Behind { at, offset, probe } => (at, offset, probe, true),
                 Position::Unsure { at, offset, probe }
@@ -1316,6 +1691,11 @@ fn plan_first_polls(
             };
             let budget = want.max_bytes.min(bytes_left);
             if !worth_polling(owes_first_record, budget, probe.average_size) {
+                return None;
+            }
+            if let Some(run) = kept.get(index).copied().flatten() {
+                bytes_left = bytes_left.saturating_sub(run.bytes().min(budget));
+                owes_first_record = false;
                 return None;
             }
             let count = if behind {
@@ -1632,10 +2012,11 @@ impl<T> PartitionMap<T> {
         }
         match self.by_topic.get_mut(topic) {
             Some(partitions) => {
-                partitions.insert(partition, value);
+                let _: Option<T> = partitions.insert(partition, value);
             }
             None => {
-                self.by_topic
+                let _: Option<HashMap<u32, T>> = self
+                    .by_topic
                     .insert(topic.to_owned(), HashMap::from([(partition, value)]));
             }
         }
@@ -1651,7 +2032,7 @@ impl<T> PartitionMap<T> {
         let partitions = self.by_topic.get_mut(topic)?;
         let removed = partitions.remove(&partition)?;
         if partitions.is_empty() {
-            self.by_topic.remove(topic);
+            let _: Option<HashMap<u32, T>> = self.by_topic.remove(topic);
         }
         self.len -= 1;
         Some(removed)
@@ -1734,7 +2115,7 @@ impl Spells {
         }
         let mut spell = Spell::new(now);
         let sighting = spell.sight(now);
-        self.insert(topic, partition, spell, |spell| !spell.ended(now));
+        let _: Option<Spell> = self.insert(topic, partition, spell, |spell| !spell.ended(now));
         sighting
     }
 }
@@ -1868,7 +2249,7 @@ pub(crate) fn recheck(
         return;
     }
     let (bridge, records, topic) = (Arc::clone(bridge), Arc::clone(records), topic.to_owned());
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let options = PollOptions {
             count: 1,
             max_bytes: ONE_MESSAGE_MAX_BYTES,
@@ -1892,7 +2273,7 @@ pub(crate) fn recheck(
             .then(|| now.saturating_duration_since(asked));
         let poll = PollKind::Recheck;
         record_poll(&records, &topic, partition, poll, asked, answered, now);
-    });
+    }));
 }
 
 /// Claims the due re-check of `partition` of `topic`. `false` if none is due, or another request
@@ -1920,7 +2301,8 @@ pub(crate) fn record_poll(
         let mut records = records.lock().unwrap_or_else(PoisonError::into_inner);
         if records.get(topic, partition).is_none() {
             let fresh = PollRecord::new(now);
-            records.insert(topic, partition, fresh, |record| record.live(now));
+            let _: Option<PollRecord> =
+                records.insert(topic, partition, fresh, |record| record.live(now));
         }
         records
             .get_mut(topic, partition)
@@ -2122,13 +2504,14 @@ fn sight_unplaced(
     }
     let mut entry = fresh;
     let sighting = entry.spell.sight(now);
-    unplaced.insert(topic, partition, entry, |entry| !entry.spell.ended(now));
+    let _: Option<UnplacedOffset> =
+        unplaced.insert(topic, partition, entry, |entry| !entry.spell.ended(now));
     sighting
 }
 
 /// Ends the spell of `partition` of `topic`: the connection just read there in range.
 fn forget_unplaced(unplaced: &Mutex<Unplaced>, topic: &str, partition: u32) {
-    unplaced
+    let _: Option<UnplacedOffset> = unplaced
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(topic, partition);
@@ -2543,1545 +2926,4 @@ fn partition_response(partition: i32, error_code: i16) -> PartitionData {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use iggy::prelude::{HeaderKey, HeaderValue};
-    use kafka_protocol::indexmap::IndexMap;
-    use kafka_protocol::messages::TopicName;
-    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
-    use kafka_protocol::protocol::StrBytes;
-    use kafka_protocol::records::{
-        NO_PARTITION_LEADER_EPOCH, NO_PRODUCER_EPOCH, NO_PRODUCER_ID, NO_SEQUENCE,
-        RecordBatchDecoder, TimestampType,
-    };
-
-    use super::*;
-    use crate::protocol::probe_board::{Good, ProbeBoard};
-    use crate::records::{MAPPING_VERSION, TimestampWindow, VERSION_HEADER, to_iggy};
-
-    const CREATE_TIME: i64 = 1_700_000_000_123;
-    /// Every partition code Fetch sends. The Java consumer throws on 29 on purpose, and on 1
-    /// when it has no reset policy.
-    const CONSUMER_CODES: [i16; 6] = [0, 1, 3, 6, 29, -1];
-
-    const fn probe(high_watermark: u64, average_size: u64) -> PartitionProbe {
-        PartitionProbe {
-            high_watermark,
-            average_size,
-            messages_count: if average_size == 0 { 0 } else { high_watermark },
-        }
-    }
-
-    /// A message at `offset` holding `value`, as Produce stores it.
-    fn stored(offset: u64, value: &[u8]) -> IggyMessage {
-        let record = Record {
-            transactional: false,
-            control: false,
-            delete_horizon: false,
-            partition_leader_epoch: NO_PARTITION_LEADER_EPOCH,
-            producer_id: NO_PRODUCER_ID,
-            producer_epoch: NO_PRODUCER_EPOCH,
-            timestamp_type: TimestampType::Creation,
-            offset: 0,
-            sequence: NO_SEQUENCE,
-            timestamp: CREATE_TIME,
-            key: None,
-            value: Some(Bytes::copy_from_slice(value)),
-            headers: IndexMap::new(),
-        };
-        let window = TimestampWindow::of(std::slice::from_ref(&record));
-        let mut message = to_iggy(&record, window).unwrap();
-        message.header.offset = offset;
-        message
-    }
-
-    /// A message that claims a mapping version this build does not read.
-    fn unmappable(offset: u64) -> IggyMessage {
-        let mut headers = BTreeMap::new();
-        headers.insert(
-            HeaderKey::try_from(VERSION_HEADER).unwrap(),
-            HeaderValue::try_from(&[MAPPING_VERSION + 1][..]).unwrap(),
-        );
-        let mut message = IggyMessage::builder()
-            .payload(Bytes::from_static(b"v"))
-            .user_headers(headers)
-            .build()
-            .unwrap();
-        message.header.offset = offset;
-        message
-    }
-
-    fn offsets(mut batch: Bytes) -> Vec<i64> {
-        RecordBatchDecoder::decode_all(&mut batch)
-            .unwrap()
-            .into_iter()
-            .flat_map(|set| set.records)
-            .map(|record| record.offset)
-            .collect()
-    }
-
-    /// Partition `partition` of the first topic probed.
-    fn want(partition: i32, fetch_offset: i64) -> Wanted<'static> {
-        Wanted {
-            entry: 0,
-            topic: "a",
-            partition,
-            fetch_offset,
-            max_bytes: 1024 * 1024,
-            probe_at: u32::try_from(partition)
-                .map(|index| ProbeAt { topic: 0, index })
-                .map_err(|_| ERROR_UNKNOWN_TOPIC_OR_PARTITION),
-        }
-    }
-
-    /// One topic, probed with `found`.
-    fn probes(found: &[(u32, PartitionProbe)]) -> Probes {
-        vec![Ok(in_hand(found, false))]
-    }
-
-    fn in_hand(found: &[(u32, PartitionProbe)], stale: bool) -> InHand {
-        InHand {
-            probe: Arc::new(found.iter().copied().collect()),
-            stale,
-        }
-    }
-
-    /// Where the probe of partition 0 of the first topic is.
-    const FIRST: ProbeAt = ProbeAt { topic: 0, index: 0 };
-
-    fn request(topics: &[(&'static str, &[i32])]) -> FetchRequest {
-        FetchRequest::default().with_topics(
-            topics
-                .iter()
-                .map(|(name, partitions)| {
-                    FetchTopic::default()
-                        .with_topic(TopicName(StrBytes::from_static_str(name)))
-                        .with_partitions(
-                            partitions
-                                .iter()
-                                .map(|&partition| {
-                                    FetchPartition::default().with_partition(partition)
-                                })
-                                .collect(),
-                        )
-                })
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn given_a_budget_when_counting_should_poll_what_fits_at_the_average_size() {
-        assert_eq!(poll_count(1000, 100, 50), 10);
-        assert_eq!(poll_count(1000, 100, 3), 3, "never more than waits");
-        assert_eq!(
-            poll_count(usize::MAX, 1, u64::MAX),
-            MAX_POLL_COUNT,
-            "never more than the cap"
-        );
-        assert_eq!(poll_count(10, 100, 50), 1, "one, in case it is owed");
-        assert_eq!(poll_count(0, 100, 50), 1);
-        assert_eq!(
-            poll_count(500, 0, 50),
-            50,
-            "no retained message to measure reads as one byte each"
-        );
-    }
-
-    #[test]
-    fn given_a_budget_when_capping_a_page_should_send_it_but_never_below_the_default_cap() {
-        let budget = 4 * 1024 * 1024;
-        assert_eq!(
-            page_max_bytes(MAX_POLL_COUNT, budget),
-            u32::try_from(budget).unwrap()
-        );
-        assert_eq!(
-            page_max_bytes(MAX_POLL_COUNT, 10),
-            DEFAULT_POLL_MAX_BYTES,
-            "a small budget still reads a default page"
-        );
-        assert_eq!(page_max_bytes(2, usize::MAX), u32::MAX);
-    }
-
-    #[test]
-    fn given_one_message_when_capping_the_page_should_send_the_smallest_cap() {
-        // No cap made the owner reserve its whole read budget for one message.
-        for budget in [0, 10, 4 * 1024 * 1024, usize::MAX] {
-            assert_eq!(
-                page_max_bytes(1, budget),
-                ONE_MESSAGE_MAX_BYTES,
-                "the first message comes whatever its size"
-            );
-        }
-    }
-
-    /// A page of messages from `first` on, one per payload size.
-    fn page(first: u64, sizes: &[usize], current_offset: u64) -> PolledMessages {
-        let messages: Vec<IggyMessage> = sizes
-            .iter()
-            .zip(first..)
-            .map(|(&size, offset)| {
-                let mut message = IggyMessage::builder()
-                    .payload(Bytes::from(vec![b'v'; size]))
-                    .build()
-                    .unwrap();
-                message.header.offset = offset;
-                message
-            })
-            .collect();
-        PolledMessages::new(
-            iggy::prelude::PartitionContext::default(),
-            0,
-            current_offset,
-            u32::try_from(messages.len()).unwrap(),
-            messages,
-        )
-    }
-
-    #[test]
-    fn given_a_new_read_when_sizing_the_first_page_should_use_the_average_up_to_the_cap() {
-        let mib = 1024 * 1024;
-        assert_eq!(
-            next_page(&Polled::new(0, 10_000), mib, 100),
-            Some(MAX_POLL_COUNT)
-        );
-        assert_eq!(next_page(&Polled::new(0, 3), mib, 100), Some(3));
-        assert_eq!(
-            next_page(&Polled::new(0, 100), 10, 100),
-            Some(1),
-            "one, in case it is owed"
-        );
-        assert_eq!(next_page(&Polled::new(5, 5), mib, 100), None, "none waits");
-    }
-
-    #[test]
-    fn given_small_messages_when_sizing_later_pages_should_grow_to_the_cap() {
-        let mut polled = Polled::new(0, 10_000);
-        polled.add(page(0, &[100; 16], 9_999));
-        assert_eq!(polled.next, 16);
-        assert_eq!(
-            next_page(&polled, 1024 * 1024, 100),
-            Some(MAX_POLL_COUNT - 16)
-        );
-    }
-
-    #[test]
-    fn given_a_large_message_when_sizing_the_next_page_should_ask_for_what_fits() {
-        let mut polled = Polled::new(0, 10_000);
-        polled.add(page(0, &[100, 100, 400_000], 9_999));
-        assert_eq!(next_page(&polled, 1024 * 1024, 100), Some(1));
-        assert_eq!(next_page(&polled, 500_000, 100), None, "no room left");
-    }
-
-    #[test]
-    fn given_a_page_short_for_bytes_when_more_waits_should_read_on() {
-        let mut polled = Polled::new(0, 10_000);
-        polled.add(page(0, &[100; 3], 20_000));
-        assert_eq!(polled.high_watermark, 20_001, "the reply moves it up");
-        assert_eq!(
-            next_page(&polled, 1024 * 1024, 100),
-            Some(MAX_POLL_COUNT - 3)
-        );
-    }
-
-    #[test]
-    fn given_a_page_at_the_end_of_the_partition_when_sizing_the_next_page_should_stop() {
-        let mut polled = Polled::new(0, 10_000);
-        polled.add(page(0, &[100; 3], 2));
-        assert_eq!(next_page(&polled, 1024 * 1024, 100), None);
-        let mut polled = Polled::new(0, 10_000);
-        polled.add(page(0, &[], 2));
-        assert_eq!(
-            next_page(&polled, 1024 * 1024, 100),
-            None,
-            "an empty page ends the read"
-        );
-    }
-
-    #[test]
-    fn given_the_count_cap_when_sizing_the_next_page_should_not_pass_it() {
-        let mut polled = Polled::new(0, 10_000);
-        polled.add(page(0, &[1; 990], 9_999));
-        assert_eq!(next_page(&polled, usize::MAX, 1), Some(10));
-    }
-
-    #[test]
-    fn given_max_bytes_when_sizing_the_response_should_keep_it_within_one_frame() {
-        let frame = 8 * 1024 * 1024;
-        assert_eq!(response_bytes(52_428_800, frame), frame);
-        assert_eq!(response_bytes(1000, frame), 1000);
-        assert_eq!(response_bytes(-1, frame), 0);
-    }
-
-    #[test]
-    fn given_an_offset_when_placed_against_the_probe_should_follow_the_error_table() {
-        let found = probe(5, 10);
-        let probes = probes(&[(0, found)]);
-        let place = |partition, fetch_offset| position(&want(partition, fetch_offset), &probes);
-        assert_eq!(place(0, -1), Position::Refused(ERROR_OFFSET_OUT_OF_RANGE));
-        assert_eq!(
-            place(0, 6),
-            Position::Unsure {
-                at: FIRST,
-                offset: 6,
-                probe: found
-            },
-            "a poll decides, not a probe that may be old"
-        );
-        assert_eq!(
-            place(0, 5),
-            Position::CaughtUp {
-                at: FIRST,
-                probe: found
-            }
-        );
-        assert_eq!(
-            place(0, 0),
-            Position::Behind {
-                at: FIRST,
-                offset: 0,
-                probe: found
-            }
-        );
-        assert_eq!(
-            place(1, 0),
-            Position::Refused(ERROR_UNKNOWN_TOPIC_OR_PARTITION)
-        );
-        assert_eq!(
-            place(-1, 0),
-            Position::Refused(ERROR_UNKNOWN_TOPIC_OR_PARTITION)
-        );
-        assert_eq!(
-            position(&want(0, 0), &vec![Err(ERROR_NOT_LEADER_OR_FOLLOWER)]),
-            Position::Refused(ERROR_NOT_LEADER_OR_FOLLOWER)
-        );
-    }
-
-    #[test]
-    fn given_a_partition_that_keeps_no_message_when_placed_should_poll_before_answering() {
-        let emptied = probe(42, 0);
-        let probes = probes(&[(0, emptied)]);
-        let place = |fetch_offset| position(&want(0, fetch_offset), &probes);
-        let unsure = |offset| Position::Unsure {
-            at: FIRST,
-            offset,
-            probe: emptied,
-        };
-        assert_eq!(
-            place(42),
-            Position::CaughtUp {
-                at: FIRST,
-                probe: emptied
-            }
-        );
-        assert_eq!(place(10), unsure(10), "maybe a gap, maybe a stats miss");
-        assert_eq!(
-            place(50),
-            unsure(50),
-            "maybe past the end, maybe a stats miss"
-        );
-        assert_eq!(place(-1), Position::Refused(ERROR_OFFSET_OUT_OF_RANGE));
-        assert!(
-            !ready(&[want(0, 10)], &[false], &probes, 1024, 1),
-            "no message kept proves no gap, so the wait goes on"
-        );
-    }
-
-    #[test]
-    fn given_an_offset_past_the_probe_when_waiting_should_let_a_newer_probe_decide() {
-        let probes = probes(&[(0, probe(5, 10)), (1, probe(42, 0))]);
-        assert!(
-            !ready(&[want(0, 6)], &[false], &probes, 1024, 1),
-            "maybe caught up on an old probe, so the wait goes on"
-        );
-        assert!(
-            !ready(&[want(1, 50)], &[false], &probes, 1024, 1),
-            "no message kept, past the probe: the same"
-        );
-    }
-
-    #[test]
-    fn given_a_stale_probe_at_the_high_watermark_when_placed_should_let_a_poll_decide() {
-        let found = probe(5, 10);
-        let stale = vec![Ok(in_hand(&[(0, found)], true))];
-        assert_eq!(
-            position(&want(0, 5), &stale),
-            Position::Unsure {
-                at: FIRST,
-                offset: 5,
-                probe: found
-            },
-            "records can have come since the last good probe"
-        );
-        assert_eq!(
-            position(&want(0, 2), &stale),
-            Position::Behind {
-                at: FIRST,
-                offset: 2,
-                probe: found
-            },
-            "a poll reads it all the same"
-        );
-        assert!(
-            !ready(&[want(0, 5)], &[false], &stale, 1024, 1),
-            "the wait goes on until a newer probe or the read"
-        );
-    }
-
-    #[tokio::test]
-    async fn given_a_gateway_write_when_waiting_should_wake_for_that_topic() {
-        let board = ProbeBoard::default();
-        let mut writes = vec![board.writes("a"), board.writes("b"), board.writes("c")];
-        let quiet = tokio::time::timeout(Duration::from_millis(20), next_writes(&mut writes));
-        assert!(quiet.await.is_err(), "no write, no wake");
-        let before = Instant::now();
-        board.wrote("c");
-        board.wrote("a");
-        board.wrote("not waited on");
-        let after = Instant::now();
-        let written = tokio::time::timeout(Duration::from_secs(1), next_writes(&mut writes))
-            .await
-            .expect("the write wakes the wait");
-        let topics: Vec<usize> = written.iter().map(|&(topic, _)| topic).collect();
-        assert_eq!(topics, vec![0, 2]);
-        assert!(
-            written.iter().all(|&(_, at)| before <= at && at <= after),
-            "each with the time of its write, not of the wake"
-        );
-        let again = tokio::time::timeout(Duration::from_millis(20), next_writes(&mut writes));
-        assert!(again.await.is_err(), "each write is seen once");
-    }
-
-    #[test]
-    fn given_a_write_before_the_wait_subscribed_when_waiting_should_still_probe_that_topic() {
-        let board = ProbeBoard::default();
-        let early = board.writes("b");
-        let probed_since = Instant::now();
-        board.wrote("b");
-        let writes = vec![board.writes("a"), board.writes("b")];
-        assert!(
-            early.has_changed().unwrap(),
-            "a receiver from before the write wakes"
-        );
-        assert!(
-            !writes[1].has_changed().unwrap(),
-            "one from after it does not"
-        );
-
-        let missed = writes_since(&writes, probed_since);
-        let topics: Vec<usize> = missed.iter().map(|&(topic, _)| topic).collect();
-        assert_eq!(topics, vec![1]);
-        assert!(
-            writes_since(&writes, Instant::now()).is_empty(),
-            "a write before the probes shows in them"
-        );
-    }
-
-    #[test]
-    fn given_a_failed_refresh_when_read_should_fall_back_only_on_codes_retried_at_once() {
-        let now = Instant::now();
-        let good = Good {
-            started: now,
-            probe: Arc::new(TopicProbe::default()),
-        };
-        let failed = |code, last_good: Option<&Good>| Snapshot {
-            started: now,
-            probe: Err(code),
-            last_good: last_good.cloned(),
-        };
-        for code in [ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_UNKNOWN_SERVER_ERROR] {
-            let in_hand = readable(&failed(code, Some(&good)), now).expect("the last good probe");
-            assert!(Arc::ptr_eq(&in_hand.probe, &good.probe), "{code}");
-            assert!(in_hand.stale, "{code}: it proves no consumer caught up");
-        }
-        for code in [
-            ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            ERROR_TOPIC_AUTHORIZATION_FAILED,
-        ] {
-            assert_eq!(
-                readable(&failed(code, Some(&good)), now),
-                Err(code),
-                "{code}"
-            );
-        }
-        assert_eq!(
-            readable(&failed(ERROR_NOT_LEADER_OR_FOLLOWER, None), now),
-            Err(ERROR_NOT_LEADER_OR_FOLLOWER),
-            "no good probe to fall back to"
-        );
-        let fresh = Snapshot {
-            started: now,
-            probe: Ok(Arc::clone(&good.probe)),
-            last_good: None,
-        };
-        assert_eq!(
-            readable(&fresh, now).map(|in_hand| in_hand.stale),
-            Ok(false)
-        );
-    }
-
-    #[test]
-    fn given_a_last_good_probe_past_its_ttl_when_read_should_answer_the_failure() {
-        let started = Instant::now();
-        let failed = Snapshot {
-            started: started + LAST_GOOD_TTL,
-            probe: Err(ERROR_NOT_LEADER_OR_FOLLOWER),
-            last_good: Some(Good {
-                started,
-                probe: Arc::new(TopicProbe::default()),
-            }),
-        };
-        let just_before = started + LAST_GOOD_TTL - Duration::from_millis(1);
-        assert!(readable(&failed, just_before).is_ok());
-        assert_eq!(
-            readable(&failed, started + LAST_GOOD_TTL),
-            Err(ERROR_NOT_LEADER_OR_FOLLOWER)
-        );
-    }
-
-    #[test]
-    fn given_many_stale_topics_when_probing_should_load_the_oldest_first_up_to_the_cap() {
-        let now = Instant::now();
-        let snapshot = |age| {
-            Some(Arc::new(Snapshot {
-                started: now - Duration::from_millis(age),
-                probe: Ok(Arc::new(TopicProbe::default())),
-                last_good: None,
-            }))
-        };
-        let snapshots = [snapshot(500), None, snapshot(10), snapshot(900)];
-        assert_eq!(
-            stale_topics(&snapshots, now - Duration::from_millis(100)),
-            vec![1, 3, 0],
-            "none first, then the oldest; a new one waits"
-        );
-        let many = vec![None; MAX_ROUND_TOPICS + 5];
-        assert_eq!(stale_topics(&many, now).len(), MAX_ROUND_TOPICS);
-    }
-
-    #[test]
-    fn given_a_partition_mid_reload_when_placed_should_read_as_loading() {
-        let reloading = PartitionProbe {
-            high_watermark: 1,
-            average_size: 10,
-            messages_count: 50,
-        };
-        let probes = probes(&[(0, reloading)]);
-        for offset in [0, 1, 500] {
-            let fetch_offset = i64::try_from(offset).unwrap();
-            assert_eq!(
-                position(&want(0, fetch_offset), &probes),
-                Position::Loading {
-                    at: FIRST,
-                    offset,
-                    probe: reloading
-                }
-            );
-        }
-        assert_eq!(
-            position(&want(0, -1), &probes),
-            Position::Refused(ERROR_OFFSET_OUT_OF_RANGE),
-            "a negative offset is out of range all the same"
-        );
-        assert!(
-            !ready(&[want(0, 0)], &[false], &probes, 1024, 1),
-            "a load ends no wait: its 6 waits out the request, and past the grace the read polls"
-        );
-    }
-
-    #[test]
-    fn given_an_empty_poll_when_decided_should_trust_only_a_probe_taken_after_it() {
-        let before = probe(42, 0);
-        let empty = |high_watermark| Some(probe(high_watermark, 0));
-        let past = |high_watermark| EmptyPoll::PastEnd { high_watermark };
-        assert_eq!(
-            empty_poll(10, before, empty(42)),
-            EmptyPoll::Unproven,
-            "no message kept: retention, or a replica that lost what its peers keep"
-        );
-        assert_eq!(empty_poll(10, before, empty(44)), EmptyPoll::Unproven);
-        assert_eq!(
-            empty_poll(10, before, Some(probe(42, 100))),
-            EmptyPoll::NotReady,
-            "messages kept, so the poll failed"
-        );
-        assert_eq!(empty_poll(10, before, None), EmptyPoll::Unproven);
-        assert_eq!(empty_poll(50, before, empty(42)), past(42));
-        assert_eq!(
-            empty_poll(43, before, empty(44)),
-            EmptyPoll::Unproven,
-            "a new message, not counted yet"
-        );
-        assert_eq!(empty_poll(44, before, empty(44)), EmptyPoll::Unproven);
-    }
-
-    #[test]
-    fn given_an_empty_first_poll_when_decided_should_report_only_what_the_later_probe_shows() {
-        let before = probe(42, 100);
-        let miss = Some(probe(0, 0));
-        assert_eq!(
-            empty_poll(10, before, miss),
-            EmptyPoll::PastEnd { high_watermark: 0 },
-            "(0, 0) is past the offset, though maybe a stats miss or a load: see past_end"
-        );
-        assert_eq!(
-            empty_poll(10, before, Some(probe(42, 100))),
-            EmptyPoll::NotReady,
-            "records sat there before the poll and still do"
-        );
-        assert_eq!(
-            empty_poll(10, before, Some(probe(42, 0))),
-            EmptyPoll::Unproven,
-            "no message kept is no gap: serve nothing"
-        );
-        let loading = PartitionProbe {
-            high_watermark: 1,
-            average_size: 10,
-            messages_count: 50,
-        };
-        assert_eq!(empty_poll(10, before, Some(loading)), EmptyPoll::Loading);
-        assert_eq!(
-            empty_poll(50, probe(42, 100), Some(probe(42, 100))),
-            EmptyPoll::PastEnd { high_watermark: 42 }
-        );
-        assert_eq!(
-            empty_poll(50, probe(42, 100), Some(probe(60, 100))),
-            EmptyPoll::Unproven,
-            "records came after the poll"
-        );
-    }
-
-    #[test]
-    fn given_a_spell_past_the_grace_when_sighted_again_should_warn_once() {
-        let start = Instant::now();
-        let mut spell = Spell::new(start);
-        assert!(spell.sight(start).is_new());
-        let within = spell.sight(start + Duration::from_secs(20));
-        assert!(!within.warn);
-        assert!(within.within_grace());
-        let passed = spell.sight(start + UNPLACED_GRACE);
-        assert!(passed.warn);
-        assert!(!passed.within_grace());
-        let later = spell.sight(start + UNPLACED_GRACE + Duration::from_secs(1));
-        assert!(!later.warn, "once a spell");
-        let quiet = start + UNPLACED_GRACE * 3;
-        assert!(spell.sight(quiet).is_new(), "a quiet grace ends the spell");
-        spell.sight(quiet + Duration::from_secs(20));
-        assert!(
-            spell.sight(quiet + UNPLACED_GRACE).warn,
-            "a new spell warns again"
-        );
-    }
-
-    #[test]
-    fn given_a_partition_that_reads_as_loading_when_it_stays_so_should_refuse_it_for_the_grace() {
-        let spells = Mutex::default();
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        assert!(sight_loading(&spells, "a", 0, at(0)), "a new spell");
-        assert!(sight_loading(&spells, "a", 0, at(20)));
-        assert!(sight_loading(&spells, "a", 1, at(20)), "per partition");
-        assert!(
-            !sight_loading(&spells, "a", 0, at(30)),
-            "past the grace, a poll decides"
-        );
-        assert!(
-            !sight_loading(&spells, "a", 0, at(55)),
-            "the spell goes on while probes read so"
-        );
-        assert!(
-            sight_loading(&spells, "a", 0, at(55) + UNPLACED_GRACE),
-            "a quiet grace ends the spell"
-        );
-    }
-
-    /// Records a `poll` of partition 0 of topic `a`.
-    fn report(
-        records: &Mutex<PollRecords>,
-        poll: PollKind,
-        asked: Instant,
-        answered: Option<Duration>,
-        now: Instant,
-    ) {
-        record_poll(records, "a", 0, poll, asked, answered, now);
-    }
-
-    const MILLI: Duration = Duration::from_millis(1);
-
-    #[test]
-    fn given_a_poll_with_no_answer_in_its_time_when_admitted_again_should_stall_until_a_re_check_answers()
-     {
-        let records = Mutex::default();
-        let start = Instant::now();
-        let polls = Admit::Poll(POLL_DEADLINE);
-        assert_eq!(admit(&records, "a", 0, start), polls, "never polled");
-
-        let missed = start + POLL_DEADLINE;
-        report(&records, PollKind::Read, start, None, missed);
-        let stalled = Admit::Stalled { recheck_due: false };
-        assert_eq!(admit(&records, "a", 0, missed), stalled);
-        assert_eq!(admit(&records, "a", 1, missed), polls, "per partition");
-        assert_eq!(admit(&records, "b", 0, missed), polls, "per topic");
-
-        let due = missed + RECHECK_PAUSE;
-        assert_eq!(
-            admit(&records, "a", 0, due),
-            Admit::Stalled { recheck_due: true }
-        );
-        assert!(claim_recheck(&records, "a", 0, due));
-        assert!(!claim_recheck(&records, "a", 0, due), "one at a time");
-        assert_eq!(
-            admit(&records, "a", 0, due),
-            stalled,
-            "the others answer 6 while it runs"
-        );
-
-        report(&records, PollKind::Recheck, due, Some(MILLI), due + MILLI);
-        assert_eq!(
-            admit(&records, "a", 0, due + MILLI),
-            Admit::Poll(2 * POLL_DEADLINE),
-            "an answer ends the stall, and the next page gets twice the time it missed in"
-        );
-    }
-
-    #[test]
-    fn given_a_re_check_with_no_answer_when_the_stall_lasts_should_wait_longer_for_the_next() {
-        let records = Mutex::default();
-        let start = Instant::now();
-        report(&records, PollKind::Read, start, None, start + POLL_DEADLINE);
-        let due = start + POLL_DEADLINE + recheck_pause(1);
-        assert!(claim_recheck(&records, "a", 0, due));
-
-        let missed = due + POLL_DEADLINE;
-        report(&records, PollKind::Recheck, due, None, missed);
-        let next = missed + recheck_pause(2);
-        assert_eq!(
-            admit(&records, "a", 0, next - MILLI),
-            Admit::Stalled { recheck_due: false }
-        );
-        assert_eq!(
-            admit(&records, "a", 0, next),
-            Admit::Stalled { recheck_due: true }
-        );
-
-        assert!(claim_recheck(&records, "a", 0, next));
-        report(&records, PollKind::Recheck, next, Some(MILLI), next + MILLI);
-        assert_eq!(
-            admit(&records, "a", 0, next + MILLI),
-            Admit::Poll(2 * POLL_DEADLINE),
-            "a re-check that misses leaves the time of the next page alone"
-        );
-    }
-
-    #[test]
-    fn given_misses_in_a_row_when_pausing_should_double_the_pause_up_to_the_cap() {
-        let pauses = [1, 2, 3, 4, 5, 6, u32::MAX].map(recheck_pause);
-        let seconds = |millis| Duration::from_millis(millis);
-        assert_eq!(
-            pauses,
-            [500, 1000, 2000, 4000, 8000, 8000, 8000].map(seconds),
-        );
-        assert_eq!(recheck_pause(1), RECHECK_PAUSE);
-        assert_eq!(recheck_pause(u32::MAX), MAX_RECHECK_PAUSE);
-    }
-
-    #[test]
-    fn given_a_poll_that_went_out_before_an_answer_when_it_misses_should_not_stall_the_partition() {
-        let records = Mutex::default();
-        let old = Instant::now();
-        let newer = old + Duration::from_millis(100);
-        report(&records, PollKind::Read, newer, Some(MILLI), newer + MILLI);
-        report(&records, PollKind::Read, old, None, old + POLL_DEADLINE);
-        assert_eq!(
-            admit(&records, "a", 0, old + POLL_DEADLINE),
-            Admit::Poll(POLL_DEADLINE),
-            "a poll that went out later answered, so the partition answers"
-        );
-    }
-
-    #[test]
-    fn given_polls_that_miss_together_when_reported_should_count_one_miss() {
-        let records = Mutex::default();
-        let start = Instant::now();
-        let missed = start + POLL_DEADLINE;
-        report(&records, PollKind::Read, start, None, missed);
-        let later = start + Duration::from_millis(10);
-        report(&records, PollKind::Read, later, None, later + POLL_DEADLINE);
-
-        assert_eq!(
-            admit(&records, "a", 0, missed + recheck_pause(1)),
-            Admit::Stalled { recheck_due: true },
-            "the pause after one miss"
-        );
-        assert!(claim_recheck(&records, "a", 0, missed + recheck_pause(1)));
-        let answered = missed + recheck_pause(1) + MILLI;
-        report(&records, PollKind::Recheck, answered, Some(MILLI), answered);
-        assert_eq!(
-            admit(&records, "a", 0, answered),
-            Admit::Poll(2 * POLL_DEADLINE),
-            "the time of the next page doubled once"
-        );
-    }
-
-    #[test]
-    fn given_a_re_check_that_misses_after_an_older_page_answered_should_leave_the_partition_answering()
-     {
-        let records = Mutex::default();
-        let start = Instant::now();
-        report(&records, PollKind::Read, start, None, start + POLL_DEADLINE);
-        let due = start + POLL_DEADLINE + RECHECK_PAUSE;
-        assert!(claim_recheck(&records, "a", 0, due));
-        // A slow page from before the stall lands, so Iggy answers.
-        let took = due + MILLI - start;
-        report(&records, PollKind::Read, start, Some(took), due + MILLI);
-        report(&records, PollKind::Recheck, due, None, due + POLL_DEADLINE);
-        assert!(
-            matches!(admit(&records, "a", 0, due + POLL_DEADLINE), Admit::Poll(_)),
-            "the re-check went out before that answer, so its miss is old news"
-        );
-    }
-
-    #[test]
-    fn given_slow_pages_when_they_answer_should_give_the_next_poll_twice_their_time_up_to_the_cap()
-    {
-        let records = Mutex::default();
-        let mut now = Instant::now();
-        let mut answer = |took: Duration| {
-            report(&records, PollKind::Read, now, Some(took), now + took);
-            now += took;
-            admit(&records, "a", 0, now)
-        };
-        let seconds = Duration::from_secs;
-        assert_eq!(answer(seconds(3)), Admit::Poll(seconds(6)));
-        assert_eq!(answer(seconds(9)), Admit::Poll(MAX_POLL_ALLOWANCE));
-        assert_eq!(answer(MILLI), Admit::Poll(POLL_DEADLINE), "a fast page");
-    }
-
-    #[test]
-    fn given_pages_that_miss_while_iggy_answers_when_re_checked_should_double_their_time_up_to_the_cap()
-     {
-        let records = Mutex::default();
-        let mut now = Instant::now();
-        let mut allowances = Vec::new();
-        for _ in 0..4 {
-            let Admit::Poll(allowance) = admit(&records, "a", 0, now) else {
-                panic!("the stall ended");
-            };
-            allowances.push(allowance);
-            report(&records, PollKind::Read, now, None, now + allowance);
-            now += allowance + recheck_pause(1);
-            assert!(claim_recheck(&records, "a", 0, now));
-            report(&records, PollKind::Recheck, now, Some(MILLI), now + MILLI);
-            now += MILLI;
-        }
-        let seconds = Duration::from_secs;
-        assert_eq!(
-            allowances,
-            [POLL_DEADLINE, seconds(4), seconds(8), MAX_POLL_ALLOWANCE]
-        );
-        assert_eq!(
-            admit(&records, "a", 0, now),
-            Admit::Poll(MAX_POLL_ALLOWANCE)
-        );
-    }
-
-    /// Each first poll that [`plan_first_polls`] plans for `wanted`, as its count and byte cap.
-    fn planned(
-        wanted: &[Wanted<'_>],
-        found: &[(u32, PartitionProbe)],
-        bytes_left: usize,
-    ) -> Vec<Option<(u32, u32)>> {
-        let probes = probes(found);
-        let positions: Vec<Position> = wanted.iter().map(|want| position(want, &probes)).collect();
-        plan_first_polls(wanted, &positions, bytes_left, true)
-            .into_iter()
-            .map(|poll| poll.map(|poll| (poll.options.count, poll.options.max_bytes)))
-            .collect()
-    }
-
-    const MIB: u32 = 1024 * 1024;
-
-    #[test]
-    fn given_partitions_with_records_waiting_when_planning_first_polls_should_spend_the_budget_in_request_order()
-     {
-        // 100 kB waits in each, at 100 bytes a record.
-        let found = [
-            (0, probe(1000, 100)),
-            (1, probe(1000, 100)),
-            (2, probe(1000, 100)),
-        ];
-        let wanted = [want(0, 0), want(1, 0), want(2, 0)];
-        assert_eq!(
-            planned(&wanted, &found, 150_000),
-            vec![
-                Some((1000, MIB)),
-                Some((500, MIB)),
-                // The two before it spend the budget, and a record is no longer owed.
-                None,
-            ]
-        );
-    }
-
-    #[test]
-    fn given_partitions_the_probe_cannot_place_when_planning_first_polls_should_poll_each_without_spending_the_budget()
-     {
-        let found = [
-            (0, probe(1000, 0)),
-            (1, probe(1000, 100)),
-            (2, probe(1000, 100)),
-            (3, probe(1000, 100)),
-        ];
-        // No stats, past the end, caught up, missing, and records waiting.
-        let wanted = [
-            want(0, 5),
-            want(1, 2000),
-            want(2, 1000),
-            want(5, 0),
-            want(3, 0),
-        ];
-        assert_eq!(
-            planned(&wanted, &found, 150_000),
-            vec![
-                Some((1000, MIB)),
-                Some((1000, MIB)),
-                None,
-                None,
-                // The whole budget is still there.
-                Some((1000, MIB)),
-            ]
-        );
-    }
-
-    #[test]
-    fn given_no_budget_left_when_planning_first_polls_should_still_poll_for_the_record_owed() {
-        let found = [(0, probe(1000, 100)), (1, probe(1000, 100))];
-        let wanted = [want(0, 0), want(1, 0)];
-        assert_eq!(
-            planned(&wanted, &found, 0),
-            vec![Some((1, ONE_MESSAGE_MAX_BYTES)), None],
-            "the first record is owed past every limit, and once polled for, it is not owed again"
-        );
-    }
-
-    #[test]
-    fn given_repeated_sightings_when_counted_should_report_only_the_first_of_each_spell() {
-        let spells = Mutex::default();
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        assert!(sight_first(&spells, "a", 0, at(0)), "a new spell");
-        assert!(!sight_first(&spells, "a", 0, at(1)));
-        assert!(sight_first(&spells, "a", 1, at(1)), "per partition");
-        assert!(!sight_first(&spells, "a", 0, at(20)));
-        assert!(
-            sight_first(&spells, "a", 0, at(20) + UNPLACED_GRACE),
-            "a quiet grace ends the spell"
-        );
-    }
-
-    #[test]
-    fn given_an_offset_past_the_end_when_it_stays_so_should_answer_6_for_the_grace_then_1() {
-        let unplaced = Mutex::default();
-        let start = Instant::now();
-        let code = |seconds, offset| {
-            past_end(
-                &unplaced,
-                "a",
-                0,
-                offset,
-                42,
-                false,
-                start + Duration::from_secs(seconds),
-            )
-        };
-        assert_eq!(
-            code(0, 50),
-            ERROR_NOT_LEADER_OR_FOLLOWER,
-            "maybe a node that lags"
-        );
-        assert_eq!(code(20, 50), ERROR_NOT_LEADER_OR_FOLLOWER);
-        assert_eq!(
-            code(30, 50),
-            ERROR_OFFSET_OUT_OF_RANGE,
-            "still past the end after the grace"
-        );
-        assert_eq!(
-            code(31, 60),
-            ERROR_NOT_LEADER_OR_FOLLOWER,
-            "another offset starts over"
-        );
-    }
-
-    #[test]
-    fn given_no_offset_past_0_when_an_offset_stays_past_it_should_never_answer_1() {
-        let unplaced = Mutex::default();
-        let start = Instant::now();
-        for seconds in [0, 20, 40, 60, 80] {
-            let now = start + Duration::from_secs(seconds);
-            for high_watermark in [0, 1] {
-                assert_eq!(
-                    past_end(&unplaced, "a", 0, 50, high_watermark, false, now),
-                    ERROR_NOT_LEADER_OR_FOLLOWER,
-                    "end {high_watermark} at {seconds} s: a load, a fence or a stats miss reads so"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn given_two_connections_when_one_waits_out_its_grace_should_leave_the_other_its_own() {
-        let (first, second) = (Mutex::default(), Mutex::default());
-        let start = Instant::now();
-        let late = start + UNPLACED_GRACE;
-        past_end(&first, "a", 0, 50, 42, false, start);
-        past_end(
-            &first,
-            "a",
-            0,
-            50,
-            42,
-            false,
-            start + Duration::from_secs(20),
-        );
-        assert_eq!(
-            past_end(&first, "a", 0, 50, 42, false, late),
-            ERROR_OFFSET_OUT_OF_RANGE
-        );
-        assert_eq!(
-            past_end(&second, "a", 0, 50, 42, false, late),
-            ERROR_NOT_LEADER_OR_FOLLOWER,
-            "its grace starts at its own first sighting"
-        );
-    }
-
-    #[test]
-    fn given_an_offset_past_the_end_of_a_shadow_should_answer_6_past_the_grace() {
-        let unplaced = Mutex::default();
-        let start = Instant::now();
-        for seconds in (0..=300).step_by(20) {
-            let now = start + Duration::from_secs(seconds);
-            assert_eq!(
-                past_end(&unplaced, "dc-a.orders", 0, 50, 42, true, now),
-                ERROR_NOT_LEADER_OR_FOLLOWER,
-                "the group committed 50 in dc-a, and the shadow reaches it later"
-            );
-        }
-        let codes: Vec<i16> = [0, 20, 30]
-            .map(|seconds| {
-                let now = start + Duration::from_secs(seconds);
-                past_end(&unplaced, "orders", 0, 50, 42, false, now)
-            })
-            .into();
-        assert_eq!(
-            codes.last(),
-            Some(&ERROR_OFFSET_OUT_OF_RANGE),
-            "a topic of this datacenter"
-        );
-    }
-
-    #[test]
-    fn given_a_read_in_range_or_another_cause_when_a_spell_runs_should_start_the_grace_over() {
-        let unplaced = Mutex::default();
-        let start = Instant::now();
-        let late = start + UNPLACED_GRACE;
-        past_end(&unplaced, "a", 0, 50, 42, false, start);
-        forget_unplaced(&unplaced, "a", 0);
-        assert_eq!(
-            past_end(&unplaced, "a", 0, 50, 42, false, late),
-            ERROR_NOT_LEADER_OR_FOLLOWER,
-            "a read in range ended the spell"
-        );
-
-        let not_ready = late + Duration::from_secs(1);
-        let sighting = sight_unplaced(&unplaced, "a", 0, 50, Cause::NotReady, not_ready);
-        assert!(sighting.is_new(), "another cause starts a new spell");
-        assert_eq!(
-            past_end(&unplaced, "a", 0, 50, 42, false, late + UNPLACED_GRACE),
-            ERROR_NOT_LEADER_OR_FOLLOWER,
-            "and so does the past end that follows it"
-        );
-    }
-
-    #[test]
-    fn given_a_partition_map_when_removing_should_drop_a_topic_left_empty() {
-        let mut map = PartitionMap::default();
-        assert_eq!(map.remove("a", 0), None::<bool>, "nothing to remove");
-        map.insert("a", 0, true, |_| true);
-        map.insert("a", 1, true, |_| true);
-        assert_eq!(map.remove("a", 0), Some(true));
-        assert_eq!(map.remove("a", 0), None);
-        assert_eq!(map.remove("a", 1), Some(true));
-        assert!(map.by_topic.is_empty(), "an empty topic goes too");
-        assert_eq!(map.len, 0);
-    }
-
-    #[test]
-    fn given_a_spent_budget_when_no_record_is_owed_should_skip_the_poll() {
-        assert!(!worth_polling(false, 0, 0), "nothing fits, nothing owed");
-        assert!(
-            !worth_polling(false, 99, 100),
-            "a message of the average size does not fit"
-        );
-        assert!(worth_polling(false, 100, 100));
-        assert!(
-            worth_polling(false, 1, 0),
-            "no message kept to measure reads as one byte each"
-        );
-        assert!(
-            worth_polling(true, 0, 100),
-            "a record is owed past every limit"
-        );
-    }
-
-    #[test]
-    fn given_bridge_errors_when_mapped_should_send_only_codes_the_consumer_knows() {
-        let table = [
-            (BridgeError::Timeout, ERROR_NOT_LEADER_OR_FOLLOWER),
-            (
-                BridgeError::Iggy(IggyError::TransientNotCommitted),
-                ERROR_NOT_LEADER_OR_FOLLOWER,
-            ),
-            (
-                BridgeError::Iggy(IggyError::HistoryUnavailable),
-                ERROR_NOT_LEADER_OR_FOLLOWER,
-            ),
-            (
-                BridgeError::Iggy(IggyError::Disconnected),
-                ERROR_NOT_LEADER_OR_FOLLOWER,
-            ),
-            (
-                BridgeError::Iggy(IggyError::Unauthenticated),
-                ERROR_NOT_LEADER_OR_FOLLOWER,
-            ),
-            (
-                BridgeError::Iggy(IggyError::Unauthorized),
-                ERROR_TOPIC_AUTHORIZATION_FAILED,
-            ),
-            (
-                BridgeError::Iggy(IggyError::TopicNameNotFound(
-                    "orders".to_string(),
-                    "kafka".to_string(),
-                )),
-                ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            ),
-            (
-                BridgeError::PartitionOutOfRange {
-                    topic: "orders".to_string(),
-                    partition: 5,
-                    partitions_count: 1,
-                },
-                ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            ),
-            (
-                BridgeError::InvalidKafkaTopicName {
-                    kafka_topic: "bad name".to_string(),
-                    reason: "space".to_string(),
-                },
-                ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            ),
-            (
-                BridgeError::Iggy(IggyError::InvalidCredentials),
-                ERROR_UNKNOWN_SERVER_ERROR,
-            ),
-            (
-                BridgeError::PartitionCountMismatch {
-                    topic: "orders".to_string(),
-                    existing: 1,
-                    requested: 2,
-                },
-                ERROR_UNKNOWN_SERVER_ERROR,
-            ),
-        ];
-        for (error, expected) in table {
-            let code = fetch_code(&error);
-            assert_eq!(code, expected, "{error}");
-            assert!(
-                CONSUMER_CODES.contains(&code),
-                "{code} makes the Java consumer throw"
-            );
-        }
-    }
-
-    #[test]
-    fn given_session_fields_when_checked_should_accept_only_a_full_request() {
-        let with = |session_id, session_epoch| {
-            request(&[])
-                .with_session_id(session_id)
-                .with_session_epoch(session_epoch)
-        };
-        assert!(is_full(6, &with(7, 3)), "no sessions before v7");
-        assert!(is_full(7, &with(0, INITIAL_EPOCH)));
-        assert!(is_full(12, &with(0, FINAL_EPOCH)));
-        assert!(
-            is_full(12, &with(5, INITIAL_EPOCH)),
-            "closes session 5 and asks for a new one"
-        );
-        assert!(!is_full(7, &with(5, 1)));
-        assert!(!is_full(12, &with(5, 9)));
-        assert!(!is_full(12, &with(0, -2)));
-    }
-
-    #[test]
-    fn given_a_record_past_every_limit_when_owed_should_still_return_it() {
-        let messages = [stored(0, &[b'a'; 1024]), stored(1, &[b'b'; 1024])];
-
-        let owed = encode_records(&messages, 0, 10, true).unwrap();
-        assert_eq!(offsets(owed), vec![0], "exactly the first record");
-
-        let not_owed = encode_records(&messages, 0, 10, false).unwrap();
-        assert!(not_owed.is_empty(), "no records rather than a cut batch");
-    }
-
-    #[test]
-    fn given_a_budget_when_encoding_should_stop_before_passing_it() {
-        let messages: Vec<IggyMessage> =
-            (0..10).map(|offset| stored(offset, &[b'v'; 100])).collect();
-
-        let batch = encode_records(&messages, 0, 500, false).unwrap();
-        assert!(batch.len() <= 500, "{} bytes", batch.len());
-        let served = offsets(batch);
-        assert!(!served.is_empty() && served.len() < 10);
-        assert_eq!(served, (0..).take(served.len()).collect::<Vec<i64>>());
-    }
-
-    #[test]
-    fn given_messages_below_the_fetch_offset_when_encoding_should_skip_them() {
-        let messages = [stored(3, b"a"), stored(4, b"b"), stored(5, b"c")];
-        let batch = encode_records(&messages, 4, usize::MAX, false).unwrap();
-        assert_eq!(offsets(batch), vec![4, 5]);
-    }
-
-    #[test]
-    fn given_an_unmappable_message_when_it_comes_first_should_fail_the_partition() {
-        let messages = [unmappable(0), stored(1, b"b")];
-        assert!(matches!(
-            encode_records(&messages, 0, usize::MAX, true),
-            Err(RecordCodecError::MappingVersion(_))
-        ));
-    }
-
-    #[test]
-    fn given_an_unmappable_message_after_others_should_serve_the_ones_before_it() {
-        let messages = [
-            stored(0, b"a"),
-            stored(1, b"b"),
-            unmappable(2),
-            stored(3, b"d"),
-        ];
-        let batch = encode_records(&messages, 0, usize::MAX, true).unwrap();
-        assert_eq!(
-            offsets(batch),
-            vec![0, 1],
-            "the next Fetch starts at the bad one"
-        );
-    }
-
-    #[test]
-    fn given_a_partition_named_twice_when_answered_should_answer_it_once() {
-        let request = request(&[("a", &[0, 1]), ("b", &[0]), ("a", &[1, 2])]);
-        let (wanted, _) = wanted(&request);
-        let named: Vec<(&str, i32)> = wanted
-            .iter()
-            .map(|want| (want.topic, want.partition))
-            .collect();
-        assert_eq!(named, vec![("a", 0), ("a", 1), ("b", 0), ("a", 2)]);
-
-        let answers = wanted
-            .iter()
-            .map(|want| served(want.partition, 0, Bytes::new()))
-            .collect();
-        let responses = group(&request, &wanted, answers);
-        let grouped: Vec<(&str, Vec<i32>)> = responses
-            .iter()
-            .map(|topic| {
-                (
-                    topic.topic.as_str(),
-                    topic.partitions.iter().map(|p| p.partition_index).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            grouped,
-            vec![("a", vec![0, 1]), ("b", vec![0]), ("a", vec![2])],
-            "under their own request entries"
-        );
-    }
-
-    #[test]
-    fn given_repeated_topics_when_listed_should_probe_each_once_and_skip_negative_indexes() {
-        let request = request(&[("a", &[2, -1, 0]), ("b", &[-1]), ("c", &[1]), ("a", &[1])]);
-        let (wanted, topics) = wanted(&request);
-        assert_eq!(topics, vec!["a", "c"], "b has no index to probe");
-        let at = |topic, index| Ok(ProbeAt { topic, index });
-        let negative = Err(ERROR_UNKNOWN_TOPIC_OR_PARTITION);
-        assert_eq!(
-            wanted.iter().map(|want| want.probe_at).collect::<Vec<_>>(),
-            vec![at(0, 2), negative, at(0, 0), negative, at(1, 1), at(0, 1)]
-        );
-    }
-
-    #[test]
-    fn given_a_name_kafka_refuses_when_listed_should_answer_3_without_a_probe() {
-        let request = request(&[("bad name", &[0]), ("a", &[0])]);
-        let (wanted, topics) = wanted(&request);
-        assert_eq!(topics, vec!["a"]);
-        assert_eq!(wanted[0].probe_at, Err(ERROR_UNKNOWN_TOPIC_OR_PARTITION));
-        assert_eq!(wanted[1].probe_at, Ok(ProbeAt { topic: 0, index: 0 }));
-    }
-
-    #[test]
-    fn given_a_served_partition_when_built_should_report_no_transactions() {
-        let answer = served(3, 42, Bytes::new());
-        assert_eq!(answer.error_code, ERROR_NONE);
-        assert_eq!(answer.high_watermark, 42);
-        assert_eq!(answer.last_stable_offset, 42);
-        assert_eq!(answer.log_start_offset, UNKNOWN_OFFSET);
-        assert_eq!(answer.aborted_transactions, None);
-
-        let refused = refused(3, ERROR_UNKNOWN_TOPIC_OR_PARTITION);
-        assert_eq!(refused.high_watermark, UNKNOWN_OFFSET);
-        assert_eq!(refused.last_stable_offset, UNKNOWN_OFFSET);
-    }
-
-    #[test]
-    fn given_a_minus_one_when_asked_again_should_hold_the_partition_until_the_wait_ends() {
-        let stuck = Mutex::default();
-        let now = Instant::now();
-        let wait = Duration::from_millis(500);
-        let until = now + wait;
-        assert!(hold(&stuck, "a", 0, 7, now, wait), "a new stop");
-        assert!(held(&stuck, "a", 0, 7, now));
-        assert!(!held(&stuck, "a", 0, 7, until), "the hold ended");
-        assert!(!held(&stuck, "a", 0, 8, now), "another offset");
-        assert!(!held(&stuck, "a", 1, 7, now), "another partition");
-        assert!(!held(&stuck, "b", 0, 7, now), "another topic");
-        assert!(!hold(&stuck, "a", 0, 7, now, wait), "the same stop");
-        assert!(
-            hold(&stuck, "a", 0, 9, now, wait),
-            "moved on, then stopped again"
-        );
-    }
-
-    #[test]
-    fn given_a_full_partition_map_when_a_new_key_comes_should_sweep_out_the_dead_entries() {
-        let mut map = PartitionMap::default();
-        for partition in 0..MIN_SWEEP - 1 {
-            let partition = u32::try_from(partition).unwrap();
-            assert_eq!(map.insert("dead", partition, false, |_| false), None);
-        }
-        assert_eq!(map.len, MIN_SWEEP - 1, "no sweep below MIN_SWEEP");
-        map.insert("live", 0, true, |&live| live);
-
-        assert_eq!(
-            map.insert("live", 0, true, |&live| live),
-            Some(true),
-            "a replaced entry sweeps nothing"
-        );
-        assert_eq!(map.len, MIN_SWEEP);
-
-        map.insert("new", 0, true, |&live| live);
-        assert_eq!(map.get("dead", 0), None, "swept");
-        assert!(
-            !map.by_topic.contains_key("dead"),
-            "an empty topic goes too"
-        );
-        assert_eq!(map.get("live", 0), Some(&true));
-        assert_eq!(map.get("new", 0), Some(&true));
-        assert_eq!(map.len, 2);
-        assert_eq!(map.sweep_at, MIN_SWEEP);
-    }
-
-    #[test]
-    fn given_many_stuck_partitions_when_they_sweep_should_forget_only_stops_past_the_longest_wait()
-    {
-        let stuck = Mutex::default();
-        let start = Instant::now();
-        let wait = Duration::from_millis(500);
-        for partition in 0..MIN_SWEEP - 1 {
-            let partition = u32::try_from(partition).unwrap();
-            hold(&stuck, "gone", partition, 7, start, wait);
-        }
-        hold(&stuck, "retried", 0, 7, start + MAX_WAIT, wait);
-
-        // "gone" ended its hold more than MAX_WAIT ago, "retried" one second ago.
-        let now = start + MAX_WAIT + wait + Duration::from_secs(1);
-        assert!(hold(&stuck, "new", 0, 7, now, wait), "a new stop sweeps");
-        assert!(
-            !hold(&stuck, "retried", 0, 7, now, wait),
-            "a retried stop keeps its first warn"
-        );
-        assert!(
-            hold(&stuck, "gone", 0, 7, now, wait),
-            "a forgotten stop warns again"
-        );
-    }
-
-    #[test]
-    fn given_a_6_or_a_minus_one_in_hand_when_the_request_allows_a_wait_should_wait_it_out() {
-        let request = request(&[]).with_max_wait_ms(500).with_min_bytes(1);
-        for code in [ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_UNKNOWN_SERVER_ERROR] {
-            let stuck = refused(0, code);
-            assert!(waits(&request, std::slice::from_ref(&stuck)), "{code}");
-            assert!(
-                waits(&request, &[stuck.clone(), served(1, 5, Bytes::new())]),
-                "{code}"
-            );
-            assert!(
-                !waits(
-                    &request,
-                    &[stuck, served(1, 5, Bytes::from_static(b"batch"))]
-                ),
-                "records in hand"
-            );
-        }
-
-        let wanted = [want(0, 10), want(1, 5)];
-        let probes = |second| probes(&[(0, probe(20, 100)), (1, probe(second, 100))]);
-        let held = [true, false];
-        assert!(
-            !ready(&wanted, &held, &probes(5), 1024, 1),
-            "a held partition ends no wait"
-        );
-        assert!(ready(&wanted, &held, &probes(6), 1024, 1));
-    }
-
-    #[test]
-    fn given_records_below_min_bytes_when_the_request_allows_a_wait_should_wait() {
-        let request = request(&[]).with_max_wait_ms(500).with_min_bytes(100);
-        let small = served(0, 5, Bytes::from_static(b"batch"));
-        assert!(waits(&request, std::slice::from_ref(&small)));
-        let enough = served(0, 5, Bytes::from(vec![0; 100]));
-        assert!(!waits(&request, &[small, enough]), "min_bytes reached");
-        assert!(
-            !waits(
-                &request,
-                &[
-                    served(0, 5, Bytes::new()),
-                    refused(1, ERROR_UNKNOWN_TOPIC_OR_PARTITION)
-                ]
-            ),
-            "an error in hand"
-        );
-    }
-
-    #[test]
-    fn given_nothing_found_when_the_request_allows_a_wait_should_wait() {
-        let empty = [served(0, 5, Bytes::new())];
-        let request = request(&[]).with_max_wait_ms(500).with_min_bytes(1);
-        assert!(waits(&request, &empty));
-        assert!(
-            !waits(&request.clone().with_max_wait_ms(0), &empty),
-            "no wait asked for"
-        );
-        assert!(
-            !waits(&request.clone().with_min_bytes(0), &empty),
-            "zero bytes are already there"
-        );
-        assert!(!waits(&request, &[]), "no partition to wait on");
-        assert!(
-            !waits(&request, &[served(0, 5, Bytes::from_static(b"batch"))]),
-            "records in hand"
-        );
-        assert!(
-            !waits(&request, &[refused(0, ERROR_UNKNOWN_TOPIC_OR_PARTITION)]),
-            "an error in hand"
-        );
-    }
-
-    #[test]
-    fn given_new_messages_when_estimated_should_count_at_most_the_budget() {
-        assert_eq!(bytes_waiting(8, probe(10, 100), 1024), 200);
-        assert_eq!(
-            bytes_waiting(0, probe(10, 100), 500),
-            500,
-            "capped at the budget"
-        );
-        assert_eq!(
-            bytes_waiting(0, probe(10, 0), 500),
-            0,
-            "nothing retained to count"
-        );
-    }
-
-    #[test]
-    fn given_new_probes_when_waiting_should_stop_on_enough_bytes_or_a_failure() {
-        let wanted = [want(0, 10)];
-        let frame = 8 * 1024 * 1024;
-        let at = |high_watermark| probes(&[(0, probe(high_watermark, 100))]);
-
-        assert!(
-            !ready(&wanted, &[false], &at(10), frame, 1),
-            "still caught up"
-        );
-        assert!(
-            ready(&wanted, &[false], &at(11), frame, 1),
-            "one new message"
-        );
-        assert!(
-            !ready(&wanted, &[false], &at(11), frame, 1000),
-            "short of min_bytes"
-        );
-        assert!(
-            ready(
-                &wanted,
-                &[false],
-                &vec![Err(ERROR_NOT_LEADER_OR_FOLLOWER)],
-                frame,
-                1
-            ),
-            "a failed probe"
-        );
-        assert!(
-            ready(&wanted, &[false], &probes(&[]), frame, 1),
-            "the partition is gone"
-        );
-    }
-
-    #[test]
-    fn given_many_topics_when_waiting_should_probe_each_within_a_few_rounds() {
-        let mut seen = HashSet::new();
-        for turn in 0..3 {
-            let topics: Vec<usize> = round(turn, 250).collect();
-            assert_eq!(topics.len(), MAX_ROUND_TOPICS);
-            seen.extend(topics);
-        }
-        assert_eq!(seen.len(), 250, "three rounds cover 250 topics");
-
-        let mut few: Vec<usize> = round(7, 3).collect();
-        few.sort_unstable();
-        assert_eq!(few, vec![0, 1, 2], "each round covers a short list");
-        assert_eq!(round(0, 0).count(), 0);
-    }
-
-    #[test]
-    fn given_an_empty_poll_when_the_commit_ends_before_the_offset_should_read_as_caught_up() {
-        assert!(caught_up(42, 41));
-        assert!(!caught_up(42, 40), "a message may still wait");
-        assert!(!caught_up(42, 42), "past the end");
-        assert!(
-            !caught_up(1, 0),
-            "0 comes from an empty partition or a failed read too"
-        );
-        assert!(!caught_up(0, 0));
-    }
-
-    #[test]
-    fn given_a_short_wait_when_a_minus_one_holds_should_hold_one_probe_interval_at_least() {
-        let now = Instant::now();
-        assert_eq!(hold_until(now, Duration::ZERO), now + PROBE_INTERVAL);
-        assert_eq!(
-            hold_until(now, Duration::from_millis(500)),
-            now + Duration::from_millis(500)
-        );
-    }
-
-    #[test]
-    fn given_max_wait_when_converted_should_stay_between_zero_and_the_cap() {
-        assert_eq!(wait_time(500), Duration::from_millis(500));
-        assert_eq!(wait_time(-1), Duration::ZERO);
-        assert_eq!(
-            wait_time(i32::MAX),
-            Duration::from_secs(18),
-            "time left to read before the request deadline"
-        );
-    }
-}
+mod tests;

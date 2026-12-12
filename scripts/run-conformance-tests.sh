@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp | java | swift | node | cpp | php, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -38,10 +38,16 @@
 #                           are fixed, so two runs on one machine need two addresses, such as
 #                           127.0.0.2.
 #   CONFORMANCE_AGENT       a command that starts an agent, instead of the built one of <sdk>
+#   CONFORMANCE_GO_BUILD_FLAGS  flags of the go build of the Go agent, such as -race in CI
+#   PHP, PHP_CONFIG         the php and the php-config of the PHP that runs the PHP agent (default
+#                           php and php-config)
 #   CONFORMANCE_CLUSTER_PROXY_HOST  the host that the cluster advertises, where the
 #                           orchestrator proxies each node (default 127.0.1.<last octet of the host>).
 #                           Linux routes all of 127.0.0.0/8 to loopback. macOS needs an alias
 #                           first, such as: sudo ifconfig lo0 alias 127.0.1.1
+#   CARGO_TARGET_DIR        where cargo builds the C++ bridge (default a directory of the run).
+#                           CI points it at target/, which its Rust cache restores. Two runs
+#                           at once need two directories.
 
 set -Eeuo pipefail
 
@@ -71,11 +77,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp|java|swift|node|cpp|php> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust "
+SDKS=" rust go python csharp java swift node cpp php "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -260,12 +266,78 @@ wait_for "$NO_QUORUM_ADDRESS" "$WORK_DIR/no-quorum.log" "$NO_QUORUM_PID"
 wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log" "$LEADER_PID"
 wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log" "$FOLLOWER_PID"
 
+# The orchestrator starts the agent with sh -c, so each path in the command is
+# quoted, for a TMPDIR or a checkout whose path holds a space.
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
 if [[ -n "${CONFORMANCE_AGENT:-}" ]]; then
   AGENT="$CONFORMANCE_AGENT"
 else
   case "$SDK" in
     rust)
       AGENT=rust ;;
+    go)
+      # shellcheck disable=SC2086 # The flags are separate words.
+      (cd conformance/agents/go && go build ${CONFORMANCE_GO_BUILD_FLAGS:-} -o "$WORK_DIR/iggy-agent-go" .)
+      AGENT=$(shell_quote "$WORK_DIR/iggy-agent-go") ;;
+    python)
+      # The first sync builds the SDK from foreign/python, which takes minutes.
+      uv sync --quiet --project conformance/agents/python
+      # uv run finds the environment of the sync, also one that UV_PROJECT_ENVIRONMENT moved.
+      AGENT="uv run --no-sync --project conformance/agents/python python conformance/agents/python/main.py" ;;
+    csharp)
+      # The artifacts path keeps the SDK's bin and obj out of foreign/csharp.
+      dotnet build conformance/agents/csharp/IggyAgent.csproj -c Release --nologo -v quiet \
+        --artifacts-path "$WORK_DIR/csharp-agent"
+      AGENT="dotnet $(shell_quote "$WORK_DIR/csharp-agent/bin/IggyAgent/release/iggy-agent.dll")" ;;
+    java)
+      (cd conformance/agents/java && ./gradlew --no-daemon -q installDist)
+      AGENT="conformance/agents/java/build/install/iggy-conformance-agent/bin/iggy-conformance-agent" ;;
+    swift)
+      # Without a local Swift, the agent builds and runs in the Swift image of the BDD tests.
+      if command -v swift > /dev/null; then
+        swift build --package-path conformance/agents/swift/agent -Xswiftc -warnings-as-errors
+        AGENT="conformance/agents/swift/agent/.build/debug/iggy-agent"
+      else
+        # The image ID of this build, because a parallel run can move the tag.
+        image=$(docker build --quiet -f conformance/agents/swift/Dockerfile -t iggy-conformance-swift .)
+        AGENT="docker run -i --rm --network host $image"
+      fi ;;
+    node)
+      # The agent imports the SDK from foreign/node/dist, so the SDK builds first.
+      # Each run builds both in its own copy, because the npm ci of a parallel
+      # run would empty the node_modules that this run uses. The SDK build
+      # checks its protocol tables against core/binary_protocol.
+      node_dir="$WORK_DIR/node"
+      mkdir -p "$node_dir"
+      tar -cf - --exclude=node_modules --exclude=dist \
+        foreign/node conformance/agents/node core/binary_protocol/src | tar -xf - -C "$node_dir"
+      (cd "$node_dir/foreign/node" && npm ci --silent && npm run --silent build)
+      (cd "$node_dir/conformance/agents/node" && npm ci --silent && npm run --silent build)
+      AGENT="node $(shell_quote "$node_dir/conformance/agents/node/dist/main.js")" ;;
+    cpp)
+      # Each run configures its own build tree, because the configure of a
+      # parallel run would rewrite the bridge manifest that this build reads.
+      # The debug profile of the bridge matches the dependencies of the Rust cache.
+      cmake -S conformance/agents/cpp -B "$WORK_DIR/cpp-agent" -DCMAKE_BUILD_TYPE=Debug > /dev/null
+      cmake --build "$WORK_DIR/cpp-agent" -j > /dev/null
+      AGENT=$(shell_quote "$WORK_DIR/cpp-agent/iggy-agent") ;;
+    php)
+      # The extension builds for one version of PHP. Without the PHP headers, it builds in Docker,
+      # and the agent runs there with the PHP of the BDD tests.
+      if command -v "${PHP_CONFIG:-php-config}" > /dev/null; then
+        # The configuration of the extension holds its macOS linker flags.
+        cargo build --manifest-path foreign/php/Cargo.toml --config foreign/php/.cargo/config.toml
+        extension=$(find "${CARGO_TARGET_DIR:-foreign/php/target}/debug" -maxdepth 1 \
+          \( -name libiggy_php.so -o -name libiggy_php.dylib \) -print -quit)
+        AGENT="$(shell_quote "${PHP:-php}") -d extension=$(shell_quote "$extension") conformance/agents/php/agent.php"
+      else
+        # The image ID of this build, because a parallel run can move the tag.
+        image=$(docker build --quiet -f conformance/agents/php/Dockerfile -t iggy-conformance-php .)
+        AGENT="docker run -i --rm --init --network host $image"
+      fi ;;
   esac
 fi
 

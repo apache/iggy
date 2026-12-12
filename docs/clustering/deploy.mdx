@@ -146,7 +146,7 @@ IGGY_ROOT_USERNAME=iggy
 IGGY_ROOT_PASSWORD=iggy
 ```
 
-Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. The repository ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), a real two-node cluster used by the BDD suites.
+Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. Release `server-0.10.0` ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), the real two-node cluster that the BDD suites of that release used.
 
 ### Clients outside the Docker network
 
@@ -210,17 +210,29 @@ Every other live voter retires node 2 only while its own replica link to node 2 
 
 Retiring a voter gives up any operation that only it and writes the restarted node lost held, so use it only for a voter whose disk will not return. Every voter refuses a retired node until it restarts with an empty data directory. If its old disk comes back, that node logs that it was retired and asks for its data directory to be emptied. Start it with `--fresh`, or put an empty data directory at the same node ID and replica address, and it rejoins as an in-place replacement. Do not keep `--lost-voter` in a restart service command.
 
+## Metadata voters after a transition
+
+The static roster decides the voters of the metadata group only until its first transition. A transition promotes bound learners to voters or removes a voter, and each node it touches writes `metadata.bootstrap` to its data directory before the old voters close. The file holds the old and new voters with their disks, the first primary of the new voters, how far the transition got, and the replica address of each new voter.
+
+Before the first transition, each participating disk saves the original node addresses and listener settings in `metadata.formation`. On restart the server verifies this file against the cluster, node and disk identity before validating the discovery roster. Existing epoch-zero partitions keep their original replica set. The committed transition determines who votes even if the configured roster is stale, reordered or empty.
+
+Keep both files with the data directory when backing up or moving a disk. A node with a dynamic superblock and missing transition authority waits for repair. A disk that the committed transition removed refuses to serve.
+
 ## Run the cluster test suites
 
-The cross-SDK BDD suites use a standalone server for basic features and add the two-node cluster from `bdd/docker-compose.cluster.yml` for `leader_redirection` or `all`. The script packs the debug binaries into the server image and does not build them, so build them first:
+The conformance suite runs the cluster tests. `scripts/run-conformance-tests.sh` starts a single node, a node that cannot reach quorum and a two-node cluster on fixed local ports. Then it runs the corpus in `conformance/tests` against the agent of one SDK:
+
+```bash
+cargo build --bin iggy-server --bin iggy --bin iggy-conformance
+./scripts/run-conformance-tests.sh rust
+```
+
+The cross-SDK BDD suites use a standalone server. The script packs the debug binaries into the server image and does not build them, so build them first:
 
 ```bash
 cargo build --bin iggy-server --bin iggy
 ./scripts/run-bdd-tests.sh rust
-./scripts/run-bdd-tests.sh rust basic_messaging
-./scripts/run-bdd-tests.sh rust leader_redirection
+./scripts/run-bdd-tests.sh rust deferred_polling
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `raw_command`, `session_contract`, `stream_crud`, `stream_options`, `resource_options_patch`, `metadata_changes`, `deferred_polling`, or `all`).
-
-`leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`raw_command`, `deferred_polling`, or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.

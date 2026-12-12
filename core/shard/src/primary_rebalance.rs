@@ -41,6 +41,7 @@ use consensus::{
 use iggy_binary_protocol::primitives::partition_status::{
     PartitionStatusEntry, encode_status_entries,
 };
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, HEADER_SIZE, PrepareHeader, PrimaryRebalanceHeader,
     PrimaryRebalanceKind, StartViewChangeHeader,
@@ -61,6 +62,9 @@ use std::mem;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
+/// How often the metadata primary probes each node of its group, whose
+/// replies carry the nodes' partition reports. Rounds of moves and
+/// replication scans start at most this often.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a probe answer stays evidence that its peer hears this primary.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -105,8 +109,8 @@ const PARTITION_REPLICATION_CHUNK: usize = 1024;
 #[derive(Debug, Default)]
 pub struct PartitionStatusOutbox {
     entries: RefCell<BTreeMap<u64, OutboxEntry>>,
-    /// Namespaces whose incarnation, view or in-sync nodes changed since a
-    /// reply last carried them, oldest first, each once.
+    /// Namespaces whose incarnation, epoch, view or in-sync nodes changed
+    /// since a reply last carried them, oldest first, each once.
     changes: RefCell<VecDeque<u64>>,
     cursor: Cell<Option<u64>>,
 }
@@ -137,9 +141,15 @@ impl PartitionStatusOutbox {
                 .and_modify(|held| {
                     moved = (
                         held.status.created_revision,
+                        held.status.configuration_epoch,
                         held.status.view,
                         held.status.in_sync_nodes,
-                    ) != (status.created_revision, status.view, status.in_sync_nodes);
+                    ) != (
+                        status.created_revision,
+                        status.configuration_epoch,
+                        status.view,
+                        status.in_sync_nodes,
+                    );
                 })
                 .or_insert(OutboxEntry {
                     status: *status,
@@ -177,7 +187,7 @@ impl PartitionStatusOutbox {
             entry.changed = false;
             batch.push(entry.status);
             if entry.status.in_sync_nodes == 0 {
-                entries.remove(&namespace);
+                let _: Option<OutboxEntry> = entries.remove(&namespace);
             }
         }
         let changes_sent = batch.len();
@@ -292,13 +302,22 @@ pub enum PeerReachability {
 /// group. Node local, never replicated, built on demand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerObservation {
+    /// The observed node's id.
     pub node: u8,
+    /// Whether the node answered a probe within [`PROBE_TIMEOUT`]. This node
+    /// itself is always reachable.
     pub reachability: PeerReachability,
     /// Send time of the newest probe the node answered in `metadata_view`.
     /// `None` for this node itself and for a node that has not answered.
     pub answered_at: Option<Instant>,
+    /// The metadata view in which the primary made the observation.
     pub metadata_view: u32,
+    /// Whether the node answered ready within [`PROBE_TIMEOUT`]: its metadata
+    /// consensus settled, its storage is verified and it is not leaving. For
+    /// this node itself, whether placement may use it.
     pub ready: bool,
+    /// The node's role in the metadata group: a voter with its member index,
+    /// or a learner.
     pub role: GroupRole,
 }
 
@@ -445,6 +464,16 @@ enum MovePhase {
     Transfer,
 }
 
+/// The frames one coordinator tick sends once it released its state.
+struct RebalanceSends {
+    /// Metadata probes, by member index.
+    outgoing: Vec<(u8, PrimaryRebalanceHeader)>,
+    /// Health probes, by learner node id.
+    learner_probes: Vec<(u8, PrimaryRebalanceHeader)>,
+    /// The probes that capture the commit point of each planned move.
+    captures: Vec<PrimaryRebalanceHeader>,
+}
+
 /// Only the metadata owner accepts wire frames. Partition owners receive
 /// in-process probes and grants after that owner has checked their authority.
 pub enum LocalRebalance {
@@ -466,8 +495,7 @@ impl PrimaryRebalance {
         self.replication
     }
 
-    /// Whether `header` answers the outstanding probe of a voter. A learner's
-    /// answer is recorded for health and answers no voter probe.
+    /// Whether this reply answers the outstanding probe for its disk.
     fn observe_peer(
         &mut self,
         members: &ReplicaSet,
@@ -503,7 +531,7 @@ impl PrimaryRebalance {
         peer.live_at = Some(now);
         peer.heard = true;
         peer.replied = true;
-        member.is_some()
+        true
     }
 
     /// Voters in member order, then learners.
@@ -541,6 +569,35 @@ impl PrimaryRebalance {
         voters.chain(learners)
     }
 
+    /// Follow the learners `registered` in the configuration.
+    fn sync_learners(&mut self, registered: &[Learner]) {
+        if self.learners.len() != registered.len()
+            || self
+                .learners
+                .iter()
+                .zip(registered)
+                .any(|(probed, learner)| !probed.matches(learner))
+        {
+            let mut previous = mem::take(&mut self.learners);
+            self.learners = registered
+                .iter()
+                .map(|learner| {
+                    let peer = previous
+                        .iter()
+                        .position(|probed| probed.matches(learner))
+                        .map_or_else(Peer::default, |index| previous.swap_remove(index).peer);
+                    LearnerPeer {
+                        node: learner.node,
+                        role: GroupRole::Learner {
+                            incarnation: learner.incarnation,
+                        },
+                        peer,
+                    }
+                })
+                .collect();
+        }
+    }
+
     /// A probe the bus refused never left this node, so nothing can answer it.
     /// The peer is probed again at the regular cadence, not after the timeout,
     /// and gets the reports that probe carried in the next one.
@@ -559,7 +616,7 @@ impl PrimaryRebalance {
         if self.pending.get(&namespace).is_some_and(|pending| {
             pending.phase == MovePhase::Transfer && pending.probe.nonce == nonce
         }) {
-            self.pending.remove(&namespace);
+            let _: Option<PendingMove> = self.pending.remove(&namespace);
         }
     }
 
@@ -817,6 +874,11 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants, and only the seven named here can fence the \
+                  rebalance authority; every other message leaves it"
+    )]
     pub(crate) fn fence_rebalance_authority(&self, message: &MessageBag) {
         if message.routing().1 != METADATA_GROUP {
             return;
@@ -854,7 +916,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(crate) async fn tick_primary_rebalance(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
@@ -888,349 +949,18 @@ where
             }
             return;
         }
-        let mut outgoing = Vec::new();
-        let mut learner_probes = Vec::new();
-        let mut captures = Vec::new();
         let now = self.bus.monotonic_now();
-        {
-            let mut state = self.primary_rebalance.borrow_mut();
-            let members = *consensus.members();
-            let replicas = usize::from(consensus.replica_count());
-            // Placement, liveness and backoffs are read by node id.
-            let node_slots = members
-                .nodes()
-                .iter()
-                .max()
-                .map_or(0, |node| usize::from(*node) + 1);
-            if state.view != Some(consensus.view()) {
-                let streams = metadata.mux_stm.streams();
-                let changes_sent = streams.partition_status_last_change();
-                // The failover that made this node metadata primary can also
-                // have given it partitions, and its shards may have reported
-                // them before this view started. No metadata primary relayed
-                // those, so this node's own reports count as changed after it.
-                streams.mark_partition_statuses_changed(&self.partition_status_outbox.namespaces());
-                *state = PrimaryRebalance {
-                    view: Some(consensus.view()),
-                    installed_at: consensus.installed_at(),
-                    // A partition's members never move, so placement waits to
-                    // hear from every peer rather than presume the node whose
-                    // failure started this view is ready.
-                    // Reports from before this view went out under the last
-                    // metadata primary or come round in the cycle. The changes
-                    // a failover makes come after it, so they go first.
-                    peers: vec![
-                        Peer {
-                            changes_sent,
-                            ..Peer::default()
-                        };
-                        replicas
-                    ],
-                    eligible: vec![false; node_slots],
-                    view_since: now,
-                    next_quorum_scan: now,
-                    backoffs: vec![TargetBackoff::default(); node_slots],
-                    stable_since: now,
-                    next_move: now,
-                    next_watch: now,
-                    received_probe: state.received_probe,
-                    ..PrimaryRebalance::default()
-                };
-            }
-            // Learners registered since the last tick start unprobed, kept ones
-            // keep their probe state.
-            let learners = consensus.learners();
-            let registered = learners.learners();
-            if state.learners.len() != registered.len()
-                || state
-                    .learners
-                    .iter()
-                    .zip(registered)
-                    .any(|(probed, learner)| !probed.matches(learner))
-            {
-                let mut previous = mem::take(&mut state.learners);
-                state.learners = registered
-                    .iter()
-                    .map(|learner| {
-                        let peer = previous
-                            .iter()
-                            .position(|probed| probed.matches(learner))
-                            .map_or_else(Peer::default, |index| previous.swap_remove(index).peer);
-                        LearnerPeer {
-                            node: learner.node,
-                            role: GroupRole::Learner {
-                                incarnation: learner.incarnation,
-                            },
-                            peer,
-                        }
-                    })
-                    .collect();
-            }
-            let mut changed = false;
-            let admission_opened = state.admission_opened;
-            for (replica, node) in (0..).zip(members.nodes()) {
-                let index = usize::from(replica);
-                let ready = if replica == consensus.replica() {
-                    !self.is_leaving()
-                } else {
-                    state.peers[index]
-                        .ready_at
-                        .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
-                };
-                if state.eligible[usize::from(*node)] != ready {
-                    state.eligible[usize::from(*node)] = ready;
-                    changed = true;
-                }
-                if replica == consensus.replica() || outgoing.len() == PROBES_PER_TICK {
-                    continue;
-                }
-                let peer = &mut state.peers[index];
-                let elapsed = peer.sent_at.map_or(PROBE_TIMEOUT + PROBE_INTERVAL, |sent| {
-                    now.duration_since(sent)
-                });
-                if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
-                    peer.heard = true;
-                }
-                // A backup that answered a probe sent before admission opened
-                // would otherwise wait a full interval for its own credit. The
-                // re-probe is stamped at or after the opening, so it runs once.
-                let missed_opening = peer.nonce.is_none()
-                    && admission_opened
-                        .is_some_and(|opened| peer.sent_at.is_some_and(|sent| sent < opened));
-                if !missed_opening
-                    && ((peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT)
-                        || elapsed < PROBE_INTERVAL)
-                {
-                    continue;
-                }
-                let nonce = self.next_forward_nonce(consensus.replica());
-                peer.replied &= peer.nonce.is_none();
-                peer.nonce = Some(nonce);
-                peer.sent_at = Some(now);
-                outgoing.push((replica, probe_header(consensus, nonce)));
-            }
-            for learner in &mut state.learners {
-                if learner_probes.len() == PROBES_PER_TICK {
-                    break;
-                }
-                let peer = &mut learner.peer;
-                let elapsed = peer.sent_at.map_or(PROBE_TIMEOUT + PROBE_INTERVAL, |sent| {
-                    now.duration_since(sent)
-                });
-                if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
-                    peer.heard = true;
-                }
-                if (peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT) || elapsed < PROBE_INTERVAL {
-                    continue;
-                }
-                let nonce = self.next_forward_nonce(consensus.replica());
-                peer.nonce = Some(nonce);
-                peer.sent_at = Some(now);
-                learner_probes.push((learner.node, probe_header(consensus, nonce)));
-            }
-            let readiness_known = state
-                .peers
-                .iter()
-                .enumerate()
-                .all(|(index, peer)| index == usize::from(consensus.replica()) || peer.heard);
-            // Placement readiness drops a node whose metadata consensus has not
-            // settled, which says nothing about whether it holds its
-            // partitions. Liveness is whether it answers at all.
-            let mut live = vec![false; node_slots];
-            for (replica, node) in (0..).zip(members.nodes()) {
-                live[usize::from(*node)] = replica == consensus.replica()
-                    || state.peers[usize::from(replica)]
-                        .live_at
-                        .is_some_and(|live| now.duration_since(live) <= PROBE_TIMEOUT);
-            }
-            let live_nodes = if readiness_known {
-                node_mask(&live)
-            } else {
-                u32::MAX
-            };
-            if changed {
-                state.stable_since = now;
-                state.pending.clear();
-            }
-            if changed || readiness_known != state.readiness_known {
-                state.readiness_known = readiness_known;
-                metadata.observe_replica_readiness(if readiness_known {
-                    &state.eligible
-                } else {
-                    &[]
-                });
-            }
-            // A tiered topic's partitions can land on any member, so one that
-            // is unheard in this view or whose report aged out counts against
-            // the whole cluster. Published every tick because this node's own
-            // flag can change without any peer's report changing.
-            let tiered_storage_ready = readiness_known
-                && metadata.applied_frontier().tiered_storage_ready()
-                && state.peers.iter().enumerate().all(|(index, peer)| {
-                    index == usize::from(consensus.replica())
-                        || peer
-                            .tiered_storage_ready_at
-                            .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
-                });
-            metadata.observe_tiered_storage_readiness(tiered_storage_ready);
-            if live_nodes != state.live_nodes {
-                state.live_nodes = live_nodes;
-                metadata
-                    .mux_stm
-                    .streams()
-                    .set_partition_directory_ready_nodes(live_nodes);
-            }
-            // A pass spans ticks and takes each tick's liveness and stale
-            // cutoff. Only the gauges read its counts, so churn skews them for
-            // one pass at most.
-            let continues = state.replication_pass.in_progress();
-            if readiness_known && (continues || now >= state.next_quorum_scan) {
-                if !continues {
-                    state.next_quorum_scan = now + PROBE_INTERVAL;
-                }
-                let streams = metadata.mux_stm.streams();
-                // Reports from before this view came through the last metadata
-                // primary, so they get as long as this view's own to come round.
-                let stale_before = now
-                    .checked_sub(report_stale_after(streams.partition_status_count()))
-                    .filter(|cutoff| *cutoff >= state.view_since);
-                let PrimaryRebalance {
-                    replication,
-                    replication_pass,
-                    ..
-                } = &mut *state;
-                if let Some(counts) = streams.partition_replication(
-                    &live,
-                    now,
-                    stale_before,
-                    replication_pass,
-                    PARTITION_REPLICATION_CHUNK,
-                ) {
-                    *replication = counts;
-                }
-            }
-            let PrimaryRebalance { pending, moves, .. } = &mut *state;
-            pending.retain(|_, pending| {
-                let current = metadata.partition_placement_view(
-                    pending.plan.namespace,
-                    pending.plan.created_revision,
-                );
-                let invalid = current.is_none_or(|current| current.view != pending.plan.view);
-                let expired = now.duration_since(pending.since)
-                    > match pending.phase {
-                        MovePhase::Capture | MovePhase::Probe => PROBE_TIMEOUT,
-                        // The coordinator cannot see whether the source used the
-                        // grant. Giving up before the new view shows up would
-                        // let a later round move the partition a second time.
-                        MovePhase::Transfer => TRANSFER_TIMEOUT,
-                    };
-                if !invalid && !expired {
-                    return true;
-                }
-                // The planned view ended after the grant, so watch whether
-                // the target keeps the partition.
-                if invalid && current.is_some() && pending.phase == MovePhase::Transfer {
-                    moves.push(MovedPrimary {
-                        plan: pending.plan,
-                        since: now,
-                    });
-                }
-                false
-            });
-            if now >= state.next_watch {
-                state.next_watch = now + PROBE_INTERVAL;
-                let PrimaryRebalance {
-                    moves, backoffs, ..
-                } = &mut *state;
-                moves.retain(|moved| {
-                    let target = moved.plan.target;
-                    let (Some(current), Some(backoff)) = (
-                        metadata.partition_placement_view(
-                            moved.plan.namespace,
-                            moved.plan.created_revision,
-                        ),
-                        backoffs.get_mut(usize::from(target)),
-                    ) else {
-                        return false;
-                    };
-                    if self.partition_primary_node(moved.plan.namespace.inner(), current.view)
-                        != Some(target)
-                    {
-                        backoff.record_failure(now);
-                        return false;
-                    }
-                    if now.duration_since(moved.since) >= MOVE_HOLD_INTERVAL {
-                        *backoff = TargetBackoff::default();
-                        return false;
-                    }
-                    true
-                });
-            }
-            if state.pending.len() < REBALANCE_MOVES_INFLIGHT_MAX
-                && now >= state.next_move
-                && now.duration_since(state.stable_since) >= STABLE_INTERVAL
-            {
-                state.next_move = now + PROBE_INTERVAL;
-                // After its wait, a backed-off target gets one move at a time
-                // until one holds. It also sits out as a source: it lost the
-                // primaries moved to it, so it rarely has any to give.
-                let mut candidates = state.eligible.clone();
-                for ((replica, eligible), backoff) in
-                    candidates.iter_mut().enumerate().zip(&state.backoffs)
-                {
-                    let probing = backoff.wait > Duration::ZERO
-                        && state
-                            .moves
-                            .iter()
-                            .map(|moved| moved.plan)
-                            .chain(state.pending.values().map(|pending| pending.plan))
-                            .any(|plan| usize::from(plan.target) == replica);
-                    *eligible &= !backoff.blocks(now) && !probing;
-                }
-                // Each planned move joins the moves in flight, so the next
-                // pick counts it as done and the round ends in balance.
-                let mut inflight: BTreeMap<_, _> = state
-                    .pending
-                    .iter()
-                    .map(|(namespace, pending)| (*namespace, pending.plan))
-                    .collect();
-                while inflight.len() < REBALANCE_MOVES_INFLIGHT_MAX
-                    && let Some(plan) =
-                        metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
-                {
-                    if state
-                        .backoffs
-                        .get(usize::from(plan.target))
-                        .is_some_and(|backoff| backoff.wait > Duration::ZERO)
-                        && let Some(eligible) = candidates.get_mut(usize::from(plan.target))
-                    {
-                        *eligible = false;
-                    }
-                    let mut probe =
-                        probe_header(consensus, self.next_forward_nonce(consensus.replica()));
-                    probe.kind = PrimaryRebalanceKind::SourceProbe;
-                    probe.namespace = plan.namespace.inner();
-                    probe.created_revision = plan.created_revision;
-                    probe.partition_view = plan.view;
-                    state.cursor = Some(plan.namespace);
-                    inflight.insert(plan.namespace, plan);
-                    state.pending.insert(
-                        plan.namespace,
-                        PendingMove {
-                            plan,
-                            probe,
-                            phase: MovePhase::Capture,
-                            since: now,
-                        },
-                    );
-                    captures.push(probe);
-                }
-            }
-        }
+        let RebalanceSends {
+            outgoing,
+            learner_probes,
+            captures,
+        } = self.plan_rebalance_tick(consensus, now);
         for probe in captures {
             if let Some(source) = self.partition_primary_node(probe.namespace, probe.partition_view)
             {
-                self.send_rebalance(source, probe, &[]).await;
+                // A capture the bus refused expires with its move after
+                // `PROBE_TIMEOUT`.
+                let _: bool = self.send_rebalance(source, probe, &[]).await;
             }
         }
         for (replica, probe) in outgoing {
@@ -1258,6 +988,494 @@ where
         }
     }
 
+    /// One tick of the coordinator on the ready metadata primary: refresh its
+    /// view of the peers, publish readiness, liveness and the replication
+    /// counts, and plan moves. Returns the frames to send once the state is
+    /// released.
+    fn plan_rebalance_tick(&self, consensus: &VsrConsensus<B>, now: Instant) -> RebalanceSends {
+        let metadata = self.plane.metadata();
+        let mut outgoing = Vec::new();
+        let mut learner_probes = Vec::new();
+        let mut captures = Vec::new();
+        let mut state = self.primary_rebalance.borrow_mut();
+        let members = consensus.members();
+        let replicas = usize::from(consensus.replica_count());
+        // Placement, liveness and backoffs are read by node id.
+        let node_slots = members
+            .nodes()
+            .iter()
+            .max()
+            .map_or(0, |node| usize::from(*node) + 1);
+        if state.view != Some(consensus.view()) {
+            self.restart_rebalance_view(&mut state, consensus, replicas, node_slots, now);
+        }
+        // Learners registered since the last tick start unprobed, kept ones
+        // keep their probe state.
+        let learners = consensus.learners();
+        let registered = learners.learners();
+        state.sync_learners(registered);
+        let changed = self.probe_voters(&mut state, consensus, &members, now, &mut outgoing);
+        self.probe_learners(&mut state, consensus, now, &mut learner_probes);
+        let readiness_known = state
+            .peers
+            .iter()
+            .enumerate()
+            .all(|(index, peer)| index == usize::from(consensus.replica()) || peer.heard);
+        // Placement readiness drops a node whose metadata consensus has not
+        // settled, which says nothing about whether it holds its
+        // partitions. Liveness is whether it answers at all.
+        let mut live_by_node = vec![false; node_slots];
+        for (replica, node) in (0..).zip(members.nodes()) {
+            live_by_node[usize::from(*node)] = replica == consensus.replica()
+                || state.peers[usize::from(replica)]
+                    .live_at
+                    .is_some_and(|live| now.duration_since(live) <= PROBE_TIMEOUT);
+        }
+        let live_nodes = if readiness_known {
+            node_mask(&live_by_node)
+        } else {
+            u32::MAX
+        };
+        if changed {
+            state.stable_since = now;
+            state.pending.clear();
+        }
+        if changed || readiness_known != state.readiness_known {
+            state.readiness_known = readiness_known;
+            metadata.observe_replica_readiness(if readiness_known {
+                &state.eligible
+            } else {
+                &[]
+            });
+        }
+        // Published every tick because this node's own flag can change
+        // without any peer's report changing.
+        let tiered_storage_ready = self.cluster_tiered_storage_ready(
+            &state,
+            consensus,
+            &members,
+            registered,
+            readiness_known,
+            now,
+        );
+        metadata.observe_tiered_storage_readiness(tiered_storage_ready);
+        if live_nodes != state.live_nodes {
+            state.live_nodes = live_nodes;
+            metadata
+                .mux_stm
+                .streams()
+                .set_partition_directory_ready_nodes(live_nodes);
+        }
+        self.advance_replication_pass(&mut state, &live_by_node, readiness_known, now);
+        self.expire_pending_moves(&mut state, now);
+        self.watch_moved_primaries(&mut state, now);
+        self.plan_primary_moves(&mut state, consensus, now, &mut captures);
+        RebalanceSends {
+            outgoing,
+            learner_probes,
+            captures,
+        }
+    }
+
+    /// Start coordinating the view of `consensus`, keeping only the newest
+    /// accepted metadata probe.
+    fn restart_rebalance_view(
+        &self,
+        state: &mut PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        replicas: usize,
+        node_slots: usize,
+        now: Instant,
+    ) {
+        let metadata = self.plane.metadata();
+        let streams = metadata.mux_stm.streams();
+        let changes_sent = streams.partition_status_last_change();
+        // The failover that made this node metadata primary can also
+        // have given it partitions, and its shards may have reported
+        // them before this view started. No metadata primary relayed
+        // those, so this node's own reports count as changed after it.
+        streams.mark_partition_statuses_changed(&self.partition_status_outbox.namespaces());
+        *state = PrimaryRebalance {
+            view: Some(consensus.view()),
+            installed_at: consensus.installed_at(),
+            // A partition's members never move, so placement waits to
+            // hear from every peer rather than presume the node whose
+            // failure started this view is ready.
+            // Reports from before this view went out under the last
+            // metadata primary or come round in the cycle. The changes
+            // a failover makes come after it, so they go first.
+            peers: vec![
+                Peer {
+                    changes_sent,
+                    ..Peer::default()
+                };
+                replicas
+            ],
+            eligible: vec![false; node_slots],
+            view_since: now,
+            next_quorum_scan: now,
+            backoffs: vec![TargetBackoff::default(); node_slots],
+            stable_since: now,
+            next_move: now,
+            next_watch: now,
+            received_probe: state.received_probe,
+            ..PrimaryRebalance::default()
+        };
+    }
+
+    /// Mark which members placement may use, and probe the members due for
+    /// one, at most `PROBES_PER_TICK`. Returns whether a member's readiness
+    /// changed.
+    fn probe_voters(
+        &self,
+        state: &mut PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        members: &ReplicaSet,
+        now: Instant,
+        outgoing: &mut Vec<(u8, PrimaryRebalanceHeader)>,
+    ) -> bool {
+        let mut changed = false;
+        let admission_opened = state.admission_opened;
+        for (replica, node) in (0..).zip(members.nodes()) {
+            let index = usize::from(replica);
+            let ready = if replica == consensus.replica() {
+                !self.is_leaving()
+            } else {
+                state.peers[index]
+                    .ready_at
+                    .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
+            };
+            if state.eligible[usize::from(*node)] != ready {
+                state.eligible[usize::from(*node)] = ready;
+                changed = true;
+            }
+            if replica == consensus.replica() || outgoing.len() == PROBES_PER_TICK {
+                continue;
+            }
+            let peer = &mut state.peers[index];
+            let elapsed = peer.sent_at.map_or(PROBE_TIMEOUT + PROBE_INTERVAL, |sent| {
+                now.duration_since(sent)
+            });
+            if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
+                peer.heard = true;
+            }
+            // A backup that answered a probe sent before admission opened
+            // would otherwise wait a full interval for its own credit. The
+            // re-probe is stamped at or after the opening, so it runs once.
+            let missed_opening = peer.nonce.is_none()
+                && admission_opened
+                    .is_some_and(|opened| peer.sent_at.is_some_and(|sent| sent < opened));
+            if !missed_opening
+                && ((peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT) || elapsed < PROBE_INTERVAL)
+            {
+                continue;
+            }
+            let nonce = self.next_forward_nonce(consensus.replica());
+            peer.replied &= peer.nonce.is_none();
+            peer.nonce = Some(nonce);
+            peer.sent_at = Some(now);
+            outgoing.push((replica, probe_header(consensus, nonce)));
+        }
+        changed
+    }
+
+    /// Probe the learners due for a health probe, at most `PROBES_PER_TICK`.
+    fn probe_learners(
+        &self,
+        state: &mut PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        now: Instant,
+        learner_probes: &mut Vec<(u8, PrimaryRebalanceHeader)>,
+    ) {
+        for learner in &mut state.learners {
+            if learner_probes.len() == PROBES_PER_TICK {
+                break;
+            }
+            let peer = &mut learner.peer;
+            let elapsed = peer.sent_at.map_or(PROBE_TIMEOUT + PROBE_INTERVAL, |sent| {
+                now.duration_since(sent)
+            });
+            if peer.nonce.is_some() && elapsed > PROBE_TIMEOUT {
+                peer.heard = true;
+            }
+            if (peer.nonce.is_some() && elapsed <= PROBE_TIMEOUT) || elapsed < PROBE_INTERVAL {
+                continue;
+            }
+            let nonce = self.next_forward_nonce(consensus.replica());
+            peer.nonce = Some(nonce);
+            peer.sent_at = Some(now);
+            learner_probes.push((learner.node, probe_header(consensus, nonce)));
+        }
+    }
+
+    /// Whether every node of the cluster can tier topics, as the tick
+    /// publishes it.
+    fn cluster_tiered_storage_ready(
+        &self,
+        state: &PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        members: &ReplicaSet,
+        registered: &[Learner],
+        readiness_known: bool,
+        now: Instant,
+    ) -> bool {
+        let metadata = self.plane.metadata();
+        // A tiered topic's partitions can land on any member, so one that
+        // is unheard in this view or whose report aged out counts against
+        // the whole cluster.
+        let stores_data = |peer: &Peer| {
+            peer.tiered_storage_ready_at
+                .is_some_and(|ready| now.duration_since(ready) <= PROBE_TIMEOUT)
+        };
+        readiness_known
+            && metadata.applied_frontier().tiered_storage_ready()
+            && state
+                .peers
+                .iter()
+                .enumerate()
+                .all(|(index, peer)| index == usize::from(consensus.replica()) || stores_data(peer))
+            && state
+                .learners
+                .iter()
+                .all(|learner| stores_data(&learner.peer))
+            && metadata.mux_stm.streams().read(|inner| {
+                inner.cluster.bound_nodes().all(|bound| {
+                    let node = bound.slot.get();
+                    members.member(node).is_some()
+                        || inner.cluster.removed_metadata_voter(node).is_some()
+                        || registered.iter().any(|entry| {
+                            entry.node == node && entry.incarnation == bound.bound_incarnation
+                        })
+                })
+            })
+    }
+
+    /// Take the next step of the pass that counts the cluster's partitions
+    /// short of their factor or of a write quorum.
+    fn advance_replication_pass(
+        &self,
+        state: &mut PrimaryRebalance,
+        live: &[bool],
+        readiness_known: bool,
+        now: Instant,
+    ) {
+        let metadata = self.plane.metadata();
+        // A pass spans ticks and takes each tick's liveness and stale
+        // cutoff. Only the gauges read its counts, so churn skews them for
+        // one pass at most.
+        let continues = state.replication_pass.in_progress();
+        if readiness_known && (continues || now >= state.next_quorum_scan) {
+            if !continues {
+                state.next_quorum_scan = now + PROBE_INTERVAL;
+            }
+            let streams = metadata.mux_stm.streams();
+            // Reports from before this view came through the last metadata
+            // primary, so they get as long as this view's own to come round.
+            let stale_before = now
+                .checked_sub(report_stale_after(streams.partition_status_count()))
+                .filter(|cutoff| *cutoff >= state.view_since);
+            let PrimaryRebalance {
+                replication,
+                replication_pass,
+                ..
+            } = &mut *state;
+            if let Some(counts) = streams.partition_replication(
+                live,
+                now,
+                stale_before,
+                replication_pass,
+                PARTITION_REPLICATION_CHUNK,
+            ) {
+                *replication = counts;
+            }
+        }
+    }
+
+    /// Drop the moves whose planned view ended or whose phase timed out, and
+    /// watch the target of each granted move whose view ended.
+    fn expire_pending_moves(&self, state: &mut PrimaryRebalance, now: Instant) {
+        let metadata = self.plane.metadata();
+        let PrimaryRebalance { pending, moves, .. } = &mut *state;
+        pending.retain(|_, pending| {
+            let current = metadata
+                .partition_placement_view(pending.plan.namespace, pending.plan.created_revision);
+            let invalid = current.is_none_or(|current| current.view != pending.plan.view);
+            let expired = now.duration_since(pending.since)
+                > match pending.phase {
+                    MovePhase::Capture | MovePhase::Probe => PROBE_TIMEOUT,
+                    // The coordinator cannot see whether the source used the
+                    // grant. Giving up before the new view shows up would
+                    // let a later round move the partition a second time.
+                    MovePhase::Transfer => TRANSFER_TIMEOUT,
+                };
+            if !invalid && !expired {
+                return true;
+            }
+            // The planned view ended after the grant, so watch whether
+            // the target keeps the partition.
+            if invalid && current.is_some() && pending.phase == MovePhase::Transfer {
+                moves.push(MovedPrimary {
+                    plan: pending.plan,
+                    since: now,
+                });
+            }
+            false
+        });
+    }
+
+    /// Once a probe interval, end the watch of each moved primary that its
+    /// target held for `MOVE_HOLD_INTERVAL` or lost, and back off from a
+    /// target that lost it.
+    fn watch_moved_primaries(&self, state: &mut PrimaryRebalance, now: Instant) {
+        let metadata = self.plane.metadata();
+        if now >= state.next_watch {
+            state.next_watch = now + PROBE_INTERVAL;
+            let PrimaryRebalance {
+                moves, backoffs, ..
+            } = &mut *state;
+            moves.retain(|moved| {
+                let target = moved.plan.target;
+                let (Some(current), Some(backoff)) = (
+                    metadata.partition_placement_view(
+                        moved.plan.namespace,
+                        moved.plan.created_revision,
+                    ),
+                    backoffs.get_mut(usize::from(target)),
+                ) else {
+                    return false;
+                };
+                if self.partition_primary_node(moved.plan.namespace.inner(), current.view)
+                    != Some(target)
+                {
+                    backoff.record_failure(now);
+                    return false;
+                }
+                if now.duration_since(moved.since) >= MOVE_HOLD_INTERVAL {
+                    *backoff = TargetBackoff::default();
+                    return false;
+                }
+                true
+            });
+        }
+    }
+
+    /// Plan the moves of a round when one is due, and queue the probe that
+    /// captures each source's commit point.
+    fn plan_primary_moves(
+        &self,
+        state: &mut PrimaryRebalance,
+        consensus: &VsrConsensus<B>,
+        now: Instant,
+        captures: &mut Vec<PrimaryRebalanceHeader>,
+    ) {
+        let metadata = self.plane.metadata();
+        if state.pending.len() < REBALANCE_MOVES_INFLIGHT_MAX
+            && now >= state.next_move
+            && now.duration_since(state.stable_since) >= STABLE_INTERVAL
+        {
+            state.next_move = now + PROBE_INTERVAL;
+            // After its wait, a backed-off target gets one move at a time
+            // until one holds. It also sits out as a source: it lost the
+            // primaries moved to it, so it rarely has any to give.
+            let mut candidates = state.eligible.clone();
+            for ((replica, eligible), backoff) in
+                candidates.iter_mut().enumerate().zip(&state.backoffs)
+            {
+                let probing = backoff.wait > Duration::ZERO
+                    && state
+                        .moves
+                        .iter()
+                        .map(|moved| moved.plan)
+                        .chain(state.pending.values().map(|pending| pending.plan))
+                        .any(|plan| usize::from(plan.target) == replica);
+                *eligible &= !backoff.blocks(now) && !probing;
+            }
+            // Each planned move joins the moves in flight, so the next
+            // pick counts it as done and the round ends in balance.
+            let mut inflight: BTreeMap<_, _> = state
+                .pending
+                .iter()
+                .map(|(namespace, pending)| (*namespace, pending.plan))
+                .collect();
+            while inflight.len() < REBALANCE_MOVES_INFLIGHT_MAX
+                && let Some(plan) =
+                    metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
+            {
+                if state
+                    .backoffs
+                    .get(usize::from(plan.target))
+                    .is_some_and(|backoff| backoff.wait > Duration::ZERO)
+                    && let Some(eligible) = candidates.get_mut(usize::from(plan.target))
+                {
+                    *eligible = false;
+                }
+                let mut probe =
+                    probe_header(consensus, self.next_forward_nonce(consensus.replica()));
+                probe.kind = PrimaryRebalanceKind::SourceProbe;
+                probe.namespace = plan.namespace.inner();
+                probe.created_revision = plan.created_revision;
+                // The partition kinds name the probed group's epoch.
+                probe.configuration_epoch = plan.configuration_epoch;
+                probe.partition_view = plan.view;
+                state.cursor = Some(plan.namespace);
+                let _: Option<PartitionPrimaryTransfer> = inflight.insert(plan.namespace, plan);
+                let _: Option<PendingMove> = state.pending.insert(
+                    plan.namespace,
+                    PendingMove {
+                        plan,
+                        probe,
+                        phase: MovePhase::Capture,
+                        since: now,
+                    },
+                );
+                captures.push(probe);
+            }
+        }
+    }
+
+    /// Whether `report` may commit as far as its store duty heir goes. Only an
+    /// `ObjectsSettled` store duty names an heir, and it passes only on the
+    /// metadata primary with verified storage, for an heir that is a member
+    /// other than the reporting node and can tier topics: by this node's own
+    /// state, or by its answer to a probe of this view within
+    /// [`PROBE_TIMEOUT`]. Every other report passes.
+    #[must_use]
+    pub fn store_heir_ready(&self, report: &ReportClusterTransitionRequest) -> bool {
+        let ReportClusterTransitionRequest::StoreDuty {
+            node,
+            duty: WireStoreDuty::ObjectsSettled { successor },
+        } = report
+        else {
+            return true;
+        };
+        let metadata = self.plane.metadata();
+        let Some(group) = metadata.consensus.as_ref() else {
+            return false;
+        };
+        let Some(heir) = successor.filter(|heir| heir != node) else {
+            return false;
+        };
+        let Some(member) = group.members().member(heir) else {
+            return false;
+        };
+        if !group.is_primary() || !metadata.applied_frontier().storage_verified() {
+            return false;
+        }
+        if member == group.replica() {
+            return metadata.applied_frontier().tiered_storage_ready();
+        }
+        let state = self.primary_rebalance.borrow();
+        state.view == Some(group.view())
+            && state.installed_at == group.installed_at()
+            && state
+                .peers
+                .get(usize::from(member))
+                .and_then(|peer| peer.tiered_storage_ready_at)
+                .is_some_and(|verified| {
+                    self.bus.monotonic_now().saturating_duration_since(verified) <= PROBE_TIMEOUT
+                })
+    }
+
     /// What shard 0 of the metadata primary observes of every node of the
     /// group in its current view, voters in member order and then learners.
     #[must_use]
@@ -1274,7 +1492,7 @@ where
         }
         state
             .observations(
-                consensus.members(),
+                &consensus.members(),
                 consensus.replica(),
                 self.bus.monotonic_now(),
             )
@@ -1400,7 +1618,6 @@ where
             );
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(crate) async fn on_primary_rebalance(
         &self,
         header: PrimaryRebalanceHeader,
@@ -1422,199 +1639,265 @@ where
             PrimaryRebalanceKind::MetadataProbe
             | PrimaryRebalanceKind::PartitionProbe
             | PrimaryRebalanceKind::SourceProbe => {
-                if header.replica != consensus.primary_node(header.view) {
-                    return;
-                }
-                if header.kind != PrimaryRebalanceKind::MetadataProbe && consensus_ready(consensus)
-                {
-                    self.send_local_rebalance(
-                        self.rebalance_partition_shard(header.namespace),
-                        if header.kind == PrimaryRebalanceKind::SourceProbe {
-                            LocalRebalance::Capture(header)
-                        } else {
-                            LocalRebalance::Probe(header)
-                        },
-                    );
-                    return;
-                }
-                if header.kind == PrimaryRebalanceKind::MetadataProbe {
-                    self.credit_backup_freshness(consensus, &header, now);
-                    self.record_partition_statuses(&statuses);
-                }
-                let mut reply = header;
-                if header.kind == PrimaryRebalanceKind::MetadataProbe {
-                    reply.commit = 0;
-                    reply.quorum_age_ns = PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE;
-                }
-                reply.replica = consensus.node_id();
-                reply.kind = match header.kind {
-                    PrimaryRebalanceKind::MetadataProbe => PrimaryRebalanceKind::MetadataReply,
-                    PrimaryRebalanceKind::SourceProbe => PrimaryRebalanceKind::SourceReply,
-                    _ => PrimaryRebalanceKind::PartitionReply,
-                };
-                reply.ready = u8::from(
-                    header.kind == PrimaryRebalanceKind::MetadataProbe
-                        && consensus_ready(consensus)
-                        && self.plane.metadata().applied_frontier().storage_verified()
-                        && !self.is_leaving(),
-                );
-                reply.tiered_storage_ready = u8::from(
-                    header.kind == PrimaryRebalanceKind::MetadataProbe
-                        && self
-                            .plane
-                            .metadata()
-                            .applied_frontier()
-                            .tiered_storage_ready(),
-                );
-                if header.kind == PrimaryRebalanceKind::MetadataProbe {
-                    let (statuses, unsent) = self.next_reported_statuses();
-                    if !self.send_rebalance(header.replica, reply, &statuses).await {
-                        self.partition_status_outbox
-                            .forget_unsent(&statuses, unsent);
-                    }
-                } else {
-                    self.send_rebalance(header.replica, reply, &[]).await;
-                }
+                self.on_rebalance_probe(consensus, header, &statuses, now)
+                    .await;
             }
             PrimaryRebalanceKind::MetadataReply => {
-                if consensus.is_primary() && consensus_ready(consensus) {
-                    let (answered, evidence) = {
-                        let mut state = self.primary_rebalance.borrow_mut();
-                        let answered = state.observe_peer(consensus.members(), &header, now);
-                        (
-                            answered,
-                            state.quorum_evidence(
-                                consensus.members(),
-                                consensus.replica(),
-                                consensus.quorum_replication(),
-                                now,
-                            ),
-                        )
-                    };
-                    // The next tick would reach the same verdict, but a create
-                    // prepared before it would still be admitted.
-                    if answered && header.tiered_storage_ready != 1 {
-                        self.plane
-                            .metadata()
-                            .observe_tiered_storage_readiness(false);
-                    }
-                    // Only a reply to the outstanding probe carries reports
-                    // newer than what the directory already holds.
-                    if answered {
-                        self.record_partition_statuses(&statuses);
-                        let views: Vec<_> = statuses
-                            .iter()
-                            .map(|status| metadata::impls::metadata::PartitionPlacementView {
-                                namespace: IggyNamespace::from_raw(status.namespace),
-                                created_revision: status.created_revision,
-                                view: status.view,
-                            })
-                            .collect();
-                        self.plane.metadata().observe_partition_views(&views);
-                    }
-                    if let Some(sent) = evidence
-                        && self.credit_partition_admission(
-                            consensus,
-                            now,
-                            now.saturating_duration_since(sent),
-                        )
-                    {
-                        self.primary_rebalance.borrow_mut().admission_opened = Some(now);
-                    }
-                }
+                self.on_metadata_rebalance_reply(consensus, header, &statuses, now);
             }
             PrimaryRebalanceKind::SourceReply => {
-                if !consensus.is_primary() || !consensus_ready(consensus) {
-                    return;
-                }
-                let outgoing = {
-                    let mut state = self.primary_rebalance.borrow_mut();
-                    if !state.matches_pending(&header, MovePhase::Capture, now)
-                        || Some(header.replica)
-                            != self.partition_primary_node(header.namespace, header.partition_view)
-                    {
-                        return;
-                    }
-                    let namespace = IggyNamespace::from_raw(header.namespace);
-                    if header.ready == 0 {
-                        state.pending.remove(&namespace);
-                        return;
-                    }
-                    let Some(pending) = state.pending.get_mut(&namespace) else {
-                        return;
-                    };
-                    pending.probe.commit = header.commit;
-                    pending.probe.kind = PrimaryRebalanceKind::PartitionProbe;
-                    pending.phase = MovePhase::Probe;
-                    pending.since = now;
-                    (pending.plan.target, pending.probe)
-                };
-                self.send_rebalance(outgoing.0, outgoing.1, &[]).await;
+                self.on_source_rebalance_reply(consensus, header, now).await;
             }
             PrimaryRebalanceKind::PartitionReply => {
-                if !consensus.is_primary() || !consensus_ready(consensus) {
-                    return;
-                }
-                let outgoing = {
-                    let mut state = self.primary_rebalance.borrow_mut();
-                    let namespace = IggyNamespace::from_raw(header.namespace);
-                    if !state.matches_pending(&header, MovePhase::Probe, now)
-                        || state
-                            .pending
-                            .get(&namespace)
-                            .is_none_or(|pending| pending.plan.target != header.replica)
-                    {
-                        return;
-                    }
-                    if header.ready == 0 {
-                        state.pending.remove(&namespace);
-                        return;
-                    }
-                    let Some(pending) = state.pending.get_mut(&namespace) else {
-                        return;
-                    };
-                    pending.probe.kind = PrimaryRebalanceKind::PrimaryTransfer;
-                    pending.probe.target = pending.plan.target;
-                    pending.phase = MovePhase::Transfer;
-                    pending.since = now;
-                    (
-                        self.partition_primary_node(pending.probe.namespace, pending.plan.view),
-                        pending.probe,
-                    )
-                };
-                let Some(source) = outgoing.0 else {
-                    return;
-                };
-                if !self.send_rebalance(source, outgoing.1, &[]).await {
-                    self.primary_rebalance.borrow_mut().forget_unsent_grant(
-                        IggyNamespace::from_raw(outgoing.1.namespace),
-                        outgoing.1.nonce,
-                    );
-                }
+                self.on_partition_rebalance_reply(consensus, header, now)
+                    .await;
             }
             PrimaryRebalanceKind::PrimaryTransfer => {
-                if header.replica != consensus.primary_node(header.view)
-                    || !consensus_ready(consensus)
-                {
-                    return;
-                }
-                self.send_local_rebalance(
-                    self.rebalance_partition_shard(header.namespace),
-                    LocalRebalance::Transfer {
-                        namespace: IggyNamespace::from_raw(header.namespace),
-                        request: PreparedPrimaryTransfer {
-                            created_revision: header.created_revision,
-                            expected_view: header.partition_view,
-                            target: header.target,
-                            expires_at: now + GRANT_TIMEOUT,
-                        },
-                    },
-                );
+                self.on_primary_transfer_grant(consensus, header, now);
             }
         }
     }
 
-    #[allow(clippy::future_not_send)]
+    /// A probe from the metadata primary: a partition or source probe goes
+    /// to the shard that owns the partition once this node is ready, and
+    /// every other one gets its reply here.
+    async fn on_rebalance_probe(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: PrimaryRebalanceHeader,
+        probe_statuses: &[PartitionStatusEntry],
+        now: Instant,
+    ) {
+        if header.replica != consensus.primary_node(header.view) {
+            return;
+        }
+        if header.kind != PrimaryRebalanceKind::MetadataProbe && consensus_ready(consensus) {
+            self.send_local_rebalance(
+                self.rebalance_partition_shard(header.namespace),
+                if header.kind == PrimaryRebalanceKind::SourceProbe {
+                    LocalRebalance::Capture(header)
+                } else {
+                    LocalRebalance::Probe(header)
+                },
+            );
+            return;
+        }
+        if header.kind == PrimaryRebalanceKind::MetadataProbe {
+            self.credit_backup_freshness(consensus, &header, now);
+            self.record_partition_statuses(probe_statuses);
+        }
+        let mut reply = header;
+        if header.kind == PrimaryRebalanceKind::MetadataProbe {
+            reply.commit = 0;
+            reply.quorum_age_ns = PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE;
+        }
+        reply.replica = consensus.node_id();
+        reply.kind = match header.kind {
+            PrimaryRebalanceKind::MetadataProbe => PrimaryRebalanceKind::MetadataReply,
+            PrimaryRebalanceKind::SourceProbe => PrimaryRebalanceKind::SourceReply,
+            PrimaryRebalanceKind::PartitionProbe
+            | PrimaryRebalanceKind::MetadataReply
+            | PrimaryRebalanceKind::PartitionReply
+            | PrimaryRebalanceKind::SourceReply
+            | PrimaryRebalanceKind::PrimaryTransfer => PrimaryRebalanceKind::PartitionReply,
+        };
+        reply.ready = u8::from(
+            header.kind == PrimaryRebalanceKind::MetadataProbe
+                && consensus_ready(consensus)
+                && self.plane.metadata().applied_frontier().storage_verified()
+                && !self.is_leaving(),
+        );
+        reply.tiered_storage_ready = u8::from(
+            header.kind == PrimaryRebalanceKind::MetadataProbe
+                && self
+                    .plane
+                    .metadata()
+                    .applied_frontier()
+                    .tiered_storage_ready(),
+        );
+        if header.kind == PrimaryRebalanceKind::MetadataProbe {
+            let (statuses, unsent) = self.next_reported_statuses();
+            if !self.send_rebalance(header.replica, reply, &statuses).await {
+                self.partition_status_outbox
+                    .forget_unsent(&statuses, unsent);
+            }
+        } else {
+            // A reply the bus refused expires the coordinator's move after
+            // `PROBE_TIMEOUT`.
+            let _: bool = self.send_rebalance(header.replica, reply, &[]).await;
+        }
+    }
+
+    /// A peer's reply to a metadata probe of this primary: note its readiness
+    /// and its partition reports, and credit partition admission when a
+    /// quorum's evidence is fresh.
+    fn on_metadata_rebalance_reply(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: PrimaryRebalanceHeader,
+        statuses: &[PartitionStatusEntry],
+        now: Instant,
+    ) {
+        if consensus.is_primary() && consensus_ready(consensus) {
+            let (answered, evidence) = {
+                let mut state = self.primary_rebalance.borrow_mut();
+                let answered = state.observe_peer(&consensus.members(), &header, now);
+                (
+                    answered,
+                    state.quorum_evidence(
+                        &consensus.members(),
+                        consensus.replica(),
+                        consensus.quorum_replication(),
+                        now,
+                    ),
+                )
+            };
+            // The next tick would reach the same verdict, but a create
+            // prepared before it would still be admitted.
+            if answered && header.tiered_storage_ready != 1 {
+                self.plane
+                    .metadata()
+                    .observe_tiered_storage_readiness(false);
+            }
+            // Only a reply to the outstanding probe carries reports
+            // newer than what the directory already holds.
+            if answered && consensus.members().member(header.replica).is_some() {
+                self.record_partition_statuses(statuses);
+                let views: Vec<_> = statuses
+                    .iter()
+                    .map(|status| metadata::impls::metadata::PartitionPlacementView {
+                        namespace: IggyNamespace::from_raw(status.namespace),
+                        created_revision: status.created_revision,
+                        configuration_epoch: status.configuration_epoch,
+                        view: status.view,
+                    })
+                    .collect();
+                self.plane.metadata().observe_partition_views(&views);
+            }
+            if let Some(sent) = evidence
+                && self.credit_partition_admission(
+                    consensus,
+                    now,
+                    now.saturating_duration_since(sent),
+                )
+            {
+                self.primary_rebalance.borrow_mut().admission_opened = Some(now);
+            }
+        }
+    }
+
+    /// The source's reply to the capture of a planned move: probe the target
+    /// at the captured commit, or drop the move when the source is not ready.
+    async fn on_source_rebalance_reply(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: PrimaryRebalanceHeader,
+        now: Instant,
+    ) {
+        if !consensus.is_primary() || !consensus_ready(consensus) {
+            return;
+        }
+        let outgoing = {
+            let mut state = self.primary_rebalance.borrow_mut();
+            if !state.matches_pending(&header, MovePhase::Capture, now)
+                || Some(header.replica)
+                    != self.partition_primary_node(header.namespace, header.partition_view)
+            {
+                return;
+            }
+            let namespace = IggyNamespace::from_raw(header.namespace);
+            if header.ready == 0 {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            }
+            let Some(pending) = state.pending.get_mut(&namespace) else {
+                return;
+            };
+            pending.probe.commit = header.commit;
+            pending.probe.kind = PrimaryRebalanceKind::PartitionProbe;
+            pending.phase = MovePhase::Probe;
+            pending.since = now;
+            (pending.plan.target, pending.probe)
+        };
+        // A probe the bus refused expires with its move after `PROBE_TIMEOUT`.
+        let _: bool = self.send_rebalance(outgoing.0, outgoing.1, &[]).await;
+    }
+
+    /// The target's reply to the probe of a planned move: grant the source
+    /// the transfer, or drop the move when the target is not ready.
+    async fn on_partition_rebalance_reply(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: PrimaryRebalanceHeader,
+        now: Instant,
+    ) {
+        if !consensus.is_primary() || !consensus_ready(consensus) {
+            return;
+        }
+        let outgoing = {
+            let mut state = self.primary_rebalance.borrow_mut();
+            let namespace = IggyNamespace::from_raw(header.namespace);
+            if !state.matches_pending(&header, MovePhase::Probe, now)
+                || state
+                    .pending
+                    .get(&namespace)
+                    .is_none_or(|pending| pending.plan.target != header.replica)
+            {
+                return;
+            }
+            if header.ready == 0 {
+                let _: Option<PendingMove> = state.pending.remove(&namespace);
+                return;
+            }
+            let Some(pending) = state.pending.get_mut(&namespace) else {
+                return;
+            };
+            pending.probe.kind = PrimaryRebalanceKind::PrimaryTransfer;
+            pending.probe.target = pending.plan.target;
+            pending.phase = MovePhase::Transfer;
+            pending.since = now;
+            (
+                self.partition_primary_node(pending.probe.namespace, pending.plan.view),
+                pending.probe,
+            )
+        };
+        let Some(source) = outgoing.0 else {
+            return;
+        };
+        if !self.send_rebalance(source, outgoing.1, &[]).await {
+            self.primary_rebalance.borrow_mut().forget_unsent_grant(
+                IggyNamespace::from_raw(outgoing.1.namespace),
+                outgoing.1.nonce,
+            );
+        }
+    }
+
+    /// The metadata primary's grant to hand a partition primary to its
+    /// target: the shard that owns the partition defers the transfer.
+    fn on_primary_transfer_grant(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: PrimaryRebalanceHeader,
+        now: Instant,
+    ) {
+        if header.replica != consensus.primary_node(header.view) || !consensus_ready(consensus) {
+            return;
+        }
+        self.send_local_rebalance(
+            self.rebalance_partition_shard(header.namespace),
+            LocalRebalance::Transfer {
+                namespace: IggyNamespace::from_raw(header.namespace),
+                request: PreparedPrimaryTransfer {
+                    created_revision: header.created_revision,
+                    configuration_epoch: header.configuration_epoch,
+                    expected_view: header.partition_view,
+                    target: header.target,
+                    expires_at: now + GRANT_TIMEOUT,
+                },
+            },
+        );
+    }
+
     pub(crate) async fn on_local_rebalance(&self, frame: LocalRebalance) {
         match frame {
             LocalRebalance::Wire(header) => self.on_primary_rebalance(header, Vec::new()).await,
@@ -1641,20 +1924,23 @@ where
                     } else {
                         PrimaryRebalanceKind::PartitionReply
                     };
-                    self.send_rebalance(coordinator, header, &[]).await;
+                    // A reply the bus refused expires the coordinator's move
+                    // after `PROBE_TIMEOUT`.
+                    let _: bool = self.send_rebalance(coordinator, header, &[]).await;
                 }
             }
             LocalRebalance::Transfer { namespace, request } => {
                 if self.rebalance_incarnation_current(namespace, request.created_revision)
                     && let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
                 {
-                    partition.defer_primary_transfer(request);
+                    // A refused grant leaves the partition as it is, and the
+                    // coordinator's move expires after `TRANSFER_TIMEOUT`.
+                    let _: bool = partition.defer_primary_transfer(request);
                 }
             }
         }
     }
 
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn apply_primary_transfer(
         &self,
         namespace: IggyNamespace,
@@ -1767,7 +2053,7 @@ where
             {
                 return;
             }
-            remaining.pop();
+            let _: Option<IggyNamespace> = remaining.pop();
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 continue;
             };
@@ -1779,6 +2065,7 @@ where
             let expires_at = now + GRANT_TIMEOUT;
             let request = PreparedPrimaryTransfer {
                 created_revision: partition.created_revision(),
+                configuration_epoch: consensus.configuration_epoch(),
                 expected_view: consensus.view(),
                 target,
                 expires_at,
@@ -1895,7 +2182,7 @@ where
         match self.applied_probe_commit(consensus, header.view, header.commit) {
             Some(true) => {
                 self.primary_rebalance.borrow_mut().held_probe = None;
-                self.credit_partition_admission(consensus, now, evidence_age);
+                let _: bool = self.credit_partition_admission(consensus, now, evidence_age);
             }
             Some(false) => {
                 let held = &mut self.primary_rebalance.borrow_mut().held_probe;
@@ -1928,11 +2215,7 @@ where
         view: u32,
         commit: u64,
     ) -> Option<bool> {
-        let floor = match consensus.adopted_view_head() {
-            Some((adopted, head)) if adopted == view => head,
-            None if view == 0 => 0,
-            _ => return None,
-        };
+        let floor = consensus.probe_commit_floor(view)?;
         (commit >= floor).then(|| self.plane.metadata().applied_frontier().get() >= commit)
     }
 
@@ -1952,7 +2235,8 @@ where
         self.primary_rebalance.borrow_mut().held_probe = None;
         if applied == Some(true) {
             let now = self.bus.monotonic_now();
-            self.credit_partition_admission(consensus, now, probe.evidence_age_at(now));
+            let _: bool =
+                self.credit_partition_admission(consensus, now, probe.evidence_age_at(now));
         }
     }
 
@@ -1980,7 +2264,6 @@ where
 
     /// Returns false when the frame did not leave this node. `statuses` rides
     /// only on a metadata probe or reply.
-    #[allow(clippy::future_not_send)]
     async fn send_rebalance(
         &self,
         target: u8,
@@ -2007,7 +2290,7 @@ where
                     .filter(|peer| peer.replied)
                     .and_then(|_| {
                         state.quorum_evidence(
-                            consensus.members(),
+                            &consensus.members(),
                             consensus.replica(),
                             consensus.quorum_replication(),
                             self.bus.monotonic_now(),
@@ -2129,6 +2412,7 @@ fn partition_history_ready<B: MessageBus, SB: SuperblockStore>(
     probe: &PrimaryRebalanceHeader,
 ) -> bool {
     partition.created_revision() == probe.created_revision
+        && partition.consensus().configuration_epoch() == probe.configuration_epoch
         && partition.consensus().view() == probe.partition_view
         && consensus_ready(partition.consensus())
         && partition.fatal().is_none()
@@ -2153,7 +2437,8 @@ fn probe_header<B: MessageBus>(consensus: &VsrConsensus<B>, nonce: u128) -> Prim
         release: 0,
         command: Command::PrimaryRebalance,
         replica: consensus.node_id(),
-        reserved_frame: [0; 66],
+        reserved_frame: [0; 58],
+        configuration_epoch: consensus.configuration_epoch(),
         nonce,
         namespace: 0,
         created_revision: 0,

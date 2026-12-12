@@ -1,0 +1,1217 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#[cfg(any(test, feature = "simulator"))]
+use super::SegmentEviction;
+use super::link_hold::held_retention;
+use super::{
+    CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
+    LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    leading_expired_end, leading_oversized_end, peek_operation, retention_end,
+    settle_cleaned_segment,
+};
+use crate::PartitionsConfig;
+use crate::segment::{Segment, SegmentLocation};
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::SegmentStorage;
+use server_common::iobuf::Frozen;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use tracing::{debug, warn};
+
+use consensus::Consensus;
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    pub(super) fn prepare_materialization(
+        &mut self,
+        frozen_batches: Vec<Frozen<4096>>,
+        index_bytes: Vec<u8>,
+        batch_count: u32,
+        written: u64,
+        completes: bool,
+    ) -> Result<Option<crate::MaterializationIoJob>, IggyError> {
+        if batch_count == 0 || !self.log.has_segments() {
+            return Ok(None);
+        }
+        let bodies_written = self
+            .persistence
+            .as_ref()
+            .filter(|persistence| persistence.segment_checkpoint().is_some())
+            .map(|persistence| {
+                let segment = self.log.active_segment();
+                persistence
+                    .validate_segment_prefix(
+                        &frozen_batches,
+                        segment.start_offset,
+                        segment
+                            .size
+                            .as_bytes_u64()
+                            .checked_add(written)
+                            .ok_or(IggyError::CannotWriteToFile)?,
+                        self.durability().is_persisted(),
+                    )
+                    .map_err(|error| {
+                        warn!(target: "partitions::iggy_partition", %error, "cannot expose the segment prefix");
+                        IggyError::CannotSyncFile
+                    })
+            })
+            .transpose()?;
+        let messages_writer = self
+            .log
+            .messages_writers()
+            .last()
+            .and_then(Option::as_ref)
+            .cloned();
+        let index_writer = self
+            .log
+            .index_writers()
+            .last()
+            .and_then(Option::as_ref)
+            .cloned();
+        if bodies_written.is_none() && (messages_writer.is_none() || index_writer.is_none()) {
+            let saved = frozen_batches
+                .iter()
+                .try_fold(0_u64, |saved, batch| {
+                    saved.checked_add((batch.len() - size_of::<PrepareHeader>()) as u64)
+                })
+                .ok_or(IggyError::CannotWriteToFile)?;
+            let segment = self.log.active_segment_mut();
+            segment.size = IggyByteSize::from(
+                segment
+                    .size
+                    .as_bytes_u64()
+                    .checked_add(saved)
+                    .ok_or(IggyError::CannotWriteToFile)?,
+            );
+            return Ok(None);
+        }
+        let index_writer = index_writer.ok_or(IggyError::CannotWriteToFile)?;
+        let segment = self.log.active_segment();
+        let target = crate::io::MaterializationTarget {
+            namespace: self.namespace(),
+            incarnation: self.incarnation,
+            poll_history: self.poll_history,
+            segment_start: segment.start_offset,
+            segment_size: segment.size.as_bytes_u64(),
+            messages_position: messages_writer.as_ref().map(|writer| writer.position()),
+            messages_writer,
+            index_position: index_writer.position(),
+            index_writer,
+        };
+        let checksum = if written == 0 {
+            self.take_segment_hasher(target.segment_size)
+        } else {
+            self.materialization
+                .as_mut()
+                .and_then(|pending| pending.checksum.take())
+        };
+        let digest =
+            self.take_materialization_digest(target.segment_start, target.segment_size, written);
+        let frozen_batches = if bodies_written.is_some() && checksum.is_none() && digest.is_none() {
+            Vec::new()
+        } else {
+            frozen_batches
+        };
+        let job = crate::MaterializationIoJob {
+            allocation_charge: crate::io::materialization_allocation_charge(
+                &frozen_batches,
+                frozen_batches.capacity(),
+                index_bytes.capacity(),
+            )
+            .ok_or(IggyError::CannotWriteToFile)?,
+            target,
+            batches: frozen_batches,
+            indexes: index_bytes,
+            bodies_written,
+            written,
+            completes,
+            checksum,
+            digest,
+        };
+        Ok(Some(job))
+    }
+
+    /// The digest a save `written` bytes into its chunk feeds: the chain's for
+    /// the first piece, the one the previous piece handed back after it.
+    fn take_materialization_digest(
+        &mut self,
+        segment_start: u64,
+        segment_size: u64,
+        written: u64,
+    ) -> Option<Box<crate::segment_chain::SegmentDigest>> {
+        if written == 0 {
+            self.segment_chain
+                .as_mut()
+                .and_then(|chain| chain.take_digest(segment_start, segment_size))
+        } else {
+            self.materialization
+                .as_mut()
+                .and_then(|pending| pending.digest.take())
+        }
+    }
+
+    pub(super) fn accept_materialization(
+        &mut self,
+        result: crate::MaterializationIoResult,
+    ) -> Result<(), IggyError> {
+        let target = result.target;
+        if target.incarnation != self.incarnation || target.poll_history != self.poll_history {
+            return Err(IggyError::CannotWriteToFile);
+        }
+        let segment_index = self
+            .log
+            .segments()
+            .iter()
+            .rposition(|segment| segment.start_offset == target.segment_start)
+            .ok_or(IggyError::CannotWriteToFile)?;
+        let messages_writer = self
+            .log
+            .messages_writers()
+            .get(segment_index)
+            .and_then(Option::as_ref);
+        let same_messages_writer = match (messages_writer, target.messages_writer.as_ref()) {
+            (Some(installed), Some(captured)) => {
+                Rc::ptr_eq(installed, captured)
+                    && Some(installed.position()) == target.messages_position
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_messages_writer
+            || !self
+                .log
+                .index_writers()
+                .get(segment_index)
+                .and_then(Option::as_ref)
+                .is_some_and(|writer| {
+                    Rc::ptr_eq(writer, &target.index_writer)
+                        && writer.position() == target.index_position
+                })
+            || self.log.segments()[segment_index].size.as_bytes_u64() != target.segment_size
+        {
+            return Err(IggyError::CannotWriteToFile);
+        }
+        let (saved, saved_indexes) = result.outcome?;
+        let size = target
+            .segment_size
+            .checked_add(saved)
+            .ok_or(IggyError::CannotWriteToFile)?;
+        let _: u64 = target
+            .index_position
+            .checked_add(saved_indexes)
+            .ok_or(IggyError::CannotWriteToFile)?;
+        if let Some(position) = target.messages_position {
+            let _: u64 = position
+                .checked_add(saved)
+                .ok_or(IggyError::CannotWriteToFile)?;
+        }
+        if let Some(writer) = target.messages_writer {
+            writer.advance(saved);
+        }
+        target.index_writer.advance(saved_indexes);
+        self.log.segments_mut()[segment_index].size = IggyByteSize::from(size);
+        if saved == 0 {
+            if let Some(pending) = self.materialization.as_mut() {
+                pending.checksum = result.checksum;
+                pending.digest = result.digest;
+            }
+        } else {
+            if let Some(hasher) = result.checksum {
+                let _: Option<crate::state_transfer::SegmentChecksumMemo> =
+                    self.segment_checksum_cache.borrow_mut().insert(
+                        target.segment_start,
+                        crate::state_transfer::SegmentChecksumMemo::Hashing {
+                            hashed_len: size,
+                            hasher,
+                        },
+                    );
+            }
+            if let Some(chain) = self.segment_chain.as_mut() {
+                chain.restore_digest(result.digest);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rotate_segment(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<(), IggyError> {
+        let start_offset = self.log.active_segment().end_offset + 1;
+        self.rotate_segment_at(config, start_offset).await
+    }
+
+    /// Seal the active segment and plant a fresh empty one at `start_offset`.
+    ///
+    /// Shared by the size-driven roll, which plants at `end_offset + 1`, and the
+    /// boot re-anchor, which plants at the append point the reservation moved the
+    /// counter to. One seal path, and one order: the new segment's files are
+    /// created BEFORE the sealed segment's writers are torn down, so a failed
+    /// create leaves the chain serviceable.
+    pub(super) async fn rotate_segment_at(
+        &mut self,
+        config: &PartitionsConfig,
+        start_offset: u64,
+    ) -> Result<(), IggyError> {
+        let sealed_end = self.log.active_segment().end_offset;
+        debug_assert!(
+            start_offset > sealed_end,
+            "a plant at {start_offset} overlaps the sealed tail ending at {sealed_end}"
+        );
+        // A wider gap than the roll's own is legitimate only with the anchor
+        // already durable, which is the caller's obligation
+        // (`record_reanchor_gap`) and is otherwise readable nowhere in here.
+        #[cfg(debug_assertions)]
+        if start_offset > sealed_end.saturating_add(1)
+            && let Some(partition_dir) = self.partition_dir()
+        {
+            debug_assert!(
+                matches!(
+                    crate::segment_anchor::read_anchor(&partition_dir, start_offset).await,
+                    Ok(Some(anchor)) if anchor.covers(
+                        start_offset,
+                        self.log.active_segment().start_offset,
+                        sealed_end,
+                    )
+                ),
+                "a plant at {start_offset} leaves a gap past {sealed_end} with no anchor"
+            );
+        }
+        let (target, job) = self.prepare_rotation(config, start_offset, false);
+        let installed = job.execute().await?;
+        self.accept_rotation(&target, installed)
+    }
+
+    /// `after_gap` says that the batch the planted segment opens with is
+    /// marked to continue the log above a gap.
+    pub(super) fn prepare_rotation(
+        &self,
+        config: &PartitionsConfig,
+        start_offset: u64,
+        after_gap: bool,
+    ) -> (crate::io::RotationTarget, crate::io::SegmentIoJob) {
+        let segment = self.log.active_segment();
+        let messages_writer = self
+            .log
+            .messages_writers()
+            .last()
+            .and_then(Option::as_ref)
+            .cloned();
+        let index_writer = self
+            .log
+            .index_writers()
+            .last()
+            .and_then(Option::as_ref)
+            .cloned();
+        // An empty active segment is rotated only when the next batch
+        // continues the log above a gap. It holds nothing to seal, and its
+        // name claims offsets of the gap, so it leaves the log instead.
+        let retires_empty = segment.size.as_bytes_u64() == 0;
+        let chain_append = self.segment_chain.as_ref().and_then(|chain| {
+            if !retires_empty {
+                return chain.seal(segment, self.created_revision());
+            }
+            // Boot refuses a front above the offset after the trim point. The
+            // empty segment retention left as the front goes, so the trim
+            // point moves to the gap's last offset first, as retention moves
+            // it before a segment goes.
+            let retires_front = self.log.segments().len() == 1;
+            self.chain_trim_point()
+                .filter(|_| retires_front)
+                .and_then(|_| chain.trim(start_offset.checked_sub(1)?))
+        });
+        let target = crate::io::RotationTarget {
+            chain_record: chain_append.as_ref().map(|append| append.record),
+            incarnation: self.incarnation,
+            poll_history: self.poll_history,
+            segment_start: segment.start_offset,
+            segment_size: segment.size.as_bytes_u64(),
+            segment_end: segment.end_offset,
+            planted_start: start_offset,
+            planted_after_gap: after_gap,
+            retires_empty,
+            messages_position: messages_writer.as_ref().map(|writer| writer.position()),
+            index_position: index_writer.as_ref().map(|writer| writer.position()),
+            messages_writer,
+            index_writer,
+        };
+        let mut job = self.prepare_empty_segment(config, start_offset);
+        if retires_empty {
+            job.retired = Some(Box::new(self.retired_segment_files(segment.start_offset)));
+        } else if self.persistence.is_some() {
+            job.old_index.clone_from(&target.index_writer);
+        }
+        job.chain_append = chain_append;
+        (target, job)
+    }
+
+    /// The files of the active segment that starts at `start_offset`, for a
+    /// rotation that takes the segment out of the log.
+    fn retired_segment_files(&self, start_offset: u64) -> crate::io::RetiredSegmentFiles {
+        let (messages_path, index_path) = self
+            .log
+            .storages()
+            .last()
+            .map_or((None, None), SegmentStorage::segment_and_index_paths);
+        crate::io::RetiredSegmentFiles {
+            paths: [
+                messages_path,
+                index_path,
+                self.anchor_cleanup_path(start_offset),
+            ],
+            directory: self.partition_dir(),
+        }
+    }
+
+    pub(super) fn accept_rotation(
+        &mut self,
+        target: &crate::io::RotationTarget,
+        mut installed: crate::io::InstalledSegment,
+    ) -> Result<(), IggyError> {
+        installed.segment.starts_after_gap = target.planted_after_gap;
+        let segment = self.log.active_segment();
+        let messages_writer = self.log.messages_writers().last().and_then(Option::as_ref);
+        let index_writer = self.log.index_writers().last().and_then(Option::as_ref);
+        if target.incarnation != self.incarnation || target.poll_history != self.poll_history {
+            return Err(IggyError::CannotWriteToFile);
+        }
+        if segment.start_offset != target.segment_start
+            || segment.size.as_bytes_u64() != target.segment_size
+            || segment.end_offset != target.segment_end
+            || messages_writer.map(Rc::as_ptr) != target.messages_writer.as_ref().map(Rc::as_ptr)
+            || index_writer.map(Rc::as_ptr) != target.index_writer.as_ref().map(Rc::as_ptr)
+            || messages_writer.map(|writer| writer.position()) != target.messages_position
+            || index_writer.map(|writer| writer.position()) != target.index_position
+            || installed.segment.start_offset <= segment.end_offset
+        {
+            return Err(IggyError::CannotWriteToFile);
+        }
+        let sealed_index = self.log.segments().len() - 1;
+        let start_offset = installed.segment.start_offset;
+        if target.retires_empty {
+            if segment.size.as_bytes_u64() != 0 {
+                return Err(IggyError::CannotWriteToFile);
+            }
+            let _: Option<(Segment, SegmentStorage)> = self.log.retire_back();
+            self.accept_empty_segment(installed);
+            let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+                .segment_checksum_cache
+                .borrow_mut()
+                .remove(&target.segment_start);
+            if let Some(chain) = self.segment_chain.as_mut() {
+                let _: Vec<u64> = chain.sealed(target.chain_record.as_ref(), start_offset);
+            }
+            debug!(
+                target: "partitions::iggy_partition",
+                namespace_raw = self.namespace().inner(),
+                retired_start = target.segment_start,
+                start_offset,
+                "replaced the empty active segment with one above a gap"
+            );
+            return Ok(());
+        }
+        self.log.active_segment_mut().sealed = true;
+        self.accept_empty_segment(installed);
+        self.stats.increment_segments_count(1);
+        self.log.storages_mut()[sealed_index].seal();
+        self.log.messages_writers_mut()[sealed_index] = None;
+        self.log.index_writers_mut()[sealed_index] = None;
+        self.log.indexes_mut()[sealed_index] = None;
+        self.log.reset_read_state(sealed_index);
+        self.stamp_sealed_segment(target.segment_start);
+        if let Some(chain) = self.segment_chain.as_mut() {
+            let diverged = chain.sealed(target.chain_record.as_ref(), start_offset);
+            // A segment whose bytes did not all pass through the digest seals
+            // without a record, so it gets one hashed from disk.
+            if target.chain_record.is_none() {
+                if let Some(prefix) = self.object_prefix() {
+                    self.request_tiering(prefix);
+                }
+            } else {
+                self.want_upload();
+            }
+            self.chain_settled(&diverged);
+        }
+        debug!(
+            target: "partitions::iggy_partition",
+            namespace_raw = self.namespace().inner(),
+            sealed_end = target.segment_end,
+            start_offset,
+            "sealed the active segment and planted a fresh one"
+        );
+        Ok(())
+    }
+
+    /// Minimum committed offset across all consumers and consumer groups, with
+    /// the holder's identity. `None` when nothing has been committed, in which
+    /// case there is no deletion barrier. External groups never hold retention.
+    pub(crate) fn min_committed_offset(&self) -> Option<(u64, ConsumerKind, u32)> {
+        let consumer_guard = self.consumer_offsets.borrow();
+        let group_guard = self.consumer_group_offsets.borrow();
+        let consumers = consumer_guard.values().map(|offset| {
+            (
+                offset.offset.load(Ordering::Relaxed),
+                offset.kind,
+                offset.consumer_id,
+            )
+        });
+        let groups = group_guard.values().map(|offset| {
+            (
+                offset.offset.load(Ordering::Relaxed),
+                offset.kind,
+                offset.consumer_id,
+            )
+        });
+        consumers.chain(groups).min_by_key(|(offset, _, _)| *offset)
+    }
+
+    /// Time-expiry plus size-retention in one pass, for a partition that is not
+    /// tiered and holds whole batches: remove the leading sealed
+    /// segments that have expired or that push the partition's SEALED bytes
+    /// past `max_bytes`. Capped per call by
+    /// `SEGMENT_REMOVAL_BUDGET_PER_PASS`; the returned
+    /// [`SegmentRemoval::budget_spent`] tells the caller whether the rest is
+    /// still waiting.
+    pub async fn clean_expired_segments(
+        &mut self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) -> SegmentRemoval {
+        // A tiered partition's retention is one decision for the local and
+        // the remote segments together, which the primary commits as a
+        // truncation. A replica that expired segments by itself could drop
+        // one that was never uploaded. The origin's manifests alone trim the
+        // log of a partition that follows another cluster's.
+        if self.is_tiered() || self.peer_log.is_some() {
+            return SegmentRemoval::default();
+        }
+        // Its segments hold placed batches, whose size and age say nothing
+        // of the messages they name. Those are in the long-term segments,
+        // so what was trimmed there is all that goes here.
+        if self.keeps_long_term_log() {
+            return self.remove_trimmed_segments().await;
+        }
+        let expired = leading_expired_end(self.log.segments(), now, message_expiry);
+        let oversized =
+            max_bytes.and_then(|max_bytes| leading_oversized_end(self.log.segments(), max_bytes));
+        let Some(up_to) = expired.into_iter().chain(oversized).max() else {
+            return SegmentRemoval::default();
+        };
+        self.remove_sealed_segments_up_to(up_to).await
+    }
+
+    /// What the retention policy of a tiered topic removes from this
+    /// partition: the end offset of the last leading sealed segment that
+    /// expired or that pushes the SEALED bytes past `max_bytes`, held at the
+    /// consumer barrier as [`Self::remove_sealed_segments_up_to`] holds a
+    /// removal. Segments whose `.log` already left the disk count like local
+    /// ones, since the store still holds their bytes.
+    ///
+    /// Nothing is removed here. The caller commits the offset as a
+    /// truncation, which is what removes the segments on every replica.
+    ///
+    /// `None` on a partition without a chain, and on every replica but a
+    /// primary that applied the view it started: a backup's segment list can
+    /// trail the primary's, and one decision per partition is what keeps the
+    /// replicas and the store on the same front.
+    #[must_use]
+    pub fn total_retention_end(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) -> Option<u64> {
+        self.total_retention_end_held(now, message_expiry, max_bytes, &[], LinkHoldCap::default())
+            .and_then(|retention| retention.end)
+    }
+
+    /// [`Self::total_retention_end`], held also at the offset that each of
+    /// the external groups `holders` stored here, but never past what the
+    /// topic's limits widened by `cap` keep. An external group holds no
+    /// retention otherwise. The peers that pull a `geo_link` topic keep their
+    /// positions as such groups, so a peer that lags holds the messages it
+    /// did not pull yet, and a peer that stays away holds them only up to
+    /// the cap. A holder without a stored offset holds nothing.
+    #[must_use]
+    pub fn total_retention_end_held(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        holders: &[u32],
+        cap: LinkHoldCap,
+    ) -> Option<HeldRetention> {
+        let consensus = &self.consensus;
+        if !self.is_tiered()
+            || !consensus.is_primary()
+            || !consensus.is_normal()
+            || consensus.is_transferring()
+            || !consensus.applied_view_start()
+        {
+            return None;
+        }
+        let barrier = self.min_committed_offset().map(|(barrier, _, _)| barrier);
+        let holds: Vec<Option<u64>> = holders
+            .iter()
+            .map(|&group_id| self.external_group_offset(group_id))
+            .collect();
+        Some(held_retention(
+            self.log.segments(),
+            now,
+            message_expiry,
+            max_bytes,
+            barrier,
+            &holds,
+            cap,
+        ))
+    }
+
+    /// What the retention policy of a topic that places its batches removes
+    /// from this partition's long-term log: the end offset of the last
+    /// leading long-term segment that expired or that pushes the bytes of
+    /// the segments before the last one past `max_bytes`, held at the
+    /// consumer barrier. The last segment is never named.
+    ///
+    /// Nothing is removed here. The caller commits the offset as a trim of
+    /// the long-term log, and every replica follows the trim point with
+    /// [`Self::remove_trimmed_segments`].
+    ///
+    /// `None` on a partition that does not place its batches, and on every
+    /// replica but a primary that applied the view it started: one decision
+    /// per partition keeps the log a function of its own commands.
+    #[must_use]
+    pub fn long_term_retention_end(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) -> Option<u64> {
+        if !self.keeps_long_term_log() || !self.state_machines_current() {
+            return None;
+        }
+        retention_end(
+            self.long_term_segments(),
+            now,
+            message_expiry,
+            max_bytes,
+            self.min_committed_offset().map(|(barrier, _, _)| barrier),
+        )
+    }
+
+    /// Remove the sealed segments of placed batches that end at or below the
+    /// trim point of the long-term log, on any replica. A segment that
+    /// reaches past the trim point stays, as does every one between it and
+    /// the long-term floor. The messages of the local copies removed before
+    /// leave the partition's counts here, once the trim passes them.
+    ///
+    /// Capped per call as [`Self::remove_sealed_segments_up_to`] is.
+    pub async fn remove_trimmed_segments(&mut self) -> SegmentRemoval {
+        if !self.keeps_long_term_log() {
+            return SegmentRemoval::default();
+        }
+        self.count_evicted_copies();
+        let Some(trim_point) = self.long_term_trim_point() else {
+            return SegmentRemoval::default();
+        };
+        self.settle_evicted_copies(trim_point);
+        self.remove_sealed_segments_up_to(trim_point).await
+    }
+
+    /// Remove the leading sealed segments at or below the long-term floor
+    /// that left `envelope`, on any replica: their messages stay readable
+    /// from the long-term segments. Nothing above the floor leaves.
+    ///
+    /// Only the local copy leaves, so no consumer offset holds it, and the
+    /// partition keeps counting its messages and bytes.
+    ///
+    /// Capped per call as [`Self::remove_sealed_segments_up_to`] is.
+    pub async fn remove_local_segments(
+        &mut self,
+        now: IggyTimestamp,
+        envelope: LocalEnvelope,
+    ) -> SegmentRemoval {
+        match self.local_retention_end(now, envelope) {
+            Some(through) => self.remove_sealed_segments_up_to(through).await,
+            None => SegmentRemoval::default(),
+        }
+    }
+
+    /// The end offset of the last segment [`Self::remove_local_segments`]
+    /// removes: the run of leading sealed segments at or below the long-term
+    /// floor, up to the last one that is older than the envelope's age or
+    /// that leaves the sealed local bytes after it above the envelope's
+    /// size.
+    #[must_use]
+    pub fn local_retention_end(&self, now: IggyTimestamp, envelope: LocalEnvelope) -> Option<u64> {
+        if !self.keeps_long_term_log() {
+            return None;
+        }
+        let floor = self.long_term_floor()?;
+        let sealed = self.log.segments().split_last()?.1;
+        let mut local: u64 = sealed
+            .iter()
+            .map(|segment| segment.size.as_bytes_u64())
+            .sum();
+        let mut through = None;
+        for segment in sealed {
+            let outside = segment.is_expired(now, envelope.age)
+                || envelope.size.is_some_and(|size| local > size);
+            if !segment.sealed || segment.end_offset > floor || !outside {
+                break;
+            }
+            local -= segment.size.as_bytes_u64();
+            through = Some(segment.end_offset);
+        }
+        through
+    }
+
+    /// Remove the oldest sealed segments whose `end_offset <= up_to_offset`,
+    /// never the active segment and never past the consumer barrier (the
+    /// minimum committed consumer/group offset), unless the segment is only a
+    /// local copy of the long-term log. Unlinks the messages and index files
+    /// and decrements partition stats, all but the messages and bytes of a
+    /// local copy. Idempotent: an offset below the oldest sealed segment
+    /// removes nothing.
+    ///
+    /// NOT exhaustive: at most `SEGMENT_REMOVAL_BUDGET_PER_PASS` segments go
+    /// per call, so a caller enforcing a retention decision has to re-issue it
+    /// until the layout converges rather than assume one call finished the job.
+    /// Both callers already do: the segment cleaner re-stages on
+    /// [`SegmentRemoval::budget_spent`] and again on its
+    /// `data_maintenance.messages.interval` tick, and the partition reconciler
+    /// re-stages a committed delete watermark on every pass while the first
+    /// local segment still starts below it.
+    ///
+    /// Mounted or busy partitions retain the watermark for the I/O lane and
+    /// return an empty result. Only an idle partition without a dispatcher removes
+    /// files inline and returns their counts.
+    /// Whether retention would become effective if the active segment were
+    /// sealed now. Empty active segments are deliberately left alone.
+    #[must_use]
+    pub fn roll_segment_pending(&self) -> bool {
+        let journal_pending = self.log.journal().inner.with_entries(|entries| {
+            entries
+                .iter()
+                .any(|entry| peek_operation(entry) == Operation::RollSegment)
+        });
+        journal_pending
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline
+                    .pending_requests()
+                    .any(|entry| entry.message.header().operation == Operation::RollSegment)
+                    || pipeline
+                        .prepare_head()
+                        .zip(pipeline.prepare_tail())
+                        .is_some_and(|(head, tail)| {
+                            (head.header.op..=tail.header.op).any(|op| {
+                                pipeline.message_by_op(op).is_some_and(|entry| {
+                                    entry.header.operation == Operation::RollSegment
+                                })
+                            })
+                        })
+            })
+    }
+
+    /// Whether the newest message of the active segment expired under
+    /// `message_expiry` at `now`, so the segment must be sealed before
+    /// retention can remove it.
+    pub fn retention_roll_needed(&self, now: IggyTimestamp, message_expiry: IggyExpiry) -> bool {
+        let active = self.log.active_segment();
+        if active.size.as_bytes_u64() == 0 {
+            return false;
+        }
+        let expires = matches!(
+            message_expiry,
+            IggyExpiry::ExpireDuration(duration)
+                if active.max_timestamp != 0
+                    && active.max_timestamp.saturating_add(duration.as_micros()) <= now.as_micros()
+        );
+        expires
+    }
+
+    /// Remove the sealed segments that end at or below `up_to_offset`, capped
+    /// per call. A partition that places batches stops at its long-term
+    /// floor, and one with an I/O dispatcher or busy history only stages
+    /// the removal for the I/O lane. Returns what the call removed.
+    pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
+        // Its segments leave when a manifest of the origin trims them.
+        if self.peer_log.is_some() {
+            return SegmentRemoval::default();
+        }
+        // A placed batch above the long-term floor is the only record of
+        // where its messages sit in the object store. Removing it would lose
+        // them for the rewrite, and so for every other cluster, whoever
+        // asked: retention, or a client that deletes segments.
+        let up_to_offset = if self.keeps_long_term_log() {
+            self.count_evicted_copies();
+            match self.long_term_floor() {
+                Some(floor) => up_to_offset.min(floor),
+                None => return SegmentRemoval::default(),
+            }
+        } else {
+            up_to_offset
+        };
+        self.maintenance.retention = Some(
+            self.maintenance
+                .retention
+                .map_or(up_to_offset, |previous| previous.max(up_to_offset)),
+        );
+        if self.has_io_dispatcher() || self.history_is_busy() {
+            self.notify_io();
+            return SegmentRemoval::default();
+        }
+        let mut removal = SegmentRemoval::default();
+        for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
+            if !self.retention_is_ready(up_to_offset) {
+                break;
+            }
+            let Some(job) = self.capture_segment_removal() else {
+                break;
+            };
+            let result = job.execute().await;
+            if let Some(messages) = self.accept_segment_removal(&result) {
+                removal.segments += 1;
+                removal.messages += messages;
+            }
+        }
+        removal.budget_spent = self.retention_is_ready(up_to_offset);
+        self.maintenance.retention = None;
+        self.maintenance.release_if_idle();
+        removal
+    }
+
+    pub(super) fn retention_is_ready(&mut self, through: u64) -> bool {
+        if self.log.segments().len() < 2 {
+            self.maintenance.retention = None;
+            return false;
+        }
+        let segment = &self.log.segments()[0];
+        if !segment.sealed || segment.end_offset > through {
+            self.maintenance.retention = None;
+            return false;
+        }
+        // A consumer behind a local copy reads it from the long-term log.
+        if !self.holds_a_local_copy(segment)
+            && let Some((barrier, kind, consumer_id)) = self.min_committed_offset()
+            && segment.end_offset > barrier
+        {
+            warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), start_offset = segment.start_offset, end_offset = segment.end_offset, barrier, %kind, consumer_id, "segment retained: blocked by committed consumer offset");
+            self.maintenance.retention = None;
+            return false;
+        }
+        if self.persistence_checkpoint_pending() {
+            return false;
+        }
+        if let Some(persistence) = &self.persistence
+            && let Some(checkpoint) = persistence.segment_checkpoint()
+            && segment.end_offset >= checkpoint.next_offset
+        {
+            persistence.request_checkpoint();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn capture_segment_removal(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+        let (segment, storage) = self.log.retire_front()?;
+        self.log
+            .journal()
+            .inner
+            .forget_segment(segment.start_offset);
+        let (messages, indexes) = storage.segment_and_index_paths();
+        // A segment that came here remote has no `.index` in its storage, and
+        // a poll may have fetched one since or be fetching it now.
+        self.index_fetches.retire_through(segment.end_offset);
+        let indexes = indexes.or_else(|| {
+            let dir = self.partition_dir.as_deref()?;
+            (segment.location == SegmentLocation::Remote)
+                .then(|| format!("{dir}/{:0>20}.index", segment.start_offset))
+        });
+        let anchor = self.anchor_cleanup_path(segment.start_offset);
+        let _: Option<crate::state_transfer::SegmentChecksumMemo> = self
+            .segment_checksum_cache
+            .borrow_mut()
+            .remove(&segment.start_offset);
+        // Boot refuses a front above the trim point, and keeps no record at or
+        // below it, so the trim point must cover the segment before it goes.
+        // It runs up to the next segment: the anchor that certifies a gap
+        // between the two names the segment leaving now, so past this removal
+        // only the trim point vouches for the new front.
+        let trim_point = self
+            .log
+            .segments()
+            .first()
+            .map_or(segment.end_offset, |next| {
+                next.start_offset.saturating_sub(1).max(segment.end_offset)
+            });
+        let trim = self
+            .segment_chain
+            .as_ref()
+            .and_then(|chain| chain.trim(trim_point))
+            .map(Box::new);
+        self.maintenance.removal_trim = trim.as_ref().map(|_| trim_point);
+        self.maintenance.removing = Some(segment);
+        self.clear_state_transfer_offer_cache();
+        Some(crate::PartitionIoJob::RemoveSegment {
+            namespace: self.namespace(),
+            paths: [messages, indexes, anchor],
+            // TODO: Retain failed retention unlinks for retry and sync the
+            // partition directory before reporting cleanup complete.
+            strict: false,
+            trim,
+        })
+    }
+
+    pub(super) fn accept_segment_removal(
+        &mut self,
+        result: &crate::PartitionIoResult,
+    ) -> Option<u64> {
+        let trim_point = self.maintenance.removal_trim.take();
+        if !matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(()))) {
+            return None;
+        }
+        let segment = self.maintenance.removing.take()?;
+        if let (Some(trim_point), Some(chain)) = (trim_point, self.segment_chain.as_mut()) {
+            let _: Vec<u64> =
+                chain.note_appended(&crate::segment_chain::ChainRecord::TrimPoint(trim_point));
+        }
+        if self.holds_a_local_copy(&segment) {
+            self.evict_local_copy(&segment);
+            return Some(0);
+        }
+        let (messages, shortfall) = settle_cleaned_segment(&self.stats, &segment);
+        shortfall.report(
+            self.namespace(),
+            Some((segment.start_offset, segment.end_offset)),
+        );
+        self.retire_segment_objects(
+            segment.start_offset,
+            segment.end_offset,
+            IggyTimestamp::now(),
+        );
+        Some(messages)
+    }
+
+    /// Whether `segment` is only a local copy of messages the long-term log
+    /// keeps: it ends at or below the floor and past the trim point. A trim
+    /// is the only deletion of such a partition's messages.
+    fn holds_a_local_copy(&self, segment: &Segment) -> bool {
+        self.keeps_long_term_log()
+            && self
+                .long_term_floor()
+                .is_some_and(|floor| segment.end_offset <= floor)
+            && self
+                .long_term_trim_point()
+                .is_none_or(|trim_point| segment.end_offset > trim_point)
+    }
+
+    /// Note that the local copy `segment` left the disk. It leaves the
+    /// segment count, and its messages and bytes stay counted until
+    /// [`Self::settle_evicted_copies`].
+    fn evict_local_copy(&mut self, segment: &Segment) {
+        let shortfall = CleanupShortfall {
+            segments: self.stats.decrement_segments_count(1),
+            ..CleanupShortfall::default()
+        };
+        shortfall.report(
+            self.namespace(),
+            Some((segment.start_offset, segment.end_offset)),
+        );
+        let copies = self.evicted_copies.get_or_insert_with(Box::default);
+        copies.0.push_back(EvictedCopy {
+            end_offset: segment.end_offset,
+            messages: segment.end_offset - segment.start_offset + 1,
+            bytes: segment.size.as_bytes_u64(),
+        });
+    }
+
+    /// Take the messages and bytes of the local copies that end at or below
+    /// `trim_point` out of the partition's counts.
+    fn settle_evicted_copies(&mut self, trim_point: u64) {
+        while let Some(copy) = self
+            .evicted_copies
+            .as_mut()
+            .and_then(|copies| copies.0.pop_front_if(|copy| copy.end_offset <= trim_point))
+        {
+            let shortfall = CleanupShortfall {
+                size_bytes: self.stats.decrement_size_bytes(copy.bytes),
+                messages: self.stats.decrement_messages_count(copy.messages),
+                ..CleanupShortfall::default()
+            };
+            shortfall.report(self.namespace(), None);
+        }
+    }
+
+    /// Count the offsets between the trim point and the first local segment,
+    /// once after a boot or an install: their local copies left before, and
+    /// the counts started from the segments on disk. Their bytes are the
+    /// long-term segments' share of them.
+    fn count_evicted_copies(&mut self) {
+        if self.evicted_copies.is_some() {
+            return;
+        }
+        let first_kept = self
+            .long_term_trim_point()
+            .map_or(0, |trim_point| trim_point.saturating_add(1));
+        let first_local = self.log.segments().first().map(|first| first.start_offset);
+        let copies: VecDeque<EvictedCopy> = self
+            .long_term_segments()
+            .iter()
+            .filter_map(|segment| {
+                let from = segment.start_offset.max(first_kept);
+                let through = segment.end_offset.min(first_local?.checked_sub(1)?);
+                let messages = through.checked_sub(from)?.checked_add(1)?;
+                let span = segment.end_offset - segment.start_offset + 1;
+                let bytes =
+                    u128::from(segment.size) * u128::from(messages) / u128::from(span.max(1));
+                Some(EvictedCopy {
+                    end_offset: through,
+                    messages,
+                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+                })
+            })
+            .collect();
+        for copy in &copies {
+            self.stats.increment_messages_count(copy.messages);
+            self.stats.increment_size_bytes(copy.bytes);
+        }
+        self.evicted_copies = Some(Box::new(EvictedCopies(copies)));
+    }
+
+    /// Forget the local copies counted so far, for an install that counts
+    /// the partition again from what it installed.
+    pub(crate) fn forget_evicted_copies(&mut self) {
+        self.evicted_copies = None;
+    }
+
+    /// Evict the leading uploaded segments that left the local envelope. Each
+    /// one's remote record is made durable before its `.log` is unlinked, and
+    /// the segment stays in the list as `Remote`, so offsets and timestamps
+    /// resolve as before and the partition's sizes do not change.
+    ///
+    /// The run starts after the segments already remote and stops at the first
+    /// of: the active segment, a segment the WAL checkpoint still reaches, one
+    /// ending above `floor`, one whose hash no floor advance matched, or one the
+    /// envelope keeps. A partition without a chain evicts nothing.
+    ///
+    /// Capped per call like [`Self::remove_sealed_segments_up_to`], with the
+    /// same split between the I/O lane and an idle partition without a
+    /// dispatcher.
+    #[cfg(any(test, feature = "simulator"))]
+    pub async fn evict_segments(
+        &mut self,
+        now: IggyTimestamp,
+        floor: u64,
+        envelope: LocalEnvelope,
+    ) -> SegmentEviction {
+        let Some(through) = self.eviction_end(now, floor, envelope) else {
+            return SegmentEviction::default();
+        };
+        self.maintenance.eviction = Some(
+            self.maintenance
+                .eviction
+                .map_or(through, |previous| previous.max(through)),
+        );
+        if self.has_io_dispatcher() || self.history_is_busy() {
+            self.notify_io();
+            return SegmentEviction::default();
+        }
+        let mut eviction = SegmentEviction::default();
+        for _ in 0..SEGMENT_REMOVAL_BUDGET_PER_PASS {
+            if !self.eviction_is_ready(through) {
+                break;
+            }
+            let Some(job) = self.capture_segment_eviction() else {
+                break;
+            };
+            if !matches!(self.accept_segment_eviction(job.execute().await), Ok(true)) {
+                break;
+            }
+            eviction.segments += 1;
+        }
+        eviction.budget_spent = self.eviction_is_ready(through);
+        self.maintenance.eviction = None;
+        self.maintenance.release_if_idle();
+        eviction
+    }
+
+    /// The end offset of the last segment the pass may evict, judged by the
+    /// rules that do not move while it runs.
+    pub(super) fn eviction_end(
+        &self,
+        now: IggyTimestamp,
+        floor: u64,
+        envelope: LocalEnvelope,
+    ) -> Option<u64> {
+        let chain = self.segment_chain.as_ref()?;
+        let sealed = self.log.segments().split_last()?.1;
+        let mut local: u64 = sealed
+            .iter()
+            .filter(|segment| segment.location != SegmentLocation::Remote)
+            .map(|segment| segment.size.as_bytes_u64())
+            .sum();
+        let mut through = None;
+        for segment in sealed
+            .iter()
+            .filter(|segment| segment.location != SegmentLocation::Remote)
+        {
+            let outside = segment.is_expired(now, envelope.age)
+                || envelope.size.is_some_and(|size| local > size);
+            if !segment.sealed
+                || segment.end_offset > floor
+                || !chain.evictable(segment.start_offset, segment.end_offset)
+                || !outside
+            {
+                break;
+            }
+            local -= segment.size.as_bytes_u64();
+            through = Some(segment.end_offset);
+        }
+        through
+    }
+
+    /// Turn tiering on for this partition, or check that its chain is
+    /// complete when it is on already.
+    ///
+    /// The I/O lane creates the chain holding `prefix` when the directory has
+    /// none, which starts the hashing of the active segment on the commit
+    /// path. It then records the front that retention left, and hashes every
+    /// sealed segment without a record from its `.log`. Until the chain is
+    /// adopted the partition is not tiered, so it evicts nothing.
+    pub fn enable_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
+        self.request_tiering(prefix);
+        self.notify_io();
+    }
+
+    /// A request already under way keeps its progress and its retry delay.
+    /// A partition that follows another cluster's log keeps no chain, so it
+    /// never starts one.
+    pub(super) fn request_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
+        if self.peer_log.is_some() {
+            return;
+        }
+        if self
+            .maintenance
+            .tiering
+            .as_ref()
+            .is_none_or(|pending| pending.prefix != prefix)
+        {
+            self.maintenance.tiering = Some(PendingTiering::new(prefix));
+        }
+    }
+
+    /// The prefix of an enable that the I/O lane has not finished yet.
+    #[must_use]
+    pub fn pending_tiering(&self) -> Option<iggy_object_store::ObjectPrefix> {
+        self.maintenance
+            .tiering
+            .as_ref()
+            .map(|pending| pending.prefix)
+    }
+
+    /// Whether this partition keeps a chain.
+    #[must_use]
+    pub const fn is_tiered(&self) -> bool {
+        self.segment_chain.is_some()
+    }
+
+    /// The segments an install is replacing are not the ones the request
+    /// scanned and hashed.
+    pub(crate) fn restart_tiering(&mut self) {
+        if let Some(pending) = &mut self.maintenance.tiering {
+            *pending = PendingTiering::new(pending.prefix);
+        }
+    }
+
+    pub(super) fn tiering_is_ready(&mut self) -> bool {
+        let Some(tiering) = &self.maintenance.tiering else {
+            return false;
+        };
+        let (failures, retry_after_micros) = (tiering.failures, tiering.retry_after_micros);
+        // Before any job is chosen: the lane records only the front advance.
+        self.drop_recorded_advances();
+        // The next start asks again, and the shutdown flush does not wait for
+        // the rest of the history to be hashed. The applied advances are still
+        // recorded, each with one short append that goes before any hash: a
+        // checkpoint during the shutdown would otherwise outrun them.
+        if self.maintenance.shutdown.is_some()
+            && (failures > 0 || self.segment_chain.is_none() || self.pending_advances.is_empty())
+        {
+            self.maintenance.tiering = None;
+            return false;
+        }
+        if self.consensus.clock_realtime_micros() < retry_after_micros {
+            return false;
+        }
+        let Some(read_len) = self.next_tiering_read_len() else {
+            self.maintenance.tiering = None;
+            // No chain can be opened here, so nothing ever records these.
+            self.pending_advances.clear();
+            return false;
+        };
+        if let Some(pending) = &mut self.maintenance.tiering {
+            pending.read_len = read_len;
+        }
+        true
+    }
+
+    /// Take the committed truncation watermark that metadata holds for this
+    /// partition. Uploads and floor advances are judged against the highest
+    /// one taken, so a pass that cannot read metadata still judges against a
+    /// watermark that was committed.
+    pub fn note_committed_truncation(&mut self, committed_up_to: u64) {
+        self.committed_truncation = self.committed_truncation.max(committed_up_to);
+    }
+
+    /// The trim point this primary has to commit as a truncation before it
+    /// uploads: the last offset its own retention removed, when neither the
+    /// tiered floor nor `committed_up_to`, the truncation watermark metadata
+    /// holds, has reached it.
+    ///
+    /// The offsets up to it are gone here, but another replica can still
+    /// hold them, and a floor advance over them would declare them stored.
+    /// Only the recorded trim point is offered, never the front of the
+    /// segment list by itself.
+    ///
+    /// `None` on a partition without a chain or a trim point, and on every
+    /// replica but a primary that applied the view it started, as for
+    /// [`Self::total_retention_end`].
+    #[must_use]
+    pub fn trim_point_to_commit(&self, committed_up_to: u64) -> Option<u64> {
+        let consensus = &self.consensus;
+        if !self.is_tiered()
+            || !consensus.is_primary()
+            || !consensus.is_normal()
+            || consensus.is_transferring()
+            || !consensus.applied_view_start()
+        {
+            return None;
+        }
+        let trim_point = self.chain_trim_point()?;
+        let above_floor = self.tiered_floor().is_none_or(|floor| trim_point > floor);
+        (above_floor && trim_point > committed_up_to).then_some(trim_point)
+    }
+}

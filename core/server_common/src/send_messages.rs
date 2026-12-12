@@ -28,6 +28,7 @@ use crate::iobuf::Owned;
 use crate::sharding::IggyNamespace;
 use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::batch;
+use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch, Placement};
 use iggy_binary_protocol::requests::messages::SendMessagesHeader as SendMessagesMetadata;
 use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader, WireDecode, WireError};
@@ -50,7 +51,7 @@ pub const PREPARE_SPLIT_POINT: usize = 512;
 /// Map a wire-level batch error onto the typed `IggyError` the server paths
 /// key on. The two integrity variants keep their payloads; every structural
 /// error is an invalid command.
-fn batch_error(error: &WireError) -> IggyError {
+const fn batch_error(error: &WireError) -> IggyError {
     match *error {
         WireError::InvalidBatchChecksum {
             stored,
@@ -62,7 +63,14 @@ fn batch_error(error: &WireError) -> IggyError {
             computed,
             offset,
         } => IggyError::InvalidMessageChecksum(stored, computed, offset),
-        _ => IggyError::InvalidCommand,
+        WireError::UnexpectedEof { .. }
+        | WireError::InvalidUtf8 { .. }
+        | WireError::UnknownCommand(_)
+        | WireError::UnknownDiscriminant { .. }
+        | WireError::PayloadTooLarge { .. }
+        | WireError::RandomSourceUnavailable
+        | WireError::Validation(_)
+        | WireError::InvalidMessageTimestampDelta(_) => IggyError::InvalidCommand,
     }
 }
 
@@ -95,13 +103,30 @@ pub fn decode_batch_slice_with(
     batch::decode_batch_slice_with(body, integrity).map_err(|error| batch_error(&error))
 }
 
+/// A `SendMessages` batch built from [`IggyMessages`], before it goes into a
+/// request frame.
 #[derive(Debug, Clone)]
 pub struct SendMessagesOwned {
+    /// The batch header, with the length and the checksum over `blob`.
     pub header: BatchHeader,
+    /// The message frames: each one is a message header, the payload and the
+    /// user headers.
     pub blob: Bytes,
 }
 
 impl SendMessagesOwned {
+    /// Encodes `messages` as one batch for the partition of `namespace`.
+    ///
+    /// A message with id 0 gets a random id. Offset deltas count from 0 in
+    /// message order, and timestamp deltas count from the earliest origin
+    /// timestamp. The per-message and batch checksums are computed here.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidMessageTimestampDelta`] if an origin timestamp is
+    /// more than [`MAX_TIMESTAMP_DELTA_MICROS`] after the earliest one, and
+    /// [`IggyError::InvalidCommand`] if a count or a length does not fit its
+    /// wire field.
     pub fn from_messages(
         namespace: IggyNamespace,
         messages: &IggyMessages,
@@ -168,6 +193,13 @@ impl SendMessagesOwned {
         Ok(Self { header, blob })
     }
 
+    /// Encodes the batch as a request frame behind `request_header`, with the
+    /// `size` of the header set to the length of the new frame.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] if the frame is longer than `u32::MAX`
+    /// bytes, or if the new frame does not validate.
     pub fn encode_request(
         self,
         mut request_header: RoutedRequestHeader,
@@ -192,35 +224,55 @@ impl SendMessagesOwned {
     }
 }
 
+/// The header fields of one message.
+///
+/// [`SendMessagesOwned::from_messages`] reads only `id` and
+/// `origin_timestamp`, and computes the other fields of the wire header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IggyMessageHeader {
+    /// The checksum of the message.
     pub checksum: u64,
+    /// The message id. A batch gives a message with id 0 a random id.
     pub id: u128,
+    /// The offset of the message in its partition.
     pub offset: u64,
+    /// The time the server stored the message, in microseconds since the
+    /// Unix epoch.
     pub timestamp: u64,
+    /// The time the producer created the message, in microseconds since the
+    /// Unix epoch.
     pub origin_timestamp: u64,
+    /// The length of the user headers, in bytes.
     pub user_headers_length: u32,
+    /// The length of the payload, in bytes.
     pub payload_length: u32,
 }
 
+/// One message: the header fields, the payload and the user headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IggyMessage {
+    /// The header fields.
     pub header: IggyMessageHeader,
+    /// The message body.
     pub payload: Bytes,
+    /// The user headers in wire encoding, or `None` if the message has none.
     pub user_headers: Option<Bytes>,
 }
 
+/// The messages of one send, in order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IggyMessages {
     messages: Vec<IggyMessage>,
 }
 
 impl IggyMessages {
+    /// No messages.
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
+    /// No messages, with room for `capacity` of them.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -228,30 +280,36 @@ impl IggyMessages {
         }
     }
 
+    /// Appends `message` at the end.
     pub fn push(&mut self, message: IggyMessage) {
         self.messages.push(message);
     }
 
+    /// The number of messages, saturated at `u32::MAX`.
     #[must_use]
     pub fn count(&self) -> u32 {
         u32::try_from(self.messages.len()).unwrap_or(u32::MAX)
     }
 
+    /// Whether there is no message.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
 
+    /// The offset of the first message, or `None` if there is no message.
     #[must_use]
     pub fn first_offset(&self) -> Option<u64> {
         self.messages.first().map(|message| message.header.offset)
     }
 
+    /// The offset of the last message, or `None` if there is no message.
     #[must_use]
     pub fn last_offset(&self) -> Option<u64> {
         self.messages.last().map(|message| message.header.offset)
     }
 
+    /// Keeps the first `count` messages and drops the rest.
     #[must_use]
     pub fn limit(self, count: u32) -> Self {
         let mut messages = self.messages;
@@ -259,6 +317,7 @@ impl IggyMessages {
         Self { messages }
     }
 
+    /// The messages, in order.
     pub fn iter(&self) -> std::slice::Iter<'_, IggyMessage> {
         self.messages.iter()
     }
@@ -304,6 +363,11 @@ pub fn frozen_batch_header(header: &BatchHeader) -> crate::iobuf::Frozen<MESSAGE
 ///
 /// [`IggyError::InvalidCommand`] on an undecodable batch; encryption errors
 /// propagate from the encryptor.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the call takes the plaintext request over and frees its buffer, so no caller \
+              can go on with the unencrypted frame"
+)]
 pub fn encrypt_batch_request(
     message: Message<RoutedRequestHeader>,
     encryptor: &EncryptorKind,
@@ -314,7 +378,7 @@ pub fn encrypt_batch_request(
     let batch = decode_batch_slice(body)?;
 
     let mut blob = BytesMut::with_capacity(batch.blob().len() * 2);
-    for view in batch.iter() {
+    for view in &batch {
         let encrypted_payload = encryptor.encrypt(view.payload)?;
         let encrypted_user_headers = if view.user_headers.is_empty() {
             None
@@ -351,7 +415,9 @@ pub fn encrypt_batch_request(
 }
 
 /// Rebuild one stored batch record with every message's payload and user
-/// headers decrypted: the poll reply's single decrypt point, mirroring
+/// headers decrypted.
+///
+/// This is the poll reply's single decrypt point, mirroring
 /// [`encrypt_batch_request`]. Lengths, per-message checksums, and the batch
 /// header (length + checksum) are restamped over the plaintext.
 ///
@@ -372,7 +438,7 @@ pub fn decrypt_batch_record(
     }
 
     let mut blob = BytesMut::with_capacity(batch.blob().len());
-    for view in batch.iter() {
+    for view in &batch {
         let payload = encryptor
             .decrypt(view.payload)
             .map_err(|_| IggyError::CannotDecryptData)?;
@@ -453,10 +519,13 @@ pub enum ChecksumMode {
 /// is covered by no checksum, still rides the buffer to disk, and desyncs the
 /// segment walk that advances by `batch_length`.
 ///
+/// Neither shape may carry the linked bits of [`linked`]: only the server sets
+/// them, and the header decode accepts them because stored batches carry them.
+///
 /// # Errors
-/// [`IggyError::InvalidCommand`] on a malformed body, an empty batch, or a
-/// metadata/batch count mismatch; typed checksum errors from the validating
-/// decode.
+/// [`IggyError::InvalidCommand`] on a malformed body, an empty batch, a
+/// metadata/batch count mismatch, or a batch marked as linked; typed checksum
+/// errors from the validating decode.
 pub fn convert_request_message(
     namespace: IggyNamespace,
     message: Message<RoutedRequestHeader>,
@@ -470,6 +539,7 @@ pub fn convert_request_message(
         if batch.message_count() == 0
             || body.len() != batch.header.total_size()
             || batch.header.partition_id != namespace.partition_id() as u64
+            || linked::carries_linked_flags(body)
         {
             return Err(IggyError::InvalidCommand);
         }
@@ -477,7 +547,7 @@ pub fn convert_request_message(
     }
 
     let admitted = admit_wire_request(body)?;
-    compact_wire_request(namespace, message, admitted, checksum)
+    compact_wire_request(namespace, message, &admitted, checksum)
 }
 
 /// A validated producer body: where its batch starts inside the body, and the
@@ -511,6 +581,11 @@ fn admit_wire_request(body: &[u8]) -> Result<AdmittedBatch, IggyError> {
     }
 
     let batch_bytes = &body[batch_start..];
+    // Before the checksum, which covers the linked bits: a producer that
+    // sets them is refused for that, whatever checksum it sent.
+    if linked::carries_linked_flags(batch_bytes) {
+        return Err(IggyError::InvalidCommand);
+    }
     let batch = decode_batch_slice(batch_bytes)?;
     if batch.message_count() == 0
         || batch.message_count() != metadata.messages_count
@@ -536,7 +611,7 @@ fn admit_wire_request(body: &[u8]) -> Result<AdmittedBatch, IggyError> {
 fn compact_wire_request(
     namespace: IggyNamespace,
     message: Message<RoutedRequestHeader>,
-    admitted: AdmittedBatch,
+    admitted: &AdmittedBatch,
     checksum: ChecksumMode,
 ) -> Result<Message<RoutedRequestHeader>, IggyError> {
     let header_size = std::mem::size_of::<RoutedRequestHeader>();
@@ -588,8 +663,9 @@ pub fn decode_prepare_slice(bytes: &[u8]) -> Result<BatchRef<'_>, IggyError> {
 }
 
 /// Like [`decode_prepare_slice`] but skips the per-message checksum
-/// verification and batch-checksum recompute, extracting only the header meta.
-/// Every cheap structural check (length, 16-byte alignment, `size` bounds, and
+/// verification and batch-checksum recompute.
+///
+/// It extracts only the header meta. Every cheap structural check (length, 16-byte alignment, `size` bounds, and
 /// `size` describing the batch exactly) is still enforced.
 ///
 /// INVARIANT: `bytes` MUST be node-local self-stamped -
@@ -625,6 +701,9 @@ pub struct PrepareBatch {
     /// Bytes of the prepare that its segment holds: the whole batch, or the
     /// placed one. Less than the batch's own length for a placed batch.
     pub body_length: u64,
+    /// Where the batch starts in the log, for a batch another cluster wrote.
+    /// Such a batch keeps the offsets and the timestamps of that cluster.
+    pub linked: Option<LinkedStart>,
 }
 
 /// The batch of a message prepare, checked in full: the batch and message
@@ -638,8 +717,9 @@ pub fn decode_prepare_batch(bytes: &[u8]) -> Result<PrepareBatch, IggyError> {
     decode_prepare_batch_inner(bytes, true)
 }
 
-/// [`decode_prepare_batch`] without the checksum passes over a whole batch,
-/// for bytes this node stamped or validated before, as
+/// [`decode_prepare_batch`] without the checksum passes over a whole batch.
+///
+/// It is for bytes this node stamped or validated before, as
 /// [`decode_prepare_slice_trusted`]. A placed batch is small and is checked
 /// in full either way.
 ///
@@ -665,6 +745,7 @@ fn decode_prepare_batch_inner(
             placement: None,
             body_checksum: batch.header.batch_checksum,
             body_length: batch.header.batch_length,
+            linked: batch.header.linked,
         });
     }
     let prepare = bytemuck::checked::try_from_bytes::<PrepareHeader>(&bytes[..header_size])
@@ -679,6 +760,7 @@ fn decode_prepare_batch_inner(
         placement: Some(placed.placement),
         body_checksum: placement::checksum_of(body),
         body_length: PLACED_BATCH_SIZE as u64,
+        linked: None,
     })
 }
 
@@ -787,6 +869,15 @@ pub fn admitted_batch(request: &Message<RoutedRequestHeader>) -> Result<BatchHea
 /// # Errors
 /// [`IggyError::InvalidCommand`] for a request that is not one whole batch,
 /// and for a placement of another length than its blob.
+///
+/// # Panics
+///
+/// Panics only if a placed request did not fit `u32` bytes, and it is a
+/// header and [`PLACED_BATCH_SIZE`] bytes long.
+#[expect(
+    clippy::expect_used,
+    reason = "a placed request is a header and `PLACED_BATCH_SIZE` bytes, far below `u32::MAX`"
+)]
 pub fn place_request(
     request: &Message<RoutedRequestHeader>,
     placement: Placement,
@@ -819,8 +910,9 @@ pub fn place_request(
 ///
 /// # Errors
 /// [`IggyError::InvalidCommand`] for a prepare too short for a batch header,
-/// or for a placed batch of another size than a placed batch has. Whatever
-/// the batch header's decoding refuses.
+/// for a placed batch of another size than a placed batch has, or for a
+/// linked batch, which is never stamped. Whatever the batch header's decoding
+/// refuses.
 pub fn stamp_prepare_for_persistence(
     mut message: Message<PrepareHeader>,
     base_offset: u64,
@@ -847,6 +939,10 @@ pub fn stamp_prepare_for_persistence(
         placement::seal(placed);
         return Ok((message, command, command.message_count));
     }
+    // A linked batch keeps the stamps of the cluster that wrote it.
+    if linked::carries_linked_flags(&bytes[header_offset..]) {
+        return Err(IggyError::InvalidCommand);
+    }
     let mut command =
         BatchHeader::decode(&bytes[header_offset..header_offset + COMMAND_HEADER_SIZE])
             .map_err(|error| batch_error(&error))?;
@@ -859,6 +955,10 @@ pub fn stamp_prepare_for_persistence(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::BufMut;
@@ -978,6 +1078,11 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "must be at least 16-byte aligned")]
+    #[expect(
+        clippy::let_underscore_must_use,
+        clippy::let_underscore_untyped,
+        reason = "the call panics before it returns a value"
+    )]
     fn decode_prepare_slice_debug_asserts_on_misaligned_input() {
         // `Vec<u8>` requests align=1; glibc returns a base that is a
         // multiple of 16, so `&buf[1..]` has offset 1 mod 16, reliably
@@ -1091,7 +1196,7 @@ mod tests {
         hasher.write(&owned.header.batch_length.to_le_bytes());
         hasher.write(&owned.header.message_count.to_le_bytes());
         let mut frame_start = 0usize;
-        for message in messages.iter() {
+        for message in &messages {
             hasher.write(&owned.blob[frame_start..frame_start + 8]);
             let user_headers = message.user_headers.as_deref().unwrap_or_default();
             frame_start += BATCH_MESSAGE_HEADER_SIZE + message.payload.len() + user_headers.len();
@@ -1600,6 +1705,79 @@ mod tests {
             decode_prepare_batch_trusted(stamped.as_slice()),
             Ok(decoded)
         );
+    }
+
+    #[test]
+    fn given_a_batch_marked_linked_when_a_producer_sends_it_should_be_refused() {
+        let namespace = IggyNamespace::new(1, 1, 3);
+        let header_size = std::mem::size_of::<RoutedRequestHeader>();
+        // A producer's batch has base offset 0, so no gap starts below it:
+        // the bits are set by hand, as a client that forges them would.
+        for bits in [linked::BATCH_LINKED, linked::LINKED_FLAGS] {
+            let canonical = canonical_request_with_trailing_bytes(&[]);
+            let mut canonical_body =
+                canonical.as_slice()[header_size..canonical.header().size as usize].to_vec();
+            canonical_body[batch::BATCH_PRODUCER_OFFSET] |= bits;
+            let mut wire_body = wire_send_messages_body(&sample_messages());
+            let batch_start = wire_body.len() - (canonical_body.len());
+            wire_body[batch_start + batch::BATCH_PRODUCER_OFFSET] |= bits;
+
+            for mode in [ChecksumMode::Compute, ChecksumMode::Skip] {
+                for body in [&canonical_body, &wire_body] {
+                    let result =
+                        convert_request_message(namespace, wire_request_message(body), mode);
+                    assert!(
+                        matches!(result, Err(IggyError::InvalidCommand)),
+                        "a producer's batch marked {bits:#x} ({mode:?}) must be refused, got {result:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_linked_batch_when_decoding_the_prepare_batch_should_name_its_start_and_keep_its_stamps()
+     {
+        let whole = prepare_with_messages(&sample_messages());
+        let header_size = std::mem::size_of::<PrepareHeader>();
+        let (stamped, ..) = stamp_prepare_for_persistence(
+            Message::try_from(whole).expect("prepare"),
+            40,
+            1_700_000_000_000_000,
+        )
+        .expect("stamp");
+        let stored = decode_prepare_batch(stamped.as_slice()).expect("the stored batch decodes");
+        assert_eq!(stored.linked, None);
+
+        for start in [LinkedStart::Next, LinkedStart::AfterGap { gap_start: 12 }] {
+            let mut linked_prepare = Owned::<MESSAGE_ALIGN>::copy_from_slice(stamped.as_slice());
+            linked::mark_linked(&mut linked_prepare.as_mut_slice()[header_size..], start)
+                .expect("a stored batch takes the mark");
+            let linked_prepare =
+                Message::<PrepareHeader>::try_from(linked_prepare).expect("linked prepare");
+
+            let decoded =
+                decode_prepare_batch(linked_prepare.as_slice()).expect("the linked batch decodes");
+            assert_eq!(decoded.linked, Some(start));
+            assert_eq!(decoded.header.linked, Some(start));
+            let blob = &linked_prepare.as_slice()[header_size + COMMAND_HEADER_SIZE..];
+            assert_eq!(decoded.header.unlinked(blob), stored.header);
+            assert_ne!(
+                decoded.body_checksum, stored.body_checksum,
+                "the checksum covers the mark"
+            );
+            assert_eq!(
+                decode_prepare_batch_trusted(linked_prepare.as_slice()),
+                Ok(decoded)
+            );
+            assert!(
+                matches!(
+                    stamp_prepare_for_persistence(linked_prepare, 99, 7),
+                    Err(IggyError::InvalidCommand)
+                ),
+                "a linked batch must never be stamped again"
+            );
+        }
     }
 
     #[test]

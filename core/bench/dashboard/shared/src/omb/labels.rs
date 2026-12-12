@@ -34,12 +34,14 @@ const MEBIBYTES_PER_TEBIBYTE: f64 = 1_048_576.0;
 const SECONDS_PER_MINUTE: u64 = 60;
 
 /// For example `3f2a9c1b`.
+#[must_use]
 pub fn short_id(id: OmbRunId) -> String {
     id.to_string().chars().take(SHORT_ID_LENGTH).collect()
 }
 
 /// A run among other runs: its short id, driver and Iggy version, for example
 /// `3f2a9c1b · Iggy-persisted · 0.10.0-rc.1`.
+#[must_use]
 pub fn run_name(summary: &OmbRunSummary) -> String {
     let mut parts = vec![short_id(summary.id), summary.driver.clone()];
     parts.extend(version_text(summary));
@@ -48,6 +50,7 @@ pub fn run_name(summary: &OmbRunSummary) -> String {
 
 /// The Iggy version from the setup sidecar, as the iggy-bench pages write it: the version of a
 /// build at a commit, which the pages show apart, or the version text. `None` without a version.
+#[must_use]
 pub fn version_text(summary: &OmbRunSummary) -> Option<String> {
     let version = summary.version.as_ref()?;
     Some(match (&version.commit, &summary.version_order.version) {
@@ -59,6 +62,7 @@ pub fn version_text(summary: &OmbRunSummary) -> Option<String> {
 /// The sidecar's label, else the machines it names, for example
 /// `i4i.4xlarge, 3 nodes · 2 client hosts of i4i.4xlarge`. `None` for an environment that names
 /// nothing.
+#[must_use]
 pub fn environment_text(environment: &OmbEnvironment) -> Option<String> {
     if let Some(label) = &environment.label {
         return Some(label.clone());
@@ -84,6 +88,7 @@ pub fn environment_text(environment: &OmbEnvironment) -> Option<String> {
 }
 
 /// The run's workload in one line: topology, actors, message size and measured length.
+#[must_use]
 pub fn conditions(summary: &OmbRunSummary) -> String {
     [
         topology_text(&summary.workload),
@@ -95,14 +100,18 @@ pub fn conditions(summary: &OmbRunSummary) -> String {
 }
 
 /// The run's workload as a heading: topology and actors, for example
-/// `12 topics × 1 partition, 1 producer and 1 consumer per topic`. The pages name a run by it and
-/// not by the workload `name`, which is free text from the workload file.
+/// `12 topics × 1 partition, 1 producer and 1 consumer per topic`.
+///
+/// The pages name a run by it and not by the workload `name`, which is free text from the
+/// workload file.
+#[must_use]
 pub fn workload_heading(workload: &OmbWorkloadKey) -> String {
     format!("{}, {}", topology_text(workload), actors_text(workload))
 }
 
 /// The part of [`conditions`] that [`workload_heading`] leaves out, for example
 /// `1,000 B messages · 3 min`.
+#[must_use]
 pub fn size_and_length(summary: &OmbRunSummary) -> String {
     [
         message_size_text(summary.workload.message_size),
@@ -112,6 +121,7 @@ pub fn size_and_length(summary: &OmbRunSummary) -> String {
 }
 
 /// For example `12 topics × 1 partition`, with the partitions per topic.
+#[must_use]
 pub fn topology_text(workload: &OmbWorkloadKey) -> String {
     format!(
         "{} × {}",
@@ -121,6 +131,7 @@ pub fn topology_text(workload: &OmbWorkloadKey) -> String {
 }
 
 /// For example `1 producer and 1 consumer per topic`.
+#[must_use]
 pub fn actors_text(workload: &OmbWorkloadKey) -> String {
     format!(
         "{} and {} per topic",
@@ -131,11 +142,13 @@ pub fn actors_text(workload: &OmbWorkloadKey) -> String {
 
 /// For example `1,000 B messages`. For a workload with a size distribution, OMB records the
 /// weighted average size.
+#[must_use]
 pub fn message_size_text(bytes: u64) -> String {
     format!("{} B messages", group_digits(bytes))
 }
 
 /// The measured length, for example `3 min` or `1 min 30 s`. The warm-up isn't in it.
+#[must_use]
 pub fn length_text(seconds: u64) -> String {
     let (minutes, rest) = (seconds / SECONDS_PER_MINUTE, seconds % SECONDS_PER_MINUTE);
     match (minutes, rest) {
@@ -147,6 +160,7 @@ pub fn length_text(seconds: u64) -> String {
 
 /// A throughput in OMB's unit, for example `143 MiB/s` or `1.50 GiB/s`. OMB itself calls the
 /// unit MB/s, but it divides by 1024 twice.
+#[must_use]
 pub fn mebibytes_text(mebibytes_per_second: f64) -> String {
     if !mebibytes_per_second.is_finite() || mebibytes_per_second < 0.0 {
         return NO_VALUE.to_owned();
@@ -164,6 +178,12 @@ pub fn mebibytes_text(mebibytes_per_second: f64) -> String {
 
 /// A latency in microseconds, as OMB records the publish delay, for example `70 µs` or
 /// `1,234 µs`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the cast runs only on a finite value of at least 100, and `as` saturates at `u64::MAX`"
+)]
 pub fn microseconds(value: f64) -> String {
     if !value.is_finite() || value < 0.0 {
         NO_VALUE.to_owned()

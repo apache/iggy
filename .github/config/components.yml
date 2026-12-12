@@ -22,6 +22,7 @@ components:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - "clippy.toml"
       - ".cargo/**"
 
   # crates.io publish chain verification. Runs scripts/verify-crates-publish.sh,
@@ -177,6 +178,21 @@ components:
       - "core/integration/src/harness/**"
     tasks:
       - "test-storage-compat"
+
+  rust-scaling-compat:
+    depends_on:
+      - "rust-storage-compat"
+      - "rust-sdk"
+      - "rust-object-store"
+    paths:
+      - "core/message_bus/**"
+      - "core/integration/tests/cluster/**"
+      - "core/integration/tests/server/geo_grow_partitions_fs.rs"
+      - "core/integration/tests/server/mod.rs"
+      - "core/integration/tests/server/raw_tcp.rs"
+      - "scripts/ci/scaling-compat.sh"
+    tasks:
+      - "test-scaling-compat"
 
   # Standalone simulation tool, does NOT affect server binary or foreign SDKs.
   # Split from rust-cluster to avoid triggering SDK tests on simulator-only changes.
@@ -372,8 +388,6 @@ components:
       - "scripts/run-bdd-tests.sh"
       - "bdd/docker-compose.yml"
       - "bdd/docker-compose.server.yml"
-      - "bdd/docker-compose.cluster.yml"
-      - "bdd/docker-compose.no-quorum.yml"
       - "bdd/docker-compose.coverage.yml"
 
   # The conformance corpus, its orchestrator and its runner affect every SDK agent.
@@ -393,6 +407,88 @@ components:
     paths:
       - "core/conformance/**"
     tasks: ["conformance-rust"]
+
+  conformance-go:
+    depends_on:
+      - "rust-server"
+      - "sdk-go"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/go/**"
+    tasks: ["conformance-go"]
+
+  conformance-python:
+    depends_on:
+      - "rust-server"
+      - "sdk-python"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/python/**"
+    tasks: ["conformance-python"]
+
+  conformance-csharp:
+    depends_on:
+      - "rust-server"
+      - "sdk-csharp"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/csharp/**"
+    tasks: ["conformance-csharp"]
+
+  conformance-java:
+    depends_on:
+      - "rust-server"
+      - "sdk-java"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/java/**"
+    tasks: ["conformance-java"]
+
+  conformance-swift:
+    depends_on:
+      - "rust-server"
+      - "sdk-swift"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/swift/**"
+    tasks: ["conformance-swift"]
+
+  conformance-node:
+    depends_on:
+      - "rust-server"
+      - "sdk-node"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/node/**"
+    tasks: ["conformance-node"]
+
+  conformance-cpp:
+    depends_on:
+      - "rust-server"
+      - "rust-sdk"
+      - "sdk-cpp"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/cpp/**"
+    tasks: ["conformance-cpp"]
+
+  conformance-php:
+    depends_on:
+      - "rust-server"
+      - "rust-sdk"
+      - "sdk-php"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/php/**"
+    tasks: ["conformance-php"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
@@ -427,7 +523,7 @@ components:
       - "ci-infrastructure"
     paths:
       - "bdd/php/**"
-      - "bdd/scenarios/basic_messaging.feature"
+      - "bdd/scenarios/raw_command.feature"
       - "bdd/scenarios/deferred_polling.feature"
     tasks: ["bdd-php"]
 
@@ -663,6 +759,7 @@ components:
   ci-workflows:
     paths:
       - ".github/config/components.yml"
+      - "scripts/ci/coverage-replay.sh"
       - "scripts/ci/restore-runtime.sh"
       - "scripts/ci/test-runtime-artifacts.py"
       - "scripts/run-examples-from-readme.sh"

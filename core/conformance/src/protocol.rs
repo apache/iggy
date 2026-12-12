@@ -37,13 +37,19 @@ pub struct HelloLine {
     pub hello: Hello,
 }
 
+/// The first line that an agent writes: what it runs and what it supports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
+    /// The SDK name, such as `rust`, which names the run in the reports.
     pub sdk: String,
+    /// The version of the SDK that the agent runs.
     pub sdk_version: String,
+    /// The protocol version of the agent, which must be `PROTOCOL_VERSION`.
     pub protocol: u32,
+    /// The transports for which the agent can create clients.
     pub transports: Vec<Transport>,
+    /// What the agent implements beyond the methods that every agent has.
     pub capabilities: Vec<String>,
 }
 
@@ -172,7 +178,7 @@ impl fmt::Display for AgentError {
 }
 
 /// An answer, decoded from a [`ResponseLine`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Result(Value),
     Error(AgentError),
@@ -192,7 +198,7 @@ impl fmt::Display for Reply {
 }
 
 /// A reply with the time that its task ran, which only an `await` has.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub reply: Reply,
     pub elapsed_ms: Option<u64>,

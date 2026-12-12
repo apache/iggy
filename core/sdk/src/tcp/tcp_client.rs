@@ -35,6 +35,7 @@ pub struct TcpClient {
 }
 
 impl Default for TcpClient {
+    #[expect(clippy::unwrap_used, reason = "create accepts every TCP config")]
     fn default() -> Self {
         Self::create(Arc::new(TcpClientConfig::default())).unwrap()
     }
@@ -44,6 +45,10 @@ impl_binary_client!(TcpClient);
 
 impl TcpClient {
     /// Creates a TCP client for the endpoint, credentials and heartbeat interval.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create`].
     pub fn new(
         server_address: &str,
         auto_sign_in: AutoLogin,
@@ -58,6 +63,10 @@ impl TcpClient {
     }
 
     /// Creates a TLS client that validates the endpoint against the supplied domain.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create`].
     pub fn new_tls(
         server_address: &str,
         domain: &str,
@@ -75,6 +84,11 @@ impl TcpClient {
     }
 
     /// Creates a TCP client from an Iggy connection string.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidConnectionString`] when the string names another transport, the error
+    /// of parsing a malformed connection string, else an error of [`Self::create`].
     pub fn from_connection_string(connection_string: &str) -> Result<Self, IggyError> {
         if ConnectionStringUtils::parse_protocol(connection_string)? != TransportProtocol::Tcp {
             return Err(IggyError::InvalidConnectionString);
@@ -86,6 +100,10 @@ impl TcpClient {
     }
 
     /// Creates the client without spawning tasks or opening sockets.
+    ///
+    /// # Errors
+    ///
+    /// None: every TCP config is accepted.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;
@@ -122,6 +140,11 @@ impl TcpClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::links::OPERATION_TIMEOUT;
@@ -139,14 +162,15 @@ mod tests {
         ChangePasswordRequest, LoginRegisterRequest, LoginRegisterWithPatRequest,
     };
     use iggy_binary_protocol::responses::messages::{
-        PartitionRouteResponse, PollMessagesResponseHeader,
+        PartitionEpochRouteResponse, PollMessagesResponseHeader,
     };
     use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier};
     use iggy_common::{
         BinaryTransport, Client, ClientState, CommitPolicy, Consumer, Credentials, Identifier,
-        IggyDuration, IggyMessage, MessageClient, Partitioning, PersonalAccessTokenClient,
-        PollOptions, PollingStrategy, SystemClient, TcpClientReconnectionConfig, TopicClient,
-        TopicUpdateOptions, UserClient, UserUpdateOptions, with_binary_deadline,
+        IggyDuration, IggyMessage, MessageClient, PartitionContext, Partitioning,
+        PersonalAccessTokenClient, PollOptions, PollingStrategy, SystemClient,
+        TcpClientReconnectionConfig, TopicClient, TopicUpdateOptions, UserClient,
+        UserUpdateOptions, with_binary_deadline,
     };
     use secrecy::{ExposeSecret, SecretString};
     use std::time::Duration;
@@ -354,9 +378,10 @@ mod tests {
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         assert!(!client.driver.session().epoch().bound);
         assert!(client.driver.session().sign_in_credentials().is_none());
+        let binds = cluster.count(BIND_SESSION_CODE);
         cluster.release(GET_CLUSTER_METADATA_CODE);
         client.connect().await.unwrap();
-        assert_eq!(cluster.count(BIND_SESSION_CODE), 0);
+        assert_eq!(cluster.count(BIND_SESSION_CODE), binds);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         assert_eq!(client.get_state().await, ClientState::Connected);
         assert!(client.login_user("recovered", "password").await.is_ok());
@@ -374,6 +399,7 @@ mod tests {
             () = eventually("Register bound before roster", || cluster.count(GET_CLUSTER_METADATA_CODE) == 1) => {},
         }
         assert!(client.driver.session().epoch().bound);
+        let binds = cluster.count(BIND_SESSION_CODE);
         cluster.release(GET_CLUSTER_METADATA_CODE);
         if superseded {
             client.login_user("second", "password").await.unwrap();
@@ -388,7 +414,7 @@ mod tests {
         } else {
             assert!(client.driver.session().sign_in_credentials().is_none());
             client.connect().await.unwrap();
-            assert_eq!(cluster.count(BIND_SESSION_CODE), 0);
+            assert_eq!(cluster.count(BIND_SESSION_CODE), binds);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         }
     }
@@ -621,7 +647,7 @@ mod tests {
                         partition_id: 0,
                         current_offset: 0,
                         messages_count: 0,
-                        context: Default::default(),
+                        context: PartitionContext::default(),
                     }
                     .to_bytes()
                     .to_vec(),
@@ -630,8 +656,9 @@ mod tests {
             ] {
                 let cluster = FakeCluster::new(1);
                 let client = Arc::new(signed_in_client(&cluster).await);
-                *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+                *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                     incarnation: 7,
+                    configuration_epoch: 0,
                     metadata_op: 11,
                     view: 0,
                     partitions_count: 1,
@@ -689,8 +716,9 @@ mod tests {
         ] {
             let cluster = FakeCluster::new(1);
             let client = Arc::new(signed_in_client(&cluster).await);
-            *cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+            *cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                 incarnation: 7,
+                configuration_epoch: 0,
                 metadata_op: 11,
                 view: 0,
                 partitions_count: 1,
@@ -937,6 +965,7 @@ mod tests {
             let client = manual_client(&cluster);
             client.login_user("iggy", "iggy").await.unwrap();
             // A transport loss preserves the session; public Disconnect resets it.
+            let binds = cluster.count(BIND_SESSION_CODE);
             client.driver.links().disconnect();
             if expired {
                 *cluster.session.lock().unwrap() = None;
@@ -947,7 +976,7 @@ mod tests {
             assert_eq!(requests.len(), 2);
             let request = LoginRegisterRequest::decode_from(&requests[1].body).unwrap();
             assert_eq!(request.username.as_str(), "other");
-            assert_eq!(cluster.count(BIND_SESSION_CODE), 1);
+            assert_eq!(cluster.count(BIND_SESSION_CODE), binds + 1);
             assert_eq!(cluster.count(LOGOUT_USER_CODE), usize::from(!expired));
         }
     }
@@ -1565,16 +1594,18 @@ mod tests {
             tcp_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &tcp_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) => {
-                assert_eq!(u, &username.to_string());
-                assert_eq!(p.expose_secret(), password);
-            }
-            other => panic!("expected UsernamePassword auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) = &tcp_client_config.auto_login
+        else {
+            panic!(
+                "expected UsernamePassword auto_login, got {:?}",
+                tcp_client_config.auto_login
+            );
+        };
+        assert_eq!(u, &username.to_string());
+        assert_eq!(p.expose_secret(), password);
 
         assert!(!tcp_client_config.tls_enabled);
-        assert!(tcp_client_config.tls_domain.is_empty());
+        assert_eq!(tcp_client_config.tls_domain, String::new());
         assert!(tcp_client_config.tls_ca_file.is_none());
         assert_eq!(
             tcp_client_config.heartbeat_interval,
@@ -1614,16 +1645,18 @@ mod tests {
             tcp_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &tcp_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) => {
-                assert_eq!(u, &username.to_string());
-                assert_eq!(p.expose_secret(), password);
-            }
-            other => panic!("expected UsernamePassword auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) = &tcp_client_config.auto_login
+        else {
+            panic!(
+                "expected UsernamePassword auto_login, got {:?}",
+                tcp_client_config.auto_login
+            );
+        };
+        assert_eq!(u, &username.to_string());
+        assert_eq!(p.expose_secret(), password);
 
         assert!(!tcp_client_config.tls_enabled);
-        assert!(tcp_client_config.tls_domain.is_empty());
+        assert_eq!(tcp_client_config.tls_domain, String::new());
         assert!(tcp_client_config.tls_ca_file.is_none());
         assert_eq!(
             tcp_client_config.heartbeat_interval,
@@ -1661,15 +1694,17 @@ mod tests {
             tcp_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &tcp_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::PersonalAccessToken(t)) => {
-                assert_eq!(t.expose_secret(), pat);
-            }
-            other => panic!("expected PersonalAccessToken auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::PersonalAccessToken(t)) = &tcp_client_config.auto_login
+        else {
+            panic!(
+                "expected PersonalAccessToken auto_login, got {:?}",
+                tcp_client_config.auto_login
+            );
+        };
+        assert_eq!(t.expose_secret(), pat);
 
         assert!(!tcp_client_config.tls_enabled);
-        assert!(tcp_client_config.tls_domain.is_empty());
+        assert_eq!(tcp_client_config.tls_domain, String::new());
         assert!(tcp_client_config.tls_ca_file.is_none());
         assert_eq!(
             tcp_client_config.heartbeat_interval,

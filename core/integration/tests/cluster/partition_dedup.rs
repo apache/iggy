@@ -27,6 +27,8 @@
 //! which is precisely the input under test. The SDK is still used for setup and
 //! for reading the log back, where it is the more honest observer.
 
+mod placement_upgrade;
+
 use super::partition_primary_routing::{partition_route, pause_node};
 use super::register_forwarding::connect_without_login;
 use super::wait_for_proven_storage;
@@ -317,7 +319,7 @@ async fn given_lost_send_reply_on_cluster_when_send_permission_is_revoked_should
 /// returns the original receipt. Node 0 is the metadata primary and the
 /// primary of the first topic's partition, so it applies a permission change
 /// before the root client sees it commit.
-async fn verify_lost_reply_after_send_revocation(harness: &mut TestHarness) {
+async fn verify_lost_reply_after_send_revocation(harness: &TestHarness) {
     const USERNAME: &str = "partition-dedup-producer";
     const PASSWORD: &str = "partition-dedup-password";
     // Long enough for the frame to reach the stopped node, far below the
@@ -335,23 +337,7 @@ async fn verify_lost_reply_after_send_revocation(harness: &mut TestHarness) {
     };
     let observer = harness.root_client_for_node(0).await.unwrap();
     seed_topic(&observer).await;
-    let route_client = connect_without_login(harness.node(0).tcp_addr().unwrap()).await;
-    route_client
-        .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
-        .await
-        .unwrap();
-    let route = partition_route(
-        &route_client,
-        &Identifier::named(STREAM_NAME).unwrap(),
-        &Identifier::named(TOPIC_NAME).unwrap(),
-        PARTITION_ID,
-    )
-    .await;
-    assert_eq!(
-        route.primary_replica, 0,
-        "the stopped node must own the partition whose reply is lost"
-    );
-    drop(route_client);
+    assert_node_zero_owns_partition(harness).await;
     observer
         .create_user(
             USERNAME,
@@ -434,6 +420,27 @@ async fn verify_lost_reply_after_send_revocation(harness: &mut TestHarness) {
     );
 }
 
+/// Node 0 is the primary of the partition whose reply the test loses.
+async fn assert_node_zero_owns_partition(harness: &TestHarness) {
+    let route_client = connect_without_login(harness.node(0).tcp_addr().unwrap()).await;
+    route_client
+        .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
+        .await
+        .unwrap();
+    let route = partition_route(
+        &route_client,
+        &Identifier::named(STREAM_NAME).unwrap(),
+        &Identifier::named(TOPIC_NAME).unwrap(),
+        PARTITION_ID,
+    )
+    .await;
+    assert_eq!(
+        route.primary_replica, 0,
+        "the stopped node must own the partition whose reply is lost"
+    );
+    drop(route_client);
+}
+
 #[iggy_harness(cluster_nodes = 3, server(partition.wal_bytes_max = "134225920 B", sharding.cpu_allocation = "0..1"))]
 async fn given_reclaimed_wal_when_recovered_quorum_replays_should_return_the_original_receipt(
     harness: &mut TestHarness,
@@ -450,7 +457,7 @@ async fn given_reclaimed_wal_when_recovered_quorum_replays_should_return_the_ori
     let (mut connection, session) = register(harness.node(0).tcp_addr().unwrap()).await;
     let mut last = None;
     for request in 1..=CHECKPOINT_OP {
-        let payload = vec![request as u8; PAYLOAD_BYTES];
+        let payload = vec![u8::try_from(request).unwrap(); PAYLOAD_BYTES];
         let messages = (0..MESSAGES_PER_BATCH)
             .map(|index| RawMessage {
                 id: u128::from(index) + 1,
@@ -542,7 +549,7 @@ async fn given_reclaimed_wal_when_recovered_quorum_replays_should_return_the_ori
     let observer = harness.root_client_for_node(1).await.unwrap();
     assert_eq!(
         poll_all(&observer).await,
-        CHECKPOINT_OP as u32 * MESSAGES_PER_BATCH
+        u32::try_from(CHECKPOINT_OP).unwrap() * MESSAGES_PER_BATCH
     );
 }
 
@@ -762,7 +769,7 @@ async fn given_more_writers_than_prepare_slots_when_all_send_at_once_should_answ
     let addr = harness.node(0).tcp_addr().expect("node tcp address");
     // Register every connection first so the writes race each other, not the
     // logins.
-    let mut connections = Vec::with_capacity(CONCURRENT_WRITERS as usize);
+    let mut connections = Vec::with_capacity(usize::try_from(CONCURRENT_WRITERS).unwrap());
     for writer in 0..CONCURRENT_WRITERS {
         let client_id = WRITER_CLIENT_BASE + u128::from(writer);
         let (stream, session) = register_client_with_budget(addr, client_id, COMMIT_BUDGET).await;
@@ -968,7 +975,7 @@ async fn given_transferred_dedup_slice_when_old_request_replays_should_absorb(
         .root_client_for_node(2)
         .await
         .expect("connect a root client to node 2");
-    let polled = poll_up_to(&client, (TOTAL_SENDS + 16) as u32).await;
+    let polled = poll_up_to(&client, u32::try_from(TOTAL_SENDS + 16).unwrap()).await;
     assert_eq!(
         u64::from(polled),
         TOTAL_SENDS + 1,
@@ -1141,7 +1148,7 @@ async fn poll_up_to(client: &IggyClient, max: u32) -> u32 {
         {
             Ok(polled) if polled.messages.is_empty() => break,
             Ok(polled) => {
-                total += polled.messages.len() as u32;
+                total += u32::try_from(polled.messages.len()).unwrap();
                 strategy = polled.continuation();
             }
             Err(IggyError::TransientNotAccepted) if Instant::now() < deadline => {
@@ -1271,7 +1278,7 @@ async fn exchange_receipt(
     match timeout(REPLY_WAIT, stream.read_exact(&mut reply_header)).await {
         Ok(Ok(_)) => {}
         Ok(Err(_)) => return (DISCONNECTED, Bytes::new()),
-        Err(_) => panic!("reply header timed out"),
+        Err(elapsed) => panic!("reply header timed out: {elapsed}"),
     }
 
     let command_offset = offset_of!(RequestHeader, command);
@@ -1300,7 +1307,7 @@ async fn exchange_receipt(
         match timeout(REPLY_WAIT, stream.read_exact(&mut receipt)).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return (DISCONNECTED, Bytes::new()),
-            Err(_) => panic!("reply body timed out"),
+            Err(elapsed) => panic!("reply body timed out: {elapsed}"),
         }
     }
     (status, Bytes::from(receipt))
@@ -1462,7 +1469,7 @@ async fn login_on(stream: &mut TcpStream, client: u128) -> Option<u64> {
     Some(response.session)
 }
 
-fn is_transient(code: u32) -> bool {
+const fn is_transient(code: u32) -> bool {
     code == IggyError::TransientNotCommitted.as_code()
         || code == IggyError::TransientNotAccepted.as_code()
         || code == IggyError::NotPrimary.as_code()

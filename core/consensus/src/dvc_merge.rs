@@ -38,6 +38,7 @@ use crate::view_change_quorum::{
     dvc_record, dvc_suffix_decode,
 };
 use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader, StartViewHeader};
+use std::ops::ControlFlow;
 
 /// Sizes the merge needs from the replica.
 #[derive(Debug, Clone, Copy)]
@@ -557,7 +558,7 @@ pub fn merge_view_change(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merg
         } else {
             let mut trusted_only = dvc_quorum_array_empty();
             for dvc in dvc_iter(quorum).filter(|dvc| !dvc.untrusted_log) {
-                dvc_record(&mut trusted_only, dvc.clone());
+                let _: bool = dvc_record(&mut trusted_only, dvc.clone());
             }
             merge_dvc_quorum(&trusted_only, trusted_quorums)
         };
@@ -600,10 +601,6 @@ pub fn merge_view_change(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merg
 /// Walks every op that might be uncommitted, from the proven commit point to the
 /// highest a canonical sender reported, stopping at the first proved dead.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one walk over the op range; splitting it hides the stop conditions"
-)]
 pub fn merge_dvc_quorum(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> MergeOutcome {
     let received = dvc_count(quorum);
     if received < quorums.view_change {
@@ -641,6 +638,54 @@ pub fn merge_dvc_quorum(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merge
         });
     }
 
+    let op_head = match merged_op_head(
+        quorum,
+        &canonical_senders,
+        canonical_log_view,
+        commit_max,
+        op_head_max,
+        received,
+        quorums,
+    ) {
+        ControlFlow::Continue(op_head) => op_head,
+        ControlFlow::Break(outcome) => return outcome,
+    };
+
+    debug_assert!(op_head >= commit_max);
+    let Some(headers) = canonical_headers(&canonical_senders, op_head, commit_max) else {
+        return MergeOutcome::Deadlocked {
+            undecided_op: op_head,
+        };
+    };
+    let Some(committed_elsewhere) = committed_elsewhere(quorum, canonical_log_view, &headers)
+    else {
+        // Two senders disagree about a committed op. Not a repair problem: these
+        // install without a nack quorum, and no message resolves which is true.
+        return MergeOutcome::Deadlocked {
+            undecided_op: op_head,
+        };
+    };
+
+    MergeOutcome::Ready(MergedLog {
+        op_head,
+        commit_max,
+        headers,
+        committed_elsewhere,
+    })
+}
+
+/// Walk every op that might be uncommitted, from the proven commit point up to
+/// `op_head_max`, stopping at the first proved dead. Continues with the head of
+/// the merged log, or breaks with the outcome that stops the merge.
+fn merged_op_head(
+    quorum: &DvcQuorumArray,
+    canonical_senders: &[&StoredDvc],
+    canonical_log_view: u32,
+    commit_max: u64,
+    op_head_max: u64,
+    received: usize,
+    quorums: MergeQuorums,
+) -> ControlFlow<MergeOutcome, u64> {
     let mut op_head = op_head_max;
     // Start at the proven commit point, or op 1 when nothing is committed. The
     // commit point is scanned so the adopted log is anchored on a servable header.
@@ -648,7 +693,7 @@ pub fn merge_dvc_quorum(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merge
     while op <= op_head_max {
         let verdict = tally_op(
             quorum,
-            &canonical_senders,
+            canonical_senders,
             canonical_log_view,
             op,
             quorums.absence_nacks,
@@ -667,7 +712,7 @@ pub fn merge_dvc_quorum(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merge
                     nack_quorum = quorums.nack_prepare,
                     "nack quorum for an op the quorum proves committed; refusing the view"
                 );
-                return MergeOutcome::Deadlocked { undecided_op: op };
+                return ControlFlow::Break(MergeOutcome::Deadlocked { undecided_op: op });
             }
             op_head = op - 1;
             break;
@@ -683,18 +728,18 @@ pub fn merge_dvc_quorum(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merge
                 "replicas at the same log_view disagree about op {op}; refusing to choose a \
                  canonical header for it"
             );
-            return if received < quorums.replica_count {
+            return ControlFlow::Break(if received < quorums.replica_count {
                 MergeOutcome::AwaitingRepair { undecided_op: op }
             } else {
                 MergeOutcome::Deadlocked { undecided_op: op }
-            };
+            });
         }
 
         if verdict.canonical.is_none() || verdict.copies == 0 {
             // Neither provably dead nor recoverable. An outstanding replica may
             // hold the body or supply the deciding nack.
             if received < quorums.replica_count {
-                return MergeOutcome::AwaitingRepair { undecided_op: op };
+                return ControlFlow::Break(MergeOutcome::AwaitingRepair { undecided_op: op });
             }
             // Not a proof, see `MergeQuorums::unservable_discards`: every sender
             // took a position on this op and none can serve it.
@@ -720,33 +765,13 @@ pub fn merge_dvc_quorum(quorum: &DvcQuorumArray, quorums: MergeQuorums) -> Merge
                 "every replica reported and op {op} is neither recoverable nor provably \
                  uncommitted; the view cannot start"
             );
-            return MergeOutcome::Deadlocked { undecided_op: op };
+            return ControlFlow::Break(MergeOutcome::Deadlocked { undecided_op: op });
         }
 
         op += 1;
     }
 
-    debug_assert!(op_head >= commit_max);
-    let Some(headers) = canonical_headers(&canonical_senders, op_head, commit_max) else {
-        return MergeOutcome::Deadlocked {
-            undecided_op: op_head,
-        };
-    };
-    let Some(committed_elsewhere) = committed_elsewhere(quorum, canonical_log_view, &headers)
-    else {
-        // Two senders disagree about a committed op. Not a repair problem: these
-        // install without a nack quorum, and no message resolves which is true.
-        return MergeOutcome::Deadlocked {
-            undecided_op: op_head,
-        };
-    };
-
-    MergeOutcome::Ready(MergedLog {
-        op_head,
-        commit_max,
-        headers,
-        committed_elsewhere,
-    })
+    ControlFlow::Continue(op_head)
 }
 
 /// Build a suffix for a sender that holds every op in `commit..=op` with a
@@ -763,6 +788,11 @@ pub fn suffix_all_present(headers: Vec<PrepareHeader>) -> DvcSuffix {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::DVC_HEADERS_MAX;
@@ -1799,7 +1829,11 @@ mod tests {
                 assert_eq!(merged.commit_max, 2);
                 assert_eq!(merged.headers, vec![prepare(2, 0)]);
             }
-            outcome => panic!("no later message can supply op 3, got {outcome:?}"),
+            outcome @ (MergeOutcome::AwaitingQuorum
+            | MergeOutcome::AwaitingRepair { .. }
+            | MergeOutcome::Deadlocked { .. }) => {
+                panic!("no later message can supply op 3, got {outcome:?}")
+            }
         }
     }
 
@@ -1822,7 +1856,11 @@ mod tests {
 
         match merge_view_change(&quorum, quorums_r3()) {
             MergeOutcome::Ready(merged) => assert_eq!(merged.op_head, 2),
-            outcome => panic!("no later message can supply op 3, got {outcome:?}"),
+            outcome @ (MergeOutcome::AwaitingQuorum
+            | MergeOutcome::AwaitingRepair { .. }
+            | MergeOutcome::Deadlocked { .. }) => {
+                panic!("no later message can supply op 3, got {outcome:?}")
+            }
         }
     }
 
@@ -1837,7 +1875,11 @@ mod tests {
 
         match merge_view_change(&quorum, quorums_r3()) {
             MergeOutcome::Ready(merged) => assert_eq!(merged.op_head, 2),
-            outcome => panic!("no later message can supply op 3, got {outcome:?}"),
+            outcome @ (MergeOutcome::AwaitingQuorum
+            | MergeOutcome::AwaitingRepair { .. }
+            | MergeOutcome::Deadlocked { .. }) => {
+                panic!("no later message can supply op 3, got {outcome:?}")
+            }
         }
     }
 
@@ -1902,6 +1944,42 @@ mod tests {
             merged.op_head, 3,
             "an op one sender can serve was discarded"
         );
+    }
+
+    #[test]
+    fn given_two_shorter_untrusted_logs_when_merging_should_preserve_the_highest_reported_commit() {
+        const COMMIT: u64 = 71_538;
+        let shorter = |replica, op| {
+            untrusted(dvc(
+                replica,
+                1,
+                op,
+                op,
+                suffix_all_present(vec![prepare(op, 1)]),
+            ))
+        };
+        let merge = |suffix| {
+            let quorum = quorum_of([
+                shorter(0, 60_563),
+                shorter(1, 71_162),
+                dvc(2, 1, COMMIT, COMMIT, suffix),
+            ]);
+            merge_view_change(&quorum, quorums_r3())
+        };
+
+        assert_eq!(
+            merge(DvcSuffix::new(vec![dvc_blank(COMMIT)], 0, 0)),
+            MergeOutcome::Deadlocked {
+                undecided_op: COMMIT
+            }
+        );
+        let entry = prepare(COMMIT, 1);
+        let MergeOutcome::Ready(merged) = merge(suffix_all_present(vec![entry])) else {
+            panic!("the trusted replica offers the committed entry");
+        };
+        assert_eq!(merged.commit_max, COMMIT);
+        assert_eq!(merged.op_head, COMMIT);
+        assert_eq!(merged.headers, [entry]);
     }
 
     #[test]
@@ -2115,5 +2193,210 @@ mod tests {
     fn fenced_vote(replica: u8, log_view: u32, head: PrepareHeader, served: u128) -> StoredDvc {
         let suffix = DvcSuffix::new(vec![head, prepare(4, 0)], 0, served);
         untrusted(dvc(replica, log_view, 5, 4, suffix))
+    }
+
+    #[test]
+    fn given_canonical_senders_that_disagree_at_an_op_should_wait_for_the_last_replica_then_refuse()
+    {
+        // Both senders were normal in log_view 1, where a primary prepares one
+        // thing per op, so two op 5 headers prove one wrong with no way to tell
+        // which. Both chain to op 4, so only the disagreement itself can stop the
+        // merge from installing whichever header it read first.
+        let mut forged = prepare(5, 1);
+        forged.checksum ^= 1 << 100;
+        let mut disagreeing = suffix_headers(3, 5, 1);
+        disagreeing[0] = forged;
+        let honest = dvc(0, 1, 5, 3, suffix_all_present(suffix_headers(3, 5, 1)));
+        let other = dvc(1, 1, 5, 3, suffix_all_present(disagreeing));
+
+        let outcome = merge_dvc_quorum(&quorum_of([honest.clone(), other.clone()]), quorums_r3());
+        assert_eq!(outcome, MergeOutcome::AwaitingRepair { undecided_op: 5 });
+
+        let behind = dvc(2, 0, 2, 2, DvcSuffix::empty());
+        let outcome = merge_dvc_quorum(&quorum_of([honest, other, behind]), quorums_r3());
+        assert_eq!(outcome, MergeOutcome::Deadlocked { undecided_op: 5 });
+    }
+
+    #[test]
+    fn given_headers_without_bodies_at_their_senders_commit_should_not_read_them_as_nacks() {
+        // Compaction drops the body of a committed op and keeps its header. Only
+        // above its own commit does a missing body prove a sender never acked.
+        let bodiless = || DvcSuffix::new(suffix_headers(5, 5, 1), 0, 0);
+        let quorum = quorum_of([
+            dvc(0, 1, 5, 5, suffix_all_present(suffix_headers(5, 5, 1))),
+            dvc(1, 1, 5, 5, bodiless()),
+            dvc(2, 1, 5, 5, bodiless()),
+        ]);
+
+        let MergeOutcome::Ready(log) = merge_dvc_quorum(&quorum, quorums_r3()) else {
+            panic!("one servable copy of a committed op must start the view");
+        };
+        assert_eq!((log.op_head, log.commit_max), (5, 5));
+    }
+
+    #[test]
+    fn given_lower_log_view_senders_holding_another_prepare_should_nack_the_canonical_op() {
+        // Replica 0 alone prepared op 5 in view 2. Replicas 1 and 2 hold the op 5
+        // of view 1 and never entered view 2, so they never acked replica 0's op:
+        // two nacks, a nack quorum of three replicas.
+        let mut newer = suffix_headers(3, 5, 1);
+        newer[0] = PrepareHeader {
+            parent: newer[1].checksum,
+            ..prepare(5, 2)
+        };
+        let older = || suffix_all_present(suffix_headers(3, 5, 1));
+        let quorum = quorum_of([
+            dvc(0, 2, 5, 3, suffix_all_present(newer)),
+            dvc(1, 1, 5, 3, older()),
+            dvc(2, 1, 5, 3, older()),
+        ]);
+
+        let MergeOutcome::Ready(log) = merge_dvc_quorum(&quorum, quorums_r3()) else {
+            panic!("a nack quorum decides op 5");
+        };
+        assert_eq!(log.op_head, 4);
+    }
+
+    #[test]
+    fn given_a_canonical_nack_when_lower_senders_hold_the_op_should_count_their_copies_as_nacks() {
+        // The only sender of log_view 2 proves it never prepared op 5, so view 2
+        // truncated it and the copies of view 1 are corpses. Counting only the
+        // explicit nack would leave op 5 undecidable once every replica reported.
+        let mut nacked = suffix_headers(3, 5, 1);
+        nacked[0] = dvc_blank(5);
+        let older = || suffix_all_present(suffix_headers(3, 5, 1));
+        let quorum = quorum_of([
+            dvc(0, 2, 5, 3, DvcSuffix::new(nacked, 0b001, 0b110)),
+            dvc(1, 1, 5, 3, older()),
+            dvc(2, 1, 5, 3, older()),
+        ]);
+
+        let MergeOutcome::Ready(log) = merge_dvc_quorum(&quorum, quorums_r3()) else {
+            panic!("three nacks decide op 5");
+        };
+        assert_eq!(log.op_head, 4);
+    }
+
+    #[test]
+    fn given_a_stale_claim_that_contradicts_a_canonical_sender_below_the_commit_point_should_start_the_view()
+     {
+        // Replica 0 committed op 3 in the canonical log, and op 4 names it as
+        // parent. Replica 2 never saw log_view 2 and reports a different op 3
+        // committed. Its claim chains to nothing and is dropped. Read as a second
+        // claim, replica 0's own entry would make the two refuse the view.
+        let mut diverged = prepare(3, 1);
+        diverged.checksum ^= 1 << 100;
+        let quorum = quorum_of([
+            dvc(0, 2, 5, 3, suffix_all_present(suffix_headers(3, 5, 1))),
+            dvc(1, 2, 5, 4, suffix_all_present(suffix_headers(4, 5, 1))),
+            dvc(2, 1, 3, 3, suffix_all_present(vec![diverged])),
+        ]);
+
+        let MergeOutcome::Ready(log) = merge_dvc_quorum(&quorum, quorums_r3()) else {
+            panic!("a claim that chains to nothing must not stop the view");
+        };
+        assert_eq!((log.op_head, log.commit_max), (5, 4));
+        assert!(
+            log.committed_elsewhere.is_empty(),
+            "{:?}",
+            log.committed_elsewhere
+        );
+    }
+
+    #[test]
+    fn given_two_stale_senders_claiming_the_same_committed_header_should_install_it_once() {
+        // Five replicas, so the two absent heads stay short of a nack quorum.
+        let stale = |replica| {
+            dvc(
+                replica,
+                1,
+                2,
+                2,
+                suffix_all_present(suffix_headers(2, 2, 2)),
+            )
+        };
+        let quorum = quorum_of([
+            stale(0),
+            dvc(1, 2, 4, 3, suffix_all_present(suffix_headers(3, 4, 2))),
+            stale(2),
+        ]);
+
+        let MergeOutcome::Ready(log) = merge_dvc_quorum(&quorum, quorums_r5()) else {
+            panic!("agreeing claims must start the view");
+        };
+        assert_eq!(log.committed_elsewhere, vec![prepare(2, 2)]);
+    }
+
+    #[test]
+    fn given_trusted_senders_when_the_caller_turns_absence_nacks_off_should_still_count_them() {
+        // Plain VSR over trusted logs: replicas 1 and 2 stop below op 5, so they
+        // never prepared it. The rule in force, not the caller, decides this.
+        let quorum = quorum_of([
+            dvc(0, 1, 5, 3, suffix_all_present(suffix_headers(3, 5, 1))),
+            dvc(1, 1, 4, 3, suffix_all_present(suffix_headers(3, 4, 1))),
+            dvc(2, 1, 4, 3, suffix_all_present(suffix_headers(3, 4, 1))),
+        ]);
+        let quorums = MergeQuorums {
+            absence_nacks: false,
+            ..quorums_r3()
+        };
+
+        let MergeOutcome::Ready(log) = merge_view_change(&quorum, quorums) else {
+            panic!("a trusted quorum decides op 5");
+        };
+        assert_eq!(log.op_head, 4);
+    }
+
+    #[test]
+    fn given_an_undecided_trusted_merge_when_a_replica_is_outstanding_should_wait_for_its_repair() {
+        // Five replicas, view-change quorum 3: three trusted senders and one
+        // untrusted. The newest log abstains on op 5, so the trusted merge waits
+        // for a replica that can describe it. One replica has not reported yet.
+        let mut abstaining = suffix_headers(4, 5, 1);
+        abstaining[0] = dvc_blank(5);
+        let held = || suffix_all_present(suffix_headers(4, 5, 1));
+        let quorum = quorum_of([
+            dvc(0, 2, 5, 4, DvcSuffix::new(abstaining, 0, 0b10)),
+            dvc(1, 1, 5, 4, held()),
+            dvc(2, 1, 5, 4, held()),
+            untrusted(dvc(3, 1, 5, 4, held())),
+        ]);
+
+        assert_eq!(
+            merge_view_change(&quorum, quorums_r5()),
+            MergeOutcome::AwaitingRepair { undecided_op: 5 }
+        );
+    }
+
+    #[test]
+    fn given_untrusted_senders_when_every_voter_left_reported_should_merge_without_the_retired_ones()
+     {
+        // Retiring a voter as lost lowers the senders a view waits for below
+        // the votes on hand, because a vote seated before a retirement stays in
+        // the array. Waiting for more senders than remain stalls forever. Both
+        // callers hold a view-change quorum of votes before they merge, so the
+        // votes here are a quorum of three replicas.
+        const VOTERS_LEFT: usize = 2;
+        const VOTES: u8 = 3;
+        let agreeing = |replica| {
+            untrusted(dvc(
+                replica,
+                1,
+                5,
+                5,
+                suffix_all_present(suffix_headers(5, 5, 1)),
+            ))
+        };
+        let quorums = MergeQuorums {
+            replica_count: VOTERS_LEFT,
+            ..quorums_r3()
+        };
+        let quorum = quorum_of((0..VOTES).map(agreeing));
+
+        let outcome = merge_view_change(&quorum, quorums);
+        assert!(
+            matches!(outcome, MergeOutcome::Ready(MergedLog { op_head: 5, .. })),
+            "{outcome:?}"
+        );
     }
 }

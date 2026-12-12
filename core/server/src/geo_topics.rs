@@ -44,7 +44,12 @@
 //!
 //! Only the caught-up metadata primary writes. A deposed primary that has
 //! not learned of the new view yet can still write for a moment, so a peer
-//! can see the tombstone of a live topic until the next sweep repairs it.
+//! can see the tombstone of a live topic until the next sweep repairs it. A
+//! write never lowers the partition count that the store holds for the same
+//! incarnation, see [`TopicObject::put_keeping_count`]: a partition added to
+//! the topic takes messages once the object counts it, and a recovery of
+//! this cluster from its store and the delete of the topic both read the
+//! count.
 //! The node reads the stores of its peers through read-only stores, see
 //! [`crate::geo_peers`], and never writes to them.
 
@@ -230,7 +235,9 @@ impl Task {
             }
         }
         if !stopped && let Some((committed, tombstone_grace)) = sweep {
-            let _ = self.sweep(&committed, tombstone_grace).await;
+            // `Err` says the task's scope ended, and the task then ends the
+            // same way as after a full sweep.
+            let _: Option<()> = self.sweep(&committed, tombstone_grace).await.ok();
         }
         let mut state = self.state.borrow_mut();
         if state.running.as_ref().is_some_and(|(id, _)| *id == self.id) {
@@ -367,7 +374,7 @@ impl Task {
     fn record(&self, object: TopicObject) {
         let mut state = self.state.borrow_mut();
         if state.running.as_ref().is_some_and(|(id, _)| *id == self.id) {
-            state.stored.insert(object.key, object);
+            let _: Option<TopicObject> = state.stored.insert(object.key, object);
         }
     }
 }
@@ -410,7 +417,7 @@ impl Committed {
                     max_message_size,
                     now,
                 ) {
-                    objects.insert(object.key, object);
+                    let _: Option<TopicObject> = objects.insert(object.key, object);
                 }
             }
         }
@@ -467,6 +474,7 @@ fn topic_object(
         geo_mode: match topic.resolved.geo_mode.unwrap_or_default() {
             GeoMode::Geo => TopicGeoMode::Geo,
             GeoMode::GeoTiered => TopicGeoMode::GeoTiered,
+            GeoMode::GeoLink => TopicGeoMode::GeoLink,
         },
         created_at: topic.created_at.as_micros(),
         published_at: now.as_micros(),

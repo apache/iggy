@@ -15,33 +15,61 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Generates Kafka wire protocol requests for every API key and version.
+//!
+//! The tool writes the requests to `.bin` files or sends them to a
+//! Kafka-compatible server and decodes the responses.
+
 use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Parser, Subcommand};
 use iggy_gateway_kafka::protocol::api::supported_api_ranges;
-use kafka_protocol::messages::add_partitions_to_txn_request::*;
+use kafka_protocol::messages::add_partitions_to_txn_request::{
+    AddPartitionsToTxnRequest, AddPartitionsToTxnTopic,
+};
 use kafka_protocol::messages::alter_configs_request::AlterConfigsResource;
-use kafka_protocol::messages::create_partitions_request::*;
-use kafka_protocol::messages::create_topics_request::*;
-use kafka_protocol::messages::delete_records_request::*;
-use kafka_protocol::messages::delete_topics_request::*;
-use kafka_protocol::messages::describe_configs_request::*;
-use kafka_protocol::messages::fetch_request::*;
+use kafka_protocol::messages::create_partitions_request::{
+    CreatePartitionsRequest, CreatePartitionsTopic,
+};
+use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreateTopicsRequest};
+use kafka_protocol::messages::delete_records_request::{
+    DeleteRecordsPartition, DeleteRecordsRequest, DeleteRecordsTopic,
+};
+use kafka_protocol::messages::delete_topics_request::{DeleteTopicState, DeleteTopicsRequest};
+use kafka_protocol::messages::describe_configs_request::{
+    DescribeConfigsRequest, DescribeConfigsResource,
+};
+use kafka_protocol::messages::fetch_request::{FetchPartition, FetchRequest, FetchTopic};
 use kafka_protocol::messages::incremental_alter_configs_request::{
     AlterConfigsResource as IncrementalAlterConfigsResource,
     AlterableConfig as IncrementalAlterableConfig,
 };
-use kafka_protocol::messages::join_group_request::*;
+use kafka_protocol::messages::join_group_request::{JoinGroupRequest, JoinGroupRequestProtocol};
 use kafka_protocol::messages::leave_group_request::MemberIdentity;
-use kafka_protocol::messages::list_offsets_request::*;
-use kafka_protocol::messages::offset_commit_request::*;
+use kafka_protocol::messages::list_offsets_request::{
+    ListOffsetsPartition, ListOffsetsRequest, ListOffsetsTopic,
+};
+use kafka_protocol::messages::offset_commit_request::{
+    OffsetCommitRequest, OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+};
 use kafka_protocol::messages::offset_delete_request::{
     OffsetDeleteRequestPartition, OffsetDeleteRequestTopic,
 };
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestGroup;
-use kafka_protocol::messages::produce_request::*;
-use kafka_protocol::messages::txn_offset_commit_request::*;
-use kafka_protocol::messages::*;
+use kafka_protocol::messages::produce_request::{
+    PartitionProduceData, ProduceRequest, TopicProduceData,
+};
+use kafka_protocol::messages::txn_offset_commit_request::{
+    TxnOffsetCommitRequest, TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic,
+};
+use kafka_protocol::messages::{
+    AddOffsetsToTxnRequest, AlterConfigsRequest, ApiKey, ApiVersionsRequest, BrokerId,
+    DeleteGroupsRequest, DescribeClusterRequest, DescribeGroupsRequest, DescribeLogDirsRequest,
+    EndTxnRequest, FindCoordinatorRequest, GroupId, HeartbeatRequest,
+    IncrementalAlterConfigsRequest, InitProducerIdRequest, LeaveGroupRequest, ListGroupsRequest,
+    MetadataRequest, OffsetDeleteRequest, OffsetFetchRequest, ProducerId, SaslAuthenticateRequest,
+    SaslHandshakeRequest, SyncGroupRequest, TopicName, TransactionalId, describe_log_dirs_request,
+};
 use kafka_protocol::protocol::{Encodable, StrBytes};
 use kafka_protocol::records::{
     Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
@@ -223,7 +251,7 @@ fn frame_request(
     client_id: &str,
     payload: &[u8],
     flexible: bool,
-) -> Bytes {
+) -> Result<Bytes> {
     let mut header = BytesMut::new();
     header.put_i16(api_key);
     header.put_i16(api_version);
@@ -231,7 +259,7 @@ fn frame_request(
     // client_id is the legacy NULLABLE_STRING at every header version, even the "flexible" v2 -
     // only the trailing tagged-fields section is new there. Kafka's RequestHeader schema never
     // made client_id itself a compact string.
-    header.put_i16(i16::try_from(client_id.len()).expect("client_id fits i16"));
+    header.put_i16(i16::try_from(client_id.len()).context("client_id does not fit i16")?);
     header.put_slice(client_id.as_bytes());
     if flexible {
         header.put_u8(0); // empty request-header tagged fields
@@ -239,10 +267,10 @@ fn frame_request(
 
     let blen = header.len() + payload.len();
     let mut buf = BytesMut::with_capacity(4 + blen);
-    buf.put_i32(i32::try_from(blen).expect("frame fits i32"));
+    buf.put_i32(i32::try_from(blen).context("frame does not fit i32")?);
     buf.put_slice(&header);
     buf.put_slice(payload);
-    buf.freeze()
+    Ok(buf.freeze())
 }
 
 // ── Payload builders ──────────────────────────────────────────────────────────
@@ -258,393 +286,464 @@ fn build_payload(api_key: i16, version: i16) -> Result<Bytes> {
     match api_key {
         // `kafka-protocol` 0.18 encodes `ApiVersions` only up to v4.
         18 if version == 5 => put_api_versions_v5(&mut buf),
-        18 => {
-            let mut r = ApiVersionsRequest::default();
-            if version >= 3 {
-                r.client_software_name = StrBytes::from_static_str(CLIENT_SOFTWARE_NAME);
-                r.client_software_version = StrBytes::from_static_str(CLIENT_SOFTWARE_VERSION);
-            }
-            r.encode(&mut buf, version).context("ApiVersions")?;
-        }
-        3 => {
-            let mut r = MetadataRequest::default();
-            if version >= 1 {
-                r.topics = None;
-            }
-            if version >= 4 {
-                r.allow_auto_topic_creation = true;
-            }
-            if version >= 8 {
-                r.include_cluster_authorized_operations = false;
-                r.include_topic_authorized_operations = false;
-            }
-            r.encode(&mut buf, version).context("Metadata")?;
-        }
-        0 => {
-            let rec = Record {
-                transactional: false,
-                control: false,
-                delete_horizon: false,
-                partition_leader_epoch: 0,
-                producer_id: -1,
-                producer_epoch: -1,
-                timestamp_type: TimestampType::Creation,
-                offset: 0,
-                sequence: 0,
-                timestamp: 1_700_000_000_000,
-                key: Some(Bytes::from_static(b"test-key")),
-                value: Some(Bytes::from_static(b"test-value")),
-                headers: indexmap::IndexMap::new(),
-            };
-            let mut rb = BytesMut::new();
-            RecordBatchEncoder::encode(
-                &mut rb,
-                [rec].iter(),
-                &RecordEncodeOptions {
-                    version: 2,
-                    compression: Compression::None,
-                },
-            )
-            .context("RecordBatch encode")?;
-            let pd = TopicProduceData::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partition_data(vec![
-                    PartitionProduceData::default()
-                        .with_index(0)
-                        .with_records(Some(rb.freeze())),
-                ]);
-            let mut r = ProduceRequest::default()
-                .with_acks(-1)
-                .with_timeout_ms(5000)
-                .with_topic_data(vec![pd]);
-            if version >= 3 {
-                r.transactional_id = None;
-            }
-            r.encode(&mut buf, version).context("Produce")?;
-        }
-        1 => {
-            let fp = FetchPartition::default()
-                .with_partition(0)
-                .with_fetch_offset(0)
-                .with_partition_max_bytes(1_048_576);
-            let ft = FetchTopic::default()
-                .with_topic(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![fp]);
-            let mut r = FetchRequest::default()
-                .with_replica_id(BrokerId(-1))
-                .with_max_wait_ms(500)
-                .with_min_bytes(1)
-                .with_topics(vec![ft]);
-            if version >= 3 {
-                r.max_bytes = 52_428_800;
-            }
-            if version >= 4 {
-                r.isolation_level = 0;
-            }
-            if version >= 7 {
-                r.session_id = 0;
-                r.session_epoch = -1;
-            }
-            r.encode(&mut buf, version).context("Fetch")?;
-        }
-        2 => {
-            let p = ListOffsetsPartition::default()
-                .with_partition_index(0)
-                .with_timestamp(-1);
-            let t = ListOffsetsTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![p]);
-            ListOffsetsRequest::default()
-                .with_replica_id(BrokerId(-1))
-                .with_isolation_level(0)
-                .with_topics(vec![t])
-                .encode(&mut buf, version)
-                .context("ListOffsets")?;
-        }
-        8 => {
-            let p = OffsetCommitRequestPartition::default()
-                .with_partition_index(0)
-                .with_committed_offset(42)
-                .with_committed_metadata(Some(StrBytes::from_static_str("")));
-            let t = OffsetCommitRequestTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![p]);
-            OffsetCommitRequest::default()
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .with_topics(vec![t])
-                .encode(&mut buf, version)
-                .context("OffsetCommit")?;
-        }
-        9 => {
-            let group = GroupId::from(StrBytes::from_static_str("test-group"));
-            // v8 moved the group into `groups`, and the encoder refuses the top-level id there.
-            let request = if version >= 8 {
-                OffsetFetchRequest::default().with_groups(vec![
-                    OffsetFetchRequestGroup::default().with_group_id(group),
-                ])
-            } else {
-                OffsetFetchRequest::default().with_group_id(group)
-            };
-            request.encode(&mut buf, version).context("OffsetFetch")?;
-        }
-        10 => {
-            let key = StrBytes::from_static_str("test-group");
-            let request = FindCoordinatorRequest::default().with_key_type(0);
-            // v4 replaced the single key with `coordinator_keys`; the encoder refuses whichever
-            // field the version does not carry.
-            let request = if version >= 4 {
-                request.with_coordinator_keys(vec![key])
-            } else {
-                request.with_key(key)
-            };
-            request
-                .encode(&mut buf, version)
-                .context("FindCoordinator")?;
-        }
-        11 => {
-            let p = JoinGroupRequestProtocol::default()
-                .with_name(StrBytes::from_static_str("range"))
-                .with_metadata(Bytes::from_static(b"\x00\x00\x00\x01\x00\x0atest-topic"));
-            JoinGroupRequest::default()
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .with_session_timeout_ms(30_000)
-                .with_rebalance_timeout_ms(300_000)
-                .with_member_id(StrBytes::from_static_str(""))
-                .with_protocol_type(StrBytes::from_static_str("consumer"))
-                .with_protocols(vec![p])
-                .encode(&mut buf, version)
-                .context("JoinGroup")?;
-        }
-        12 => {
-            HeartbeatRequest::default()
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .with_generation_id(1)
-                .with_member_id(StrBytes::from_static_str("test-member-1"))
-                .encode(&mut buf, version)
-                .context("Heartbeat")?;
-        }
-        13 => {
-            let member_id = StrBytes::from_static_str("test-member-1");
-            let request = LeaveGroupRequest::default()
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")));
-            // v3 replaced the top-level member id with an identities array; the encoder refuses
-            // whichever field the version does not carry.
-            let request = if version >= 3 {
-                request.with_members(vec![MemberIdentity::default().with_member_id(member_id)])
-            } else {
-                request.with_member_id(member_id)
-            };
-            request.encode(&mut buf, version).context("LeaveGroup")?;
-        }
-        14 => {
-            SyncGroupRequest::default()
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .with_generation_id(1)
-                .with_member_id(StrBytes::from_static_str("test-member-1"))
-                .with_protocol_type(Some(StrBytes::from_static_str("consumer")))
-                .with_protocol_name(Some(StrBytes::from_static_str("range")))
-                .encode(&mut buf, version)
-                .context("SyncGroup")?;
-        }
-        15 => {
-            DescribeGroupsRequest::default()
-                .with_groups(vec![GroupId::from(StrBytes::from_static_str("test-group"))])
-                .with_include_authorized_operations(false)
-                .encode(&mut buf, version)
-                .context("DescribeGroups")?;
-        }
-        16 => {
-            ListGroupsRequest::default()
-                .encode(&mut buf, version)
-                .context("ListGroups")?;
-        }
-        17 => {
-            SaslHandshakeRequest::default()
-                .with_mechanism(StrBytes::from_static_str("PLAIN"))
-                .encode(&mut buf, version)
-                .context("SaslHandshake")?;
-        }
-        19 => {
-            let t = CreatableTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str(
-                    "iggy-test-topic",
-                )))
-                .with_num_partitions(1)
-                .with_replication_factor(1);
-            CreateTopicsRequest::default()
-                .with_topics(vec![t])
-                .with_timeout_ms(30_000)
-                .with_validate_only(false)
-                .encode(&mut buf, version)
-                .context("CreateTopics")?;
-        }
-        20 => {
-            let r = if version >= 6 {
-                DeleteTopicsRequest::default()
-                    .with_topics(vec![DeleteTopicState::default().with_name(Some(
-                        TopicName::from(StrBytes::from_static_str("iggy-test-topic")),
-                    ))])
-                    .with_timeout_ms(30_000)
-            } else {
-                DeleteTopicsRequest::default()
-                    .with_topic_names(vec![TopicName::from(StrBytes::from_static_str(
-                        "iggy-test-topic",
-                    ))])
-                    .with_timeout_ms(30_000)
-            };
-            r.encode(&mut buf, version).context("DeleteTopics")?;
-        }
-        21 => {
-            let p = DeleteRecordsPartition::default()
-                .with_partition_index(0)
-                .with_offset(0);
-            let t = DeleteRecordsTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![p]);
-            DeleteRecordsRequest::default()
-                .with_topics(vec![t])
-                .with_timeout_ms(30_000)
-                .encode(&mut buf, version)
-                .context("DeleteRecords")?;
-        }
-        22 => {
-            InitProducerIdRequest::default()
-                .with_transactional_id(None)
-                .with_transaction_timeout_ms(60_000)
-                .encode(&mut buf, version)
-                .context("InitProducerId")?;
-        }
-        24 => {
-            let t = AddPartitionsToTxnTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![0i32]);
-            AddPartitionsToTxnRequest::default()
-                .with_v3_and_below_transactional_id(TransactionalId(StrBytes::from_static_str(
-                    "test-txn",
-                )))
-                .with_v3_and_below_producer_id(ProducerId(100))
-                .with_v3_and_below_producer_epoch(1)
-                .with_v3_and_below_topics(vec![t])
-                .encode(&mut buf, version)
-                .context("AddPartitionsToTxn")?;
-        }
-        25 => {
-            AddOffsetsToTxnRequest::default()
-                .with_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
-                .with_producer_id(ProducerId(100))
-                .with_producer_epoch(1)
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .encode(&mut buf, version)
-                .context("AddOffsetsToTxn")?;
-        }
-        26 => {
-            EndTxnRequest::default()
-                .with_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
-                .with_producer_id(ProducerId(100))
-                .with_producer_epoch(1)
-                .with_committed(true)
-                .encode(&mut buf, version)
-                .context("EndTxn")?;
-        }
-        28 => {
-            let p = TxnOffsetCommitRequestPartition::default()
-                .with_partition_index(0)
-                .with_committed_offset(42)
-                .with_committed_metadata(Some(StrBytes::from_static_str("")));
-            let t = TxnOffsetCommitRequestTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![p]);
-            TxnOffsetCommitRequest::default()
-                .with_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .with_producer_id(ProducerId(100))
-                .with_producer_epoch(1)
-                .with_topics(vec![t])
-                .encode(&mut buf, version)
-                .context("TxnOffsetCommit")?;
-        }
-        32 => {
-            let r = DescribeConfigsResource::default()
-                .with_resource_type(2)
-                .with_resource_name(StrBytes::from_static_str("test-topic"));
-            DescribeConfigsRequest::default()
-                .with_resources(vec![r])
-                .encode(&mut buf, version)
-                .context("DescribeConfigs")?;
-        }
-        33 => {
-            let resource = AlterConfigsResource::default()
-                .with_resource_type(2)
-                .with_resource_name(StrBytes::from_static_str("test-topic"));
-            AlterConfigsRequest::default()
-                .with_resources(vec![resource])
-                .encode(&mut buf, version)
-                .context("AlterConfigs")?;
-        }
-        36 => {
-            SaslAuthenticateRequest::default()
-                .with_auth_bytes(Bytes::from_static(b"\x00iggy\x00secret"))
-                .encode(&mut buf, version)
-                .context("SaslAuthenticate")?;
-        }
-        37 => {
-            let topic = CreatePartitionsTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str(
-                    "iggy-test-topic",
-                )))
-                .with_count(2)
-                .with_assignments(None);
-            CreatePartitionsRequest::default()
-                .with_topics(vec![topic])
-                .with_timeout_ms(30_000)
-                .with_validate_only(false)
-                .encode(&mut buf, version)
-                .context("CreatePartitions")?;
-        }
-        42 => {
-            DeleteGroupsRequest::default()
-                .with_groups_names(vec![GroupId::from(StrBytes::from_static_str("test-group"))])
-                .encode(&mut buf, version)
-                .context("DeleteGroups")?;
-        }
-        44 => {
-            let config = IncrementalAlterableConfig::default()
-                .with_name(StrBytes::from_static_str("retention.ms"))
-                .with_config_operation(0)
-                .with_value(Some(StrBytes::from_static_str("60000")));
-            let resource = IncrementalAlterConfigsResource::default()
-                .with_resource_type(2)
-                .with_resource_name(StrBytes::from_static_str("test-topic"))
-                .with_configs(vec![config]);
-            IncrementalAlterConfigsRequest::default()
-                .with_resources(vec![resource])
-                .with_validate_only(false)
-                .encode(&mut buf, version)
-                .context("IncrementalAlterConfigs")?;
-        }
-        47 => {
-            let topic = OffsetDeleteRequestTopic::default()
-                .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
-                .with_partitions(vec![
-                    OffsetDeleteRequestPartition::default().with_partition_index(0),
-                ]);
-            OffsetDeleteRequest::default()
-                .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
-                .with_topics(vec![topic])
-                .encode(&mut buf, version)
-                .context("OffsetDelete")?;
-        }
-        60 => {
-            DescribeClusterRequest::default()
-                .with_include_cluster_authorized_operations(false)
-                .encode(&mut buf, version)
-                .context("DescribeCluster")?;
-        }
+        18 => put_api_versions(&mut buf, version)?,
+        3 => put_metadata(&mut buf, version)?,
+        0 => put_produce(&mut buf, version)?,
+        1 => put_fetch(&mut buf, version)?,
+        2 => put_list_offsets(&mut buf, version)?,
+        8 => put_offset_commit(&mut buf, version)?,
+        9 => put_offset_fetch(&mut buf, version)?,
+        10 => put_find_coordinator(&mut buf, version)?,
+        11 => put_join_group(&mut buf, version)?,
+        12 => put_heartbeat(&mut buf, version)?,
+        13 => put_leave_group(&mut buf, version)?,
+        14 => put_sync_group(&mut buf, version)?,
+        15 => put_describe_groups(&mut buf, version)?,
+        16 => put_list_groups(&mut buf, version)?,
+        17 => put_sasl_handshake(&mut buf, version)?,
+        19 => put_create_topics(&mut buf, version)?,
+        20 => put_delete_topics(&mut buf, version)?,
+        21 => put_delete_records(&mut buf, version)?,
+        22 => put_init_producer_id(&mut buf, version)?,
+        24 => put_add_partitions_to_txn(&mut buf, version)?,
+        25 => put_add_offsets_to_txn(&mut buf, version)?,
+        26 => put_end_txn(&mut buf, version)?,
+        28 => put_txn_offset_commit(&mut buf, version)?,
+        32 => put_describe_configs(&mut buf, version)?,
+        33 => put_alter_configs(&mut buf, version)?,
+        36 => put_sasl_authenticate(&mut buf, version)?,
+        37 => put_create_partitions(&mut buf, version)?,
+        42 => put_delete_groups(&mut buf, version)?,
+        44 => put_incremental_alter_configs(&mut buf, version)?,
+        47 => put_offset_delete(&mut buf, version)?,
+        35 => put_describe_log_dirs(&mut buf, version)?,
+        60 => put_describe_cluster(&mut buf, version)?,
         other => {
             warn!("api_key={other}: no explicit builder — empty payload (framing test)");
         }
     }
     Ok(buf.freeze())
+}
+
+fn put_api_versions(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let mut r = ApiVersionsRequest::default();
+    if version >= 3 {
+        r.client_software_name = StrBytes::from_static_str(CLIENT_SOFTWARE_NAME);
+        r.client_software_version = StrBytes::from_static_str(CLIENT_SOFTWARE_VERSION);
+    }
+    r.encode(buf, version).context("ApiVersions")
+}
+
+fn put_metadata(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let mut r = MetadataRequest::default();
+    if version >= 1 {
+        r.topics = None;
+    }
+    if version >= 4 {
+        r.allow_auto_topic_creation = true;
+    }
+    if version >= 8 {
+        r.include_cluster_authorized_operations = false;
+        r.include_topic_authorized_operations = false;
+    }
+    r.encode(buf, version).context("Metadata")
+}
+
+fn put_produce(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let rec = Record {
+        transactional: false,
+        control: false,
+        delete_horizon: false,
+        partition_leader_epoch: 0,
+        producer_id: -1,
+        producer_epoch: -1,
+        timestamp_type: TimestampType::Creation,
+        offset: 0,
+        sequence: 0,
+        timestamp: 1_700_000_000_000,
+        key: Some(Bytes::from_static(b"test-key")),
+        value: Some(Bytes::from_static(b"test-value")),
+        headers: indexmap::IndexMap::new(),
+    };
+    let mut rb = BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut rb,
+        [rec].iter(),
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        },
+    )
+    .context("RecordBatch encode")?;
+    let pd = TopicProduceData::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partition_data(vec![
+            PartitionProduceData::default()
+                .with_index(0)
+                .with_records(Some(rb.freeze())),
+        ]);
+    let mut r = ProduceRequest::default()
+        .with_acks(-1)
+        .with_timeout_ms(5000)
+        .with_topic_data(vec![pd]);
+    if version >= 3 {
+        r.transactional_id = None;
+    }
+    r.encode(buf, version).context("Produce")
+}
+
+fn put_fetch(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let fp = FetchPartition::default()
+        .with_partition(0)
+        .with_fetch_offset(0)
+        .with_partition_max_bytes(1_048_576);
+    let ft = FetchTopic::default()
+        .with_topic(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![fp]);
+    let mut r = FetchRequest::default()
+        .with_replica_id(BrokerId(-1))
+        .with_max_wait_ms(500)
+        .with_min_bytes(1)
+        .with_topics(vec![ft]);
+    if version >= 3 {
+        r.max_bytes = 52_428_800;
+    }
+    if version >= 4 {
+        r.isolation_level = 0;
+    }
+    if version >= 7 {
+        r.session_id = 0;
+        r.session_epoch = -1;
+    }
+    r.encode(buf, version).context("Fetch")
+}
+
+fn put_list_offsets(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let p = ListOffsetsPartition::default()
+        .with_partition_index(0)
+        .with_timestamp(-1);
+    let t = ListOffsetsTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![p]);
+    ListOffsetsRequest::default()
+        .with_replica_id(BrokerId(-1))
+        .with_isolation_level(0)
+        .with_topics(vec![t])
+        .encode(buf, version)
+        .context("ListOffsets")
+}
+
+fn put_offset_commit(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let p = OffsetCommitRequestPartition::default()
+        .with_partition_index(0)
+        .with_committed_offset(42)
+        .with_committed_metadata(Some(StrBytes::from_static_str("")));
+    let t = OffsetCommitRequestTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![p]);
+    OffsetCommitRequest::default()
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .with_topics(vec![t])
+        .encode(buf, version)
+        .context("OffsetCommit")
+}
+
+fn put_offset_fetch(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let group = GroupId::from(StrBytes::from_static_str("test-group"));
+    // v8 moved the group into `groups`, and the encoder refuses the top-level id there.
+    let request = if version >= 8 {
+        OffsetFetchRequest::default().with_groups(vec![
+            OffsetFetchRequestGroup::default().with_group_id(group),
+        ])
+    } else {
+        OffsetFetchRequest::default().with_group_id(group)
+    };
+    request.encode(buf, version).context("OffsetFetch")
+}
+
+fn put_find_coordinator(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let key = StrBytes::from_static_str("test-group");
+    let request = FindCoordinatorRequest::default().with_key_type(0);
+    // v4 replaced the single key with `coordinator_keys`; the encoder refuses whichever
+    // field the version does not carry.
+    let request = if version >= 4 {
+        request.with_coordinator_keys(vec![key])
+    } else {
+        request.with_key(key)
+    };
+    request.encode(buf, version).context("FindCoordinator")
+}
+
+fn put_join_group(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let p = JoinGroupRequestProtocol::default()
+        .with_name(StrBytes::from_static_str("range"))
+        .with_metadata(Bytes::from_static(b"\x00\x00\x00\x01\x00\x0atest-topic"));
+    JoinGroupRequest::default()
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .with_session_timeout_ms(30_000)
+        .with_rebalance_timeout_ms(300_000)
+        .with_member_id(StrBytes::from_static_str(""))
+        .with_protocol_type(StrBytes::from_static_str("consumer"))
+        .with_protocols(vec![p])
+        .encode(buf, version)
+        .context("JoinGroup")
+}
+
+fn put_heartbeat(buf: &mut BytesMut, version: i16) -> Result<()> {
+    HeartbeatRequest::default()
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .with_generation_id(1)
+        .with_member_id(StrBytes::from_static_str("test-member-1"))
+        .encode(buf, version)
+        .context("Heartbeat")
+}
+
+fn put_leave_group(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let member_id = StrBytes::from_static_str("test-member-1");
+    let request = LeaveGroupRequest::default()
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")));
+    // v3 replaced the top-level member id with an identities array; the encoder refuses
+    // whichever field the version does not carry.
+    let request = if version >= 3 {
+        request.with_members(vec![MemberIdentity::default().with_member_id(member_id)])
+    } else {
+        request.with_member_id(member_id)
+    };
+    request.encode(buf, version).context("LeaveGroup")
+}
+
+fn put_sync_group(buf: &mut BytesMut, version: i16) -> Result<()> {
+    SyncGroupRequest::default()
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .with_generation_id(1)
+        .with_member_id(StrBytes::from_static_str("test-member-1"))
+        .with_protocol_type(Some(StrBytes::from_static_str("consumer")))
+        .with_protocol_name(Some(StrBytes::from_static_str("range")))
+        .encode(buf, version)
+        .context("SyncGroup")
+}
+
+fn put_describe_groups(buf: &mut BytesMut, version: i16) -> Result<()> {
+    DescribeGroupsRequest::default()
+        .with_groups(vec![GroupId::from(StrBytes::from_static_str("test-group"))])
+        .with_include_authorized_operations(false)
+        .encode(buf, version)
+        .context("DescribeGroups")
+}
+
+fn put_list_groups(buf: &mut BytesMut, version: i16) -> Result<()> {
+    ListGroupsRequest::default()
+        .encode(buf, version)
+        .context("ListGroups")
+}
+
+fn put_sasl_handshake(buf: &mut BytesMut, version: i16) -> Result<()> {
+    SaslHandshakeRequest::default()
+        .with_mechanism(StrBytes::from_static_str("PLAIN"))
+        .encode(buf, version)
+        .context("SaslHandshake")
+}
+
+fn put_create_topics(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let t = CreatableTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str(
+            "iggy-test-topic",
+        )))
+        .with_num_partitions(1)
+        .with_replication_factor(1);
+    CreateTopicsRequest::default()
+        .with_topics(vec![t])
+        .with_timeout_ms(30_000)
+        .with_validate_only(false)
+        .encode(buf, version)
+        .context("CreateTopics")
+}
+
+fn put_delete_topics(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let r = if version >= 6 {
+        DeleteTopicsRequest::default()
+            .with_topics(vec![DeleteTopicState::default().with_name(Some(
+                TopicName::from(StrBytes::from_static_str("iggy-test-topic")),
+            ))])
+            .with_timeout_ms(30_000)
+    } else {
+        DeleteTopicsRequest::default()
+            .with_topic_names(vec![TopicName::from(StrBytes::from_static_str(
+                "iggy-test-topic",
+            ))])
+            .with_timeout_ms(30_000)
+    };
+    r.encode(buf, version).context("DeleteTopics")
+}
+
+fn put_delete_records(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let p = DeleteRecordsPartition::default()
+        .with_partition_index(0)
+        .with_offset(0);
+    let t = DeleteRecordsTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![p]);
+    DeleteRecordsRequest::default()
+        .with_topics(vec![t])
+        .with_timeout_ms(30_000)
+        .encode(buf, version)
+        .context("DeleteRecords")
+}
+
+fn put_init_producer_id(buf: &mut BytesMut, version: i16) -> Result<()> {
+    InitProducerIdRequest::default()
+        .with_transactional_id(None)
+        .with_transaction_timeout_ms(60_000)
+        .encode(buf, version)
+        .context("InitProducerId")
+}
+
+fn put_add_partitions_to_txn(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let t = AddPartitionsToTxnTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![0i32]);
+    AddPartitionsToTxnRequest::default()
+        .with_v3_and_below_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
+        .with_v3_and_below_producer_id(ProducerId(100))
+        .with_v3_and_below_producer_epoch(1)
+        .with_v3_and_below_topics(vec![t])
+        .encode(buf, version)
+        .context("AddPartitionsToTxn")
+}
+
+fn put_add_offsets_to_txn(buf: &mut BytesMut, version: i16) -> Result<()> {
+    AddOffsetsToTxnRequest::default()
+        .with_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
+        .with_producer_id(ProducerId(100))
+        .with_producer_epoch(1)
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .encode(buf, version)
+        .context("AddOffsetsToTxn")
+}
+
+fn put_end_txn(buf: &mut BytesMut, version: i16) -> Result<()> {
+    EndTxnRequest::default()
+        .with_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
+        .with_producer_id(ProducerId(100))
+        .with_producer_epoch(1)
+        .with_committed(true)
+        .encode(buf, version)
+        .context("EndTxn")
+}
+
+fn put_txn_offset_commit(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let p = TxnOffsetCommitRequestPartition::default()
+        .with_partition_index(0)
+        .with_committed_offset(42)
+        .with_committed_metadata(Some(StrBytes::from_static_str("")));
+    let t = TxnOffsetCommitRequestTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![p]);
+    TxnOffsetCommitRequest::default()
+        .with_transactional_id(TransactionalId(StrBytes::from_static_str("test-txn")))
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .with_producer_id(ProducerId(100))
+        .with_producer_epoch(1)
+        .with_topics(vec![t])
+        .encode(buf, version)
+        .context("TxnOffsetCommit")
+}
+
+fn put_describe_configs(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let r = DescribeConfigsResource::default()
+        .with_resource_type(2)
+        .with_resource_name(StrBytes::from_static_str("test-topic"));
+    DescribeConfigsRequest::default()
+        .with_resources(vec![r])
+        .encode(buf, version)
+        .context("DescribeConfigs")
+}
+
+fn put_alter_configs(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let resource = AlterConfigsResource::default()
+        .with_resource_type(2)
+        .with_resource_name(StrBytes::from_static_str("test-topic"));
+    AlterConfigsRequest::default()
+        .with_resources(vec![resource])
+        .encode(buf, version)
+        .context("AlterConfigs")
+}
+
+fn put_sasl_authenticate(buf: &mut BytesMut, version: i16) -> Result<()> {
+    SaslAuthenticateRequest::default()
+        .with_auth_bytes(Bytes::from_static(b"\x00iggy\x00secret"))
+        .encode(buf, version)
+        .context("SaslAuthenticate")
+}
+
+fn put_create_partitions(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let topic = CreatePartitionsTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str(
+            "iggy-test-topic",
+        )))
+        .with_count(2)
+        .with_assignments(None);
+    CreatePartitionsRequest::default()
+        .with_topics(vec![topic])
+        .with_timeout_ms(30_000)
+        .with_validate_only(false)
+        .encode(buf, version)
+        .context("CreatePartitions")
+}
+
+fn put_delete_groups(buf: &mut BytesMut, version: i16) -> Result<()> {
+    DeleteGroupsRequest::default()
+        .with_groups_names(vec![GroupId::from(StrBytes::from_static_str("test-group"))])
+        .encode(buf, version)
+        .context("DeleteGroups")
+}
+
+fn put_incremental_alter_configs(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let config = IncrementalAlterableConfig::default()
+        .with_name(StrBytes::from_static_str("retention.ms"))
+        .with_config_operation(0)
+        .with_value(Some(StrBytes::from_static_str("60000")));
+    let resource = IncrementalAlterConfigsResource::default()
+        .with_resource_type(2)
+        .with_resource_name(StrBytes::from_static_str("test-topic"))
+        .with_configs(vec![config]);
+    IncrementalAlterConfigsRequest::default()
+        .with_resources(vec![resource])
+        .with_validate_only(false)
+        .encode(buf, version)
+        .context("IncrementalAlterConfigs")
+}
+
+fn put_offset_delete(buf: &mut BytesMut, version: i16) -> Result<()> {
+    let topic = OffsetDeleteRequestTopic::default()
+        .with_name(TopicName::from(StrBytes::from_static_str("test-topic")))
+        .with_partitions(vec![
+            OffsetDeleteRequestPartition::default().with_partition_index(0),
+        ]);
+    OffsetDeleteRequest::default()
+        .with_group_id(GroupId::from(StrBytes::from_static_str("test-group")))
+        .with_topics(vec![topic])
+        .encode(buf, version)
+        .context("OffsetDelete")
+}
+
+fn put_describe_log_dirs(buf: &mut BytesMut, version: i16) -> Result<()> {
+    // v5 has the v4 request layout, and `kafka-protocol` 0.18 encodes up to v4.
+    DescribeLogDirsRequest::default()
+        .with_topics(Some(vec![
+            describe_log_dirs_request::DescribableLogDirTopic::default()
+                .with_topic(TopicName::from(StrBytes::from_static_str("test-topic")))
+                .with_partitions(vec![0]),
+        ]))
+        .encode(buf, version.min(4))
+        .context("DescribeLogDirs")
+}
+
+fn put_describe_cluster(buf: &mut BytesMut, version: i16) -> Result<()> {
+    DescribeClusterRequest::default()
+        .with_include_cluster_authorized_operations(false)
+        .encode(buf, version)
+        .context("DescribeCluster")
 }
 
 /// `ApiVersions` v5 adds the `ClusterId` and `NodeId` of the broker that the client means to reach
@@ -662,10 +761,10 @@ fn put_api_versions_v5(buf: &mut BytesMut) {
 fn put_compact_string(buf: &mut BytesMut, value: &str) {
     let mut len = value.len() + 1;
     while len >= 0x80 {
-        buf.put_u8((len & 0x7F) as u8 | 0x80);
+        buf.put_u8(len.to_le_bytes()[0] | 0x80);
         len >>= 7;
     }
-    buf.put_u8(len as u8);
+    buf.put_u8(len.to_le_bytes()[0]);
     buf.put_slice(value.as_bytes());
 }
 
@@ -679,14 +778,14 @@ fn build_framed(api_key: i16, version: i16, corr: i32) -> Result<Bytes> {
     let api =
         ApiKey::try_from(api_key).map_err(|()| anyhow::anyhow!("unknown api_key={api_key}"))?;
     let flexible = api.request_header_version(version) >= 2;
-    Ok(frame_request(
+    frame_request(
         api_key,
         version,
         corr,
         "kafka-message-gen",
         &payload,
         flexible,
-    ))
+    )
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -742,7 +841,7 @@ async fn cmd_generate(
             }
             match build_framed(ak, v, corr) {
                 Ok(msg) => {
-                    let fname = format!("{:03}_{}_v{}.bin", ak, name, v);
+                    let fname = format!("{ak:03}_{name}_v{v}.bin");
                     tokio::fs::write(out.join(&fname), &msg).await?;
                     if hex_dump {
                         println!("── {} v{} ({} bytes) ──", name, v, msg.len());
@@ -796,8 +895,9 @@ async fn connect(host: &str) -> Result<TcpStream> {
 const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 async fn read_kafka_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    const CHUNK: usize = 65_536;
     let mut lb = [0u8; 4];
-    stream.read_exact(&mut lb).await?;
+    let _: usize = stream.read_exact(&mut lb).await?;
     let frame_len = i32::from_be_bytes(lb);
     if frame_len <= 0 {
         return Err(std::io::Error::new(
@@ -819,30 +919,43 @@ async fn read_kafka_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>>
     }
     // Grow incrementally so a large declared length cannot force a full reservation before
     // any body bytes arrive (same amplification class the gateway `read_frame` avoids).
-    const CHUNK: usize = 65_536;
     let mut body = Vec::with_capacity(frame_len.min(CHUNK));
     let mut remaining = frame_len;
     while remaining > 0 {
         let chunk = remaining.min(CHUNK);
         let start = body.len();
         body.resize(start + chunk, 0);
-        stream.read_exact(&mut body[start..start + chunk]).await?;
+        let _: usize = stream.read_exact(&mut body[start..start + chunk]).await?;
         remaining -= chunk;
     }
     Ok(body)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_send(
-    host: &str,
-    registry: &[(i16, &str, i16, i16)],
-    filter_keys: &[i16],
-    fv: Option<i16>,
-    toms: u64,
+/// What `run_send` sends and how it judges the responses.
+#[derive(Clone, Copy)]
+struct SendOptions<'a> {
+    host: &'a str,
+    registry: &'a [(i16, &'a str, i16, i16)],
+    filter_keys: &'a [i16],
+    version: Option<i16>,
+    timeout_ms: u64,
     fail_fast: bool,
     quiet: bool,
+    /// Count a response that `verify` does not accept as a failure.
     strict: bool,
-) -> Result<(usize, usize)> {
+}
+
+async fn run_send(options: SendOptions<'_>) -> Result<(usize, usize)> {
+    let SendOptions {
+        host,
+        registry,
+        filter_keys,
+        version: fv,
+        timeout_ms: toms,
+        fail_fast,
+        quiet,
+        strict,
+    } = options;
     let mut stream = connect(host).await?;
     info!("Connected to {host}");
     let (mut ok, mut fail, mut corr) = (0usize, 0usize, 1i32);
@@ -943,16 +1056,16 @@ async fn main() -> Result<()> {
             quiet,
         } => {
             let filter_keys: Vec<i16> = api_key.into_iter().collect();
-            let (ok, fail) = run_send(
-                &host,
-                API_REGISTRY,
-                &filter_keys,
+            let (ok, fail) = run_send(SendOptions {
+                host: &host,
+                registry: API_REGISTRY,
+                filter_keys: &filter_keys,
                 version,
                 timeout_ms,
-                false,
+                fail_fast: false,
                 quiet,
-                false,
-            )
+                strict: false,
+            })
             .await?;
             println!("\nResult: {ok} OK  {fail} failed");
         }
@@ -971,9 +1084,16 @@ async fn main() -> Result<()> {
             } else {
                 &gateway_registry
             };
-            let (ok, fail) = run_send(
-                &host, registry, &api_key, version, timeout_ms, fail_fast, quiet, true,
-            )
+            let (ok, fail) = run_send(SendOptions {
+                host: &host,
+                registry,
+                filter_keys: &api_key,
+                version,
+                timeout_ms,
+                fail_fast,
+                quiet,
+                strict: true,
+            })
             .await?;
             println!("\n=== Verify: {ok} passed  {fail} failed ===");
             if fail > 0 {

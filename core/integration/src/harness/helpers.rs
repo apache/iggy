@@ -36,6 +36,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
+/// The password of every user that [`create_user`] makes and [`login_user`]
+/// logs in as.
 pub const USER_PASSWORD: &str = "secret";
 /// Each attempt of [`GroupPoller::poll`] syncs the assignment again, so the
 /// second one covers an assignment that moved between the sync and the poll.
@@ -47,8 +49,17 @@ const TOPIC_STATS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const BACKUP_COMMIT_BROADCASTS: u32 = 6;
 
 /// Wait for the expected assignment distribution, checking uniqueness during convergence.
+///
+/// It returns when the group has `members_count` members, every partition has
+/// an owner (unless the group has no members), and the partition counts of
+/// two members differ by at most one.
+///
+/// # Panics
+///
+/// When the group cannot be read or does not exist, when two members own the
+/// same partition, or when the assignment does not converge within `budget`.
 pub async fn wait_for_consumer_group_assignment(
-    client: &impl ConsumerGroupClient,
+    client: &(impl ConsumerGroupClient + ?Sized),
     stream_id: &Identifier,
     topic_id: &Identifier,
     group_id: &Identifier,
@@ -109,7 +120,10 @@ pub struct GroupPoller {
 }
 
 impl GroupPoller {
-    pub fn new(group: Identifier) -> Self {
+    /// A poller for the consumer group `group`, which starts at the first
+    /// partition of the assignment.
+    #[must_use]
+    pub const fn new(group: Identifier) -> Self {
         Self {
             consumer: Consumer::group(group),
             cursor: 0,
@@ -169,10 +183,11 @@ impl GroupPoller {
     }
 }
 
-/// The caller's assignment from a raw `SyncConsumerGroup` frame: the
-/// partitions it may poll, without those that wait for revocation. `None` when
-/// the reply is empty: the client is not a member, or the stream, topic or
-/// group does not resolve.
+/// The caller's assignment from a raw `SyncConsumerGroup` frame.
+///
+/// It holds the partitions the caller may poll, without those that wait for
+/// revocation. `None` when the reply is empty: the client is not a member, or
+/// the stream, topic or group does not resolve.
 ///
 /// # Errors
 /// The errors of the send, and `InvalidFormat` for a reply that does not
@@ -286,6 +301,11 @@ pub async fn partition_primary(
 }
 
 /// Wait until `get_topic` counts `expected` messages in the topic.
+///
+/// # Panics
+///
+/// When the topic cannot be read or does not exist, or when the count is not
+/// `expected` within `budget`.
 pub async fn wait_for_topic_messages_count(
     client: &(impl TopicClient + ?Sized),
     stream_id: &Identifier,
@@ -310,6 +330,10 @@ pub async fn wait_for_topic_messages_count(
 /// Topic stats are per node. A node that is not the partition primary counts a
 /// message only after it learns the commit, so its stats can trail the send by
 /// up to [`backup_commit_budget`].
+///
+/// # Panics
+///
+/// When the topic cannot be read or does not exist.
 pub async fn wait_for_topic(
     client: &(impl TopicClient + ?Sized),
     stream_id: &Identifier,
@@ -353,6 +377,11 @@ pub fn backup_commit_budget(harness: &TestHarness) -> Duration {
 }
 
 /// Login as root user.
+///
+/// # Errors
+///
+/// The error of the login, for example when the root credentials differ from
+/// the defaults.
 pub async fn login_root(client: &impl UserClient) -> Result<IdentityInfo, iggy_common::IggyError> {
     client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
@@ -360,6 +389,10 @@ pub async fn login_root(client: &impl UserClient) -> Result<IdentityInfo, iggy_c
 }
 
 /// Login as a specific user with the default test password.
+///
+/// # Panics
+///
+/// When the login fails.
 pub async fn login_user(client: &impl UserClient, username: &str) -> IdentityInfo {
     client
         .login_user(username, USER_PASSWORD)
@@ -368,6 +401,10 @@ pub async fn login_user(client: &impl UserClient, username: &str) -> IdentityInf
 }
 
 /// Create a user with full permissions.
+///
+/// # Panics
+///
+/// When the server refuses the user.
 pub async fn create_user(client: &impl UserClient, username: &str) {
     client
         .create_user(
@@ -382,6 +419,10 @@ pub async fn create_user(client: &impl UserClient, username: &str) {
 }
 
 /// Delete a user by username.
+///
+/// # Panics
+///
+/// When `username` is not a valid name or the server refuses the delete.
 pub async fn delete_user(client: &impl UserClient, username: &str) {
     client
         .delete_user(&Identifier::named(username).expect("Invalid username"))
@@ -390,6 +431,11 @@ pub async fn delete_user(client: &impl UserClient, username: &str) {
 }
 
 /// Assert the system is in a clean state (no streams, only root user).
+///
+/// # Panics
+///
+/// When the streams or users cannot be read, a stream exists, or the server
+/// does not hold exactly one user.
 pub async fn assert_clean_system<C: StreamClient + UserClient>(client: &C) {
     let streams = client.get_streams().await.expect("Failed to get streams");
     assert!(
@@ -407,7 +453,7 @@ pub async fn assert_clean_system<C: StreamClient + UserClient>(client: &C) {
     );
 }
 
-fn full_permissions() -> Permissions {
+const fn full_permissions() -> Permissions {
     Permissions {
         global: GlobalPermissions {
             manage_servers: true,

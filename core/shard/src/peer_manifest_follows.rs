@@ -75,15 +75,17 @@ pub struct ListedPeerManifest {
     pub created_revision: u64,
     /// Where the peer's store holds the manifest.
     pub key: String,
+    /// The etag that the listing gave the manifest. A partition that
+    /// committed the manifest of this etag reads it no more.
     pub etag: String,
 }
 
 /// What the task reading a peer manifest hands back to the pump.
 pub struct FinishedPeerManifestRead {
-    pub namespace: IggyNamespace,
-    pub created_revision: u64,
-    pub origin: String,
-    pub etag: String,
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) created_revision: u64,
+    pub(crate) origin: String,
+    pub(crate) etag: String,
     /// The manifest, or why it was not read.
     pub outcome: Result<PartitionManifest, String>,
     /// What the reads of the peer's identity object around the task found.
@@ -156,16 +158,18 @@ where
         let Some(sender) = self.senders.get(usize::from(shard)) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::PeerManifestsListed {
-            origin,
-            now,
-            manifests,
-        }));
+        // The next listing of shard 0 hands the manifests out again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::PeerManifestsListed {
+                origin,
+                now,
+                manifests,
+            }))
+            .ok();
     }
 
     /// Start a read of each listed manifest that the partition here has not
     /// committed, on the partitions whose primary this replica is.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_peer_manifests_listed(
         &self,
         origin: &str,
@@ -209,7 +213,7 @@ where
                 .get_mut_by_ns(&manifest.namespace)
                 .filter(|partition| partition.created_revision() == manifest.created_revision)
             else {
-                follows.remove(&manifest.namespace);
+                let _: Option<Follow> = follows.remove(&manifest.namespace);
                 continue;
             };
             let retired = partition.take_retired_peer_indexes();
@@ -220,12 +224,14 @@ where
                 );
                 self.bus.spawn(async move {
                     for path in retired {
-                        let _ = files.remove(&path).await;
+                        // A poll may never have fetched the file, and one that stays
+                        // costs disk space only.
+                        let _: Option<()> = files.remove(&path).await.ok();
                     }
                 });
             }
             if partition.peer_log().is_none() || !partition.state_machines_current() {
-                follows.remove(&manifest.namespace);
+                let _: Option<Follow> = follows.remove(&manifest.namespace);
                 continue;
             }
             let follow = follows.entry(manifest.namespace).or_default();
@@ -247,7 +253,7 @@ where
                 follow.behind_since = None;
                 continue;
             }
-            follow.behind_since.get_or_insert(now.as_micros());
+            let _: &mut u64 = follow.behind_since.get_or_insert(now.as_micros());
             if follow.reading || follow.refused.as_ref() == Some(&manifest.etag) {
                 continue;
             }
@@ -296,9 +302,10 @@ where
             // Through the bus, not the runtime directly: the simulator
             // supplies its own executor.
             self.bus.spawn(async move {
-                for finished in pass.await {
-                    let frame =
-                        ShardFrame::lifecycle(LifecycleFrame::PeerManifestRead(Box::new(finished)));
+                for finished_read in pass.await {
+                    let frame = ShardFrame::lifecycle(LifecycleFrame::PeerManifestRead(Box::new(
+                        finished_read,
+                    )));
                     // The partition starts no other read until it sees this
                     // result, so a refused frame must not lose it.
                     if let Err(
@@ -317,7 +324,6 @@ where
 
     /// Commit a manifest that a read brought back, when the partition is
     /// still the one that started the read and this replica its primary.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_peer_manifest_read(&self, finished: FinishedPeerManifestRead)
     where
         MJ: JournalHandle,
@@ -325,7 +331,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let requests = {
+        let (requests, taken) = {
             let mut follows = self.peer_manifest_follows.follows.borrow_mut();
             let Some(follow) = follows
                 .get_mut(&finished.namespace)
@@ -387,8 +393,9 @@ where
                     self.peer_manifest_follows
                         .requests
                         .set(first.wrapping_add(requests.len() as u64));
+                    let taken = manifest.clone();
                     follow.proposed = Some((finished.etag, manifest));
-                    requests
+                    (requests, taken)
                 }
                 Err(error) => {
                     self.metrics.record_peer_manifest_refused(&finished.origin);
@@ -405,6 +412,9 @@ where
                 }
             }
         };
+        // The copy starts with the commit, so a shadow that serves what its
+        // copy holds waits for the copy alone.
+        self.on_peer_manifest_taken(finished.namespace, finished.created_revision, &taken);
         self.metrics
             .record_peer_manifest_commands(&finished.origin, requests.len());
         for request in requests {
@@ -431,19 +441,21 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::RetainRetiredPeer {
-            namespace,
-            created_revision,
-            now,
-            message_expiry,
-            max_bytes,
-        }));
+        // The cleaner's next tick stages a refused frame again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainRetiredPeer {
+                namespace,
+                created_revision,
+                now,
+                message_expiry,
+                max_bytes,
+            }))
+            .ok();
     }
 
     /// Forget what this replica knew of the manifests of `namespace`, so its
     /// lag no longer counts, and on its primary commit what the retention
     /// removes from the committed manifest.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_retain_retired_peer(
         &self,
         namespace: IggyNamespace,
@@ -524,7 +536,6 @@ pub fn peer_manifest_passes(
     passes
 }
 
-#[allow(clippy::future_not_send)]
 async fn read_peer_manifests(
     source: PeerManifestSource,
     origin: String,

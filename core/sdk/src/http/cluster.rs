@@ -21,9 +21,12 @@ use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, IggyError, PageQuery,
+    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers,
+    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
+use serde::Serialize;
 
 /// A follower relays a linearizable read to the metadata primary, the one
 /// node with fresh evidence of its peers.
@@ -41,12 +44,21 @@ impl ClusterClient for HttpClient {
         Ok(metadata)
     }
 
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError> {
+        let response = self.get("/cluster/identity").await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
-        self.post(
-            &format!("/geo/origins/{}/retire", encode_segment(origin)),
-            &serde_json::json!({}),
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .post(
+                &format!("/geo/origins/{}/retire", encode_segment(origin)),
+                &serde_json::json!({}),
+            )
+            .await?;
         Ok(())
     }
 
@@ -92,24 +104,90 @@ impl ClusterClient for HttpClient {
         &self,
         admission: &AdmitClusterNode,
     ) -> Result<ClusterMutation, IggyError> {
-        let response = self.post("/cluster/members", admission).await?;
-        response
-            .json()
-            .await
-            .map_err(|_| IggyError::InvalidJsonResponse)
+        self.post_mutation("/cluster/members", admission).await
     }
 
     async fn cancel_cluster_admission(
         &self,
         cancellation: &CancelClusterAdmission,
     ) -> Result<ClusterMutation, IggyError> {
-        let response = self
-            .post(
-                &format!("/cluster/operations/{}/cancel", cancellation.operation_id),
-                cancellation,
-            )
-            .await?;
-        response
+        self.post_mutation(
+            &format!("/cluster/operations/{}/cancel", cancellation.operation_id),
+            cancellation,
+        )
+        .await
+    }
+
+    async fn move_cluster_partition(
+        &self,
+        movement: &MoveClusterPartition,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/moves", movement).await
+    }
+
+    async fn evacuate_cluster_node(
+        &self,
+        evacuation: &EvacuateClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/evacuations", evacuation).await
+    }
+
+    async fn redistribute_cluster_nodes(
+        &self,
+        redistribution: &RedistributeClusterNodes,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/redistributions", redistribution)
+            .await
+    }
+
+    async fn replace_cluster_node(
+        &self,
+        replacement: &ReplaceClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/replacements", replacement)
+            .await
+    }
+
+    async fn maintain_cluster_node(
+        &self,
+        maintenance: &MaintainClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/maintenance", maintenance)
+            .await
+    }
+
+    async fn promote_metadata_voters(
+        &self,
+        request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/metadata/voters", request)
+            .await
+    }
+
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/activations", request).await
+    }
+
+    async fn remove_metadata_voter(
+        &self,
+        request: &RemoveMetadataVoter,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/metadata/voters/remove", request)
+            .await
+    }
+}
+
+impl HttpClient {
+    async fn post_mutation(
+        &self,
+        path: &str,
+        request: &(impl Serialize + Sync),
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post(path, request)
+            .await?
             .json()
             .await
             .map_err(|_| IggyError::InvalidJsonResponse)
@@ -117,6 +195,10 @@ impl ClusterClient for HttpClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Reply, ScriptedServer};
@@ -196,6 +278,64 @@ mod tests {
             },
             "the route names the operation, the body does not"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_partition_move_when_sending_should_post_it_to_the_moves_route() {
+        let server = ScriptedServer::start(vec![Reply::text(200, MUTATION)]).await;
+        let client = server.client();
+        let node = |id| ClusterNodeId::try_from(id).expect("node");
+        let movement = MoveClusterPartition {
+            request_id: ClusterRequestId::generate().expect("request id"),
+            expected_revision: 11,
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            target_nodes: vec![node(0), node(1), node(3)],
+            primary_node: node(3),
+        };
+        let committed = client
+            .move_cluster_partition(&movement)
+            .await
+            .expect("moved");
+        assert_eq!(committed.node_id, node(3));
+
+        let requests = server.requests();
+        assert!(
+            requests[0].line.starts_with("POST /cluster/moves "),
+            "{}",
+            requests[0].line
+        );
+        let sent: MoveClusterPartition =
+            serde_json::from_slice(&requests[0].body).expect("move body");
+        assert_eq!(sent, movement);
+    }
+
+    #[tokio::test]
+    async fn given_an_earlier_activation_identity_when_retrying_should_post_the_original_http_body()
+    {
+        let server = ScriptedServer::start(vec![
+            Reply::text(200, MUTATION),
+            Reply::text(
+                200,
+                r#"{"operation_id":12,"revision":17,"node_id":3,"existing":true}"#,
+            ),
+        ])
+        .await;
+        let client = server.client();
+        let body = r#"{"request_id":"0123456789abcdef0123456789abcdef","expected_revision":11,"source_level":1,"target_level":2}"#;
+        let activation: ActivateRelease = serde_json::from_str(body).unwrap();
+        let committed = client.activate_release(&activation).await.unwrap();
+        let retried = client.activate_release(&activation).await.unwrap();
+        assert_eq!(committed.operation_id, retried.operation_id);
+        assert!(retried.existing);
+        assert_eq!(retried.revision, 17);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.line.starts_with("POST /cluster/activations "));
+            assert_eq!(request.body, body.as_bytes());
+        }
     }
 
     #[tokio::test]

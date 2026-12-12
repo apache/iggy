@@ -28,7 +28,7 @@ use iggy::prelude::{
     TopicDetails as RustTopicDetails,
 };
 
-use crate::options::{options_array, unsigned_scalar};
+use crate::options::{option_kinds, options_array, unsigned_scalar};
 
 #[php_class]
 #[php(name = "Iggy\\TopicDetails")]
@@ -45,22 +45,33 @@ impl From<RustTopicDetails> for TopicDetails {
 #[php_impl]
 impl TopicDetails {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
+    }
+
+    /// Creation time in microseconds.
+    #[php(getter, change_case = "snake_case")]
+    pub fn created_at(&self) -> u64 {
+        self.inner.created_at.as_micros()
     }
 
     #[php(getter)]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn size_bytes(&self) -> u64 {
+        self.inner.size.as_bytes_u64()
+    }
+
+    #[php(getter, change_case = "snake_case")]
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partitions_count(&self) -> u32 {
+    pub const fn partitions_count(&self) -> u32 {
         self.inner.partitions_count
     }
 
@@ -92,14 +103,21 @@ impl TopicDetails {
         options_array(&self.inner.options, false)
     }
 
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
+    }
+
     /// What the topic is, `normal` or `geo`, fixed at creation.
     #[php(getter, change_case = "snake_case")]
     pub fn topic_type(&self) -> String {
         self.inner.resolved_options().topic_type.to_string()
     }
 
-    /// How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-    /// for a normal topic.
+    /// How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+    /// creation. Null for a normal topic.
     #[php(getter, change_case = "snake_case")]
     pub fn geo_mode(&self) -> Option<String> {
         self.inner
@@ -198,7 +216,7 @@ impl TopicDetails {
     }
 }
 
-/// One topic of a `TopicsPage`.
+/// One topic of a `StreamDetails`, of `Client::getTopics()` or of a `TopicsPage`.
 #[php_class]
 #[php(name = "Iggy\\Topic")]
 #[derive(Clone)]
@@ -262,14 +280,21 @@ impl Topic {
         options_array(&self.inner.options, false)
     }
 
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
+    }
+
     /// What the topic is, `normal` or `geo`, fixed at creation.
     #[php(getter, change_case = "snake_case")]
     pub fn topic_type(&self) -> String {
         self.inner.resolved_options().topic_type.to_string()
     }
 
-    /// How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-    /// for a normal topic.
+    /// How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+    /// creation. Null for a normal topic.
     #[php(getter, change_case = "snake_case")]
     pub fn geo_mode(&self) -> Option<String> {
         self.inner
@@ -385,27 +410,33 @@ impl From<RustPartition> for Partition {
 #[php_impl]
 impl Partition {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
+    /// Creation time in microseconds.
     #[php(getter, change_case = "snake_case")]
-    pub fn segments_count(&self) -> u32 {
+    pub fn created_at(&self) -> u64 {
+        self.inner.created_at.as_micros()
+    }
+
+    #[php(getter, change_case = "snake_case")]
+    pub const fn segments_count(&self) -> u32 {
         self.inner.segments_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn current_offset(&self) -> u64 {
+    pub const fn current_offset(&self) -> u64 {
         self.inner.current_offset
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn size_bytes(&self) -> u64 {
+    pub const fn size_bytes(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 

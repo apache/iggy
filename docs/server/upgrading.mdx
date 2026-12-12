@@ -27,7 +27,7 @@ Compare your configuration with the [0.10 reference](/docs/server/configuration)
 - Remove `consumer_group.session_timeout`. Session expiry derives from `heartbeat.interval` with a factor of 1.2. `consumer_group.heartbeat_interval` controls membership heartbeat pacing.
 - Replace `user_id` with `username` in `http.jwt.trusted_issuers`. The mapped account must exist and cannot be root. HTTP clients and the Web UI must log in again because old self-issued access and refresh tokens are rejected.
 - Supply a valid `logging.level`. An invalid filter stops startup. Log files rotate by size, with retention and total-size cleanup.
-- Keep `cluster.coordinator.replica_connections_per_peer` identical on all nodes. Cluster membership is limited to 32 nodes.
+- Keep the replica link count identical on all nodes. Cluster membership is limited to 32 nodes.
 - Keep node clocks synchronized. Authenticated HTTP forwarding uses short-lived proofs.
 
 New topics inherit `cluster.default_replication_factor`, which defaults to `all`. Select a different factor at topic creation with `replication_factor`. Existing topics retain their stored value. See [Multi-leader partitions](/docs/clustering/multi-leader).
@@ -46,7 +46,7 @@ Encryption is selected when a stream is created. Each encrypted stream has its o
 
 ## Edge builds after 0.10.0
 
-The replica wire revision 4 build of server 0.10.1-edge.2 introduced the current storage marker. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
+The replica wire revision 4 build of server 0.10.1-edge.2 introduced storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
@@ -54,7 +54,23 @@ Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6
 
 Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
 
-External Rust implementations of `ClusterClient` must implement the four new membership methods when upgrading.
+Revision 9 lets a geo topic add partitions.
+
+External Rust implementations of `ClusterClient` must implement the four new membership methods and `get_cluster_identity` when upgrading.
+
+Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2` in later builds. Nodes with different markers refuse each other, so stop every node, keep its data directory and restart the cluster on the new build. The first start replaces the marker, and older builds then refuse the directory. To be able to roll back, copy the complete data directory of every node after you stop the cluster and before that first start. A rollback restores the copies on all nodes and starts the old build. Everything written after the copy is lost.
+
+A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
+
+Server 0.10.1-edge.4 uses revision 12. It binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
+
+The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the same copies first, because they are the only rollback.
+
+A later build of server 0.10.1-edge.4 uses revision 13, which adds the `geo_link` mode of geo topics and keeps the same storage marker. To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its existing data directory and restart the cluster on the new build. Revisions 8, 9, 10 and 12 cannot restart from a directory whose metadata holds a `geo_link` topic or a shadow of one. Revision 13 writes metadata snapshot format 25, which records the clusters an origin recovery took over, so revisions 8, 9, 10 and 12 also cannot restart from a directory once a revision 13 node checkpointed its metadata there.
+
+Later revision 13 builds write each partition manifest in the bucket with the cluster and view of the primary that stored it, under the magic `IGGYMAN2`. Older builds, including revision 12 and 0.10.1-edge.2, read only `IGGYMAN1` manifests. They take a manifest they cannot decode as a failed read: they log it at debug level, count it in `geo_peer_manifest_failures_total` with `request="get"`, and read it again at the next listing, without end. Their shadow partitions keep serving what they committed and take no new segment, so `geo_shadow_partitions_behind` and `geo_shadow_manifest_lag_seconds` grow. A later build still reads `IGGYMAN1` manifests. So with geo topics, upgrade the clusters that hold shadows of a peer before that peer, and the origins last. Once a cluster runs the new build, every manifest its primaries store is `IGGYMAN2`. When two clusters each hold origins that the other shadows, no order avoids a pause: the shadows on the cluster that is still on the old build stop advancing until it is upgraded too, then catch up at the next listing. An origin recovery that an older build runs from a bucket with `IGGYMAN2` manifests fails because the manifests do not decode.
+
+An omitted `cluster.coordinator.replica_connections_per_peer` selected one link in 0.10.0. Builds with automatic sizing derive the count from the configured roster and allocated shards. An explicit assignment still selects that count, including one. To enable automatic sizing, remove or comment out the assignment and unset `IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`. Restart all nodes together if the effective count changes. If nodes derive different counts, configure a common value they all support.
 
 ## Release compatibility
 
@@ -94,7 +110,7 @@ A placeholder vote from a marked copy also counts less against the view-change c
 
 A marked copy can answer a view change that then aborts, and finish its transfer in the old view. It then refuses every acknowledgement there and flags its heartbeat replies. The primary excludes replies flagged `ACKS_FENCED` from its heartbeat quorum, so when too few copies can acknowledge to commit a write, it steps down, and the next view change lets those copies acknowledge again.
 
-Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
+Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged `created.revision` in the partition directory, stop the node, copy that initialization record over it and restart the node. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. For a damaged `history.pending` in that directory, move it aside and rebuild the partition as for a damaged superblock. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
 
 Nothing in this release removes a voter. If one never returns, replace it in place before any other voter restarts: start a new machine with the same node ID and replica address, an empty data directory, root credentials and the cluster secret. Its empty disk counts as lost storage, so it rejoins like a node started with `--fresh`: the other voters answer it, and it refills by transfer.
 
@@ -109,6 +125,20 @@ Apply the new default after every node has rejoined. For a larger `metadata.jour
 Later builds of 0.10.1-edge.2 add a `read_cache` field of type `TopicReadCache` to the Rust SDK's `TopicCreateOptions` and `TopicUpdateOptions`. A struct literal that names every field of either one stops compiling. Add `read_cache: TopicReadCache::default()`, which leaves both settings to each node, or end the literal with `..TopicCreateOptions::default()` or `..TopicUpdateOptions::default()`, so that a later field needs no change either.
 
 A pattern that destructures every field of `TopicResolvedOptions` adds `read_cache` or `..` the same way.
+
+Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a subclass can override. `createStream()`, `createTopic()` and `loginUser()` return `Iggy\StreamDetails`, `Iggy\TopicDetails` and `Iggy\IdentityInfo` instead of `void`, and `consumer()` and `consumerGroup()` take `$stream` and `$topic` as `mixed`, an id or a name, instead of `string`. PHP stops with a fatal error when it loads a subclass whose override keeps the old signature. Declare the new return type and return the result of the `parent::` call, and declare `$stream` and `$topic` as `mixed`. The new methods `createUser()`, `getUser()`, `updateUser()`, `deleteUser()`, `logoutUser()`, `getStreams()`, `getTopics()`, `createConsumerGroup()`, `getConsumerGroup()`, `deleteConsumerGroup()`, `getConnectionInfo()` and `getClusterMetadata()` stop a subclass in the same way when it already has a method of that name with another signature.
+
+## Upgrade from replica wire revision 13 to 14
+
+Stop every replica for a coordinated restart. Revisions 13 and 14 reject each other's replica links. Back up all stopped replica data directories together. For tiered or placed data, also back up the object-store roots at the same recovery point. Retained segments may exist only in the object store. On each stopped replica, run the revision 14 binary with `iggy-server --storage-preflight --replica-id N`, using that replica's configuration and data directory. Preflight reads the metadata checkpoint, referenced segments, WAL and disk identity, reports available bytes, and verifies the filesystem store claim when configured. Investigate any unverified external store authority separately.
+
+Activation requires replica authentication, which is off by default. Before starting revision 14, set `cluster.auth.enabled = true` on every replica and supply the same secret of at least 32 cryptographically random bytes through `IGGY_CLUSTER_AUTH_SHARED_SECRET`. Apply these settings on all replicas during the coordinated restart. See [Cluster Security](/docs/clustering/security).
+
+Start all replicas at revision 14 and wait for recovery before activating level 2. Until the first activation request, revision 14 uses metadata snapshot format 25 and partition checkpoint format 9. Once an activation request commits, its WAL record can already prevent downgrade, even with zero crossed groups. Crossing raises the metadata snapshot format to 26 and the partition checkpoint format to 10.
+
+Finish scaling before activation. If a participant is unavailable before dispatch, restore it or cancel the pending intent. After dispatch, the coordinator can change and the operation resumes, but each frozen disk must still report its durable checkpoint. A replacement with a different disk identity cannot satisfy the old disk's obligation. If a required disk is permanently lost before its receipt commits, activation, scaling and catalog changes remain blocked. To recover from the pre-activation backup, restore every replica and any tiered or placed object-store roots to the same recovery point. This loses subsequent writes.
+
+Rust implementations of `ClusterClient` must implement `activate_release(&self, request: &ActivateRelease) -> Result<ClusterMutation, IggyError>` as an async method. Add `activation: None` to `ClusterOperation` and `ClusterGroupProgress` literals for other operation kinds. Update exhaustive matches on `ClusterOperationKind` to handle `ReleaseActivation`.
 
 ## Check the cutover
 

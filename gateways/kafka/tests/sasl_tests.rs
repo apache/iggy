@@ -19,6 +19,17 @@
 //!
 //! Drives the whole exchange against a running `KafkaGateway` with a stub verifier standing in
 //! for Iggy, so these cover the listener's state machine rather than Iggy's credential checking.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -88,6 +99,7 @@ impl SaslAuthenticator for FixedCredentialAuthenticator {
                 permissions: self.permissions,
                 topic_reads: Arc::default(),
                 permissions_known: true,
+                cached_login: None,
             })
         } else {
             Err(AuthError::Rejected)
@@ -1126,6 +1138,7 @@ impl SaslAuthenticator for StallingAuthenticator {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         })
     }
 }
@@ -1194,6 +1207,7 @@ impl SaslAuthenticator for ConcurrencyRecordingAuthenticator {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         })
     }
 }
@@ -1594,6 +1608,7 @@ impl SaslAuthenticator for UnreadPermissionsAuthenticator {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: false,
+            cached_login: None,
         })
     }
 }

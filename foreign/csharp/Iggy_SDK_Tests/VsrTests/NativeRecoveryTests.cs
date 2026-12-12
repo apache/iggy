@@ -168,6 +168,49 @@ public sealed partial class NativeRecoveryTests
     }
 
     [Fact]
+    public async Task given_an_uncertain_write_when_the_client_disconnects_should_forget_it()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        var operationId = await RetainWriteAsync(cluster, client);
+
+        await client.DisconnectAsync();
+        await client.ConnectAsync(cluster.Token);
+
+        await Assert.ThrowsAsync<VsrOperationNotRetainedException>(() =>
+            client.ResolveOperationAsync(operationId, TimeSpan.FromSeconds(1), cluster.Token));
+        Assert.Single(cluster.Writes);
+    }
+
+    [Fact]
+    public async Task given_a_signed_in_client_when_it_connects_after_a_disconnect_should_sign_in_by_itself()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        var registrations = cluster.Coordinator.Registrations;
+        var logouts = 0;
+        cluster.OnCoordinator = request =>
+        {
+            if (request.Operation == (byte)VsrOperation.Logout)
+            {
+                Interlocked.Increment(ref logouts);
+            }
+
+            return null;
+        };
+
+        await client.DisconnectAsync();
+        await client.ConnectAsync(cluster.Token);
+        await StoreAsync(client, cluster.Token);
+        var connected = cluster.Coordinator.Registrations;
+        await client.LoginUserAsync("user", "secret", cluster.Token);
+
+        Assert.Equal(registrations + 1, connected);
+        Assert.Equal(connected + 1, cluster.Coordinator.Registrations);
+        Assert.Equal(1, Volatile.Read(ref logouts));
+    }
+
+    [Fact]
     public async Task given_a_metadata_watermark_when_the_session_resets_should_preserve_it_and_reject_old_reader_updates()
     {
         using var cluster = new RecoveryCluster();

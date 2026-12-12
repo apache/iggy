@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use std::time::SystemTime;
 
 use iggy_object_store::{SEGMENT_HASH_LEN, UserMetadata};
@@ -43,6 +50,7 @@ fn record(start: u64) -> SegmentRecord {
         hash: [u8::try_from(start % 251).unwrap(); SEGMENT_HASH_LEN],
         crc32c: u32::try_from(start).unwrap() ^ 0x00ab_cdef,
         source: HashSource::CommitPath,
+        starts_after_gap: false,
     }
 }
 
@@ -70,6 +78,7 @@ fn metadata_of(record: &SegmentRecord) -> UserMetadata {
         max_timestamp: record.max_timestamp,
         size: record.size,
         hash: record.hash,
+        starts_after_gap: false,
     })
 }
 

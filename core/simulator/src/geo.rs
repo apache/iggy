@@ -38,14 +38,17 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use clock::Clock;
 use configs::geo::{GeoConfig, GeoPeerConfig};
-use configs::tiered_storage::TieredStorageConfig;
+use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use consensus::MetadataHandle;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_common::IggyError;
 use iggy_object_store::{KeyLayout, ReadOnlyStore};
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::{IggyIndexReader, IndexFile, IndexFiles};
 use server::{GeoPasses, NodePlace, ServedPeer, TierHandlers};
+use shard::MetadataSubmit;
 use shard::peers::{PeerIdentity, SharedPeerStatus};
 
 use crate::Simulator;
@@ -76,6 +79,7 @@ struct SimPeer {
 #[derive(Default)]
 struct GeoReplica {
     shards: Vec<GeoShard>,
+    next_store_report: u64,
     /// What the node knows of each peer, in the order of `SimGeo::peers`.
     /// A restart starts each one unverified, as a rebooted node does.
     peer_statuses: Vec<SharedPeerStatus>,
@@ -120,8 +124,13 @@ impl SimGeo {
     /// same prefix as this cluster's own.
     #[must_use]
     pub fn with_peer(mut self, origin: &str, bucket: SimBucket) -> Self {
+        // The passes read the peer's store only when its entry names a
+        // backend. The simulator hands them `bucket` in its place, so the
+        // path is never opened.
         self.geo.peers.push(GeoPeerConfig {
             origin: origin.to_owned(),
+            backend: TieredStorageBackend::Fs,
+            path: format!("sim-bucket-{origin}"),
             prefix: self.tiered.prefix.clone(),
             ..GeoPeerConfig::default()
         });
@@ -140,34 +149,26 @@ impl SimGeo {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn bucket(&self) -> &SimBucket {
-        &self.bucket
-    }
-
-    #[must_use]
-    pub const fn layout(&self) -> &KeyLayout {
+    pub(crate) const fn layout(&self) -> &KeyLayout {
         &self.layout
-    }
-
-    #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.geo.origin
     }
 }
 
 impl Simulator {
     /// Give every replica of this cluster geo topics with `geo`'s origin,
     /// bucket and peers. A replica that restarts gets them again.
-    pub fn enable_geo(&mut self, geo: SimGeo) {
+    pub(crate) fn enable_geo(&mut self, geo: SimGeo) {
         self.geo = Some(geo);
         for replica in 0..self.replica_count {
             self.wire_geo(replica);
         }
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn geo(&self) -> Option<&SimGeo> {
+    pub(crate) const fn geo(&self) -> Option<&SimGeo> {
         self.geo.as_ref()
     }
 
@@ -245,6 +246,8 @@ impl Simulator {
                             peer.bucket.handle(geo.cluster, self.executor.timer()),
                         ),
                         status: status.clone(),
+                        keep_copy: false,
+                        copy_source: None,
                     });
                 server::serve_peers(&geo.tiered, shard, &index_files, peers);
                 shard.set_long_term_rewrite_max_interval(
@@ -285,6 +288,29 @@ impl Simulator {
             let Some(first) = replica.shards.first() else {
                 continue;
             };
+            let metadata = first.plane.metadata();
+            if self.static_disk_voters != 0 && now.as_micros() >= wired.next_store_report {
+                wired.next_store_report = now.as_micros().saturating_add(100_000);
+                let roster = 1u32
+                    .checked_shl(u32::from(self.initial_voters))
+                    .map_or(u32::MAX, |bit| bit - 1);
+                let report = metadata.mux_stm.streams().read(|inner| {
+                    let frontier = metadata.applied_frontier();
+                    inner.cluster.store_duty_report(
+                        id,
+                        roster,
+                        inner,
+                        frontier.store_identity_verified(),
+                        metadata.is_caught_up_primary(),
+                        frontier,
+                    )
+                });
+                if let Some(duty) = report {
+                    first.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                        ReportClusterTransitionRequest::StoreDuty { node: id, duty },
+                    ));
+                }
+            }
             let place = NodePlace {
                 self_replica_id: id,
                 replica_count: self.replica_count,

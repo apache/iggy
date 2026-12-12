@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on and drops the values that it \
+              does not check with `let _`"
+)]
+
 use super::*;
 use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
@@ -27,13 +34,15 @@ use consensus::{
     ConsensusClock, DVC_HEADERS_MAX, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
     PlaneKind, ReplicaSet, Status, VsrAction, configuration_installs,
 };
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitReplyEntry, ConsensusHeader, ConsumerSessionHeartbeatHeader,
     DoViewChangeHeader, ForwardCompletionHeader, HEADER_SIZE, HeartbeatState,
     LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, PrepareOkHeader,
-    PrimaryRebalanceHeader, PrimaryRebalanceKind, RepairPrepareHeader, RequestStateTransferHeader,
-    SegmentDeleteHeader, SegmentDeleteKind, StartViewChangeHeader, WireEncode, WireIdentifier,
+    PrimaryRebalanceHeader, PrimaryRebalanceKind, RepairPrepareHeader, RepairRangeReplyHeader,
+    RequestPreparesHeader, RequestStateTransferHeader, SegmentDeleteHeader, SegmentDeleteKind,
+    StartViewChangeHeader, WireEncode, WireIdentifier,
 };
 use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation, variadic};
 use journal::prepare_journal::PrepareJournal;
@@ -89,8 +98,8 @@ fn given_a_group_ordered_unlike_its_node_ids_when_classifying_should_translate_t
             .bind_replica_frame(&start_view_change(1), from(1))
             .is_none()
     );
-    assert!(shard.batch_entry_is_bound(shard.group_consensus(METADATA_GROUP).unwrap(), 0, 1));
-    assert!(!shard.batch_entry_is_bound(shard.group_consensus(METADATA_GROUP).unwrap(), 0, 0));
+    assert!(shard.batch_entry_is_bound(shard.group_consensus(METADATA_GROUP).unwrap(), 0, 1, 0));
+    assert!(!shard.batch_entry_is_bound(shard.group_consensus(METADATA_GROUP).unwrap(), 0, 0, 0));
 }
 
 #[test]
@@ -137,17 +146,9 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
         (Command::ConsumerSessionHeartbeat, 1, false),
         (Command::SessionRetirementProgress, LEARNER_NODE, false),
     ] {
-        let heartbeat = Message::<ConsumerSessionHeartbeatHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, header: &mut ConsumerSessionHeartbeatHeader| {
-                header.command = command;
-                header.replica = claimed;
-                header.size = u32::try_from(HEADER_SIZE).unwrap();
-                header.retired_through = u64::from(command == Command::SessionRetirementProgress);
-                header.seal();
-            });
         assert_eq!(
             shard
-                .bind_replica_frame(&MessageBag::ConsumerSessionHeartbeat(heartbeat), learner)
+                .bind_replica_frame(&consumer_session_heartbeat(command, claimed), learner)
                 .is_some(),
             allowed
         );
@@ -157,6 +158,17 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
         (
             Operation::CompleteConsumerGroupRevocation,
             partition_prefix + InstallConsumerGroupOwnerRequest::ENCODED_SIZE + size_of::<u64>(),
+            true,
+        ),
+        (
+            Operation::ReportClusterTransition,
+            ReportClusterTransitionRequest::MetadataStaged {
+                operation_id: 1,
+                node: LEARNER_NODE,
+                incarnation: 7,
+            }
+            .to_bytes()
+            .len(),
             true,
         ),
         (
@@ -170,19 +182,9 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
             false,
         ),
     ] {
-        let size = HEADER_SIZE + body_size;
-        let completion = Message::<ForwardCompletionHeader>::new(size).transmute_header(
-            |_, header: &mut ForwardCompletionHeader| {
-                header.command = Command::ForwardCompletion;
-                header.size = u32::try_from(size).unwrap();
-                header.replica = LEARNER_NODE;
-                header.operation = operation;
-                header.seal();
-            },
-        );
         assert_eq!(
             shard
-                .bind_replica_frame(&MessageBag::ForwardCompletion(completion), learner)
+                .bind_replica_frame(&learner_completion(operation, body_size), learner)
                 .is_some(),
             allowed
         );
@@ -190,6 +192,7 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
     assert!(!shard.batch_entry_is_bound(
         shard.group_consensus(METADATA_GROUP).unwrap(),
         LEARNER_NODE,
+        0,
         0
     ));
 }
@@ -209,6 +212,7 @@ fn given_a_batch_or_rebalance_frame_when_its_sender_is_not_the_link_node_should_
                 1,
                 HeartbeatState::Busy,
                 1,
+                0,
             )],
         )
         .expect("batch")
@@ -291,6 +295,105 @@ fn given_a_reordered_group_when_a_historical_prepare_is_repaired_should_keep_its
     );
 }
 
+#[test]
+fn given_a_moved_group_when_a_frame_names_another_epoch_should_drop_it_and_keep_repaired_history() {
+    // Nodes 0 and 1 keep member indexes 0 and 1 across [0, 1, 2] to [0, 1, 3].
+    let (shard, _inbox) = shard_at_epoch(&[0, 1, 3], 2);
+    let repaired = |epoch: u64| {
+        MessageBag::RepairPrepare(
+            Message::<RepairPrepareHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut RepairPrepareHeader| {
+                    header.0.cluster = CLUSTER;
+                    header.0.group = METADATA_GROUP;
+                    header.0.replica = 2;
+                    header.0.configuration_epoch = epoch;
+                    header.0.command = Command::RepairPrepare;
+                    header.0.size = u32::try_from(HEADER_SIZE).expect("header size");
+                },
+            ),
+        )
+    };
+    let consensus = shard
+        .group_consensus(METADATA_GROUP)
+        .expect("metadata group");
+
+    assert_eq!(consensus.configuration_epoch(), 2);
+    assert!(
+        shard
+            .bind_replica_frame(&prepare_ok_at(1, 2), from(1))
+            .is_some()
+    );
+    assert!(
+        shard
+            .bind_replica_frame(&prepare_ok_at(1, 1), from(1))
+            .is_none()
+    );
+    assert!(
+        shard
+            .bind_replica_frame(&prepare_ok_at(1, 3), from(1))
+            .is_none()
+    );
+    assert!(shard.bind_replica_frame(&prepare_ok(1), from(1)).is_none());
+    assert!(shard.bind_replica_frame(&repaired(1), from(1)).is_some());
+    assert!(shard.batch_entry_is_bound(consensus, 1, 1, 2));
+    assert!(!shard.batch_entry_is_bound(consensus, 1, 1, 1));
+    assert_eq!(
+        shard.metrics.frame_drop_count(
+            frame_drop_variant::CONSENSUS,
+            frame_drop_reason::EPOCH_MISMATCH
+        ),
+        4
+    );
+}
+
+#[test]
+fn given_a_node_that_missed_the_cut_when_it_repairs_should_serve_its_pulls_and_answer_its_range() {
+    let (shard, _inbox) = shard_at_epoch(&[0, 1, 3], 2);
+    let pull = |epoch: u64| {
+        MessageBag::RequestPrepares(
+            Message::<RequestPreparesHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut RequestPreparesHeader| {
+                    header.cluster = CLUSTER;
+                    header.group = METADATA_GROUP;
+                    header.replica = u8::MAX;
+                    header.configuration_epoch = epoch;
+                    header.command = Command::RequestPrepares;
+                    header.from_op = 1;
+                    header.to_op = 1;
+                    header.size = u32::try_from(HEADER_SIZE).expect("header size");
+                },
+            ),
+        )
+    };
+    let range_reply = |epoch: u64| {
+        MessageBag::RepairRangeReply(
+            Message::<RepairRangeReplyHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut RepairRangeReplyHeader| {
+                    header.cluster = CLUSTER;
+                    header.group = METADATA_GROUP;
+                    header.replica = 1;
+                    header.configuration_epoch = epoch;
+                    header.command = Command::RepairDone;
+                    header.size = u32::try_from(HEADER_SIZE).expect("header size");
+                },
+            ),
+        )
+    };
+
+    assert_eq!(
+        shard.bind_replica_frame(&pull(1), from(3)),
+        Some(Delivery::LearnerPull)
+    );
+    assert_eq!(shard.bind_replica_frame(&pull(1), from(2)), None);
+    assert_eq!(shard.bind_replica_frame(&pull(3), from(3)), None);
+    assert_eq!(
+        shard.bind_replica_frame(&range_reply(3), from(1)),
+        Some(Delivery::Group)
+    );
+    assert_eq!(shard.bind_replica_frame(&range_reply(3), from(2)), None);
+    assert_eq!(shard.bind_replica_frame(&range_reply(1), from(1)), None);
+}
+
 #[compio::test]
 async fn given_frames_queued_before_an_install_when_delivered_should_drop_them_and_their_batch_entries()
  {
@@ -332,8 +435,8 @@ async fn given_frames_queued_before_an_install_when_delivered_should_drop_them_a
     let query = segment_delete(1, SegmentDeleteKind::Query);
     assert!(shard.bind_replica_frame(&query, queued_origin).is_none());
     assert!(shard.bind_replica_frame(&query, from(1)).is_some());
-    let stale = CommitReplyEntry::new(METADATA_GROUP, 0, NEWER_VIEW, 5, 1);
-    let current = CommitReplyEntry::new(17, 1, NEWER_VIEW, 5, 1);
+    let stale = CommitReplyEntry::new(METADATA_GROUP, 0, NEWER_VIEW, 5, 1, 0);
+    let current = CommitReplyEntry::new(17, 1, NEWER_VIEW, 5, 1, 0);
     let reply = encode_commit_reply_batch(CLUSTER, 1, &[stale, current]).expect("reply batch");
     let Some(MessageBag::CommitReply(filtered)) =
         shard.without_stale_commit_entries(MessageBag::CommitReply(reply), queued_origin.queued_at)
@@ -389,7 +492,7 @@ async fn given_a_learner_outside_normal_when_heartbeats_arrive_should_request_th
         .as_ref()
         .expect("learner replica");
     assert_ne!(consensus.status(), Status::Normal);
-    let heartbeat = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 0, HeartbeatState::Busy, 0);
+    let heartbeat = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 0, HeartbeatState::Busy, 0, 0);
 
     for _ in 0..5 {
         shard.apply_heartbeat(consensus, &heartbeat).await;
@@ -524,16 +627,22 @@ fn from(link_node: u8) -> FrameOrigin {
     FrameOrigin {
         link_node,
         queued_at: configuration_installs(),
+        link: None,
     }
 }
 
 fn prepare_ok(member: u8) -> MessageBag {
+    prepare_ok_at(member, 0)
+}
+
+fn prepare_ok_at(member: u8, epoch: u64) -> MessageBag {
     MessageBag::PrepareOk(
         Message::<PrepareOkHeader>::new(HEADER_SIZE).transmute_header(
             |_, header: &mut PrepareOkHeader| {
                 header.cluster = CLUSTER;
                 header.group = METADATA_GROUP;
                 header.replica = member;
+                header.configuration_epoch = epoch;
                 header.command = Command::PrepareOk;
                 header.size = u32::try_from(HEADER_SIZE).unwrap();
             },
@@ -690,6 +799,37 @@ fn request_state_transfer(member: u8) -> MessageBag {
     )
 }
 
+fn consumer_session_heartbeat(command: Command, claimed: u8) -> MessageBag {
+    MessageBag::ConsumerSessionHeartbeat(
+        Message::<ConsumerSessionHeartbeatHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut ConsumerSessionHeartbeatHeader| {
+                header.command = command;
+                header.replica = claimed;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+                header.retired_through = u64::from(command == Command::SessionRetirementProgress);
+                header.seal();
+            },
+        ),
+    )
+}
+
+/// A `ForwardCompletion` of `operation` from the learner, with a body of
+/// `body_size` bytes.
+fn learner_completion(operation: Operation, body_size: usize) -> MessageBag {
+    let size = HEADER_SIZE + body_size;
+    MessageBag::ForwardCompletion(
+        Message::<ForwardCompletionHeader>::new(size).transmute_header(
+            |_, header: &mut ForwardCompletionHeader| {
+                header.command = Command::ForwardCompletion;
+                header.size = u32::try_from(size).unwrap();
+                header.replica = LEARNER_NODE;
+                header.operation = operation;
+                header.seal();
+            },
+        ),
+    )
+}
+
 type TestShard = IggyShard<
     Rc<IggyMessageBus>,
     PrepareJournal,
@@ -698,6 +838,32 @@ type TestShard = IggyShard<
     PapayaShardsTable,
     PingPongSuperblock,
 >;
+
+/// Shard 0 of a node whose metadata group moved to `members` at `epoch`,
+/// this node first.
+fn shard_at_epoch(members: &[u8], epoch: u64) -> (TestShard, Receiver<ShardFrame>) {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let members = ReplicaSet::new(members).expect("members");
+    let incarnations: Vec<_> = members
+        .nodes()
+        .iter()
+        .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+        .collect();
+    let configuration =
+        GroupConfiguration::new(epoch.into(), members, &incarnations).expect("configuration");
+    let consensus = VsrConsensus::voter(
+        CLUSTER,
+        members.nodes()[0],
+        configuration,
+        LearnerSet::EMPTY,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .expect("voter");
+    shard_around(consensus, members, bus)
+}
 
 /// Shard 0 of a node whose metadata group has `members`, this node first.
 fn shard_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<ShardFrame>) {
@@ -725,6 +891,15 @@ fn shard_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<ShardFrame>
             .register_learners(LearnerSet::new(&members, &learners).expect("learners"))
             .expect("registers");
     }
+    shard_around(consensus, members, bus)
+}
+
+fn shard_around(
+    consensus: VsrConsensus<Rc<IggyMessageBus>>,
+    members: ReplicaSet,
+    bus: Rc<IggyMessageBus>,
+) -> (TestShard, Receiver<ShardFrame>) {
+    let self_node = members.nodes()[0];
     let segment_size = IggyByteSize::from(1_048_576_u64);
     let partitions = IggyPartitions::new(
         ShardId::new(0),

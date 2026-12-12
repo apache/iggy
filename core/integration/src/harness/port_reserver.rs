@@ -59,15 +59,15 @@ const BAND_START: u16 = 20000;
 const FALLBACK_BAND_END: u16 = u16::MAX;
 
 /// Ports one slot owns. A server reserver hands out at most five (tcp,
-/// tcp_replica, quic, http, websocket); [`SINGLE_PORT_OFFSET`] sits above
+/// `tcp_replica`, quic, http, websocket); [`SINGLE_PORT_OFFSET`] sits above
 /// those, and the rest is room for another protocol.
 const PORTS_PER_SLOT: u16 = 8;
 
 /// Offset of the one port a [`SinglePortReserver`] hands out. Deliberately
 /// clear of the server offsets (0..=4): its consumers (MCP, connectors
 /// runtime) bind plain `SO_REUSEADDR` listeners, the server's TCP listener
-/// binds `SO_REUSEPORT` without `SO_REUSEADDR`, and a TIME_WAIT socket left
-/// by either flavor rejects binds of the other for a full TIME_WAIT interval
+/// binds `SO_REUSEPORT` without `SO_REUSEADDR`, and a `TIME_WAIT` socket left
+/// by either flavor rejects binds of the other for a full `TIME_WAIT` interval
 /// after teardown. Slots are reused back-to-back, so the two kinds of
 /// listener must never share a port number.
 const SINGLE_PORT_OFFSET: u16 = 5;
@@ -99,11 +99,11 @@ impl PortBand {
         (slots > 0).then_some(Self { start, slots })
     }
 
-    fn base_port(self, slot: u16) -> u16 {
+    const fn base_port(self, slot: u16) -> u16 {
         self.start + slot * PORTS_PER_SLOT
     }
 
-    fn end(self) -> u16 {
+    const fn end(self) -> u16 {
         self.base_port(self.slots - 1) + PORTS_PER_SLOT - 1
     }
 }
@@ -292,6 +292,14 @@ pub struct SinglePortReserver {
 }
 
 impl SinglePortReserver {
+    /// Locks a free slot of the test port band and takes one port of it on
+    /// `127.0.0.1`.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when the kernel's ephemeral range
+    /// leaves no room for the band, no slot lock file can be opened, a lock
+    /// fails, or every slot is in use.
     pub fn new() -> Result<Self, TestBinaryError> {
         let mut slot = SlotGuard::acquire()?;
         slot.next_offset = SINGLE_PORT_OFFSET;
@@ -302,7 +310,9 @@ impl SinglePortReserver {
         })
     }
 
-    pub fn address(&self) -> SocketAddr {
+    /// The reserved address. It stays reserved while this value lives.
+    #[must_use]
+    pub const fn address(&self) -> SocketAddr {
         self.address
     }
 }
@@ -328,7 +338,7 @@ impl ClusterPortReserver {
 
     /// Get the addresses for all nodes.
     pub fn all_addresses(&self) -> Vec<ProtocolAddresses> {
-        self.nodes.iter().map(|n| n.addresses()).collect()
+        self.nodes.iter().map(PortReserver::addresses).collect()
     }
 
     /// Take ownership of individual port reservers for each node.
@@ -520,7 +530,7 @@ mod tests {
     }
 
     /// The single-port consumers bind a different socket-option flavor than
-    /// the server's TCP listener, and a TIME_WAIT socket of one flavor blocks
+    /// the server's TCP listener, and a `TIME_WAIT` socket of one flavor blocks
     /// binds of the other, so their port must stay off the server offsets.
     #[test]
     fn given_a_single_port_reserver_when_reserved_should_stay_off_the_server_offsets() {

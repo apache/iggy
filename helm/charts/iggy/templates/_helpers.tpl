@@ -240,6 +240,43 @@ set for a feature that is switched on and no existing Secret was named for it.
 {{- end }}
 
 {{/*
+True when a volume from server.extraVolumes could hold the data directory and is
+mounted writable by the server or an init container. IGGY_PATH can move the
+data directory onto such a volume, and a rolling update would then start the
+replacement server on it while the outgoing one still writes there, so it needs
+Recreate as much as the built-in persistence does.
+
+The rule lists the sources that cannot carry data from one pod to the next
+rather than the ones that can, so a shared source the chart has never heard of
+(nfs, hostPath, csi and the rest) gets Recreate without a chart change. The
+kubelet mounts configMap, secret, downwardAPI and projected read-only, image is
+read-only too, and emptyDir, ephemeral and gitRepo live and die with the pod. A
+volume that names no source is an emptyDir. A source that sets readOnly cannot
+be written through any of its mounts.
+*/}}
+{{- define "iggy.mountsWritableDataVolume" -}}
+  {{- $server := .Values.server }}
+  {{- $notData := list "configMap" "secret" "downwardAPI" "projected" "image" "emptyDir" "ephemeral" "gitRepo" }}
+  {{- $mounts := $server.extraVolumeMounts | default list }}
+  {{- range $server.initContainers }}
+    {{- $mounts = concat $mounts (.volumeMounts | default list) }}
+  {{- end }}
+  {{- $writable := false }}
+  {{- range $volume := $server.extraVolumes }}
+    {{- range $kind, $source := omit $volume "name" }}
+      {{- if not (or (has $kind $notData) (and (kindIs "map" $source) (get $source "readOnly"))) }}
+        {{- range $mounts }}
+          {{- if and (eq .name $volume.name) (not .readOnly) }}
+            {{- $writable = true }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- if $writable }}true{{ end }}
+{{- end }}
+
+{{/*
 Validate the secret configuration. The server enforces all of this at boot, so
 catching it during render only saves a scheduling round trip, but a cluster
 whose PSK differs between nodes fails as a handshake rejection rather than as

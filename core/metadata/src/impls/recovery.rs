@@ -19,20 +19,28 @@ use crate::change_log::{
     ChangeLogCapacities, ChangeLogError, MetadataChangeLog, change_actor, session_closed,
     session_registered, session_revoked,
 };
-use crate::impls::metadata::{IggySnapshot, Revocation};
+use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
+use crate::stm::segment::{
+    SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, StreamSegmentRef,
+    segment_file_name,
+};
 use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, SnapshotError};
 use crate::stm::{ApplyContext, StateMachine};
+use ahash::AHashSet;
 use consensus::{
     ClientTable, ClientTableDecodeError, CommitReply, ConfigurationMismatch, GroupConfiguration,
-    HistoryRecovery, RecordedConfiguration, ReplicaSet, VsrState, VsrStateError,
-    build_reply_message, build_reply_message_with,
+    HistoryRecovery, MetadataBootstrap, MetadataBootstrapError, MetadataRestore,
+    RecordedConfiguration, ReplicaSet, VsrState, VsrStateError, build_reply_message,
+    build_reply_message_with,
 };
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::consensus::{CHECKSUM_UNSEALED, Operation, PrepareHeader};
+
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::system::FinalizeSessionRequest;
 use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
-use iggy_common::{IggyError, IggyTimestamp};
+use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
 use journal::Journal as _;
 use journal::prepare_journal::{JournalError, PrepareJournal};
 use journal::superblock::{
@@ -49,15 +57,25 @@ pub const METADATA_JOURNAL_FILE: &str = "journal.wal";
 /// Error type for metadata recovery.
 #[derive(Debug)]
 pub enum RecoveryError {
+    /// Loading or restoring the checkpoint snapshot failed.
     Snapshot(SnapshotError),
+    /// Opening, scanning or reading the metadata WAL failed.
     Journal(JournalError),
+    /// The state machine refused a committed prepare during replay.
     StateMachine(IggyError),
     /// Replay produced change records the log cannot take, which only a bug
     /// in record production can cause.
     ChangeLog(ChangeLogError),
+    /// A file operation of recovery failed, or the WAL lacks the body of a
+    /// committed register.
     Io(std::io::Error),
+    /// The WAL of a single-replica cluster does not connect to its
+    /// predecessor. A solo replica has no peer to repair from, so boot stops
+    /// and leaves the WAL as it is.
     DisconnectedSoloJournal {
+        /// The WAL file.
         path: PathBuf,
+        /// The first op whose entry does not connect.
         op: u64,
     },
     /// Opening or reading the durable superblock failed. `dir` is the metadata
@@ -65,27 +83,39 @@ pub enum RecoveryError {
     /// path to its I/O errors, so without this the operator's chain ends in a bare
     /// `ENOENT`.
     Superblock {
+        /// The metadata directory.
         dir: PathBuf,
+        /// The error of the open or the read.
         source: std::io::Error,
     },
     /// A checkpoint client-table slot held bytes that are not a valid reply
     /// message (a corrupt or torn snapshot).
     ClientTableDecode(ClientTableDecodeError),
+    /// The retry protection of the client table cannot be rebuilt: the
+    /// snapshot has no client table, or a committed register in the WAL does
+    /// not decode.
     RetryProtection(consensus::ClientTableWireError),
     /// The superblock references a checkpoint newer than the on-disk snapshot, a
     /// lost or reverted snapshot write: recovering from the older snapshot while
     /// trusting the superblock's commit point could skip committed state.
     CheckpointAheadOfSnapshot {
+        /// The metadata directory.
         dir: PathBuf,
+        /// The op of the checkpoint that the superblock records.
         checkpoint_op: u64,
+        /// The op of the snapshot on disk.
         snapshot_op: u64,
     },
     /// The paired snapshot's checksum does not match the superblock's record (a
     /// corrupt or torn snapshot).
     CheckpointChecksumMismatch {
+        /// The metadata directory.
         dir: PathBuf,
+        /// The op of the snapshot.
         op: u64,
+        /// The checksum that the superblock records.
         expected: u128,
+        /// The checksum of the snapshot on disk.
         actual: u128,
     },
     /// A superblock record was present and checksum-clean but its payload did not
@@ -94,7 +124,9 @@ pub enum RecoveryError {
     /// unrecoverable, so refuse boot rather than infer a stale view from the WAL and
     /// risk re-entering a superseded view.
     SuperblockUndecodable {
+        /// The metadata directory.
         dir: PathBuf,
+        /// Why the payload did not decode.
         source: VsrStateError,
     },
     /// The slots yield no record this build can trust: bytes that fail verification
@@ -106,7 +138,10 @@ pub enum RecoveryError {
     /// different case, a genuinely fresh or not-yet-checkpointed node, and is NOT an
     /// error.
     SuperblockUnreadable {
+        /// The metadata directory.
         dir: PathBuf,
+        /// The unrecognized format version, or `None` when a copy fails
+        /// verification.
         version: Option<u16>,
     },
     /// The superblock was written by a different cluster or a different replica
@@ -114,26 +149,56 @@ pub enum RecoveryError {
     /// directory. Recovering `(view, log_view)` from another replica's record would
     /// have this node act on consensus numbers it never reached.
     SuperblockIdentityMismatch {
+        /// The metadata directory.
         dir: PathBuf,
+        /// The identity field that differs.
         field: IdentityField,
+        /// The value that this replica is configured with.
         expected: u128,
+        /// The value that the superblock holds.
         found: u128,
+    },
+    /// The superblock records a dynamic metadata configuration and this node
+    /// holds no bootstrap record of it, so no configuration it could vote in
+    /// is known.
+    MetadataRepairPending {
+        /// The metadata directory.
+        dir: PathBuf,
+        /// The configuration epoch that the superblock records.
+        recorded_epoch: u64,
+    },
+    /// The op the bootstrap record names as the source's cut is not that cut
+    /// in this node's WAL.
+    MetadataTerminalMismatch {
+        /// The metadata directory.
+        dir: PathBuf,
+        /// Why the WAL entry at the cut op is not the cut.
+        source: MetadataBootstrapError,
     },
 }
 
 /// Which identity field of a durable [`VsrState`] failed to match this replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityField {
+    /// The id of the cluster.
     Cluster,
+    /// The id of the replica, or a configuration that does not list this
+    /// node.
     ReplicaId,
+    /// The number of replicas in the cluster.
     ReplicaCount,
     /// An epoch 0 configuration lists its nodes out of order.
     ConfigurationOrder,
+    /// The epoch of the configuration.
     ConfigurationEpoch,
+    /// The consensus group of the configuration.
     ConfigurationGroup,
+    /// The partition incarnation of the configuration.
     ConfigurationPartitionIncarnation,
-    /// The voters of an epoch 0 configuration, one bit per node id.
+    /// The voters of a configuration, one bit per node id.
     ConfigurationMembers,
+    /// The disk a configuration binds to a node.
+    StorageIncarnation,
 }
 
 impl fmt::Display for IdentityField {
@@ -149,6 +214,7 @@ impl fmt::Display for IdentityField {
                 write!(f, "configuration partition_incarnation")
             }
             Self::ConfigurationMembers => write!(f, "configuration member mask"),
+            Self::StorageIncarnation => write!(f, "storage incarnation"),
         }
     }
 }
@@ -157,8 +223,13 @@ impl fmt::Display for IdentityField {
 /// value expected and the value found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentityMismatch {
+    /// The field that differs.
     pub field: IdentityField,
+    /// The value that this replica expects. A set of nodes is a bit mask of
+    /// node ids.
     pub expected: u128,
+    /// The value that the durable record holds, in the same form as
+    /// `expected`.
     pub found: u128,
 }
 
@@ -195,6 +266,20 @@ impl From<ConfigurationMismatch> for IdentityMismatch {
                 mask(expected),
                 mask(recorded),
             ),
+            ConfigurationMismatch::Incarnation {
+                expected, recorded, ..
+            } => (
+                IdentityField::StorageIncarnation,
+                u128::from(expected),
+                u128::from(recorded),
+            ),
+            ConfigurationMismatch::ForeignDisk {
+                expected, found, ..
+            } => (
+                IdentityField::StorageIncarnation,
+                u128::from(expected),
+                u128::from(found),
+            ),
         };
         Self {
             field,
@@ -211,16 +296,41 @@ impl From<ConfigurationMismatch> for IdentityMismatch {
 /// make unrecoverable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaIdentity {
+    /// The id of the cluster that this replica belongs to.
     pub cluster: u128,
+    /// The id of this replica in the cluster.
     pub replica_id: u8,
+    /// The number of replicas in the cluster.
     pub replica_count: u8,
 }
 
 /// An admitted learner recovers as a non-solo replica and skips the local voter identity check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataRecoveryIdentity {
+    /// A voter: its superblock must carry this identity.
     Voter(ReplicaIdentity),
-    AdmittedLearner(ReplicaIdentity),
+    /// A learner that the cluster admitted: it skips the voter identity
+    /// check. The configuration is the metadata voter set that its join
+    /// record names, `None` when the record names none. When it names one, a
+    /// written superblock that does not record that configuration refuses boot
+    /// with [`RecoveryError::MetadataRepairPending`]. An empty superblock
+    /// passes.
+    AdmittedLearner(ReplicaIdentity, Option<Box<GroupConfiguration>>),
+    /// A node whose disk holds a bootstrap record of a metadata transition.
+    /// The record, not the roster, says which configuration it votes in.
+    Bootstrapped(Box<BootstrappedIdentity>),
+}
+
+/// The identity of a node whose disk holds a metadata bootstrap record.
+/// `identity.replica_count` counts the voters of the configuration in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrappedIdentity {
+    /// The identity of the node in the configuration in force.
+    pub identity: ReplicaIdentity,
+    /// The disk of the node.
+    pub storage: StorageIncarnation,
+    /// The bootstrap record on the disk.
+    pub bootstrap: MetadataBootstrap,
 }
 
 impl From<ReplicaIdentity> for MetadataRecoveryIdentity {
@@ -320,6 +430,23 @@ impl fmt::Display for RecoveryError {
                  cluster was resized without reconfiguration, refusing boot",
                 dir.display()
             ),
+            Self::MetadataRepairPending {
+                dir,
+                recorded_epoch,
+            } => write!(
+                f,
+                "superblock in {} records metadata configuration epoch {recorded_epoch} and this \
+                 node holds no metadata bootstrap record, so it knows no configuration to vote in. \
+                 Restore the bootstrap record from a backup of this node or repair the node, \
+                 refusing boot",
+                dir.display()
+            ),
+            Self::MetadataTerminalMismatch { dir, source } => write!(
+                f,
+                "metadata WAL in {} does not hold the cut its bootstrap record names: {source}, \
+                 refusing boot",
+                dir.display()
+            ),
         }
     }
 }
@@ -335,10 +462,12 @@ impl std::error::Error for RecoveryError {
             Self::ClientTableDecode(e) => Some(e),
             Self::RetryProtection(e) => Some(e),
             Self::SuperblockUndecodable { source, .. } => Some(source),
+            Self::MetadataTerminalMismatch { source, .. } => Some(source),
             Self::CheckpointAheadOfSnapshot { .. }
             | Self::CheckpointChecksumMismatch { .. }
             | Self::SuperblockUnreadable { .. }
             | Self::SuperblockIdentityMismatch { .. }
+            | Self::MetadataRepairPending { .. }
             | Self::DisconnectedSoloJournal { .. } => None,
         }
     }
@@ -382,7 +511,10 @@ impl From<ChangeLogError> for RecoveryError {
 
 /// Result of a successful metadata recovery.
 pub struct RecoveredMetadata<M> {
+    /// The metadata WAL, opened and scanned by recovery.
     pub journal: PrepareJournal,
+    /// The checkpoint snapshot that recovery restored from, `None` when the
+    /// node had none.
     pub snapshot: Option<IggySnapshot>,
     /// The durable superblock, opened by recovery so it could cross-check the
     /// snapshot's op and checksum against the checkpoint pairing before restoring the
@@ -397,10 +529,16 @@ pub struct RecoveredMetadata<M> {
     /// `(view, log_view)` from it; recovery has already verified the paired snapshot
     /// against it.
     pub recovered_state: Option<VsrState>,
+    /// The role this node takes in the metadata group, checked against
+    /// `recovered_state` before any member index of it is trusted.
+    pub restore: MetadataRestore,
     /// `(snapshot_op, snapshot_checksum)` of the verified on-disk snapshot, `(0, 0)`
     /// when none. Seeds the coordinator's last-checkpoint pairing so the first
-    /// post-boot view-change superblock write records the real pairing.
+    /// post-boot view-change superblock write records the real pairing. The seed
+    /// takes the segment list from [`IggySnapshot::segments`] of `snapshot`.
     pub snapshot_checkpoint: (u64, u128),
+    /// The state machine, restored from the snapshot and advanced by the
+    /// replayed committed suffix.
     pub mux_stm: M,
     /// Change log restored from the checkpoint and advanced by the replayed
     /// committed suffix, so it equals the log the node held before it stopped.
@@ -437,8 +575,15 @@ pub struct RecoveredMetadata<M> {
 
 /// The contiguous WAL run that can prove recovery's committed frontier.
 pub struct ReplayPrefix<'a> {
+    /// The headers above the snapshot op, in op order, up to the first gap or
+    /// broken parent link.
     pub headers: &'a [PrepareHeader],
+    /// The highest committed op that the run proves: the snapshot op, raised
+    /// by the commit field of each header in the run, or by its op in a solo
+    /// cluster.
     pub commit_watermark: u64,
+    /// The op of the first header that does not continue the run, `None`
+    /// when every header above the snapshot does.
     pub chain_break_op: Option<u64>,
 }
 
@@ -476,6 +621,81 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
     }
 }
 
+/// Committed metadata available to offline storage preflight.
+pub struct RecoveryInspection {
+    /// Last snapshot on disk, if one has been written.
+    pub snapshot: Option<IggySnapshot>,
+    /// Change log identity established by the first committed prepare.
+    pub log_id: Option<u128>,
+}
+
+/// Read a stopped replica's checkpoint and WAL without opening recovery writers.
+///
+/// # Errors
+/// Returns the first invalid checkpoint, identity, or local WAL boundary.
+pub async fn inspect_recovery(
+    data_dir: &Path,
+    identity: MetadataRecoveryIdentity,
+    journal_slots: usize,
+) -> Result<RecoveryInspection, RecoveryError> {
+    let dir = data_dir.join(super::METADATA_DIR);
+    let (snapshot, checksum) = load_snapshot(&dir)?;
+    let snapshot_op = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
+    let recovered_state = decode_superblock(PingPongSuperblock::inspect(&dir).await, &dir)?;
+    let _restore = check_recovered_identity(recovered_state.as_ref(), &identity, &dir)?;
+    verify_checkpoint_pairing(recovered_state.as_ref(), snapshot_op, checksum, &dir)?;
+    if let Some(snapshot) = &snapshot {
+        let table =
+            snapshot
+                .snapshot()
+                .client_table
+                .clone()
+                .ok_or(RecoveryError::RetryProtection(
+                    consensus::ClientTableWireError::EmptyRing,
+                ))?;
+        let _table = ClientTable::from_snapshot(table)?;
+    }
+
+    let path = dir.join(METADATA_JOURNAL_FILE);
+    let headers = PrepareJournal::inspect(&path, snapshot_op, journal_slots).await?;
+    let solo = match &identity {
+        MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
+        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
+        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
+    };
+    let prefix = replay_prefix(&headers, snapshot_op, solo);
+    let local_head = prefix
+        .headers
+        .last()
+        .map_or(snapshot_op, |header| header.op);
+    if let Some(op) = prefix.chain_break_op.or_else(|| {
+        recovered_state
+            .as_ref()
+            .map(|state| state.commit_max)
+            .filter(|op| *op > local_head)
+    }) {
+        return Err(JournalError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "WAL at {} cannot prove a continuous local history through op {op}",
+                path.display()
+            ),
+        ))
+        .into());
+    }
+    let log_id = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.snapshot().change_log.log_id)
+        .or_else(|| {
+            prefix
+                .headers
+                .first()
+                .filter(|header| header.op == 1 && prefix.commit_watermark >= 1)
+                .map(|header| header.checksum)
+        });
+    Ok(RecoveryInspection { snapshot, log_id })
+}
+
 /// Recover metadata state from disk.
 ///
 /// 1. Load snapshot from `{data_dir}/metadata/snapshot.bin` if present
@@ -485,6 +705,9 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
 ///    state machine, rebuilding the client table alongside (registers mint
 ///    epochs, replies re-cache) exactly as the commit paths did live
 /// 5. Return the assembled `RecoveredMetadata`
+///
+/// After the pairing check, each segment file that the snapshot does not list
+/// is removed, see `remove_unlisted_segment_files`.
 ///
 /// Only the owning shard (shard 0) should call this. Peer shards receive
 /// a `ReadHandleFactory` bundle from shard 0 and skip WAL access entirely.
@@ -500,22 +723,18 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
 /// `clients_table_max` sizes a fresh registry. Recovery preserves the
 /// checkpoint's committed capacity.
 ///
-/// `on_replayed_session` receives registration, logout, and user-revocation
-/// effects. For revocation, `client` and `session` identify each affected
-/// session; the operation, op, and timestamp still name the committed user mutation.
-///
-/// `identity` is what this replica expects its own durable superblock to carry, and
-/// a mismatch refuses boot ([`RecoveryError::SuperblockIdentityMismatch`]). Its
-/// `replica_count == 1` also marks a single-replica cluster: the quorum is 1/1, so
-/// every journaled op was committed the moment it was written and replay runs to
-/// the journal head. The embedded `commit` stamps cannot be used there: each
+/// `recovery_identity` is what this replica expects its own durable superblock to
+/// carry, and a mismatch refuses boot ([`RecoveryError::SuperblockIdentityMismatch`]).
+/// Its `replica_count == 1` also marks a single-replica cluster, unless the node
+/// is an admitted learner: the quorum is 1/1, so every journaled op was
+/// committed the moment it was written and replay runs to the journal head.
+/// The embedded `commit` stamps cannot be used there: each
 /// stamp is the primary's commit point when the prepare was SENT, so a
 /// pipelined burst (e.g. create-stream + create-topic on one connection) is
 /// stamped entirely below its own ops and would replay as nothing.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub async fn recover<M>(
     data_dir: &Path,
-    identity: impl Into<MetadataRecoveryIdentity>,
+    recovery_identity: impl Into<MetadataRecoveryIdentity>,
     journal_slots: usize,
     clients_table_max: usize,
     seed_baseline: impl FnOnce(&M),
@@ -527,97 +746,24 @@ where
         + RestoreSnapshot<MetadataSnapshot>
         + Default,
 {
-    let (identity, learner) = match identity.into() {
-        MetadataRecoveryIdentity::Voter(identity) => (identity, false),
-        MetadataRecoveryIdentity::AdmittedLearner(identity) => (identity, true),
+    let recovery_identity = recovery_identity.into();
+    let (identity, learner) = match &recovery_identity {
+        MetadataRecoveryIdentity::Voter(identity) => (*identity, false),
+        MetadataRecoveryIdentity::AdmittedLearner(identity, _) => (*identity, true),
+        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => (bootstrapped.identity, false),
     };
     let solo = identity.is_solo() && !learner;
     let metadata_dir = data_dir.join(super::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir)?;
 
-    let snapshot_path = metadata_dir.join("snapshot.bin");
-    // The checksum is over the bytes on disk, so the pairing cross-check below holds
-    // across a schema change: see `IggySnapshot::load`.
-    let (snapshot, snapshot_checksum) = if snapshot_path.exists() {
-        let (snapshot, checksum) = IggySnapshot::load(&snapshot_path)?;
-        (Some(snapshot), checksum)
-    } else {
-        (None, 0)
-    };
+    let (snapshot, snapshot_checksum) = load_snapshot(&metadata_dir)?;
 
     // Validate protection before opening storage that may repair a torn WAL.
-    let mut client_table = match snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.snapshot().client_table.clone())
-    {
-        Some(table) => ClientTable::from_snapshot(table)?,
-        None if snapshot.is_none() => ClientTable::new(clients_table_max),
-        None => {
-            return Err(RecoveryError::RetryProtection(
-                consensus::ClientTableWireError::EmptyRing,
-            ));
-        }
-    };
+    let mut client_table = restore_client_table(snapshot.as_ref(), clients_table_max)?;
 
-    // Open the durable superblock and read the last VSR state. Recovery owns this so
-    // it can verify the snapshot against the superblock's checkpoint pairing BEFORE
-    // trusting (decoding) it into the state machine and client table. The consensus
-    // layer reuses the returned superblock, since re-opening would fork the ping-pong
-    // sequence counter, and restores `(view, log_view)` from `recovered_state`.
-    let superblock = PingPongSuperblock::open(&metadata_dir)
-        .await
-        .map_err(|source| RecoveryError::Superblock {
-            dir: metadata_dir.clone(),
-            source,
-        })?;
-    // Distinguish the three read outcomes so a lost or corrupt superblock cannot
-    // masquerade as a fresh deployment: a present but unreadable or
-    // unrecognized-version record refuses boot with a typed error. An EMPTY
-    // superblock is genuinely fresh, or a node that took writes but never
-    // checkpointed or changed view, and is safe to treat as no durable state: the
-    // persist-before-send gate guarantees this replica never externalized a view it
-    // cannot re-derive by re-probing, so it recovers `(view, log_view)` from the
-    // WAL/init path with no split-brain risk.
-    let recovered_state =
-        match superblock
-            .read_latest()
-            .await
-            .map_err(|source| RecoveryError::Superblock {
-                dir: metadata_dir.clone(),
-                source,
-            })? {
-            SuperblockContents::Present(bytes) => {
-                // A checksum-clean record that does not decode is a durability violation,
-                // not absent state: refuse boot rather than infer a stale view.
-                Some(VsrState::try_from(bytes.as_slice()).map_err(|source| {
-                    RecoveryError::SuperblockUndecodable {
-                        dir: metadata_dir.clone(),
-                        source,
-                    }
-                })?)
-            }
-            SuperblockContents::Unreadable { version } => {
-                return Err(RecoveryError::SuperblockUnreadable {
-                    dir: metadata_dir.clone(),
-                    version,
-                });
-            }
-            SuperblockContents::Empty => None,
-        };
-
-    // The superblock is the only on-disk identity in the metadata directory, and the
-    // wire handshake cannot stand in for it: both peers derive `cluster` from the
-    // configured cluster name, so it never sees a foreign disk.
-    if let Some(state) = recovered_state.as_ref() {
-        verify_identity(state, identity, &metadata_dir)?;
-        state
-            .validate_group(server_common::sharding::METADATA_GROUP, 0)
-            .map_err(|source| RecoveryError::SuperblockUndecodable {
-                dir: metadata_dir.clone(),
-                source,
-            })?;
-        verify_configuration(state, identity, learner, &metadata_dir)?;
-    }
+    let (superblock, recovered_state) = open_superblock(&metadata_dir).await?;
+    let mut restore =
+        check_recovered_identity(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
 
     // Second of the snapshot's two integrity checks, and the one the superblock owns.
     // Ordering, precisely: `IggySnapshot::load` verified the snapshot's own trailer
@@ -646,8 +792,145 @@ where
         snapshot_checksum,
         &metadata_dir,
     )?;
+    // After the checks above: a boot that one of them refuses keeps every file.
+    remove_unlisted_segment_files(
+        &metadata_dir,
+        snapshot.as_ref().map_or_default(IggySnapshot::segments),
+    )
+    .map_err(|source| {
+        std::io::Error::new(
+            source.kind(),
+            format!("segment files in {}: {source}", metadata_dir.display()),
+        )
+    })?;
 
-    let mux_stm = if let Some(snapshot) = snapshot.as_ref() {
+    let (mux_stm, change_log) =
+        restore_state_machine(snapshot.as_ref(), seed_baseline, change_log_capacities)?;
+
+    let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
+    let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
+    let (journal, history) = open_journal(
+        &journal_path,
+        watermark,
+        journal_slots,
+        recovered_state.as_ref(),
+        solo,
+    )
+    .await?;
+
+    let headers = journal.iter_headers_from(snapshot_op);
+    let prefix = replay_prefix(&headers, snapshot_op, solo);
+    let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
+        &journal,
+        &prefix,
+        &mut restore,
+        &recovery_identity,
+        snapshot_op,
+        &metadata_dir,
+    )
+    .await?;
+    let chain_break_op = prefix.chain_break_op;
+    check_replay_prefix(
+        chain_break_op,
+        headers_to_replay,
+        commit_watermark,
+        snapshot_op,
+        solo,
+        &journal_path,
+        recovered_state.as_ref(),
+    )?;
+
+    let last_journaled_op = journal
+        .last_op()
+        .filter(|op| *op > snapshot_op)
+        .map(|op| replay_limit.map_or(op, |limit| op.min(limit)));
+    let last_applied_op = replay_committed(
+        &journal,
+        headers_to_replay,
+        commit_watermark,
+        &mut client_table,
+        &mux_stm,
+        &change_log,
+    )
+    .await?;
+
+    Ok(RecoveredMetadata {
+        journal,
+        snapshot,
+        superblock,
+        recovered_state,
+        restore,
+        snapshot_checkpoint: (snapshot_op, snapshot_checksum),
+        mux_stm,
+        change_log,
+        client_table,
+        last_applied_op,
+        last_journaled_op,
+        chain_break_op,
+        history,
+    })
+}
+
+/// Load the snapshot of the last checkpoint, for [`recover`]. Returns the
+/// snapshot and the checksum of its bytes on disk, or `(None, 0)` when the
+/// directory holds no snapshot.
+fn load_snapshot(metadata_dir: &Path) -> Result<(Option<IggySnapshot>, u128), RecoveryError> {
+    let snapshot_path = metadata_dir.join(super::SNAPSHOT_FILE_NAME);
+    // The checksum is over the bytes on disk, so the pairing cross-check below holds
+    // across a schema change: see `IggySnapshot::load`.
+    //
+    // A lookup that fails must not read as "no snapshot": the removal below
+    // would then take the segment files that the snapshot on disk lists.
+    if snapshot_path.try_exists()? {
+        let (snapshot, checksum) = IggySnapshot::load(&snapshot_path)?;
+        Ok((Some(snapshot), checksum))
+    } else {
+        Ok((None, 0))
+    }
+}
+
+/// Open the durable superblock and read the last VSR state for [`recover`].
+async fn open_superblock(
+    metadata_dir: &Path,
+) -> Result<(PingPongSuperblock, Option<VsrState>), RecoveryError> {
+    // Open the durable superblock and read the last VSR state. Recovery owns this so
+    // it can verify the snapshot against the superblock's checkpoint pairing BEFORE
+    // trusting (decoding) it into the state machine and client table. The consensus
+    // layer reuses the returned superblock, since re-opening would fork the ping-pong
+    // sequence counter, and restores `(view, log_view)` from `recovered_state`.
+    let superblock = PingPongSuperblock::open(metadata_dir)
+        .await
+        .map_err(|source| RecoveryError::Superblock {
+            dir: metadata_dir.to_path_buf(),
+            source,
+        })?;
+    // Distinguish the three read outcomes so a lost or corrupt superblock cannot
+    // masquerade as a fresh deployment: a present but unreadable or
+    // unrecognized-version record refuses boot with a typed error. An EMPTY
+    // superblock is genuinely fresh, or a node that took writes but never
+    // checkpointed or changed view, and is safe to treat as no durable state: the
+    // persist-before-send gate guarantees this replica never externalized a view it
+    // cannot re-derive by re-probing, so it recovers `(view, log_view)` from the
+    // WAL/init path with no split-brain risk.
+    let recovered_state = decode_superblock(superblock.read_latest().await, metadata_dir)?;
+    Ok((superblock, recovered_state))
+}
+
+/// Restore the state machine and the change log from the snapshot, for
+/// [`recover`]. Without a snapshot the state machine starts from its default
+/// and `seed_baseline`.
+fn restore_state_machine<M>(
+    snapshot: Option<&IggySnapshot>,
+    seed_baseline: impl FnOnce(&M),
+    change_log_capacities: ChangeLogCapacities,
+) -> Result<(M, MetadataChangeLog), RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
+    let mux_stm = if let Some(snapshot) = snapshot {
         M::restore_snapshot(snapshot.snapshot())?
     } else {
         let mux_stm = M::default();
@@ -656,7 +939,7 @@ where
     };
     // Decode already checked the log against the snapshot's sequence number.
     let change_log = MetadataChangeLog::new(change_log_capacities);
-    if let Some(snapshot) = snapshot.as_ref() {
+    if let Some(snapshot) = snapshot {
         change_log.restore(
             snapshot
                 .snapshot()
@@ -664,19 +947,28 @@ where
                 .restore(change_log_capacities)?,
         )?;
     }
+    Ok((mux_stm, change_log))
+}
 
-    let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
-    let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
-    let journal = PrepareJournal::open_with_slots(&journal_path, watermark, journal_slots).await?;
+/// Open the metadata WAL above the snapshot op `watermark` and recover what it
+/// proves about the log of the view, for [`recover`]. Drops the entries of a
+/// view that this replica never proved.
+async fn open_journal(
+    journal_path: &Path,
+    watermark: u64,
+    journal_slots: usize,
+    recovered_state: Option<&VsrState>,
+    solo: bool,
+) -> Result<(PrepareJournal, HistoryRecovery), RecoveryError> {
+    let journal = PrepareJournal::open_with_slots(journal_path, watermark, journal_slots).await?;
 
-    let history = HistoryRecovery::new(recovered_state.as_ref(), solo, |op| {
+    let history = HistoryRecovery::new(recovered_state, solo, |op| {
         usize::try_from(op)
             .ok()
             .and_then(|slot| journal.header(slot))
             .map(|header| header.checksum)
     });
     let history = recovered_state
-        .as_ref()
         .and_then(|state| state.adopted_view.as_ref())
         .map_or(history, |adopted| {
             history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
@@ -710,16 +1002,95 @@ where
              (the writer did not seal the frame)"
         );
     }
+    Ok((journal, history))
+}
 
-    let headers = journal.iter_headers_from(snapshot_op);
-    let prefix = replay_prefix(&headers, snapshot_op, solo);
-    let headers_to_replay = prefix.headers;
-    let commit_watermark = prefix.commit_watermark;
-    let chain_break_op = prefix.chain_break_op;
+/// Drop the entry view of `restore` when the disk proves that this node
+/// entered the target of its bootstrap before the restart, for [`recover`].
+/// [`entering_bootstrap`] finds a bootstrap only for a voter with an entry
+/// view.
+fn forget_entered_view(
+    restore: &mut MetadataRestore,
+    recovery_identity: &MetadataRecoveryIdentity,
+    snapshot_op: u64,
+    headers: &[PrepareHeader],
+) {
+    let entered = entering_bootstrap(recovery_identity, restore)
+        .is_some_and(|bootstrap| entered_before_restart(bootstrap, snapshot_op, headers));
+    if entered && let MetadataRestore::Voter { entry_view, .. } = restore {
+        *entry_view = None;
+    }
+}
+
+/// The client table of `snapshot`, or an empty one for `clients_table_max`
+/// clients when there is no snapshot, for [`recover`]. A snapshot without a
+/// client table is refused.
+fn restore_client_table(
+    snapshot: Option<&IggySnapshot>,
+    clients_table_max: usize,
+) -> Result<ClientTable, RecoveryError> {
+    match snapshot.and_then(|snapshot| snapshot.snapshot().client_table.clone()) {
+        Some(table) => Ok(ClientTable::from_snapshot(table)?),
+        None if snapshot.is_none() => Ok(ClientTable::new(clients_table_max)),
+        None => Err(RecoveryError::RetryProtection(
+            consensus::ClientTableWireError::EmptyRing,
+        )),
+    }
+}
+
+/// The headers of `prefix` to replay, the commit watermark of the replay and
+/// the replay limit, for [`recover`]. Without a bootstrap that this node
+/// enters, there is no limit. A bootstrapped node checks the cut that its
+/// bootstrap record names, and replays through it. `restore` loses its entry
+/// view when the disk proves that the node entered the target before the
+/// restart.
+async fn replay_bounds<'a>(
+    journal: &PrepareJournal,
+    prefix: &ReplayPrefix<'a>,
+    restore: &mut MetadataRestore,
+    recovery_identity: &MetadataRecoveryIdentity,
+    snapshot_op: u64,
+    metadata_dir: &Path,
+) -> Result<(&'a [PrepareHeader], u64, Option<u64>), RecoveryError> {
+    forget_entered_view(restore, recovery_identity, snapshot_op, prefix.headers);
+    // A node still at the source replays through the cut and no further: the
+    // transition driver enters the target from there.
+    let entering = entering_bootstrap(recovery_identity, restore);
+    let replay_limit = entering.and_then(MetadataBootstrap::replay_limit);
+    let headers_to_replay = replay_limit.map_or(prefix.headers, |limit| {
+        &prefix.headers[..prefix.headers.partition_point(|header| header.op <= limit)]
+    });
+    let mut commit_watermark = replay_limit.map_or(prefix.commit_watermark, |limit| {
+        prefix.commit_watermark.min(limit)
+    });
+    if let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = recovery_identity
+        && let Some(cut_op) = bootstrapped.bootstrap.replay_limit()
+        && let Some(cut) = headers_to_replay.iter().find(|header| header.op == cut_op)
+    {
+        verify_terminal_cut(journal, cut, &bootstrapped.bootstrap, metadata_dir).await?;
+        // The separately synced bootstrap record proves the cut committed even if it is the last WAL entry.
+        commit_watermark = commit_watermark.max(cut_op);
+    }
+    Ok((headers_to_replay, commit_watermark, replay_limit))
+}
+
+/// Report a replay prefix that stops at `chain_break_op` before the end of
+/// the WAL, or a `commit_watermark` below the commit point that the
+/// superblock records, for [`recover`]. A solo replica refuses to boot on a
+/// WAL that does not connect.
+fn check_replay_prefix(
+    chain_break_op: Option<u64>,
+    headers_to_replay: &[PrepareHeader],
+    commit_watermark: u64,
+    snapshot_op: u64,
+    solo: bool,
+    journal_path: &Path,
+    recovered_state: Option<&VsrState>,
+) -> Result<(), RecoveryError> {
     if let Some(op) = chain_break_op {
         if solo {
             return Err(RecoveryError::DisconnectedSoloJournal {
-                path: journal_path,
+                path: journal_path.to_path_buf(),
                 op,
             });
         }
@@ -743,7 +1114,7 @@ where
     // transfer. The triggers that do fire are post-boot and precise: journal repair
     // answering `RangeEvicted` (the gap is provably below a peer's retained floor), a
     // StartView adopted while awaiting a target, and the same-view heartbeat backstop.
-    if let Some(state) = recovered_state.as_ref()
+    if let Some(state) = recovered_state
         && state.commit_max > commit_watermark
     {
         tracing::warn!(
@@ -754,9 +1125,27 @@ where
              the gap re-commits from the cluster, or needs state transfer if it does not"
         );
     }
+    Ok(())
+}
 
+/// Replay the committed headers of `headers_to_replay` through the state
+/// machine, the client table and the change log, for [`recover`]. Returns the
+/// last op it applied, `None` when it applied none.
+async fn replay_committed<M>(
+    journal: &PrepareJournal,
+    headers_to_replay: &[PrepareHeader],
+    commit_watermark: u64,
+    client_table: &mut ClientTable,
+    mux_stm: &M,
+    change_log: &MetadataChangeLog,
+) -> Result<Option<u64>, RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
     let mut last_applied_op: Option<u64> = None;
-    let last_journaled_op = journal.last_op().filter(|op| *op > snapshot_op);
     for header in headers_to_replay {
         if header.op > commit_watermark {
             continue;
@@ -788,166 +1177,337 @@ where
         // table, so recovery from one still starts empty. It converges once the
         // node takes its next checkpoint.
         if header.operation == Operation::Register {
-            let prepare = journal.entry_at(header).await?.ok_or_else(|| {
-                RecoveryError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "committed Register is missing from WAL",
-                ))
-            })?;
-            let registration = RegisterRequest::decode_from(prepare.body()).map_err(|_| {
-                RecoveryError::RetryProtection(consensus::ClientTableWireError::InvalidReply)
-            })?;
-            if !mux_stm.accepts_registration(
-                header.user_id,
-                &registration.credential,
-                iggy_common::IggyTimestamp::from(header.timestamp),
-            ) {
-                change_log.append(header, Vec::new())?;
-                last_applied_op = Some(header.op);
-                continue;
-            }
-            let inserted = !client_table.contains(header.client);
-            let reply = build_reply_message(header, &bytes::Bytes::new());
-            client_table
-                .commit_registration(header.client, header.user_id, &registration, reply)
-                .map_err(RecoveryError::RetryProtection)?;
-            let epoch = client_table.get_epoch(header.client).unwrap_or(header.op);
-            let mut changes: Vec<_> = inserted
-                .then(|| session_registered(header, registration.credential.user_created_at, epoch))
-                .into_iter()
-                .collect();
-            changes.extend(mux_stm.refresh_session(
-                header,
-                epoch,
-                change_actor(&ApplyContext::from(header)),
-            ));
-            change_log.append(header, changes)?;
-            last_applied_op = Some(header.op);
-            continue;
+            replay_register(journal, header, client_table, mux_stm, change_log).await?;
+        } else if header.operation == Operation::Logout {
+            replay_logout(header, client_table, mux_stm, change_log)?;
+        } else if header.operation == Operation::FinalizeSession {
+            replay_session_finalization(journal, header, client_table, mux_stm, change_log).await?;
+        } else {
+            replay_entry(journal, header, client_table, mux_stm, change_log).await?;
         }
-        if header.operation == Operation::Logout {
-            let mut changes = Vec::new();
-            if client_table
-                .commit_logout(
-                    header.client,
-                    header.user_id,
-                    header.session,
-                    build_reply_message(header, &bytes::Bytes::new()),
-                )
-                .map_err(RecoveryError::RetryProtection)?
-            {
-                // The order the commit walk records: the session, then the
-                // memberships it ended.
-                let closed = mux_stm
-                    .user_key(header.user_id)
-                    .map(|user| session_closed(header, user));
-                let actor = closed.as_ref().and_then(|closed| closed.actor_user_id);
-                changes.extend(closed);
-                changes.extend(mux_stm.end_memberships(&[header.client], header, actor));
-            }
-            change_log.append(header, changes)?;
-            last_applied_op = Some(header.op);
-            continue;
-        }
-        if header.operation == Operation::FinalizeSession {
-            let prepare = journal.entry_at(header).await?.ok_or_else(|| {
-                RecoveryError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "committed finalization is missing from WAL",
-                ))
-            })?;
-            let request = FinalizeSessionRequest::decode_from(prepare.body()).map_err(|_| {
-                RecoveryError::RetryProtection(consensus::ClientTableWireError::InvalidReply)
-            })?;
-            client_table.finalize_sessions_through(request.retired_through);
-            mux_stm.record_retirement_debt(&request.debt, header.op);
-            change_log.append(header, Vec::new())?;
-            last_applied_op = Some(header.op);
-            continue;
-        }
-
-        let entry = journal.entry_at(header).await?.ok_or_else(|| {
-            RecoveryError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("failed to read journal entry for op={}", header.op),
-            ))
-        })?;
-        // WAL replay must recompute authorization denials identically to the
-        // primary/backup commit paths, so it goes through the same gate.
-        let prepared_at = IggyTimestamp::from(header.timestamp);
-        let mut reply = reject_stale_session(header, &client_table, |user_id, token_id| {
-            mux_stm.holds_live_token(user_id, token_id, prepared_at)
-        })
-        .map_or_else(|| mux_stm.gated_update(entry), Ok)?;
-        let revocations = reply
-            .revoked_user
-            .map(|user| Revocation::of_user(user, reply.kept_session_client))
-            .into_iter()
-            .chain(reply.revoked_token.map(Revocation::Token));
-        for revocation in revocations {
-            let mut sessions = revocation.end_sessions(&mut client_table, header.op);
-            sessions.sort_by_key(|identity| identity.client_id);
-            let actor = change_actor(&ApplyContext::from(header));
-            let client_ids: Vec<u128> =
-                sessions.iter().map(|identity| identity.client_id).collect();
-            reply.changes.extend(sessions.iter().map(|identity| {
-                session_revoked(
-                    revocation.user(),
-                    identity.client_id,
-                    identity.session,
-                    actor,
-                )
-            }));
-            reply
-                .changes
-                .extend(mux_stm.end_memberships(&client_ids, header, actor));
-        }
-        // Every client commit must restore its original receipt before admission.
-        if header.client != consensus::client_table::RESERVED_CLIENT_ID
-            && !message_bus::is_auto_commit_client(header.client)
-            && !matches!(
-                header.operation,
-                Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-            )
-        {
-            let cached = build_reply_message_with(header, reply.reply_body_len(), |dst| {
-                reply.write_reply_body(dst);
-            });
-            if !matches!(
-                client_table.commit_reply(header.client, header.user_id, cached),
-                CommitReply::Cached | CommitReply::SessionEnded { .. }
-            ) {
-                return Err(RecoveryError::RetryProtection(
-                    consensus::ClientTableWireError::InvalidWatermark {
-                        client_id: header.client,
-                    },
-                ));
-            }
-        }
-        tracing::debug!(
-            target: "iggy.metadata.diag",
-            op = header.op,
-            operation = ?header.operation,
-            user_id = header.user_id,
-            "recovery replayed op"
-        );
-        change_log.append(header, reply.changes)?;
         last_applied_op = Some(header.op);
     }
+    Ok(last_applied_op)
+}
 
-    Ok(RecoveredMetadata {
-        journal,
-        snapshot,
-        superblock,
-        recovered_state,
-        snapshot_checkpoint: (snapshot_op, snapshot_checksum),
-        mux_stm,
-        change_log,
-        client_table,
-        last_applied_op,
-        last_journaled_op,
-        chain_break_op,
-        history,
+/// Replay a committed register: bind the session in the client table and
+/// refresh it in the state machine, unless the state machine refuses the
+/// credential.
+async fn replay_register<M>(
+    journal: &PrepareJournal,
+    header: &PrepareHeader,
+    client_table: &mut ClientTable,
+    mux_stm: &M,
+    change_log: &MetadataChangeLog,
+) -> Result<(), RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
+    let prepare = journal.entry_at(header).await?.ok_or_else(|| {
+        RecoveryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "committed Register is missing from WAL",
+        ))
+    })?;
+    let registration = RegisterRequest::decode_from(prepare.body()).map_err(|_| {
+        RecoveryError::RetryProtection(consensus::ClientTableWireError::InvalidReply)
+    })?;
+    if !mux_stm.accepts_registration(
+        header.user_id,
+        &registration.credential,
+        iggy_common::IggyTimestamp::from(header.timestamp),
+    ) {
+        change_log.append(header, Vec::new())?;
+        return Ok(());
+    }
+    let inserted = !client_table.contains(header.client);
+    let reply = build_reply_message(header, &bytes::Bytes::new());
+    client_table
+        .commit_registration(header.client, header.user_id, &registration, reply)
+        .map_err(RecoveryError::RetryProtection)?;
+    let epoch = client_table.get_epoch(header.client).unwrap_or(header.op);
+    let mut changes: Vec<_> = inserted
+        .then(|| session_registered(header, registration.credential.user_created_at, epoch))
+        .into_iter()
+        .collect();
+    changes.extend(mux_stm.refresh_session(
+        header,
+        epoch,
+        change_actor(&ApplyContext::from(header)),
+    ));
+    change_log.append(header, changes)?;
+    Ok(())
+}
+
+/// Replay a committed logout: end the session and the memberships it held.
+fn replay_logout<M>(
+    header: &PrepareHeader,
+    client_table: &mut ClientTable,
+    mux_stm: &M,
+    change_log: &MetadataChangeLog,
+) -> Result<(), RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
+    let mut changes = Vec::new();
+    if client_table
+        .commit_logout(
+            header.client,
+            header.user_id,
+            header.session,
+            build_reply_message(header, &bytes::Bytes::new()),
+        )
+        .map_err(RecoveryError::RetryProtection)?
+    {
+        // The order the commit walk records: the session, then the
+        // memberships it ended.
+        let closed = mux_stm
+            .user_key(header.user_id)
+            .map(|user| session_closed(header, user));
+        let actor = closed.as_ref().and_then(|closed| closed.actor_user_id);
+        changes.extend(closed);
+        changes.extend(mux_stm.end_memberships(&[header.client], header, actor));
+    }
+    change_log.append(header, changes)?;
+    Ok(())
+}
+
+/// Replay a committed session finalization: forget the ended sessions and
+/// record the retirement debt.
+async fn replay_session_finalization<M>(
+    journal: &PrepareJournal,
+    header: &PrepareHeader,
+    client_table: &mut ClientTable,
+    mux_stm: &M,
+    change_log: &MetadataChangeLog,
+) -> Result<(), RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
+    let prepare = journal.entry_at(header).await?.ok_or_else(|| {
+        RecoveryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "committed finalization is missing from WAL",
+        ))
+    })?;
+    let request = FinalizeSessionRequest::decode_from(prepare.body()).map_err(|_| {
+        RecoveryError::RetryProtection(consensus::ClientTableWireError::InvalidReply)
+    })?;
+    let _: usize = client_table.finalize_sessions_through(request.retired_through);
+    mux_stm.record_retirement_debt(&request.debt, header.op);
+    change_log.append(header, Vec::new())?;
+    Ok(())
+}
+
+/// Replay any other committed prepare through the authorization gate, end
+/// the sessions that it revokes and cache its reply.
+async fn replay_entry<M>(
+    journal: &PrepareJournal,
+    header: &PrepareHeader,
+    client_table: &mut ClientTable,
+    mux_stm: &M,
+    change_log: &MetadataChangeLog,
+) -> Result<(), RecoveryError>
+where
+    M: StateMachine<Input = Message<PrepareHeader>, Error = IggyError>
+        + GatedApply
+        + RestoreSnapshot<MetadataSnapshot>
+        + Default,
+{
+    let entry = journal.entry_at(header).await?.ok_or_else(|| {
+        RecoveryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("failed to read journal entry for op={}", header.op),
+        ))
+    })?;
+    // WAL replay must recompute authorization denials identically to the
+    // primary/backup commit paths, so it goes through the same gate.
+    let prepared_at = IggyTimestamp::from(header.timestamp);
+    let mut reply = reject_stale_session(header, client_table, |user_id, token_id| {
+        mux_stm.holds_live_token(user_id, token_id, prepared_at)
+    })
+    .map_or_else(|| mux_stm.gated_update(entry), Ok)?;
+    let revocations = reply
+        .revoked_user
+        .map(|user| Revocation::of_user(user, reply.kept_session_client))
+        .into_iter()
+        .chain(reply.revoked_token.map(Revocation::Token));
+    for revocation in revocations {
+        let mut sessions = revocation.end_sessions(client_table, header.op);
+        sessions.sort_by_key(|identity| identity.client_id);
+        let actor = change_actor(&ApplyContext::from(header));
+        let client_ids: Vec<u128> = sessions.iter().map(|identity| identity.client_id).collect();
+        reply.changes.extend(sessions.iter().map(|identity| {
+            session_revoked(
+                revocation.user(),
+                identity.client_id,
+                identity.session,
+                actor,
+            )
+        }));
+        reply
+            .changes
+            .extend(mux_stm.end_memberships(&client_ids, header, actor));
+    }
+    // Every client commit must restore its original receipt before admission.
+    if header.client != consensus::client_table::RESERVED_CLIENT_ID
+        && !message_bus::is_auto_commit_client(header.client)
+        && !matches!(
+            header.operation,
+            Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
+        )
+    {
+        let cached = build_reply_message_with(header, reply.reply_body_len(), |dst| {
+            reply.write_reply_body(dst);
+        });
+        if !matches!(
+            client_table.commit_reply(header.client, header.user_id, cached),
+            CommitReply::Cached | CommitReply::SessionEnded { .. }
+        ) {
+            return Err(RecoveryError::RetryProtection(
+                consensus::ClientTableWireError::InvalidWatermark {
+                    client_id: header.client,
+                },
+            ));
+        }
+    }
+    tracing::debug!(
+        target: "iggy.metadata.diag",
+        op = header.op,
+        operation = ?header.operation,
+        user_id = header.user_id,
+        "recovery replayed op"
+    );
+    change_log.append(header, reply.changes)?;
+    Ok(())
+}
+
+fn decode_superblock(
+    contents: std::io::Result<SuperblockContents>,
+    dir: &Path,
+) -> Result<Option<VsrState>, RecoveryError> {
+    match contents.map_err(|source| RecoveryError::Superblock {
+        dir: dir.to_owned(),
+        source,
+    })? {
+        SuperblockContents::Present(bytes) => VsrState::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|source| RecoveryError::SuperblockUndecodable {
+                dir: dir.to_owned(),
+                source,
+            }),
+        SuperblockContents::Unreadable { version } => Err(RecoveryError::SuperblockUnreadable {
+            dir: dir.to_owned(),
+            version,
+        }),
+        SuperblockContents::Empty => Ok(None),
+    }
+}
+
+fn check_recovered_identity(
+    recovered: Option<&VsrState>,
+    identity: &MetadataRecoveryIdentity,
+    dir: &Path,
+) -> Result<MetadataRestore, RecoveryError> {
+    if let Some(state) = recovered {
+        let expected = match identity {
+            MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => ReplicaIdentity {
+                replica_count: state.replica_count,
+                ..bootstrapped.identity
+            },
+            MetadataRecoveryIdentity::Voter(identity)
+            | MetadataRecoveryIdentity::AdmittedLearner(identity, _) => *identity,
+        };
+        verify_identity(state, expected, dir)?;
+        state.validate_group(METADATA_GROUP, 0).map_err(|source| {
+            RecoveryError::SuperblockUndecodable {
+                dir: dir.to_owned(),
+                source,
+            }
+        })?;
+    }
+    restore_role(recovered, identity, dir)
+}
+
+/// The bootstrap record of a node that restores the source and enters the
+/// target in place, `None` for every other node.
+fn entering_bootstrap<'a>(
+    identity: &'a MetadataRecoveryIdentity,
+    restore: &MetadataRestore,
+) -> Option<&'a MetadataBootstrap> {
+    let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = identity else {
+        return None;
+    };
+    matches!(
+        restore,
+        MetadataRestore::Voter {
+            entry_view: Some(_),
+            ..
+        }
+    )
+    .then_some(&bootstrapped.bootstrap)
+}
+
+/// Whether the disk proves this node entered the target before it stopped
+/// while its superblock still named the source: a snapshot past the cut, or a
+/// WAL entry past it at the target epoch. Nothing but the target prepares
+/// there, since the source seals its log at the cut.
+fn entered_before_restart(
+    bootstrap: &MetadataBootstrap,
+    snapshot_op: u64,
+    headers: &[PrepareHeader],
+) -> bool {
+    let Some(cut_op) = bootstrap.replay_limit() else {
+        return false;
+    };
+    let target_epoch = u64::from(bootstrap.target.epoch());
+    snapshot_op > cut_op
+        || headers
+            .iter()
+            .any(|header| header.op > cut_op && header.configuration_epoch == target_epoch)
+}
+
+/// Check that the WAL entry at the cut op is the cut `bootstrap` names.
+async fn verify_terminal_cut(
+    journal: &PrepareJournal,
+    cut: &PrepareHeader,
+    bootstrap: &MetadataBootstrap,
+    dir: &Path,
+) -> Result<(), RecoveryError> {
+    let prepare = if cut.operation == Operation::ReportClusterTransition {
+        journal.entry_at(cut).await?
+    } else {
+        None
+    };
+    let verdict = match prepare
+        .as_ref()
+        .map(|prepare| ReportClusterTransitionRequest::decode(prepare.body()))
+    {
+        Some(Ok((
+            ReportClusterTransitionRequest::MetadataCut {
+                operation_id,
+                source_epoch,
+                target_digest,
+                cut_view,
+            },
+            _,
+        ))) if operation_id == bootstrap.operation_id => {
+            bootstrap.verify_terminal(cut.op, source_epoch, target_digest, cut_view)
+        }
+        _ => Err(MetadataBootstrapError::TerminalRecord { cut_op: cut.op }),
+    };
+    verdict.map_err(|source| RecoveryError::MetadataTerminalMismatch {
+        dir: dir.to_path_buf(),
+        source,
     })
 }
 
@@ -970,7 +1530,7 @@ where
 /// the whole diagnosis here.
 fn verify_identity(
     state: &VsrState,
-    expected: ReplicaIdentity,
+    identity: ReplicaIdentity,
     dir: &Path,
 ) -> Result<(), RecoveryError> {
     let mismatch = |field, expected: u128, found: u128| RecoveryError::SuperblockIdentityMismatch {
@@ -979,28 +1539,101 @@ fn verify_identity(
         expected,
         found,
     };
-    if state.cluster != expected.cluster {
+    if state.cluster != identity.cluster {
         return Err(mismatch(
             IdentityField::Cluster,
-            expected.cluster,
+            identity.cluster,
             state.cluster,
         ));
     }
-    if state.replica_id != expected.replica_id {
+    if state.replica_id != identity.replica_id {
         return Err(mismatch(
             IdentityField::ReplicaId,
-            expected.replica_id.into(),
+            identity.replica_id.into(),
             state.replica_id.into(),
         ));
     }
-    if state.replica_count != expected.replica_count {
+    if state.replica_count != identity.replica_count {
         return Err(mismatch(
             IdentityField::ReplicaCount,
-            expected.replica_count.into(),
+            identity.replica_count.into(),
             state.replica_count.into(),
         ));
     }
     Ok(())
+}
+
+/// The role this node takes in the metadata group. A bootstrap record
+/// decides it and is checked against the superblock. Without one, a superblock
+/// of a dynamic configuration leaves no configuration to vote in, and the
+/// roster's derivation is checked as before.
+///
+/// # Errors
+/// [`RecoveryError::MetadataRepairPending`] for a dynamic superblock without a
+/// bootstrap record, [`RecoveryError::SuperblockIdentityMismatch`] for a
+/// superblock the record or the roster does not hold.
+fn restore_role(
+    recorded_state: Option<&VsrState>,
+    identity: &MetadataRecoveryIdentity,
+    dir: &Path,
+) -> Result<MetadataRestore, RecoveryError> {
+    let refusal = |mismatch: ConfigurationMismatch| {
+        let mismatch = IdentityMismatch::from(mismatch);
+        RecoveryError::SuperblockIdentityMismatch {
+            dir: dir.to_path_buf(),
+            field: mismatch.field,
+            expected: mismatch.expected,
+            found: mismatch.found,
+        }
+    };
+    let recorded_configuration = recorded_state.and_then(|state| state.configuration.as_deref());
+    let (identity, learner) = match identity {
+        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => {
+            return MetadataBootstrap::restore(
+                Some(&bootstrapped.bootstrap),
+                bootstrapped.identity.replica_id,
+                bootstrapped.storage,
+                recorded_configuration,
+            )
+            .map_err(refusal);
+        }
+        MetadataRecoveryIdentity::AdmittedLearner(_, Some(configuration)) => {
+            if let Some(state) = recorded_state {
+                let expected = RecordedConfiguration {
+                    group: server_common::sharding::METADATA_GROUP,
+                    partition_incarnation: 0,
+                    configuration: **configuration,
+                };
+                if state.configuration.as_deref() != Some(&expected) {
+                    return Err(RecoveryError::MetadataRepairPending {
+                        dir: dir.to_owned(),
+                        recorded_epoch: recorded_configuration
+                            .map_or(0, |record| record.configuration.epoch().into()),
+                    });
+                }
+            }
+            return Ok(MetadataRestore::Static);
+        }
+        MetadataRecoveryIdentity::Voter(identity) => (*identity, false),
+        MetadataRecoveryIdentity::AdmittedLearner(identity, _) => (*identity, true),
+    };
+    if let MetadataRestore::Repair { recorded } = MetadataBootstrap::restore(
+        None,
+        identity.replica_id,
+        StorageIncarnation::UNBOUND,
+        recorded_configuration,
+    )
+    .map_err(refusal)?
+    {
+        return Err(RecoveryError::MetadataRepairPending {
+            dir: dir.to_path_buf(),
+            recorded_epoch: recorded.into(),
+        });
+    }
+    if let Some(state) = recorded_state {
+        verify_configuration(state, identity, learner, dir)?;
+    }
+    Ok(MetadataRestore::Static)
 }
 
 /// Check the configuration the superblock records against the one the roster
@@ -1045,9 +1678,10 @@ fn verify_configuration(
 }
 
 /// Cross-check the superblock's checkpoint pairing against the on-disk snapshot
-/// BEFORE the snapshot's decoded contents are trusted. The superblock's
-/// `(checkpoint_op, checkpoint_checksum)` identify the snapshot its `commit_max` was
-/// durable against.
+/// BEFORE the snapshot's decoded contents are trusted.
+///
+/// The superblock's `(checkpoint_op, checkpoint_checksum)` identify the snapshot its
+/// `commit_max` was durable against.
 ///
 /// - `checkpoint_op > snapshot_op`: the superblock references a checkpoint newer than
 ///   the snapshot on disk, a lost or reverted snapshot write. Recovering from the
@@ -1065,7 +1699,7 @@ fn verify_configuration(
 /// # Errors
 /// [`RecoveryError::CheckpointAheadOfSnapshot`] or
 /// [`RecoveryError::CheckpointChecksumMismatch`] on a durability violation.
-fn verify_checkpoint_pairing(
+pub fn verify_checkpoint_pairing(
     recovered: Option<&VsrState>,
     snapshot_op: u64,
     snapshot_checksum: u128,
@@ -1092,2690 +1726,65 @@ fn verify_checkpoint_pairing(
     Ok(())
 }
 
-#[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
-mod tests {
-    use super::*;
-    use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare, checkpoint_checksum};
-    use crate::stm::consumer_group::JoinConsumerGroupRequest;
-    use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-    use crate::stm::snapshot::{SNAPSHOT_FORMAT_VERSION, Snapshotable};
-    use crate::stm::stream::{Streams, StreamsSnapshot};
-    use crate::stm::user::{
-        ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
-        PAT_TOKEN_HASH_BYTES, Users,
-    };
-    use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate};
-    use iggy_binary_protocol::consensus::{Command, Operation};
-    use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeKind;
-    use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::primitives::permissions::{WireGlobalPermissions, WirePermissions};
-    use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
-    use iggy_binary_protocol::requests::streams::CreateStreamRequest;
-    use iggy_binary_protocol::requests::topics::{
-        CreateTopicRequest, CreateTopicWithAssignmentsRequest,
-    };
-    use iggy_binary_protocol::requests::users::login_register::CredentialProof;
-    use iggy_binary_protocol::requests::users::{
-        CreateUserRequest, DeleteUserRequest, UpdateUserResolvedRequest,
-    };
-    use iggy_binary_protocol::{WireEncode, WireIdentifier, WireName, WireOptions, result_code};
-    use iggy_common::{IggyTimestamp, MetadataChangeClass, StorageIncarnation, UserStatus};
-    use journal::Journal;
-    use server_common::iobuf::Owned;
-    use std::cell::RefCell;
-    use tempfile::tempdir;
-
-    use crate::MuxStateMachine;
-
-    type TestStm = MuxStateMachine<()>;
-
-    const HEADER_SIZE: usize = size_of::<PrepareHeader>();
-
-    /// Replica 0 of a 3-node cluster 1: quorum 2, so the WAL's embedded commit
-    /// stamps bound replay.
-    const CLUSTERED: ReplicaIdentity = ReplicaIdentity {
-        cluster: 1,
-        replica_id: 0,
-        replica_count: 3,
-    };
-
-    /// The same replica running solo: quorum 1/1, so replay runs to the journal head.
-    const SOLO: ReplicaIdentity = ReplicaIdentity {
-        cluster: 1,
-        replica_id: 0,
-        replica_count: 1,
-    };
-
-    fn vsr_state_with_checkpoint(checkpoint_op: u64, checkpoint_checksum: u128) -> VsrState {
-        VsrState {
-            cluster: 1,
-            replica_id: 0,
-            replica_count: 3,
-            view: 7,
-            log_view: 7,
-            commit_max: 100,
-            checkpoint_op,
-            checkpoint_checksum,
-            offset_frontier: 0,
-            offset_reserved: 0,
-            adopted_view: None,
-            storage_recovering: false,
-            configuration: None,
-        }
-    }
-
-    /// The full accept/reject matrix for the checkpoint pairing cross-check, which
-    /// decides whether a node boots at all. Grouped because each case is one call
-    /// on a pure function and the boundaries only mean something together.
-    #[test]
-    fn checkpoint_pairing_accepts_consistent_pairings_and_rejects_violations() {
-        // The directory only reaches the error message, so one stand-in serves every case.
-        let dir = Path::new("/metadata");
-
-        // No superblock yet (fresh or not-yet-checkpointed): nothing to cross-check.
-        assert!(verify_checkpoint_pairing(None, 42, 0xabc, dir).is_ok());
-
-        // Exact pairing.
-        let matching = vsr_state_with_checkpoint(42, 0xabc);
-        assert!(verify_checkpoint_pairing(Some(&matching), 42, 0xabc, dir).is_ok());
-
-        // A checkpoint whose superblock update had not yet landed leaves the
-        // superblock behind an atomically-complete newer snapshot: safe, and it must
-        // NOT refuse boot on an otherwise healthy node.
-        let lagging = vsr_state_with_checkpoint(40, 0xdead);
-        assert!(verify_checkpoint_pairing(Some(&lagging), 42, 0xbeef, dir).is_ok());
-
-        // Superblock points past the snapshot on disk: a lost snapshot write.
-        let ahead = vsr_state_with_checkpoint(50, 0xabc);
-        assert!(matches!(
-            verify_checkpoint_pairing(Some(&ahead), 42, 0xabc, dir),
-            Err(RecoveryError::CheckpointAheadOfSnapshot {
-                checkpoint_op: 50,
-                snapshot_op: 42,
-                ..
-            })
-        ));
-
-        // A checkpoint claim with no snapshot on disk is the same violation at op 0.
-        let claim_without_snapshot = vsr_state_with_checkpoint(5, 0xabc);
-        assert!(matches!(
-            verify_checkpoint_pairing(Some(&claim_without_snapshot), 0, 0, dir),
-            Err(RecoveryError::CheckpointAheadOfSnapshot {
-                checkpoint_op: 5,
-                snapshot_op: 0,
-                ..
-            })
-        ));
-
-        // Same op, different content: corrupt or torn snapshot.
-        let mismatched = vsr_state_with_checkpoint(42, 0xaaaa);
-        assert!(matches!(
-            verify_checkpoint_pairing(Some(&mismatched), 42, 0xbbbb, dir),
-            Err(RecoveryError::CheckpointChecksumMismatch {
-                op: 42,
-                expected: 0xaaaa,
-                actual: 0xbbbb,
-                ..
-            })
-        ));
-    }
-
-    fn protected_snapshot(op: u64) -> IggySnapshot {
-        let mut snapshot = IggySnapshot::new(op);
-        snapshot.snapshot_mut().client_table =
-            Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
-        snapshot
-    }
-
-    fn make_prepare(op: u64, body_size: usize) -> Message<PrepareHeader> {
-        make_prepare_with_commit(op, op.saturating_sub(1), body_size)
-    }
-
-    /// A prepare as a live primary stamps it: `commit` carries the primary's
-    /// commit point when the prepare is sent.
-    fn make_prepare_with_commit(op: u64, commit: u64, body_size: usize) -> Message<PrepareHeader> {
-        let total_size = HEADER_SIZE + body_size;
-        let mut buffer = Owned::<4096>::zeroed(total_size);
-        // Seal the body checksum so the WAL scan's integrity check accepts it,
-        // matching what the primary seals in `project`.
-        let checksum_body = u128::from(iggy_common::calculate_checksum(
-            &buffer.as_slice()[HEADER_SIZE..],
-        ));
-        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-            &mut buffer.as_mut_slice()[..HEADER_SIZE],
-        );
-        header.size = total_size as u32;
-        header.command = Command::Prepare;
-        header.op = op;
-        header.commit = commit;
-        header.operation = Operation::CreateStream;
-        header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
-        header.checksum_body = checksum_body;
-        Message::try_from(buffer).unwrap()
-    }
-
-    /// A client-attributed prepare (Register / app op / Logout) as the
-    /// admission path stamps it.
-    fn make_client_prepare(
-        op: u64,
-        operation: Operation,
-        client: u128,
-        user_id: u32,
-        request: u64,
-    ) -> Message<PrepareHeader> {
-        let registration = RegisterRequest {
-            credential: CredentialProof::account(1, 1),
-            bind_verifier: [0x5a; 32],
-        }
-        .to_bytes();
-        let body: &[u8] = if operation == Operation::Register {
-            &registration
-        } else {
-            &[]
+/// Remove each file in `metadata_dir` that a segment write created and that
+/// `listed` does not name.
+///
+/// Such a file is a segment file that no root lists, or the temporary file of
+/// a segment write that did not end. Any other name stays, also one with the
+/// segment prefix. `listed` is the list of the root that boot loaded and
+/// trusts, empty without a root. A file that cannot be removed stays for the
+/// next boot.
+///
+/// # Errors
+/// [`std::io::Error`] if the directory cannot be persisted or read. Nothing is
+/// removed before the directory is persisted.
+pub fn remove_unlisted_segment_files(
+    metadata_dir: &Path,
+    listed: &[StreamSegmentRef],
+) -> std::io::Result<()> {
+    // A process that stopped between the rename of a root and the directory
+    // sync left a root that a power loss can still revert. The removal trusts
+    // the root that was loaded, so that root must be durable first.
+    std::fs::File::open(metadata_dir)?.sync_all()?;
+    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
+    for entry in std::fs::read_dir(metadata_dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
         };
-        let total_size = HEADER_SIZE + body.len();
-        let mut buffer = Owned::<4096>::zeroed(total_size);
-        buffer.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
-        let checksum_body = u128::from(iggy_common::calculate_checksum(
-            &buffer.as_slice()[HEADER_SIZE..],
-        ));
-        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-            &mut buffer.as_mut_slice()[..HEADER_SIZE],
-        );
-        header.size = total_size as u32;
-        header.command = Command::Prepare;
-        header.op = op;
-        header.commit = op.saturating_sub(1);
-        header.operation = operation;
-        header.client = client;
-        header.user_id = user_id;
-        header.request = request;
-        header.session = 1;
-        header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
-        header.checksum_body = checksum_body;
-        Message::try_from(buffer).unwrap()
-    }
-
-    #[compio::test]
-    async fn recover_empty_state() {
-        let dir = tempdir().unwrap();
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(recovered.last_applied_op, None);
-        assert!(recovered.journal.last_op().is_none());
-    }
-
-    #[compio::test]
-    async fn recover_snapshot_only() {
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        let snapshot = protected_snapshot(42);
-        snapshot
-            .persist(&metadata_dir.join("snapshot.bin"))
-            .await
-            .unwrap();
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            recovered
-                .snapshot
-                .as_ref()
-                .map(IggySnapshot::sequence_number),
-            Some(42)
-        );
-        assert_eq!(recovered.last_applied_op, None);
-    }
-
-    #[compio::test]
-    async fn recover_journal_only() {
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            journal.append(make_prepare(1, 32)).await.unwrap();
-            journal.append(make_prepare(2, 32)).await.unwrap();
-            journal.append(make_prepare(3, 32)).await.unwrap();
-            journal.storage_ref().fsync().await.unwrap();
+        if !is_segment_write_file_name(name) || listed.contains(name) {
+            continue;
         }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert!(recovered.snapshot.is_none());
-        // Op 3's entry proves commit=2; op 3 itself is journaled but not
-        // provably committed, so it stays journal-only.
-        assert_eq!(recovered.last_applied_op, Some(2));
-        assert_eq!(recovered.last_journaled_op, Some(3));
-        assert_eq!(recovered.journal.last_op(), Some(3));
-    }
-
-    /// A prepare sealed the way a live primary seals one: `parent` chains to the
-    /// previous op's identity and `checksum` is that identity.
-    fn make_chained_prepare(op: u64, commit: u64, parent: u128) -> Message<PrepareHeader> {
-        let mut message = make_prepare_with_commit(op, commit, 32);
-        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-            &mut message.as_mut_slice()[..HEADER_SIZE],
-        );
-        header.parent = parent;
-        let checksum = header.identity_checksum();
-        header.checksum = checksum;
-        message
-    }
-
-    #[compio::test]
-    async fn given_a_snapshot_and_disconnected_wal_when_recovering_should_ignore_its_commit_claims()
-    {
-        for contiguous in [0, 2] {
-            let directory = tempdir().unwrap();
-            let metadata_dir = directory.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            protected_snapshot(100)
-                .persist(&metadata_dir.join("snapshot.bin"))
-                .await
-                .unwrap();
-            {
-                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 100)
-                    .await
-                    .unwrap();
-                journal
-                    .append(make_prepare_with_commit(100, 100, 32))
-                    .await
-                    .unwrap();
-                for op in 101..101 + contiguous {
-                    journal
-                        .append(make_prepare_with_commit(op, 100, 32))
-                        .await
-                        .unwrap();
-                }
-                for op in 179..=181 {
-                    journal
-                        .append(make_prepare_with_commit(op, op - 1, 32))
-                        .await
-                        .unwrap();
-                }
+        let path = metadata_dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "an unlisted segment file was removed");
             }
-            let recovered = recover::<TestStm>(
-                directory.path(),
-                CLUSTERED,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |_| {},
-                ChangeLogCapacities::default(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(recovered.chain_break_op, Some(179));
-            assert_eq!(recovered.last_applied_op, None);
-            assert_eq!(recovered.last_journaled_op, Some(181));
-            assert_eq!(recovered.journal.last_op(), Some(181));
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_fork_after_a_snapshot_when_recovering_should_stop_at_the_snapshot_parent() {
-        let directory = tempdir().unwrap();
-        let metadata_dir = directory.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        protected_snapshot(100)
-            .persist(&metadata_dir.join("snapshot.bin"))
-            .await
-            .unwrap();
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 100)
-                .await
-                .unwrap();
-            let fork = make_chained_prepare(101, 101, 0xdead_beef);
-            let child = make_chained_prepare(102, 102, fork.header().checksum);
-            journal.append(fork).await.unwrap();
-            journal
-                .append(make_chained_prepare(100, 100, 0))
-                .await
-                .unwrap();
-            journal.append(child).await.unwrap();
-        }
-        let recovered = recover::<TestStm>(
-            directory.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(recovered.chain_break_op, Some(101));
-        assert_eq!(recovered.last_applied_op, None);
-        assert_eq!(recovered.last_journaled_op, Some(102));
-        assert_eq!(recovered.journal.last_op(), Some(102));
-    }
-
-    #[compio::test]
-    async fn given_an_uncommitted_root_and_disconnected_tail_when_recovering_should_not_apply_root()
-    {
-        type UserStm = MuxStateMachine<iggy_common::variadic!(Users, Streams)>;
-        let directory = tempdir().unwrap();
-        let metadata_dir = directory.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let body = CreateUserRequest {
-            username: WireName::new("uncommitted-root").unwrap(),
-            password: "hash".to_owned(),
-            status: UserStatus::Active.as_code(),
-            permissions: None,
-            options: WireOptions::empty(),
-        }
-        .to_bytes();
-        let mut root = make_prepare_with_commit(1, 0, body.len());
-        root.as_mut_slice()[HEADER_SIZE..].copy_from_slice(&body);
-        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-            &mut root.as_mut_slice()[..HEADER_SIZE],
-        );
-        header.operation = Operation::CreateUser;
-        header.timestamp = 1;
-        header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
-        header.checksum = header.identity_checksum();
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            journal.append(root).await.unwrap();
-            for op in 179..=181 {
-                journal
-                    .append(make_prepare_with_commit(op, op - 1, 32))
-                    .await
-                    .unwrap();
-            }
-        }
-        let recovered = recover::<UserStm>(
-            directory.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            recovered
-                .mux_stm
-                .users()
-                .read(|users| users.items.is_empty())
-        );
-        assert_eq!(recovered.last_applied_op, None);
-        assert_eq!(recovered.last_journaled_op, Some(181));
-        assert_eq!(recovered.chain_break_op, Some(179));
-        assert_eq!(recovered.journal.last_op(), Some(181));
-    }
-
-    #[compio::test]
-    async fn given_a_disconnected_solo_wal_when_recovering_should_refuse_without_rewriting_it() {
-        for forked in [false, true] {
-            let directory = tempdir().unwrap();
-            let metadata_dir = directory.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            protected_snapshot(100)
-                .persist(&metadata_dir.join("snapshot.bin"))
-                .await
-                .unwrap();
-            let path = metadata_dir.join("journal.wal");
-            {
-                let journal = PrepareJournal::open(&path, 100).await.unwrap();
-                if forked {
-                    let fork = make_chained_prepare(101, 101, 0xdead_beef);
-                    let child = make_chained_prepare(102, 102, fork.header().checksum);
-                    journal.append(fork).await.unwrap();
-                    journal
-                        .append(make_chained_prepare(100, 100, 0))
-                        .await
-                        .unwrap();
-                    journal.append(child).await.unwrap();
-                } else {
-                    journal
-                        .append(make_prepare_with_commit(100, 100, 32))
-                        .await
-                        .unwrap();
-                    journal
-                        .append(make_prepare_with_commit(179, 178, 32))
-                        .await
-                        .unwrap();
-                }
-                journal.storage_ref().fsync().await.unwrap();
-            }
-            let before = std::fs::read(&path).unwrap();
-            assert!(matches!(
-                recover::<TestStm>(directory.path(), SOLO,
-                    journal::prepare_journal::DEFAULT_SLOT_COUNT, CLIENTS_TABLE_MAX,
-                    |_| {}, ChangeLogCapacities::default()).await,
-                Err(RecoveryError::DisconnectedSoloJournal { op, .. })
-                    if op == if forked { 101 } else { 179 }
-            ));
-            assert_eq!(std::fs::read(&path).unwrap(), before);
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_gap_when_recovering_a_cluster_should_preserve_the_durable_suffix() {
-        // Ops 1-3 then 5: op 4 never landed. Replaying 5 over a state machine that
-        // never saw 4 diverges silently, and the WAL scan waves this through --
-        // its chain check only fires on CONSECUTIVE ops, since a gap is also what
-        // ordinary compaction leaves behind.
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            for op in 1..=3u64 {
-                journal
-                    .append(make_prepare_with_commit(op, op, 32))
-                    .await
-                    .unwrap();
-            }
-            journal
-                .append(make_prepare_with_commit(5, 5, 32))
-                .await
-                .unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(recovered.chain_break_op, Some(5));
-        assert_eq!(
-            recovered.last_applied_op,
-            Some(3),
-            "op 5 must not apply across the hole at op 4"
-        );
-        assert_eq!(
-            recovered.last_journaled_op,
-            Some(5),
-            "the restored head must include every durable prepare for the view change"
-        );
-        assert_eq!(
-            recovered.journal.last_op(),
-            Some(5),
-            "only a cluster view-log proof may remove a durable prepare"
-        );
-        assert_eq!(
-            recovered.journal.snapshot_op(),
-            0,
-            "truncating a suffix must leave the watermark, or the ops stop being refillable"
-        );
-    }
-
-    #[compio::test]
-    async fn given_repaired_adopted_bodies_when_restarting_should_retain_them_without_recertifying()
-    {
-        const CERTIFIED_VIEW: u32 = 5;
-        const ANNOUNCED_VIEW: u32 = 7;
-        const BINDING: u64 = 2;
-        const COMMITTED: u64 = 4;
-        const ANNOUNCED_HEAD: u64 = 5;
-        for (missing_op, expected_applied, expected_chain_break) in [
-            (None, COMMITTED - 1, None),
-            (Some(BINDING + 1), BINDING - 1, Some(COMMITTED)),
-        ] {
-            let directory = tempdir().unwrap();
-            let metadata_dir = directory.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            let mut messages = Vec::new();
-            let mut parent = 0;
-            for op in 1..=ANNOUNCED_HEAD {
-                let mut prepare = make_chained_prepare(op, op.saturating_sub(1), parent);
-                let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-                    &mut prepare.as_mut_slice()[..HEADER_SIZE],
-                );
-                header.cluster = CLUSTERED.cluster;
-                header.group = server_common::sharding::METADATA_GROUP;
-                header.view = ANNOUNCED_VIEW;
-                header.timestamp = op;
-                header.checksum = header.identity_checksum();
-                parent = header.checksum;
-                messages.push(prepare);
-            }
-            let certificate = HistoryCertificate::new(
-                CERTIFIED_VIEW,
-                BINDING,
-                messages[BINDING as usize - 1].header().checksum,
-            );
-            let adopted = consensus::AdoptedView {
-                view: ANNOUNCED_VIEW,
-                group: server_common::sharding::METADATA_GROUP,
-                partition_incarnation: 0,
-                op_head: ANNOUNCED_HEAD,
-                commit_max: COMMITTED,
-                headers: messages
-                    .iter()
-                    .rev()
-                    .map(|prepare| *prepare.header())
-                    .collect(),
-            };
-            let state = VsrState {
-                view: ANNOUNCED_VIEW,
-                log_view: ANNOUNCED_VIEW,
-                commit_max: COMMITTED,
-                adopted_view: Some(adopted),
-                ..vsr_state_with_checkpoint(0, 0)
-            }
-            .with_history_certificate(Some(certificate));
-            {
-                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                    .await
-                    .unwrap();
-                for prepare in &messages[..COMMITTED as usize] {
-                    if Some(prepare.header().op) != missing_op {
-                        journal.append(prepare.clone()).await.unwrap();
-                    }
-                }
-                // A resident tail with a different identity must still be discarded.
-                let mut divergent = messages[ANNOUNCED_HEAD as usize - 1].clone();
-                let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-                    &mut divergent.as_mut_slice()[..HEADER_SIZE],
-                );
-                header.request += 1;
-                header.checksum = header.identity_checksum();
-                journal.append(divergent).await.unwrap();
-                journal.storage_ref().fsync().await.unwrap();
-                let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-                superblock.write(&state.to_bytes()).await.unwrap();
-            }
-            // The donor is gone. Both boots must recover the last copy of the
-            // committed body, including when an earlier repair is still missing.
-            for _ in 0..2 {
-                let recovered = recover::<TestStm>(
-                    directory.path(),
-                    CLUSTERED,
-                    journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                    CLIENTS_TABLE_MAX,
-                    |_| {},
-                    ChangeLogCapacities::default(),
-                )
-                .await
-                .unwrap();
-                assert_eq!(
-                    recovered.journal.last_op(),
-                    Some(COMMITTED),
-                    "gap {missing_op:?}"
-                );
-                let retained = recovered
-                    .journal
-                    .entry(messages[COMMITTED as usize - 1].header())
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    retained.as_slice(),
-                    messages[COMMITTED as usize - 1].as_slice()
-                );
-                assert!(recovered.journal.header(ANNOUNCED_HEAD as usize).is_none());
-                // A retained body beyond a gap cannot establish the replay commit point.
-                assert_eq!(recovered.last_applied_op, Some(expected_applied));
-                assert_eq!(recovered.chain_break_op, expected_chain_break);
-                if let Some(missing) = missing_op {
-                    assert!(recovered.journal.header(missing as usize).is_none());
-                }
-                assert_eq!(
-                    recovered
-                        .recovered_state
-                        .as_ref()
-                        .unwrap()
-                        .history_certificate(),
-                    Some(certificate),
-                );
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
             }
         }
     }
-
-    /// Entries journaled for a view the replica recorded but never proved go before
-    /// replay can apply them or count their commit stamps. While no later view is
-    /// recorded, every entry stays the certified view's.
-    #[compio::test]
-    async fn recover_drops_entries_journaled_for_a_view_it_never_proved() {
-        const CERTIFIED_VIEW: u32 = 5;
-        const ADOPTED_VIEW: u32 = 7;
-        const BINDING: u64 = 2;
-        const HEAD: u64 = 4;
-        for (view, kept) in [(ADOPTED_VIEW, BINDING), (CERTIFIED_VIEW, HEAD)] {
-            let dir = tempdir().unwrap();
-            let metadata_dir = dir.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            {
-                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                    .await
-                    .unwrap();
-                let mut parent = 0;
-                let mut binding = None;
-                for op in 1..=HEAD {
-                    let prepare = make_chained_prepare(op, op, parent);
-                    parent = prepare.header().checksum;
-                    if op == BINDING {
-                        binding = Some(HistoryCertificate::new(CERTIFIED_VIEW, op, parent));
-                    }
-                    journal.append(prepare).await.unwrap();
-                }
-                journal.storage_ref().fsync().await.unwrap();
-                let state = VsrState {
-                    view,
-                    log_view: view,
-                    ..vsr_state_with_checkpoint(0, 0)
-                }
-                .with_history_certificate(binding);
-                let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-                superblock.write(&state.to_bytes()).await.unwrap();
-            }
-
-            let recovered = recover::<TestStm>(
-                dir.path(),
-                CLUSTERED,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |_| {},
-                ChangeLogCapacities::default(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(recovered.history.log_view(), CERTIFIED_VIEW, "view {view}");
-            assert_eq!(recovered.journal.last_op(), Some(kept), "view {view}");
-            assert_eq!(recovered.last_journaled_op, Some(kept), "view {view}");
-            assert_eq!(
-                recovered.last_applied_op,
-                Some(kept),
-                "view {view}: a commit stamp from a dropped entry applied its predecessors"
-            );
-        }
-    }
-
-    #[compio::test]
-    async fn recover_stops_at_a_broken_chain_between_consecutive_ops() {
-        // Consecutive and sealed on both ends, but op 3 names a parent that is not
-        // op 2: a fork left by a crash mid view change. Ops are appended out of
-        // ascending file order so the scan's own chain check does not fire first.
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            let first = make_chained_prepare(1, 1, 0);
-            let first_checksum = first.header().checksum;
-            journal.append(first).await.unwrap();
-            let second = make_chained_prepare(2, 2, first_checksum);
-            journal.append(second).await.unwrap();
-            // Parent of a prepare that is not op 2.
-            journal
-                .append(make_chained_prepare(3, 3, 0xdead_beef))
-                .await
-                .unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await;
-
-        // The WAL scan reaches this first and refuses boot: consecutive ops, both
-        // sealed, chain broken, with no entry after it is only a tail. Either
-        // outcome is a refusal to apply the fork; what must never happen is a
-        // clean recovery that replayed op 3.
-        match recovered {
-            Err(RecoveryError::Journal(_) | RecoveryError::Io(_)) => {}
-            Ok(recovered) => {
-                assert!(
-                    recovered.last_applied_op < Some(3),
-                    "op 3 forks the chain and must not be applied"
-                );
-            }
-            Err(other) => panic!("unexpected recovery error: {other:?}"),
-        }
-    }
-
-    #[compio::test]
-    async fn recover_applies_only_the_committed_prefix() {
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        // Ops 1-5 journaled, but the last entry proves commit only up to 3:
-        // the primary crashed before 4 and 5 reached quorum.
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            for op in 1..=4u64 {
-                journal
-                    .append(make_prepare_with_commit(op, op.saturating_sub(1), 32))
-                    .await
-                    .unwrap();
-            }
-            journal
-                .append(make_prepare_with_commit(5, 3, 32))
-                .await
-                .unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(recovered.last_applied_op, Some(3));
-        assert_eq!(recovered.last_journaled_op, Some(5));
-        assert_eq!(recovered.journal.last_op(), Some(5));
-    }
-
-    #[compio::test]
-    async fn recover_snapshot_plus_journal() {
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        // Snapshot at op 5
-        let snapshot = protected_snapshot(5);
-        snapshot
-            .persist(&metadata_dir.join("snapshot.bin"))
-            .await
-            .unwrap();
-
-        // WAL has ops 1-10
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            for op in 1..=10 {
-                journal.append(make_prepare(op, 32)).await.unwrap();
-            }
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        // Replays ops 6-9 (snapshot at 5; op 10's entry proves commit=9).
-        assert_eq!(recovered.last_applied_op, Some(9));
-        assert_eq!(recovered.last_journaled_op, Some(10));
-        assert_eq!(
-            recovered
-                .snapshot
-                .as_ref()
-                .map(IggySnapshot::sequence_number),
-            Some(5)
-        );
-    }
-
-    #[compio::test]
-    async fn recovery_refuses_invalid_session_protection_before_repairing_the_wal() {
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let wal_path = metadata_dir.join("journal.wal");
-        {
-            let journal = PrepareJournal::open(&wal_path, 0).await.unwrap();
-            journal
-                .append(make_client_prepare(3, Operation::Register, 7, 1, 0))
-                .await
-                .unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-        let mut before = std::fs::read(&wal_path).unwrap();
-        before.extend_from_slice(b"torn-prepare-header");
-        std::fs::write(&wal_path, &before).unwrap();
-
-        let mut malformed = protected_snapshot(2);
-        malformed
-            .snapshot_mut()
-            .client_table
-            .as_mut()
-            .unwrap()
-            .capacity = 0;
-        for snapshot in [IggySnapshot::new(2), malformed] {
-            snapshot
-                .persist(&metadata_dir.join("snapshot.bin"))
-                .await
-                .unwrap();
-            let result = recover::<TestStm>(
-                dir.path(),
-                SOLO,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |_| {},
-                ChangeLogCapacities::default(),
-            )
-            .await;
-            assert!(matches!(
-                result,
-                Err(
-                    RecoveryError::RetryProtection(consensus::ClientTableWireError::EmptyRing)
-                        | RecoveryError::ClientTableDecode(
-                            ClientTableDecodeError::SlotOutOfRange { .. }
-                        )
-                )
-            ));
-            assert_eq!(std::fs::read(&wal_path).unwrap(), before);
-            for slot in journal::superblock::SLOT_FILE_NAMES {
-                assert!(!metadata_dir.join(slot).exists());
-            }
-        }
-    }
-
-    // The fold closes the gap above: same WAL and same floor, but the checkpoint
-    // carries the client table as it stood at the floor, so the pre-floor
-    // watermark is restored and only advanced by replay. Without this, replicas
-    // that checkpoint at different ops disagree on which requests are duplicates
-    // and exactly-once silently degrades to at-least-once.
-    #[compio::test]
-    async fn recover_restores_the_watermark_from_a_folded_checkpoint_table() {
-        const CLIENT: u128 = 0x1337;
-        const USER: u32 = 7;
-        const FLOOR: u64 = 2;
-
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        // The table as the live commit path left it at the floor: registered at
-        // op 1, request 1 committed at op 2.
-        let mut at_checkpoint = ClientTable::new(CLIENTS_TABLE_MAX);
-        let register = make_client_prepare(1, Operation::Register, CLIENT, USER, 0);
-        at_checkpoint
-            .commit_register(
-                CLIENT,
-                USER,
-                [0x5a; 32],
-                build_reply_message(register.header(), &bytes::Bytes::new()),
-            )
-            .unwrap();
-        let app = make_client_prepare(2, Operation::CreateStream, CLIENT, USER, 1);
-        at_checkpoint.commit_reply(
-            CLIENT,
-            USER,
-            build_reply_message(app.header(), &bytes::Bytes::new()),
-        );
-
-        let mut snapshot = protected_snapshot(FLOOR);
-        snapshot.snapshot_mut().client_table = Some(at_checkpoint.to_snapshot());
-        snapshot
-            .persist(&metadata_dir.join("snapshot.bin"))
-            .await
-            .unwrap();
-
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            for entry in [
-                register,
-                app,
-                // The rebind, above the floor, so replay does see this one.
-                make_client_prepare(3, Operation::Register, CLIENT, USER, 0),
-            ] {
-                journal.append(entry).await.unwrap();
-            }
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-
-        let table = &recovered.client_table;
-        assert_eq!(
-            table.get_epoch(CLIENT),
-            Some(1),
-            "a matching registration preserves the original epoch"
-        );
-        assert_eq!(
-            table.get_watermark(CLIENT),
-            Some(1),
-            "the pre-floor watermark comes back from the checkpoint's folded table"
-        );
-        assert_eq!(
-            table.get_user_id(CLIENT),
-            Some(USER),
-            "the folded entry carries the acting user, so no metadata lookup is needed"
-        );
-    }
-
-    #[compio::test]
-    async fn given_finalization_when_replaying_should_release_only_sessions_ended_at_or_below_it() {
-        const CLIENT: u128 = 7;
-        const USER: u32 = 0;
-        const SNAPSHOT_OP: u64 = 2;
-        const CURRENT_REVISION: u64 = 2;
-        type SessionStm = MuxStateMachine<iggy_common::variadic!(Users, Streams)>;
-
-        for below_end in [1, 0] {
-            let dir = tempdir().unwrap();
-            let metadata_dir = dir.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            let mut table = ClientTable::new(CLIENTS_TABLE_MAX);
-            let register = make_client_prepare(1, Operation::Register, CLIENT, USER, 0);
-            table
-                .commit_register(
-                    CLIENT,
-                    USER,
-                    [0x5a; 32],
-                    build_reply_message(register.header(), &bytes::Bytes::new()),
-                )
-                .unwrap();
-            let logout = make_client_prepare(SNAPSHOT_OP, Operation::Logout, CLIENT, USER, 1);
-            table
-                .commit_logout(
-                    CLIENT,
-                    USER,
-                    1,
-                    build_reply_message(logout.header(), &bytes::Bytes::new()),
-                )
-                .unwrap();
-            let identity = table.ended_sessions().next().unwrap();
-            let mut snapshot = protected_snapshot(SNAPSHOT_OP);
-            snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-            snapshot.snapshot_mut().users = Some(Users::default().to_snapshot());
-            snapshot.snapshot_mut().streams = Some(StreamsSnapshot {
-                lifecycle_intents: std::collections::BTreeMap::default(),
-                retired_origins: std::collections::BTreeMap::default(),
-                cluster: crate::stm::cluster::ClusterState::default(),
-                items: Vec::new(),
-                revision: CURRENT_REVISION,
-                namespace_revision: CURRENT_REVISION,
-            });
-            snapshot
-                .persist(&metadata_dir.join("snapshot.bin"))
-                .await
-                .unwrap();
-
-            let retired_through = identity.metadata_watermark - below_end;
-            let body = FinalizeSessionRequest {
-                retired_through,
-                debt: Vec::new(),
-            }
-            .to_bytes();
-            let mut prepare = make_prepare(SNAPSHOT_OP + 1, body.len());
-            prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(&body);
-            let prepare = prepare.transmute_header(|old, header: &mut PrepareHeader| {
-                *header = old;
-                header.operation = Operation::FinalizeSession;
-                header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
-            });
-            {
-                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), SNAPSHOT_OP)
-                    .await
-                    .unwrap();
-                journal.append(prepare).await.unwrap();
-                journal.storage_ref().fsync().await.unwrap();
-            }
-            let recovered = recover::<SessionStm>(
-                dir.path(),
-                SOLO,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |_| {},
-                ChangeLogCapacities::default(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(recovered.last_applied_op, Some(SNAPSHOT_OP + 1));
-            assert_eq!(
-                recovered.client_table.ended_sessions().next(),
-                (retired_through < identity.metadata_watermark).then_some(identity),
-                "WAL replay must keep a session that ended above the watermark"
-            );
-        }
-    }
-
-    // The IGGY-137 restart contract: a rebooted node must remember where
-    // each client left off. Replay re-mints the epoch, restores the
-    // watermark, and re-caches the reply so a retry of the last committed
-    // request id dedups instead of re-executing or silently dropping.
-    #[compio::test]
-    async fn recover_rebuilds_client_table_from_wal() {
-        use consensus::client_table::RequestStatus;
-
-        const CLIENT: u128 = 0x1337;
-        const USER: u32 = 7;
-
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            journal
-                .append(make_client_prepare(1, Operation::Register, CLIENT, USER, 0))
-                .await
-                .unwrap();
-            journal
-                .append(make_client_prepare(
-                    2,
-                    Operation::CreateStream,
-                    CLIENT,
-                    USER,
-                    1,
-                ))
-                .await
-                .unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        // Solo: every journaled op is committed.
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-
-        let table = &recovered.client_table;
-        assert_eq!(table.get_epoch(CLIENT), Some(1), "register minted epoch 1");
-        assert_eq!(table.get_user_id(CLIENT), Some(USER));
-        assert_eq!(
-            table.get_watermark(CLIENT),
-            Some(1),
-            "committed request 1 restored the watermark"
-        );
-        match table.check_request(CLIENT, 1, 1, Operation::CreateStream) {
-            RequestStatus::Duplicate(cached) => {
-                assert_eq!(cached.header().request, 1, "retry replays the cached reply");
-            }
-            other => panic!("expected Duplicate, got {other:?}"),
-        }
-        assert!(
-            matches!(
-                table.check_request(CLIENT, 1, 2, Operation::CreateStream),
-                RequestStatus::New
-            ),
-            "the next request id is admitted"
-        );
-    }
-
-    #[compio::test]
-    async fn recover_retains_the_logout_result_and_ended_session() {
-        const CLIENT: u128 = 0x1337;
-        const USER: u32 = 7;
-
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            journal
-                .append(make_client_prepare(1, Operation::Register, CLIENT, USER, 0))
-                .await
-                .unwrap();
-            journal
-                .append(make_client_prepare(2, Operation::Logout, CLIENT, USER, 1))
-                .await
-                .unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            recovered.client_table.get_epoch(CLIENT),
-            None,
-            "an ended session cannot accept another mutation"
-        );
-        assert_eq!(recovered.client_table.count(), 1);
-        assert!(matches!(
-            recovered
-                .client_table
-                .check_request(CLIENT, 1, 1, Operation::Logout),
-            consensus::client_table::RequestStatus::Duplicate(_)
-        ));
-        assert!(matches!(
-            recovered
-                .client_table
-                .check_request(CLIENT, 1, 2, Operation::CreateStream),
-            consensus::client_table::RequestStatus::NoSession
-        ));
-        let sessions = recovered
-            .change_log
-            .read(|log| {
-                log.ring(MetadataChangeClass::Activity)
-                    .entries()
-                    .iter()
-                    .map(|entry| (entry.op, entry.kind))
-                    .collect::<Vec<_>>()
-            })
-            .expect("readable");
-        assert_eq!(
-            sessions,
-            [
-                (1, WireMetadataChangeKind::SessionRegistered),
-                (2, WireMetadataChangeKind::SessionClosed)
-            ],
-            "replay must record the session the logout ended"
-        );
-        assert_eq!(recovered.last_applied_op, Some(2));
-    }
-
-    #[compio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn given_reused_user_id_when_pending_operations_commit_should_reject_the_old_session() {
-        const CLIENT: u128 = 1;
-        const ROOT_CLIENT: u128 = 2;
-        const REPLACEMENT_CLIENT: u128 = 3;
-        const USER: u32 = 1;
-        const ROOT_SESSION: u64 = 1;
-        const SESSION: u64 = 3;
-        const REPLACEMENT_SESSION: u64 = 8;
-        const TOKEN_HASH: [u8; PAT_TOKEN_HASH_BYTES] = [b'a'; PAT_TOKEN_HASH_BYTES];
-        type UserStm = MuxStateMachine<iggy_common::variadic!(Users, Streams)>;
-
-        // Admission rejects reserved IDs, but previously committed sessions must
-        // still replay and fence their pending operations after user deletion.
-        for (client_id, replace_before_token) in [
-            CLIENT,
-            message_bus::server_internal_client_id(0),
-            message_bus::AUTO_COMMIT_CLIENT_ID,
-        ]
-        .into_iter()
-        .flat_map(|client_id| [(client_id, false), (client_id, true)])
-        {
-            let directory = tempdir().unwrap();
-            let metadata_dir = directory.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            let stm = UserStm::default();
-            stm.users().ensure_root_user("root", "hash");
-            let table = RefCell::new(ClientTable::new(CLIENTS_TABLE_MAX));
-            let mut account = CreateUserRequest {
-                username: WireName::new("original").unwrap(),
-                password: "hash".to_owned(),
-                status: UserStatus::Active.as_code(),
-                permissions: None,
-                options: WireOptions::empty(),
-            };
-            let original = account.to_bytes();
-            account.username = WireName::new("replacement").unwrap();
-            account.permissions = Some(WirePermissions {
-                global: WireGlobalPermissions {
-                    manage_servers: false,
-                    read_servers: false,
-                    manage_users: false,
-                    read_users: false,
-                    manage_streams: true,
-                    read_streams: false,
-                    manage_topics: false,
-                    read_topics: false,
-                    poll_messages: false,
-                    send_messages: false,
-                },
-                streams: Vec::new(),
-            });
-            let token = CreatePersonalAccessTokenRequest {
-                user_id: USER,
-                name: WireName::new("token").unwrap(),
-                expiry: 0,
-                token_hash: TOKEN_HASH,
-            }
-            .to_bytes();
-            let stream = CreateStreamRequest {
-                name: WireName::new("stream").unwrap(),
-                options: WireOptions::empty(),
-            }
-            .to_bytes();
-            // Each op is stamped with its own number, so an account created at
-            // op N has creation time N and access revision N.
-            let register = |created_at| {
-                RegisterRequest {
-                    credential: CredentialProof::account(created_at, created_at),
-                    bind_verifier: [0x5a; 32],
-                }
-                .to_bytes()
-            };
-            let replacement = (
-                Operation::CreateUser,
-                account.to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            );
-            let pending_token = (
-                Operation::CreatePersonalAccessToken,
-                token.clone(),
-                client_id,
-                USER,
-                SESSION,
-            );
-            let (first, second) = if replace_before_token {
-                (replacement, pending_token)
-            } else {
-                (pending_token, replacement)
-            };
-            let operations = [
-                (Operation::Register, register(1), ROOT_CLIENT, 0, 0),
-                (
-                    Operation::CreateUser,
-                    original,
-                    ROOT_CLIENT,
-                    0,
-                    ROOT_SESSION,
-                ),
-                (Operation::Register, register(2), client_id, USER, 0),
-                (
-                    Operation::DeleteUser,
-                    DeleteUserRequest {
-                        user_id: WireIdentifier::numeric(USER),
-                    }
-                    .to_bytes(),
-                    ROOT_CLIENT,
-                    0,
-                    ROOT_SESSION,
-                ),
-                first,
-                second,
-                (
-                    Operation::CreateStream,
-                    stream.clone(),
-                    client_id,
-                    USER,
-                    SESSION,
-                ),
-                (
-                    Operation::Register,
-                    register(if replace_before_token { 5 } else { 6 }),
-                    REPLACEMENT_CLIENT,
-                    USER,
-                    0,
-                ),
-                (
-                    Operation::CreatePersonalAccessToken,
-                    token,
-                    REPLACEMENT_CLIENT,
-                    USER,
-                    REPLACEMENT_SESSION,
-                ),
-                (
-                    Operation::CreateStream,
-                    stream,
-                    REPLACEMENT_CLIENT,
-                    USER,
-                    REPLACEMENT_SESSION,
-                ),
-                (
-                    Operation::CompleteLifecycle,
-                    CompleteLifecycleRequest::new(
-                        ROOT_SESSION,
-                        0,
-                        vec![LifecycleCompletion {
-                            topic_id: 0,
-                            partition_id: 0,
-                            partition_op: 1,
-                        }],
-                    )
-                    .unwrap()
-                    .to_bytes(),
-                    message_bus::server_internal_client_id(server_common::sharding::METADATA_GROUP),
-                    0,
-                    1,
-                ),
-            ];
-            let mut parent = 0;
-            {
-                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                    .await
-                    .unwrap();
-                for (index, (operation, body, client, user_id, session)) in
-                    operations.into_iter().enumerate()
-                {
-                    let op = u64::try_from(index).unwrap() + 1;
-                    let mut prepare = make_prepare(op, body.len());
-                    prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(&body);
-                    let prepare = consensus::seal_prepare_checksum(prepare.transmute_header(
-                        |old, header: &mut PrepareHeader| {
-                            *header = old;
-                            header.operation = operation;
-                            header.client = client;
-                            header.user_id = user_id;
-                            header.session = session;
-                            header.request = if operation == Operation::Register {
-                                0
-                            } else {
-                                op
-                            };
-                            header.timestamp = op;
-                            header.parent = parent;
-                            header.checksum_body =
-                                u128::from(iggy_common::calculate_checksum(&body));
-                        },
-                    ));
-                    parent = prepare.header().checksum;
-                    let reply =
-                        apply_committed_prepare(&stm, &table, true, |_| {}, prepare.clone()).reply;
-                    let status = if operation == Operation::Register {
-                        result_code(reply.body()).unwrap_or(0)
-                    } else {
-                        result_code(reply.body()).unwrap()
-                    };
-                    let stale = client == client_id && operation != Operation::Register;
-                    assert_eq!(
-                        status,
-                        if stale {
-                            IggyError::StaleClient.as_code()
-                        } else {
-                            0
-                        },
-                        "{operation:?} at op {op}, client {client_id}, replace before token: {replace_before_token}"
-                    );
-                    if stale {
-                        assert_eq!(stm.users().read(|users| users.pat_count_of(USER)), 0);
-                        assert!(stm.streams().read(|streams| streams.items.is_empty()));
-                    }
-                    journal.append(prepare).await.unwrap();
-                }
-                journal.storage_ref().fsync().await.unwrap();
-            }
-            let recovered = recover::<UserStm>(
-                directory.path(),
-                SOLO,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |stm| stm.users().ensure_root_user("root", "hash"),
-                ChangeLogCapacities::default(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(recovered.client_table.encode(), table.borrow().encode());
-            assert_eq!(recovered.client_table.get_epoch(client_id), None);
-            assert_eq!(
-                recovered.client_table.get_epoch(REPLACEMENT_CLIENT),
-                Some(REPLACEMENT_SESSION)
-            );
-            assert_eq!(
-                recovered.mux_stm.users().read(|users| {
-                    let replacement = users.user_by_name("replacement").unwrap();
-                    (replacement.id, users.pat_count_of(USER))
-                }),
-                (USER, 1)
-            );
-            assert_eq!(
-                recovered
-                    .mux_stm
-                    .streams()
-                    .read(|streams| streams.items.len()),
-                1
-            );
-        }
-    }
-
-    /// WAL replay must rebuild the table that live apply built. A request the
-    /// primary admitted before the revocation of its user committed commits
-    /// right behind it as a `StaleClient` no-op, and a checkpoint of that table
-    /// must restart.
-    #[compio::test]
-    async fn given_revoked_user_when_replaying_wal_should_preserve_session_revocation() {
-        const CLIENT: u128 = 0x1337;
-        const ROOT_CLIENT: u128 = CLIENT + 1;
-        const USER: u32 = 1;
-        const ROOT_SESSION: u64 = 1;
-        // The op of the registration that runs before the revocation.
-        const SESSION: u64 = 3;
-        const REVOCATION_OP: u64 = 4;
-        type UserStm = MuxStateMachine<iggy_common::variadic!(Users, Streams)>;
-        for (operation, register_first, replace) in [
-            (Operation::DeleteUser, true, false),
-            (Operation::UpdateUserResolved, true, false),
-            (Operation::ChangePassword, true, false),
-            (Operation::DeleteUser, false, false),
-            (Operation::UpdateUserResolved, false, false),
-            (Operation::ChangePassword, false, false),
-            (Operation::DeleteUser, false, true),
-        ] {
-            let directory = tempdir().unwrap();
-            let metadata_dir = directory.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            let register = |user_created_at| {
-                RegisterRequest {
-                    credential: CredentialProof::account(user_created_at, user_created_at),
-                    bind_verifier: [0x5a; 32],
-                }
-                .to_bytes()
-            };
-            let create = CreateUserRequest {
-                username: WireName::new("user").unwrap(),
-                password: "hash".to_owned(),
-                status: UserStatus::Active.as_code(),
-                permissions: None,
-                options: WireOptions::empty(),
-            }
-            .to_bytes();
-            let revocation = if operation == Operation::DeleteUser {
-                DeleteUserRequest {
-                    user_id: WireIdentifier::numeric(USER),
-                }
-                .to_bytes()
-            } else if operation == Operation::ChangePassword {
-                // The user was created at op 2, its access revision.
-                ChangePasswordRequest {
-                    user_id: WireIdentifier::numeric(USER),
-                    access_revision: 2,
-                    keep_session: true,
-                    password_hash: "new-hash".to_owned(),
-                }
-                .to_bytes()
-            } else {
-                UpdateUserResolvedRequest {
-                    user_id: WireIdentifier::numeric(USER),
-                    username: None,
-                    status: Some(UserStatus::Inactive.as_code()),
-                    explicit_options: WireOptions::empty(),
-                    derived_options: WireOptions::empty(),
-                }
-                .to_bytes()
-            };
-            let registration = (Operation::Register, register(2), CLIENT, USER, 0);
-            let mut entries = vec![
-                (Operation::Register, register(1), ROOT_CLIENT, 0, 0),
-                (
-                    Operation::CreateUser,
-                    create.clone(),
-                    ROOT_CLIENT,
-                    0,
-                    ROOT_SESSION,
-                ),
-            ];
-            if register_first {
-                entries.push(registration.clone());
-            }
-            entries.push((operation, revocation, ROOT_CLIENT, 0, ROOT_SESSION));
-            if register_first {
-                let pipelined = CreateStreamRequest {
-                    name: WireName::new("stream").unwrap(),
-                    options: WireOptions::empty(),
-                }
-                .to_bytes();
-                entries.push((Operation::CreateStream, pipelined, CLIENT, USER, SESSION));
-            }
-            if replace {
-                entries.push((Operation::CreateUser, create, ROOT_CLIENT, 0, ROOT_SESSION));
-            }
-            if !register_first {
-                entries.push(registration);
-            }
-            let last_op = entries.len() as u64;
-            let stm = UserStm::default();
-            stm.users().ensure_root_user("root", "hash");
-            let table = RefCell::new(ClientTable::new(CLIENTS_TABLE_MAX));
-            let live_log = MetadataChangeLog::new(ChangeLogCapacities::default());
-            let mut last_reply = None;
-            let mut parent = 0;
-            {
-                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                    .await
-                    .unwrap();
-                for (index, (operation, body, client, user_id, session)) in
-                    entries.into_iter().enumerate()
-                {
-                    let op = index as u64 + 1;
-                    let mut prepare = make_prepare(op, body.len());
-                    prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(&body);
-                    let prepare = consensus::seal_prepare_checksum(prepare.transmute_header(
-                        |old, header: &mut PrepareHeader| {
-                            *header = old;
-                            header.operation = operation;
-                            header.timestamp = op;
-                            header.client = client;
-                            header.user_id = user_id;
-                            header.session = session;
-                            header.request = if operation == Operation::Register {
-                                0
-                            } else {
-                                op
-                            };
-                            header.parent = parent;
-                            header.checksum_body =
-                                u128::from(iggy_common::calculate_checksum(&body));
-                        },
-                    ));
-                    parent = prepare.header().checksum;
-                    let committed =
-                        apply_committed_prepare(&stm, &table, true, |_| {}, prepare.clone());
-                    live_log
-                        .append(prepare.header(), committed.changes)
-                        .expect("live ops append in order");
-                    last_reply = Some(committed.reply);
-                    journal.append(prepare).await.unwrap();
-                }
-                journal.storage_ref().fsync().await.unwrap();
-            }
-            if register_first {
-                assert_eq!(
-                    last_reply.and_then(|reply| result_code(reply.body())),
-                    Some(IggyError::StaleClient.as_code())
-                );
-            }
-            let live = table.borrow().encode();
-            ClientTable::decode(&live).expect("the state transfer form must decode");
-            let recovered = recover::<UserStm>(
-                directory.path(),
-                SOLO,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |stm| {
-                    stm.users().ensure_root_user("root", "hash");
-                },
-                ChangeLogCapacities::default(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(recovered.last_applied_op, Some(last_op));
-            assert!(
-                recovered.client_table.encode() == live,
-                "{operation:?}: WAL replay must rebuild the live table"
-            );
-            assert_eq!(recovered.client_table.get_epoch(CLIENT), None);
-            assert_eq!(
-                recovered.client_table.get_epoch(ROOT_CLIENT),
-                Some(ROOT_SESSION)
-            );
-            assert_eq!(
-                recovered.change_log.snapshot(),
-                live_log.snapshot(),
-                "{operation:?}: WAL replay must rebuild the live change log"
-            );
-            let ended: Vec<_> = recovered.client_table.ended_sessions().collect();
-            if register_first {
-                assert_eq!(
-                    ended,
-                    vec![iggy_binary_protocol::requests::system::SessionIdentity {
-                        client_id: CLIENT,
-                        session: SESSION,
-                        metadata_watermark: REVOCATION_OP,
-                    }]
-                );
-            } else {
-                assert_eq!(
-                    ended,
-                    [] as [iggy_binary_protocol::requests::system::SessionIdentity; 0]
-                );
-            }
-            drop(recovered);
-
-            let mut checkpoint = <IggySnapshot as Snapshot>::create(&stm, last_op, 0).unwrap();
-            checkpoint.snapshot_mut().client_table = Some(table.borrow().to_snapshot());
-            checkpoint
-                .persist(&metadata_dir.join("snapshot.bin"))
-                .await
-                .unwrap();
-            let restarted = recover::<UserStm>(
-                directory.path(),
-                SOLO,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |stm| stm.users().ensure_root_user("root", "hash"),
-                ChangeLogCapacities::default(),
-            )
-            .await
-            .expect("restart must accept the checkpointed table");
-            assert_eq!(
-                restarted.client_table.ended_sessions().collect::<Vec<_>>(),
-                ended
-            );
-        }
-    }
-
-    #[compio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn given_a_token_delete_and_a_self_password_change_when_replaying_wal_should_end_the_sessions_live_apply_ended()
-     {
-        const CLIENT: u128 = 0x21;
-        const ROOT_CLIENT: u128 = CLIENT + 1;
-        const PASSWORD_CLIENT: u128 = CLIENT + 2;
-        const LATE_CLIENT: u128 = CLIENT + 3;
-        const OTHER_CLIENT: u128 = CLIENT + 4;
-        const USER: u32 = 1;
-        const ROOT_SESSION: u64 = 1;
-        // Each op is stamped with its own number: the user is created at op 2,
-        // its token at op 3 and the token session registers at op 4.
-        const CREATED_AT: u64 = 2;
-        const TOKEN_ID: u64 = 3;
-        const TOKEN_SESSION: u64 = 4;
-        const PASSWORD_SESSION: u64 = 5;
-        const EXPIRED_WRITE: u64 = 6;
-        const DELETE_OP: u64 = 7;
-        // The refused late registration takes op 8.
-        const OTHER_SESSION: u64 = 9;
-        const CHANGE_OP: u64 = 10;
-        const TOKEN_HASH: [u8; PAT_TOKEN_HASH_BYTES] = [b'c'; PAT_TOKEN_HASH_BYTES];
-        type UserStm = MuxStateMachine<iggy_common::variadic!(Users, Streams)>;
-        let directory = tempdir().unwrap();
-        let metadata_dir = directory.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let register = |credential| {
-            RegisterRequest {
-                credential,
-                bind_verifier: [0x5a; 32],
-            }
-            .to_bytes()
-        };
-        let token_proof = CredentialProof::token(CREATED_AT, TOKEN_ID);
-        let entries = [
-            (
-                Operation::Register,
-                register(CredentialProof::account(1, 1)),
-                ROOT_CLIENT,
-                0,
-                0,
-            ),
-            (
-                Operation::CreateUser,
-                CreateUserRequest {
-                    username: WireName::new("user").unwrap(),
-                    password: "hash".to_owned(),
-                    status: UserStatus::Active.as_code(),
-                    permissions: None,
-                    options: WireOptions::empty(),
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::CreatePersonalAccessToken,
-                CreatePersonalAccessTokenRequest {
-                    user_id: USER,
-                    name: WireName::new("ci").unwrap(),
-                    expiry: EXPIRED_WRITE - TOKEN_ID,
-                    token_hash: TOKEN_HASH,
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (Operation::Register, register(token_proof), CLIENT, USER, 0),
-            (
-                Operation::Register,
-                register(CredentialProof::account(CREATED_AT, CREATED_AT)),
-                PASSWORD_CLIENT,
-                USER,
-                0,
-            ),
-            (
-                Operation::CreatePersonalAccessToken,
-                CreatePersonalAccessTokenRequest {
-                    user_id: USER,
-                    name: WireName::new("after-expiry").unwrap(),
-                    expiry: 0,
-                    token_hash: [b'd'; PAT_TOKEN_HASH_BYTES],
-                }
-                .to_bytes(),
-                CLIENT,
-                USER,
-                TOKEN_SESSION,
-            ),
-            (
-                Operation::DeletePersonalAccessToken,
-                DeletePersonalAccessTokenRequest {
-                    user_id: USER,
-                    name: WireName::new("ci").unwrap(),
-                    only_if_expired: false,
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::Register,
-                register(token_proof),
-                LATE_CLIENT,
-                USER,
-                0,
-            ),
-            (
-                Operation::Register,
-                register(CredentialProof::account(CREATED_AT, CREATED_AT)),
-                OTHER_CLIENT,
-                USER,
-                0,
-            ),
-            // The password session changes its own password and stays.
-            (
-                Operation::ChangePassword,
-                ChangePasswordRequest {
-                    user_id: WireIdentifier::numeric(USER),
-                    access_revision: CREATED_AT,
-                    keep_session: true,
-                    password_hash: "new-hash".to_owned(),
-                }
-                .to_bytes(),
-                PASSWORD_CLIENT,
-                USER,
-                PASSWORD_SESSION,
-            ),
-        ];
-        let last_op = entries.len() as u64;
-        let stm = UserStm::default();
-        stm.users().ensure_root_user("root", "hash");
-        let table = RefCell::new(ClientTable::new(CLIENTS_TABLE_MAX));
-        let live_log = MetadataChangeLog::new(ChangeLogCapacities::default());
-        let mut parent = 0;
-        let mut before_delete = None;
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            for (index, (operation, body, client, user_id, session)) in
-                entries.into_iter().enumerate()
-            {
-                let op = index as u64 + 1;
-                let mut prepare = make_prepare(op, body.len());
-                prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(&body);
-                let prepare = consensus::seal_prepare_checksum(prepare.transmute_header(
-                    |old, header: &mut PrepareHeader| {
-                        *header = old;
-                        header.operation = operation;
-                        header.timestamp = op;
-                        header.client = client;
-                        header.user_id = user_id;
-                        header.session = session;
-                        header.request = if operation == Operation::Register {
-                            0
-                        } else {
-                            op
-                        };
-                        header.parent = parent;
-                        header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
-                    },
-                ));
-                parent = prepare.header().checksum;
-                let committed =
-                    apply_committed_prepare(&stm, &table, true, |_| {}, prepare.clone());
-                if op == EXPIRED_WRITE {
-                    assert_eq!(
-                        result_code(committed.reply.body()),
-                        Some(IggyError::StaleClient.as_code())
-                    );
-                }
-                live_log
-                    .append(prepare.header(), committed.changes)
-                    .expect("live ops append in order");
-                journal.append(prepare).await.unwrap();
-                // Both sessions are open and the token is live, so the restored
-                // token ids alone decide which sessions the replayed delete ends.
-                if op == PASSWORD_SESSION {
-                    let mut checkpoint = <IggySnapshot as Snapshot>::create(&stm, op, 0).unwrap();
-                    checkpoint.snapshot_mut().client_table = Some(table.borrow().to_snapshot());
-                    checkpoint.snapshot_mut().change_log = live_log.snapshot();
-                    before_delete = Some(checkpoint);
-                }
-            }
-            journal.storage_ref().fsync().await.unwrap();
-        }
-        let live = table.borrow().encode();
-        let expected_ended = vec![
-            iggy_binary_protocol::requests::system::SessionIdentity {
-                client_id: CLIENT,
-                session: TOKEN_SESSION,
-                metadata_watermark: DELETE_OP,
-            },
-            iggy_binary_protocol::requests::system::SessionIdentity {
-                client_id: OTHER_CLIENT,
-                session: OTHER_SESSION,
-                metadata_watermark: CHANGE_OP,
-            },
-        ];
-        assert_eq!(
-            table.borrow().ended_sessions().collect::<Vec<_>>(),
-            expected_ended
-        );
-        assert_eq!(
-            table.borrow().get_epoch(PASSWORD_CLIENT),
-            Some(PASSWORD_SESSION)
-        );
-        assert_eq!(table.borrow().get_epoch(LATE_CLIENT), None);
-
-        let recovered = recover::<UserStm>(
-            directory.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |stm| stm.users().ensure_root_user("root", "hash"),
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(recovered.last_applied_op, Some(last_op));
-        assert!(
-            recovered.client_table.encode() == live,
-            "WAL replay must rebuild the live table"
-        );
-        assert_eq!(
-            recovered.change_log.snapshot(),
-            live_log.snapshot(),
-            "WAL replay must rebuild the live change log"
-        );
-        drop(recovered);
-
-        let mut checkpoint = <IggySnapshot as Snapshot>::create(&stm, last_op, 0).unwrap();
-        checkpoint.snapshot_mut().client_table = Some(table.borrow().to_snapshot());
-        checkpoint
-            .persist(&metadata_dir.join("snapshot.bin"))
-            .await
-            .unwrap();
-        let restarted = recover::<UserStm>(
-            directory.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |stm| stm.users().ensure_root_user("root", "hash"),
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .expect("restart must accept the checkpointed table");
-        assert_eq!(
-            restarted.client_table.ended_sessions().collect::<Vec<_>>(),
-            expected_ended
-        );
-        assert_eq!(restarted.client_table.token_id(CLIENT), TOKEN_ID);
-        assert_eq!(restarted.client_table.token_id(PASSWORD_CLIENT), 0);
-        assert!(
-            !restarted
-                .mux_stm
-                .users()
-                .read(|users| users.accepts_credential_at(
-                    USER,
-                    &token_proof,
-                    IggyTimestamp::from(100)
-                )),
-            "the deleted token must not come back from the checkpoint"
-        );
-        drop(restarted);
-
-        before_delete
-            .expect("a checkpoint before the delete")
-            .persist(&metadata_dir.join("snapshot.bin"))
-            .await
-            .unwrap();
-        let replayed = recover::<UserStm>(
-            directory.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |stm| stm.users().ensure_root_user("root", "hash"),
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .expect("restart must replay the delete over the earlier checkpoint");
-        assert_eq!(replayed.last_applied_op, Some(last_op));
-        // A restored entry keeps only its latest reply, so compare the checkpoint forms.
-        let checkpointed = |table: &ClientTable| {
-            rmp_serde::to_vec(&table.to_snapshot()).expect("the table encodes")
-        };
-        assert!(
-            checkpointed(&replayed.client_table) == checkpointed(&table.borrow()),
-            "replay over the checkpoint must rebuild the live table"
-        );
-        assert_eq!(
-            replayed.change_log.snapshot(),
-            live_log.snapshot(),
-            "replay over the checkpoint must rebuild the live change log"
-        );
-    }
-
-    #[compio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn given_memberships_ended_by_logout_and_revocation_when_replaying_wal_should_rebuild_the_live_change_log()
-     {
-        const ROOT_CLIENT: u128 = 0x10;
-        const CLIENT_A: u128 = 0x11;
-        const CLIENT_B: u128 = 0x12;
-        const USER: u32 = 1;
-        // Epochs are the ops of the registrations below.
-        const ROOT_SESSION: u64 = 1;
-        const SESSION_A: u64 = 6;
-        const SESSION_B: u64 = 7;
-        type UserStm = MuxStateMachine<iggy_common::variadic!(Users, Streams)>;
-        let register = |user_created_at| {
-            RegisterRequest {
-                credential: CredentialProof::account(user_created_at, user_created_at),
-                bind_verifier: [0x5a; 32],
-            }
-            .to_bytes()
-        };
-        let join = |client_id, session| {
-            JoinConsumerGroupRequest {
-                stream_id: WireIdentifier::numeric(0),
-                topic_id: WireIdentifier::numeric(0),
-                group_id: WireIdentifier::numeric(0),
-                client_id,
-                session,
-            }
-            .to_bytes()
-        };
-        let entries = [
-            (Operation::Register, register(1), ROOT_CLIENT, 0, 0),
-            (
-                Operation::CreateUser,
-                CreateUserRequest {
-                    username: WireName::new("user").unwrap(),
-                    password: "hash".to_owned(),
-                    status: UserStatus::Active.as_code(),
-                    permissions: None,
-                    options: WireOptions::empty(),
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::CreateStream,
-                CreateStreamRequest {
-                    name: WireName::new("orders").unwrap(),
-                    options: WireOptions::empty(),
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::CreateTopicWithAssignments,
-                CreateTopicWithAssignmentsRequest {
-                    request: CreateTopicRequest {
-                        stream_id: WireIdentifier::numeric(0),
-                        partitions_count: 2,
-                        name: WireName::new("events").unwrap(),
-                        options: WireOptions::empty(),
-                    },
-                    derived_options: WireOptions::empty(),
-                    partitions: (0..2)
-                        .map(|partition_id| CreatedPartitionAssignment {
-                            partition_id,
-                            consensus_group_id: u64::from(partition_id) + 1,
-                            initial_view: 0,
-                            members: Vec::new(),
-                        })
-                        .collect(),
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::CreateConsumerGroup,
-                CreateConsumerGroupRequest {
-                    stream_id: WireIdentifier::numeric(0),
-                    topic_id: WireIdentifier::numeric(0),
-                    name: WireName::new("billing").unwrap(),
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            // The user was created at op 2, whose timestamp is 2.
-            (Operation::Register, register(2), CLIENT_A, USER, 0),
-            (Operation::Register, register(2), CLIENT_B, USER, 0),
-            (
-                Operation::JoinConsumerGroup,
-                join(CLIENT_A, SESSION_A),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::JoinConsumerGroup,
-                join(CLIENT_B, SESSION_B),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-            (
-                Operation::Logout,
-                bytes::Bytes::new(),
-                CLIENT_A,
-                USER,
-                SESSION_A,
-            ),
-            (
-                Operation::DeleteUser,
-                DeleteUserRequest {
-                    user_id: WireIdentifier::numeric(USER),
-                }
-                .to_bytes(),
-                ROOT_CLIENT,
-                0,
-                ROOT_SESSION,
-            ),
-        ];
-        let directory = tempdir().unwrap();
-        let metadata_dir = directory.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let stm = UserStm::default();
-        stm.users().ensure_root_user("root", "hash");
-        let table = RefCell::new(ClientTable::new(CLIENTS_TABLE_MAX));
-        let live_log = MetadataChangeLog::new(ChangeLogCapacities::default());
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            let mut parent = 0;
-            for (index, (operation, body, client, user_id, session)) in
-                entries.into_iter().enumerate()
-            {
-                let op = index as u64 + 1;
-                let mut prepare = make_prepare(op, body.len());
-                prepare.as_mut_slice()[HEADER_SIZE..].copy_from_slice(&body);
-                let prepare = consensus::seal_prepare_checksum(prepare.transmute_header(
-                    |old, header: &mut PrepareHeader| {
-                        *header = old;
-                        header.operation = operation;
-                        header.timestamp = op;
-                        header.client = client;
-                        header.user_id = user_id;
-                        header.session = session;
-                        header.request = if operation == Operation::Register {
-                            0
-                        } else {
-                            op
-                        };
-                        header.parent = parent;
-                        header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
-                    },
-                ));
-                parent = prepare.header().checksum;
-                let committed =
-                    apply_committed_prepare(&stm, &table, true, |_| {}, prepare.clone());
-                assert_eq!(result_code(committed.reply.body()).unwrap_or(0), 0);
-                live_log
-                    .append(prepare.header(), committed.changes)
-                    .expect("live ops append in order");
-                journal.append(prepare).await.unwrap();
-            }
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<UserStm>(
-            directory.path(),
-            SOLO,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |stm| stm.users().ensure_root_user("root", "hash"),
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-
-        let live = live_log.snapshot();
-        assert_eq!(recovered.change_log.snapshot(), live);
-        let kinds: Vec<_> = live
-            .activity
-            .entries
-            .iter()
-            .map(|entry| (entry.op, entry.kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                (1, WireMetadataChangeKind::SessionRegistered.as_u8()),
-                (6, WireMetadataChangeKind::SessionRegistered.as_u8()),
-                (7, WireMetadataChangeKind::SessionRegistered.as_u8()),
-                (8, WireMetadataChangeKind::ConsumerGroupMemberJoined.as_u8()),
-                (9, WireMetadataChangeKind::ConsumerGroupMemberJoined.as_u8()),
-                (10, WireMetadataChangeKind::SessionClosed.as_u8()),
-                (10, WireMetadataChangeKind::ConsumerGroupMemberLeft.as_u8()),
-                (11, WireMetadataChangeKind::SessionClosed.as_u8()),
-                (11, WireMetadataChangeKind::ConsumerGroupMemberLeft.as_u8()),
-            ],
-            "the replayed history must hold every session and membership change"
-        );
-    }
-
-    #[compio::test]
-    async fn snapshot_persist_load_roundtrip() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("snapshot.bin");
-
-        let snapshot = protected_snapshot(99);
-        snapshot.persist(&path).await.unwrap();
-
-        let (loaded, checksum) = IggySnapshot::load(&path).unwrap();
-        assert_eq!(loaded.sequence_number(), 99);
-        assert_eq!(
-            checksum,
-            checkpoint_checksum(&snapshot.encode().unwrap()),
-            "load must report the checksum of the payload bytes on disk, which is what \
-             the superblock pairing recorded"
-        );
-
-        // The trailer makes the file self-verifying, so a torn or bit-rotted snapshot is
-        // caught even when the superblock's pairing cannot judge it (a crash inside a
-        // checkpoint leaves the pairing behind the snapshot on disk).
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[0] ^= 0xFF;
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(matches!(
-            IggySnapshot::load(&path),
-            Err(SnapshotError::ChecksumMismatch { .. })
-        ));
-    }
-
-    #[compio::test]
-    async fn snapshot_refuses_absent_truncated_and_damaged_integrity_framing() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("snapshot.bin");
-        let snapshot = protected_snapshot(99);
-        let payload = snapshot.encode().unwrap();
-        snapshot.persist(&path).await.unwrap();
-        let sealed = std::fs::read(&path).unwrap();
-        assert_eq!(
-            IggySnapshot::decode(&payload).unwrap().sequence_number(),
-            99
-        );
-        for trailer_len in 0..sealed.len() - payload.len() {
-            std::fs::write(&path, &sealed[..payload.len() + trailer_len]).unwrap();
-            assert!(
-                IggySnapshot::load(&path).is_err(),
-                "accepted {trailer_len} trailer bytes"
-            );
-        }
-        let mut damaged = sealed.clone();
-        damaged[payload.len()] ^= u8::MAX;
-        std::fs::write(&path, damaged).unwrap();
-        assert!(matches!(
-            IggySnapshot::load(&path),
-            Err(SnapshotError::InvalidTrailer)
-        ));
-        std::fs::write(&path, sealed).unwrap();
-        assert_eq!(IggySnapshot::load(&path).unwrap().0.sequence_number(), 99);
-    }
-
-    #[compio::test]
-    async fn recover_refuses_boot_on_undecodable_superblock() {
-        // A checksum-clean record whose payload is not a valid VsrState: here a short
-        // payload, in the field a layout change that skipped a version bump or
-        // corruption inside the checksummed region. Refuse boot rather than infer a
-        // stale view from the WAL.
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        {
-            let sb = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-            sb.write(b"short").await.unwrap();
-        }
-
-        // `matches!` rather than `unwrap_err`: the Ok type `RecoveredMetadata` holds
-        // non-Debug handles.
-        let result = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(RecoveryError::SuperblockUndecodable { .. })
-        ));
-    }
-
-    #[compio::test]
-    async fn recover_refuses_boot_on_corrupt_superblock() {
-        // Bytes on disk but no copy verifies: a superblock was written and is now
-        // torn, NOT a fresh deployment. Refuse boot rather than degrade to WAL-view
-        // inference.
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        {
-            let sb = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-            sb.write(b"durable").await.unwrap();
-        }
-        let path = metadata_dir.join(journal::superblock::SLOT_FILE_NAMES[0]);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF; // break the trailing checksum
-        std::fs::write(&path, &bytes).unwrap();
-
-        let result = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(RecoveryError::SuperblockUnreadable { version: None, .. })
-        ));
-    }
-
-    #[compio::test]
-    async fn recover_treats_absent_superblock_with_wal_as_fresh() {
-        // A node that took writes but never checkpointed or changed view has a
-        // non-empty WAL and NO superblock. It must recover as fresh, NOT refuse boot,
-        // which would brick a healthy node. The persist-before-send gate makes this
-        // safe: it never externalized a view it cannot re-derive by re-probing.
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        {
-            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), 0)
-                .await
-                .unwrap();
-            journal.append(make_prepare(1, 32)).await.unwrap();
-            journal.storage_ref().fsync().await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert!(recovered.recovered_state.is_none());
-    }
-
-    #[compio::test]
-    async fn recover_refuses_boot_on_foreign_superblock_identity() {
-        // The superblock is the only on-disk identity in the metadata directory, and
-        // the wire handshake cannot substitute: both peers derive `cluster` from the
-        // configured cluster name, so it never sees a foreign DISK. Each field is
-        // checked on its own, since a copied directory, a replica index swap, and a
-        // cluster resized without reconfiguration are distinct operator mistakes.
-        let cases = [
-            (
-                VsrState {
-                    cluster: 99,
-                    ..vsr_state_with_checkpoint(0, 0)
-                },
-                IdentityField::Cluster,
-            ),
-            (
-                VsrState {
-                    replica_id: 2,
-                    ..vsr_state_with_checkpoint(0, 0)
-                },
-                IdentityField::ReplicaId,
-            ),
-            (
-                VsrState {
-                    replica_count: 5,
-                    ..vsr_state_with_checkpoint(0, 0)
-                },
-                IdentityField::ReplicaCount,
-            ),
-        ];
-
-        for (state, expected_field) in cases {
-            let dir = tempdir().unwrap();
-            let metadata_dir = dir.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            {
-                let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-                superblock.write(&state.to_bytes()).await.unwrap();
-            }
-
-            let result = recover::<TestStm>(
-                dir.path(),
-                CLUSTERED,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |_| {},
-                ChangeLogCapacities::default(),
-            )
-            .await;
-            match result {
-                Err(RecoveryError::SuperblockIdentityMismatch { field, .. }) => {
-                    assert_eq!(field, expected_field);
-                }
-                Err(other) => panic!("expected an identity mismatch, got {other}"),
-                Ok(_) => panic!("expected {expected_field} mismatch to refuse boot"),
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn given_a_recorded_configuration_the_roster_does_not_derive_when_recovering_should_refuse_boot()
-     {
-        let configured = |group: u64, nodes: &[u8]| {
-            let incarnations: Vec<_> = nodes
-                .iter()
-                .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
-                .collect();
-            VsrState {
-                configuration: Some(Box::new(RecordedConfiguration {
-                    group,
-                    partition_incarnation: 0,
-                    configuration: GroupConfiguration::new(
-                        ConfigurationEpoch::from(1),
-                        ReplicaSet::new(nodes).expect("members"),
-                        &incarnations,
-                    )
-                    .expect("configuration"),
-                })),
-                ..vsr_state_with_checkpoint(0, 0)
-            }
-        };
-        let cases = [
-            // The roster derives epoch 0, so a record ahead of it is stale
-            // bootstrap input or another cluster's history.
-            (
-                configured(METADATA_GROUP, &[0, 1, 2]),
-                IdentityField::ConfigurationEpoch,
-            ),
-            (
-                configured(METADATA_GROUP, &[2, 0, 1]),
-                IdentityField::ConfigurationEpoch,
-            ),
-            (configured(7, &[0, 1, 2]), IdentityField::ConfigurationGroup),
-        ];
-
-        for (state, expected_field) in cases {
-            let dir = tempdir().unwrap();
-            let metadata_dir = dir.path().join("metadata");
-            std::fs::create_dir_all(&metadata_dir).unwrap();
-            {
-                let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-                superblock.write(&state.to_bytes()).await.unwrap();
-            }
-
-            let result = recover::<TestStm>(
-                dir.path(),
-                CLUSTERED,
-                journal::prepare_journal::DEFAULT_SLOT_COUNT,
-                CLIENTS_TABLE_MAX,
-                |_| {},
-                ChangeLogCapacities::default(),
-            )
-            .await;
-            match result {
-                Err(RecoveryError::SuperblockIdentityMismatch { field, .. }) => {
-                    assert_eq!(field, expected_field);
-                }
-                Err(other) => panic!("expected a configuration mismatch, got {other}"),
-                Ok(_) => panic!("expected {expected_field} mismatch to refuse boot"),
-            }
-        }
-    }
-
-    #[compio::test]
-    async fn recover_refuses_a_snapshot_from_another_format_version() {
-        // A snapshot shape is only as trustworthy as the version stamped on it, so a
-        // foreign one refuses boot rather than restoring whatever msgpack happens to
-        // make of the bytes. Everything else about the directory is healthy: the
-        // superblock pairs with the file on disk, so the refusal can only be the
-        // version.
-        const CHECKPOINT_OP: u64 = 42;
-        let mut snapshot = protected_snapshot(CHECKPOINT_OP);
-        snapshot.snapshot_mut().version = SNAPSHOT_FORMAT_VERSION + 1;
-        let foreign = snapshot.encode().unwrap();
-
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let state = vsr_state_with_checkpoint(CHECKPOINT_OP, checkpoint_checksum(&foreign));
-        IggySnapshot::write_durably(&metadata_dir.join("snapshot.bin"), foreign)
-            .await
-            .unwrap();
-        {
-            let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-            superblock.write(&state.to_bytes()).await.unwrap();
-        }
-
-        match recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        {
-            Err(RecoveryError::Snapshot(SnapshotError::UnsupportedFormatVersion {
-                found,
-                expected,
-            })) => {
-                assert_eq!(found, SNAPSHOT_FORMAT_VERSION + 1);
-                assert_eq!(expected, SNAPSHOT_FORMAT_VERSION);
-            }
-            Err(other) => panic!("expected a format-version refusal, got {other}"),
-            Ok(_) => panic!("expected a foreign format version to refuse boot"),
-        }
-    }
-
-    #[compio::test]
-    async fn recover_pairs_the_checkpoint_against_the_bytes_on_disk() {
-        // The pairing checksum is taken over the file's bytes, never over a re-encode
-        // of the decoded snapshot. Re-encoding would tie recovery to
-        // decode-then-encode staying byte-identical across every serde and rmp
-        // release, and a divergence there would refuse boot on every checkpointed node
-        // with its WAL prefix already drained.
-        //
-        // Canonical bytes cannot show that: they re-encode byte-identically (pinned by
-        // `populated_snapshot_reencode_and_checksum_are_stable`), so both candidate
-        // checksums agree and the assertion holds either way. This file is instead
-        // noncanonical but decodable, carrying the version in a `u32` marker that
-        // `read_int` accepts and a re-encode collapses back to a fixint, so hashing a
-        // re-encode gives a different checksum and the test can fail.
-        const CHECKPOINT_OP: u64 = 42;
-        let canonical = protected_snapshot(CHECKPOINT_OP).encode().unwrap();
-        let on_disk = with_wide_version_marker(&canonical);
-
-        // Both halves of "noncanonical but decodable", so this cannot pass vacuously.
-        assert_ne!(
-            on_disk, canonical,
-            "the file must not be byte-identical to the canonical encoding"
-        );
-        let round_tripped = MetadataSnapshot::decode(&on_disk)
-            .expect("a wide version marker must still decode")
-            .encode()
-            .unwrap();
-        assert_ne!(
-            checkpoint_checksum(&on_disk),
-            checkpoint_checksum(&round_tripped),
-            "the two candidate checksums must differ, or this proves nothing"
-        );
-
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let checksum = checkpoint_checksum(&on_disk);
-        IggySnapshot::write_durably(&metadata_dir.join("snapshot.bin"), on_disk)
-            .await
-            .unwrap();
-        let state = vsr_state_with_checkpoint(CHECKPOINT_OP, checksum);
-        {
-            let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-            superblock.write(&state.to_bytes()).await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(recovered.snapshot_checkpoint.0, CHECKPOINT_OP);
-        assert_eq!(
-            recovered.snapshot_checkpoint.1, checksum,
-            "the verified pairing must be the checksum of the bytes on disk"
-        );
-    }
-
-    /// Re-encode a snapshot's leading `version` as an explicit msgpack `u32` marker
-    /// instead of the canonical fixint: same value, five bytes instead of one.
-    ///
-    /// `rmp` reads it back through the same `read_int` the peek uses, and a re-encode
-    /// canonicalizes it away, which is what makes it a probe for "did recovery hash
-    /// the file or its own re-encode".
-    fn with_wide_version_marker(canonical: &[u8]) -> Vec<u8> {
-        let mut cursor = canonical;
-        rmp::decode::read_array_len(&mut cursor).expect("a snapshot encodes as an array");
-        let array_header = canonical.len() - cursor.len();
-        let version: u32 =
-            rmp::decode::read_int(&mut cursor).expect("version is the first element");
-        let version_len = canonical.len() - cursor.len() - array_header;
-
-        let mut wide = Vec::with_capacity(canonical.len() + 4);
-        wide.extend_from_slice(&canonical[..array_header]);
-        rmp::encode::write_u32(&mut wide, version).expect("writing to a Vec cannot fail");
-        wide.extend_from_slice(&canonical[array_header + version_len..]);
-        wide
-    }
-
-    #[compio::test]
-    async fn recover_accepts_matching_superblock_identity() {
-        // The fence must not brick the healthy case it guards: the replica's own
-        // record boots, so the mismatch arm above is proving identity and not just
-        // that any record refuses.
-        let dir = tempdir().unwrap();
-        let metadata_dir = dir.path().join("metadata");
-        std::fs::create_dir_all(&metadata_dir).unwrap();
-        let state = vsr_state_with_checkpoint(0, 0);
-        {
-            let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
-            superblock.write(&state.to_bytes()).await.unwrap();
-        }
-
-        let recovered = recover::<TestStm>(
-            dir.path(),
-            CLUSTERED,
-            journal::prepare_journal::DEFAULT_SLOT_COUNT,
-            CLIENTS_TABLE_MAX,
-            |_| {},
-            ChangeLogCapacities::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(recovered.recovered_state, Some(state));
-    }
-
-    #[test]
-    fn given_an_admitted_learner_when_restoring_should_check_the_group_without_granting_a_vote() {
-        let identity = ReplicaIdentity {
-            replica_id: 3,
-            ..CLUSTERED
-        };
-        let mut state = VsrState {
-            replica_id: 3,
-            ..vsr_state_with_checkpoint(0, 0)
-        };
-        let dir = Path::new("metadata");
-        assert!(verify_configuration(&state, identity, true, dir).is_ok());
-        assert!(matches!(
-            verify_configuration(&state, identity, false, dir),
-            Err(RecoveryError::SuperblockIdentityMismatch {
-                field: IdentityField::ReplicaId,
-                ..
-            })
-        ));
-        state.configuration = Some(Box::new(RecordedConfiguration {
-            group: 7,
-            partition_incarnation: 0,
-            configuration: GroupConfiguration::derived(ReplicaSet::all(3)),
-        }));
-        assert!(matches!(
-            verify_configuration(&state, identity, true, dir),
-            Err(RecoveryError::SuperblockIdentityMismatch {
-                field: IdentityField::ConfigurationGroup,
-                ..
-            })
-        ));
-    }
+    // No second directory sync: a power loss can bring back a removed file, and
+    // the next boot removes it again.
+    Ok(())
 }
+
+/// Whether `name` is the name of a segment file or of the temporary file of
+/// its write, the two names that a segment write creates.
+fn is_segment_write_file_name(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix(SEGMENT_FILE_PREFIX)
+        .and_then(|rest| rest.get(..SEGMENT_ID_HEX_DIGITS))
+        .and_then(|digits| u64::from_str_radix(digits, SEGMENT_ID_RADIX).ok())
+    else {
+        return false;
+    };
+    // `from_str_radix` also takes a sign and upper case, which a segment
+    // write never puts in a name.
+    let segment = segment_file_name(id);
+    name == segment || temporary_path(Path::new(&segment)).as_os_str() == name
+}
+
+#[cfg(test)]
+mod tests;

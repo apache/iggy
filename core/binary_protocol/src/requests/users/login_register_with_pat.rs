@@ -40,9 +40,15 @@ use secrecy::{ExposeSecret, SecretString};
 /// ```
 #[derive(Debug, Clone)]
 pub struct LoginRegisterWithPatRequest {
+    /// Protocol and build version of the client, decoded first so that the server can refuse an
+    /// incompatible client before the rest.
     pub version_info: ClientVersionInfo,
+    /// Secret that the client keeps for the session, to bind later connections with
+    /// `BindSession`.
     pub bind_secret: BindSecret,
+    /// The personal access token, at most 255 bytes.
     pub token: SecretString,
+    /// Client context text, `None` when its length is 0.
     pub client_context: Option<String>,
 }
 
@@ -64,12 +70,18 @@ impl WireEncode for LoginRegisterWithPatRequest {
             u8::try_from(token.len()).is_ok(),
             "token exceeds u8 length prefix; callers must validate before encoding"
         );
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers keep a token within 255 bytes, which the `debug_assert!` above checks"
+        )]
         buf.put_u8(token.len() as u8);
         buf.put_slice(token.as_bytes());
         match &self.client_context {
             Some(c) => {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a client context is a short client description, far below `u32::MAX` bytes"
+                )]
                 buf.put_u32_le(c.len() as u32);
                 buf.put_slice(c.as_bytes());
             }

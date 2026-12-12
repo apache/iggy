@@ -28,6 +28,7 @@ use std::{
     time::Duration,
 };
 
+/// Microseconds in one second.
 pub const SEC_IN_MICRO: u64 = 1_000_000;
 
 /// A struct for representing time durations with various utility functions.
@@ -65,49 +66,80 @@ pub struct IggyDuration {
 }
 
 impl IggyDuration {
-    pub const ONE_SECOND: IggyDuration = IggyDuration {
+    /// A duration of one second.
+    pub const ONE_SECOND: Self = Self {
         duration: Duration::from_secs(1),
     };
 }
 
 impl IggyDuration {
-    pub fn new(duration: Duration) -> IggyDuration {
-        IggyDuration { duration }
+    /// Wraps a `Duration`, zero included.
+    #[must_use]
+    pub const fn new(duration: Duration) -> Self {
+        Self { duration }
     }
 
-    pub fn new_from_secs(secs: u64) -> IggyDuration {
-        IggyDuration {
+    /// A duration of `secs` whole seconds.
+    #[must_use]
+    pub const fn new_from_secs(secs: u64) -> Self {
+        Self {
             duration: Duration::from_secs(secs),
         }
     }
 
+    /// The duration as `humantime` text, for example `1h 1m 1s`. This is also
+    /// the `Display` form.
+    #[must_use]
     pub fn as_human_time_string(&self) -> String {
         format!("{}", format_duration(self.duration))
     }
 
-    pub fn as_secs(&self) -> u32 {
+    /// Whole seconds. A duration of `u32::MAX` seconds (about 136 years) or
+    /// more keeps only the low 32 bits.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the public signature returns u32 seconds, and no setting is 136 years or longer"
+    )]
+    pub const fn as_secs(&self) -> u32 {
         self.duration.as_secs() as u32
     }
 
-    pub fn as_secs_f64(&self) -> f64 {
+    /// Seconds as a float, with the fraction.
+    #[must_use]
+    pub const fn as_secs_f64(&self) -> f64 {
         self.duration.as_secs_f64()
     }
 
-    pub fn as_micros(&self) -> u64 {
+    /// Whole microseconds, the unit of the wire and of serde. A duration above
+    /// `u64::MAX` microseconds (about 584,000 years) keeps only the low 64 bits.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "u64 microseconds hold about 584,000 years, far above any duration in use"
+    )]
+    pub const fn as_micros(&self) -> u64 {
         self.duration.as_micros() as u64
     }
 
-    pub fn get_duration(&self) -> Duration {
+    /// The wrapped `Duration`.
+    #[must_use]
+    pub const fn get_duration(&self) -> Duration {
         self.duration
     }
 
-    pub fn is_zero(&self) -> bool {
+    /// Whether the duration is zero, which many settings read as disabled or
+    /// unlimited.
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
         self.duration.is_zero()
     }
 
-    pub fn abs_diff(&self, other: IggyDuration) -> IggyDuration {
+    /// The absolute difference between two durations.
+    #[must_use]
+    pub const fn abs_diff(&self, other: Self) -> Self {
         let diff = self.duration.abs_diff(other.duration);
-        IggyDuration { duration: diff }
+        Self { duration: diff }
     }
 }
 
@@ -117,11 +149,11 @@ impl FromStr for IggyDuration {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = &s.to_lowercase();
         if s == "0" || s == "unlimited" || s == "disabled" || s == "none" {
-            Ok(IggyDuration {
+            Ok(Self {
                 duration: Duration::new(0, 0),
             })
         } else {
-            Ok(IggyDuration {
+            Ok(Self {
                 duration: humantime::parse_duration(s)?,
             })
         }
@@ -130,20 +162,20 @@ impl FromStr for IggyDuration {
 
 impl From<Option<u64>> for IggyDuration {
     fn from(duration_us: Option<u64>) -> Self {
-        match duration_us {
-            Some(value) => IggyDuration {
-                duration: Duration::from_micros(value),
-            },
-            None => IggyDuration {
+        duration_us.map_or_else(
+            || Self {
                 duration: Duration::new(0, 0),
             },
-        }
+            |value| Self {
+                duration: Duration::from_micros(value),
+            },
+        )
     }
 }
 
 impl From<u64> for IggyDuration {
     fn from(value: u64) -> Self {
-        IggyDuration {
+        Self {
             duration: Duration::from_micros(value),
         }
     }
@@ -151,7 +183,7 @@ impl From<u64> for IggyDuration {
 
 impl From<Duration> for IggyDuration {
     fn from(duration: Duration) -> Self {
-        IggyDuration { duration }
+        Self { duration }
     }
 }
 
@@ -164,14 +196,14 @@ impl From<HumanDuration> for IggyDuration {
 }
 
 impl From<IggyDuration> for u64 {
-    fn from(iggy_duration: IggyDuration) -> u64 {
-        iggy_duration.duration.as_micros() as u64
+    fn from(iggy_duration: IggyDuration) -> Self {
+        iggy_duration.as_micros()
     }
 }
 
 impl Default for IggyDuration {
     fn default() -> Self {
-        IggyDuration {
+        Self {
             duration: Duration::new(0, 0),
         }
     }
@@ -184,10 +216,10 @@ impl Display for IggyDuration {
 }
 
 impl Add for IggyDuration {
-    type Output = IggyDuration;
+    type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
-        IggyDuration {
+        Self {
             duration: self.duration + rhs.duration,
         }
     }
@@ -212,7 +244,7 @@ impl Serialize for IggyDuration {
 struct IggyDurationVisitor;
 
 impl<'de> Deserialize<'de> for IggyDuration {
-    fn deserialize<D>(deserializer: D) -> Result<IggyDuration, D::Error>
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -278,41 +310,62 @@ pub enum NonZeroDurationError {
 }
 
 impl NonZeroIggyDuration {
-    pub const ONE_SECOND: NonZeroIggyDuration = NonZeroIggyDuration {
+    /// A duration of one second.
+    pub const ONE_SECOND: Self = Self {
         duration: IggyDuration::ONE_SECOND,
     };
 
+    /// Wraps a `Duration` that is at least one microsecond.
+    ///
+    /// # Errors
+    ///
+    /// [`NonZeroDurationError::Zero`] for zero, and
+    /// [`NonZeroDurationError::SubMicrosecond`] for a duration shorter than one
+    /// microsecond.
     pub fn new(duration: Duration) -> Result<Self, NonZeroDurationError> {
         IggyDuration::new(duration).try_into()
     }
 
-    pub fn get(&self) -> IggyDuration {
+    /// The duration as an `IggyDuration`.
+    #[must_use]
+    pub const fn get(&self) -> IggyDuration {
         self.duration
     }
 
-    pub fn get_duration(&self) -> Duration {
+    /// The wrapped `Duration`.
+    #[must_use]
+    pub const fn get_duration(&self) -> Duration {
         self.duration.get_duration()
     }
 
+    /// The duration as `humantime` text, as [`IggyDuration::as_human_time_string`].
+    #[must_use]
     pub fn as_human_time_string(&self) -> String {
         self.duration.as_human_time_string()
     }
 
-    pub fn as_secs(&self) -> u32 {
+    /// Whole seconds, as [`IggyDuration::as_secs`].
+    #[must_use]
+    pub const fn as_secs(&self) -> u32 {
         self.duration.as_secs()
     }
 
-    pub fn as_secs_f64(&self) -> f64 {
+    /// Seconds as a float, with the fraction.
+    #[must_use]
+    pub const fn as_secs_f64(&self) -> f64 {
         self.duration.as_secs_f64()
     }
 
-    pub fn as_micros(&self) -> u64 {
+    /// Whole microseconds, as [`IggyDuration::as_micros`].
+    #[must_use]
+    pub const fn as_micros(&self) -> u64 {
         self.duration.as_micros()
     }
 
     /// The gap between two non-zero durations is zero when they are equal, so the
     /// result is an `IggyDuration`.
-    pub fn abs_diff(&self, other: NonZeroIggyDuration) -> IggyDuration {
+    #[must_use]
+    pub const fn abs_diff(&self, other: Self) -> IggyDuration {
         self.duration.abs_diff(other.duration)
     }
 }
@@ -320,11 +373,11 @@ impl NonZeroIggyDuration {
 impl Display for NonZeroDurationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            NonZeroDurationError::Zero => write!(f, "duration must be greater than zero"),
-            NonZeroDurationError::SubMicrosecond => {
+            Self::Zero => write!(f, "duration must be greater than zero"),
+            Self::SubMicrosecond => {
                 write!(f, "duration must be at least one microsecond")
             }
-            NonZeroDurationError::InvalidFormat(error) => write!(f, "invalid duration: {error}"),
+            Self::InvalidFormat(error) => write!(f, "invalid duration: {error}"),
         }
     }
 }
@@ -332,15 +385,15 @@ impl Display for NonZeroDurationError {
 impl Error for NonZeroDurationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            NonZeroDurationError::Zero | NonZeroDurationError::SubMicrosecond => None,
-            NonZeroDurationError::InvalidFormat(error) => Some(error),
+            Self::Zero | Self::SubMicrosecond => None,
+            Self::InvalidFormat(error) => Some(error),
         }
     }
 }
 
 impl From<humantime::DurationError> for NonZeroDurationError {
     fn from(error: humantime::DurationError) -> Self {
-        NonZeroDurationError::InvalidFormat(error)
+        Self::InvalidFormat(error)
     }
 }
 
@@ -358,7 +411,7 @@ impl TryFrom<IggyDuration> for NonZeroIggyDuration {
             return Err(NonZeroDurationError::SubMicrosecond);
         }
 
-        Ok(NonZeroIggyDuration { duration })
+        Ok(Self { duration })
     }
 }
 
@@ -407,10 +460,10 @@ impl Display for NonZeroIggyDuration {
 }
 
 impl Add for NonZeroIggyDuration {
-    type Output = NonZeroIggyDuration;
+    type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
-        NonZeroIggyDuration {
+        Self {
             duration: self.duration + rhs.duration,
         }
     }
@@ -428,7 +481,7 @@ impl Serialize for NonZeroIggyDuration {
 struct NonZeroIggyDurationVisitor;
 
 impl<'de> Deserialize<'de> for NonZeroIggyDuration {
-    fn deserialize<D>(deserializer: D) -> Result<NonZeroIggyDuration, D::Error>
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -472,7 +525,7 @@ mod tests {
 
     #[test]
     fn test_long_duration_as_human_time_string() {
-        let duration = Duration::new(36611233, 0); // 1year 1month 28days 1hour 13minutes 37seconds
+        let duration = Duration::new(36_611_233, 0); // 1year 1month 28days 1hour 13minutes 37seconds
         let iggy_duration = IggyDuration::new(duration);
         assert_eq!(
             iggy_duration.as_human_time_string(),
