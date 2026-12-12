@@ -742,3 +742,55 @@ input.search {
 .inline-form button {
   margin-left: auto;
 }
+
+.change-filters {
+  margin-bottom: 1.25rem;
+}
+
+.change-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+td .ordinal {
+  display: block;
+  font-size: 0.75rem;
+}
+
+.record-button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+}
+
+.record-button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--accent);
+}
+
+.option-row {
+  margin-bottom: 0.75rem;
+}
+
+.option-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.option-heading .badge {
+  margin-left: 0;
+}
+
+.option-heading button {
+  margin-left: auto;
+}

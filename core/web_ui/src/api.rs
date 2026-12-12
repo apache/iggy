@@ -21,9 +21,10 @@ use std::rc::Rc;
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use web_sys::RequestRedirect;
+use web_sys::{AbortController, AbortSignal, RequestRedirect};
 
 use crate::auth::Session;
+use crate::changes::MetadataChanges;
 use crate::models::{
     CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions, IdentityInfo,
     LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, Topic,
@@ -146,6 +147,13 @@ impl ApiClient {
 
     pub async fn user(&self, user_id: u32) -> Result<UserInfoDetails, ApiError> {
         self.get(&format!("/users/{user_id}"), &[]).await
+    }
+
+    pub async fn metadata_changes(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<MetadataChanges, ApiError> {
+        self.get("/metadata/changes", query).await
     }
 
     pub async fn stats(&self) -> Result<Stats, ApiError> {
@@ -295,8 +303,12 @@ impl ApiClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, ApiError> {
-        let builder =
-            Request::get(&url(path)).query(query.iter().map(|(key, value)| (*key, value.as_str())));
+        // Lives until the body is read, so dropping this future, as a
+        // cancelled task or resource does, also stops the browser's request.
+        let abort = AbortOnDrop::new();
+        let builder = Request::get(&url(path))
+            .query(query.iter().map(|(key, value)| (*key, value.as_str())))
+            .abort_signal(abort.signal().as_ref());
         decode(self.send(builder).await?).await
     }
 
@@ -330,6 +342,30 @@ impl ApiClient {
         match &self.access_token {
             Some(token) => builder.header("Authorization", &format!("Bearer {token}")),
             None => builder,
+        }
+    }
+}
+
+/// Aborts its request when dropped. Aborting a request that already
+/// finished does nothing.
+struct AbortOnDrop(Option<AbortController>);
+
+impl AbortOnDrop {
+    /// Without `AbortController` the request still runs, it just cannot be
+    /// stopped early.
+    fn new() -> Self {
+        Self(AbortController::new().ok())
+    }
+
+    fn signal(&self) -> Option<AbortSignal> {
+        self.0.as_ref().map(AbortController::signal)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.0 {
+            controller.abort();
         }
     }
 }

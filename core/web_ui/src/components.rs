@@ -22,11 +22,29 @@ use web_sys::wasm_bindgen::JsCast;
 
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::models::UserInfoDetails;
 use crate::settings::UiSettings;
 use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
     use_context()
+}
+
+/// The signed-in user's details, loaded by the dashboard layout. `None`
+/// while loading, `Some(None)` when they could not be read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurrentUser(pub Resource<Option<UserInfoDetails>>);
+
+impl CurrentUser {
+    /// Whether to offer the metadata change log, `None` while loading. If
+    /// the details could not be read, the page opens and the server decides.
+    pub fn can_read_metadata_changes(self) -> Option<bool> {
+        self.0.read().as_ref().map(|details| {
+            details
+                .as_ref()
+                .is_none_or(UserInfoDetails::can_read_metadata_changes)
+        })
+    }
 }
 
 /// Bumped by the refresh timer and the Refresh button.

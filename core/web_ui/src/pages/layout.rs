@@ -22,7 +22,7 @@ use gloo_timers::future::TimeoutFuture;
 
 use crate::Route;
 use crate::api::{self, ApiClient};
-use crate::components::{Logo, OpenModals, RefreshTick, use_session, use_settings};
+use crate::components::{CurrentUser, Logo, OpenModals, RefreshTick, use_session, use_settings};
 
 use super::topic::UnconfirmedPartitions;
 
@@ -82,11 +82,15 @@ pub fn DashboardLayout() -> Element {
         }
     });
 
+    // Reloads on every refresh tick, so a permission change, such as a
+    // `manage_servers` grant, shows without reloading the page.
     let user = use_resource(move || async move {
+        let _tick = refresh();
         let user_id = session.read().as_ref()?.user_id;
-        let client = ApiClient::new(session.read().as_ref());
+        let client = ApiClient::tracked(session.read().as_ref());
         client.user(user_id).await.ok()
     });
+    let current_user = use_context_provider(|| CurrentUser(user));
 
     let sign_out = move |_| {
         let client = ApiClient::new(session.peek().as_ref());
@@ -106,6 +110,7 @@ pub fn DashboardLayout() -> Element {
         return rsx! {};
     }
 
+    let can_read_changes = current_user.can_read_metadata_changes() == Some(true);
     let username = user
         .read()
         .as_ref()
@@ -122,6 +127,9 @@ pub fn DashboardLayout() -> Element {
                     Link { class: "nav-link", active_class: "active", to: Route::Overview {}, "Overview" }
                     Link { class: "nav-link", active_class: "active", to: Route::Streams {}, "Streams" }
                     Link { class: "nav-link", active_class: "active", to: Route::Users {}, "Users" }
+                    if can_read_changes {
+                        Link { class: "nav-link", active_class: "active", to: Route::Changes {}, "Metadata changes" }
+                    }
                     Link { class: "nav-link", active_class: "active", to: Route::WebUiSettings {}, "Settings" }
                 }
                 div { class: "sidebar-footer",

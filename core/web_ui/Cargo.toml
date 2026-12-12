@@ -35,9 +35,11 @@ gloo-timers = { workspace = true }
 js-sys = { workspace = true }
 roxmltree = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
 web-sys = { workspace = true, features = [
+    "AbortController",
+    "AbortSignal",
     "Document",
     "Element",
     "EventTarget",
@@ -46,6 +48,9 @@ web-sys = { workspace = true, features = [
     "Storage",
     "StorageEvent",
 ] }
+
+[dev-dependencies]
+futures = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 iggy_common = { workspace = true }
