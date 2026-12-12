@@ -36,10 +36,20 @@ pub struct CoordinatorConfig {
 /// until I/O and completion delivery end, even if their caller disconnects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeferredPollConfig {
+    /// Longest wait of a deferred poll or readiness wait, in microseconds. A
+    /// longer requested wait is cut to it.
     pub max_wait_us: u64,
+    /// Deferred polls and readiness waits parked on the shard. A request
+    /// above it is refused with `DeferredPollCapacityExceeded`.
     pub max_pending: usize,
+    /// The part of `max_pending` that one session holds, or one user for an
+    /// HTTP request without a session.
     pub max_pending_per_session: usize,
+    /// Most bytes that one deferred disk read reserves, and the reply limit
+    /// of a deferred poll, in bytes.
     pub max_read_bytes: usize,
+    /// Most bytes that all deferred disk reads of the shard reserve together.
+    /// A read that finds no room waits for it.
     pub max_inflight_bytes: usize,
 }
 

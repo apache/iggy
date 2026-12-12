@@ -103,15 +103,19 @@ impl Drop for Slot {
         if Instant::now() < free_at
             && let Ok(runtime) = Handle::try_current()
         {
-            runtime.spawn(async move {
+            drop(runtime.spawn(async move {
                 sleep_until(free_at).await;
                 drop(permit);
-            });
+            }));
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -73,46 +73,46 @@ async fn login_matrix(
     concurrent_scenario::run_login(harness, transport, path_type, use_barrier).await;
 }
 
-fn tcp() -> TransportProtocol {
+const fn tcp() -> TransportProtocol {
     TransportProtocol::Tcp
 }
 
-fn http() -> TransportProtocol {
+const fn http() -> TransportProtocol {
     TransportProtocol::Http
 }
 
-fn quic() -> TransportProtocol {
+const fn quic() -> TransportProtocol {
     TransportProtocol::Quic
 }
 
-fn websocket() -> TransportProtocol {
+const fn websocket() -> TransportProtocol {
     TransportProtocol::WebSocket
 }
 
-fn user() -> ResourceType {
+const fn user() -> ResourceType {
     ResourceType::User
 }
 
-fn stream() -> ResourceType {
+const fn stream() -> ResourceType {
     ResourceType::Stream
 }
 
-fn topic() -> ResourceType {
+const fn topic() -> ResourceType {
     ResourceType::Topic
 }
 
-fn partition() -> ResourceType {
+const fn partition() -> ResourceType {
     ResourceType::Partition
 }
 
-fn consumer_group() -> ResourceType {
+const fn consumer_group() -> ResourceType {
     ResourceType::ConsumerGroup
 }
 
-fn hot() -> ScenarioType {
+const fn hot() -> ScenarioType {
     ScenarioType::Hot
 }
 
-fn cold() -> ScenarioType {
+const fn cold() -> ScenarioType {
     ScenarioType::Cold
 }

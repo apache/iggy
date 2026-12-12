@@ -29,7 +29,7 @@ const CONSUMER1_KEEPALIVE_PINGS: u32 = 3;
 const CONSUMER1_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 fn assert_balanced_partition_distribution(cg: &ConsumerGroupDetails, expected_total: u32) {
-    let member_count = cg.members.len() as u32;
+    let member_count = u32::try_from(cg.members.len()).unwrap();
     assert!(member_count > 0, "No members in consumer group");
 
     let total: u32 = cg.members.iter().map(|m| m.partitions_count).sum();
@@ -569,6 +569,10 @@ async fn should_distribute_remainder_fairly_with_uneven_ratio(harness: &TestHarn
         .unwrap();
     join_cg(&client1).await;
 
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector keeps the clients connected, so they stay members of the consumer group"
+    )]
     let mut clients = vec![client1];
     for _ in 2..=4 {
         let client = harness.new_client().await.unwrap();
@@ -643,6 +647,10 @@ async fn should_collect_excess_from_multiple_overassigned_members(harness: &Test
     let total: u32 = cg.members.iter().map(|m| m.partitions_count).sum();
     assert_eq!(total, 16);
 
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector keeps the clients connected, so they stay members of the consumer group"
+    )]
     let mut new_clients = Vec::new();
     for _ in 3..=8 {
         let client = harness.new_client().await.unwrap();
@@ -696,6 +704,10 @@ async fn should_not_starve_any_member_in_large_scale_rebalance(harness: &TestHar
     let cg = get_consumer_group(&root_client).await;
     assert_eq!(cg.members[0].partitions_count, 24);
 
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector keeps the clients connected, so they stay members of the consumer group"
+    )]
     let mut all_clients = vec![first_client];
     for _ in 2..=8 {
         let client = harness.new_client().await.unwrap();

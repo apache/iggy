@@ -386,7 +386,7 @@ impl ShadowTopics {
             if state.links.remove(origin).is_some() || read {
                 shard.metrics().set_geo_shadow_topics_stale(origin, 0);
             }
-            state.listings.remove(origin);
+            let _: Option<Listing> = state.listings.remove(origin);
         }
         let peers: Vec<PeerTopics> = peer_topics(shard)
             .into_iter()
@@ -664,7 +664,7 @@ fn record_listing(
     let gone: BTreeSet<TopicKey> = listing.gone.into_iter().collect();
     view.missing_since.retain(|key, _| gone.contains(key));
     for key in gone {
-        view.missing_since.entry(key).or_insert(now);
+        let _: &mut u64 = view.missing_since.entry(key).or_insert(now);
     }
     for key in listing.unlisted {
         if reported.insert(Report::Unlisted {
@@ -823,7 +823,7 @@ where
         for (key, found) in read {
             match found {
                 TopicRead::Found(object) => {
-                    view.objects.insert(
+                    let _: Option<Seen> = view.objects.insert(
                         key,
                         Seen {
                             object: Some(object),
@@ -833,7 +833,7 @@ where
                 }
                 // Gone between the listing and the read.
                 TopicRead::Missing => {
-                    view.objects.remove(&key);
+                    let _: Option<Seen> = view.objects.remove(&key);
                 }
                 TopicRead::Invalid(error) => {
                     let report = Report::Invalid {
@@ -848,7 +848,7 @@ where
                             "a geo topic object of a peer does not decode; its topic is not adopted"
                         );
                     }
-                    view.objects.insert(
+                    let _: Option<Seen> = view.objects.insert(
                         key,
                         Seen {
                             object: None,
@@ -939,7 +939,18 @@ where
                 ShadowTopicRequest::AddPartitions { target, .. } => {
                     Some((target.stream_id, target.topic_id))
                 }
-                _ => None,
+                ShadowTopicRequest::CreateStream { .. }
+                | ShadowTopicRequest::RenameStream { .. }
+                | ShadowTopicRequest::RemoveStream { .. }
+                | ShadowTopicRequest::AdoptTopic { .. }
+                | ShadowTopicRequest::DetachTopic { .. }
+                | ShadowTopicRequest::RemoveTopic { .. }
+                | ShadowTopicRequest::RestoreStream { .. }
+                | ShadowTopicRequest::RestoreTopic { .. }
+                | ShadowTopicRequest::SetReadCache { .. }
+                | ShadowTopicRequest::FollowSuccessor { .. }
+                | ShadowTopicRequest::SetGeoMode { .. }
+                | ShadowTopicRequest::RestorePartitions { .. } => None,
             };
             if let Some(grown) = growing {
                 growths.resume_after = Some(grown);
@@ -960,7 +971,7 @@ where
                     // not, as a growth that needs fewer partitions than are
                     // left under the cap.
                     if let Some(grown) = growing {
-                        growths.refused.insert(grown);
+                        let _: bool = growths.refused.insert(grown);
                         continue;
                     }
                     if adopting {
@@ -1378,14 +1389,14 @@ impl<'a> TopicChange<'a> {
 }
 
 /// The growth of the shadow topic `target` from `held` partitions toward
-/// the peer's `partition_count`, without the partition assignments that the
-/// metadata primary fills in. It adds at most [`MAX_PARTITIONS_PER_REQUEST`],
-/// the most that a create of partitions adds, and the metadata primary adds
-/// fewer when their assignments would not fit a prepare. The next growth
-/// adds the rest.
-fn growth(target: ShadowTopicTarget, partition_count: u32, held: usize) -> ShadowTopicRequest {
+/// the peer's `peer_partition_count`, without the partition assignments that
+/// the metadata primary fills in. It adds at most
+/// [`MAX_PARTITIONS_PER_REQUEST`], the most that a create of partitions adds,
+/// and the metadata primary adds fewer when their assignments would not fit a
+/// prepare. The next growth adds the rest.
+fn growth(target: ShadowTopicTarget, peer_partition_count: u32, held: usize) -> ShadowTopicRequest {
     let held = u32::try_from(held).unwrap_or(u32::MAX);
-    let added = partition_count
+    let added = peer_partition_count
         .saturating_sub(held)
         .min(MAX_PARTITIONS_PER_REQUEST);
     let partition_count = held + added;
@@ -1476,7 +1487,7 @@ fn note_absences(inner: &StreamsInner, peers: &mut BTreeMap<String, PeerView>, n
             };
             for (topic_id, topic) in &stream.topics {
                 if let Some(shadow) = topic.shadow.filter(|shadow| view.share.owns_topic(shadow)) {
-                    shadowed.insert(TopicKey {
+                    let _: bool = shadowed.insert(TopicKey {
                         stream_id: source.stream_id,
                         topic_id: topic_id as u64,
                         created_revision: shadow.created_revision,
@@ -1488,7 +1499,7 @@ fn note_absences(inner: &StreamsInner, peers: &mut BTreeMap<String, PeerView>, n
             .retain(|key, _| shadowed.contains(key) && !view.objects.contains_key(key));
         for key in shadowed {
             if !view.objects.contains_key(&key) {
-                view.missing_since.entry(key).or_insert(now);
+                let _: &mut u64 = view.missing_since.entry(key).or_insert(now);
             }
         }
     }
@@ -1642,10 +1653,10 @@ fn retire(
     tombstone_grace: u64,
     change: &mut TopicChange,
 ) -> Option<ShadowTopicRequest> {
-    let lineage = Lineage::of(inner, origin, view, sibling);
+    let read_lineage = Lineage::of(inner, origin, view, sibling);
     for (stream_id, stream) in shadow_streams_of(inner, origin) {
         let source = stream.shadow.as_ref()?;
-        let followed = lineage.filter(|lineage| lineage.follows(source.cluster_uid));
+        let followed = read_lineage.filter(|lineage| lineage.follows(source.cluster_uid));
         let follows = followed.is_some();
         for (topic_id, topic) in &stream.topics {
             let Some(shadow) = topic.shadow.filter(|shadow| view.share.owns_topic(shadow)) else {
@@ -1730,7 +1741,6 @@ fn retire(
 
 /// A stream create or rename, or a topic adoption, that committed metadata
 /// lacks for `origin`.
-#[allow(clippy::too_many_lines)]
 fn adopt(
     inner: &StreamsInner,
     origin: &str,
@@ -1750,24 +1760,7 @@ fn adopt(
         return None;
     }
     // The live objects of each peer stream, newest stream name last.
-    let mut streams: BTreeMap<u64, Vec<&TopicObject>> = BTreeMap::new();
-    for (key, seen) in &view.objects {
-        let Some(object) = seen
-            .object
-            .as_ref()
-            .filter(|object| object.is_live() && view.share.owns_object(object))
-        else {
-            continue;
-        };
-        if object.origin != origin || object.cluster_uid != cluster_uid {
-            reports.push(Report::Foreign {
-                origin: origin.to_owned(),
-                key: *key,
-            });
-            continue;
-        }
-        streams.entry(key.stream_id).or_default().push(object);
-    }
+    let streams = live_objects(origin, cluster_uid, view, reports);
     for (peer_stream_id, mut objects) in streams {
         objects.sort_by_key(|object| object.published_at);
         let newest = objects.last()?;
@@ -1863,6 +1856,36 @@ const fn geo_mode_of(geo_mode: TopicGeoMode) -> GeoMode {
         TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
         TopicGeoMode::GeoLink => GeoMode::GeoLink,
     }
+}
+
+/// The live objects of each stream of the peer `origin` that the pass read,
+/// by peer stream id. A live object of another origin or cluster than
+/// `cluster_uid` is reported, and left out.
+fn live_objects<'a>(
+    origin: &str,
+    cluster_uid: u128,
+    view: &'a PeerView,
+    reports: &mut Vec<Report>,
+) -> BTreeMap<u64, Vec<&'a TopicObject>> {
+    let mut streams: BTreeMap<u64, Vec<&TopicObject>> = BTreeMap::new();
+    for (key, seen) in &view.objects {
+        let Some(object) = seen
+            .object
+            .as_ref()
+            .filter(|object| object.is_live() && view.share.owns_object(object))
+        else {
+            continue;
+        };
+        if object.origin != origin || object.cluster_uid != cluster_uid {
+            reports.push(Report::Foreign {
+                origin: origin.to_owned(),
+                key: *key,
+            });
+            continue;
+        }
+        streams.entry(key.stream_id).or_default().push(object);
+    }
+    streams
 }
 
 /// The create of the shadow topic of `object`, without the partition
@@ -1987,4 +2010,8 @@ fn micros(duration: Duration) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names or discards results it does not assert on"
+)]
 mod tests;

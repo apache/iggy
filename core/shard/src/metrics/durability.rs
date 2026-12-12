@@ -30,19 +30,24 @@ impl ShardMetrics {
     /// and the retained bytes are levels of sleeping partitions too, so
     /// [`Self::set_partition_levels`] publishes them.
     pub fn record_persistence(&self, metrics: &partitions::PersistenceMetrics) {
-        self.partition_wal_queued_bytes
+        let _: i64 = self
+            .partition_wal_queued_bytes
             .set(i64::try_from(metrics.queued_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_in_flight_bytes
+        let _: i64 = self
+            .partition_wal_in_flight_bytes
             .set(i64::try_from(metrics.in_flight_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_checkpoints_pending
+        let _: i64 = self
+            .partition_wal_checkpoints_pending
             .set(i64::try_from(metrics.checkpoints_pending).unwrap_or(i64::MAX));
-        self.partition_wal_batches.inc_by(metrics.completed_batches);
-        self.partition_wal_prepares.inc_by(metrics.batched_prepares);
-        self.partition_wal_group_commit_waits
+        let _: u64 = self.partition_wal_batches.inc_by(metrics.completed_batches);
+        let _: u64 = self.partition_wal_prepares.inc_by(metrics.batched_prepares);
+        let _: u64 = self
+            .partition_wal_group_commit_waits
             .inc_by(metrics.group_commit_waits);
-        self.partition_wal_checkpoints
+        let _: u64 = self
+            .partition_wal_checkpoints
             .inc_by(metrics.completed_checkpoints);
-        self.partition_wal_errors.inc_by(metrics.failed_writes);
+        let _: u64 = self.partition_wal_errors.inc_by(metrics.failed_writes);
     }
 
     /// Fold one sweep's worth of replica socket-read deltas in.
@@ -53,8 +58,8 @@ impl ShardMetrics {
     /// shard that owns no plaintext replica link, which is what makes
     /// them identify the link shard.
     pub fn record_replica_reads(&self, metrics: &ReplicaReadMetrics) {
-        self.replica_socket_reads_total.inc_by(metrics.reads);
-        self.replica_inbound_frames_total.inc_by(metrics.frames);
+        let _: u64 = self.replica_socket_reads_total.inc_by(metrics.reads);
+        let _: u64 = self.replica_inbound_frames_total.inc_by(metrics.frames);
     }
 
     /// Count one Commit batch of `entries` entries that this shard sent.
@@ -79,12 +84,14 @@ impl ShardMetrics {
 
     /// Commit batch counts as `[batches sent, entries sent, batches received,
     /// entries received]`.
+    #[cfg(test)]
     #[must_use]
     pub fn commit_batch_counts(&self) -> [u64; 4] {
         self.commit_batches.values()
     }
 
     /// Reply batch counts, in the order of [`Self::commit_batch_counts`].
+    #[cfg(test)]
     #[must_use]
     pub fn commit_reply_batch_counts(&self) -> [u64; 4] {
         self.commit_reply_batches.values()
@@ -95,15 +102,20 @@ impl ShardMetrics {
     /// Bundles, preambles and their refusals live on shard 0 only, so the
     /// other shards report zero there.
     pub fn record_replica_link_stats(&self, stats: &ReplicaLinkMetrics) {
-        self.replica_bundle_teardowns_total
+        let _: u64 = self
+            .replica_bundle_teardowns_total
             .inc_by(stats.bundle_teardowns);
-        self.replica_preamble_refusals_total
+        let _: u64 = self
+            .replica_preamble_refusals_total
             .inc_by(stats.preamble_refusals);
-        self.replica_handshake_failures_total
+        let _: u64 = self
+            .replica_handshake_failures_total
             .inc_by(stats.handshake_failures);
-        self.replica_outbound_drops_total
+        let _: u64 = self
+            .replica_outbound_drops_total
             .inc_by(stats.outbound_drops);
-        self.replica_bundles_up
+        let _: i64 = self
+            .replica_bundles_up
             .set(i64::try_from(stats.bundles_up).unwrap_or(i64::MAX));
     }
 
@@ -112,9 +124,11 @@ impl ShardMetrics {
     /// backup keeps up, so a nonzero value on a run with no fault means that
     /// flow control held prepares back.
     pub fn record_replication(&self, stats: ReplicationStats) {
-        self.replication_live_refusals_total
+        let _: u64 = self
+            .replication_live_refusals_total
             .inc_by(stats.live_refusals);
-        self.replication_replayed_prepares_total
+        let _: u64 = self
+            .replication_replayed_prepares_total
             .inc_by(stats.replayed);
     }
 
@@ -307,9 +321,11 @@ impl ShardMetrics {
     }
 
     pub(crate) fn set_partition_io_limits(&self, capacity: usize, bytes_max: usize) {
-        self.partition_io_capacity
+        let _: i64 = self
+            .partition_io_capacity
             .set(i64::try_from(capacity).unwrap_or(i64::MAX));
-        self.partition_io_bytes_max
+        let _: i64 = self
+            .partition_io_bytes_max
             .set(i64::try_from(bytes_max).unwrap_or(i64::MAX));
     }
 
@@ -329,15 +345,20 @@ impl ShardMetrics {
         waiting: usize,
         quarantined: usize,
     ) {
-        self.partition_io_active_jobs
+        let _: i64 = self
+            .partition_io_active_jobs
             .set(i64::try_from(active).unwrap_or(i64::MAX));
-        self.partition_io_queued_results
+        let _: i64 = self
+            .partition_io_queued_results
             .set(i64::try_from(queued).unwrap_or(i64::MAX));
-        self.partition_io_charged_bytes
+        let _: i64 = self
+            .partition_io_charged_bytes
             .set(i64::try_from(bytes).unwrap_or(i64::MAX));
-        self.partition_io_wait_depth
+        let _: i64 = self
+            .partition_io_wait_depth
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
-        self.partition_io_quarantined_jobs
+        let _: i64 = self
+            .partition_io_quarantined_jobs
             .set(i64::try_from(quarantined).unwrap_or(i64::MAX));
     }
 
@@ -347,46 +368,58 @@ impl ShardMetrics {
     /// multiply by the partition count on every replica, so this is the only
     /// place an operator can see the real cost of raising them.
     pub fn set_partition_levels(&self, levels: &partitions::GaugeShare) {
-        self.partition_wal_disk_bytes
+        let _: i64 = self
+            .partition_wal_disk_bytes
             .set(i64::try_from(levels.wal_disk_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_retained_bytes
+        let _: i64 = self
+            .partition_wal_retained_bytes
             .set(i64::try_from(levels.wal_retained_bytes).unwrap_or(i64::MAX));
-        self.partition_wal_reload_bytes
+        let _: i64 = self
+            .partition_wal_reload_bytes
             .set(i64::try_from(levels.wal_reload_bytes).unwrap_or(i64::MAX));
-        self.partition_repair_ring_entries
+        let _: i64 = self
+            .partition_repair_ring_entries
             .set(i64::try_from(levels.repair_ring_entries).unwrap_or(i64::MAX));
-        self.partition_repair_ring_bytes
+        let _: i64 = self
+            .partition_repair_ring_bytes
             .set(i64::try_from(levels.repair_ring_bytes).unwrap_or(i64::MAX));
-        self.partition_stored_segments_missing
+        let _: i64 = self
+            .partition_stored_segments_missing
             .set(i64::try_from(levels.stored_segments_missing).unwrap_or(i64::MAX));
-        self.partition_stored_segments_diverged
+        let _: i64 = self
+            .partition_stored_segments_diverged
             .set(i64::try_from(levels.stored_segments_diverged).unwrap_or(i64::MAX));
     }
 
-    pub fn set_wal_reload_budget(&self, bytes_max: u64) {
-        self.partition_wal_reload_budget_bytes
+    pub(crate) fn set_wal_reload_budget(&self, bytes_max: u64) {
+        let _: i64 = self
+            .partition_wal_reload_budget_bytes
             .set(i64::try_from(bytes_max).unwrap_or(i64::MAX));
     }
 
-    pub fn record_checkpoint_start(&self, trigger: CheckpointTrigger) {
-        self.checkpoint_start_counters[trigger.index()].inc();
+    pub(crate) fn record_checkpoint_start(&self, trigger: CheckpointTrigger) {
+        let _: u64 = self.checkpoint_start_counters[trigger.index()].inc();
     }
 
-    pub fn set_checkpoint_queue(&self, length: usize, in_flight: usize) {
-        self.partition_checkpoint_queue_length
+    pub(crate) fn set_checkpoint_queue(&self, length: usize, in_flight: usize) {
+        let _: i64 = self
+            .partition_checkpoint_queue_length
             .set(i64::try_from(length).unwrap_or(i64::MAX));
-        self.partition_checkpoints_queued_in_flight
+        let _: i64 = self
+            .partition_checkpoints_queued_in_flight
             .set(i64::try_from(in_flight).unwrap_or(i64::MAX));
     }
 
-    pub fn record_stop_checkpoints_missed(&self, partitions: usize) {
-        self.partition_stop_checkpoints_missed
+    pub(crate) fn record_stop_checkpoints_missed(&self, partitions: usize) {
+        let _: u64 = self
+            .partition_stop_checkpoints_missed
             .inc_by(u64::try_from(partitions).unwrap_or(u64::MAX));
     }
 
     /// Partitions that one sweep visited.
     pub fn record_partition_tick_visits(&self, visits: usize) {
-        self.partition_tick_visits
+        let _: u64 = self
+            .partition_tick_visits
             .inc_by(u64::try_from(visits).unwrap_or(u64::MAX));
     }
 
@@ -399,7 +432,7 @@ impl ShardMetrics {
 
     /// A sleeping partition that the sweep found with work.
     pub fn record_partition_missed_wakeup(&self) {
-        self.partition_missed_wakeups.inc();
+        let _: u64 = self.partition_missed_wakeups.inc();
     }
 
     /// Where the shed left this shard's repair ring budget, and what it took.
@@ -407,29 +440,41 @@ impl ShardMetrics {
     /// partitions on the shard. Dropped entries send lagging replicas to
     /// state transfer.
     pub fn record_repair_ring_shed(&self, shed: &partitions::RepairRingShed) {
-        self.partition_repair_ring_budget_bytes
+        let _: i64 = self
+            .partition_repair_ring_budget_bytes
             .set(i64::try_from(shed.usage.budget_bytes).unwrap_or(i64::MAX));
-        self.partition_repair_ring_charged_bytes
+        let _: i64 = self
+            .partition_repair_ring_charged_bytes
             .set(i64::try_from(shed.usage.charged_bytes).unwrap_or(i64::MAX));
-        self.partition_journal_resident_bytes
+        let _: i64 = self
+            .partition_journal_resident_bytes
             .set(i64::try_from(shed.usage.resident_bytes).unwrap_or(i64::MAX));
-        self.partition_journal_command_bytes
+        let _: i64 = self
+            .partition_journal_command_bytes
             .set(i64::try_from(shed.usage.command_bytes).unwrap_or(i64::MAX));
-        self.partition_repair_ring_floor_bytes
+        let _: i64 = self
+            .partition_repair_ring_floor_bytes
             .set(i64::try_from(shed.usage.floor_bytes).unwrap_or(i64::MAX));
-        self.partition_repair_ring_bodies_released
+        let _: u64 = self
+            .partition_repair_ring_bodies_released
             .inc_by(shed.bodies_released as u64);
-        self.partition_repair_ring_entries_dropped
+        let _: u64 = self
+            .partition_repair_ring_entries_dropped
             .inc_by(shed.entries_dropped as u64);
-        self.partition_journal_relief_bytes
+        let _: i64 = self
+            .partition_journal_relief_bytes
             .set(i64::try_from(shed.usage.relief_bytes).unwrap_or(i64::MAX));
-        self.partition_journal_relief_excluded_bytes
+        let _: i64 = self
+            .partition_journal_relief_excluded_bytes
             .set(i64::try_from(shed.usage.relief_excluded_bytes).unwrap_or(i64::MAX));
-        self.partition_journal_flushes_asked
+        let _: u64 = self
+            .partition_journal_flushes_asked
             .inc_by(shed.flushes_asked as u64);
-        self.partition_journal_checkpoints_asked
+        let _: u64 = self
+            .partition_journal_checkpoints_asked
             .inc_by(shed.checkpoints_asked as u64);
-        self.partition_journal_commands_released
+        let _: u64 = self
+            .partition_journal_commands_released
             .inc_by(shed.commands_released as u64);
     }
 
@@ -462,7 +507,7 @@ impl ShardMetrics {
     /// Count consumer offset capacity denials from explicit client requests
     /// and automatic commit admission during poll completion.
     pub fn record_consumer_offset_denied(&self, kind: ConsumerKind) {
-        self.consumer_offset_denied_counters[kind.index()].inc();
+        let _: u64 = self.consumer_offset_denied_counters[kind.index()].inc();
     }
 
     /// Republished by every partition sweep: the sum over this shard's
@@ -471,10 +516,11 @@ impl ShardMetrics {
     /// store or delete of it succeeds, so a non-zero value that never falls is
     /// an offsets directory an operator has to repair.
     pub fn set_consumer_offsets_stranded(&self, kind: ConsumerKind, count: usize) {
-        self.consumer_offset_stranded_gauges[kind.index()]
+        let _: i64 = self.consumer_offset_stranded_gauges[kind.index()]
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
+    /// Test-only read of the consumer offset capacity denials of `kind`.
     #[cfg(test)]
     #[must_use]
     pub fn consumer_offset_denied_value(&self, kind: ConsumerKind) -> u64 {
@@ -490,14 +536,7 @@ impl ShardMetrics {
     /// on something - a held metadata read, a slow commit - while it keeps
     /// sending.
     pub fn record_client_request_denied_queue_full(&self) {
-        self.client_requests_denied_queue_full_total.inc();
-    }
-
-    /// Current value of [`Self::record_client_request_denied_queue_full`], for
-    /// tests that assert the denial was counted.
-    #[must_use]
-    pub fn client_requests_denied_queue_full_value(&self) -> u64 {
-        self.client_requests_denied_queue_full_total.get()
+        let _: u64 = self.client_requests_denied_queue_full_total.inc();
     }
 
     /// Bumped every time a metadata read is refused because this node's
@@ -509,14 +548,7 @@ impl ShardMetrics {
     /// Any sustained rate means reads on this node are failing retryable while
     /// its commit walk stays behind.
     pub fn record_metadata_read_frontier_refusal(&self) {
-        self.metadata_read_frontier_refusals_total.inc();
-    }
-
-    /// Current value of [`Self::record_metadata_read_frontier_refusal`], for
-    /// tests that assert a refusal was counted rather than scraping it.
-    #[must_use]
-    pub fn metadata_read_frontier_refusals_value(&self) -> u64 {
-        self.metadata_read_frontier_refusals_total.get()
+        let _: u64 = self.metadata_read_frontier_refusals_total.inc();
     }
 
     /// Bumped every time a partition request is refused because this node's
@@ -524,11 +556,12 @@ impl ShardMetrics {
     /// the end of its wait for the frontier, or without a wait after an
     /// earlier request of its connection waited in vain at the same frontier.
     pub fn record_partition_request_frontier_refusal(&self) {
-        self.partition_request_frontier_refusals_total.inc();
+        let _: u64 = self.partition_request_frontier_refusals_total.inc();
     }
 
     /// Current value of [`Self::record_partition_request_frontier_refusal`],
     /// for tests that assert a refusal was counted rather than scraping it.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn partition_request_frontier_refusals_value(&self) -> u64 {
         self.partition_request_frontier_refusals_total.get()

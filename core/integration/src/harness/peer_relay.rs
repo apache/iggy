@@ -33,7 +33,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::ops::{Add, Sub};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -57,11 +57,17 @@ pub(super) type PeerFrameFilter = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 /// The frames that crossed the links from one node to another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeerTraffic {
+    /// Replica frames of every command.
     pub frames: u64,
+    /// Bytes of those frames, headers included.
     pub bytes: u64,
+    /// `Commit` frames.
     pub commit_frames: u64,
+    /// Bytes of the `Commit` frames, headers included.
     pub commit_bytes: u64,
+    /// `CommitReply` frames.
     pub reply_frames: u64,
+    /// Bytes of the `CommitReply` frames, headers included.
     pub reply_bytes: u64,
 }
 
@@ -98,7 +104,7 @@ impl Sub for PeerTraffic {
 }
 
 /// One relay per ordered pair of nodes, serving on its own thread.
-pub(crate) struct PeerRelays {
+pub struct PeerRelays {
     node_count: usize,
     links: Vec<Link>,
     /// The nodes cut off from their peers. A link is cut iff one of its ends
@@ -221,7 +227,7 @@ impl PeerRelays {
     pub(crate) fn bind(
         loopback: IpAddr,
         replica_addrs: &[SocketAddr],
-        filter: Option<PeerFrameFilter>,
+        filter: Option<&PeerFrameFilter>,
     ) -> Result<Self, TestBinaryError> {
         let node_count = replica_addrs.len();
         let pair_count = node_count * node_count.saturating_sub(1);
@@ -239,7 +245,7 @@ impl PeerRelays {
                     .map_err(TestBinaryError::Io)?;
                 let address = listener.local_addr().map_err(TestBinaryError::Io)?;
                 let state = Arc::new(LinkState {
-                    filter: filter.clone(),
+                    filter: filter.cloned(),
                     ..LinkState::default()
                 });
                 relays.push((listener, target, Arc::clone(&state)));
@@ -338,10 +344,7 @@ impl PeerRelays {
         }
         // Held across the flag updates, so two concurrent calls cannot leave
         // a link's flag out of step with the set.
-        let mut isolated = self
-            .isolated
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut isolated = self.isolated.lock().unwrap_or_else(PoisonError::into_inner);
         isolated[node] = cut;
         for link in self
             .links
@@ -433,8 +436,8 @@ async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<Lin
     };
     tokio::select! {
         _ = copy => {}
-        _ = &mut cut => {}
-        _ = state.drop_one.notified() => {}
+        () = &mut cut => {}
+        () = state.drop_one.notified() => {}
     }
 }
 

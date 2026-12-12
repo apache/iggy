@@ -189,12 +189,12 @@ async fn given_checkpointed_cluster_when_fresh_node_joins_late_should_state_tran
     // A wiped node has `local_applied == 0`, so the transferred snapshot is always
     // ahead and the pairing is always recorded; the marker carries the op it
     // recorded, so the assertion compares against what install actually wrote.
-    assert_pairing_matches_install(harness, 2).await;
+    assert_pairing_matches_install(harness, 2);
 }
 
 /// Assert `node`'s durable superblock pairs with the checkpoint its state-transfer
 /// install recorded.
-async fn assert_pairing_matches_install(harness: &TestHarness, node: usize) {
+fn assert_pairing_matches_install(harness: &TestHarness, node: usize) {
     const PAIRING_MARKER: &str = "state transfer recorded its checkpoint pairing";
 
     // Escapes stripped by the harness: the server colors its tracing fields, so

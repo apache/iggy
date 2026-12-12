@@ -40,6 +40,17 @@ struct Broken {
     isolated: HashSet<usize>,
 }
 
+/// What a fault action changes and records into.
+struct FaultContext<'a> {
+    harness: &'a mut TestHarness,
+    config: &'a ChaosConfig,
+    broken: &'a mut Broken,
+    stats: &'a mut FaultStats,
+    started: Instant,
+    violations: &'a mut Vec<String>,
+    report: &'a mut Report,
+}
+
 /// Applies the scenario's fault plan step by step, then keeps the fault-free
 /// measure window if one is configured. Prints each action as it happens, so
 /// a hung run shows where it stopped. A plan that ends early restores what it
@@ -67,26 +78,23 @@ pub(super) async fn run_monkey(
             report,
         )
         .await;
-        if !healthy
-            || !apply(
-                harness,
-                config,
-                step,
-                &mut broken,
-                &mut stats,
-                started,
-                violations,
-                report,
-            )
-            .await
-        {
+        let cx = FaultContext {
+            harness,
+            config,
+            broken: &mut broken,
+            stats: &mut stats,
+            started,
+            violations,
+            report,
+        };
+        if !healthy || !apply(cx, step).await {
             restore_outstanding(harness, &mut broken, started, violations, report);
             return stats;
         }
     }
     if !config.measure.is_zero() {
         report
-            .record("phase", json!({"name": "measure"}))
+            .record("phase", &json!({"name": "measure"}))
             .expect("write measure phase");
         wait_for_mesh(harness, config, started, report).await;
         println!(
@@ -151,7 +159,7 @@ async fn wait_for_mesh(
     report
         .record(
             "measure_settled",
-            json!({"waited_ms": waiting.elapsed().as_millis(), "settled": settled}),
+            &json!({"waited_ms": waiting.elapsed().as_millis(), "settled": settled}),
         )
         .expect("write measure settle");
     if !settled {
@@ -178,7 +186,7 @@ fn restore_outstanding(
         report
             .record(
                 "resumed",
-                json!({"node": node, "pid": pid, "plan_aborted": true}),
+                &json!({"node": node, "pid": pid, "plan_aborted": true}),
             )
             .expect("write resume");
         println!("{} resume node {node} after the plan ended", stamp(started));
@@ -188,7 +196,7 @@ fn restore_outstanding(
         report
             .record(
                 "healed",
-                json!({
+                &json!({
                     "node": node, "plan_aborted": true,
                     "error": healed.as_ref().err().map(ToString::to_string),
                 }),
@@ -221,182 +229,193 @@ fn restore_outstanding(
 
 /// Applies one fault action and tracks what is broken. Returns false when a
 /// node cannot be restarted, which ends the plan.
-#[allow(clippy::too_many_arguments)]
-async fn apply(
-    harness: &mut TestHarness,
-    config: &ChaosConfig,
-    step: Step,
-    broken: &mut Broken,
-    stats: &mut FaultStats,
-    started: Instant,
-    violations: &mut Vec<String>,
-    report: &mut Report,
-) -> bool {
+async fn apply(mut cx: FaultContext<'_>, step: Step) -> bool {
     match step.action {
-        Action::Kill(victim) => {
-            let leader = leader_seen_by(harness, victim, config.nodes).await;
-            let pid = harness.node(victim).pid();
-            report
-                .record(
-                    "kill_requested",
-                    json!({
-                        "node": victim, "pid": pid,
-                        "scheduled_elapsed_ms": step.at.as_millis(),
-                        "chaos_elapsed_ms": started.elapsed().as_millis(),
-                        "leader": leader.as_ref().ok(), "leader_error": leader.as_ref().err(),
-                    }),
-                )
-                .expect("write kill request");
-            harness.kill_node(victim).expect("SIGKILL a node");
-            report
-                .record("killed", json!({"node": victim, "pid": pid}))
-                .expect("write kill result");
-            broken.down.insert(victim);
-            stats.kills += 1;
-            if leader == Ok(victim) {
-                stats.leader_kills += 1;
-            }
-            println!(
-                "{} kill node {victim} ({})",
-                stamp(started),
-                describe_leader(victim, &leader)
-            );
-        }
-        Action::Restart(node) | Action::Start(node) => {
-            // A fatal error before the fault shows only in this incarnation's
-            // logs, which the restart truncates.
-            if let Some(problem) = fatal_report(harness, node) {
-                violations.push(format!(
-                    "{} node {node} {problem} before it was restarted",
-                    stamp(started)
-                ));
-            }
-            let restarting = Instant::now();
-            if !restart(harness, node, started, violations, report) {
-                return false;
-            }
-            broken.down.remove(&node);
-            println!(
-                "{} restart node {node} (up after {:.1}s)",
-                stamp(started),
-                restarting.elapsed().as_secs_f64()
-            );
-        }
-        Action::Stop(node) => {
-            let pid = harness.node(node).pid();
-            report
-                .record("stop_requested", json!({"node": node, "pid": pid}))
-                .expect("write stop request");
-            harness.stop_node(node).expect("stop a node gracefully");
-            let outcome = harness.node(node).last_stop();
-            let mut stopped = stop_fields(outcome);
-            stopped["node"] = json!(node);
-            stopped["pid"] = json!(pid);
-            report
-                .record("stopped", stopped)
-                .expect("write stop result");
-            if let Some(problem) = unclean_stop(harness.node(node)) {
-                violations.push(format!("{} node {node} {problem}", stamp(started)));
-            }
-            broken.down.insert(node);
-            stats.stops += 1;
-            println!("{} stop node {node}", stamp(started));
-        }
-        Action::Pause(node) => {
-            let Some(pid) = signal_node(harness, node, libc::SIGSTOP, started, violations) else {
-                return true;
-            };
-            report
-                .record("paused", json!({"node": node, "pid": pid}))
-                .expect("write pause");
-            broken.paused.insert(node);
-            stats.pauses += 1;
-            println!("{} pause node {node}", stamp(started));
-        }
-        Action::Resume(node) => {
-            if !broken.paused.remove(&node) {
-                return true;
-            }
-            let pid = signal_node(harness, node, libc::SIGCONT, started, violations);
-            report
-                .record("resumed", json!({"node": node, "pid": pid}))
-                .expect("write resume");
-            println!("{} resume node {node}", stamp(started));
-        }
-        Action::Isolate(node) => {
-            harness
-                .isolate_node(node)
-                .expect("cut the node's peer links");
-            report
-                .record("isolated", json!({"node": node}))
-                .expect("write isolation");
-            broken.isolated.insert(node);
-            stats.isolations += 1;
-            println!("{} isolate node {node} from its peers", stamp(started));
-        }
-        Action::Heal(node) => {
-            harness
-                .heal_node(node)
-                .expect("restore the node's peer links");
-            report
-                .record("healed", json!({"node": node}))
-                .expect("write heal");
-            broken.isolated.remove(&node);
-            println!("{} heal node {node}", stamp(started));
-        }
-        Action::KillAll => {
-            let pids = node_pids(harness, config.nodes);
-            report
-                .record("kill_all_requested", json!({"pids": pids}))
-                .expect("write outage request");
-            harness.kill_cluster().expect("SIGKILL every node");
-            report
-                .record("killed_all", json!({"pids": pids}))
-                .expect("write outage result");
-            broken.down.extend(0..config.nodes);
-            stats.outages += 1;
-            println!("{} kill every node", stamp(started));
-        }
-        Action::RestartAll => {
-            for node in 0..config.nodes {
-                if let Some(problem) = fatal_report(harness, node) {
-                    violations.push(format!(
-                        "{} node {node} {problem} before it was restarted",
-                        stamp(started)
-                    ));
-                }
-            }
-            report
-                .record("restart_all_requested", json!({}))
-                .expect("write cluster restart request");
-            let restarting = Instant::now();
-            if let Err(error) = harness.restart_cluster().await {
-                report
-                    .record(
-                        "restart_failed",
-                        json!({"nodes": "all", "error": error.to_string()}),
-                    )
-                    .expect("write cluster restart failure");
-                violations.push(format!(
-                    "{} the cluster failed to restart: {error}",
-                    stamp(started)
-                ));
-                return false;
-            }
-            report
-                .record(
-                    "restarted_all",
-                    json!({"pids": node_pids(harness, config.nodes)}),
-                )
-                .expect("write cluster restart result");
-            broken.down.clear();
-            println!(
-                "{} restart every node (up after {:.1}s)",
-                stamp(started),
-                restarting.elapsed().as_secs_f64()
-            );
+        Action::Kill(victim) => apply_kill(&mut cx, victim, step.at).await,
+        Action::Restart(node) | Action::Start(node) => return apply_restart_node(&mut cx, node),
+        Action::Stop(node) => apply_stop(&mut cx, node),
+        Action::Pause(node) => apply_pause(&mut cx, node),
+        Action::Resume(node) => apply_resume(&mut cx, node),
+        Action::Isolate(node) => apply_isolate(&mut cx, node),
+        Action::Heal(node) => apply_heal(&mut cx, node),
+        Action::KillAll => apply_kill_all(&mut cx),
+        Action::RestartAll => return apply_restart_all(&mut cx).await,
+    }
+    true
+}
+
+async fn apply_kill(cx: &mut FaultContext<'_>, victim: usize, at: Duration) {
+    let leader = leader_seen_by(cx.harness, victim, cx.config.nodes).await;
+    let pid = cx.harness.node(victim).pid();
+    cx.report
+        .record(
+            "kill_requested",
+            &json!({
+                "node": victim, "pid": pid,
+                "scheduled_elapsed_ms": at.as_millis(),
+                "chaos_elapsed_ms": cx.started.elapsed().as_millis(),
+                "leader": leader.as_ref().ok(), "leader_error": leader.as_ref().err(),
+            }),
+        )
+        .expect("write kill request");
+    cx.harness.kill_node(victim).expect("SIGKILL a node");
+    cx.report
+        .record("killed", &json!({"node": victim, "pid": pid}))
+        .expect("write kill result");
+    cx.broken.down.insert(victim);
+    cx.stats.kills += 1;
+    if leader == Ok(victim) {
+        cx.stats.leader_kills += 1;
+    }
+    println!(
+        "{} kill node {victim} ({})",
+        stamp(cx.started),
+        describe_leader(victim, &leader)
+    );
+}
+
+fn apply_restart_node(cx: &mut FaultContext<'_>, node: usize) -> bool {
+    // A fatal error before the fault shows only in this incarnation's
+    // logs, which the restart truncates.
+    if let Some(problem) = fatal_report(cx.harness, node) {
+        cx.violations.push(format!(
+            "{} node {node} {problem} before it was restarted",
+            stamp(cx.started)
+        ));
+    }
+    let restarting = Instant::now();
+    if !restart(cx.harness, node, cx.started, cx.violations, cx.report) {
+        return false;
+    }
+    cx.broken.down.remove(&node);
+    println!(
+        "{} restart node {node} (up after {:.1}s)",
+        stamp(cx.started),
+        restarting.elapsed().as_secs_f64()
+    );
+    true
+}
+
+fn apply_stop(cx: &mut FaultContext<'_>, node: usize) {
+    let pid = cx.harness.node(node).pid();
+    cx.report
+        .record("stop_requested", &json!({"node": node, "pid": pid}))
+        .expect("write stop request");
+    cx.harness.stop_node(node).expect("stop a node gracefully");
+    let outcome = cx.harness.node(node).last_stop();
+    let mut stopped = stop_fields(outcome);
+    stopped["node"] = json!(node);
+    stopped["pid"] = json!(pid);
+    cx.report
+        .record("stopped", &stopped)
+        .expect("write stop result");
+    if let Some(problem) = unclean_stop(cx.harness.node(node)) {
+        cx.violations
+            .push(format!("{} node {node} {problem}", stamp(cx.started)));
+    }
+    cx.broken.down.insert(node);
+    cx.stats.stops += 1;
+    println!("{} stop node {node}", stamp(cx.started));
+}
+
+fn apply_pause(cx: &mut FaultContext<'_>, node: usize) {
+    let Some(pid) = signal_node(cx.harness, node, libc::SIGSTOP, cx.started, cx.violations) else {
+        return;
+    };
+    cx.report
+        .record("paused", &json!({"node": node, "pid": pid}))
+        .expect("write pause");
+    cx.broken.paused.insert(node);
+    cx.stats.pauses += 1;
+    println!("{} pause node {node}", stamp(cx.started));
+}
+
+fn apply_resume(cx: &mut FaultContext<'_>, node: usize) {
+    if !cx.broken.paused.remove(&node) {
+        return;
+    }
+    let pid = signal_node(cx.harness, node, libc::SIGCONT, cx.started, cx.violations);
+    cx.report
+        .record("resumed", &json!({"node": node, "pid": pid}))
+        .expect("write resume");
+    println!("{} resume node {node}", stamp(cx.started));
+}
+
+fn apply_isolate(cx: &mut FaultContext<'_>, node: usize) {
+    cx.harness
+        .isolate_node(node)
+        .expect("cut the node's peer links");
+    cx.report
+        .record("isolated", &json!({"node": node}))
+        .expect("write isolation");
+    cx.broken.isolated.insert(node);
+    cx.stats.isolations += 1;
+    println!("{} isolate node {node} from its peers", stamp(cx.started));
+}
+
+fn apply_heal(cx: &mut FaultContext<'_>, node: usize) {
+    cx.harness
+        .heal_node(node)
+        .expect("restore the node's peer links");
+    cx.report
+        .record("healed", &json!({"node": node}))
+        .expect("write heal");
+    cx.broken.isolated.remove(&node);
+    println!("{} heal node {node}", stamp(cx.started));
+}
+
+fn apply_kill_all(cx: &mut FaultContext<'_>) {
+    let pids = node_pids(cx.harness, cx.config.nodes);
+    cx.report
+        .record("kill_all_requested", &json!({"pids": pids}))
+        .expect("write outage request");
+    cx.harness.kill_cluster().expect("SIGKILL every node");
+    cx.report
+        .record("killed_all", &json!({"pids": pids}))
+        .expect("write outage result");
+    cx.broken.down.extend(0..cx.config.nodes);
+    cx.stats.outages += 1;
+    println!("{} kill every node", stamp(cx.started));
+}
+
+async fn apply_restart_all(cx: &mut FaultContext<'_>) -> bool {
+    for node in 0..cx.config.nodes {
+        if let Some(problem) = fatal_report(cx.harness, node) {
+            cx.violations.push(format!(
+                "{} node {node} {problem} before it was restarted",
+                stamp(cx.started)
+            ));
         }
     }
+    cx.report
+        .record("restart_all_requested", &json!({}))
+        .expect("write cluster restart request");
+    let restarting = Instant::now();
+    if let Err(error) = cx.harness.restart_cluster().await {
+        cx.report
+            .record(
+                "restart_failed",
+                &json!({"nodes": "all", "error": error.to_string()}),
+            )
+            .expect("write cluster restart failure");
+        cx.violations.push(format!(
+            "{} the cluster failed to restart: {error}",
+            stamp(cx.started)
+        ));
+        return false;
+    }
+    cx.report
+        .record(
+            "restarted_all",
+            &json!({"pids": node_pids(cx.harness, cx.config.nodes)}),
+        )
+        .expect("write cluster restart result");
+    cx.broken.down.clear();
+    println!(
+        "{} restart every node (up after {:.1}s)",
+        stamp(cx.started),
+        restarting.elapsed().as_secs_f64()
+    );
     true
 }
 
@@ -406,6 +425,10 @@ fn node_pids(harness: &TestHarness, nodes: usize) -> Vec<Option<u32>> {
 
 /// Sends `signal` to the node's process and returns the pid, or records a
 /// violation and returns `None` when the signal cannot be delivered.
+#[expect(
+    unsafe_code,
+    reason = "`kill` takes only integers and touches no memory of this process"
+)]
 fn signal_node(
     harness: &TestHarness,
     node: usize,
@@ -457,7 +480,7 @@ async fn watch_nodes(
             report
                 .record(
                     "unexpected_exit",
-                    json!({
+                    &json!({
                         "node": node,
                         "pid": harness.node(node).pid(),
                         "fatal": fatal,
@@ -490,14 +513,14 @@ fn restart(
     report: &mut Report,
 ) -> bool {
     report
-        .record("restart_requested", json!({"node": node}))
+        .record("restart_requested", &json!({"node": node}))
         .expect("write restart request");
     match harness.restart_node(node) {
         Ok(()) => {
             report
                 .record(
                     "restarted",
-                    json!({"node": node, "pid": harness.node(node).pid()}),
+                    &json!({"node": node, "pid": harness.node(node).pid()}),
                 )
                 .expect("write restart result");
             true
@@ -506,7 +529,7 @@ fn restart(
             report
                 .record(
                     "restart_failed",
-                    json!({"node": node, "error": error.to_string()}),
+                    &json!({"node": node, "error": error.to_string()}),
                 )
                 .expect("write restart failure");
             violations.push(format!(

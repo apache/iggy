@@ -22,11 +22,6 @@
 //! node reads the peer's root as the cluster that the shadow topic was
 //! adopted from.
 
-#![allow(
-    clippy::future_not_send,
-    reason = "the reads run on the shard that owns the pull and never cross threads"
-)]
-
 use std::rc::Rc;
 
 use iggy_object_store::{
@@ -42,8 +37,11 @@ use crate::peers::SharedPeerStatus;
 /// The bucket of a peer as a pull reads it.
 #[derive(Clone)]
 pub struct PeerBucket {
+    /// Remote reader for the origin's bucket.
     pub objects: Rc<dyn RemoteObjects>,
+    /// Key layout of the origin's stored segments and manifests.
     pub layout: KeyLayout,
+    /// Store identity checked before and after each read.
     pub status: SharedPeerStatus,
 }
 
@@ -171,17 +169,17 @@ pub async fn read_segment(
             // whole.
             Some(needs) if next_position.saturating_add(needs) <= size => {
                 let whole = next_position + needs;
-                let object = bucket
+                let batch_range = bucket
                     .objects
                     .get_range(&log_key, next_position..whole)
                     .await?;
-                let taken = take_batches(&object.bytes, read.from, read.until)?;
-                if taken.consumed == 0 && taken.needs.is_some() {
+                let whole_batch = take_batches(&batch_range.bytes, read.from, read.until)?;
+                if whole_batch.consumed == 0 && whole_batch.needs.is_some() {
                     return Err(BucketReadError::CutBatch);
                 }
-                next_position += taken.consumed;
-                if !taken.batches.is_empty() || taken.consumed == 0 {
-                    batches = taken.batches;
+                next_position += whole_batch.consumed;
+                if !whole_batch.batches.is_empty() || whole_batch.consumed == 0 {
+                    batches = whole_batch.batches;
                     break;
                 }
                 start = next_position;

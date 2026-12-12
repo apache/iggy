@@ -17,9 +17,9 @@
 
 //! This scenario fixes the bug that occurred when concurrent message sends race with segment rotation:
 //! 1. Task A commits journal, ensures indexes for segment N, starts async save
-//! 2. Task B's send triggers segment rotation (handle_full_segment)
+//! 2. Task B's send triggers segment rotation (`handle_full_segment`)
 //! 3. Task B clears segment N's indexes or creates segment N+1 with None indexes
-//! 4. Task A calls active_indexes().unwrap() - panics because indexes are None
+//! 4. Task A calls `active_indexes().unwrap()` - panics because indexes are None
 //!
 //! This test uses:
 //! - The smallest segment size a topic may declare (1 MiB), with a payload
@@ -61,6 +61,10 @@ const MAX_ALLOWED_MEMORY_BYTES: u64 = 350 * 1024 * 1024;
 /// Runs the segment rotation race condition test with multiple protocols.
 /// Uses all available transports from the harness (TCP, HTTP, QUIC, WebSocket).
 /// 2 producers are spawned per protocol, all writing to the same partition.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the casts only format memory sizes in MB and KiB with one or two decimals, where their rounding does not show"
+)]
 pub async fn run(harness: &TestHarness) {
     let transports = [
         TransportProtocol::Tcp,
@@ -101,7 +105,7 @@ pub async fn run(harness: &TestHarness) {
 
             let stop = stop_flag.clone();
             let counter = total_messages.clone();
-            let producer_name = format!("{:?}-{}", transport, local_id);
+            let producer_name = format!("{transport:?}-{local_id}");
             let producer_id = global_producer_id;
 
             join_set.spawn(async move {
@@ -128,19 +132,17 @@ pub async fn run(harness: &TestHarness) {
             && e.is_panic()
         {
             let panic_info = e.into_panic();
-            let panic_msg = if let Some(s) = panic_info.downcast_ref::<&str>() {
-                s.to_string()
-            } else if let Some(s) = panic_info.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "Unknown panic".to_string()
-            };
-            panic!("Producer task panicked: {}", panic_msg);
+            let panic_msg = panic_info
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+                .or_else(|| panic_info.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "Unknown panic".to_string());
+            panic!("Producer task panicked: {panic_msg}");
         }
     }
 
     let sent = total_messages.load(Ordering::SeqCst);
-    println!("Test completed successfully. Total messages sent: {}", sent);
+    println!("Test completed successfully. Total messages sent: {sent}");
 
     let final_memory = get_process_memory(server_pid);
     println!(
@@ -205,8 +207,7 @@ async fn init_system(client: &IggyClient, total_producers: usize) {
         .unwrap();
 
     println!(
-        "Created stream and topic with 1 partition, {} producers will contend for it",
-        total_producers
+        "Created stream and topic with 1 partition, {total_producers} producers will contend for it"
     );
 }
 
@@ -252,14 +253,13 @@ async fn run_producer(
                 batch_num += 1;
             }
             Err(e) => {
-                panic!("Producer {} send error: {}", producer_name, e);
+                panic!("Producer {producer_name} send error: {e}");
             }
         }
     }
 
     println!(
-        "Producer {} (partition {}) stopped after {} batches",
-        producer_name, partition_id, batch_num
+        "Producer {producer_name} (partition {partition_id}) stopped after {batch_num} batches"
     );
 }
 
@@ -274,6 +274,5 @@ fn get_process_memory(pid: u32) -> u64 {
     let mut sys = System::new().expect("sysinfo supports this platform");
     sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
     sys.process(Pid::from_u32(pid))
-        .map(|p| p.memory())
-        .unwrap_or(0)
+        .map_or(0, sysinfo::Process::memory)
 }

@@ -69,7 +69,7 @@
 //! The baseline uses its extracted config and a test-only launcher that maps
 //! current harness environment names to the baseline's system-prefixed names.
 //! The verify half copies supported values into the current schema and points
-//! IGGY_CONFIG_PATH at the result. Removed settings stay out of the
+//! `IGGY_CONFIG_PATH` at the result. Removed settings stay out of the
 //! replacement config. This isolates storage compatibility from the
 //! deliberately breaking public configuration rename.
 //!
@@ -104,6 +104,7 @@ use serde::{Deserialize, Serialize};
 use serial_test::parallel;
 use server_common::diagnostics::PARTITION_REFUSED_MARKER;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -529,9 +530,7 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
     for kind in ["consumers", "groups"] {
         let dir = partition.join("offsets").join(kind);
         wait_until(&format!("the {kind} offset to reach disk"), async || {
-            let count = fs::read_dir(&dir)
-                .map(|entries| entries.flatten().count())
-                .unwrap_or(0);
+            let count = fs::read_dir(&dir).map_or(0, |entries| entries.flatten().count());
             if count > 0 {
                 Ok(())
             } else {
@@ -700,9 +699,10 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
 
     let baseline_files = disk::collect_comparable_files(&data_path, false);
     assert!(
-        baseline_files
-            .keys()
-            .any(|rel| rel.starts_with("streams/") && rel.ends_with(".log")),
+        baseline_files.keys().any(|rel| rel.starts_with("streams/")
+            && Path::new(rel)
+                .extension()
+                .is_some_and(|extension| extension == "log")),
         "the baseline wrote no segment .log under {}, so the byte comparison would be vacuous \
          (found: {:?})",
         data_path.display(),
@@ -1453,17 +1453,14 @@ fn baseline_launcher(directory: &Path, binary: &str, baseline: &toml::Value) -> 
             let suffix = path.to_uppercase();
             let current = format!("IGGY{suffix}");
             let legacy = format!("IGGY_SYSTEM{suffix}");
-            output.push_str(&format!("if [ \"${{{current}+set}}\" = set ]; then export {legacy}=\"${{{current}}}\"; unset {current}; fi\n"));
+            writeln!(output, "if [ \"${{{current}+set}}\" = set ]; then export {legacy}=\"${{{current}}}\"; unset {current}; fi").unwrap();
         }
     }
     let mut script = String::from("#!/bin/sh\n");
     if let Some(system) = baseline.get("system") {
         mappings(system, "", &mut script);
     }
-    script.push_str(&format!(
-        "exec '{}' \"$@\"\n",
-        binary.replace('\'', "'\\''")
-    ));
+    writeln!(script, "exec '{}' \"$@\"", binary.replace('\'', "'\\''")).unwrap();
     let path = directory.join("baseline-server");
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1550,6 +1547,10 @@ fn message_id_for(offset: u64) -> u128 {
 
 /// One value of each of four kinds. Fixed width, so every message costs the
 /// same header bytes and the segment math in [`MESSAGES_PER_SEGMENT`] holds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the ratio header only needs one fixed value per offset, and the cast rounds the same way on every run"
+)]
 fn user_headers_for(offset: u64) -> BTreeMap<HeaderKey, HeaderValue> {
     BTreeMap::from([
         (
@@ -1645,7 +1646,7 @@ async fn create_token(client: &IggyClient, name: &str, expiry_secs: u64) -> Seed
 }
 
 /// Stream id to name, the identity the metadata plane must recover.
-async fn stream_catalog(client: &impl StreamClient) -> BTreeMap<u32, String> {
+async fn stream_catalog(client: &(impl StreamClient + Sync)) -> BTreeMap<u32, String> {
     client
         .get_streams()
         .await
@@ -1931,15 +1932,17 @@ fn partition_dir(data_path: &Path, stream_id: u32, topic_id: u32, partition_id: 
 /// Segment log file names in a partition directory, in offset order (they are
 /// zero-padded base offsets, so lexical order is offset order).
 fn segment_logs(partition: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(partition)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".log"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut names: Vec<String> = fs::read_dir(partition).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "log")
+            })
+            .collect()
+    });
     names.sort();
     names
 }

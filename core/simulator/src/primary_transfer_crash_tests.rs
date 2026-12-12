@@ -116,6 +116,11 @@ impl Sweep {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test records the rebalance and view change frames, and every other of the 37 \
+              commands of `Command` is not a handoff"
+)]
 fn record_handoff(packet: &Packet) -> bool {
     let (ProcessId::Replica(from), ProcessId::Replica(to)) = (packet.from, packet.to) else {
         return false;

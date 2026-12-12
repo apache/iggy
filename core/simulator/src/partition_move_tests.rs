@@ -492,7 +492,16 @@ impl Moving {
             | Fault::CutCommitUnknown
             | Fault::DrainDeadline
             | Fault::RetainedDonor => return false,
-            _ => {}
+            Fault::None
+            | Fault::SourcePrimaryDuringDrain
+            | Fault::SourcePrimaryAfterCut
+            | Fault::TargetPrimaryBeforeConfirm
+            | Fault::EveryTargetAfterConfirm
+            | Fault::DelayedWitness
+            | Fault::TargetBeforeSuperblock
+            | Fault::HeldTarget
+            | Fault::WithheldBody
+            | Fault::RackPair => {}
         }
         true
     }

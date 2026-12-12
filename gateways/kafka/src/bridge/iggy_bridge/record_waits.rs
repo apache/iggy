@@ -133,7 +133,7 @@ impl RecordWaits {
     /// Lists a wait from `starts` as in flight until the guard drops.
     fn sent(&self, starts: &[(u32, u64)]) -> InFlight<'_> {
         let id = self.next_wait.fetch_add(1, Ordering::Relaxed);
-        let _ = self
+        let _: Option<Vec<(u32, u64)>> = self
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -150,7 +150,7 @@ struct InFlight<'a> {
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        let _ = self
+        let _: Option<Vec<(u32, u64)>> = self
             .waits
             .in_flight
             .lock()
@@ -441,8 +441,8 @@ impl IggyBridge {
     ) -> Result<Vec<Vec<u32>>, BridgeError> {
         let target = self.topic_target(kafka_topic)?;
         let target = &target;
-        let groups = |client: Arc<IggyClient>| async move {
-            let transport = client.client();
+        let groups = |iggy: Arc<IggyClient>| async move {
+            let transport = iggy.client();
             let transport = transport.read().await;
             transport
                 .readiness_groups(&target.stream_id, &target.topic_id, partitions)
@@ -496,8 +496,8 @@ impl IggyBridge {
             request_timeout: request_timeout.into(),
         };
         let (target, targets) = (&target, &targets);
-        let fetch = |client: Arc<IggyClient>| async move {
-            let transport = client.client();
+        let fetch = |iggy: Arc<IggyClient>| async move {
+            let transport = iggy.client();
             let transport = transport.read().await;
             // A plain consumer without auto commit, so Iggy stores no offset.
             transport
@@ -748,9 +748,9 @@ mod tests {
 
         let one = test_pages::reply(&[(0, 3, 5, &[b"first"])]);
         let own = one[0].records.as_ptr();
-        let arrivals = Arrivals::sort(&[(0, 5)], one);
+        let single = Arrivals::sort(&[(0, 5)], one);
         assert_eq!(
-            arrivals.pages[0].section.records.as_ptr(),
+            single.pages[0].section.records.as_ptr(),
             own,
             "the reply of one section is the buffer of its page"
         );
@@ -865,8 +865,11 @@ mod tests {
         let mut held: Vec<WaitPlace> = (0..70)
             .map(|_| waits.place().expect("a free place"))
             .collect();
-        let on = |held: &[WaitPlace], client| {
-            held.iter().filter(|place| place.client() == client).count()
+        let on = |places: &[WaitPlace], client| {
+            places
+                .iter()
+                .filter(|place| place.client() == client)
+                .count()
         };
         assert_eq!((on(&held, 0), on(&held, 1), on(&held, 2)), (32, 32, 6));
         assert!(waits.place().is_none(), "every place is taken");

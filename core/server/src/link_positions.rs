@@ -336,18 +336,18 @@ pub async fn read_peer(
         }
         asked.push(link);
     }
-    let replies = ask_for_logs(source, &asked, known).await;
+    let log_replies = ask_for_logs(source, &asked, known).await;
     if !source.is_current() {
         return Err(LinkPassError::SessionChanged);
     }
     let mut first_error = None;
-    for (link, replies) in asked.into_iter().zip(replies) {
+    for (link, replies) in asked.into_iter().zip(log_replies) {
         let replies = match replies {
             Ok(replies) => replies,
             Err(error) => {
                 pass.failed += 1;
                 carry(&mut pass.answers, known, link);
-                first_error.get_or_insert(error);
+                let _: &mut LinkError = first_error.get_or_insert(error);
                 continue;
             }
         };
@@ -360,12 +360,13 @@ pub async fn read_peer(
                     marker, partitions, ..
                 }) => {
                     pass.answered += 1;
-                    pass.answers.insert(key, (marker, from_wire(partitions)));
+                    let _: Option<(u64, LogPositions)> =
+                        pass.answers.insert(key, (marker, from_wire(partitions)));
                 }
                 Ok(GeoPositionsResponse::Unchanged { marker }) => match known.get(&key) {
                     Some(held) if held.0 == marker => {
                         pass.answered += 1;
-                        pass.answers.insert(key, held.clone());
+                        let _: Option<(u64, LogPositions)> = pass.answers.insert(key, held.clone());
                     }
                     // Not the answer the request named: the next pass asks
                     // for all of it.
@@ -378,7 +379,8 @@ pub async fn read_peer(
                     pass.failed += 1;
                     match known.get(&key) {
                         Some(held) => {
-                            pass.answers.insert(key, held.clone());
+                            let _: Option<(u64, LogPositions)> =
+                                pass.answers.insert(key, held.clone());
                         }
                         None => covered = false,
                     }
@@ -393,7 +395,7 @@ pub async fn read_peer(
         }
         if covered {
             let merged = merged(&pass.answers, link);
-            pass.covered.insert(link.clone(), merged);
+            let _: Option<LogPositions> = pass.covered.insert(link.clone(), merged);
         }
     }
     if pass.answered == 0
@@ -458,7 +460,9 @@ async fn whole_answer(
             partitions,
             next_partition_id,
         } => (marker, partitions, next_partition_id),
-        other => return Ok(other),
+        other @ (GeoPositionsResponse::NotHeld | GeoPositionsResponse::Unchanged { .. }) => {
+            return Ok(other);
+        }
     };
     while let Some(from_partition_id) = next_partition_id {
         let next = GetGeoPositionsRequest {
@@ -473,12 +477,14 @@ async fn whole_answer(
                 ..
             } if page
                 .first()
-                .is_none_or(|first| first.partition_id >= from_partition_id) =>
+                .is_none_or(|entry| entry.partition_id >= from_partition_id) =>
             {
                 partitions.extend(page);
                 next_partition_id = after;
             }
-            _ => return Err(NodeAnswerError::BrokenPages),
+            GeoPositionsResponse::NotHeld
+            | GeoPositionsResponse::Unchanged { .. }
+            | GeoPositionsResponse::Positions { .. } => return Err(NodeAnswerError::BrokenPages),
         }
     }
     Ok(GeoPositionsResponse::Positions {
@@ -503,9 +509,9 @@ fn merged(answers: &NodeAnswers, link: &LinkLog) -> LogPositions {
         for (partition_id, holders) in positions {
             let partition = merged.entry(*partition_id).or_default();
             for (holder, position) in holders {
-                partition
+                let _: &mut GeoPosition = partition
                     .entry(holder.clone())
-                    .and_modify(|merged: &mut GeoPosition| *merged = (*merged).max(*position))
+                    .and_modify(|held| *held = (*held).max(*position))
                     .or_insert(*position);
             }
         }
@@ -596,12 +602,11 @@ impl LinkPositionLister {
         drop(state);
         let asked: Vec<LinkLog> = logs.into_iter().map(|linked| linked.link).collect();
         let task_shard = Rc::clone(shard);
-        let state = Rc::clone(&self.state);
+        let task_state = Rc::clone(&self.state);
         let origin = self.origin.clone();
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shard.bus.spawn(async move {
-            let shard = task_shard;
             let mut read = Vec::with_capacity(peers.len());
             for (peer, known) in peers {
                 let pass = match links.verified(&peer).await {
@@ -613,10 +618,10 @@ impl LinkPositionLister {
                 }
                 read.push((peer, pass));
             }
-            let mut state = state.borrow_mut();
-            state.running = false;
-            if state.epoch == epoch {
-                state.finish(&shard, &origin, read, (now, interval), place);
+            let mut completed = task_state.borrow_mut();
+            completed.running = false;
+            if completed.epoch == epoch {
+                completed.finish(&task_shard, &origin, read, (now, interval), place);
             }
         });
     }
@@ -668,7 +673,7 @@ impl State {
                     }
                     self.note_other_cluster(&peer, &pass.other_cluster);
                     hand_out(shard, &peer, &pass.covered, &logs, place.partition_shards);
-                    self.answers.insert(peer, pass.answers);
+                    let _: Option<NodeAnswers> = self.answers.insert(peer, pass.answers);
                 }
                 Err(error) => {
                     metrics.record_peer_position_request(&peer, "link", false);
@@ -704,7 +709,7 @@ impl State {
             );
         }
         let next_at = now.as_micros().saturating_add(backoff(interval, failures));
-        self.backoff.insert(origin.to_owned(), (failures, next_at));
+        let _: Option<(u32, u64)> = self.backoff.insert(origin.to_owned(), (failures, next_at));
     }
 
     /// Log once each log of `origin` whose shadow stream came from another
@@ -775,6 +780,11 @@ fn hand_out<B, MJ, S, SB>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code reuses names or discards results it does not assert on"
+)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::sync::Arc;

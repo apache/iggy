@@ -18,12 +18,12 @@
 //! Regression test for issue #2715: consumer offset skip during concurrent produce+consume.
 //!
 //! Root cause ("State C"):
-//!   1. Journal commit() moves data to in-flight buffer (async persist begins)
+//!   1. Journal `commit()` moves data to in-flight buffer (async persist begins)
 //!   2. New send arrives before persist completes - journal is non-empty again
-//!   3. Consumer polls with Next + auto_commit:
+//!   3. Consumer polls with Next + `auto_commit`:
 //!      Old code only checked in-flight when journal was empty (Case 0).
 //!      With journal non-empty (Case 1-3), in-flight was invisible.
-//!      auto_commit stored the journal offset, permanently skipping the in-flight range.
+//!      `auto_commit` stored the journal offset, permanently skipping the in-flight range.
 //!
 //! Trigger: `messages_required_to_save = "1"` forces an inline journal commit on every
 //! batch. With concurrent sends, the next batch arrives while the previous is persisting,
@@ -96,13 +96,12 @@ async fn concurrent_produce_consume_no_offset_skip(harness: &TestHarness) {
         let deadline = Instant::now() + MAX_TEST_DURATION;
 
         loop {
-            if Instant::now() >= deadline {
-                panic!(
-                    "Consumer timed out after {MAX_TEST_DURATION:?}. \
-                     Received {total_received}/{TOTAL_MESSAGES}, \
-                     last_offset: {last_offset:?}"
-                );
-            }
+            assert!(
+                Instant::now() < deadline,
+                "Consumer timed out after {MAX_TEST_DURATION:?}. \
+                 Received {total_received}/{TOTAL_MESSAGES}, \
+                 last_offset: {last_offset:?}"
+            );
 
             let result = consumer_client
                 .poll_messages(
@@ -164,11 +163,11 @@ async fn concurrent_produce_consume_no_offset_skip(harness: &TestHarness) {
     // Producer: sends TOTAL_MESSAGES in a tight loop to maximize State C window.
     let mut sent = 0u64;
     while sent < TOTAL_MESSAGES {
-        let batch_count = PRODUCER_BATCH_SIZE.min((TOTAL_MESSAGES - sent) as u32);
+        let batch_count = PRODUCER_BATCH_SIZE.min(u32::try_from(TOTAL_MESSAGES - sent).unwrap());
         let mut messages: Vec<IggyMessage> = (0..batch_count)
             .map(|i| {
                 IggyMessage::builder()
-                    .payload(Bytes::from(format!("msg-{}", sent + i as u64)))
+                    .payload(Bytes::from(format!("msg-{}", sent + u64::from(i))))
                     .build()
                     .unwrap()
             })
@@ -184,7 +183,7 @@ async fn concurrent_produce_consume_no_offset_skip(harness: &TestHarness) {
             .await
             .unwrap_or_else(|e| panic!("Producer send failed at sent={sent}: {e}"));
 
-        sent += batch_count as u64;
+        sent += u64::from(batch_count);
     }
 
     producer_done.store(true, Ordering::Relaxed);

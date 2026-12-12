@@ -181,6 +181,12 @@ impl IggyBridge {
         kafka_topic: &str,
         partition: u32,
     ) -> Result<i64, BridgeError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "`partition_probes` maps each requested partition to one result and \
+                      `high_watermarks` keeps them one to one, so the one partition asked for \
+                      gives one result"
+        )]
         let (_, watermark) = self
             .high_watermarks(kafka_topic, &[partition])
             .await?

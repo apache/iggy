@@ -94,9 +94,11 @@ CLUSTER:
 
 For more information, visit: https://iggy.apache.org/docs/introduction/getting-started/"#
 )]
-// These doc comments are rendered verbatim as `--help` output, so environment
-// variable names and paths must stay unquoted rather than wear rustdoc backticks.
-#[allow(clippy::doc_markdown)]
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap renders these doc comments verbatim as `--help` output, so environment \
+              variable names and paths stay without rustdoc backticks"
+)]
 pub struct Args {
     #[arg(
         long,

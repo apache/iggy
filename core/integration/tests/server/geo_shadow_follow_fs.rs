@@ -239,7 +239,13 @@ async fn given_a_followed_root_that_a_new_cluster_took_when_the_follower_restart
     send_batch(&client_a, "old").await;
     let client_b = pair.b().root_client().await.expect("a client of dc-b");
     assert_eq!(
-        read_from_offset_zero(&client_b, shadow, 100, BATCH_MESSAGES as usize).await,
+        read_from_offset_zero(
+            &client_b,
+            shadow,
+            100,
+            usize::try_from(BATCH_MESSAGES).unwrap()
+        )
+        .await,
         batch("old")
     );
     let old_cluster = pair.a().bucket().cluster_uid().await.expect("the claim");
@@ -317,16 +323,34 @@ async fn given_a_followed_root_that_a_new_cluster_took_when_the_follower_restart
 
     let layout = pair.a().bucket().layout();
     let identity = layout.identity_key();
-    let read: Vec<String> = watch
+    let read: Vec<String> = keys_read_since(&watch, started, &mirror);
+    let recovery = format!("{}/meta/recovery/", layout.root());
+    assert!(
+        read.iter()
+            .all(|key| *key == identity || key.starts_with(&recovery)),
+        "dc-b read more of the new cluster's root than its identity: {read:?}"
+    );
+    assert!(read.contains(&identity), "dc-b checked the claim: {read:?}");
+}
+
+/// The bucket keys under `mirror` that the watch saw read from `started` on,
+/// without hidden files.
+fn keys_read_since(watch: &BucketWatch, started: std::time::Instant, mirror: &Path) -> Vec<String> {
+    watch
         .reads()
         .into_iter()
-        .filter_map(|event| match event {
-            BucketEvent::Read { at, paths } if at >= started => Some(paths),
-            _ => None,
+        .filter_map(|event| {
+            if let BucketEvent::Read { at, paths } = event
+                && at >= started
+            {
+                Some(paths)
+            } else {
+                None
+            }
         })
         .flatten()
         .filter_map(|path| {
-            path.strip_prefix(&mirror)
+            path.strip_prefix(mirror)
                 .ok()
                 .and_then(Path::to_str)
                 .map(str::to_owned)
@@ -336,14 +360,7 @@ async fn given_a_followed_root_that_a_new_cluster_took_when_the_follower_restart
                 .next()
                 .is_some_and(|name| name.starts_with('.'))
         })
-        .collect();
-    let recovery = format!("{}/meta/recovery/", layout.root());
-    assert!(
-        read.iter()
-            .all(|key| *key == identity || key.starts_with(&recovery)),
-        "dc-b read more of the new cluster's root than its identity: {read:?}"
-    );
-    assert!(read.contains(&identity), "dc-b checked the claim: {read:?}");
+        .collect()
 }
 
 /// `dc-a` loses every disk, and a cluster on an empty disk recovers it from
@@ -380,7 +397,7 @@ async fn given_a_followed_origin_that_a_cluster_on_an_empty_disk_recovered_when_
             shadow,
             &consumer,
             3,
-            BATCH_MESSAGES as usize
+            usize::try_from(BATCH_MESSAGES).unwrap()
         )
         .await,
         batch("retired")
@@ -406,27 +423,17 @@ async fn given_a_followed_origin_that_a_cluster_on_an_empty_disk_recovered_when_
     let successor = claim_after(pair.a().bucket(), retired).await;
     let claimed_at = Instant::now();
     let layout = pair.a().bucket().layout().clone();
-    let record = pair
-        .a()
-        .bucket()
-        .object(&layout.recovery_key(retired))
-        .await
-        .expect("read the recovery record")
-        .expect("the recovery stored its record");
-    assert_eq!(
-        RecoveryRecord::decode(&record)
-            .expect("the record decodes")
-            .successor_cluster_uid,
-        successor
-    );
-    assert_eq!(
-        long_term_segments(pair.a().bucket()).await,
-        retired_segments,
-        "the recovery keeps the manifest and the keys of the retired cluster"
-    );
+    assert_recovery_kept_retired(
+        pair.a().bucket(),
+        &layout,
+        retired,
+        successor,
+        &retired_segments,
+    )
+    .await;
     let client_a = booted_client(pair.a()).await;
     assert_eq!(
-        read_origin(&client_a, BATCH_MESSAGES as usize).await,
+        read_origin(&client_a, usize::try_from(BATCH_MESSAGES).unwrap()).await,
         batch("retired"),
         "the recovered dc-a serves what the bucket held"
     );
@@ -436,32 +443,8 @@ async fn given_a_followed_origin_that_a_cluster_on_an_empty_disk_recovered_when_
     // is covered.
     send_batch(&client_a, "successor").await;
 
-    let node_b = pair.b().harness().node(0);
-    await_log(
-        node_b,
-        SUCCESSOR_LOG,
-        0,
-        SUCCESSOR_DEADLINE.saturating_sub(claimed_at.elapsed()),
-    )
-    .await;
-    let accepted_within = claimed_at.elapsed();
-    assert_eq!(
-        read_next(
-            &pair,
-            &client_b,
-            shadow,
-            &consumer,
-            3,
-            BATCH_MESSAGES as usize
-        )
-        .await,
-        batch("successor"),
-        "the running dc-b goes on from where the consumer stopped"
-    );
-    assert!(
-        !node_b.stdout_contains(CHANGED_LOG) && !node_b.stdout_contains(MISMATCH_LOG),
-        "the running dc-b refused the successor"
-    );
+    let accepted_within =
+        assert_running_follower_accepts(&pair, &client_b, shadow, &consumer, claimed_at).await;
     let http_b = HttpClient::login_root(pair.b().harness()).await;
     let exposition = scrape(&http_b).await;
     assert_eq!(
@@ -476,22 +459,7 @@ async fn given_a_followed_origin_that_a_cluster_on_an_empty_disk_recovered_when_
         .await
         .expect("dc-b stops");
     let accepted_before_restart = logged(pair.b().harness().node(0), SUCCESSOR_LOG);
-    let mirror = BucketMirror::start(
-        pair.a().bucket().path(),
-        &pair.b().harness().test_dir().join("mirror"),
-    )
-    .expect("a mirror of the bucket of dc-a");
-    mirror
-        .wait_for_pass(MIRROR_SYNC_DEADLINE)
-        .await
-        .expect("the mirror copies the bucket of dc-a");
-    pair.cluster_mut(GeoSide::B)
-        .harness_mut()
-        .node_mut(0)
-        .add_env(
-            "IGGY_GEO_PEERS_0_PATH",
-            mirror.path().to_string_lossy().into_owned(),
-        );
+    let mirror = start_mirror_for_b(&mut pair).await;
     let watch = mirror.watch().expect("a watch on the mirror");
     sleep(WATCH_SETTLE).await;
     let started = std::time::Instant::now();
@@ -513,9 +481,81 @@ async fn given_a_followed_origin_that_a_cluster_on_an_empty_disk_recovered_when_
          {accepted_within:?} of the claim, the restarted one within {restarted_within:?} of taking \
          a client"
     );
+    assert_restarted_follower_serves(&pair, &client_b, node_b, shadow).await;
+
+    assert_restart_opens(&watch, started, mirror.path(), &layout);
+}
+
+/// The running dc-b accepts the successor and goes on reading where the consumer stopped. Returns
+/// how long after the claim it accepted.
+async fn assert_running_follower_accepts(
+    pair: &GeoClusterPair,
+    client_b: &IggyClient,
+    shadow: Shadow,
+    consumer: &Consumer,
+    claimed_at: Instant,
+) -> Duration {
+    let node_b = pair.b().harness().node(0);
+    await_log(
+        node_b,
+        SUCCESSOR_LOG,
+        0,
+        SUCCESSOR_DEADLINE.saturating_sub(claimed_at.elapsed()),
+    )
+    .await;
+    let accepted_within = claimed_at.elapsed();
+    assert_eq!(
+        read_next(
+            pair,
+            client_b,
+            shadow,
+            consumer,
+            3,
+            usize::try_from(BATCH_MESSAGES).unwrap()
+        )
+        .await,
+        batch("successor"),
+        "the running dc-b goes on from where the consumer stopped"
+    );
+    assert!(
+        !node_b.stdout_contains(CHANGED_LOG) && !node_b.stdout_contains(MISMATCH_LOG),
+        "the running dc-b refused the successor"
+    );
+    accepted_within
+}
+
+/// Mirrors the bucket of dc-a, waits for one full pass, and points dc-b at the mirror.
+async fn start_mirror_for_b(pair: &mut GeoClusterPair) -> BucketMirror {
+    let mirror = BucketMirror::start(
+        pair.a().bucket().path(),
+        &pair.b().harness().test_dir().join("mirror"),
+    )
+    .expect("a mirror of the bucket of dc-a");
+    mirror
+        .wait_for_pass(MIRROR_SYNC_DEADLINE)
+        .await
+        .expect("the mirror copies the bucket of dc-a");
+    pair.cluster_mut(GeoSide::B)
+        .harness_mut()
+        .node_mut(0)
+        .add_env(
+            "IGGY_GEO_PEERS_0_PATH",
+            mirror.path().to_string_lossy().into_owned(),
+        );
+    mirror
+}
+
+/// The restarted dc-b serves each message of both clusters once, in order, and reports the peer as
+/// verified.
+async fn assert_restarted_follower_serves(
+    pair: &GeoClusterPair,
+    client_b: &IggyClient,
+    node_b: &ServerHandle,
+    shadow: Shadow,
+) {
     let expected = [batch("retired"), batch("successor")].concat();
     assert_eq!(
-        read_from_offset_zero(&client_b, shadow, 7, expected.len()).await,
+        read_from_offset_zero(client_b, shadow, 7, expected.len()).await,
         expected,
         "each message of both clusters once, in the origin's order"
     );
@@ -532,20 +572,56 @@ async fn given_a_followed_origin_that_a_cluster_on_an_empty_disk_recovered_when_
         ],
     )
     .await;
+}
 
+/// The recovery record names the successor, and the manifest and the keys of the retired cluster
+/// stay.
+async fn assert_recovery_kept_retired(
+    bucket: &Bucket,
+    layout: &KeyLayout,
+    retired: u128,
+    successor: u128,
+    retired_segments: &[String],
+) {
+    let record = bucket
+        .object(&layout.recovery_key(retired))
+        .await
+        .expect("read the recovery record")
+        .expect("the recovery stored its record");
+    assert_eq!(
+        RecoveryRecord::decode(&record)
+            .expect("the record decodes")
+            .successor_cluster_uid,
+        successor
+    );
+    assert_eq!(
+        long_term_segments(bucket).await,
+        retired_segments,
+        "the recovery keeps the manifest and the keys of the retired cluster"
+    );
+}
+
+/// The restarted dc-b checks the claim, follows the recovery record and reads manifests and
+/// segments, but no fresh object.
+fn assert_restart_opens(
+    watch: &BucketWatch,
+    started: std::time::Instant,
+    mirror_root: &Path,
+    layout: &KeyLayout,
+) {
     let mut opens = Opens::default();
     for event in watch.reads() {
         if let BucketEvent::Read { at, paths } = event
             && at >= started
         {
             for path in &paths {
-                let key = path.strip_prefix(mirror.path()).ok().and_then(Path::to_str);
-                opens.count(&layout, key);
+                let key = path.strip_prefix(mirror_root).ok().and_then(Path::to_str);
+                opens.count(layout, key);
             }
         }
     }
     eprintln!("opens of the bucket of dc-a by the restarted dc-b: {opens:?}");
-    let lost = events_lost(&watch);
+    let lost = events_lost(watch);
     assert_eq!(
         lost, 0,
         "the watch on the mirror lost events, so its reads cannot show what the restarted dc-b \
@@ -1211,6 +1287,11 @@ async fn scrape(http: &HttpClient) -> String {
 
 /// The listings of the manifests of `dc-a` that `dc-b` sent, and the reads.
 fn manifest_requests(exposition: &str) -> (u64, u64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the exposition prints `prometheus_client` `Counter`s of `u64`, so each value is a whole number in `u64` range"
+    )]
     let sum = |request: &str| {
         exposition
             .lines()

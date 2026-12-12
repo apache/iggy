@@ -203,7 +203,7 @@ async fn run<S: RecordSource>(
     loop {
         // Before the waits are read, so a Fetch that starts to wait meanwhile ends the select.
         let mut new_waits = pin!(watch.new_waits());
-        new_waits.as_mut().enable();
+        let _: bool = new_waits.as_mut().enable();
         let now = Instant::now();
         let next = watcher.plan(&source, &watch, &topic, &tasks, now);
         if tasks.is_empty() && watcher.groups.is_empty() && !watch.waiting() {
@@ -483,7 +483,7 @@ impl Watcher {
     /// each time in a row. A refused partition waits out a pause of its own.
     fn waited(
         &mut self,
-        (group, wait): (u64, u64),
+        (group_id, wait): (u64, u64),
         asked: Instant,
         answer: Result<Arrivals, BridgeError>,
         watch: &TopicWatch,
@@ -491,7 +491,7 @@ impl Watcher {
         now: Instant,
     ) {
         let Some(at) = self.groups.iter().position(|found| {
-            found.id == group
+            found.id == group_id
                 && found
                     .waiting
                     .as_ref()
@@ -524,7 +524,10 @@ impl Watcher {
                         .retain(|partition| !arrivals.moved.contains(partition));
                     // The routes of the moved partitions take a moment to follow.
                     let after = now + RETRY_PAUSE;
-                    self.look_up_at = Some(self.look_up_at.map_or(after, |at| at.max(after)));
+                    self.look_up_at = Some(
+                        self.look_up_at
+                            .map_or(after, |scheduled| scheduled.max(after)),
+                    );
                 }
                 if let Some((partition, error)) = arrivals.refused.first() {
                     tracing::debug!(%error, topic, partition, "Iggy refused a record wait");
@@ -551,7 +554,7 @@ impl Watcher {
         }
         if group.partitions.is_empty() {
             // Its place goes back too.
-            let _ = self.groups.swap_remove(at);
+            let _: Group = self.groups.swap_remove(at);
         }
     }
 
@@ -613,16 +616,16 @@ impl Group {
     /// refusal in a row, and lets each one that Iggy served wait again.
     fn hold(&mut self, arrivals: &Arrivals, now: Instant) {
         for (partition, _) in &arrivals.histories {
-            let _ = self.held.remove(partition);
+            let _: Option<(Instant, Duration)> = self.held.remove(partition);
         }
         for (partition, _) in &arrivals.refused {
             let pause = self.held.get(partition).map_or(RETRY_PAUSE, |&(_, pause)| {
                 pause.saturating_mul(2).min(MAX_RETRY_PAUSE)
             });
-            let _ = self.held.insert(*partition, (now + pause, pause));
+            let _: Option<(Instant, Duration)> = self.held.insert(*partition, (now + pause, pause));
         }
         for partition in &arrivals.moved {
-            let _ = self.held.remove(partition);
+            let _: Option<(Instant, Duration)> = self.held.remove(partition);
         }
     }
 
@@ -733,4 +736,9 @@ async fn look_up<S: RecordSource>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_untyped,
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests;

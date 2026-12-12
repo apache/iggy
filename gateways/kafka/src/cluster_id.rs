@@ -30,11 +30,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterId(String);
 
+/// A text that is not a Kafka cluster id, with the rule it breaks.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("`{value}` is not a Kafka cluster id: {reason}")]
 pub struct InvalidClusterId {
-    pub value: String,
-    pub reason: &'static str,
+    pub(crate) value: String,
+    pub(crate) reason: &'static str,
 }
 
 impl ClusterId {
@@ -53,6 +54,7 @@ impl ClusterId {
         }
     }
 
+    /// The 22 characters of the id.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -92,7 +94,9 @@ impl FromStr for ClusterId {
             DecodeError::InvalidLastSymbol { .. } => {
                 invalid("not the canonical spelling of its bytes")
             }
-            _ => invalid("not unpadded URL-safe base64"),
+            DecodeError::InvalidByte(..)
+            | DecodeError::InvalidLength(_)
+            | DecodeError::InvalidPadding => invalid("not unpadded URL-safe base64"),
         })?;
         let bytes: [u8; 16] = bytes
             .try_into()

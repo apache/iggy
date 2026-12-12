@@ -43,23 +43,23 @@ pub const POLL_COUNT_MAX: u32 = 16;
 const GROUP_POLL_PROBABILITY: f64 = 0.5;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub ns: IggyNamespace,
-    pub consumer_kind: u8,
-    pub consumer_id: u32,
-    pub offset: u64,
-    pub count: u32,
+pub(crate) struct Input {
+    pub(crate) ns: IggyNamespace,
+    pub(crate) consumer_kind: u8,
+    pub(crate) consumer_id: u32,
+    pub(crate) offset: u64,
+    pub(crate) count: u32,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Served,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Served];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Served];
 
-pub fn sample(
-    shadow: &mut Shadow,
+pub(crate) fn sample(
+    shadow: &Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
     options: &WorkloadOptions,
@@ -94,7 +94,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.poll_messages_at(
         input.ns,
         input.consumer_kind,
@@ -105,12 +105,12 @@ pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequest
 }
 
 #[must_use]
-pub const fn classify_reply(_code: u32) -> Outcome {
+pub(crate) const fn classify_reply(_code: u32) -> Outcome {
     Outcome::Served
 }
 
 #[must_use]
-pub const fn predicted_effect(_input: &Input, outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Served => Effect::None,
     }

@@ -378,7 +378,7 @@ async fn given_an_entered_voter_when_restarting_from_each_disk_shape_should_vote
     let clients = static_clients(harness).await;
     for slot in [3, 4] {
         bind_with(harness, &clients[0], slot, |joiner| {
-            set_replica_key(joiner, &directory, slot)
+            set_replica_key(joiner, &directory, slot);
         })
         .await;
     }

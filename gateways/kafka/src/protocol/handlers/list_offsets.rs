@@ -44,7 +44,7 @@ use crate::protocol::handlers::fetch::{
 };
 use crate::protocol::handlers::{decode_guarded, decode_request, encode_message, respond_or_close};
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_LIST_OFFSETS,
     min_version: 1,
     max_version: 7,
@@ -78,6 +78,8 @@ type PartitionProbesResult = core::result::Result<
     BridgeError,
 >;
 
+/// Answers one `ListOffsets` request: the offset of each named partition that the request's
+/// timestamp selects, read from Iggy.
 pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> HandleOutcome {
     let decoded = decode_request(
         API_KEY_LIST_OFFSETS,
@@ -198,12 +200,12 @@ async fn resolve_topic_lookups<'a>(
     let mut deadline_exceeded = false;
     for &name in order {
         if !accepted.contains(name) {
-            lookups.insert(name, TopicLookup::NotAttempted);
+            let _: Option<TopicLookup> = lookups.insert(name, TopicLookup::NotAttempted);
             continue;
         }
         let partitions = partitions_by_name[name].as_slice();
         if partitions.is_empty() {
-            lookups.insert(name, TopicLookup::Probed(Ok(Vec::new())));
+            let _: Option<TopicLookup> = lookups.insert(name, TopicLookup::Probed(Ok(Vec::new())));
             continue;
         }
         if deadline_exceeded || Instant::now() >= deadline {
@@ -215,7 +217,7 @@ async fn resolve_topic_lookups<'a>(
                      answering remaining topics retriable instead of starting new bridge calls"
                 );
             }
-            lookups.insert(name, TopicLookup::NotAttempted);
+            let _: Option<TopicLookup> = lookups.insert(name, TopicLookup::NotAttempted);
             continue;
         }
 
@@ -234,7 +236,7 @@ async fn resolve_topic_lookups<'a>(
                     "ListOffsets bridge call for this topic exceeded the request's aggregate \
                      deadline; answering retriable instead of blocking further"
                 );
-                lookups.insert(name, TopicLookup::NotAttempted);
+                let _: Option<TopicLookup> = lookups.insert(name, TopicLookup::NotAttempted);
                 continue;
             }
         };
@@ -251,10 +253,10 @@ async fn resolve_topic_lookups<'a>(
         }
         for (partition, probe) in result.iter().flatten() {
             if matches!(probe, Err(BridgeError::PartitionLoading { .. })) {
-                sight_loading(loading, name, *partition, Instant::now());
+                let _: bool = sight_loading(loading, name, *partition, Instant::now());
             }
         }
-        lookups.insert(name, TopicLookup::Probed(result));
+        let _: Option<TopicLookup> = lookups.insert(name, TopicLookup::Probed(result));
     }
     lookups
 }
@@ -293,18 +295,24 @@ struct PendingLookup {
 async fn resolve_all_topics(
     bridge: &IggyBridge,
     loading: &Mutex<Spells>,
-    requested: &[ListOffsetsTopic],
+    requested_topics: &[ListOffsetsTopic],
     deadline: Instant,
 ) -> Vec<ResolvedTopic> {
-    let (order, partitions_by_name) = group_requested_topics(requested);
+    let (order, partitions_by_name) = group_requested_topics(requested_topics);
     let lookups =
         resolve_topic_lookups(bridge, loading, &order, &partitions_by_name, deadline).await;
 
-    requested
+    requested_topics
         .iter()
         .map(|topic| {
             // Always present: `order` (and so `lookups`) was built from exactly these same
             // requested topic names, just above.
+            #[expect(
+                clippy::expect_used,
+                reason = "`group_requested_topics` puts each requested name in `order`, and \
+                          `resolve_topic_lookups` inserts a lookup for each name of `order` on \
+                          every path"
+            )]
             let lookup = lookups
                 .get(topic.name.as_str())
                 .expect("every requested topic name was resolved above");
@@ -321,20 +329,20 @@ async fn resolve_all_topics(
         .collect()
 }
 
-/// `lookup` is the whole topic's resolution outcome: an errored [`TopicLookup::Probed`] is a
+/// `topic_lookup` is the whole topic's resolution outcome: an errored [`TopicLookup::Probed`] is a
 /// call-level failure (e.g. the mapped stream doesn't exist) applying to every partition alike;
 /// the inner per-partition `Result` inside its `Ok` is [`BridgeError::PartitionOutOfRange`] for one
 /// bad index among otherwise resolvable ones.
 fn resolve_one_partition(
     requested: &ListOffsetsPartition,
-    lookup: &TopicLookup,
+    topic_lookup: &TopicLookup,
 ) -> PartitionAnswer {
     let index = requested.partition_index;
     let Ok(partition_index) = u32::try_from(index) else {
         return error_answer(index, ERROR_UNKNOWN_TOPIC_OR_PARTITION);
     };
 
-    let results = match lookup {
+    let results = match topic_lookup {
         TopicLookup::NotAttempted => {
             return error_answer(index, ERROR_REQUEST_TIMED_OUT);
         }
@@ -438,7 +446,7 @@ impl Lookups<'_> {
             for partition in &topic.partitions {
                 if let PartitionAnswer::Pending(pending) = partition {
                     let key = (topic.name.clone(), *pending);
-                    places.entry(key.clone()).or_insert_with(|| {
+                    let _: &mut usize = places.entry(key.clone()).or_insert_with(|| {
                         lookups.push(key);
                         lookups.len() - 1
                     });
@@ -459,8 +467,8 @@ impl Lookups<'_> {
                 .take(POLLS_AT_ONCE)
                 .map(|(place, (topic, pending))| self.located(&lookup_slot, place, topic, *pending))
                 .collect();
-            while let Some((place, answer)) = running.next().await {
-                found[place] = Some(answer);
+            while let Some((answered_at, answer)) = running.next().await {
+                found[answered_at] = Some(answer);
                 if let Some((place, (topic, pending))) = waiting.next() {
                     running.push(self.located(&lookup_slot, place, topic, *pending));
                 }
@@ -759,6 +767,10 @@ fn stub_partition_response(partition: i32, error_code: i16) -> ListOffsetsPartit
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use std::time::Duration;
 

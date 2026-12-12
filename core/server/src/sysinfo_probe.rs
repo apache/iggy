@@ -99,7 +99,8 @@ const OPEN_FILES_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Capture the configured data directory before starting the sampler.
 pub fn init_stats_data_path(path: PathBuf) {
-    let _ = STATS_DATA_PATH.set(path);
+    // A later call keeps the path that the first one set.
+    let _: Option<()> = STATS_DATA_PATH.set(path).ok();
 }
 
 /// Start one process-lifetime sampler before any shard threads exist.
@@ -109,7 +110,10 @@ pub fn init_stats_data_path(path: PathBuf) {
 /// Call before [`start_system_stats_sampler`], whose first sample decides
 /// whether the node boots short. Transfers share the sample even with a zero reserve.
 pub fn init_free_space_reserve(reserve_bytes: u64) {
-    let _ = FREE_SPACE_RESERVE.set(Arc::new(FreeSpaceReserve::new(reserve_bytes, &DISK_USAGE)));
+    // A later call keeps the reserve that the first one set.
+    let _: Option<()> = FREE_SPACE_RESERVE
+        .set(Arc::new(FreeSpaceReserve::new(reserve_bytes, &DISK_USAGE)))
+        .ok();
 }
 
 /// The reserve every partition of this node checks, or `None` when the

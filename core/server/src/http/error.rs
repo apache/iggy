@@ -57,6 +57,10 @@ pub(in crate::http) struct ErrorResponse {
 }
 
 impl IntoResponse for CustomError {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the `IggyError` variants named here take their own status, and every other one renders as 400 Bad Request"
+    )]
     fn into_response(self) -> Response {
         match self {
             Self::Error(error) => {
@@ -156,6 +160,10 @@ impl IntoResponse for CustomError {
 }
 
 impl ErrorResponse {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the `IggyError` variants named here name a request field, and every other one names none"
+    )]
     pub fn from_error(error: &IggyError) -> Self {
         Self {
             id: error.as_code(),
@@ -377,6 +385,10 @@ impl IntoResponse for PartitionWriteError {
 /// write kind so a caller can tell a produce timeout from an offset-write
 /// timeout. Shaped like every other HTTP error (`ErrorResponse`) so clients
 /// parse one error schema.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only `SendMessages` is a produce, and a timeout of any other `Operation` gets the consumer offset write code"
+)]
 fn partition_write_timeout_response(operation: Operation) -> Response {
     let (code, reason) = match operation {
         Operation::SendMessages => (
@@ -399,7 +411,7 @@ const RETRY_AFTER_SECONDS: u64 = 1;
 
 /// Attach the advisory [`RETRY_AFTER_SECONDS`] hint to a retryable 429/503.
 pub(in crate::http) fn with_retry_after(mut response: Response) -> Response {
-    response
+    let _: Option<HeaderValue> = response
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECONDS));
     response
@@ -674,7 +686,7 @@ fn primary_redirect_response(location: &str) -> Response {
         |_| not_primary_response(),
         |value| {
             let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
-            response.headers_mut().insert(LOCATION, value);
+            let _: Option<HeaderValue> = response.headers_mut().insert(LOCATION, value);
             response
         },
     )

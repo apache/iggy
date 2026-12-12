@@ -81,7 +81,7 @@ use integration::iggy_harness;
 use secrecy::SecretString;
 use std::mem::offset_of;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -153,7 +153,9 @@ async fn given_lost_login_reply_when_binding_should_resolve_the_original_epoch(
                 break LoginRegisterResponse::decode_from(&body).unwrap().session;
             }
             Exchange::Reply { status, .. } if is_transient(status) => {}
-            other => panic!("uncertain login binding failed: {other:?}"),
+            other @ (Exchange::Reply { .. } | Exchange::Eviction { .. } | Exchange::Ignored) => {
+                panic!("uncertain login binding failed: {other:?}")
+            }
         }
         assert!(
             Instant::now() < deadline,
@@ -251,7 +253,7 @@ async fn given_inherited_create_when_cluster_bootstraps_from_wal_should_count_it
         .collect();
     let mut copies = 0;
     for path in &paths {
-        let headers = metadata_wal_headers(path.clone());
+        let headers = metadata_wal_headers(&path.clone());
         if let Some(header) = headers
             .iter()
             .find(|header| header.client == CLIENT_ID && header.request == 2)
@@ -305,14 +307,20 @@ async fn given_inherited_create_when_cluster_bootstraps_from_wal_should_count_it
         {
             Verdict::Rejected(code) if code == IggyError::PartitionsLimitReached.as_code() => break,
             Verdict::Rejected(code) if is_transient(code) && Instant::now() < deadline => {
-                sleep(RETRY_PAUSE).await
+                sleep(RETRY_PAUSE).await;
             }
-            other => panic!("the inherited partition must consume exactly one cap slot: {other:?}"),
+            other @ (Verdict::Success(_)
+            | Verdict::Rejected(_)
+            | Verdict::NoResultSection
+            | Verdict::Ignored
+            | Verdict::Evicted(_)) => {
+                panic!("the inherited partition must consume exactly one cap slot: {other:?}")
+            }
         }
     }
     harness.kill_cluster().unwrap();
     for path in paths {
-        let headers = metadata_wal_headers(path);
+        let headers = metadata_wal_headers(&path);
         assert_eq!(
             headers
                 .iter()
@@ -324,7 +332,7 @@ async fn given_inherited_create_when_cluster_bootstraps_from_wal_should_count_it
     }
 }
 
-fn metadata_wal_headers(data_path: PathBuf) -> Vec<iggy_binary_protocol::PrepareHeader> {
+fn metadata_wal_headers(data_path: &Path) -> Vec<iggy_binary_protocol::PrepareHeader> {
     let bytes = std::fs::read(data_path.join("metadata/journal.wal")).unwrap();
     let mut position = 0;
     let mut headers = Vec::new();
@@ -522,7 +530,10 @@ async fn login_on(stream: &mut TcpStream, client_id: u128) -> Option<u64> {
             Some(response.session)
         }
         Verdict::Rejected(code) if is_transient(code) => None,
-        other => panic!("register did not commit: {other:?}"),
+        other @ (Verdict::Rejected(_)
+        | Verdict::NoResultSection
+        | Verdict::Ignored
+        | Verdict::Evicted(_)) => panic!("register did not commit: {other:?}"),
     }
 }
 
@@ -581,7 +592,12 @@ async fn commit_request_header(
             Verdict::Rejected(code) if is_transient(code) && Instant::now() < deadline => {
                 sleep(RETRY_PAUSE).await;
             }
-            other => panic!("request {} did not commit: {other:?}", header.request),
+            other @ (Verdict::Rejected(_)
+            | Verdict::NoResultSection
+            | Verdict::Ignored
+            | Verdict::Evicted(_)) => {
+                panic!("request {} did not commit: {other:?}", header.request)
+            }
         }
     }
 }
@@ -623,6 +639,10 @@ async fn resume_request_header(
     let deadline = Instant::now() + RESUME_BUDGET;
     let mut last_failure = "the listener never came back".to_string();
     let mut attempt = 0usize;
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector keeps each authenticated socket open, so its disconnect cleanup cannot race the next rebind"
+    )]
     let mut authenticated_attempts = Vec::new();
     let mut header = *header;
     if let Some(original) = expect_replay_of {
@@ -639,20 +659,17 @@ async fn resume_request_header(
             continue;
         };
         // Keep the epoch so continuation retries use the recovered receipt identity.
-        match login_on(&mut stream, CLIENT_ID).await {
-            Some(resumed) => {
-                assert!(
-                    resumed == session,
-                    "rebind must preserve the recovered session \
-                     (old {session}, got {resumed})"
-                );
-            }
-            None => {
-                last_failure = "re-login did not commit".to_string();
-                sleep(RETRY_PAUSE).await;
-                continue;
-            }
-        };
+        if let Some(resumed) = login_on(&mut stream, CLIENT_ID).await {
+            assert!(
+                resumed == session,
+                "rebind must preserve the recovered session \
+                 (old {session}, got {resumed})"
+            );
+        } else {
+            last_failure = "re-login did not commit".to_string();
+            sleep(RETRY_PAUSE).await;
+            continue;
+        }
         match exchange(&mut stream, &header, body).await.verdict() {
             Verdict::Success(reply) => {
                 if let Some(original) = expect_replay_of {
@@ -851,7 +868,7 @@ async fn exchange(stream: &mut TcpStream, header: &RequestHeader, body: &Bytes) 
     }
 }
 
-fn is_transient(code: u32) -> bool {
+const fn is_transient(code: u32) -> bool {
     code == IggyError::TransientNotCommitted.as_code()
         || code == IggyError::TransientNotAccepted.as_code()
         || code == IggyError::NotPrimary.as_code()
@@ -1529,7 +1546,9 @@ async fn partition_route(
             Exchange::Reply { status, .. } if is_transient(status) && Instant::now() < deadline => {
                 sleep(RETRY_PAUSE).await;
             }
-            other => panic!("partition {partition_id} never became routable: {other:?}"),
+            other @ (Exchange::Reply { .. } | Exchange::Eviction { .. } | Exchange::Ignored) => {
+                panic!("partition {partition_id} never became routable: {other:?}")
+            }
         }
     }
 }
@@ -1554,7 +1573,9 @@ async fn send_payload(
             Exchange::Reply { status, .. } if is_transient(status) && Instant::now() < deadline => {
                 sleep(RETRY_PAUSE).await;
             }
-            other => panic!("send request {request} did not commit: {other:?}"),
+            other @ (Exchange::Reply { .. } | Exchange::Eviction { .. } | Exchange::Ignored) => {
+                panic!("send request {request} did not commit: {other:?}")
+            }
         }
     }
 }
@@ -1608,7 +1629,9 @@ async fn poll_payload(
             Exchange::Reply {
                 status: 0, body, ..
             } => body,
-            other => panic!("the poll at offset {offset} was refused: {other:?}"),
+            other @ (Exchange::Reply { .. } | Exchange::Eviction { .. } | Exchange::Ignored) => {
+                panic!("the poll at offset {offset} was refused: {other:?}")
+            }
         };
         let mut response = PollMessagesResponse::decode(&polled).unwrap();
         if let Some(message) = response.messages.next() {

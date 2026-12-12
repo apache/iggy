@@ -90,33 +90,33 @@ impl OptionSpec {
 
     /// Whether an update may set the key.
     #[getter]
-    pub fn updatable(&self) -> bool {
+    pub const fn updatable(&self) -> bool {
         self.inner.updatable
     }
 
     /// Whether an update may reset the key to its default.
     #[getter]
-    pub fn resettable(&self) -> bool {
+    pub const fn resettable(&self) -> bool {
         self.inner.resettable
     }
 
     /// Whether the key is write-only: accepted on create, never returned.
     #[getter]
-    pub fn secret(&self) -> bool {
+    pub const fn secret(&self) -> bool {
         self.inner.secret
     }
 
     /// Whether the server computes the key and returns it on reads, never
     /// accepting it.
     #[getter]
-    pub fn read_only(&self) -> bool {
+    pub const fn read_only(&self) -> bool {
         self.inner.read_only
     }
 
     /// Whether a node that does not understand the key must refuse to serve
     /// the resource.
     #[getter]
-    pub fn critical(&self) -> bool {
+    pub const fn critical(&self) -> bool {
         self.inner.critical
     }
 
@@ -151,7 +151,7 @@ pub fn options_scope_from_str(scope: &str) -> PyResult<RustOptionsScope> {
 /// same `HeaderKey`/`HeaderValue` types rather than a second shape meaning the
 /// same thing: `to_scalar_dict()` works on the result exactly as it does on
 /// `ReceiveMessage.user_headers`.
-pub(crate) fn options_by_provenance<'a>(
+pub fn options_by_provenance<'a>(
     py: Python<'a>,
     options: &ResourceOptions,
     explicit: bool,

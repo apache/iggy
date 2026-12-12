@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::time::{Duration, Instant};
 
 use consensus::PartitionsHandle;
@@ -29,11 +35,11 @@ use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
-use super::task::{plain_reads_for, probed};
-use super::{
-    AfterHandover, Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, NextRead,
-    PartitionFollow, PositionPacer, Probed, PullState, SkipReason, Step,
+use super::follow::{
+    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, SkipReason, Step,
 };
+use super::task::{plain_reads_for, probed};
+use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
 use crate::{LifecycleFrame, ShardFrame};
@@ -763,7 +769,7 @@ fn shard_with_linked_partition(view: u32) -> (PlacementShard, crate::Receiver<Sh
 fn next_offset(shard: &PlacementShard) -> u64 {
     match shard.linked_log(IggyNamespace::new(0, 0, 0), 7) {
         LinkedLogView::Leading { next, .. } => next,
-        view => panic!("not leading: {view:?}"),
+        view @ (LinkedLogView::Gone | LinkedLogView::NotLeading) => panic!("not leading: {view:?}"),
     }
 }
 

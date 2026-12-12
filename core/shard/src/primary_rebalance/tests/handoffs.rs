@@ -170,7 +170,6 @@ fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
 
 /// The vote of node 1 for `next_view` of a group in `view`, as this shard
 /// receives it.
-#[allow(clippy::future_not_send)]
 async fn node_1_votes(shard: &TestShard, namespace: IggyNamespace, view: u32, next_view: u32) {
     insert_partition(shard, namespace, view);
     let created_revision = shard
@@ -194,7 +193,9 @@ async fn node_1_votes(shard: &TestShard, namespace: IggyNamespace, view: u32, ne
 fn peers_taken_for_leaving(shard: &TestShard) -> u32 {
     match &*shard.primary_handoff.borrow() {
         PrimaryHandoff::Walking { leaving, .. } => *leaving,
-        other => panic!("no pass in progress: {other:?}"),
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done) => {
+            panic!("no pass in progress: {other:?}")
+        }
     }
 }
 
@@ -328,7 +329,9 @@ fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_
 fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
     match &*shard.primary_handoff.borrow() {
         PrimaryHandoff::Walking { given, .. } => **given,
-        other => panic!("no pass in progress: {other:?}"),
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done) => {
+            panic!("no pass in progress: {other:?}")
+        }
     }
 }
 

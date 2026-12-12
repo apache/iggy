@@ -43,7 +43,11 @@ use crate::bridge::error::BridgeError;
 
 /// The byte cap of a poll of one message: the smallest Iggy takes. The first message comes
 /// whatever its size, and a larger cap only makes its owner reserve more read budget.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`MIN_DEFERRED_POLL_MAX_BYTES` sums three fixed header sizes, a few hundred bytes, \
+              so it fits `u32`"
+)]
 pub const ONE_MESSAGE_MAX_BYTES: u32 = MIN_DEFERRED_POLL_MAX_BYTES as u32;
 
 /// Re-checks that run at once on one slot's client. With the polls of the request that holds the
@@ -173,7 +177,7 @@ impl LazyClient {
     /// No timeout. The SDK ends a call by its 30 s read deadline, and a new connection opened
     /// before that could send ahead of it.
     pub(super) async fn retire(&self, client: &IggyClient) {
-        self.0.lock().await.take();
+        let _: Option<Arc<IggyClient>> = self.0.lock().await.take();
         if let Err(error) = client.shutdown().await {
             tracing::debug!(%error, "failed to shut down a retired Iggy client");
         }
@@ -214,7 +218,7 @@ impl LazyClient {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, client))
         {
-            held.take();
+            let _: Option<Arc<IggyClient>> = held.take();
         }
     }
 
@@ -241,7 +245,7 @@ impl LazyClient {
     /// a call still running on it. Leaves a client that is connecting right now.
     pub(super) fn discard(&self) {
         if let Ok(mut held) = self.0.try_lock() {
-            held.take();
+            let _: Option<Arc<IggyClient>> = held.take();
         }
     }
 

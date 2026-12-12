@@ -95,7 +95,10 @@ pub async fn storage_preflight(replica_id: Option<u8>) -> Result<String, ServerE
         {
             "not configured"
         }
-        _ => "unverified",
+        TieredStorageBackend::None
+        | TieredStorageBackend::S3
+        | TieredStorageBackend::Gcs
+        | TieredStorageBackend::MockS3 => "unverified",
     };
     let checkpoint = snapshot.as_ref().map_or(0, Snapshot::sequence_number);
     Ok(format!(
@@ -164,9 +167,9 @@ mod tests {
         let old_disk = StorageIncarnation::from(11);
         let new_disk = StorageIncarnation::from(12);
         let path = Path::new("replica");
-        cluster.static_bindings.insert(1, old_disk);
+        let _: Option<StorageIncarnation> = cluster.static_bindings.insert(1, old_disk);
         check_disk_binding(&cluster, 1, old_disk, path).unwrap();
-        cluster.admissions.insert(
+        let _: Option<AdmissionRecord> = cluster.admissions.insert(
             20,
             AdmissionRecord {
                 operation_id: 20,

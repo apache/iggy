@@ -44,6 +44,12 @@ pub struct ReleaseCompatibility {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use message_bus::replica::handshake::MAX_COMPATIBLE_RELEASES;

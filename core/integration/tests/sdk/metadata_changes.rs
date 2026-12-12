@@ -259,14 +259,38 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
             {
                 continue;
             }
-            _ => Some(ROOT_USER_ID),
+            MetadataChange::StreamCreated(_)
+            | MetadataChange::StreamUpdated(_)
+            | MetadataChange::StreamDeleted(_)
+            | MetadataChange::TopicCreated(_)
+            | MetadataChange::TopicUpdated(_)
+            | MetadataChange::TopicDeleted(_)
+            | MetadataChange::PartitionsChanged(_)
+            | MetadataChange::ConsumerGroupCreated(_)
+            | MetadataChange::ConsumerGroupDeleted(_)
+            | MetadataChange::ConsumerGroupMemberJoined(_)
+            | MetadataChange::ConsumerGroupMemberLeft(_)
+            | MetadataChange::UserCreated(_)
+            | MetadataChange::UserUpdated(_)
+            | MetadataChange::UserDeleted(_)
+            | MetadataChange::UserPasswordChanged(_)
+            | MetadataChange::UserPermissionsUpdated(_)
+            | MetadataChange::PersonalAccessTokenCreated(_)
+            | MetadataChange::PersonalAccessTokenDeleted(_)
+            | MetadataChange::SessionRegistered(_)
+            | MetadataChange::SessionClosed(_)
+            | MetadataChange::Unknown { .. }
+            | MetadataChange::UnknownJson { .. } => Some(ROOT_USER_ID),
         };
         assert_eq!(record.actor_user_id, expected_actor, "{record:?}");
     }
 
-    let stream_created = only(&records, |change| match change {
-        MetadataChange::StreamCreated(body) => Some(body.clone()),
-        _ => None,
+    let stream_created = only(&records, |change| {
+        if let MetadataChange::StreamCreated(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(stream_created.stream_id, stream.id);
     assert_eq!(stream_created.name, STREAM_NAME);
@@ -282,15 +306,21 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
         .map(|record| record.op);
     assert_eq!(Some(stream_created.stream_created_op), creation_op);
 
-    let renamed = only(&records, |change| match change {
-        MetadataChange::StreamUpdated(body) => Some(body.clone()),
-        _ => None,
+    let renamed = only(&records, |change| {
+        if let MetadataChange::StreamUpdated(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!((renamed.stream_id, renamed.stream_created_op), stream_key);
     assert_eq!(renamed.name, RENAMED_STREAM_NAME);
-    let deleted = only(&records, |change| match change {
-        MetadataChange::StreamDeleted(body) => Some(body.clone()),
-        _ => None,
+    let deleted = only(&records, |change| {
+        if let MetadataChange::StreamDeleted(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!((deleted.stream_id, deleted.stream_created_op), stream_key);
     assert_eq!(deleted.name, RENAMED_STREAM_NAME);
@@ -309,9 +339,12 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
 
     let topics_created: Vec<_> = records
         .iter()
-        .filter_map(|record| match &record.change {
-            MetadataChange::TopicCreated(body) => Some(body),
-            _ => None,
+        .filter_map(|record| {
+            if let MetadataChange::TopicCreated(body) = &record.change {
+                Some(body)
+            } else {
+                None
+            }
         })
         .collect();
     assert_eq!(topics_created.len(), 2);
@@ -325,9 +358,12 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
         ),
         stream_key
     );
-    let topic_updated = only(&records, |change| match change {
-        MetadataChange::TopicUpdated(body) => Some(body.clone()),
-        _ => None,
+    let topic_updated = only(&records, |change| {
+        if let MetadataChange::TopicUpdated(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(topic_updated.topic_id, topic.id);
     assert_eq!(
@@ -337,61 +373,76 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
 
     let partitions: Vec<_> = records
         .iter()
-        .filter_map(|record| match &record.change {
-            MetadataChange::PartitionsChanged(body) => {
+        .filter_map(|record| {
+            if let MetadataChange::PartitionsChanged(body) = &record.change {
                 Some((body.partitions_count, body.removed_partition_ids.clone()))
+            } else {
+                None
             }
-            _ => None,
         })
         .collect();
     assert_eq!(partitions, vec![(3, vec![]), (2, vec![2])]);
 
     let member = &assigned.members[0];
-    let joined = only(&records, |change| match change {
-        MetadataChange::ConsumerGroupMemberJoined(body) => Some(body.clone()),
-        _ => None,
+    let joined = only(&records, |change| {
+        if let MetadataChange::ConsumerGroupMemberJoined(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(joined.member_id, member.id);
     assert_eq!(joined.client_id, writer_session.client_id);
     assert_eq!(joined.members_count, 1);
     let mut installed: BTreeSet<u32> = joined.partition_ids.iter().copied().collect();
-    installed.extend(records.iter().filter_map(|record| match &record.change {
-        MetadataChange::ConsumerGroupPartitionHandedOver(body)
-            if body.member_id == Some(member.id) =>
+    installed.extend(records.iter().filter_map(|record| {
+        if let MetadataChange::ConsumerGroupPartitionHandedOver(body) = &record.change
+            && body.member_id == Some(member.id)
         {
             Some(body.partition_id)
+        } else {
+            None
         }
-        _ => None,
     }));
     assert_eq!(installed, member.partitions.iter().copied().collect());
-    let left = only(&records, |change| match change {
-        MetadataChange::ConsumerGroupMemberLeft(body) => Some(body.clone()),
-        _ => None,
+    let left = only(&records, |change| {
+        if let MetadataChange::ConsumerGroupMemberLeft(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(left.member_id, member.id);
     assert_eq!(left.members_count, 0);
     assert_eq!(left.reason, MetadataMemberLeftReason::Left);
 
-    let user_created = only(&records, |change| match change {
-        MetadataChange::UserCreated(body) => Some(body.clone()),
-        _ => None,
+    let user_created = only(&records, |change| {
+        if let MetadataChange::UserCreated(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(user_created.user_id, user.id);
     assert_eq!(user_created.username, USERNAME);
     assert_eq!(user_created.user_created_at, user.created_at.as_micros());
     assert_eq!(user_created.permissions, user.permissions);
-    let user_updated = only(&records, |change| match change {
-        MetadataChange::UserUpdated(body) => Some(body.clone()),
-        _ => None,
+    let user_updated = only(&records, |change| {
+        if let MetadataChange::UserUpdated(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(user_updated.username, RENAMED_USERNAME);
     let permission_updates: Vec<_> = records
         .iter()
-        .filter_map(|record| match &record.change {
-            MetadataChange::UserPermissionsUpdated(body) => {
+        .filter_map(|record| {
+            if let MetadataChange::UserPermissionsUpdated(body) = &record.change {
                 Some((body.reason, body.permissions.clone()))
+            } else {
+                None
             }
-            _ => None,
         })
         .collect();
     assert_eq!(
@@ -407,27 +458,36 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
             ),
         ]
     );
-    let token_deleted = only(&records, |change| match change {
-        MetadataChange::PersonalAccessTokenDeleted(body) => Some(body.clone()),
-        _ => None,
+    let token_deleted = only(&records, |change| {
+        if let MetadataChange::PersonalAccessTokenDeleted(body) = change {
+            Some(body.clone())
+        } else {
+            None
+        }
     });
     assert_eq!(token_deleted.user_id, ROOT_USER_ID);
     assert_eq!(token_deleted.name, TOKEN_NAME);
     assert_eq!(token_deleted.reason, MetadataTokenDeletedReason::Deleted);
 
-    let registered = only(&records, |change| match change {
-        MetadataChange::SessionRegistered(body) if body.client_id == writer_session.client_id => {
+    let registered = only(&records, |change| {
+        if let MetadataChange::SessionRegistered(body) = change
+            && body.client_id == writer_session.client_id
+        {
             Some(body.clone())
+        } else {
+            None
         }
-        _ => None,
     });
     assert_eq!(registered.user_id, ROOT_USER_ID);
     assert_eq!(registered.session, writer_session.session);
-    let closed = only(&records, |change| match change {
-        MetadataChange::SessionClosed(body) if body.client_id == writer_session.client_id => {
+    let closed = only(&records, |change| {
+        if let MetadataChange::SessionClosed(body) = change
+            && body.client_id == writer_session.client_id
+        {
             Some(body.clone())
+        } else {
+            None
         }
-        _ => None,
     });
     assert_eq!(closed.session, writer_session.session);
     assert_eq!(closed.reason, MetadataSessionClosedReason::Logout);
@@ -441,7 +501,7 @@ async fn given_every_kind_of_write_when_following_should_record_each_kind_with_i
         .await
         .expect("caught up page");
     assert_eq!(caught_up.status, MetadataChangeStatus::Ok);
-    assert!(caught_up.records.is_empty());
+    assert_eq!(caught_up.records, [] as [MetadataChangeRecord; 0]);
     assert!(!caught_up.has_more);
     assert_eq!(caught_up.next, Some(next));
 }
@@ -485,7 +545,7 @@ async fn given_mixed_changes_when_filtering_should_return_exactly_the_matching_r
         MAX_METADATA_CHANGES_LIMIT,
     )
     .await;
-    assert!(!filtered.is_empty());
+    assert_ne!(filtered, [] as [MetadataChangeRecord; 0]);
     assert_eq!(filtered, matching(&everything, &across_classes));
     let duplicated = earliest(
         &reader,
@@ -519,7 +579,7 @@ async fn given_mixed_changes_when_filtering_should_return_exactly_the_matching_r
         .filter(|record| (since..=until).contains(&record.timestamp))
         .cloned()
         .collect();
-    assert!(!expected.is_empty());
+    assert_ne!(expected, [] as [MetadataChangeRecord; 0]);
     assert_eq!(ranged, expected);
 
     let future = everything.last().expect("records").timestamp + 3_600_000_000;
@@ -531,7 +591,7 @@ async fn given_mixed_changes_when_filtering_should_return_exactly_the_matching_r
         .await
         .expect("empty filtered page");
     assert_eq!(empty.status, MetadataChangeStatus::Ok);
-    assert!(empty.records.is_empty());
+    assert_eq!(empty.records, [] as [MetadataChangeRecord; 0]);
     let continued = reader
         .get_metadata_changes(&after(empty.next.expect("continuation"), &[]))
         .await
@@ -598,7 +658,7 @@ async fn given_foreign_future_or_mismatched_cursor_when_reading_should_answer_re
             .await
             .expect("position answer");
         assert_eq!(answer.status, expected, "{cursor:?}");
-        assert!(answer.records.is_empty());
+        assert_eq!(answer.records, [] as [MetadataChangeRecord; 0]);
         let echoed = (expected == MetadataChangeStatus::Behind).then_some(cursor);
         assert_eq!(answer.next, echoed, "{cursor:?}");
         assert_eq!(answer.log_id, head.log_id);
@@ -643,7 +703,7 @@ async fn given_evicted_records_when_following_should_expire_and_rebuild_from_cur
         .await
         .expect("expired answer");
     assert_eq!(expired.status, MetadataChangeStatus::Expired);
-    assert!(expired.records.is_empty());
+    assert_eq!(expired.records, [] as [MetadataChangeRecord; 0]);
     assert!(expired.oldest_op > start.op);
     let retained = earliest(&reader, &groups, None, None, MAX_METADATA_CHANGES_LIMIT).await;
     assert!(!retained.is_empty() && retained.len() <= 4, "{retained:?}");
@@ -710,18 +770,24 @@ async fn given_catalog_when_paging_current_state_should_match_list_routes_for_ev
         .collect();
     let projected_topics: BTreeMap<u32, (String, u32)> = items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::Topic(topic) => Some((topic.topic_id, topic.name.clone())),
-            _ => None,
+        .filter_map(|item| {
+            if let MetadataCurrentItem::Topic(topic) = item {
+                Some((topic.topic_id, topic.name.clone()))
+            } else {
+                None
+            }
         })
         .map(|(id, name)| {
             let count = items
                 .iter()
-                .find_map(|item| match item {
-                    MetadataCurrentItem::Partitions(partitions) if partitions.topic_id == id => {
+                .find_map(|item| {
+                    if let MetadataCurrentItem::Partitions(partitions) = item
+                        && partitions.topic_id == id
+                    {
                         Some(partitions.partitions_count)
+                    } else {
+                        None
                     }
-                    _ => None,
                 })
                 .expect("partitions item");
             (id, (name, count))
@@ -730,21 +796,27 @@ async fn given_catalog_when_paging_current_state_should_match_list_routes_for_ev
     assert_eq!(projected_topics, topics);
     let groups: Vec<(u32, String)> = items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::ConsumerGroup(group) => Some((group.group_id, group.name.clone())),
-            _ => None,
+        .filter_map(|item| {
+            if let MetadataCurrentItem::ConsumerGroup(group) = item {
+                Some((group.group_id, group.name.clone()))
+            } else {
+                None
+            }
         })
         .collect();
     assert_eq!(groups, vec![(assigned.id, assigned.name.clone())]);
     let members: Vec<(u32, u128, Vec<u32>)> = items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::ConsumerGroupMember(member) => Some((
-                member.member_id,
-                member.client_id,
-                member.partition_ids.clone(),
-            )),
-            _ => None,
+        .filter_map(|item| {
+            if let MetadataCurrentItem::ConsumerGroupMember(member) = item {
+                Some((
+                    member.member_id,
+                    member.client_id,
+                    member.partition_ids.clone(),
+                ))
+            } else {
+                None
+            }
         })
         .collect();
     let mut partitions = assigned.members[0].partitions.clone();
@@ -762,21 +834,23 @@ async fn given_catalog_when_paging_current_state_should_match_list_routes_for_ev
         .collect();
     let projected_users: BTreeMap<u32, (String, UserStatus)> = items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::User(user) => {
+        .filter_map(|item| {
+            if let MetadataCurrentItem::User(user) = item {
                 Some((user.user_id, (user.username.clone(), user.status)))
+            } else {
+                None
             }
-            _ => None,
         })
         .collect();
     assert_eq!(projected_users, users);
     let tokens: Vec<(u32, String)> = items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::PersonalAccessToken(token) => {
+        .filter_map(|item| {
+            if let MetadataCurrentItem::PersonalAccessToken(token) = item {
                 Some((token.user_id, token.name.clone()))
+            } else {
+                None
             }
-            _ => None,
         })
         .collect();
     assert_eq!(tokens, vec![(ROOT_USER_ID, TOKEN_NAME.to_owned())]);
@@ -896,7 +970,27 @@ async fn given_keyed_streams_when_rotating_server_key_should_publish_fingerprint
                 assert_eq!(record.actor_user_id, Some(ROOT_USER_ID));
             }
             MetadataChange::StreamUpdated(_) => assert_eq!(record.actor_user_id, None),
-            other => panic!("unexpected record {other:?}"),
+            other @ (MetadataChange::StreamDeleted(_)
+            | MetadataChange::TopicCreated(_)
+            | MetadataChange::TopicUpdated(_)
+            | MetadataChange::TopicDeleted(_)
+            | MetadataChange::PartitionsChanged(_)
+            | MetadataChange::ConsumerGroupCreated(_)
+            | MetadataChange::ConsumerGroupDeleted(_)
+            | MetadataChange::ConsumerGroupMemberJoined(_)
+            | MetadataChange::ConsumerGroupMemberLeft(_)
+            | MetadataChange::ConsumerGroupPartitionHandedOver(_)
+            | MetadataChange::UserCreated(_)
+            | MetadataChange::UserUpdated(_)
+            | MetadataChange::UserDeleted(_)
+            | MetadataChange::UserPasswordChanged(_)
+            | MetadataChange::UserPermissionsUpdated(_)
+            | MetadataChange::PersonalAccessTokenCreated(_)
+            | MetadataChange::PersonalAccessTokenDeleted(_)
+            | MetadataChange::SessionRegistered(_)
+            | MetadataChange::SessionClosed(_)
+            | MetadataChange::Unknown { .. }
+            | MetadataChange::UnknownJson { .. }) => panic!("unexpected record {other:?}"),
         }
     }
 
@@ -1076,7 +1170,7 @@ async fn latest(client: &IggyClient, groups: &[MetadataChangeGroup]) -> Metadata
         .await
         .expect("latest");
     assert_eq!(answer.status, MetadataChangeStatus::Ok);
-    assert!(answer.records.is_empty());
+    assert_eq!(answer.records, [] as [MetadataChangeRecord; 0]);
     answer.next.expect("latest cursor")
 }
 
@@ -1173,7 +1267,7 @@ async fn current_state(
             .expect("current page");
         assert_eq!(page.status, MetadataChangeStatus::Ok, "{page:?}");
         assert_eq!(page.phase, MetadataChangePhase::Current);
-        assert!(page.records.is_empty());
+        assert_eq!(page.records, [] as [MetadataChangeRecord; 0]);
         assert!(page.items.len() <= limit as usize);
         let next = page.next.expect("anchor");
         assert_eq!(*anchor.get_or_insert(next), next);
@@ -1231,15 +1325,18 @@ fn assert_positions_increase(start: &MetadataChangeCursor, records: &[MetadataCh
 fn stream_items(items: &[MetadataCurrentItem]) -> BTreeMap<u32, (String, u64, ResourceOptions)> {
     items
         .iter()
-        .filter_map(|item| match item {
-            MetadataCurrentItem::Stream(stream) => match &stream.options {
-                MetadataOptions::Readable(options) => Some((
-                    stream.stream_id,
-                    (stream.name.clone(), stream.created_at, options.clone()),
-                )),
-                MetadataOptions::Unreadable => panic!("unreadable stream {stream:?}"),
-            },
-            _ => None,
+        .filter_map(|item| {
+            if let MetadataCurrentItem::Stream(stream) = item {
+                match &stream.options {
+                    MetadataOptions::Readable(options) => Some((
+                        stream.stream_id,
+                        (stream.name.clone(), stream.created_at, options.clone()),
+                    )),
+                    MetadataOptions::Unreadable => panic!("unreadable stream {stream:?}"),
+                }
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -1313,7 +1410,7 @@ async fn assert_refused_by_server(client: &IggyClient, query: &MetadataChangesQu
                 .collect();
             assert_http_refused(client, &pairs.join("&")).await;
         }
-        _ => {
+        TransportProtocol::Tcp | TransportProtocol::Quic | TransportProtocol::WebSocket => {
             assert_binary_refused(client, GetMetadataChangesRequest::from(query)).await;
         }
     }
@@ -1322,40 +1419,35 @@ async fn assert_refused_by_server(client: &IggyClient, query: &MetadataChangesQu
 /// Refusals only one transport can express: unknown group codes on the
 /// binary request, malformed text on HTTP.
 async fn assert_raw_refusals(client: &IggyClient) {
-    match client.get_connection_info().await.protocol {
-        TransportProtocol::Http => {
-            for query in [
-                "",
-                "from=earliest&from=latest",
-                "from=earliest&after=mc1_AAAA",
-                "from=sometime",
-                "from=earliest&unknown=1",
-                "from=earliest&groups=streams,",
-                "from=earliest&groups=queues",
-                "from=earliest&since=01",
-                "from=earliest&limit=ten",
-                "after=mc1_not-a-cursor",
-                "from=current&current_after=cs1_not-a-token",
-            ] {
-                assert_http_refused(client, query).await;
-            }
+    if client.get_connection_info().await.protocol == TransportProtocol::Http {
+        for query in [
+            "",
+            "from=earliest&from=latest",
+            "from=earliest&after=mc1_AAAA",
+            "from=sometime",
+            "from=earliest&unknown=1",
+            "from=earliest&groups=streams,",
+            "from=earliest&groups=queues",
+            "from=earliest&since=01",
+            "from=earliest&limit=ten",
+            "after=mc1_not-a-cursor",
+            "from=current&current_after=cs1_not-a-token",
+        ] {
+            assert_http_refused(client, query).await;
         }
-        _ => {
-            let mut unknown_group =
-                GetMetadataChangesRequest::from(&MetadataChangesQuery::default());
-            unknown_group.groups.push(99);
-            assert_binary_refused(client, unknown_group).await;
-            let encoded =
-                GetMetadataChangesRequest::from(&MetadataChangesQuery::default()).to_bytes();
-            let error = client
-                .send_binary_request(
-                    GET_METADATA_CHANGES_CODE,
-                    encoded.slice(..encoded.len() - 1),
-                )
-                .await
-                .expect_err("a truncated body is refused");
-            assert_eq!(error.as_code(), IggyError::InvalidCommand.as_code());
-        }
+    } else {
+        let mut unknown_group = GetMetadataChangesRequest::from(&MetadataChangesQuery::default());
+        unknown_group.groups.push(99);
+        assert_binary_refused(client, unknown_group).await;
+        let encoded = GetMetadataChangesRequest::from(&MetadataChangesQuery::default()).to_bytes();
+        let error = client
+            .send_binary_request(
+                GET_METADATA_CHANGES_CODE,
+                encoded.slice(..encoded.len() - 1),
+            )
+            .await
+            .expect_err("a truncated body is refused");
+        assert_eq!(error.as_code(), IggyError::InvalidCommand.as_code());
     }
 }
 
@@ -1463,5 +1555,5 @@ fn kek_fingerprint(key: &str) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(bytes)
 }

@@ -42,11 +42,6 @@
 //! shards. Each shard that uses the link reports what it finds, so the status
 //! is the last finding of any of them.
 
-#![allow(
-    clippy::future_not_send,
-    reason = "every link runs on the shard that built it and never crosses threads"
-)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
@@ -73,8 +68,11 @@ const IDENTITY_ATTEMPTS: usize = 3;
 pub struct LinkDial {
     /// `None` connects in plain TCP.
     pub tls: Option<PeerTlsSettings>,
+    /// Credentials presented to the peer when opening a session.
     pub credentials: Credentials,
+    /// How long to wait for a connection to a peer node.
     pub connect_timeout: Duration,
+    /// How long a request may wait for its reply.
     pub request_timeout: Duration,
 }
 
@@ -228,7 +226,7 @@ pub enum LinkState {
 }
 
 impl LinkState {
-    pub const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::NotConfigured,
         Self::Connecting,
         Self::Connected,
@@ -254,6 +252,7 @@ impl LinkState {
 /// What the node knows of the link to one peer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkStatus {
+    /// The link state most recently reported by any shard.
     pub state: LinkState,
     /// The cluster that the first check of this process verified. Later
     /// checks accept no other.
@@ -278,6 +277,7 @@ impl SharedLinkStatus {
         })))
     }
 
+    /// A snapshot of the last link check across the node's shards.
     #[must_use]
     pub fn get(&self) -> LinkStatus {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -325,7 +325,7 @@ impl SharedLinkStatus {
 /// What a cluster's answer to `GetClusterIdentity` says of a link that
 /// expects the peer `origin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdentityVerdict {
+enum IdentityVerdict {
     /// The cluster is the peer.
     Verified { cluster_uid: u128 },
     /// The cluster is the peer: it took back in an origin recovery the
@@ -348,7 +348,7 @@ impl IdentityVerdict {
     /// Judge `identity` for a link to the peer `origin`, whose earlier
     /// checks in this process read the cluster `expected`.
     #[must_use]
-    pub fn of(origin: &str, expected: Option<u128>, identity: &ClusterIdentityResponse) -> Self {
+    fn of(origin: &str, expected: Option<u128>, identity: &ClusterIdentityResponse) -> Self {
         if identity.geo_origin.is_empty() {
             return Self::NotReady;
         }
@@ -378,29 +378,55 @@ impl IdentityVerdict {
 /// Why a shard cannot use the link to a peer now.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum LinkUnusable {
+    /// The peer has no configured link.
     #[error("the peer has no link settings")]
     NotConfigured,
+    /// The link cannot dial a usable address for the peer.
     #[error("no address of the peer is resolved yet, or its link settings cannot build a link")]
     NoAddress,
+    /// The peer has not published its origin and cluster identity yet.
     #[error("the cluster that the link reached names no geo origin or no cluster_uid yet")]
     NotReady,
+    /// The endpoint serves a different geo origin.
     #[error("the cluster that the link reached names the origin {found:?}")]
-    WrongOrigin { found: String },
+    WrongOrigin {
+        /// Origin returned by the endpoint.
+        found: String,
+    },
+    /// The endpoint serves a different cluster under the expected origin.
     #[error(
         "the cluster that the link reached is {found:032x}, and the peer was {expected:032x} \
          when this node first reached it"
     )]
-    WrongCluster { expected: u128, found: u128 },
+    WrongCluster {
+        /// Cluster UID verified earlier by this node.
+        expected: u128,
+        /// Cluster UID returned by the endpoint.
+        found: u128,
+    },
+    /// The peer claims succession before the store identity checks have verified it.
     #[error(
         "the cluster that the link reached, {successor:032x}, names itself the successor of \
          {predecessor:032x}, and the identity checks of the peer's store did not prove it yet"
     )]
-    SuccessorUnproven { predecessor: u128, successor: u128 },
+    SuccessorUnproven {
+        /// Previously verified cluster UID.
+        predecessor: u128,
+        /// Cluster UID claiming to have recovered the predecessor.
+        successor: u128,
+    },
+    /// The operator has not accepted the successor named by the peer.
     #[error(
         "the cluster that the link reached, {successor:032x}, names itself the successor of \
          {predecessor:032x}, and the peer's link.accept_successor_uid does not name it"
     )]
-    SuccessorNotAccepted { predecessor: u128, successor: u128 },
+    SuccessorNotAccepted {
+        /// Previously verified cluster UID.
+        predecessor: u128,
+        /// Cluster UID claiming to have recovered the predecessor.
+        successor: u128,
+    },
+    /// The peer link failed during the identity check.
     #[error(transparent)]
     Link(#[from] LinkError),
 }
@@ -431,6 +457,7 @@ pub struct VerifiedLink {
 }
 
 impl VerifiedLink {
+    /// The underlying link, which may reconnect after the identity check.
     #[must_use]
     pub const fn link(&self) -> &PeerLink {
         &self.link
@@ -476,7 +503,9 @@ pub struct PeerLinkEntry {
     pub origin: String,
     /// `None` for a peer without link settings.
     pub dial: Option<LinkDial>,
+    /// Addresses published by the node's resolver for this peer.
     pub addresses: SharedLinkAddresses,
+    /// Peer identity and connection state shared by the node's shards.
     pub status: SharedLinkStatus,
     /// What the identity checks of the peer's store found, `None` for a peer
     /// whose store the node does not read. The link takes a successor of
@@ -569,7 +598,7 @@ impl PeerLinks {
     /// this before it serves.
     pub fn build(&self) {
         for peer in &self.peers {
-            Self::link_of(peer);
+            let _: Option<PeerLink> = Self::link_of(peer);
         }
     }
 
@@ -879,9 +908,9 @@ impl PeerLinks {
     /// last.
     fn link_of(peer: &LinkedPeer) -> Option<PeerLink> {
         let dial = peer.dial.as_ref()?;
-        let version = peer.addresses.version();
+        let published_version = peer.addresses.version();
         if let Some(built) = &*peer.built.borrow()
-            && built.version == version
+            && built.version == published_version
         {
             peer.addresses.want_hosts(&built.link.unresolved_hosts());
             return Some(built.link.clone());
@@ -951,6 +980,11 @@ const fn failure_state(error: &LinkError) -> Option<LinkState> {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::shadow_unrelated,
+        reason = "tests check the resulting state at each step"
+    )]
+
     use super::*;
     use crate::peers::{PeerIdentity, PeerStatus};
     use secrecy::SecretString;

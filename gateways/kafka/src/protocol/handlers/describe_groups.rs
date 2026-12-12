@@ -51,7 +51,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, offset_deadline, respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_GROUPS,
     min_version: 0,
     max_version: 6,
@@ -63,7 +63,7 @@ const DEAD: &str = "Dead";
 /// `GROUP_ID_NOT_FOUND` for a missing group.
 const FIRST_ERROR_MESSAGE_VERSION: i16 = 6;
 
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,
@@ -114,7 +114,7 @@ pub async fn handle(
     if let Some(coordination) = &state.coordination {
         for (group_id, group) in group_ids.iter().zip(&described) {
             if group.is_none() && coordination.holds(group_id).await {
-                logged.insert(group_id.as_str());
+                let _: bool = logged.insert(group_id.as_str());
             }
         }
     }

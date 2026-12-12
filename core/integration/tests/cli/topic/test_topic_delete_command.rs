@@ -38,7 +38,7 @@ struct TestTopicDeleteCmd {
 }
 
 impl TestTopicDeleteCmd {
-    fn new(
+    const fn new(
         stream_id: u32,
         stream_name: String,
         topic_id: u32,
@@ -183,13 +183,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["topic", "delete", "--help"],
-            format!(
-                r"Delete topic with given ID in given stream ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["topic", "delete", "--help"],
+        format!(
+            r"Delete topic with given ID in given stream ID
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
@@ -217,21 +216,19 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 ",
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["topic", "delete", "-h"],
-            format!(
-                r#"Delete topic with given ID in given stream ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["topic", "delete", "-h"],
+        format!(
+            r"Delete topic with given ID in given stream ID
 
 {USAGE_PREFIX} topic delete <STREAM_ID> <TOPIC_ID>
 
@@ -241,8 +238,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

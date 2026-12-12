@@ -35,22 +35,32 @@ const APPLE_OPEN_MAX: u64 = 10_240;
 /// `RLIMIT_NOFILE` around [`raise_open_file_limit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenFileLimit {
+    /// The soft limit before the raise.
     pub soft_before: u64,
+    /// The soft limit in effect after the raise.
     pub soft: u64,
+    /// The hard limit, which the raise never passes.
     pub hard: u64,
 }
 
+/// Why [`raise_open_file_limit`] left `RLIMIT_NOFILE` as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum OpenFileLimitError {
+    /// `getrlimit(2)` failed with this error.
     #[error("cannot read RLIMIT_NOFILE: {0}")]
     Read(Errno),
+    /// `setrlimit(2)` refused the new soft limit.
     #[error(
         "cannot raise the RLIMIT_NOFILE soft limit from {soft} to {target} (hard {hard}): {errno}"
     )]
     Raise {
+        /// The error of `setrlimit(2)`.
         errno: Errno,
+        /// The soft limit before the raise.
         soft: u64,
+        /// The hard limit.
         hard: u64,
+        /// The soft limit that the raise asked for.
         target: u64,
     },
 }

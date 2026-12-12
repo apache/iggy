@@ -18,7 +18,6 @@
 use super::*;
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_metadata_transfer_when_target_is_unavailable_should_retry_only_unaccepted_transient()
 {
     const GENERATION: u64 = 37;
@@ -225,7 +224,6 @@ async fn given_metadata_transfer_when_target_is_unavailable_should_retry_only_un
 /// shard-0 pump, and a job that started before the transfer armed holds that
 /// lock until its superblock write.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_parked_checkpoint_job_when_a_descriptor_arrives_should_defer_it_until_the_job_ends()
  {
     const JOURNAL_SLOTS: usize = 256;
@@ -411,7 +409,6 @@ struct MetadataBackup {
 impl MetadataBackup {
     const PRIMARY: u8 = 0;
 
-    #[allow(clippy::future_not_send)]
     async fn with_prepares(count: u64) -> Self {
         let bus = Rc::new(IggyMessageBus::new(0));
         let sent = SentFrames::default();
@@ -873,7 +870,6 @@ async fn given_a_descriptor_whose_commit_trails_its_snapshot_when_it_arrives_sho
 /// The checksums match and the client table decodes, so only the install can
 /// refuse this transfer: an empty snapshot does not decode.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_fetched_snapshot_when_its_install_keeps_failing_should_refuse_its_generation() {
     const GENERATION: u64 = 37;
     const PEER: u8 = 0;
@@ -998,7 +994,6 @@ async fn given_a_fetched_snapshot_when_its_install_keeps_failing_should_refuse_i
 /// list of the snapshot. So it succeeds only if the buffers reach it in
 /// manifest order.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_manifest_with_stream_segments_when_its_last_chunk_arrives_should_install_the_segments_in_manifest_order()
  {
     const GENERATION: u64 = 37;

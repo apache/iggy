@@ -384,7 +384,7 @@ fn assert_local_records(node: u8, segments: &BTreeMap<String, Vec<u8>>) {
             let batch = decode_batch_slice(remaining).unwrap_or_else(|error| {
                 panic!("node {node}'s segment {name} has an invalid batch: {error}")
             });
-            for record in batch.iter() {
+            for record in &batch {
                 assert_eq!(
                     batch.header.base_offset + u64::from(record.header.offset_delta),
                     u64::from(offset),
@@ -485,32 +485,7 @@ async fn move_one_copy(
     .await;
     let stream = Identifier::named(STREAM_NAME).expect("stream name");
     let topic = Identifier::named(TOPIC_NAME).expect("topic name");
-
-    send(&setup, &stream, &topic, MOVED_PARTITION, 0..MESSAGES_BEFORE).await;
-    send(
-        &setup,
-        &stream,
-        &topic,
-        ACTIVE_PARTITION,
-        0..MESSAGES_BEFORE,
-    )
-    .await;
-    let consumer = Consumer::new(Identifier::numeric(CONSUMER_ID).expect("consumer id"));
-    setup
-        .store_consumer_offset(
-            &consumer,
-            &stream,
-            &topic,
-            Some(MOVED_PARTITION),
-            STORED_OFFSET,
-        )
-        .await
-        .expect("store the consumer offset");
-    let producer = BatchProducer::new(PRODUCER_ID, 0, 0).expect("a producer");
-    assert_eq!(
-        send_producer_batch(&setup, (&stream, &topic), producer).await,
-        u64::from(MESSAGES_BEFORE)
-    );
+    let (consumer, producer) = seed_partitions(&setup, &stream, &topic).await;
 
     let route = partition_route(&setup, &stream, &topic, MOVED_PARTITION).await;
     let planned = plan_move(
@@ -564,35 +539,15 @@ async fn move_one_copy(
     await_move(harness, &planned).await;
 
     let reader = root_client(harness, usize::from(planned.incoming)).await;
-    assert_eq!(
-        send_producer_batch(&reader, (&stream, &topic), producer).await,
-        u64::from(MESSAGES_BEFORE),
-        "a batch resent after the move gets the offset of its first write"
-    );
-    expect_messages(&reader, &stream, &topic, MOVED_PARTITION, MESSAGES_WRITTEN).await;
-    expect_messages(
+    assert_moved_partition_serves(
         &reader,
         &stream,
         &topic,
-        ACTIVE_PARTITION,
-        MESSAGES_BEFORE + MESSAGES_AFTER,
-    )
-    .await;
-    expect_offset(
-        &reader,
         &consumer,
-        (&stream, &topic),
-        MOVED_PARTITION,
-        STORED_OFFSET,
+        producer,
+        admitted.operation_id,
     )
     .await;
-    assert_eq!(
-        epoch_route(&reader, &stream, &topic)
-            .await
-            .configuration_epoch,
-        1
-    );
-    expect_single_move(&reader, admitted.operation_id).await;
 
     expect_epoch_routes_required(harness, &stream, &topic, planned.incoming, route.context()).await;
     let moved_primary = epoch_route(&reader, &stream, &topic).await.primary_replica;
@@ -606,6 +561,89 @@ async fn move_one_copy(
     let served = records(&reader, (&stream, &topic)).await;
     drop(reader);
 
+    assert_target_copies_survive_restart(
+        harness, &planned, &stream, &topic, &consumer, ids, &served,
+    )
+    .await;
+}
+
+/// Fills both partitions, stores the consumer offset and writes the first producer batch.
+async fn seed_partitions(
+    setup: &TcpClient,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> (Consumer, BatchProducer) {
+    send(setup, stream, topic, MOVED_PARTITION, 0..MESSAGES_BEFORE).await;
+    send(setup, stream, topic, ACTIVE_PARTITION, 0..MESSAGES_BEFORE).await;
+    let consumer = Consumer::new(Identifier::numeric(CONSUMER_ID).expect("consumer id"));
+    setup
+        .store_consumer_offset(
+            &consumer,
+            stream,
+            topic,
+            Some(MOVED_PARTITION),
+            STORED_OFFSET,
+        )
+        .await
+        .expect("store the consumer offset");
+    let producer = BatchProducer::new(PRODUCER_ID, 0, 0).expect("a producer");
+    assert_eq!(
+        send_producer_batch(setup, (stream, topic), producer).await,
+        u64::from(MESSAGES_BEFORE)
+    );
+    (consumer, producer)
+}
+
+/// The moved partition dedupes a resent batch, keeps every message and the stored offset, and
+/// records one move.
+async fn assert_moved_partition_serves(
+    reader: &TcpClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    consumer: &Consumer,
+    producer: BatchProducer,
+    operation_id: u64,
+) {
+    assert_eq!(
+        send_producer_batch(reader, (stream, topic), producer).await,
+        u64::from(MESSAGES_BEFORE),
+        "a batch resent after the move gets the offset of its first write"
+    );
+    expect_messages(reader, stream, topic, MOVED_PARTITION, MESSAGES_WRITTEN).await;
+    expect_messages(
+        reader,
+        stream,
+        topic,
+        ACTIVE_PARTITION,
+        MESSAGES_BEFORE + MESSAGES_AFTER,
+    )
+    .await;
+    expect_offset(
+        reader,
+        consumer,
+        (stream, topic),
+        MOVED_PARTITION,
+        STORED_OFFSET,
+    )
+    .await;
+    assert_eq!(
+        epoch_route(reader, stream, topic).await.configuration_epoch,
+        1
+    );
+    expect_single_move(reader, operation_id).await;
+}
+
+/// Every target copy stops and restarts from its own disk, and serves the same messages, offset and
+/// segment bytes.
+async fn assert_target_copies_survive_restart(
+    harness: &mut TestHarness,
+    planned: &PlannedMove,
+    stream: &Identifier,
+    topic: &Identifier,
+    consumer: &Consumer,
+    ids: (u32, u32),
+    served: &[IggyMessage],
+) {
     // Every target copy stops, then all restart from their own disks.
     for node in &planned.target {
         harness
@@ -636,12 +674,12 @@ async fn move_one_copy(
             .expect("restart a target node");
     }
     let reader = root_client(harness, usize::from(planned.incoming)).await;
-    expect_messages(&reader, &stream, &topic, MOVED_PARTITION, MESSAGES_RELAYED).await;
-    assert_eq!(records(&reader, (&stream, &topic)).await, served);
+    expect_messages(&reader, stream, topic, MOVED_PARTITION, MESSAGES_RELAYED).await;
+    assert_eq!(records(&reader, (stream, topic)).await, served);
     expect_offset(
         &reader,
-        &consumer,
-        (&stream, &topic),
+        consumer,
+        (stream, topic),
         MOVED_PARTITION,
         STORED_OFFSET,
     )
@@ -983,7 +1021,7 @@ async fn expect_epoch_routes_required(
             match data_request(&mut socket, &mut request, code, &body, context).await {
                 Err(IggyError::EpochRoutesRequired) => break,
                 Err(IggyError::TransientNotAccepted) if Instant::now() < deadline => {
-                    sleep(POLL_INTERVAL).await
+                    sleep(POLL_INTERVAL).await;
                 }
                 answer => panic!("legacy {name} expected EpochRoutesRequired, got {answer:?}"),
             }

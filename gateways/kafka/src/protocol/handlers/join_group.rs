@@ -37,7 +37,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_JOIN_GROUP,
     min_version: 0,
     max_version: 9,
@@ -48,7 +48,7 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// rejects, so an error response carries an empty name instead.
 const FIRST_NULLABLE_PROTOCOL_NAME_VERSION: i16 = 7;
 
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,

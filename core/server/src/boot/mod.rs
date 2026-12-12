@@ -29,6 +29,7 @@ mod handoff;
 mod learners;
 mod listeners;
 mod memory;
+/// Shard 0's driver of the local steps of a metadata voter transition.
 pub mod metadata_transition;
 mod recovery;
 mod storage_preflight;
@@ -44,18 +45,19 @@ pub use storage_preflight::storage_preflight;
 pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
-use crate::boot::credentials::{load_replica_tls_ctx, resolve_root_credentials};
+use crate::boot::credentials::{RootCredentials, load_replica_tls_ctx, resolve_root_credentials};
 use crate::boot::fd_limit::client_connection_cap;
 use crate::boot::handoff::{
     BootstrapBarrier, MetadataHandoff, await_bootstrap_complete, await_metadata_bundle,
     broadcast_metadata_bundle, signal_bootstrap_complete,
 };
 use crate::boot::listeners::{
-    make_replica_delegation_fns, make_shard_zero_client_accept_fns, start_tcp_runtime,
+    ListenerWiring, make_replica_delegation_fns, make_shard_zero_client_accept_fns,
+    start_tcp_runtime,
 };
 use crate::boot::memory::PartitionMemory;
 use crate::boot::recovery::{
-    RecoveredOwnerState, ShardBuild, build_shard_for_thread, restore_metadata_consensus,
+    RecoveredOwnerState, ShardBuild, ShardParts, build_shard_for_thread, restore_metadata_consensus,
 };
 use crate::boot::threads::{
     PeerExitCountdown, PeerExitWait, PrimaryHandoffGate, ShutdownDeadline, StopSignals,
@@ -64,9 +66,10 @@ use crate::boot::threads::{
     validate_sharding_runtime_knobs,
 };
 use crate::boot::topology::{
-    RosterCells, lost_voter_requests, replica_link_layout, resolve_tcp_topology,
+    RosterCells, TcpTopology, lost_voter_requests, replica_link_layout, resolve_tcp_topology,
     warn_listeners_off_roster_ip,
 };
+use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
@@ -76,23 +79,29 @@ use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
 };
+use crate::partition_reconciler::ReconcilerCtx;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::replica_credentials::load_replica_auth;
 use crate::retired_nodes;
 use crate::s3_credentials::RoleCredentials;
 use crate::server_error::ServerError;
+use crate::session_manager::SessionManager;
+use crate::shard_allocator::ShardInfo;
 use crate::shell::{
-    ServerMetadata, ServerMetadataBundle, ServerMuxStateMachine, ShellShard, heartbeat_timings,
+    ServerMetadata, ServerMetadataBundle, ServerMuxStateMachine, ServerShard, ShellShard,
+    ShellShardHandle, heartbeat_timings,
 };
 use crate::storage_identity;
 use crate::tiered_storage::SharedStore;
 use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
+use configs::sharding::ShardingConfig;
 use consensus::{Learner, MetadataBootstrap, MetadataHandle, MetadataRestore, PartitionsHandle};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{StorageIncarnation, Validatable};
+use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
+use journal::prepare_journal::PrepareJournal;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::replica::auth::cluster_domain_id;
@@ -100,26 +109,30 @@ use message_bus::replica::handshake::{CompatibleRelease, ReplicaHandshakeCtx};
 use message_bus::transports::tls::install_default_crypto_provider;
 use message_bus::{IggyMessageBus, MessageBus, ReplicaOwnerTable};
 use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
-use metadata::impls::metadata::StreamsFrontend;
+use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::{BootstrappedIdentity, MetadataRecoveryIdentity, recover};
 use metadata::{AppliedFrontier, ReplicaIdentity};
+use partitions::{FatalCommit, StoreViewRequest};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
 use server_common::fs_utils::remove_dir_all;
 use server_common::log::{Logging, LoggingSettings, TelemetrySettings};
+use server_common::sharding::IggyNamespace;
 use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
 use shard::peers::SharedPeerStatus;
 use shard::shards_table::PartitionShards;
 use shard::{
-    LifecycleFrame, Receiver as ShardReceiver, ShardFrame, TaggedSender, channel,
+    LifecycleFrame, Receiver as ShardReceiver, Sender, ShardFrame, TaggedSender, channel,
     shard_mesh_channels,
 };
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
@@ -264,7 +277,8 @@ fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, 
     match std::fs::File::open(&path) {
         Ok(file) => {
             let mut found = Vec::with_capacity(STORAGE_FORMAT_READ_MAX);
-            file.take(STORAGE_FORMAT_READ_MAX as u64)
+            let _: usize = file
+                .take(STORAGE_FORMAT_READ_MAX as u64)
                 .read_to_end(&mut found)
                 .map_err(|source| ServerError::StorageFormatIo {
                     path: path.clone(),
@@ -280,7 +294,7 @@ fn validate_storage_format(system_path: &Path) -> Result<Option<&'static [u8]>, 
                     expected: STORAGE_FORMAT,
                 })
         }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+        Err(open_error) if open_error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::read_dir(system_path) {
                 Ok(entries) => {
                     for entry in entries {
@@ -404,7 +418,6 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// Panics if [`shard_mesh_channels`] returns an inbox slot already
 /// consumed - a bootstrap programming error that would only fire if this
 /// function were called twice with the same inboxes.
-#[allow(clippy::too_many_lines)]
 pub fn bootstrap(
     mut config: ServerConfig,
     current_replica_id: Option<u8>,
@@ -436,12 +449,7 @@ pub fn bootstrap(
         &tiered_store,
         current_replica_id.unwrap_or(crate::cluster_meta::SINGLE_NODE_REPLICA_ID),
     )?;
-    crate::geo_peers::preflight(&config.geo)?;
-    crate::geo_links::preflight(&config.geo)?;
-    crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
-    let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
-    let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, &mut s3_roles)?;
-    let geo_links = crate::geo_links::node_links(&config.geo)?;
+    let (geo_peer_statuses, geo_peer_auth, geo_links) = prepare_geo_peers(&config, &mut s3_roles)?;
     // The sync GetStats read path has no access to server config, so capture
     // the data directory here for its disk-usage reporting.
     crate::sysinfo_probe::init_stats_data_path(config.get_system_path().into());
@@ -483,14 +491,7 @@ pub fn bootstrap(
     // observe the shutdown flag, then one drain budget to drain. Flooring at
     // the drain alone is short by a poll interval, and
     // `shutdown_join_timeout == shutdown_drain_timeout` is a legal config.
-    let shutdown_deadline = Arc::new(ShutdownDeadline::new(
-        config.sharding.shutdown_join_timeout.get_duration(),
-        config
-            .sharding
-            .shutdown_drain_timeout
-            .get_duration()
-            .saturating_add(config.sharding.shutdown_poll_interval.get_duration()),
-    ));
+    let shutdown_deadline = process_shutdown_deadline(&config.sharding);
     let primary_handoff = Arc::new(PrimaryHandoffGate::new(
         config
             .sharding
@@ -500,22 +501,7 @@ pub fn bootstrap(
     // One owner table per server process, Arc-cloned into every shard's bus so
     // any shard's bus reads the same atomic slots that the owning
     // shard's installer / disconnect path writes.
-    let owner_table = Arc::new(ReplicaOwnerTable::with_layout(replica_link_layout(
-        &config,
-        total_shards,
-    )?));
-    if partition_frames_cross_shard_zero(
-        &config.cluster,
-        total_shards,
-        owner_table.layout().links(),
-    ) {
-        warn!(
-            "cluster.coordinator.skip_shard_zero_for_partitions is true, but \
-             cluster.coordinator.skip_shard_zero_for_replicas is false, so a replica link stays \
-             on shard 0 and the partition frames to that peer still cross shard 0. Set \
-             cluster.coordinator.skip_shard_zero_for_replicas to true."
-        );
-    }
+    let owner_table = replica_owner_table(&config, total_shards)?;
     let owning_shards = partition_shards.owner_count();
     check_repair_ring_share(&config.partition, owning_shards)?;
     check_wal_reload_share(&config.partition, owning_shards)?;
@@ -543,8 +529,7 @@ pub fn bootstrap(
     // channel capacity above: a single-shard server must not wait at all.
     let peer_exit = Arc::new(PeerExitCountdown::new(shards_count.saturating_sub(1)));
 
-    let mut shard_threads: Vec<(u16, thread::JoinHandle<Result<(), ServerError>>)> =
-        Vec::with_capacity(shards_count);
+    let shard_threads: ShardThreads = Vec::with_capacity(shards_count);
     let roster_cells = RosterCells::default();
     // Shared applied-metadata frontier: shard 0's commit path advances it and
     // wakes the reads parked on it, every shard's read gate reads it. Minted
@@ -552,146 +537,45 @@ pub fn bootstrap(
     // would gate reads on a number nothing moves - and it carries the held
     // reads' budget, which is sized from the configured commit-broadcast
     // cadence and which a peer shard has no other way to learn.
-    let mut metadata_applied_frontier = AppliedFrontier::new(read_frontier_budget(&config))
-        .with_partition_request_budget(partition_frontier_budget(&config));
-    if config.cluster.enabled && config.cluster.nodes.len() > 1 {
-        metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
-            std::time::Instant::now(),
-            config.cluster.commit_busy_heartbeat_timeout.get_duration(),
-        );
-    }
-    let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
-    if config.cluster.enabled && (config.cluster.nodes.len() > 1 || admission.is_some()) {
-        metadata_applied_frontier.begin_storage_verification();
-    }
+    let metadata_applied_frontier = applied_frontier(&config, admission);
     // Every shard's metric handles, minted before the threads spawn: each
     // shard bumps its own entry, and shard 0's HTTP scrape endpoint registers
     // the whole set (counters are Arc-backed, so cross-thread reads see the
     // owning shard's bumps).
-    let mut shard_metrics_all: Vec<ShardMetrics> = senders
-        .iter()
-        .map(|sender| ShardMetrics::with_placement(Arc::clone(sender.placement())))
-        .collect();
-    // The object store gauges hold for the whole node. The boot probe and the
-    // store identity check of shard 0 set them.
-    if let Some((first, rest)) = shard_metrics_all.split_first_mut() {
-        first.set_object_store_unreachable(!object_store_answered);
-        for metrics in rest {
-            metrics.share_object_store_gauges(first);
-        }
-    }
-    for (idx, assignment) in assignments.into_iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let shard_id = idx as u16;
-        let inbox = inboxes[idx]
-            .take()
-            .expect("shard_mesh_channels populates every inbox slot exactly once");
-        let reply_inbox = reply_inboxes[idx]
-            .take()
-            .expect("shard_mesh_channels populates every reply-inbox slot exactly once");
-        let senders_for_shard = senders.clone();
-        let config_for_shard = Arc::clone(&config);
-        let shutdown_flag_for_shard = Arc::clone(&shutdown_flag);
-        let owner_table_for_shard = Arc::clone(&owner_table);
-        let memory_for_shard = partition_memory.clone();
-        let metadata_handoff_for_shard = if shard_id == 0 {
-            MetadataHandoff::Owner {
-                bundle_tx: metadata_bundle_tx.clone(),
-                root_credentials: root_credentials.take(),
-                retirement_requests,
-            }
-        } else {
-            MetadataHandoff::Waiter {
-                bundle_rx: metadata_bundle_rx.clone(),
-            }
-        };
-        let barrier_for_shard = if shard_id == 0 {
-            BootstrapBarrier::Owner {
-                ready_rx: ready_rx.clone(),
-            }
-        } else {
-            BootstrapBarrier::Waiter {
-                ready_tx: ready_tx.clone(),
-            }
-        };
-
-        let roster_cells_for_shard = roster_cells.clone();
-        let applied_frontier_for_shard = Arc::clone(&metadata_applied_frontier);
-        let shard_metrics_for_shard = shard_metrics_all.clone();
-        let peer_exit_for_shard = Arc::clone(&peer_exit);
-        let shutdown_deadline_for_shard = Arc::clone(&shutdown_deadline);
-        let tiered_store_for_shard = tiered_store.clone();
-        let geo_peer_statuses_for_shard = geo_peer_statuses.clone();
-        let geo_peer_auth_for_shard = geo_peer_auth.clone();
-        let geo_links_for_shard = geo_links.clone();
-        let primary_handoff_for_shard = Arc::clone(&primary_handoff);
-        let admission_for_shard = admission.cloned();
-        let handle = match thread::Builder::new()
-            .name(format!("shard-{shard_id}"))
-            .spawn(move || -> Result<(), ServerError> {
-                run_shard_thread(
-                    shard_id,
-                    total_shards,
-                    current_replica_id,
-                    admission_for_shard,
-                    assignment,
-                    senders_for_shard,
-                    inbox,
-                    reply_inbox,
-                    config_for_shard,
-                    shutdown_flag_for_shard,
-                    metadata_handoff_for_shard,
-                    barrier_for_shard,
-                    owner_table_for_shard,
-                    memory_for_shard,
-                    roster_cells_for_shard,
-                    applied_frontier_for_shard,
-                    shard_metrics_for_shard,
-                    peer_exit_for_shard,
-                    shutdown_deadline_for_shard,
-                    tiered_store_for_shard,
-                    geo_peer_statuses_for_shard,
-                    geo_peer_auth_for_shard,
-                    geo_links_for_shard,
-                    primary_handoff_for_shard,
-                )
-            }) {
-            Ok(handle) => handle,
-            Err(source) => {
-                // Signal every shard already spawned before propagating, so
-                // their watchdog loops drive `bus.shutdown(...)` and the
-                // process can exit instead of hanging on stuck OS threads.
-                shutdown_flag.store(true, Ordering::Relaxed);
-                // Drop bootstrap's own channel clones before joining
-                // survivors. Otherwise a peer waiting on `bundle_rx.recv`
-                // would never observe the sender side disconnecting and
-                // would hang until the shutdown watchdog kicks the bus.
-                drop(metadata_bundle_tx);
-                drop(metadata_bundle_rx);
-                drop(ready_tx);
-                drop(ready_rx);
-                // Shard 0 spawns first, so the vec holds it plus every peer
-                // that made it; the rest are peers shard 0's exit wait would
-                // otherwise sit out its whole budget for.
-                let spawned_peers = shard_threads.len().saturating_sub(1);
-                peer_exit.peers_never_spawned(
-                    shards_count.saturating_sub(1).saturating_sub(spawned_peers),
-                );
-                join_partial_shard_survivors(shard_threads, &shutdown_deadline);
-                return Err(ServerError::ShardSpawnFailed { shard_id, source });
-            }
-        };
-        shard_threads.push((shard_id, handle));
-    }
-
-    // Drop bootstrap's own channel clones now that every shard owns its
-    // half. Keeping them on bootstrap's stack would deadlock a peer
-    // whose `bundle_rx.recv` only completes once every sender
-    // disconnects.
-    drop(metadata_bundle_tx);
-    drop(metadata_bundle_rx);
-    drop(ready_tx);
-    drop(ready_rx);
+    let shard_metrics_all = node_shard_metrics(&senders, object_store_answered);
+    let shard_threads = spawn_shard_threads(
+        ShardSpawn {
+            total_shards,
+            shards_count,
+            current_replica_id,
+            admission,
+            senders: &senders,
+            inboxes: &mut inboxes,
+            reply_inboxes: &mut reply_inboxes,
+            config: &config,
+            shutdown_flag: &shutdown_flag,
+            owner_table: &owner_table,
+            partition_memory: &partition_memory,
+            metadata_bundle_tx,
+            metadata_bundle_rx,
+            root_credentials: &mut root_credentials,
+            retirement_requests,
+            ready_tx,
+            ready_rx,
+            roster_cells: &roster_cells,
+            metadata_applied_frontier: &metadata_applied_frontier,
+            shard_metrics_all: &shard_metrics_all,
+            peer_exit: &peer_exit,
+            shutdown_deadline: &shutdown_deadline,
+            tiered_store: &tiered_store,
+            geo_peer_statuses: &geo_peer_statuses,
+            geo_peer_auth: &geo_peer_auth,
+            geo_links: &geo_links,
+            primary_handoff: &primary_handoff,
+        },
+        assignments,
+        shard_threads,
+    )?;
 
     info!(
         shards_count,
@@ -707,43 +591,595 @@ pub fn bootstrap(
     })
 }
 
+fn prepare_geo_peers(
+    config: &ServerConfig,
+    s3_roles: &mut RoleCredentials,
+) -> Result<(Vec<SharedPeerStatus>, PeerAuth, NodeLinks), ServerError> {
+    crate::geo_peers::preflight(&config.geo)?;
+    crate::geo_links::preflight(&config.geo)?;
+    crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
+    let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
+    let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, s3_roles)?;
+    let geo_links = crate::geo_links::node_links(&config.geo)?;
+    Ok((geo_peer_statuses, geo_peer_auth, geo_links))
+}
+
+/// The post-shutdown deadline of this process: the join budget, floored at
+/// one poll interval plus one drain budget.
+fn process_shutdown_deadline(sharding: &ShardingConfig) -> Arc<ShutdownDeadline> {
+    Arc::new(ShutdownDeadline::new(
+        sharding.shutdown_join_timeout.get_duration(),
+        sharding
+            .shutdown_drain_timeout
+            .get_duration()
+            .saturating_add(sharding.shutdown_poll_interval.get_duration()),
+    ))
+}
+
+/// The replica owner table of this process, laid out for `total_shards`.
+/// Warns when the layout leaves a replica link on shard 0 while partitions
+/// skip it.
+fn replica_owner_table(
+    config: &ServerConfig,
+    total_shards: u16,
+) -> Result<Arc<ReplicaOwnerTable>, ServerError> {
+    let owner_table = Arc::new(ReplicaOwnerTable::with_layout(replica_link_layout(
+        config,
+        total_shards,
+    )?));
+    if partition_frames_cross_shard_zero(
+        &config.cluster,
+        total_shards,
+        owner_table.layout().links(),
+    ) {
+        warn!(
+            "cluster.coordinator.skip_shard_zero_for_partitions is true, but \
+             cluster.coordinator.skip_shard_zero_for_replicas is false, so a replica link stays \
+             on shard 0 and the partition frames to that peer still cross shard 0. Set \
+             cluster.coordinator.skip_shard_zero_for_replicas to true."
+        );
+    }
+    Ok(owner_table)
+}
+
+/// The applied-metadata frontier that every shard shares.
+fn applied_frontier(config: &ServerConfig, admission: Option<&JoinRecord>) -> Arc<AppliedFrontier> {
+    let mut metadata_applied_frontier = AppliedFrontier::new(read_frontier_budget(config))
+        .with_partition_request_budget(partition_frontier_budget(config));
+    if config.cluster.enabled && config.cluster.nodes.len() > 1 {
+        metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
+            std::time::Instant::now(),
+            config.cluster.commit_busy_heartbeat_timeout.get_duration(),
+        );
+    }
+    let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
+    if config.cluster.enabled && (config.cluster.nodes.len() > 1 || admission.is_some()) {
+        metadata_applied_frontier.begin_storage_verification();
+    }
+    metadata_applied_frontier
+}
+
+/// One metrics handle per shard of `senders`. The object store gauges are
+/// shared by all of them.
+fn node_shard_metrics(senders: &[TaggedSender], object_store_answered: bool) -> Vec<ShardMetrics> {
+    let mut shard_metrics_all: Vec<ShardMetrics> = senders
+        .iter()
+        .map(|sender| ShardMetrics::with_placement(Arc::clone(sender.placement())))
+        .collect();
+    // The object store gauges hold for the whole node. The boot probe and the
+    // store identity check of shard 0 set them.
+    if let Some((first, rest)) = shard_metrics_all.split_first_mut() {
+        first.set_object_store_unreachable(!object_store_answered);
+        for metrics in rest {
+            metrics.share_object_store_gauges(first);
+        }
+    }
+    shard_metrics_all
+}
+
+/// The spawned shard threads, each with its shard id, shard 0 first.
+type ShardThreads = Vec<(u16, thread::JoinHandle<Result<(), ServerError>>)>;
+
+/// What [`bootstrap`] gives the shard threads it spawns: the shared state that
+/// each shard gets a clone of, and the receiving ends of the shard channels.
+/// The four handoff channel ends are owned, so that the spawn loop can drop
+/// them before it joins or returns.
+struct ShardSpawn<'a> {
+    total_shards: u16,
+    shards_count: usize,
+    current_replica_id: Option<u8>,
+    admission: Option<&'a JoinRecord>,
+    senders: &'a Vec<TaggedSender>,
+    inboxes: &'a mut [Option<ShardReceiver<ShardFrame>>],
+    reply_inboxes: &'a mut [Option<ShardReceiver<ShardFrame>>],
+    config: &'a Arc<ServerConfig>,
+    shutdown_flag: &'a Arc<AtomicBool>,
+    owner_table: &'a Arc<ReplicaOwnerTable>,
+    partition_memory: &'a PartitionMemory,
+    metadata_bundle_tx: MetadataBundleTx,
+    metadata_bundle_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<ServerMetadataBundle>>,
+    root_credentials: &'a mut Option<RootCredentials>,
+    retirement_requests: u32,
+    ready_tx: crossfire::MAsyncTx<crossfire::mpmc::Array<u16>>,
+    ready_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<u16>>,
+    roster_cells: &'a RosterCells,
+    metadata_applied_frontier: &'a Arc<AppliedFrontier>,
+    shard_metrics_all: &'a Vec<ShardMetrics>,
+    peer_exit: &'a Arc<PeerExitCountdown>,
+    shutdown_deadline: &'a Arc<ShutdownDeadline>,
+    tiered_store: &'a SharedStore,
+    geo_peer_statuses: &'a Vec<SharedPeerStatus>,
+    geo_peer_auth: &'a PeerAuth,
+    geo_links: &'a NodeLinks,
+    primary_handoff: &'a Arc<PrimaryHandoffGate>,
+}
+
+/// Spawn one thread per shard, shard 0 first. When a spawn fails, stop the
+/// threads already running and return the error.
+fn spawn_shard_threads(
+    mut spawn: ShardSpawn<'_>,
+    assignments: Vec<ShardInfo>,
+    mut shard_threads: ShardThreads,
+) -> Result<ShardThreads, ServerError> {
+    for (shard_id, assignment) in (0..spawn.total_shards).zip(assignments) {
+        let handle = match spawn_shard_thread(&mut spawn, shard_id, assignment) {
+            Ok(handle) => handle,
+            Err(source) => {
+                // Signal every shard already spawned before propagating, so
+                // their watchdog loops drive `bus.shutdown(...)` and the
+                // process can exit instead of hanging on stuck OS threads.
+                spawn.shutdown_flag.store(true, Ordering::Relaxed);
+                // Drop bootstrap's own channel clones before joining
+                // survivors. Otherwise a peer waiting on `bundle_rx.recv`
+                // would never observe the sender side disconnecting and
+                // would hang until the shutdown watchdog kicks the bus.
+                drop(spawn.metadata_bundle_tx);
+                drop(spawn.metadata_bundle_rx);
+                drop(spawn.ready_tx);
+                drop(spawn.ready_rx);
+                // Shard 0 spawns first, so the vec holds it plus every peer
+                // that made it; the rest are peers shard 0's exit wait would
+                // otherwise sit out its whole budget for.
+                let spawned_peers = shard_threads.len().saturating_sub(1);
+                spawn.peer_exit.peers_never_spawned(
+                    spawn
+                        .shards_count
+                        .saturating_sub(1)
+                        .saturating_sub(spawned_peers),
+                );
+                join_partial_shard_survivors(shard_threads, spawn.shutdown_deadline);
+                return Err(ServerError::ShardSpawnFailed { shard_id, source });
+            }
+        };
+        shard_threads.push((shard_id, handle));
+    }
+
+    // Drop bootstrap's own channel clones now that every shard owns its
+    // half. Keeping them on bootstrap's stack would deadlock a peer
+    // whose `bundle_rx.recv` only completes once every sender
+    // disconnects.
+    drop(spawn.metadata_bundle_tx);
+    drop(spawn.metadata_bundle_rx);
+    drop(spawn.ready_tx);
+    drop(spawn.ready_rx);
+    Ok(shard_threads)
+}
+
+/// Spawn the thread of shard `shard_id` with its clones of the shared state
+/// and its two inboxes.
+fn spawn_shard_thread(
+    spawn: &mut ShardSpawn<'_>,
+    shard_id: u16,
+    assignment: ShardInfo,
+) -> std::io::Result<thread::JoinHandle<Result<(), ServerError>>> {
+    let idx = usize::from(shard_id);
+    #[expect(
+        clippy::expect_used,
+        reason = "`shard_mesh_channels` fills a slot for every shard id below `total_shards`, and \
+                  the spawn loop calls this function once per shard id"
+    )]
+    let inbox = spawn.inboxes[idx]
+        .take()
+        .expect("shard_mesh_channels populates every inbox slot exactly once");
+    #[expect(
+        clippy::expect_used,
+        reason = "`shard_mesh_channels` fills a slot for every shard id below `total_shards`, and \
+                  the spawn loop calls this function once per shard id"
+    )]
+    let reply_inbox = spawn.reply_inboxes[idx]
+        .take()
+        .expect("shard_mesh_channels populates every reply-inbox slot exactly once");
+    let senders_for_shard = spawn.senders.clone();
+    let config_for_shard = Arc::clone(spawn.config);
+    let shutdown_flag_for_shard = Arc::clone(spawn.shutdown_flag);
+    let owner_table_for_shard = Arc::clone(spawn.owner_table);
+    let memory_for_shard = spawn.partition_memory.clone();
+    let metadata_handoff_for_shard = if shard_id == 0 {
+        MetadataHandoff::Owner {
+            bundle_tx: spawn.metadata_bundle_tx.clone(),
+            root_credentials: spawn.root_credentials.take(),
+            retirement_requests: spawn.retirement_requests,
+        }
+    } else {
+        MetadataHandoff::Waiter {
+            bundle_rx: spawn.metadata_bundle_rx.clone(),
+        }
+    };
+    let barrier_for_shard = if shard_id == 0 {
+        BootstrapBarrier::Owner {
+            ready_rx: spawn.ready_rx.clone(),
+        }
+    } else {
+        BootstrapBarrier::Waiter {
+            ready_tx: spawn.ready_tx.clone(),
+        }
+    };
+
+    let roster_cells_for_shard = spawn.roster_cells.clone();
+    let applied_frontier_for_shard = Arc::clone(spawn.metadata_applied_frontier);
+    let shard_metrics_for_shard = spawn.shard_metrics_all.clone();
+    let peer_exit_for_shard = Arc::clone(spawn.peer_exit);
+    let shutdown_deadline_for_shard = Arc::clone(spawn.shutdown_deadline);
+    let tiered_store_for_shard = spawn.tiered_store.clone();
+    let geo_peer_statuses_for_shard = spawn.geo_peer_statuses.clone();
+    let geo_peer_auth_for_shard = spawn.geo_peer_auth.clone();
+    let geo_links_for_shard = spawn.geo_links.clone();
+    let primary_handoff_for_shard = Arc::clone(spawn.primary_handoff);
+    let admission_for_shard = spawn.admission.cloned();
+    let total_shards = spawn.total_shards;
+    let current_replica_id = spawn.current_replica_id;
+    thread::Builder::new()
+        .name(format!("shard-{shard_id}"))
+        .spawn(move || -> Result<(), ServerError> {
+            run_shard_thread(
+                ShardThread {
+                    shard_id,
+                    total_shards,
+                    replica_id: current_replica_id,
+                    admission: admission_for_shard,
+                    senders: senders_for_shard,
+                    inbox,
+                    reply_inbox,
+                    shutdown_flag: shutdown_flag_for_shard,
+                    metadata_handoff: metadata_handoff_for_shard,
+                    barrier: barrier_for_shard,
+                    owner_table: owner_table_for_shard,
+                    partition_memory: memory_for_shard,
+                    roster_cells: roster_cells_for_shard,
+                    metadata_applied_frontier: applied_frontier_for_shard,
+                    shard_metrics_all: shard_metrics_for_shard,
+                    peer_exit: peer_exit_for_shard,
+                    shutdown_deadline: shutdown_deadline_for_shard,
+                    tiered_store: tiered_store_for_shard,
+                    geo_peer_statuses: geo_peer_statuses_for_shard,
+                    geo_peer_auth: geo_peer_auth_for_shard,
+                    geo_links: geo_links_for_shard,
+                    primary_handoff: primary_handoff_for_shard,
+                },
+                &assignment,
+                config_for_shard,
+            )
+        })
+}
+
+/// What one shard thread runs with, beside the server config: its place in the
+/// mesh, its channels, and the state that bootstrap shares with every shard.
+pub(in crate::boot) struct ShardThread {
+    pub shard_id: u16,
+    pub total_shards: u16,
+    pub replica_id: Option<u8>,
+    pub admission: Option<JoinRecord>,
+    pub senders: Vec<TaggedSender>,
+    pub inbox: ShardReceiver<ShardFrame>,
+    pub reply_inbox: ShardReceiver<ShardFrame>,
+    pub shutdown_flag: Arc<AtomicBool>,
+    pub metadata_handoff: MetadataHandoff,
+    pub barrier: BootstrapBarrier,
+    pub owner_table: Arc<ReplicaOwnerTable>,
+    pub partition_memory: PartitionMemory,
+    pub roster_cells: RosterCells,
+    pub metadata_applied_frontier: Arc<AppliedFrontier>,
+    pub shard_metrics_all: Vec<ShardMetrics>,
+    pub peer_exit: Arc<PeerExitCountdown>,
+    pub shutdown_deadline: Arc<ShutdownDeadline>,
+    pub tiered_store: SharedStore,
+    pub geo_peer_statuses: Vec<SharedPeerStatus>,
+    pub geo_peer_auth: PeerAuth,
+    pub geo_links: NodeLinks,
+    pub primary_handoff: Arc<PrimaryHandoffGate>,
+}
+
 /// Per-shard async lifecycle. Builds the bus, recovers metadata,
 /// constructs the `IggyShard` for this shard's slice of partitions,
 /// wires listeners on shard 0, and runs the message pump until
 /// shutdown.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn shard_main(
+    ShardThread {
+        shard_id,
+        total_shards,
+        replica_id,
+        admission: admission_record,
+        senders,
+        inbox,
+        reply_inbox,
+        shutdown_flag,
+        metadata_handoff,
+        barrier,
+        owner_table,
+        partition_memory,
+        roster_cells,
+        metadata_applied_frontier,
+        shard_metrics_all,
+        peer_exit,
+        shutdown_deadline,
+        tiered_store,
+        geo_peer_statuses,
+        geo_peer_auth,
+        geo_links,
+        primary_handoff,
+    }: ShardThread,
+    config: &ServerConfig,
+) -> Result<(), ServerError> {
+    let (topology, recorded) =
+        resolve_topology_and_record(shard_id, replica_id, admission_record, config).await?;
+    let bus = open_bus(
+        shard_id,
+        config,
+        &topology,
+        owner_table,
+        &senders,
+        recorded.as_ref(),
+    )?;
+
+    let drain_timeout = config.sharding.shutdown_drain_timeout.get_duration();
+    let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
+
+    let (shutdown_flag_for_handoff, mut shutdown_watchdog) =
+        start_shutdown_watchdog(&bus, shutdown_flag, drain_timeout, poll_interval);
+
+    let env = ShardEnv {
+        shard_id,
+        total_shards,
+        config,
+        topology: &topology,
+        data_dir: Path::new(&config.path),
+        bus: &bus,
+        shutdown_flag: &shutdown_flag_for_handoff,
+        poll_interval,
+        roster_cells: &roster_cells,
+        shard_metrics_all: &shard_metrics_all,
+        tiered_store: &tiered_store,
+        geo_peer_statuses: &geo_peer_statuses,
+        geo_peer_auth: &geo_peer_auth,
+        geo_links: &geo_links,
+    };
+
+    // Metadata bootstrap is single-writer: shard 0 owns the WAL and the
+    // only `WriteHandle`-bearing `MuxStateMachine`. Peer shards receive
+    // a `ReadHandleFactory` bundle on the inter-thread channel and
+    // rebuild a reader-mode `MuxStateMachine` on their own runtime - no
+    // WAL access, no replay. Writes still funnel through shard 0's
+    // metadata VSR; per-commit `publish()` (in `WriteCell::apply`)
+    // bounds reader staleness to one op.
+    // The bundle broadcast is deliberately NOT inside the owner arm: it is
+    // the first moment a peer can hold a read handle over shard 0's writer,
+    // so the writer must first be parked in a binding that outlives the peer
+    // wait armed below. A `recover()` failure inside the arm is safe for the
+    // same reason -- no peer holds a handle yet.
+    let (mux_stm, change_log, pending_bundle_tx, owner_state, root_credentials) =
+        receive_metadata(&env, metadata_handoff, recorded.as_ref()).await?;
+
+    // Shard 0 owns the metadata state machine's only write handle, and the
+    // peers read through it until their runtimes are gone. Declared after
+    // `mux_stm` so it drops first: every exit from here on, clean or `?`,
+    // waits for the peers before the write side goes. The `Rc` above is what
+    // makes that hold -- the handle no longer travels by value into the
+    // fallible shard build, which would drop it inside the callee.
+    let _peer_exit_wait = arm_peer_exit_wait(&env, peer_exit, shutdown_deadline);
+
+    send_metadata_bundles(&env, pending_bundle_tx, &mux_stm, &change_log).await?;
+
+    let metadata = assemble_metadata(
+        &env,
+        owner_state,
+        &mux_stm,
+        &change_log,
+        metadata_applied_frontier,
+    )?;
+
+    let (senders_for_notifier, metrics_for_notifier, shard_build) = build_shard(
+        &env,
+        metadata,
+        senders,
+        inbox,
+        reply_inbox,
+        partition_memory,
+    )
+    .await?;
+    let ShardBuild {
+        shard,
+        sessions,
+        consumer_group_liveness,
+        shard_handle,
+        unbuilt,
+        chain_rebuilds,
+    } = shard_build;
+
+    if shard_id == 0 {
+        spawn_metadata_primary_publisher(&shard, &roster_cells);
+    }
+
+    info!(
+        shard = shard_id,
+        partitions = shard.plane.partitions().len(),
+        "server shard initialized"
+    );
+
+    // Re-check the cross-thread shutdown flag here, *before* spawning the
+    // message pump: it keeps the bus' `background_tasks` vec empty on the
+    // shutdown path, and shard 0 would otherwise still open TCP/QUIC/WS
+    // listeners for a server that is already tearing down, briefly
+    // accepting connections that immediately get torn by the watchdog.
+    //
+    // The flag is set, so the watchdog is (about to be) driving
+    // `bus.shutdown()`; await it so the runtime does not drop mid-drain.
+    if shutdown_flag_for_handoff.load(Ordering::Relaxed) {
+        join_shutdown_watchdog(&mut shutdown_watchdog).await;
+        return Ok(());
+    }
+
+    let built = BuiltShard {
+        env: &env,
+        shard: &shard,
+        sessions: &sessions,
+        shard_handle: &shard_handle,
+    };
+    // Named, not `_`, so the reconciler context lives until the shard ends.
+    let (mut pump_handle, _reconciler_ctx, mut stop_signals) = start_shard_tasks(
+        &built,
+        senders_for_notifier,
+        metrics_for_notifier,
+        recorded,
+        unbuilt,
+        chain_rebuilds,
+    )
+    .await?;
+
+    // Listener fence (see `BootstrapBarrier`). Peers still scan live
+    // shared metadata and load their on-disk partitions in
+    // `build_shard_for_thread`; the factory-bundle handoff only proves
+    // they *received* the bundle, not that they finished loading. Shard
+    // 0 must not accept client traffic until every peer's load scan is
+    // done, otherwise a partition created by the first client surfaces
+    // in a still-running scan with no segment dir on disk and aborts the
+    // node with `CannotReadPartitions`. By this point every shard has
+    // also spawned its pump + reconciler, so a partition created after
+    // the fence takes the runtime reconciler path on its owning shard.
+    pass_bootstrap_barrier(&env, barrier).await?;
+
+    serve_shard(
+        &built,
+        consumer_group_liveness,
+        root_credentials.as_ref(),
+        primary_handoff,
+        &mut stop_signals,
+        &mut pump_handle,
+        &mut shutdown_watchdog,
+    )
+    .await
+}
+
+/// What the boot phases of one shard read: its place among the shards, the
+/// config, the resolved topology, its bus, the shutdown flag it polls, and the
+/// state that bootstrap shares with every shard.
+struct ShardEnv<'a> {
     shard_id: u16,
     total_shards: u16,
-    replica_id: Option<u8>,
-    admission: Option<JoinRecord>,
-    senders: Vec<TaggedSender>,
-    inbox: ShardReceiver<ShardFrame>,
-    reply_inbox: ShardReceiver<ShardFrame>,
-    config: &ServerConfig,
+    config: &'a ServerConfig,
+    topology: &'a TcpTopology,
+    data_dir: &'a Path,
+    bus: &'a Rc<IggyMessageBus>,
+    shutdown_flag: &'a Arc<AtomicBool>,
+    poll_interval: Duration,
+    roster_cells: &'a RosterCells,
+    shard_metrics_all: &'a [ShardMetrics],
+    tiered_store: &'a SharedStore,
+    geo_peer_statuses: &'a [SharedPeerStatus],
+    geo_peer_auth: &'a PeerAuth,
+    geo_links: &'a NodeLinks,
+}
+
+/// What the phases after the shard build read beside [`ShardEnv`]: the built
+/// shard, the session manager that its request plane shares, and its weak
+/// self-reference.
+struct BuiltShard<'a> {
+    env: &'a ShardEnv<'a>,
+    shard: &'a Rc<ServerShard>,
+    sessions: &'a Rc<RefCell<SessionManager>>,
+    shard_handle: &'a ShellShardHandle<Rc<IggyMessageBus>, PrepareJournal, IggySnapshot>,
+}
+
+/// Shard 0's sending end of the metadata bundle channel.
+type MetadataBundleTx = crossfire::MAsyncTx<crossfire::mpmc::Array<ServerMetadataBundle>>;
+
+/// The task of a shard's message pump.
+type PumpHandle = compio::runtime::JoinHandle<Option<FatalCommit>>;
+
+/// The metadata a shard starts from: the state machine, its change log, the
+/// bundle sender that shard 0 still has to broadcast, shard 0's recovered
+/// state, and the root credentials.
+type ReceivedMetadata = (
+    Rc<ServerMuxStateMachine>,
+    Rc<MetadataChangeLog>,
+    Option<MetadataBundleTx>,
+    Option<RecoveredOwnerState>,
+    Option<RootCredentials>,
+);
+
+/// Clone the shutdown flag for the boot phases, then spawn the shutdown
+/// watchdog with the flag itself. Returns the clone and the watchdog task.
+fn start_shutdown_watchdog(
+    bus: &Rc<IggyMessageBus>,
     shutdown_flag: Arc<AtomicBool>,
-    metadata_handoff: MetadataHandoff,
-    barrier: BootstrapBarrier,
-    owner_table: Arc<ReplicaOwnerTable>,
-    partition_memory: PartitionMemory,
-    roster_cells: RosterCells,
-    metadata_applied_frontier: Arc<AppliedFrontier>,
-    shard_metrics_all: Vec<ShardMetrics>,
+    drain_timeout: Duration,
+    poll_interval: Duration,
+) -> (Arc<AtomicBool>, Option<compio::runtime::JoinHandle<()>>) {
+    let shutdown_flag_for_handoff = Arc::clone(&shutdown_flag);
+    let shutdown_watchdog = Some(spawn_shutdown_watchdog(
+        bus,
+        shutdown_flag,
+        drain_timeout,
+        poll_interval,
+    ));
+    (shutdown_flag_for_handoff, shutdown_watchdog)
+}
+
+/// Await the shutdown watchdog when it still runs.
+async fn join_shutdown_watchdog(shutdown_watchdog: &mut Option<compio::runtime::JoinHandle<()>>) {
+    if let Some(watchdog) = shutdown_watchdog.take() {
+        // A panic of the watchdog is in the log through the panic hook.
+        let _: Option<()> = watchdog.await.ok();
+    }
+}
+
+/// Shard 0's wait for the peers to exit (see [`PeerExitWait`]). A peer gets
+/// `None`.
+fn arm_peer_exit_wait(
+    env: &ShardEnv<'_>,
     peer_exit: Arc<PeerExitCountdown>,
     shutdown_deadline: Arc<ShutdownDeadline>,
-    tiered_store: SharedStore,
-    geo_peer_statuses: Vec<SharedPeerStatus>,
-    geo_peer_auth: PeerAuth,
-    geo_links: NodeLinks,
-    primary_handoff: Arc<PrimaryHandoffGate>,
-) -> Result<(), ServerError> {
-    let topology = resolve_tcp_topology(config, replica_id, admission)?;
+) -> Option<PeerExitWait> {
+    (env.shard_id == 0)
+        .then(|| PeerExitWait::new(peer_exit, Arc::clone(env.shutdown_flag), shutdown_deadline))
+}
+
+/// Resolve the topology of this node and load its bootstrap record. Shard 0
+/// also warns about listeners off the roster IP.
+async fn resolve_topology_and_record(
+    shard_id: u16,
+    replica_id: Option<u8>,
+    admission_record: Option<JoinRecord>,
+    config: &ServerConfig,
+) -> Result<(TcpTopology, Option<MetadataBootstrap>), ServerError> {
+    let topology = resolve_tcp_topology(config, replica_id, admission_record)?;
     let data_dir = Path::new(&config.path);
     let recorded =
         metadata_bootstrap::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
     if shard_id == 0 {
         warn_listeners_off_roster_ip(&topology, config);
     }
+    Ok((topology, recorded))
+}
+
+/// The bus of this shard, with the replica handshake identity set.
+fn open_bus(
+    shard_id: u16,
+    config: &ServerConfig,
+    topology: &TcpTopology,
+    owner_table: Arc<ReplicaOwnerTable>,
+    senders: &[TaggedSender],
+    recorded: Option<&MetadataBootstrap>,
+) -> Result<Rc<IggyMessageBus>, ServerError> {
     let bus = Rc::new(
         IggyMessageBus::with_config_and_owner_table(shard_id, config, owner_table)
             .with_installed_replica_links(
@@ -780,239 +1216,305 @@ async fn shard_main(
         self_id: topology.self_replica_id,
         replica_count: topology.replica_count,
         auth: load_replica_auth(config).map(Rc::new),
-        tls: load_replica_tls_ctx(config, &topology, recorded.as_ref())?.map(Rc::new),
+        tls: load_replica_tls_ctx(config, topology, recorded)?.map(Rc::new),
         heartbeat: heartbeat_timings(config),
     });
     // A node outside the roster binds its own disk into every link it forms.
     if let Some(admission) = topology.admission.as_ref().filter(|_| shard_id == 0) {
         bus.set_self_incarnation(admission.storage_incarnation);
     }
+    Ok(bus)
+}
 
-    let drain_timeout = config.sharding.shutdown_drain_timeout.get_duration();
-    let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
-
-    let shutdown_flag_for_handoff = Arc::clone(&shutdown_flag);
-    let mut shutdown_watchdog = Some(spawn_shutdown_watchdog(
-        Rc::clone(&bus),
-        shutdown_flag,
-        drain_timeout,
-        poll_interval,
-    ));
-
-    // Metadata bootstrap is single-writer: shard 0 owns the WAL and the
-    // only `WriteHandle`-bearing `MuxStateMachine`. Peer shards receive
-    // a `ReadHandleFactory` bundle on the inter-thread channel and
-    // rebuild a reader-mode `MuxStateMachine` on their own runtime - no
-    // WAL access, no replay. Writes still funnel through shard 0's
-    // metadata VSR; per-commit `publish()` (in `WriteCell::apply`)
-    // bounds reader staleness to one op.
-    // The bundle broadcast is deliberately NOT inside the owner arm: it is
-    // the first moment a peer can hold a read handle over shard 0's writer,
-    // so the writer must first be parked in a binding that outlives the peer
-    // wait armed below. A `recover()` failure inside the arm is safe for the
-    // same reason -- no peer holds a handle yet.
-    let (mux_stm, change_log, pending_bundle_tx, owner_state, root_credentials) =
-        match metadata_handoff {
-            MetadataHandoff::Owner {
+/// Shard 0 recovers the metadata from its disk. A peer waits for the bundle of
+/// read handles that shard 0 broadcasts.
+async fn receive_metadata(
+    env: &ShardEnv<'_>,
+    metadata_handoff: MetadataHandoff,
+    recorded: Option<&MetadataBootstrap>,
+) -> Result<ReceivedMetadata, ServerError> {
+    match metadata_handoff {
+        MetadataHandoff::Owner {
+            bundle_tx,
+            root_credentials,
+            retirement_requests,
+        } => {
+            recover_owner_metadata(
+                env,
+                recorded,
                 bundle_tx,
                 root_credentials,
                 retirement_requests,
-            } => {
-                // A disk of another cluster or node refuses boot before
-                // metadata recovery reads anything it holds.
-                let stored_identity =
-                    storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
-                        .await?;
-                let verify_storage = topology.replica_count > 1 && topology.admission.is_none();
-                if verify_storage {
-                    record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING)
-                        .await?;
-                }
-                let identity = ReplicaIdentity {
-                    cluster: topology.cluster_id,
-                    replica_id: topology.self_replica_id,
-                    replica_count: topology.replica_count,
-                };
-                let bootstrap = recorded.clone();
-                let metadata_source = bootstrap.as_ref().map(|bootstrap| bootstrap.source);
-                let recovery_identity = metadata_recovery_identity(
-                    identity,
-                    stored_identity.map_or(StorageIncarnation::UNBOUND, |stored| {
-                        stored.storage_incarnation
-                    }),
-                    bootstrap,
-                    topology.admission.as_ref(),
-                )?;
-                let recovered = recover::<ServerMuxStateMachine>(
-                    data_dir,
-                    recovery_identity,
-                    config.metadata.journal_slots,
-                    config.metadata.clients_table_max,
-                    |_| {},
-                    ChangeLogCapacities {
-                        resource: config.metadata.change_log_resource_capacity,
-                        activity: config.metadata.change_log_activity_capacity,
-                    },
-                )
-                .await
-                .map_err(ServerError::MetadataRecovery)?;
-                // An admitted node that entered the voters restarts as a voter,
-                // and a voter proves its disk before it trusts it.
-                let entered_voter = topology.admission.is_some()
-                    && matches!(
-                        recovered.restore,
-                        MetadataRestore::Voter {
-                            entry_view: None,
-                            ..
-                        }
-                    );
-                if entered_voter {
-                    record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING)
-                        .await?;
-                }
-                let verify_storage = verify_storage || entered_voter;
-                let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
-                    recovered
-                        .snapshot
-                        .as_ref()
-                        .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number)
-                }) == 0
-                    && recovered.recovered_state.is_none();
-                if let Some(formed) = recovered
-                    .mux_stm
-                    .streams()
-                    .read(|inner| inner.cluster.static_roster_size())
-                    .filter(|formed| *formed != usize::from(topology.replica_count))
-                {
-                    return Err(ServerError::StaticRosterChanged {
-                        configured: topology.replica_count,
-                        formed,
-                    });
-                }
-                if let Some((namespace, node)) = recovered
-                    .mux_stm
-                    .streams()
-                    .member_outside_cluster(topology.replica_count)
-                {
-                    return Err(ServerError::PartitionMemberOutsideCluster {
-                        namespace_raw: namespace.inner(),
-                        node,
-                        nodes: topology.replica_count,
-                    });
-                }
-                // A disk older than this release's storage records gets a birth
-                // before its identity, so a crash between the two cannot date it later.
-                if verify_storage && stored_identity.is_none() && !fresh_storage {
-                    date_storage_older_than_its_records(&config.get_system_path()).await?;
-                }
-                let disk_identity = match stored_identity {
-                    Some(identity) => identity,
-                    None => {
-                        storage_identity::load_or_mint(
-                            data_dir,
-                            topology.cluster_id,
-                            topology.self_replica_id,
-                        )
-                        .await?
-                    }
-                };
-                let storage_incarnation = disk_identity.storage_incarnation;
-                bus.set_release_activation_disk(storage_incarnation);
-                info!(
-                    %storage_incarnation,
-                    "The disk of this node has storage incarnation {storage_incarnation}."
-                );
-                // Before any replica link exists, so no frame of a retired voter is let in.
-                let system_path = config.get_system_path();
-                let retired = retired_nodes::load(Path::new(&system_path)).await?;
-                let occupants = recovered
-                    .mux_stm
-                    .streams()
-                    .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
-                let (resolved, blocked) = retired.resolve(topology.replica_count, &occupants);
-                if resolved != retired {
-                    retired_nodes::record(Path::new(&system_path), &resolved).await?;
-                }
-                if blocked != 0 && !occupants.is_empty() {
-                    let slots: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
-                        .filter(|slot| blocked & (1 << slot) != 0)
-                        .collect();
-                    warn!(
-                        "This node retired slots {slots:?} as lost and no disk of theirs is known. \
-                         They stay fenced until each restarts with an empty data directory."
-                    );
-                }
-                bus.set_retired_nodes(resolved.enforced(&occupants));
-                (
-                    Rc::new(recovered.mux_stm),
-                    Rc::new(recovered.change_log),
-                    Some(bundle_tx),
-                    Some(RecoveredOwnerState {
-                        journal: recovered.journal,
-                        snapshot: recovered.snapshot,
-                        last_applied_op: recovered.last_applied_op,
-                        last_journaled_op: recovered.last_journaled_op,
-                        client_table: recovered.client_table,
-                        superblock: recovered.superblock,
-                        recovered_state: recovered.recovered_state,
-                        snapshot_checkpoint: recovered.snapshot_checkpoint,
-                        history: recovered.history,
-                        verify_storage,
-                        retirement_requests,
-                        storage_empty: fresh_storage,
-                        metadata_role: recovered.restore,
-                        metadata_source,
-                    }),
-                    root_credentials,
-                )
-            }
-            MetadataHandoff::Waiter { bundle_rx } => {
-                let bundle = await_metadata_bundle(
-                    shard_id,
-                    &bundle_rx,
-                    &shutdown_flag_for_handoff,
-                    poll_interval,
-                )
-                .await?;
-                (
-                    Rc::new(ServerMuxStateMachine::from_factory_bundle(bundle.states)),
-                    Rc::new(MetadataChangeLog::from_factory(bundle.change_log)),
-                    None,
-                    None,
-                    None,
-                )
-            }
-        };
+            )
+            .await
+        }
+        MetadataHandoff::Waiter { bundle_rx } => {
+            let bundle = await_metadata_bundle(
+                env.shard_id,
+                &bundle_rx,
+                env.shutdown_flag,
+                env.poll_interval,
+            )
+            .await?;
+            Ok((
+                Rc::new(ServerMuxStateMachine::from_factory_bundle(bundle.states)),
+                Rc::new(MetadataChangeLog::from_factory(bundle.change_log)),
+                None,
+                None,
+                None,
+            ))
+        }
+    }
+}
 
-    // Shard 0 owns the metadata state machine's only write handle, and the
-    // peers read through it until their runtimes are gone. Declared after
-    // `mux_stm` so it drops first: every exit from here on, clean or `?`,
-    // waits for the peers before the write side goes. The `Rc` above is what
-    // makes that hold -- the handle no longer travels by value into the
-    // fallible shard build, which would drop it inside the callee.
-    let _peer_exit_wait = (shard_id == 0).then(|| {
-        PeerExitWait::new(
-            peer_exit,
-            Arc::clone(&shutdown_flag_for_handoff),
-            shutdown_deadline,
-        )
-    });
+/// Shard 0's half of the metadata handoff: check the disk, recover the
+/// metadata from it, check the recovered roster, and resolve the retired
+/// voters.
+async fn recover_owner_metadata(
+    env: &ShardEnv<'_>,
+    recorded: Option<&MetadataBootstrap>,
+    bundle_tx: MetadataBundleTx,
+    root_credentials: Option<RootCredentials>,
+    retirement_requests: u32,
+) -> Result<ReceivedMetadata, ServerError> {
+    let ShardEnv {
+        config,
+        topology,
+        data_dir,
+        ..
+    } = *env;
+    // A disk of another cluster or node refuses boot before
+    // metadata recovery reads anything it holds.
+    let stored_identity =
+        storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
+    let verify_storage = topology.replica_count > 1 && topology.admission.is_none();
+    if verify_storage {
+        record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
+    }
+    let replica_identity = ReplicaIdentity {
+        cluster: topology.cluster_id,
+        replica_id: topology.self_replica_id,
+        replica_count: topology.replica_count,
+    };
+    let recovery_identity = metadata_recovery_identity(
+        replica_identity,
+        stored_identity.map_or(StorageIncarnation::UNBOUND, |stored| {
+            stored.storage_incarnation
+        }),
+        recorded.cloned(),
+        topology.admission.as_ref(),
+    )?;
+    let recovered = recover::<ServerMuxStateMachine>(
+        data_dir,
+        recovery_identity,
+        config.metadata.journal_slots,
+        config.metadata.clients_table_max,
+        |_| {},
+        ChangeLogCapacities {
+            resource: config.metadata.change_log_resource_capacity,
+            activity: config.metadata.change_log_activity_capacity,
+        },
+    )
+    .await
+    .map_err(ServerError::MetadataRecovery)?;
+    // An admitted node that entered the voters restarts as a voter,
+    // and a voter proves its disk before it trusts it.
+    let entered_voter = topology.admission.is_some()
+        && matches!(
+            recovered.restore,
+            MetadataRestore::Voter {
+                entry_view: None,
+                ..
+            }
+        );
+    if entered_voter {
+        record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
+    }
+    let verify_storage = verify_storage || entered_voter;
+    let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
+        recovered
+            .snapshot
+            .as_ref()
+            .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number)
+    }) == 0
+        && recovered.recovered_state.is_none();
+    check_recovered_roster(&recovered.mux_stm, topology.replica_count)?;
+    // A disk older than this release's storage records gets a birth
+    // before its identity, so a crash between the two cannot date it later.
+    if verify_storage && stored_identity.is_none() && !fresh_storage {
+        date_storage_older_than_its_records(&config.get_system_path()).await?;
+    }
+    let disk_identity = match stored_identity {
+        Some(identity) => identity,
+        None => {
+            storage_identity::load_or_mint(data_dir, topology.cluster_id, topology.self_replica_id)
+                .await?
+        }
+    };
+    let storage_incarnation = disk_identity.storage_incarnation;
+    env.bus.set_release_activation_disk(storage_incarnation);
+    info!(
+        %storage_incarnation,
+        "The disk of this node has storage incarnation {storage_incarnation}."
+    );
+    resolve_retired_nodes(env, &recovered.mux_stm).await?;
+    Ok((
+        Rc::new(recovered.mux_stm),
+        Rc::new(recovered.change_log),
+        Some(bundle_tx),
+        Some(RecoveredOwnerState {
+            journal: recovered.journal,
+            snapshot: recovered.snapshot,
+            last_applied_op: recovered.last_applied_op,
+            last_journaled_op: recovered.last_journaled_op,
+            client_table: recovered.client_table,
+            superblock: recovered.superblock,
+            recovered_state: recovered.recovered_state,
+            snapshot_checkpoint: recovered.snapshot_checkpoint,
+            history: recovered.history,
+            verify_storage,
+            retirement_requests,
+            storage_empty: fresh_storage,
+            metadata_role: recovered.restore,
+            metadata_source: recorded.map(|record| record.source),
+        }),
+        root_credentials,
+    ))
+}
 
+fn metadata_recovery_identity(
+    identity: ReplicaIdentity,
+    storage: StorageIncarnation,
+    bootstrap: Option<MetadataBootstrap>,
+    admission: Option<&JoinRecord>,
+) -> Result<MetadataRecoveryIdentity, ServerError> {
+    Ok(match bootstrap {
+        Some(bootstrap) => {
+            let replica_count = bootstrap.in_force().members().len();
+            MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+                identity: ReplicaIdentity {
+                    replica_count,
+                    ..identity
+                },
+                storage,
+                bootstrap,
+            }))
+        }
+        None if let Some(admission) = admission => {
+            let group = admission.learner_configuration()?;
+            let identity = ReplicaIdentity {
+                replica_count: group
+                    .as_ref()
+                    .map_or(identity.replica_count, |group| group.members().len()),
+                ..identity
+            };
+            MetadataRecoveryIdentity::AdmittedLearner(identity, group.map(Box::new))
+        }
+        None => MetadataRecoveryIdentity::Voter(identity),
+    })
+}
+
+/// Refuse recovered metadata whose roster does not match the configured node
+/// count.
+fn check_recovered_roster(
+    mux_stm: &ServerMuxStateMachine,
+    replica_count: u8,
+) -> Result<(), ServerError> {
+    if let Some(formed) = mux_stm
+        .streams()
+        .read(|inner| inner.cluster.static_roster_size())
+        .filter(|formed| *formed != usize::from(replica_count))
+    {
+        return Err(ServerError::StaticRosterChanged {
+            configured: replica_count,
+            formed,
+        });
+    }
+    if let Some((namespace, node)) = mux_stm.streams().member_outside_cluster(replica_count) {
+        return Err(ServerError::PartitionMemberOutsideCluster {
+            namespace_raw: namespace.inner(),
+            node,
+            nodes: replica_count,
+        });
+    }
+    Ok(())
+}
+
+/// Resolve the voters this node retired against the disks that metadata knows,
+/// record the result when it changed, and hand the bus the nodes it fences.
+async fn resolve_retired_nodes(
+    env: &ShardEnv<'_>,
+    mux_stm: &ServerMuxStateMachine,
+) -> Result<(), ServerError> {
+    let ShardEnv {
+        config,
+        topology,
+        bus,
+        ..
+    } = *env;
+    // Before any replica link exists, so no frame of a retired voter is let in.
+    let system_path = config.get_system_path();
+    let retired = retired_nodes::load(Path::new(&system_path)).await?;
+    let occupants = mux_stm
+        .streams()
+        .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
+    let (resolved, blocked) = retired.resolve(topology.replica_count, &occupants);
+    if resolved != retired {
+        retired_nodes::record(Path::new(&system_path), &resolved).await?;
+    }
+    if blocked != 0 && !occupants.is_empty() {
+        let slots: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
+            .filter(|slot| blocked & (1 << slot) != 0)
+            .collect();
+        warn!(
+            "This node retired slots {slots:?} as lost and no disk of theirs is known. \
+             They stay fenced until each restarts with an empty data directory."
+        );
+    }
+    bus.set_retired_nodes(resolved.enforced(&occupants));
+    Ok(())
+}
+
+/// Shard 0 sends each peer a bundle of read handles over the metadata it
+/// recovered. A peer has no bundle sender, and sends nothing.
+async fn send_metadata_bundles(
+    env: &ShardEnv<'_>,
+    pending_bundle_tx: Option<MetadataBundleTx>,
+    mux_stm: &ServerMuxStateMachine,
+    change_log: &MetadataChangeLog,
+) -> Result<(), ServerError> {
     if let Some(bundle_tx) = pending_bundle_tx {
         broadcast_metadata_bundle(
-            shard_id,
+            env.shard_id,
             &bundle_tx,
             ServerMetadataBundle {
                 states: mux_stm.factory_bundle(),
                 change_log: change_log.factory(),
             },
-            total_shards.saturating_sub(1),
-            &shutdown_flag_for_handoff,
-            poll_interval,
+            env.total_shards.saturating_sub(1),
+            env.shutdown_flag,
+            env.poll_interval,
         )
         .await?;
     }
+    Ok(())
+}
 
+/// This shard's metadata over the shared state machine, with its settings from
+/// the config. Consensus, journal and snapshot live only on shard 0.
+fn assemble_metadata(
+    env: &ShardEnv<'_>,
+    owner_state: Option<RecoveredOwnerState>,
+    mux_stm: &Rc<ServerMuxStateMachine>,
+    change_log: &Rc<MetadataChangeLog>,
+    metadata_applied_frontier: Arc<AppliedFrontier>,
+) -> Result<ServerMetadata, ServerError> {
+    let ShardEnv {
+        config,
+        topology,
+        bus,
+        ..
+    } = *env;
     // Metadata consensus + journal + snapshot live only on shard 0.
     // `IggyShard::tick_metadata` short-circuits when `consensus.is_none()`,
     // so peer shards have no caller that reads `journal` or `snapshot`.
@@ -1029,7 +1531,7 @@ async fn shard_main(
         // it. Reuse that superblock rather than re-opening it, which would fork the
         // ping-pong sequence counter. Consensus recovers its true (view, log_view)
         // from `recovered_state` instead of inferring a stale view from the WAL.
-        let consensus = restore_metadata_consensus(&owner, &topology, config, Rc::clone(&bus))?;
+        let consensus = restore_metadata_consensus(&owner, topology, config, Rc::clone(bus))?;
         let superblock = Rc::new(owner.superblock);
         (
             Some(consensus),
@@ -1047,11 +1549,11 @@ async fn shard_main(
         journal_for_metadata,
         snapshot_for_metadata,
         superblock_for_metadata,
-        Rc::clone(&mux_stm),
+        Rc::clone(mux_stm),
         Some(PathBuf::from(&config.path)),
     )
     .with_applied_frontier(metadata_applied_frontier)
-    .with_change_log(Rc::clone(&change_log));
+    .with_change_log(Rc::clone(change_log));
     metadata.seed_applied_frontier_from_consensus();
     // Size the VSR client table before listeners bind and any client registers.
     // Must precede the recovered-table install below: the setter rebuilds the
@@ -1090,7 +1592,7 @@ async fn shard_main(
     if let Some(client_table) = recovered_client_table {
         // Refusal (a client registered before this ran) keeps the live table
         // and is logged by the callee; boot continues either way.
-        let _ = metadata.install_client_table(client_table);
+        let _: bool = metadata.install_client_table(client_table);
     }
     // Seed the coordinator's last-checkpoint pairing so the first post-boot
     // view-change superblock write records the real (checkpoint_op, checksum)
@@ -1105,187 +1607,264 @@ async fn shard_main(
     // depth: ops already pipelined while a checkpoint runs append into that
     // margin (config validation keeps journal_slots >= 4x this).
     metadata.set_checkpoint_margin(config.metadata.checkpoint_margin());
+    Ok(metadata)
+}
 
-    let shard_metrics = shard_metrics_all[usize::from(shard_id)].clone();
+/// Build this shard's `IggyShard`. Returns the clones of the senders and of the
+/// metrics that shard 0's commit notifier takes, and the built shard.
+async fn build_shard(
+    env: &ShardEnv<'_>,
+    metadata: ServerMetadata,
+    senders: Vec<TaggedSender>,
+    inbox: ShardReceiver<ShardFrame>,
+    reply_inbox: ShardReceiver<ShardFrame>,
+    partition_memory: PartitionMemory,
+) -> Result<(Vec<TaggedSender>, ShardMetrics, ShardBuild), ServerError> {
+    let shard_metrics = env.shard_metrics_all[usize::from(env.shard_id)].clone();
     // Notifier install deferred until after tick handler wires below.
     let senders_for_notifier = senders.clone();
     let metrics_for_notifier = shard_metrics.clone();
     // Heap-pin like `run_shard_thread` pins `shard_main`: the builder future
     // carries the whole shard construction state machine and outgrew clippy's
     // `large_futures` cap; one allocation per shard startup.
-    let ShardBuild {
-        shard,
-        sessions,
-        consumer_group_liveness,
-        shard_handle,
-        unbuilt,
-        chain_rebuilds,
-    } = Box::pin(build_shard_for_thread(
-        shard_id,
-        total_shards,
-        config,
-        &topology,
-        metadata,
-        Rc::clone(&bus),
-        senders,
-        inbox,
-        reply_inbox,
-        shard_metrics,
-        &roster_cells,
+    let build = Box::pin(build_shard_for_thread(
+        env.shard_id,
+        env.total_shards,
+        env.config,
+        env.topology,
+        ShardParts {
+            metadata,
+            bus: Rc::clone(env.bus),
+            senders,
+            inbox,
+            reply_inbox,
+            metrics: shard_metrics,
+        },
+        env.roster_cells,
         partition_memory,
     ))
     .await?;
+    Ok((senders_for_notifier, metrics_for_notifier, build))
+}
 
-    if shard_id == 0 {
-        let publisher_shard = Rc::clone(&shard);
-        let publisher_primary = Arc::clone(&roster_cells.metadata_primary);
-        compio::runtime::spawn(async move {
-            loop {
-                if let Some(consensus) = publisher_shard.plane.metadata().consensus.as_ref() {
-                    let primary = consensus.advertised_primary_node();
-                    publisher_primary.store(
-                        primary.unwrap_or(crate::cluster_meta::METADATA_PRIMARY_UNKNOWN),
-                        Ordering::Relaxed,
-                    );
-                }
-                compio::time::sleep(std::time::Duration::from_millis(100)).await;
+/// Shard 0 publishes the metadata primary that its consensus advertises into
+/// the roster cell, every 100 ms.
+fn spawn_metadata_primary_publisher(shard: &Rc<ServerShard>, roster_cells: &RosterCells) {
+    let publisher_shard = Rc::clone(shard);
+    let publisher_primary = Arc::clone(&roster_cells.metadata_primary);
+    compio::runtime::spawn(async move {
+        loop {
+            if let Some(consensus) = publisher_shard.plane.metadata().consensus.as_ref() {
+                let primary = consensus.advertised_primary_node();
+                publisher_primary.store(
+                    primary.unwrap_or(crate::cluster_meta::METADATA_PRIMARY_UNKNOWN),
+                    Ordering::Relaxed,
+                );
             }
-        })
-        .detach();
-    }
-
-    info!(
-        shard = shard_id,
-        partitions = shard.plane.partitions().len(),
-        "server shard initialized"
-    );
-
-    // Re-check the cross-thread shutdown flag here, *before* spawning the
-    // message pump: it keeps the bus' `background_tasks` vec empty on the
-    // shutdown path, and shard 0 would otherwise still open TCP/QUIC/WS
-    // listeners for a server that is already tearing down, briefly
-    // accepting connections that immediately get torn by the watchdog.
-    //
-    // The flag is set, so the watchdog is (about to be) driving
-    // `bus.shutdown()`; await it so the runtime does not drop mid-drain.
-    if shutdown_flag_for_handoff.load(Ordering::Relaxed) {
-        if let Some(watchdog) = shutdown_watchdog.take() {
-            let _ = watchdog.await;
+            compio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        return Ok(());
-    }
+    })
+    .detach();
+}
 
+/// Start the tasks of a built shard: the reconciler's tick handler, shard 0's
+/// metadata wiring, the message pump, the reconciler and the background loops.
+/// Returns the pump task, the reconciler context and the stop senders of the
+/// loops.
+async fn start_shard_tasks(
+    built: &BuiltShard<'_>,
+    senders_for_notifier: Vec<TaggedSender>,
+    metrics_for_notifier: ShardMetrics,
+    recorded: Option<MetadataBootstrap>,
+    unbuilt: Vec<IggyNamespace>,
+    chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
+) -> Result<(Option<PumpHandle>, Rc<ReconcilerCtx>, StopSignals), ServerError> {
+    let BuiltShard {
+        env,
+        shard,
+        sessions,
+        ..
+    } = *built;
+    let ShardEnv {
+        shard_id,
+        config,
+        bus,
+        ..
+    } = *env;
     // Tick handler must install before the notifier so early commits
     // do not broadcast ticks whose handler slot is still `None`.
     let (reconcile_wake_tx, reconcile_wake_rx) = channel::<()>(1);
     let (reconcile_stop_tx, reconcile_stop_rx) = channel::<()>(1);
-    crate::partition_reconciler::install_tick_handler(&shard, reconcile_wake_tx);
+    crate::partition_reconciler::install_tick_handler(shard, reconcile_wake_tx);
 
     // Only shard 0 commits metadata.
     if shard_id == 0 {
-        let notifier = make_metadata_commit_notifier(senders_for_notifier, metrics_for_notifier);
-        shard.plane.metadata().set_commit_notifier(Some(notifier));
-        install_checkpoint_spawner(&shard);
-        // Seeds answer join links before any listener accepts them.
-        bus.set_join_authority(Rc::new(ServerJoinAuthority::new(
-            Rc::downgrade(&shard),
-            config,
-        )));
-        if config.cluster.enabled {
-            let own = topology.admission.as_ref().map(|admission| Learner {
-                node: admission.slot,
-                incarnation: admission.storage_incarnation,
-            });
-            learners::spawn_learner_sync(
-                &shard,
-                &bus,
-                learners::LearnerSync::new(
-                    own,
-                    topology.admission.as_ref().and_then(|record| {
-                        record.configuration.as_ref().map(|group| {
-                            (
-                                record.operation_id,
-                                group
-                                    .members
-                                    .iter()
-                                    .filter(|peer| {
-                                        !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
-                                    })
-                                    .copied()
-                                    .collect(),
-                            )
-                        })
-                    }),
-                ),
-                Arc::clone(&shutdown_flag_for_handoff),
-            );
-            let storage =
-                storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
-                    .await?
-                    .map_or(StorageIncarnation::UNBOUND, |identity| {
-                        identity.storage_incarnation
-                    });
-            let static_endpoints = topology
-                .peers
-                .iter()
-                .copied()
-                .chain(
-                    topology
-                        .replica_listen_addr
-                        .map(|address| (topology.self_replica_id, address)),
-                )
-                .map(|(slot, endpoint)| {
-                    let certificate = bus
-                        .replica_handshake_ctx()
-                        .and_then(|ctx| ctx.tls.as_deref())
-                        .and_then(|tls| {
-                            tls.voter_certificates
-                                .get(usize::from(slot))
-                                .copied()
-                                .flatten()
-                        });
-                    consensus::BootstrapEndpoint {
-                        slot,
-                        endpoint,
-                        certificate,
-                        storage_incarnation: StorageIncarnation::UNBOUND,
-                    }
-                })
-                .collect();
-            metadata_transition::spawn_metadata_transition_driver(
-                &shard,
-                &bus,
-                metadata_transition::MetadataTransitionDriver::new(
-                    data_dir.to_path_buf(),
-                    topology.cluster_id,
-                    topology.self_replica_id,
-                    storage,
-                    static_endpoints,
-                    recorded,
-                    PathBuf::from(config.get_system_path()),
-                ),
-                config.cluster.nodes.clone(),
-                Arc::clone(&shutdown_flag_for_handoff),
-            );
-        }
+        wire_metadata_owner(built, senders_for_notifier, metrics_for_notifier, recorded).await?;
     } else {
         drop(senders_for_notifier);
         drop(metrics_for_notifier);
     }
 
+    let (pump_stop_tx, pump_handle) = spawn_message_pump(shard, env.shutdown_flag);
+    let reconciler_ctx = start_reconciler(
+        built,
+        unbuilt,
+        chain_rebuilds,
+        reconcile_wake_rx,
+        reconcile_stop_rx,
+    );
+    let heartbeat_stop_tx = spawn_heartbeat_verifier(config, bus, shard, sessions);
+    let pat_cleaner_stop = spawn_pat_cleaner(shard_id, config, bus, shard);
+    let stream_key_rewrapper_stop = spawn_stream_key_rewrapper(shard_id, config, bus, shard)?;
+    let (store_identity_stop, geo_peers_stop) = start_store_and_geo_peers(env, shard);
+    let segment_cleaner_stop = spawn_segment_cleaner(config, bus, shard);
+    let stop_signals = StopSignals {
+        pump: pump_stop_tx,
+        reconciler: reconcile_stop_tx,
+        heartbeat: heartbeat_stop_tx,
+        pat_cleaner: pat_cleaner_stop,
+        stream_key_rewrapper: stream_key_rewrapper_stop,
+        segment_cleaner: segment_cleaner_stop,
+        store_identity: store_identity_stop,
+        geo_peers: geo_peers_stop,
+        sysinfo_printer: None,
+        consumer_group_liveness: None,
+    };
+
+    // One keep-alive per process, so shard 0 owns it. Started before the
+    // listeners bind: systemd counts `WatchdogSec=` from unit start, not from
+    // `READY=1`, so a slow recovery must not look like a hang.
+    #[cfg(feature = "systemd")]
+    if shard_id == 0 {
+        systemd::spawn_watchdog(bus);
+    }
+    Ok((pump_handle, reconciler_ctx, stop_signals))
+}
+
+/// Shard 0 alone commits metadata: install its commit notifier, its checkpoint
+/// spawner and its join authority, and in cluster mode start the learner sync
+/// and the driver of metadata transitions.
+async fn wire_metadata_owner(
+    built: &BuiltShard<'_>,
+    senders_for_notifier: Vec<TaggedSender>,
+    metrics_for_notifier: ShardMetrics,
+    recorded: Option<MetadataBootstrap>,
+) -> Result<(), ServerError> {
+    let BuiltShard { env, shard, .. } = *built;
+    let ShardEnv {
+        config,
+        topology,
+        data_dir,
+        bus,
+        shutdown_flag,
+        ..
+    } = *env;
+    let notifier = make_metadata_commit_notifier(senders_for_notifier, metrics_for_notifier);
+    shard.plane.metadata().set_commit_notifier(Some(notifier));
+    install_checkpoint_spawner(shard);
+    // Seeds answer join links before any listener accepts them.
+    bus.set_join_authority(Rc::new(ServerJoinAuthority::new(
+        Rc::downgrade(shard),
+        config,
+    )));
+    if config.cluster.enabled {
+        let own = topology.admission.as_ref().map(|admission| Learner {
+            node: admission.slot,
+            incarnation: admission.storage_incarnation,
+        });
+        learners::spawn_learner_sync(
+            shard,
+            bus,
+            learners::LearnerSync::new(
+                own,
+                topology.admission.as_ref().and_then(|record| {
+                    record.configuration.as_ref().map(|group| {
+                        (
+                            record.operation_id,
+                            group
+                                .members
+                                .iter()
+                                .filter(|peer| {
+                                    !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
+                                })
+                                .copied()
+                                .collect(),
+                        )
+                    })
+                }),
+            ),
+            Arc::clone(shutdown_flag),
+        );
+        let storage =
+            storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
+                .await?
+                .map_or(StorageIncarnation::UNBOUND, |identity| {
+                    identity.storage_incarnation
+                });
+        let static_endpoints = topology
+            .peers
+            .iter()
+            .copied()
+            .chain(
+                topology
+                    .replica_listen_addr
+                    .map(|address| (topology.self_replica_id, address)),
+            )
+            .map(|(slot, endpoint)| {
+                let certificate = bus
+                    .replica_handshake_ctx()
+                    .and_then(|ctx| ctx.tls.as_deref())
+                    .and_then(|tls| {
+                        tls.voter_certificates
+                            .get(usize::from(slot))
+                            .copied()
+                            .flatten()
+                    });
+                consensus::BootstrapEndpoint {
+                    slot,
+                    endpoint,
+                    certificate,
+                    storage_incarnation: StorageIncarnation::UNBOUND,
+                }
+            })
+            .collect();
+        metadata_transition::spawn_metadata_transition_driver(
+            shard,
+            bus,
+            metadata_transition::MetadataTransitionDriver::new(
+                data_dir.to_path_buf(),
+                topology.cluster_id,
+                topology.self_replica_id,
+                storage,
+                static_endpoints,
+                recorded,
+                PathBuf::from(config.get_system_path()),
+            ),
+            config.cluster.nodes.clone(),
+            Arc::clone(shutdown_flag),
+        );
+    }
+    Ok(())
+}
+
+/// Spawn this shard's message pump. Returns its stop sender and its task.
+fn spawn_message_pump(
+    shard: &Rc<ServerShard>,
+    shutdown_flag: &Arc<AtomicBool>,
+) -> (Sender<()>, Option<PumpHandle>) {
     // The pump task also drives the consensus timer tick (heartbeats, prepare
     // retransmit, view-change timeouts) as a select! arm, serialized with frame
     // processing - see `run_message_pump`.
-    let (stop_tx, stop_rx) = channel(1);
-    let pump_shard = Rc::clone(&shard);
+    let (pump_stop_tx, pump_stop_rx) = channel(1);
+    let pump_shard = Rc::clone(shard);
     // Owned and awaited by shard_main at exit, NOT `track_background`: the
     // background drain runs inside `bus.shutdown()`, which the Ctrl-C path
     // never drives (the watchdog stands down when the token fires), so a
     // tracked pump would be cancelled by runtime teardown mid final-flush
     // and every graceful shutdown would silently drop the committed journal
     // tail that had not hit a flush threshold yet.
-    let pump_shutdown_flag = Arc::clone(&shutdown_flag_for_handoff);
-    let mut pump_handle = Some(compio::runtime::spawn(async move {
+    let pump_shutdown_flag = Arc::clone(shutdown_flag);
+    let pump_handle = Some(compio::runtime::spawn(async move {
         // The pump itself flips the shared flag when a commit fault stops it,
         // BEFORE its final flush, so a flush stalling on the failed device
         // still reaches the watchdog and the bounded drain. Every sibling
@@ -1295,16 +1874,34 @@ async fn shard_main(
         // only observe after that flip: a partition fenced by the final
         // flush itself.
         let fatal = pump_shard
-            .run_message_pump(stop_rx, Arc::clone(&pump_shutdown_flag))
+            .run_message_pump(pump_stop_rx, Arc::clone(&pump_shutdown_flag))
             .await;
         if fatal.is_some() {
             pump_shutdown_flag.store(true, Ordering::Relaxed);
         }
         fatal
     }));
+    (pump_stop_tx, pump_handle)
+}
 
-    let reconciler_ctx = Rc::new(crate::partition_reconciler::ReconcilerCtx::new(
-        Rc::clone(&shard),
+/// Start the partition reconciler of this shard, with the partitions that the
+/// build left unbuilt. Returns its context.
+fn start_reconciler(
+    built: &BuiltShard<'_>,
+    unbuilt: Vec<IggyNamespace>,
+    chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
+    reconcile_wake_rx: ShardReceiver<()>,
+    reconcile_stop_rx: ShardReceiver<()>,
+) -> Rc<ReconcilerCtx> {
+    let BuiltShard { env, shard, .. } = *built;
+    let ShardEnv {
+        config,
+        topology,
+        bus,
+        ..
+    } = *env;
+    let reconciler_ctx = Rc::new(ReconcilerCtx::new(
+        Rc::clone(shard),
         Rc::new(config.clone()),
         topology.cluster_id,
         topology.self_replica_id,
@@ -1326,14 +1923,24 @@ async fn shard_main(
         }
     });
     bus.track_background(reconciler_handle);
+    reconciler_ctx
+}
 
+/// The heartbeat verifier of this shard, when heartbeats are on. Returns its
+/// stop sender.
+fn spawn_heartbeat_verifier(
+    config: &ServerConfig,
+    bus: &Rc<IggyMessageBus>,
+    shard: &Rc<ServerShard>,
+    sessions: &Rc<RefCell<SessionManager>>,
+) -> Option<Sender<()>> {
     // Per-shard heartbeat verifier: evicts group-member connections that stop
     // pinging. Lease expiry, not eviction, ends their sessions. Gated on
     // config so a deployment without heartbeats never evicts a live client.
-    let heartbeat_stop_tx = if config.heartbeat.enabled {
+    if config.heartbeat.enabled {
         let (hb_stop_tx, hb_stop_rx) = channel::<()>(1);
-        let hb_shard = Rc::clone(&shard);
-        let hb_sessions = Rc::clone(&sessions);
+        let hb_shard = Rc::clone(shard);
+        let hb_sessions = Rc::clone(sessions);
         let hb_interval = config.heartbeat.interval.get_duration();
         let hb_max_age = config.heartbeat.session_timeout();
         let hb_handle = compio::runtime::spawn(async move {
@@ -1350,14 +1957,24 @@ async fn shard_main(
         Some(hb_stop_tx)
     } else {
         None
-    };
+    }
+}
+
+/// Shard 0's cleaner of expired personal access tokens, when it is on. Returns
+/// its stop sender.
+fn spawn_pat_cleaner(
+    shard_id: u16,
+    config: &ServerConfig,
+    bus: &Rc<IggyMessageBus>,
+    shard: &Rc<ServerShard>,
+) -> Option<Sender<()>> {
     // Expired-PAT cleaner: shard 0 only (it owns the metadata consensus
     // group) and only when enabled. Each pass no-ops unless this node is
     // the caught-up metadata primary, so the delete is proposed once and
     // replicated to every replica.
-    let pat_cleaner_stop = if shard_id == 0 && config.personal_access_token.cleaner.enabled {
+    if shard_id == 0 && config.personal_access_token.cleaner.enabled {
         let (cleaner_stop_tx, cleaner_stop_rx) = channel(1);
-        let cleaner_shard = Rc::clone(&shard);
+        let cleaner_shard = Rc::clone(shard);
         let interval = config.personal_access_token.cleaner.interval.get_duration();
         let cleaner_handle = compio::runtime::spawn(async move {
             crate::personal_access_token_cleaner::run_pat_cleaner(
@@ -1371,8 +1988,17 @@ async fn shard_main(
         Some(cleaner_stop_tx)
     } else {
         None
-    };
+    }
+}
 
+/// Shard 0's stream key rewrapper, while this node's keys call for a rotation.
+/// Returns its stop sender.
+fn spawn_stream_key_rewrapper(
+    shard_id: u16,
+    config: &ServerConfig,
+    bus: &Rc<IggyMessageBus>,
+    shard: &Rc<ServerShard>,
+) -> Result<Option<Sender<()>>, ServerError> {
     // Stream key rewrapper: shard 0 only, and only while this node's keys call
     // for a rotation, since otherwise no stored set can differ from its target.
     // Retired fingerprints matter only to the rewrapper, so only its context
@@ -1388,10 +2014,10 @@ async fn shard_main(
     } else {
         None
     };
-    let stream_key_rewrapper_stop = match rewrap_context {
+    Ok(match rewrap_context {
         Some(rewrap_context) if rewrap_context.rotating() => {
             let (rewrapper_stop_tx, rewrapper_stop_rx) = channel(1);
-            let rewrapper_shard = Rc::clone(&shard);
+            let rewrapper_shard = Rc::clone(shard);
             let rewrapper_handle = compio::runtime::spawn(async move {
                 crate::stream_key_rewrapper::run_stream_key_rewrapper(
                     rewrapper_shard,
@@ -1404,49 +2030,75 @@ async fn shard_main(
             Some(rewrapper_stop_tx)
         }
         _ => None,
-    };
+    })
+}
 
+/// Start the store identity check of the tiered storage and the geo peers of
+/// this shard. Returns their stop senders.
+fn start_store_and_geo_peers(
+    env: &ShardEnv<'_>,
+    shard: &Rc<ServerShard>,
+) -> (Option<Sender<()>>, Option<Sender<()>>) {
+    let ShardEnv {
+        config,
+        topology,
+        bus,
+        tiered_store,
+        geo_peer_statuses,
+        geo_peer_auth,
+        geo_links,
+        ..
+    } = *env;
     shard.set_long_term_rewrite_max_interval(
         config.geo.long_term_rewrite_max_interval.get_duration(),
     );
     let store_identity_stop = crate::tiered_storage::start(
         &config.tiered_storage,
         crate::origin_recovery::OriginRecovery::from_config(&config.geo),
-        &bus,
-        &shard,
+        bus,
+        shard,
         topology.self_replica_id,
         topology.replica_count,
-        &tiered_store,
+        tiered_store,
     );
     let geo_peers_stop = crate::geo_peers::start(
         &config.geo,
         &config.tiered_storage,
-        &bus,
-        &shard,
-        &geo_peer_statuses,
-        &geo_peer_auth,
+        bus,
+        shard,
+        geo_peer_statuses,
+        geo_peer_auth,
     );
-    crate::geo_links::start(&shard, &geo_links);
+    crate::geo_links::start(shard, geo_links);
     shard.set_link_hold_settings(crate::geo_links::hold_settings(&config.geo));
-    shard.set_geo_positions(crate::peer_positions::settings(&config.geo, &geo_links));
+    shard.set_geo_positions(crate::peer_positions::settings(&config.geo, geo_links));
     // Every shard pulls the linked shadow partitions whose log it leads. A
     // cluster without an origin has no name the origins keep its position
     // under, so it pulls nothing.
     if !config.geo.origin.is_empty() {
         let pulls = compio::runtime::spawn(shard::link_pulls::run_link_pulls(
-            Rc::clone(&shard),
+            Rc::clone(shard),
             crate::geo_links::pull_settings(&config.geo),
             bus.token(),
         ));
         bus.track_background(pulls);
     }
+    (store_identity_stop, geo_peers_stop)
+}
 
+/// The segment cleaner of this shard, when the data maintenance config turns it
+/// on. Returns its stop sender.
+fn spawn_segment_cleaner(
+    config: &ServerConfig,
+    bus: &Rc<IggyMessageBus>,
+    shard: &Rc<ServerShard>,
+) -> Option<Sender<()>> {
     // Segment cleaner: runs on every shard (each replica trims its own log,
     // primary and backup alike). Local and unreplicated; gated by the shared
     // data-maintenance config.
-    let segment_cleaner_stop = if config.data_maintenance.messages.cleaner_enabled {
+    if config.data_maintenance.messages.cleaner_enabled {
         let (stop_tx, stop_rx) = channel(1);
-        let cleaner_shard = Rc::clone(&shard);
+        let cleaner_shard = Rc::clone(shard);
         let interval = config.data_maintenance.messages.interval.get_duration();
         let cleaner_handle = compio::runtime::spawn(async move {
             crate::segment_cleaner::run_segment_cleaner(cleaner_shard, stop_rx, interval).await;
@@ -1455,149 +2107,83 @@ async fn shard_main(
         Some(stop_tx)
     } else {
         None
-    };
-    let mut stop_signals = StopSignals {
-        pump: stop_tx,
-        reconciler: reconcile_stop_tx,
-        heartbeat: heartbeat_stop_tx,
-        pat_cleaner: pat_cleaner_stop,
-        stream_key_rewrapper: stream_key_rewrapper_stop,
-        segment_cleaner: segment_cleaner_stop,
-        store_identity: store_identity_stop,
-        geo_peers: geo_peers_stop,
-        sysinfo_printer: None,
-        consumer_group_liveness: None,
-    };
-
-    // One keep-alive per process, so shard 0 owns it. Started before the
-    // listeners bind: systemd counts `WatchdogSec=` from unit start, not from
-    // `READY=1`, so a slow recovery must not look like a hang.
-    #[cfg(feature = "systemd")]
-    if shard_id == 0 {
-        systemd::spawn_watchdog(&bus);
     }
+}
 
-    // Listener fence (see `BootstrapBarrier`). Peers still scan live
-    // shared metadata and load their on-disk partitions in
-    // `build_shard_for_thread`; the factory-bundle handoff only proves
-    // they *received* the bundle, not that they finished loading. Shard
-    // 0 must not accept client traffic until every peer's load scan is
-    // done, otherwise a partition created by the first client surfaces
-    // in a still-running scan with no segment dir on disk and aborts the
-    // node with `CannotReadPartitions`. By this point every shard has
-    // also spawned its pump + reconciler, so a partition created after
-    // the fence takes the runtime reconciler path on its owning shard.
+/// Shard 0 waits until every peer has loaded its partitions. A peer reports
+/// that it has.
+async fn pass_bootstrap_barrier(
+    env: &ShardEnv<'_>,
+    barrier: BootstrapBarrier,
+) -> Result<(), ServerError> {
     match barrier {
         BootstrapBarrier::Owner { ready_rx } => {
             await_bootstrap_complete(
                 &ready_rx,
-                usize::from(total_shards.saturating_sub(1)),
-                &shutdown_flag_for_handoff,
-                poll_interval,
+                usize::from(env.total_shards.saturating_sub(1)),
+                env.shutdown_flag,
+                env.poll_interval,
             )
             .await?;
         }
         BootstrapBarrier::Waiter { ready_tx } => {
             signal_bootstrap_complete(
-                shard_id,
+                env.shard_id,
                 &ready_tx,
-                &shutdown_flag_for_handoff,
-                poll_interval,
+                env.shutdown_flag,
+                env.poll_interval,
             )
             .await?;
         }
     }
+    Ok(())
+}
 
+/// Serve until the bus stops: shard 0 binds the listeners and starts the
+/// consumer group liveness loop and the sysinfo printer, then the shard arms its
+/// primary handoff, waits for the stop, and drains.
+async fn serve_shard(
+    built: &BuiltShard<'_>,
+    consumer_group_liveness: Rc<RefCell<ConsumerGroupLiveness>>,
+    root_credentials: Option<&RootCredentials>,
+    primary_handoff: Arc<PrimaryHandoffGate>,
+    stop_signals: &mut StopSignals,
+    pump_handle: &mut Option<PumpHandle>,
+    shutdown_watchdog: &mut Option<compio::runtime::JoinHandle<()>>,
+) -> Result<(), ServerError> {
+    let BuiltShard { env, shard, .. } = *built;
+    let ShardEnv {
+        shard_id,
+        config,
+        topology,
+        bus,
+        shutdown_flag,
+        poll_interval,
+        ..
+    } = *env;
     // Listeners (replica + every client transport) bind on shard 0 only.
     // The coordinator delegates TCP/WS/TCP-TLS/WSS before any handshake;
     // the destination shard owns all connection state and I/O.
     // QUIC terminates locally on shard 0 through its shared UDP endpoint.
     if shard_id == 0 {
-        let coord = shard
-            .coordinator()
-            .expect("shard 0 always has a coordinator attached by the builder");
-        // The request handler strands every frame until the weak
-        // self-reference is backfilled, so the build must have done that
-        // before the first listener binds.
-        debug_assert!(
-            shard_handle
-                .borrow()
-                .as_ref()
-                .is_some_and(|weak| weak.upgrade().is_some()),
-            "shard self-reference must be backfilled before listeners bind"
-        );
-        let (accepted_replica, dialed_replica) =
-            make_replica_delegation_fns(Rc::clone(&coord), &bus);
-        let close_coord = Rc::clone(&coord);
-        bus.set_replica_link_close_fn(Box::new(move |owner, link| {
-            close_coord.close_replica_link(owner, link);
-        }));
-        let connections = Rc::new(client_connection_cap(config.message_bus.connections_max));
-        let accepted_client = make_shard_zero_client_accept_fns(
-            coord,
-            &bus,
-            shard.client_request_handler(),
-            &connections,
-        );
-        let roster = sessions.borrow().cluster_roster();
-
-        if let Err(error) = start_tcp_runtime(
-            &shard,
-            Rc::clone(&consumer_group_liveness),
-            config,
-            &topology,
-            roster,
-            accepted_replica,
-            dialed_replica,
-            accepted_client,
-            &connections,
-            &shard_metrics_all,
-            root_credentials.as_ref(),
+        start_listeners(
+            built,
+            &consumer_group_liveness,
+            root_credentials,
+            stop_signals,
+            pump_handle,
+            shutdown_watchdog,
         )
-        .await
-        {
-            stop_signals.fire();
-            // The bind failure is the primary fault; the drain verdict only
-            // matters for the log it emits.
-            let _ = await_pump_drain(pump_handle.take(), config, shard_id).await;
-            // Neither the flag nor the bus token has fired yet on this path,
-            // so the watchdog is still idle-looping; awaiting it would hang.
-            // Detach and let `run_shard_thread`'s unwind flip the flag.
-            if let Some(watchdog) = shutdown_watchdog.take() {
-                watchdog.detach();
-            }
-            return Err(error);
-        }
-
-        // Every enabled client transport is bound and accepting by here, so
-        // this is the first point at which a unit ordered after us may dial.
-        #[cfg(feature = "systemd")]
-        if !bus.token().is_triggered() {
-            systemd::notify_ready();
-        }
+        .await?;
     }
 
     if shard_id == 0 {
-        let (stop_tx, stop_rx) = channel(1);
-        let cleaner_shard = Rc::clone(&shard);
-        let shutdown = bus.token();
-        let interval = config.consumer_group.heartbeat_interval.get_duration();
-        let timeout = config.heartbeat.session_timeout();
-        let system_path = config.get_system_path();
-        let handle = compio::runtime::spawn(async move {
-            crate::consumer_group::liveness::run(
-                cleaner_shard,
-                consumer_group_liveness,
-                stop_rx,
-                shutdown,
-                interval,
-                timeout,
-                system_path,
-            )
-            .await;
-        });
-        bus.track_background(handle);
-        stop_signals.consumer_group_liveness = Some(stop_tx);
+        stop_signals.consumer_group_liveness = Some(spawn_consumer_group_liveness(
+            config,
+            bus,
+            shard,
+            consumer_group_liveness,
+        ));
     }
 
     // Shard 0 only, since the line describes the whole process. After the
@@ -1606,22 +2192,16 @@ async fn shard_main(
     // interval disables it.
     let sysinfo_print_interval = config.logging.sysinfo_print_interval;
     if shard_id == 0 && !sysinfo_print_interval.is_zero() {
-        let (stop_tx, stop_rx) = channel(1);
-        let printer_shard = Rc::clone(&shard);
-        let interval = sysinfo_print_interval.get_duration();
-        let handle = compio::runtime::spawn(async move {
-            crate::sysinfo_printer::run_sysinfo_printer(printer_shard, stop_rx, interval).await;
-        });
-        bus.track_background(handle);
-        stop_signals.sysinfo_printer = Some(stop_tx);
+        stop_signals.sysinfo_printer =
+            Some(spawn_sysinfo_printer(bus, shard, sysinfo_print_interval));
     }
 
     // Only here, so a stop during boot starts the shutdown at once.
     let _primary_handoff = primary_handoff.runs_on(topology.replica_count).then(|| {
         spawn_primary_handoff(
-            Rc::clone(&shard),
+            Rc::clone(shard),
             primary_handoff,
-            Arc::clone(&shutdown_flag_for_handoff),
+            Arc::clone(shutdown_flag),
             poll_interval,
         )
     });
@@ -1638,45 +2218,150 @@ async fn shard_main(
     // mid-`bus.shutdown()`, and dropping it there truncates in-flight
     // client replies.
     let pump_verdict = await_pump_drain(pump_handle.take(), config, shard_id).await;
-    if let Some(watchdog) = shutdown_watchdog.take() {
-        let _ = watchdog.await;
-    }
+    join_shutdown_watchdog(shutdown_watchdog).await;
     pump_verdict?;
 
     info!(shard = shard_id, "server shard exited cleanly");
     Ok(())
 }
 
-fn metadata_recovery_identity(
-    identity: ReplicaIdentity,
-    storage: StorageIncarnation,
-    bootstrap: Option<MetadataBootstrap>,
-    admission: Option<&JoinRecord>,
-) -> Result<MetadataRecoveryIdentity, ServerError> {
-    Ok(match bootstrap {
-        Some(bootstrap) => {
-            let replica_count = bootstrap.in_force().members().len();
-            MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
-                identity: ReplicaIdentity {
-                    replica_count,
-                    ..identity
-                },
-                storage,
-                bootstrap,
-            }))
+/// Shard 0 binds the replica listener and every client listener. When a bind
+/// fails, it stops the loops of the shard, drains the pump, detaches the
+/// watchdog, and returns the bind error.
+async fn start_listeners(
+    built: &BuiltShard<'_>,
+    consumer_group_liveness: &Rc<RefCell<ConsumerGroupLiveness>>,
+    root_credentials: Option<&RootCredentials>,
+    stop_signals: &StopSignals,
+    pump_handle: &mut Option<PumpHandle>,
+    shutdown_watchdog: &mut Option<compio::runtime::JoinHandle<()>>,
+) -> Result<(), ServerError> {
+    let BuiltShard {
+        env,
+        shard,
+        sessions,
+        shard_handle,
+    } = *built;
+    let ShardEnv {
+        shard_id,
+        config,
+        topology,
+        bus,
+        shard_metrics_all,
+        ..
+    } = *env;
+    #[expect(
+        clippy::expect_used,
+        reason = "`IggyShardBuilder::build` attaches a coordinator to the shard with id 0, \
+                  and `serve_shard` calls this function only on shard 0"
+    )]
+    let coord = shard
+        .coordinator()
+        .expect("shard 0 always has a coordinator attached by the builder");
+    // The request handler strands every frame until the weak
+    // self-reference is backfilled, so the build must have done that
+    // before the first listener binds.
+    debug_assert!(
+        shard_handle
+            .borrow()
+            .as_ref()
+            .is_some_and(|weak| weak.upgrade().is_some()),
+        "shard self-reference must be backfilled before listeners bind"
+    );
+    let (accepted_replica, dialed_replica) = make_replica_delegation_fns(Rc::clone(&coord), bus);
+    let close_coord = Rc::clone(&coord);
+    bus.set_replica_link_close_fn(Box::new(move |owner, link| {
+        close_coord.close_replica_link(owner, link);
+    }));
+    let connections = Rc::new(client_connection_cap(config.message_bus.connections_max));
+    let accepted_client =
+        make_shard_zero_client_accept_fns(coord, bus, shard.client_request_handler(), &connections);
+    let roster = sessions.borrow().cluster_roster();
+
+    if let Err(error) = start_tcp_runtime(
+        shard,
+        Rc::clone(consumer_group_liveness),
+        config,
+        topology,
+        ListenerWiring {
+            roster,
+            accepted_replica,
+            dialed_replica,
+            accepted_clients: accepted_client,
+            connections: &connections,
+        },
+        shard_metrics_all,
+        root_credentials,
+    )
+    .await
+    {
+        stop_signals.fire();
+        // The bind failure is the primary fault; the drain verdict only
+        // matters for the log it emits.
+        let _: Option<()> = await_pump_drain(pump_handle.take(), config, shard_id)
+            .await
+            .ok();
+        // Neither the flag nor the bus token has fired yet on this path,
+        // so the watchdog is still idle-looping; awaiting it would hang.
+        // Detach and let `run_shard_thread`'s unwind flip the flag.
+        if let Some(watchdog) = shutdown_watchdog.take() {
+            watchdog.detach();
         }
-        None if let Some(admission) = admission => {
-            let group = admission.learner_configuration()?;
-            let identity = ReplicaIdentity {
-                replica_count: group
-                    .as_ref()
-                    .map_or(identity.replica_count, |group| group.members().len()),
-                ..identity
-            };
-            MetadataRecoveryIdentity::AdmittedLearner(identity, group.map(Box::new))
-        }
-        None => MetadataRecoveryIdentity::Voter(identity),
-    })
+        return Err(error);
+    }
+
+    // Every enabled client transport is bound and accepting by here, so
+    // this is the first point at which a unit ordered after us may dial.
+    #[cfg(feature = "systemd")]
+    if !bus.token().is_triggered() {
+        systemd::notify_ready();
+    }
+    Ok(())
+}
+
+/// Shard 0's consumer group liveness loop. Returns its stop sender.
+fn spawn_consumer_group_liveness(
+    config: &ServerConfig,
+    bus: &Rc<IggyMessageBus>,
+    shard: &Rc<ServerShard>,
+    consumer_group_liveness: Rc<RefCell<ConsumerGroupLiveness>>,
+) -> Sender<()> {
+    let (stop_tx, stop_rx) = channel(1);
+    let cleaner_shard = Rc::clone(shard);
+    let shutdown = bus.token();
+    let interval = config.consumer_group.heartbeat_interval.get_duration();
+    let timeout = config.heartbeat.session_timeout();
+    let system_path = config.get_system_path();
+    let handle = compio::runtime::spawn(async move {
+        crate::consumer_group::liveness::run(
+            cleaner_shard,
+            consumer_group_liveness,
+            stop_rx,
+            shutdown,
+            interval,
+            timeout,
+            system_path,
+        )
+        .await;
+    });
+    bus.track_background(handle);
+    stop_tx
+}
+
+/// Shard 0's printer of the system information line. Returns its stop sender.
+fn spawn_sysinfo_printer(
+    bus: &Rc<IggyMessageBus>,
+    shard: &Rc<ServerShard>,
+    sysinfo_print_interval: IggyDuration,
+) -> Sender<()> {
+    let (stop_tx, stop_rx) = channel(1);
+    let printer_shard = Rc::clone(shard);
+    let interval = sysinfo_print_interval.get_duration();
+    let handle = compio::runtime::spawn(async move {
+        crate::sysinfo_printer::run_sysinfo_printer(printer_shard, stop_rx, interval).await;
+    });
+    bus.track_background(handle);
+    stop_tx
 }
 
 /// Skipping shard 0 on a node with one shard leaves no shard to own a
@@ -1800,13 +2485,13 @@ fn make_metadata_commit_notifier(
     })
 }
 
-/// Run the metadata checkpoint jobs of `shard` as detached tasks on its bus, so
+/// Run the metadata checkpoint jobs of `owner_shard` as detached tasks on its bus, so
 /// the commit path that starts one never waits for its snapshot write. Shard 0
 /// only, the sole metadata writer.
 ///
 /// The spawner lives inside the shard's metadata, so it holds the shard weakly.
 /// A job that finds the shard gone is dropped with the metadata it would fence.
-pub fn install_checkpoint_spawner<B, MJ, S, SB>(shard: &Rc<ShellShard<B, MJ, S, SB>>)
+pub fn install_checkpoint_spawner<B, MJ, S, SB>(owner_shard: &Rc<ShellShard<B, MJ, S, SB>>)
 where
     B: MessageBus + Clone + 'static,
     MJ: JournalHandle + 'static,
@@ -1814,9 +2499,9 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let weak_shard = Rc::downgrade(shard);
-    let bus = shard.bus.clone();
-    shard
+    let weak_shard = Rc::downgrade(owner_shard);
+    let bus = owner_shard.bus.clone();
+    owner_shard
         .plane
         .metadata()
         .set_checkpoint_spawner(Some(Rc::new(move |job| {
@@ -1872,6 +2557,10 @@ const fn operation_triggers_partition_reconcile(op: Operation) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use configs::cluster::ClusterCoordinatorConfig;

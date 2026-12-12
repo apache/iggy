@@ -29,9 +29,23 @@ use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
+use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
 use std::collections::BTreeSet;
 use std::rc::Rc;
+
+impl<B: MessageBus, SB> ReconcileOp<B, SB> {
+    const fn follow_up_namespace(&self) -> Option<IggyNamespace> {
+        match self {
+            Self::InsertOwned { namespace, .. }
+            | Self::InsertRouted { namespace, .. }
+            | Self::ConfirmRemove { namespace }
+            | Self::RemoveRouted { namespace } => Some(*namespace),
+            // A refresh changes neither mount nor routing. Rechecking it
+            // would queue another refresh on every pass.
+            Self::RefreshTopicOptions { .. } => None,
+        }
+    }
+}
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -55,8 +69,14 @@ where
     ///
     /// # Panics
     /// If the mesh is not ordered `senders[i].shard_id() == i` or does not cover
-    /// this shard. Either routes frames to the wrong pump.
+    /// this shard. Either routes frames to the wrong pump. Also if it holds more
+    /// than `u16::MAX` senders, more than the shard count can hold.
     #[cfg(any(test, feature = "simulator"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "only tests call this, with a mesh ordered by shard id and at most `u16::MAX` \
+                  senders, as the Panics section requires"
+    )]
     pub fn attach_senders(&mut self, senders: Vec<TaggedSender>) {
         assert!(
             (self.id as usize) < senders.len(),
@@ -105,7 +125,7 @@ where
     }
 
     /// The namespaces recorded for the reconciler since the last call: every
-    /// op the pump applied, and every partition install that finished. An op
+    /// mount or routing change, and every partition install that finished. An op
     /// staged before a delete and applied after it leaves a ghost that only
     /// this record names.
     #[must_use]
@@ -126,7 +146,10 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply));
+        // A full inbox has already woken the pump.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+            .ok();
     }
 
     /// `true` when an `InsertOwned` for `namespace` is built and queued but not
@@ -213,14 +236,17 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::RetainPartition {
-            namespace,
-            created_revision,
-            now,
-            message_expiry,
-            max_bytes,
-            committed_up_to,
-        }));
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainPartition {
+                namespace,
+                created_revision,
+                now,
+                message_expiry,
+                max_bytes,
+                committed_up_to,
+            }))
+            .ok();
     }
 
     /// Run a retention pass over `namespace` on the pump: when its partition
@@ -299,11 +325,14 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
-            namespace,
-            now,
-            envelope,
-        }));
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
+                namespace,
+                now,
+                envelope,
+            }))
+            .ok();
     }
 
     /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
@@ -313,10 +342,14 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::TruncatePartition {
-            namespace,
-            up_to_offset,
-        }));
+        // The reconciler keeps the namespace pending until the trim lands, so
+        // its next pass asks again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::TruncatePartition {
+                namespace,
+                up_to_offset,
+            }))
+            .ok();
     }
 
     /// Drain and apply staged [`ReconcileOp`]s on the pump task.
@@ -332,18 +365,16 @@ where
         B: MessageBus + 'static,
         M: StreamsFrontend,
     {
-        let staged: Vec<ReconcileOp<B, SB>> = {
-            let mut q = self.reconcile_queue.borrow_mut();
-            if q.is_empty() {
-                return;
-            }
-            q.drain(..).collect()
-        };
+        if self.reconcile_queue.borrow().is_empty() {
+            return;
+        }
         let self_shard_id = self.id;
         let partitions = self.plane.partitions();
         let mut confirmed_remove = false;
-        for op in staged {
-            self.reconcile_needed.borrow_mut().insert(op.namespace());
+        for op in self.reconcile_queue.take() {
+            if let Some(namespace) = op.follow_up_namespace() {
+                let _: bool = self.reconcile_needed.borrow_mut().insert(namespace);
+            }
             match op {
                 ReconcileOp::InsertOwned {
                     namespace,
@@ -409,13 +440,13 @@ where
                         continue;
                     }
                     self.prepare_partition_mount(partition.as_mut());
-                    partitions.insert(namespace, *partition);
+                    let _: LocalIdx = partitions.insert(namespace, *partition);
                     self.shards_table.insert(
                         namespace,
                         PartitionLocation::new(ShardId::new(self_shard_id), epoch),
                     );
                     self.metrics.record_partition_materialised();
-                    self.redispatch_parked_frames(namespace, epoch);
+                    let _: bool = self.redispatch_parked_frames(namespace, epoch);
                 }
                 ReconcileOp::InsertRouted {
                     namespace,
@@ -424,6 +455,9 @@ where
                 } => {
                     self.shards_table
                         .insert(namespace, PartitionLocation::new(owner, epoch));
+                }
+                ReconcileOp::RefreshTopicOptions { namespace, epoch } => {
+                    self.refresh_topic_options(namespace, epoch);
                 }
                 ReconcileOp::ConfirmRemove { namespace } => {
                     // Tombstone bit set + shards_table row removed synchronously
@@ -479,7 +513,7 @@ where
                     }
                 }
                 ReconcileOp::RemoveRouted { namespace } => {
-                    self.shards_table.remove(&namespace);
+                    let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
                     self.discard_parked_partition_frames(namespace);
                 }
             }
@@ -492,7 +526,59 @@ where
             // `reconcile_periodic_interval`. The wake channel is capacity-1, so
             // a per-op wake would coalesce anyway; firing once avoids K
             // redundant handler borrows on a bulk DeleteStream.
-            self.signal_reconcile_wake();
+            let _: bool = self.signal_reconcile_wake();
+        }
+    }
+
+    fn refresh_topic_options(&self, namespace: IggyNamespace, epoch: u64)
+    where
+        M: StreamsFrontend,
+    {
+        // A second mode switch can commit while the first refresh is queued.
+        let streams = self.plane.metadata().mux_stm.streams();
+        let Some((tiered, geo)) = streams.read(|inner| {
+            let stream = inner.items.get(namespace.stream_id())?;
+            let topic = stream.topics.get(namespace.topic_id())?;
+            let runtime = topic.resolved.runtime;
+            let geo = (runtime.geo_topic && !runtime.geo_link_origin).then_some((
+                runtime.places_batches,
+                topic.resolved.geo_mode.unwrap_or_default(),
+            ));
+            Some((topic.resolved.tiered_storage, geo))
+        }) else {
+            return;
+        };
+        if streams.created_revision_for_namespace(namespace) != Some(epoch) {
+            return;
+        }
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        if partition.created_revision() != epoch || partition.peer_log().is_some() {
+            return;
+        }
+        if tiered && !partition.is_tiered() {
+            partition.enable_tiering(partitions::object_prefix(namespace, epoch));
+        }
+        if let Some((places_batches, geo_mode)) = geo
+            && partition.places_batches() != places_batches
+        {
+            partition.set_places_batches(places_batches);
+            tracing::info!(
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                ns_raw = namespace.inner(),
+                %geo_mode,
+                "geo topic partition writes its next sends in its new mode"
+            );
+            // The primary can accept whole batches immediately. Recovery
+            // needs the manifest to reflect that before the next tick.
+            self.request_publish_manifest(
+                namespace,
+                epoch,
+                IggyTimestamp::from(self.bus.realtime_micros()),
+            );
         }
     }
 }

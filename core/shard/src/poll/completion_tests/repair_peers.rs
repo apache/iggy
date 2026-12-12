@@ -53,7 +53,6 @@ fn gap_stopped_backup(
 
 /// Tick until the partition's repair session targets a peer other than
 /// `previous`, and return it.
-#[allow(clippy::future_not_send)]
 async fn tick_until_repair_peer_changes(
     owner: &CompletionTestShard,
     namespace: IggyNamespace,
@@ -120,7 +119,6 @@ async fn given_a_primary_heard_at_a_newer_view_when_the_partition_gap_stops_shou
 }
 
 /// A gap-stopped metadata backup of a five-replica cluster at view 1.
-#[allow(clippy::future_not_send)]
 async fn gap_stopped_metadata_backup(commit_max: u64) -> (CompletionTestShard, tempfile::TempDir) {
     let bus = Rc::new(IggyMessageBus::new(0));
     bus.set_replica_forward_fn(Box::new(|_, _, _| Ok(())));
@@ -165,7 +163,6 @@ async fn gap_stopped_metadata_backup(commit_max: u64) -> (CompletionTestShard, t
 
 /// Tick until the metadata repair session targets a peer other than
 /// `previous`, and return it.
-#[allow(clippy::future_not_send)]
 async fn tick_until_metadata_repair_peer_changes(
     owner: &CompletionTestShard,
     previous: Option<u8>,
@@ -394,7 +391,6 @@ async fn given_a_floor_holding_the_walk_when_a_chunk_without_messages_lands_shou
 /// pull start lies past the window. Only a `RepairDone` concludes the session.
 /// No batch above the floor anchors it, so that conclusion is a refusal that
 /// hands recovery to state transfer.
-#[allow(clippy::future_not_send)]
 async fn resident_window_backup(
     namespace: IggyNamespace,
     peer: u8,
@@ -409,7 +405,6 @@ async fn resident_window_backup(
 }
 
 /// [`resident_window_backup`] with the window's ops built by `prepare_at`.
-#[allow(clippy::future_not_send)]
 async fn resident_window_backup_with(
     namespace: IggyNamespace,
     peer: u8,
@@ -517,7 +512,6 @@ async fn given_a_connecting_resident_window_when_the_last_repair_done_is_lost_sh
 
 /// Tick until the stall retry asks again for `to_op`, the last op of a fully
 /// resident window, then deliver the `RepairDone` that request draws.
-#[allow(clippy::future_not_send)]
 async fn re_request_lost_repair_done(
     owner: &CompletionTestShard,
     sent: &SentFrames,

@@ -37,7 +37,7 @@ use crate::reader::block_on_write;
 use crate::receive_message::{Checkpoint, PollingStrategy, ReceiveMessage};
 use crate::runtime::runtime;
 
-/// The handler of a consumeMessages() run waits for the callback of each message before it takes
+/// The handler of a `consumeMessages()` run waits for the callback of each message before it takes
 /// the next one, so one message at most is on its way to the callback.
 const DELIVERIES_IN_FLIGHT: usize = 1;
 
@@ -46,7 +46,7 @@ const DELIVERIES_IN_FLIGHT: usize = 1;
 #[php(name = "Iggy\\Consumer")]
 pub struct IggyConsumer {
     pub(crate) inner: Arc<Mutex<RustIggyConsumer>>,
-    /// Reads and commits without `inner`, which a consumeMessages() run holds while its callback
+    /// Reads and commits without `inner`, which a `consumeMessages()` run holds while its callback
     /// runs.
     pub(crate) state: IggyConsumerState,
     pub(crate) name: String,
@@ -88,7 +88,7 @@ impl IggyConsumer {
 
     /// Stores the provided offset for the provided partition id.
     ///
-    /// If partition_id is null, at least one message must have been polled first.
+    /// If `partition_id` is null, at least one message must have been polled first.
     ///
     /// It always sends, also an offset below the stored one. The offset is committed under the
     /// partition context of the latest message consumed from that partition. After the
@@ -97,11 +97,11 @@ impl IggyConsumer {
     /// commit under the context that delivered the message.
     ///
     /// When nothing was consumed from that partition, the store uses the context of its route
-    /// and can fail once with HistoryUnavailable (87), or ConsumerGroupPartitionNotOwned
+    /// and can fail once with `HistoryUnavailable` (87), or `ConsumerGroupPartitionNotOwned`
     /// (5009), after another client deleted and recreated the partition. The failed route is
     /// dropped, and the next call routes again.
     ///
-    /// The call ends at a deadline 10 s after its start, as commit() does.
+    /// The call ends at a deadline 10 s after its start, as `commit()` does.
     pub fn store_offset(&self, offset: u64, partition_id: Option<u32>) -> PhpResult {
         let partition_id = self.partition_id_or_current_after_poll(partition_id)?;
         block_on_write(self.state.store_offset(offset, partition_id)).map_err(to_php_exception)
@@ -110,39 +110,39 @@ impl IggyConsumer {
     /// Stores the offset of a checkpoint that this consumer delivered, which covers every
     /// earlier message of its partition.
     ///
-    /// Pass $message->checkpoint() to commit a message after later polls or a rebalance. A
-    /// checkpoint of an older generation of its partition, after seek() or a new assignment, or
+    /// Pass $`message->checkpoint()` to commit a message after later polls or a rebalance. A
+    /// checkpoint of an older generation of its partition, after `seek()` or a new assignment, or
     /// at or below the last commit of its generation, stores nothing. One from a deleted or
-    /// recreated partition fails with HistoryUnavailable (87), and one from a previous owner
-    /// fails with ConsumerGroupPartitionNotOwned (5009). A checkpoint that this consumer did not
-    /// deliver, and every commit under CommitPolicy::onRead(), fail with InvalidCommand (3).
-    /// The call ends at a deadline 10 s after its start, as PartitionReader::commit() does.
+    /// recreated partition fails with `HistoryUnavailable` (87), and one from a previous owner
+    /// fails with `ConsumerGroupPartitionNotOwned` (5009). A checkpoint that this consumer did not
+    /// deliver, and every commit under `CommitPolicy::onRead()`, fail with `InvalidCommand` (3).
+    /// The call ends at a deadline 10 s after its start, as `PartitionReader::commit()` does.
     pub fn commit(&self, checkpoint: &Checkpoint) -> PhpResult {
         block_on_write(self.state.commit(checkpoint.inner)).map_err(to_php_exception)
     }
 
-    /// Counts a checkpoint that this consumer delivered under CommitPolicy::auto() and stores
+    /// Counts a checkpoint that this consumer delivered under `CommitPolicy::auto()` and stores
     /// nothing now: the policy stores the latest counted position of its partition. With
-    /// CommitAfter::Marked only marks count. It works also in a consumeMessages() callback.
-    /// Without CommitPolicy::auto(), and for a checkpoint that this consumer did not deliver,
-    /// it throws InvalidCommand (3).
+    /// `CommitAfter::Marked` only marks count. It works also in a `consumeMessages()` callback.
+    /// Without `CommitPolicy::auto()`, and for a checkpoint that this consumer did not deliver,
+    /// it throws `InvalidCommand` (3).
     pub fn mark(&self, checkpoint: &Checkpoint) -> PhpResult {
         self.state.mark(checkpoint.inner).map_err(to_php_exception)
     }
 
     /// Sets the next read position of a partition and drops the rest of its current batch. Under
-    /// CommitPolicy::onRead(), a seek to an offset above 0 first stores the offset before it, so
-    /// a restart resumes at the new position. A seek to offset 0 or PollingStrategy::first()
+    /// `CommitPolicy::onRead()`, a seek to an offset above 0 first stores the offset before it, so
+    /// a restart resumes at the new position. A seek to offset 0 or `PollingStrategy::first()`
     /// deletes the stored offset, and a seek to a timestamp stores the offset before the first
     /// message at the timestamp, if there is one. A failed read, lookup, store or delete fails
     /// the seek with its exception and moves nothing. Every other seek stores nothing. The call
-    /// ends at a deadline 10 s after its start, as commit() does.
+    /// ends at a deadline 10 s after its start, as `commit()` does.
     ///
-    /// It also resumes a partition that stopped, for example after HistoryUnavailable (87), or
-    /// after a message that does not decode: seek to the `skip` of its ReadException. A
+    /// It also resumes a partition that stopped, for example after `HistoryUnavailable` (87), or
+    /// after a message that does not decode: seek to the `skip` of its `ReadException`. A
     /// partition that the consumer does not read, and a continuation of another partition, fail
-    /// with InvalidCommand (3). Under CommitPolicy::onRead(), a read of the partition with
-    /// an unknown outcome fails with PartitionLaneBlocked (14009): abandon its operation first.
+    /// with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read of the partition with
+    /// an unknown outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
     pub fn seek(&self, partition_id: u32, start: &PollingStrategy) -> PhpResult {
         let mut consumer = lock_consumer(&self.inner, "seek()")?;
         block_on_write(consumer.seek(partition_id, start.into())).map_err(to_php_exception)
@@ -150,12 +150,12 @@ impl IggyConsumer {
 
     /// Deletes the stored offset for the provided partition id.
     ///
-    /// If partition_id is null, at least one message must have been polled first.
+    /// If `partition_id` is null, at least one message must have been polled first.
     ///
-    /// The delete uses the context of its route. It can fail once with HistoryUnavailable
-    /// (87), or ConsumerGroupPartitionNotOwned (5009), after another client deleted and
+    /// The delete uses the context of its route. It can fail once with `HistoryUnavailable`
+    /// (87), or `ConsumerGroupPartitionNotOwned` (5009), after another client deleted and
     /// recreated the partition. The failed route is dropped, and the next call routes again.
-    /// The call ends at a deadline 10 s after its start, as commit() does.
+    /// The call ends at a deadline 10 s after its start, as `commit()` does.
     pub fn delete_offset(&self, partition_id: Option<u32>) -> PhpResult {
         let partition_id = self.partition_id_or_current_after_poll(partition_id)?;
         block_on_write(self.state.delete_offset(partition_id)).map_err(to_php_exception)
@@ -164,17 +164,17 @@ impl IggyConsumer {
     /// Consumes messages with a PHP callback, and returns how many it consumed.
     ///
     /// The callback is called as callback(ReceiveMessage $message). A finite limit is required.
-    /// The run ends after `limit` messages, after shutdown(), or with an exception.
+    /// The run ends after `limit` messages, after `shutdown()`, or with an exception.
     ///
-    /// Under CommitPolicy::auto(), a message counts before its callback with
-    /// CommitAfter::Delivery, and after its callback returns with CommitAfter::Processing. An
-    /// exception of the callback ends the run, and consumeMessages() throws it. Its message
-    /// then stays uncounted under CommitAfter::Processing, so the next run reads it again.
+    /// Under `CommitPolicy::auto()`, a message counts before its callback with
+    /// `CommitAfter::Delivery`, and after its callback returns with `CommitAfter::Processing`. An
+    /// exception of the callback ends the run, and `consumeMessages()` throws it. Its message
+    /// then stays uncounted under `CommitAfter::Processing`, so the next run reads it again.
     ///
     /// The consumer retries a failed read by itself and does not throw it. An error that ends
-    /// the run throws Iggy\Exception\ReadException: HistoryUnavailable (87) and six refusals
+    /// the run throws Iggy\Exception\ReadException: `HistoryUnavailable` (87) and six refusals
     /// in a row that a retry does not change, such as Unauthorized (41) or a missing partition,
-    /// each of which stops its partition until seek(), and under CommitPolicy::onRead() an
+    /// each of which stops its partition until `seek()`, and under `CommitPolicy::onRead()` an
     /// unknown outcome, which stops its partition until its operation is abandoned and the
     /// partition is sought. A blocked lane, a shut down client and any error while the client
     /// cannot reconnect by itself also end the run.
@@ -183,9 +183,17 @@ impl IggyConsumer {
     /// the count of the messages it consumed, so a single-threaded worker regains control on an
     /// idle topic. Null waits without a limit.
     ///
-    /// The callback can call commit(), mark(), storeOffset(), deleteOffset() and the getters. seek(),
-    /// shutdown(), iterMessages() and consumeMessages() throw in the callback, because the run
+    /// The callback can call `commit()`, `mark()`, `storeOffset()`, `deleteOffset()` and the getters. `seek()`,
+    /// `shutdown()`, `iterMessages()` and `consumeMessages()` throw in the callback, because the run
     /// holds the consumer.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PHP passes its callable through the owned ZendCallable extractor"
+    )]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the consumer stays locked for the whole callback loop"
+    )]
     pub fn consume_messages(
         &self,
         callback: ZendCallable,
@@ -200,10 +208,11 @@ impl IggyConsumer {
         }
         let (deliveries, mut delivered) = mpsc::channel(DELIVERIES_IN_FLIGHT);
         let handoff = Handoff { deliveries };
-        let (stop, stopped) = oneshot::channel();
+        let (stop, shutdown_requested) = oneshot::channel();
+        // A dropped receiver means the consumer has already ended.
         let mut stop = Some(stop);
-        let mut run = consumer.consume_messages(&handoff, stopped);
-        let mut consumed = 0;
+        let mut run = consumer.consume_messages(&handoff, shutdown_requested);
+        let mut processed_count = 0;
 
         loop {
             let waited = runtime().block_on(async {
@@ -219,30 +228,32 @@ impl IggyConsumer {
             let Some(delivery) = waited else {
                 // A message that the run took before the stop still reaches the callback.
                 if let Some(stop) = stop.take() {
-                    let _ = stop.send(());
+                    let _: Option<()> = stop.send(()).ok();
                 }
                 continue;
             };
             let Some(Delivery { message, answer }) = delivery? else {
-                return Ok(consumed);
+                return Ok(processed_count);
             };
             let message = ReceiveMessage::from(message);
             // Outside `block_on`, because a binding call in the callback blocks on the runtime
             // again, and a nested `block_on` panics.
             let called = callback.try_call(vec![&message]);
-            consumed += 1;
-            if called.is_ok() && consumed < limit {
-                let _ = answer.send(Ok(()));
+            processed_count += 1;
+            if called.is_ok() && processed_count < limit {
+                let _: Option<()> = answer.send(Ok(())).ok();
                 continue;
             }
             // The biased select of the run sees this signal before it takes another message, so
             // the run ends right after it counts this one.
             if let Some(stop) = stop.take() {
-                let _ = stop.send(());
+                let _: Option<()> = stop.send(()).ok();
             }
-            let _ = answer.send(called.as_ref().map(|_| ()).map_err(|_| IggyError::Error));
+            let _: Option<()> = answer
+                .send(called.as_ref().map(|_| ()).map_err(|_| IggyError::Error))
+                .ok();
             runtime().block_on(run).map_err(to_php_exception)?;
-            return called.map(|_| consumed).map_err(to_php_exception);
+            return called.map(|_| processed_count).map_err(to_php_exception);
         }
     }
 
@@ -251,11 +262,11 @@ impl IggyConsumer {
     /// With `idle_timeout_micros`, the iteration ends when no message arrives for that long,
     /// and a later foreach over the same iterator reads on. Null waits without a limit.
     ///
-    /// Under CommitPolicy::auto(), a message counts when the iterator yields it with
-    /// CommitAfter::Delivery, and when the iterator moves past it with CommitAfter::Processing. A
+    /// Under `CommitPolicy::auto()`, a message counts when the iterator yields it with
+    /// `CommitAfter::Delivery`, and when the iterator moves past it with `CommitAfter::Processing`. A
     /// failed read throws Iggy\Exception\ReadException. The consumer stays usable and retries by
-    /// itself. HistoryUnavailable (87) and six refusals in a row that a retry does not change,
-    /// such as Unauthorized (41), stop their partition until seek().
+    /// itself. `HistoryUnavailable` (87) and six refusals in a row that a retry does not change,
+    /// such as Unauthorized (41), stop their partition until `seek()`.
     pub fn iter_messages(&self, idle_timeout_micros: Option<&Zval>) -> PhpResult<MessageIterator> {
         let idle_timeout = optional_unsigned::<u64>(idle_timeout_micros, "idle_timeout_micros")?
             .map(Duration::from_micros);
@@ -264,15 +275,15 @@ impl IggyConsumer {
 
     /// Stops the consumer after its queued offset stores.
     ///
-    /// Under CommitPolicy::auto(), it stores the latest counted position of each partition. With
-    /// CommitPolicy::onRead(), it moves the offset of each
+    /// Under `CommitPolicy::auto()`, it stores the latest counted position of each partition. With
+    /// `CommitPolicy::onRead()`, it moves the offset of each
     /// partition back to the last delivered message, so the next run reads the prefetched
-    /// messages again. A group member then leaves its group. Afterwards consumeMessages()
-    /// returns at once and iterMessages() ends, and a second call does nothing. Destroying the
-    /// consumer without shutdown() sends only the queued stores and does not leave the group.
+    /// messages again. A group member then leaves its group. Afterwards `consumeMessages()`
+    /// returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
+    /// consumer without `shutdown()` sends only the queued stores and does not leave the group.
     ///
-    /// The first failed store of the OnRead rewind is thrown. Otherwise a partition with an
-    /// unknown outcome throws PartitionLaneBlocked (14009): abandon its operation before a new
+    /// The first failed store of the `OnRead` rewind is thrown. Otherwise a partition with an
+    /// unknown outcome throws `PartitionLaneBlocked` (14009): abandon its operation before a new
     /// consumer reads the partition.
     pub fn shutdown(&self) -> PhpResult {
         let mut consumer = lock_consumer(&self.inner, "shutdown()")?;
@@ -319,28 +330,28 @@ pub struct ConsumerOffsetInfo {
 impl ConsumerOffsetInfo {
     /// The partition of the offset.
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.partition_id
     }
 
     /// The offset of the last message of the partition when the offset was read.
     #[php(getter, change_case = "snake_case")]
-    pub fn current_offset(&self) -> u64 {
+    pub const fn current_offset(&self) -> u64 {
         self.current_offset
     }
 
     /// The stored offset.
     #[php(getter, change_case = "snake_case")]
-    pub fn stored_offset(&self) -> u64 {
+    pub const fn stored_offset(&self) -> u64 {
         self.stored_offset
     }
 }
 
 /// Locks the consumer for a call that needs it alone.
 ///
-/// A consumeMessages() run holds the consumer while its callback runs on this thread, so a call
+/// A `consumeMessages()` run holds the consumer while its callback runs on this thread, so a call
 /// from the callback that waited for the lock would wait forever.
-pub(crate) fn lock_consumer<'a>(
+pub fn lock_consumer<'a>(
     consumer: &'a Mutex<RustIggyConsumer>,
     call: &str,
 ) -> PhpResult<MutexGuard<'a, RustIggyConsumer>> {
@@ -349,14 +360,14 @@ pub(crate) fn lock_consumer<'a>(
         .map_err(|_| to_php_exception(format!("{call} cannot run while consumeMessages() runs")))
 }
 
-/// A message of a consumeMessages() run on its way to the callback, with the answer that its
+/// A message of a `consumeMessages()` run on its way to the callback, with the answer that its
 /// handler waits for.
 struct Delivery {
     message: ReceivedMessage,
     answer: oneshot::Sender<Result<(), IggyError>>,
 }
 
-/// The handler of a consumeMessages() run. Only the PHP thread can call the callback, so the
+/// The handler of a `consumeMessages()` run. Only the PHP thread can call the callback, so the
 /// handler hands each message over and returns the answer for its callback.
 struct Handoff {
     deliveries: mpsc::Sender<Delivery>,
