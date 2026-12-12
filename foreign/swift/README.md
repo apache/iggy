@@ -634,8 +634,16 @@ The resource options tests compare against `Tests/IggyTests/Fixtures/resource_op
 The metadata changes scenario that churns the change log past its capacity runs only when `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY` is set for both the server and the test run, for example to 64.
 
 The shared corpus in `conformance/tests` runs through the agent in
-`conformance/agents/swift`. From the repository root, `scripts/run-conformance-tests.sh swift`
-starts the servers and runs it. The examples run with
+`conformance/agents/swift`. The run script starts binaries that it does not build, so build them
+first from the repository root:
+
+```bash
+cargo build --bin iggy-server --bin iggy --bin iggy-conformance
+scripts/run-conformance-tests.sh swift
+```
+
+On macOS, the cluster tests also need a loopback alias for the proxy host. See
+[Run the suite](../../conformance/README.md#run-the-suite) for both steps. The examples run with
 `scripts/run-examples-from-readme.sh --language swift`.
 
 ## Contributing
