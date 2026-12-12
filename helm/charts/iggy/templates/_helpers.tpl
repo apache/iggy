@@ -117,6 +117,7 @@ the pod is already scheduled.
   {{- if gt $count 32 }}
     {{- fail "the server supports at most 32 replica slots" }}
   {{- end }}
+  {{- $requiresReplicaDNS := $join.enabled | default false }}
   {{- $seen := dict }}
   {{- range $cluster.nodes }}
     {{- if not .name }}
@@ -126,6 +127,7 @@ the pod is already scheduled.
       {{- fail (printf "cluster node %q needs exactly one of ip or hostname" .name) }}
     {{- end }}
     {{- if hasKey . "hostname" }}
+      {{- $requiresReplicaDNS = true }}
       {{- include "iggy.validateHostname" .hostname }}
     {{- else if or (not (kindIs "string" .ip)) (not (regexMatch "^([0-9]+[.]){3}[0-9]+$|^[0-9a-fA-F:]*:[0-9a-fA-F:.]+$" .ip)) (has .ip (list "0.0.0.0" "::")) }}
       {{- fail (printf "cluster node %q needs a literal IP in ip. Use hostname for DNS" .name) }}
@@ -145,6 +147,13 @@ the pod is already scheduled.
       {{- fail (printf "server.cluster.nodes entry %q has no ports.tcpReplica. In cluster mode the server takes every listener port from the roster and refuses to start without it." .name) }}
     {{- end }}
   {{- end }}
+  {{- $image := .Values.server.image }}
+  {{- $tag := $image.tag | default .Chart.AppVersion | toString }}
+  {{- if and $requiresReplicaDNS (has $image.repository (list "apache/iggy" "docker.io/apache/iggy" "index.docker.io/apache/iggy")) }}
+    {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+(-(edge|rc)[.][0-9]+)?$" $tag) (semverCompare "<=0.10.1-edge.2" $tag) }}
+      {{- fail (printf "server image %s:%s predates replica DNS support. Use a compatible build for hostnames or join mode" $image.repository $tag) }}
+    {{- end }}
+  {{- end }}
   {{- $member := hasKey $seen (toString $self) }}
   {{- if $join.enabled }}
     {{- if or $member (not $cluster.auth.enabled) }}
@@ -159,14 +168,14 @@ the pod is already scheduled.
     {{- $endpoints := dict }}
     {{- range append $join.seeds $join.endpoint }}
       {{- if or (not (kindIs "string" .)) (not (regexMatch "^([^:]+|\\[[0-9a-fA-F:.]+\\]):[1-9][0-9]{0,4}$" .)) }}
-        {{- fail "join endpoint and seeds require host:port or [IPv6]:port with a nonzero port and no leading zeros" }}
+        {{- fail (printf "%v: join endpoint and seeds require host:port or [IPv6]:port with a nonzero port and no leading zeros" .) }}
       {{- end }}
       {{- if regexMatch "(?i)^(0[.]0[.]0[.]0|\\[([0:]+(0[.]0[.]0[.]0)?|[0:]*ffff:(0[.]0[.]0[.]0|0+:0+))\\]):" . }}
-        {{- fail "join endpoint and seeds must not use unspecified IP addresses" }}
+        {{- fail (printf "%v: join endpoint and seeds must not use unspecified IP addresses" .) }}
       {{- end }}
       {{- $port := int (last (splitList ":" .)) }}
       {{- if or (lt $port 1) (gt $port 65535) (hasKey $endpoints (lower .)) }}
-        {{- fail "join endpoints must be distinct and have a valid port" }}
+        {{- fail (printf "%v: join endpoints must be distinct and have a valid port" .) }}
       {{- end }}
       {{- $_ := set $endpoints (lower .) true }}
       {{- if not (hasPrefix "[" .) }}
@@ -204,11 +213,11 @@ the pod is already scheduled.
 
 {{- define "iggy.validateHostname" -}}
   {{- if or (not (kindIs "string" .)) (gt (len .) 253) (regexMatch "^([0-9]+|0[xX][[:xdigit:]]*)$" (last (splitList "." .))) }}
-    {{- fail "replica hostname must be a DNS name" }}
+    {{- fail (printf "%v: replica hostname must be a DNS name" .) }}
   {{- end }}
   {{- range splitList "." . }}
     {{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$" .) }}
-      {{- fail "invalid DNS label in replica hostname" }}
+      {{- fail (printf "invalid DNS label %q in replica hostname %q" . $) }}
     {{- end }}
   {{- end }}
 {{- end }}
@@ -358,7 +367,7 @@ be written through any of its mounts.
   {{- $mounts := $server.extraVolumeMounts | default list }}
   {{- $writable := false }}
   {{- if .dataPath }}
-    {{- /* Only the innermost mount covering the join record survives path lookup. */}}
+    {{- /* Only the innermost mount covering IGGY_PATH survives path lookup. */}}
     {{- $selected := dict }}
     {{- $path := printf "%s/" (.dataPath | clean) }}
     {{- range append $mounts (dict "name" "iggy-server-data" "mountPath" "/app/local_data") }}

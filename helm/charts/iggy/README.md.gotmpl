@@ -153,13 +153,16 @@ that volume instead.
 Use one release and one persistent volume per replica. The chart passes
 `--replica-id` and renders `server.cluster` as `IGGY_CLUSTER_*` variables.
 Create the [shared Secret](#secrets) in the release namespace first.
+The [Helm guide](https://iggy.apache.org/docs/server/helm) covers installation,
+adding and removing members, and coordinated upgrades.
 
 ### DNS on the Pod network
 
 `examples/cluster-dns.yaml` uses three ClusterIP Services in the `antithesis`
 namespace. All three Pods can share one Kubernetes node and port 9090.
-Use a server build with replica DNS support. The chart's default `0.10.0`
-image predates this feature. The example uses `apache/iggy:edge`. Check that
+The chart rejects known incompatible `apache/iggy` releases, including the
+default `0.10.0`, for DNS rosters and join mode. Custom images are allowed.
+The example uses `apache/iggy:edge`. Check that
 the build includes replica DNS support and pin the same version on every Pod
 before deployment. For encryption with a custom tag, set
 `server.encryption.configVersion` to `flat`.
@@ -192,6 +195,11 @@ certificate's DNS SANs. Set `advertisedAddress` for clients outside the DNS
 domain. Clients must also be able to reach promoted members by their admitted
 addresses.
 
+The Service routes both client and replica traffic to Ready Pods. The HTTP
+`/ping` check works before quorum. Startup and readiness probes can delay
+the first replica connection. A failing readiness probe also prevents new
+connections until the Pod is Ready again.
+
 ### Adding an admitted replica
 
 With cluster authentication enabled, first run the CLI against the running
@@ -202,16 +210,11 @@ iggy cluster admit iggy-n3 iggy-n3.antithesis.svc.cluster.local 9090 \
   --slot 3 --tcp-port 8090 --quic-port 8080 --websocket-port 8092 --http-port 3000
 ```
 
+The grant expires in one hour by default. Set `--ttl` on `admit` to change it.
 Store the returned grant in the `secret` key of a separate Kubernetes Secret
 named `iggy-n3-join` in `antithesis`. Keep it out of Helm values and shell
 history. Set `OPERATION_ID` to the returned decimal operation ID. The overlay
 references the Secret with `secretKeyRef` and keeps slot 3 out of the roster.
-
-A joiner must keep its disk identity across Pod replacements. Enable
-`server.persistence` as in the DNS example or mount a writable persistent
-volume at `IGGY_PATH` through `server.extraVolumes` and `server.extraVolumeMounts`.
-The chart sets `IGGY_PATH=/app/local_data` for joiners, including those with a
-custom `IGGY_CONFIG_PATH`, unless you supply a validated path in `server.env`.
 
 Use a different replica port from the joiner's TCP, HTTP and WebSocket ports.
 Listener overrides in `server.env` must use the ports in `server.ports`.
@@ -244,6 +247,8 @@ kubectl rollout status deployment/iggy-n3 -n antithesis
 After the rollout succeeds, repeat the upgrade with
 `--set-string server.cluster.join.existingSecret.name=""`. Keep the same PVC,
 slot, seeds, endpoint, operation ID and shared authentication Secret.
+When retiring a release, follow the [scale-in steps](https://iggy.apache.org/docs/server/helm#scale-in)
+to remove the external join Secret and handle the retained disk.
 
 ### Literal IPs
 
@@ -261,37 +266,6 @@ done
 
 A literal replica listener binds that IP directly. Only disable
 `server.cluster.requireHostNetwork` when the Pod itself owns the address.
-
-### Upgrades
-
-Literal-IP replicas keep the Service ports in `server.ports`. Named targets
-route to the Pod's roster ports. DNS replicas expose their roster ports
-directly so that other replicas can dial the Service by name.
-
-Remove duplicate names from `server.env` before upgrading. Rendering also
-fails if an entry overrides generated root credentials, Secret-backed
-settings, the cluster name, enabled flag, roster or active join settings.
-Configure the roster in `server.cluster.nodes` and reference the join grant through
-`server.cluster.join.existingSecret`. The chart supplies wildcard addresses
-for listeners omitted from `server.env`. You can still override a listener
-address once, for example with `IGGY_HTTP_ADDRESS`.
-
-Replica wire revision 15 requires a coordinated restart from revision 14.
-Back up every replica before upgrading. The new server reads v1 records,
-but older servers cannot read v2 join, bootstrap and DNS formation records.
-Restore the backups for a rollback. A change to a DNS answer requires no
-configuration change. Changing a bound name or rewriting the formation
-through Helm values is unsupported.
-
-Clustered releases use `Recreate` to avoid overlapping Pods with the same
-replica identity. For compatible releases upgrade one at a time and wait
-for quorum to recover. Switching from `RollingUpdate` to `Recreate` can fail
-on Helm 4 if server-side apply preserves the old `rollingUpdate` block.
-
-On Helm 4, run that one upgrade with `helm upgrade --server-side=false`, which
-replaces the strategy in place. Helm 3 has no such flag, since it does not use
-server-side apply. Set `server.strategy` explicitly if you want a different
-strategy.
 
 ### Roster rules
 
@@ -372,9 +346,17 @@ directory, and each is masked as `******` in the startup log.
 
 ### Storage
 
-Give each replica a dedicated PVC. A DNS replica can move to another node
-if its volume can move with it. A literal host IP requires matching node
-placement. Keep the disk of an admitted replica across Pod replacements.
+Give each replica a dedicated PVC with `server.persistence.enabled=true`
+or mount writable persistent storage at `IGGY_PATH` through `server.extraVolumes`
+and `server.extraVolumeMounts`. For all cluster members the chart sets
+`IGGY_PATH=/app/local_data` unless you specify a path in `server.env`.
+This overrides the data path in a custom config file.
+
+A DNS replica can move to another node if its volume can move with it.
+For `hostPath`, pin the release to the node holding the directory with
+`server.nodeSelector`. The same path on another node can be empty. A literal
+host IP also requires matching node placement. Standalone development
+installs can still use ephemeral storage.
 
 ### What the chart refuses
 
@@ -384,6 +366,43 @@ subpath with no lock between them, which corrupts the data directory while
 `helm --wait` still reports success. The chart ships no HorizontalPodAutoscaler
 for the same reason. To expand a running cluster, admit a new replica and install
 its own release.
+
+## Upgrades
+
+Remove duplicate names from `server.env` before upgrading. Rendering also
+fails if an entry overrides generated root credentials, Secret-backed
+settings, the cluster name, enabled flag, roster or active join settings.
+Configure the roster in `server.cluster.nodes` and reference the join grant through
+`server.cluster.join.existingSecret`. The chart supplies wildcard addresses
+for listeners omitted from `server.env`. You can still override a listener
+address once, for example with `IGGY_HTTP_ADDRESS`.
+
+### Cluster upgrades
+
+Every cluster member now needs persistent storage at `IGGY_PATH`.
+Move any ephemeral data to persistent storage before replacing a Pod.
+Check the [storage settings](#storage) and preserve the original data path.
+Literal-IP replicas keep the Service ports in `server.ports`. Named targets
+route to the Pod's roster ports. DNS replicas expose their roster ports
+directly so that other replicas can dial the Service by name.
+
+Replica wire revision 15 requires a [coordinated restart](https://iggy.apache.org/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-15)
+from revision 14. Stop every replica and back up all volumes together.
+The new server reads v1 records,
+but older servers cannot read v2 join, bootstrap and DNS formation records.
+Restore the backups for a rollback. A change to a DNS answer requires no
+configuration change. Changing a bound name or rewriting the formation
+through Helm values is unsupported.
+
+Clustered releases use `Recreate` to avoid overlapping Pods with the same
+replica identity. For compatible releases upgrade one at a time and wait
+for quorum to recover. Switching from `RollingUpdate` to `Recreate` can fail
+on Helm 4 if server-side apply preserves the old `rollingUpdate` block.
+
+On Helm 4, run that one upgrade with `helm upgrade --server-side=false`, which
+replaces the strategy in place. Helm 3 has no such flag, since it does not use
+server-side apply. Set `server.strategy` explicitly if you want a different
+strategy.
 
 ## Upgrading from chart 0.7
 

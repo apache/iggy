@@ -211,10 +211,10 @@ spec:
       {{- $declaredInEnv = true }}
     {{- end }}
   {{- end }}
-  {{- if and $join.enabled (not (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server "dataPath" $dataPath))) }}
-    {{- fail "a joiner must retain its disk identity. Enable server.persistence or mount a writable persistent volume at IGGY_PATH" }}
+  {{- if and .Values.server.cluster.enabled (not (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server "dataPath" $dataPath))) }}
+    {{- fail "each cluster member must retain its disk identity. Enable server.persistence or mount a writable persistent volume at IGGY_PATH" }}
   {{- end }}
-  {{- if and $join.enabled (not (hasKey $env "IGGY_PATH")) }}
+  {{- if and .Values.server.cluster.enabled (not (hasKey $env "IGGY_PATH")) }}
             - name: IGGY_PATH
               value: {{ $dataPath | quote }}
   {{- end }}

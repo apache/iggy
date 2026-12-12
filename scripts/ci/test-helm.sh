@@ -649,7 +649,7 @@ validate_dns_cluster() {
   local values="$HELM_RENDER_DIR/dns-values.yaml"
   local service="$HELM_RENDER_DIR/dns-service.yaml"
   local render="$HELM_RENDER_DIR/dns.yaml"
-  local replica
+  local replica address
   sed 's/http: 3000$/http: 4343/' "$roster" > "$values"
   for replica in 0 1 2; do
     local options=("iggy-n$replica" "$CHART_DIR" --namespace antithesis -f "$values" --set "server.cluster.selfReplicaId=$replica")
@@ -657,6 +657,7 @@ validate_dns_cluster() {
     test "$(grep -c 'name: IGGY_CLUSTER_NODES_[0-9]_HOSTNAME$' "$render")" -eq 3
     test "$(grep -Ec 'name: IGGY_CLUSTER_NODES_[0-9]_IP$|hostNetwork: true' "$render")" -eq 0
     grep -A1 "name: IGGY_CLUSTER_NODES_${replica}_HOSTNAME$" "$render" | grep -F "iggy-n$replica.antithesis.svc.cluster.local" > /dev/null
+    grep -A1 'name: IGGY_PATH$' "$render" | grep -F '"/app/local_data"' > /dev/null
     grep -q '^    type: Recreate$' "$render"
     grep -q 'containerPort: 4343$' "$render"
     test "$(grep -c 'name: IGGY_HTTP_ADDRESS$' "$render")" -eq 1
@@ -694,6 +695,33 @@ validate_dns_cluster() {
   assert_render_rejected "an empty static roster" -f "$roster" --set-json 'server.cluster.nodes=[]'
 
   local join_options=(-f "$roster" -f "$join")
+  assert_render_rejected "a DNS roster on the default image" -f "$roster" --set server.image.tag=null
+  assert_render_rejected "a DNS roster on a pre-DNS edge release" -f "$roster" \
+    --set server.image.repository=docker.io/apache/iggy,server.image.tag=0.10.1-edge.2
+  assert_render_rejected "a literal join on an old image" "${join_options[@]}" --set-json 'server.cluster.nodes=[]' \
+    --set server.image.tag=0.10.0,server.cluster.requireHostNetwork=false \
+    --set-string server.cluster.join.endpoint=10.1.1.4:9090 --set-json 'server.cluster.join.seeds=["10.1.1.1:9090"]'
+  helm template iggy "$CHART_DIR" -f "$roster" --set server.image.repository=local/iggy,server.image.tag=0.10.0 > /dev/null
+  helm template iggy "$CHART_DIR" -f "$roster" --set server.image.tag=0.10.0-custom > /dev/null
+  assert_render_rejected "a voter on emptyDir" -f "$roster" --set server.persistence.enabled=false
+  assert_render_rejected "a literal voter on emptyDir" -f "$CHART_DIR/examples/cluster-3-node.yaml" --set server.persistence.enabled=false
+  assert_render_rejected "a voter outside the PVC" -f "$roster" --set 'server.env[0].name=IGGY_PATH,server.env[0].value=/tmp'
+  helm template iggy "$CHART_DIR" -f "$roster" --set 'server.env[0].name=IGGY_PATH,server.env[0].value=local_data/node' > "$render"
+  test "$(grep -c 'name: IGGY_PATH$' "$render")" -eq 1
+
+  assert_render_rejected "a join without a cluster" "${join_options[@]}" --set server.cluster.enabled=false
+  assert_render_rejected "a join in an occupied slot" "${join_options[@]}" --set server.cluster.selfReplicaId=2
+  assert_render_rejected "a slot above 31" "${join_options[@]}" --set server.cluster.selfReplicaId=32
+  assert_render_rejected "an unquoted operation ID" "${join_options[@]}" --set server.cluster.join.operationId=42
+  assert_render_rejected "a zero operation ID" "${join_options[@]}" --set-string server.cluster.join.operationId=0
+  assert_render_rejected "an operation ID above u64" "${join_options[@]}" --set-string server.cluster.join.operationId=18446744073709551616
+  assert_render_rejected "a join Secret without a key" "${join_options[@]}" --set-string server.cluster.join.existingSecret.key=
+  assert_render_rejected "a duplicate seed" "${join_options[@]}" --set-json 'server.cluster.join.seeds=["seed:9090","SEED:9090"]'
+  for address in '10.1.1.4:9090' '[2001:db8::4]:9090'; do
+    helm template iggy "$CHART_DIR" "${join_options[@]}" --set server.cluster.requireHostNetwork=false \
+      --set-string "server.cluster.join.endpoint=$address" > "$render"
+    grep -A1 'name: IGGY_CLUSTER_JOIN_ENDPOINT$' "$render" | grep -F "$address" > /dev/null
+  done
   helm template iggy-n3 "$CHART_DIR" "${join_options[@]}" \
     --set 'server.env[0].name=IGGY_CONFIG_PATH,server.env[0].value=/etc/custom/config.toml' > "$render"
   grep -A1 'name: IGGY_CONFIG_PATH$' "$render" | grep -F '"/etc/custom/config.toml"' > /dev/null
@@ -717,8 +745,10 @@ validate_dns_cluster() {
   assert_render_rejected "an endpoint already in the roster but absent from the seeds" "${join_options[@]}" \
     --set-json 'server.cluster.join.seeds=["iggy-n0.antithesis.svc.cluster.local:9090"]' \
     --set-string server.cluster.join.endpoint=IGGY-N2.antithesis.svc.cluster.local:9090
-  local address
-  for address in '0.0.0.0:9090' '[::]:9090' 'iggy-n4:01000'; do
+  local long_label
+  printf -v long_label '%063d' 0
+  for address in '0.0.0.0:9090' '[::]:9090' 'iggy-n4:01000' 'iggy-n4:65536' 'bad_label:9090' \
+    "$long_label.$long_label.$long_label.${long_label:1}a:9090"; do
     assert_render_rejected "invalid join endpoint $address" "${join_options[@]}" \
       --set-string "server.cluster.join.endpoint=$address" --set server.cluster.requireHostNetwork=false
     assert_render_rejected "invalid join seed $address" "${join_options[@]}" \
@@ -748,6 +778,10 @@ validate_dns_cluster() {
   done
   helm template iggy-n3 "$CHART_DIR" "${join_options[@]}" "${seeds[@]}" > "$render"
   grep -q 'failureThreshold: 94$' "$render"
+  assert_render_rejected "33 seeds" "${join_options[@]}" "${seeds[@]}" --set-string 'server.cluster.join.seeds[32]=seed-32:9090'
+  assert_render_rejected "33 roster nodes" -f "$roster" --set 'server.cluster.nodes[32].name=extra'
+  sed 's/tcpReplica: 9090/tcpReplica: 65536/' "$roster" > "$values"
+  assert_render_rejected "a replica port above 65535" -f "$values"
   assert_render_rejected "a cluster-wide advertised address in server.env" -f "$roster" \
     --set 'server.env[0].name=IGGY_NODE_ADVERTISED_ADDRESS,server.env[0].value=outside.example.com'
 
