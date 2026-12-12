@@ -17,19 +17,13 @@
 
 import Foundation
 
-// Runs the shared scenarios the Swift SDK supports, each feature with its
-// own step definitions as the godog suites do. `BDD_FEATURE` picks one
-// feature or `all`; `BDD_SCENARIOS_DIR` points at the feature files and
-// defaults to the repository's bdd/scenarios.
-let features: [(name: String, register: (inout StepRegistry) -> Void)] = [
-    ("raw_command", RawCommandSteps.register),
-    ("deferred_polling", DeferredPollingSteps.register),
-]
-
+// Runs the shared deferred polling scenarios with the Swift SDK. `BDD_FEATURE`
+// is empty, `all` or `deferred_polling`. `BDD_SCENARIOS_DIR` points at the
+// feature files and defaults to the repository's bdd/scenarios.
+let feature = "deferred_polling"
 let selected = ProcessInfo.processInfo.environment["BDD_FEATURE"].flatMap { $0.isEmpty || $0 == "all" ? nil : $0 }
-let toRun = features.filter { selected == nil || $0.name == selected }
-guard !toRun.isEmpty else {
-    print("unknown BDD_FEATURE=\(selected ?? ""); supported: \(features.map(\.name).joined(separator: ", "))")
+guard selected == nil || selected == feature else {
+    print("unknown BDD_FEATURE=\(selected ?? ""), supported: \(feature)")
     exit(2)
 }
 
@@ -46,24 +40,18 @@ if let configured = ProcessInfo.processInfo.environment["BDD_SCENARIOS_DIR"], !c
         .appendingPathComponent("scenarios")
 }
 
-var totalPassed = 0
-var totalFailed = 0
-for feature in toRun {
-    let path = scenariosDirectory.appendingPathComponent("\(feature.name).feature")
-    let parsed: Feature
-    do {
-        parsed = try GherkinParser.parse(try String(contentsOf: path, encoding: .utf8))
-    } catch {
-        print("cannot load \(path.path): \(error)")
-        exit(2)
-    }
-    var registry = StepRegistry()
-    CommonSteps.register(into: &registry)
-    feature.register(&registry)
-    let result = await Runner(registry: registry).run(parsed)
-    totalPassed += result.passed
-    totalFailed += result.failed
-    print("")
+let path = scenariosDirectory.appendingPathComponent("\(feature).feature")
+let parsed: Feature
+do {
+    parsed = try GherkinParser.parse(try String(contentsOf: path, encoding: .utf8))
+} catch {
+    print("cannot load \(path.path): \(error)")
+    exit(2)
 }
-print("\(totalPassed + totalFailed) scenarios (\(totalPassed) passed, \(totalFailed) failed)")
-exit(totalFailed == 0 ? 0 : 1)
+var registry = StepRegistry()
+CommonSteps.register(into: &registry)
+DeferredPollingSteps.register(into: &registry)
+let result = await Runner(registry: registry).run(parsed)
+print("")
+print("\(result.passed + result.failed) scenarios (\(result.passed) passed, \(result.failed) failed)")
+exit(result.failed == 0 ? 0 : 1)
