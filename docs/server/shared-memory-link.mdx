@@ -1,0 +1,176 @@
+---
+title: Shared memory link
+description: "How a client on the host of the server, such as the Kafka gateway, moves from TCP to shared memory, and what the link needs."
+---
+
+A client on the host of the server can move its connection from TCP to shared memory. The shared memory link skips the kernel TCP stack on each request. It uses [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2). The link is for clients that run next to one server, such as the [Kafka gateway](/docs/gateways/kafka) and [iggy-bench](/docs/server/benchmarking).
+
+The client connects and signs in over TCP first. Then it asks the server for the [key](#link-key) of its link on that connection. If the client finds that server on its own host, the connection moves to the link. Otherwise the connection stays on TCP. See [Fallback to TCP](#fallback-to-tcp).
+
+## Turn it on
+
+The server and the client must both turn the link on:
+
+- Server: the link is on by default on Linux. See [Server](#server).
+- Rust SDK: build with the cargo feature `ipc`, and set `ipc=true` or call `with_ipc_enabled(true)`. See [Rust client](#rust-client).
+- Kafka gateway: `IGGY_KAFKA_IGGY_IPC_ENABLED`, by default `true` on Linux and `false` when `IGGY_KAFKA_IGGY_TLS_ENABLED` is `true`. See [Kafka gateway](/docs/gateways/kafka).
+- iggy-bench: the `tcp` transport takes `--ipc`. See [Benchmarking](/docs/server/benchmarking).
+
+The other SDKs do not have the link, so their connections stay on TCP. See [Connection strings](/docs/sdk/connection-strings).
+
+## Requirements
+
+- Linux only. On another system, the link stays off and the server logs a warning.
+- The TCP listener is on, because a client joins the link through its TCP connection. With `[tcp] enabled = false`, the link stays off and the server logs a warning.
+- The OS user of the server can use `/tmp/iceoryx2` and `/dev/shm`. If iceoryx2 fails at boot, the server does not start. iceoryx2 gives `/tmp/iceoryx2` to the first user on the host that uses iceoryx2, also in a program that is not Iggy. In a default iceoryx2 build, other users cannot write to it. A server under another user then stops at boot, for example with `cannot list the iceoryx2 nodes: NodeListFailure::InsufficientPermissions`. Run the server under that user, or set `[ipc] enabled = false`.
+- Client and server run under the same OS user. iceoryx2 gives access to its sockets and to the shared memory of a connection only to the user that owns them.
+- Client and server see the same `/dev/shm` and the same `/tmp/iceoryx2`. iceoryx2 keeps the shared memory in `/dev/shm`. It keeps its service files, node files and sockets under `/tmp/iceoryx2`. The server reads no `iceoryx2.toml`, so the two paths are fixed.
+- Client and server link the same iceoryx2 release, patch included. The release is part of the file names of the link, so a client with another release finds no server.
+
+## Server
+
+The server has the link on by default:
+
+```toml
+[ipc]
+enabled = true
+chunk_size = "64 KiB"
+```
+
+The server opens the link at boot. A connection moves to the link only when its client asks for it, and the server reserves the shared memory of a connection only then. To keep the link off, set `enabled = false`. See [Configuration](/docs/server/configuration#ipc) for the limits of each key.
+
+### Link key
+
+Each boot of the server makes a new key for its link from the replica id and a random number. A client asks the server for the key on its signed-in TCP connection, so the client has no setting for it. A TCP port of `0`, a port mapping and other servers on the same host do not change the link. The server moves a connection to the link only for a client that has a signed-in TCP connection to that server.
+
+### Memory
+
+Each connection has two pools of chunks in `/dev/shm`, one for each direction. The server owns the pool for the direction from server to client, which holds 15 chunks. The client owns the pool for the other direction, which holds 12 chunks. Each side reserves its whole pool when it sets up the connection, so the size of a connection does not change later.
+
+| `chunk_size` | Server pool | Client pool | Sum for one connection |
+|--------------|-------------|-------------|------------------------|
+| `64 KiB` | 960 KiB | 768 KiB | 1728 KiB |
+| `256 KiB` | 3.75 MiB | 3 MiB | 6.75 MiB |
+| `1 MiB` | 15 MiB | 12 MiB | 27 MiB |
+
+These numbers are the chunk payload. iceoryx2 adds a header to each chunk and a few small files for each connection.
+
+The kernel counts each pool toward the memory limit of the process that reserves it, for example the `memory.max` of its cgroup in a container. A pool stays counted while its connection is idle. If the memory limit of the server has no room for its pools, the kernel can stop the server with its OOM killer at a setup. Keep room for the server pools in that limit.
+
+A setup needs the pool and 1 MiB more as free space in `/dev/shm`. If the space is not there, the server refuses that connection and logs the warning `cannot create a shared memory connection`. The server and its other connections keep running.
+
+The check and the setup are two steps, and another process can use the free space between them. iceoryx2 writes the small objects of a connection, under 100 KiB, as it creates them, and it cannot reserve their memory first. If `/dev/shm` is full at such a write, the kernel stops the writing process, server or client, with `SIGBUS`. So keep spare room in `/dev/shm` above the sum of the pools, also for many clients that connect at the same time.
+
+Each shard serves at most 256 connections over the link at one time. One link counts as 15 connections in `message_bus.connections_max`, because the server holds 15 file descriptors for each link.
+
+### Files
+
+The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_10_1_`. A server that dies without a clean stop leaves its files behind. A client process leaves files behind at each exit, also at a clean one.
+
+- At boot, a server with the link on removes what dead processes of the same iceoryx2 release left.
+- While the link is on, the server looks for dead client processes once a second and removes what they left.
+- If files of an Iggy build with another iceoryx2 release exist, the server logs a warning that lists them at boot. It does not use or remove them. Remove them after the last process of that release stopped.
+
+iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never removes it, for example `iggy_0_10_1_<hash>_node.0_10_1.global_mgmt`. Remove it only after every Iggy server and client on the host that uses the link stopped.
+
+### systemd
+
+- `RemoveIPC`: with the default `RemoveIPC=yes`, `systemd-logind` removes the POSIX shared memory of a user when that user fully logs out. The setting does not affect the root user and other system users. Run the server and its clients under a system user, or set `RemoveIPC=no` in `/etc/systemd/logind.conf`.
+- `PrivateTmp`: a unit with `PrivateTmp=yes` gets its own `/tmp`, so a process outside the unit does not see the `/tmp/iceoryx2` of the unit. Leave `PrivateTmp` off for the server unit when a client runs outside it.
+- `systemd-tmpfiles`: a server with the link holds a shared BSD lock (`flock`) on `/tmp/iceoryx2` while it runs. A client holds one from its first attempt that finds such a server until it exits. The age-based cleanup of `systemd-tmpfiles` skips a locked directory and everything below it. A process that cannot take the lock logs a warning and uses the link without it.
+
+### Client details
+
+The client details show a connection on the link with the transport `IPC`, over the binary protocol and over HTTP. The binary protocol sends it as the transport code `5`. The move gives the connection a new client id. Its address is the client address of the TCP connection from which it moved.
+
+An SDK that does not know this transport cannot show it:
+
+- Over the binary protocol, most SDKs show `Unknown`. The Node.js SDK shows `unknown_transport_5`, and the Java SDK shows `Tcp`.
+- Over HTTP, such a .NET SDK fails with a `JsonException` on the client list while a connection on the link exists. It fails the same way on the details of that connection.
+
+### Downgrade
+
+Server releases from 0.9.0 on that do not have the link refuse a configuration file with an `[ipc]` section. Remove the section before you start such a server.
+
+## Rust client
+
+A TCP client can move its connection to a server on the same host to shared memory. By default, the client does not ask for the link. It needs Linux and the cargo feature `ipc`:
+
+```bash
+cargo add iggy --features ipc
+```
+
+Turn the link on with the connection string key `ipc`, or with `with_ipc_enabled(true)` on the TCP builder:
+
+```rust
+use iggy::prelude::*;
+
+let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090?ipc=true")?;
+
+// Or use the builder
+let client = IggyClientBuilder::new()
+    .with_tcp()
+    .with_server_address("127.0.0.1:8090".to_string())
+    .with_ipc_enabled(true)
+    .build()?;
+```
+
+The server has the link on by default. Client and server must meet the [requirements](#requirements) of the link.
+
+The client always connects and signs in over TCP first. In a cluster, the client has one connection to each server. These connections then try to move to the link, one at a time. After one of them moved, the others stay on TCP and do not try. A client shares a host with at most one server of a cluster, for example a gateway or a connectors runtime next to one server, so it keeps at most one connection on the link. `disconnect()` followed by `connect()` lets the connections try again. They also try again when the roster drops the server of the connection on the link, because that server can come back under another replica id. Requests keep using TCP until the link is ready. The link is independent of TLS. The TCP connection still authenticates first, but the link does not encrypt data. Every process that runs under the same OS user can read the shared memory of a connection.
+
+### Fallback to TCP
+
+A connection stays on TCP, and the client logs the reason once, in each of these cases:
+
+- The server is not on the same host.
+- Client and server do not meet the [requirements](#requirements), for example because they run under different OS users.
+- The server has the link off, or its release has no link.
+- The server runs another iceoryx2 release.
+- The server cannot set up the link because of a fault that an operator must repair. The server logs the fault.
+
+A connection also stays on TCP, with no log, after another connection of the client moved to the link.
+
+If the failure can go away by itself, the client tries the link again after 30 seconds. Examples:
+
+- The server does not answer in time.
+- The server has no free slot for the connection.
+- The host does not have enough free shared memory.
+
+If `ipc` is `true` in a build without the cargo feature `ipc`, or on a system that is not Linux, the client logs one warning and uses TCP.
+
+When the server restarts, for example, the link closes and the client stays connected. The connection then dials TCP at once and tries the link again. If `reconnection.enabled` is `false`, it does this too, because the client cannot tell a server restart from a failed link. This dial does not count toward `reconnection.max_retries`. If the dial fails, the reconnection settings apply as for any TCP connection. A link that served for the longer of `reconnection.reestablish_after` and `reconnection.interval` resets the retry count, as a stable TCP connection does.
+
+The server can also evict the connection, for example after missed heartbeats. After an eviction, the connection does not dial at once, and the reconnection settings apply as for a TCP connection. A dial at once would bind the session again and undo the eviction.
+
+After three links in a row close soon after their move, the connection stays on TCP. Soon means within the longer of `reconnection.reestablish_after` and `reconnection.interval`. A link that the client closes because a new sign-in changed the session does not count. `disconnect()` followed by `connect()` clears this. A `connect()` alone restarts only a connection that is down, so a working TCP connection keeps its count.
+
+### See whether the client uses the link
+
+To check in code that the client uses the link, call `uses_ipc()` on the TCP client. It needs the cargo feature `ipc`. It returns `true` while the connection that moved to the link uses it. It returns `false` before the move, while that connection is down or back on TCP, and always on a system that is not Linux. After `connect()` and after a reconnect, a connection starts on TCP and moves only after the sign-in. So the result can be `false` for a short time. An `IggyClient` holds the TCP client in its `ClientWrapper`:
+
+```rust
+use iggy::prelude::*;
+use iggy::prelude::locking::IggyRwLockFn;
+
+let wrapper = client.client();
+if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
+    println!("The client uses the link: {}", tcp.uses_ipc());
+}
+```
+
+`uses_ipc()` gives the state at the time of the call. If a link closes between two calls and its connection moves to a new link before the second call, both calls return `true`. To see such a change, call `tcp_link_starts()` on the TCP client. It counts the TCP links that started to serve the connection on the link, from its move on, and the first link of each connect and of each reconnect after all connections closed. That connection serves on a new TCP link after its shared memory link closed. If the number grows between two calls, the connection used TCP in between.
+
+### Memory and files
+
+For each connection on the link, the client owns a pool of 12 chunks in `/dev/shm` for the direction from client to server. The pool takes 768 KiB at the default chunk size of 64 KiB. The server decides the chunk size. See [Memory](#memory).
+
+The payload of a polled message can point into the shared memory of the server. While the application holds such a payload, the server pool of that connection stays in memory, also after the link closes and the server removes its files. To keep a payload for a long time, copy it.
+
+Each client process has one iceoryx2 node. The client creates it at the first attempt that finds a server with the link on the same host. From then on, the process holds a shared BSD lock (`flock`) on `/tmp/iceoryx2`. The age-based cleanup of `systemd-tmpfiles` skips a locked directory and everything below it. A client on a host without such a server writes nothing to `/dev/shm` or `/tmp/iceoryx2`. A process that exits leaves its files behind. A server that served the process over the link removes them within a few seconds.
+
+### Umask of the process
+
+Each attempt to move a connection to the link binds one Unix socket. For the time of that bind call, iceoryx2 sets the umask of the calling process to `0177`. See [iceoryx2 issue 2040](https://github.com/eclipse-iceoryx/iceoryx2/issues/2040). The SDK binds on a short thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of the application never changes.
+
+A seccomp profile can block `unshare`. The default profile of Docker does. There, each attempt fails, the client logs the reason, and the connection stays on TCP. To use the link in such a container, allow the `unshare` system call in its seccomp profile.
