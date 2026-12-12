@@ -157,7 +157,13 @@ where
         self.adopt(entered);
         self.init();
         if recovering || late {
-            self.require_recovery_view();
+            if self.replica_count() == 1 {
+                // The committed cut is the sole voter's head. No other
+                // voter can answer a probe in this configuration.
+                self.storage_recovery_head.set(Some(op));
+            } else {
+                self.require_recovery_view();
+            }
         }
         Ok(())
     }
@@ -1453,7 +1459,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn restore_storage_recovery(&self, record: Option<&VsrState>) {
         let fenced = record.is_some_and(|state| state.storage_recovering);
         self.storage_recovering_durable.set(fenced);
-        if fenced {
+        // A sole voter replays its committed WAL locally. Persistently
+        // fencing it again would leave it waiting for a peer that left.
+        if fenced && (self.replica_count() > 1 || self.is_learner()) {
             self.begin_storage_recovery();
         }
     }

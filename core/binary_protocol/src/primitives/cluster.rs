@@ -333,7 +333,7 @@ pub mod choices {
 pub struct WireNodeEndpoint {
     /// Node name, 1 to 255 bytes.
     pub name: WireName,
-    /// The replica plane address, a literal IP.
+    /// The replica host, a literal IP or DNS name.
     pub ip: WireName,
     /// TCP port for clients.
     pub tcp: u16,

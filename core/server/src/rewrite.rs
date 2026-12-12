@@ -62,6 +62,7 @@ use iggy_binary_protocol::{
     MAX_PARTITIONS_PER_REQUEST, Operation, PrepareHeader, RoutedRequestHeader, WireDecode,
     WireEncode, WireIdentifier, WireOptions,
 };
+use iggy_common::ReplicaEndpoint;
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
@@ -80,7 +81,6 @@ use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use server_common::Message;
 use std::cell::RefCell;
-use std::net::IpAddr;
 use std::rc::Rc;
 use tracing::{debug, warn};
 
@@ -643,15 +643,8 @@ where
     let WireClusterAction::AdmitNode(admission) = &manage.action else {
         return Ok(());
     };
-    let ip = admission
-        .endpoint
-        .ip
-        .parse::<IpAddr>()
-        .map_err(|_| IggyError::InvalidFormat)?
-        .to_canonical();
-    if ip.is_unspecified() || admission.endpoint.replica == 0 {
-        return Err(IggyError::InvalidFormat);
-    }
+    let target = ReplicaEndpoint::new(admission.endpoint.ip.as_str(), admission.endpoint.replica)
+        .map_err(|_| IggyError::InvalidFormat)?;
     let users = shard.plane.metadata().mux_stm.users();
     let authorized = user_id.is_some_and(|user_id| {
         users
@@ -675,8 +668,7 @@ where
         .read(|inner| inner.cluster.released_slots());
     let conflicts = cluster.roster_replica_endpoints().any(|(slot, endpoint)| {
         released & (1 << slot) == 0
-            && (admission.requested_slot == Some(slot)
-                || (endpoint.ip() == ip && endpoint.port() == admission.endpoint.replica))
+            && (admission.requested_slot == Some(slot) || endpoint == target)
     });
     if conflicts {
         return Err(IggyError::ClusterNodeConflict);
@@ -971,7 +963,8 @@ mod tests {
     fn joining_cluster(auth: bool) -> ClusterConfig {
         let node = |replica_id: u8, ip: &str| configs::cluster::ClusterNodeConfig {
             name: format!("node-{replica_id}"),
-            ip: ip.to_owned(),
+            ip: Some(ip.to_owned()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id,
@@ -1049,6 +1042,10 @@ mod tests {
      {
         let cluster = joining_cluster(true);
         let joiner = admission(None, "10.0.0.9");
+        let named = admission(None, "joiner.example");
+        let mut mixed = cluster.clone();
+        mixed.nodes[0].ip = None;
+        mixed.nodes[0].hostname = Some("VOTER.example".to_owned());
         let anonymous = ManageClusterRequest {
             request_id: 0,
             ..joiner.clone()
@@ -1062,6 +1059,8 @@ mod tests {
         let cases = [
             (&cluster, joiner.clone(), Ok(joiner.clone())),
             (&cluster, cancel.clone(), Ok(cancel)),
+            (&cluster, named.clone(), Ok(named)),
+            (&mixed, admission(None, "voter.example"), conflict.clone()),
             (
                 &joining_cluster(false),
                 joiner.clone(),
@@ -1077,7 +1076,7 @@ mod tests {
             (&cluster, admission(None, "::ffff:10.0.0.3"), conflict),
             (
                 &cluster,
-                admission(None, "joiner.example"),
+                admission(None, "joiner..example"),
                 Err(IggyError::InvalidFormat),
             ),
             (&cluster, anonymous, Err(IggyError::InvalidCommand)),

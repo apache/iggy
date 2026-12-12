@@ -80,7 +80,7 @@ async fn peer_that_stops_reading_loses_its_link() {
     start_connector(
         &bus,
         0,
-        vec![(PEER, addr)],
+        vec![(PEER, addr.try_into().unwrap())],
         install_dialed_replicas_locally(Rc::clone(&bus), on_message),
         bus.config().reconnect_period,
     )

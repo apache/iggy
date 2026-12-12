@@ -7,7 +7,7 @@ Iggy has no embedded, in-process test server. The server ships as a binary, not 
 
 ## Local development
 
-For local development, run the server from the Docker image, as in [Docker & Helm](/docs/server/docker), or build it from source with `cargo run --bin iggy-server`, as in [Starting the Iggy server](/docs/introduction/getting-started#starting-the-iggy-server).
+For local development, run the server from the Docker image, as in [Docker](/docs/server/docker), or build it from source with `cargo run --bin iggy-server`, as in [Starting the Iggy server](/docs/introduction/getting-started#starting-the-iggy-server).
 
 ## What the container needs
 
@@ -19,7 +19,7 @@ These settings apply whichever language your tests are in:
 
 Wait for the `server client listeners started` log line before connecting. The server logs `server running; waiting on shard threads` earlier, before the port is open, and connecting on that line fails some of the time.
 
-If the server exits with `io_uring was denied locked memory`, the container's locked-memory limit is too low for it. Raise it, as the `--ulimit memlock=-1:-1` flag does in [Docker & Helm](/docs/server/docker).
+If the server exits with `io_uring was denied locked memory`, the container's locked-memory limit is too low for it. Raise it, as the `--ulimit memlock=-1:-1` flag does in [Docker](/docs/server/docker).
 
 ## Rust
 

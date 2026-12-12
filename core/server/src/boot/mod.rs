@@ -57,7 +57,8 @@ use crate::boot::listeners::{
 };
 use crate::boot::memory::PartitionMemory;
 use crate::boot::recovery::{
-    RecoveredOwnerState, ShardBuild, ShardParts, build_shard_for_thread, restore_metadata_consensus,
+    RecoveredOwnerState, ShardBuild, ShardParts, build_shard_for_thread, resolve_metadata_group,
+    restore_metadata_consensus,
 };
 use crate::boot::threads::{
     PeerExitCountdown, PeerExitWait, PrimaryHandoffGate, ShutdownDeadline, StopSignals,
@@ -67,7 +68,7 @@ use crate::boot::threads::{
 };
 use crate::boot::topology::{
     RosterCells, TcpTopology, lost_voter_requests, replica_link_layout, resolve_tcp_topology,
-    warn_listeners_off_roster_ip,
+    warn_listener_bindings,
 };
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
@@ -78,6 +79,7 @@ use crate::join::{JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
+    storage_revision,
 };
 use crate::partition_reconciler::ReconcilerCtx;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
@@ -97,7 +99,7 @@ use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
 use configs::sharding::ShardingConfig;
-use consensus::{Learner, MetadataBootstrap, MetadataHandle, MetadataRestore, PartitionsHandle};
+use consensus::{Learner, MetadataBootstrap, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
@@ -202,7 +204,32 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 .map_or(StorageIncarnation::UNBOUND, |identity| {
                     identity.storage_incarnation
                 });
-            config.cluster.nodes = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+            let formation = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+            for stored in &formation {
+                if let Some(configured) = config
+                    .cluster
+                    .nodes
+                    .iter()
+                    .find(|peer| peer.replica_id == stored.replica_id)
+                    && let (Ok(configured_host), Ok(stored_host)) =
+                        (configured.replica_host(), stored.replica_host())
+                    && stored_host != configured_host
+                {
+                    warn!(replica_id = stored.replica_id, %configured_host, %stored_host,
+                        "The stored formation overrides the configured replica host.");
+                }
+            }
+            config.cluster.nodes = formation;
+            if config.cluster.join.enabled
+                && let Some(admission) =
+                    crate::join::inspect_join_record(&config, Some(node)).await?
+                && let Some(voters) = admission.configuration
+            {
+                config
+                    .validate_formation(voters.released_slots)
+                    .map_err(ServerError::Config)?;
+                return Ok(config);
+            }
         }
     }
     config.validate().map_err(ServerError::Config)?;
@@ -537,7 +564,7 @@ pub fn bootstrap(
     // would gate reads on a number nothing moves - and it carries the held
     // reads' budget, which is sized from the configured commit-broadcast
     // cadence and which a peer shard has no other way to learn.
-    let metadata_applied_frontier = applied_frontier(&config, admission);
+    let metadata_applied_frontier = applied_frontier(&config);
     // Every shard's metric handles, minted before the threads spawn: each
     // shard bumps its own entry, and shard 0's HTTP scrape endpoint registers
     // the whole set (counters are Arc-backed, so cross-thread reads see the
@@ -643,20 +670,17 @@ fn replica_owner_table(
 }
 
 /// The applied-metadata frontier that every shard shares.
-fn applied_frontier(config: &ServerConfig, admission: Option<&JoinRecord>) -> Arc<AppliedFrontier> {
+fn applied_frontier(config: &ServerConfig) -> Arc<AppliedFrontier> {
     let mut metadata_applied_frontier = AppliedFrontier::new(read_frontier_budget(config))
         .with_partition_request_budget(partition_frontier_budget(config));
-    if config.cluster.enabled && config.cluster.nodes.len() > 1 {
+    // A one-voter cluster can promote a learner without restarting.
+    if config.cluster.enabled {
         metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
             std::time::Instant::now(),
             config.cluster.commit_busy_heartbeat_timeout.get_duration(),
         );
     }
-    let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
-    if config.cluster.enabled && (config.cluster.nodes.len() > 1 || admission.is_some()) {
-        metadata_applied_frontier.begin_storage_verification();
-    }
-    metadata_applied_frontier
+    Arc::new(metadata_applied_frontier)
 }
 
 /// One metrics handle per shard of `senders`. The object store gauges are
@@ -942,6 +966,7 @@ async fn shard_main(
         total_shards,
         config,
         topology: &topology,
+        frontier: &metadata_applied_frontier,
         data_dir: Path::new(&config.path),
         bus: &bus,
         shutdown_flag: &shutdown_flag_for_handoff,
@@ -979,13 +1004,7 @@ async fn shard_main(
 
     send_metadata_bundles(&env, pending_bundle_tx, &mux_stm, &change_log).await?;
 
-    let metadata = assemble_metadata(
-        &env,
-        owner_state,
-        &mux_stm,
-        &change_log,
-        metadata_applied_frontier,
-    )?;
+    let metadata = assemble_metadata(&env, owner_state, &mux_stm, &change_log)?;
 
     let (senders_for_notifier, metrics_for_notifier, shard_build) = build_shard(
         &env,
@@ -1077,6 +1096,7 @@ struct ShardEnv<'a> {
     total_shards: u16,
     config: &'a ServerConfig,
     topology: &'a TcpTopology,
+    frontier: &'a Arc<AppliedFrontier>,
     data_dir: &'a Path,
     bus: &'a Rc<IggyMessageBus>,
     shutdown_flag: &'a Arc<AtomicBool>,
@@ -1166,7 +1186,7 @@ async fn resolve_topology_and_record(
     let recorded =
         metadata_bootstrap::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
     if shard_id == 0 {
-        warn_listeners_off_roster_ip(&topology, config);
+        warn_listener_bindings(&topology, config);
     }
     Ok((topology, recorded))
 }
@@ -1287,22 +1307,16 @@ async fn recover_owner_metadata(
     // metadata recovery reads anything it holds.
     let stored_identity =
         storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
-    let verify_storage = topology.replica_count > 1 && topology.admission.is_none();
-    if verify_storage {
-        record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
+    let system_path = config.get_system_path();
+    let marked_pending = topology.admission.is_none()
+        && recorded.map_or(topology.replica_count, |r| r.in_force().members().len()) > 1;
+    if marked_pending {
+        record_storage_revision(&system_path, STORAGE_REVISION_PENDING).await?;
     }
-    let replica_identity = ReplicaIdentity {
-        cluster: topology.cluster_id,
-        replica_id: topology.self_replica_id,
-        replica_count: topology.replica_count,
-    };
     let recovery_identity = metadata_recovery_identity(
-        replica_identity,
-        stored_identity.map_or(StorageIncarnation::UNBOUND, |stored| {
-            stored.storage_incarnation
-        }),
+        topology,
+        stored_identity.map_or(StorageIncarnation::UNBOUND, |id| id.storage_incarnation),
         recorded.cloned(),
-        topology.admission.as_ref(),
     )?;
     let recovered = recover::<ServerMuxStateMachine>(
         data_dir,
@@ -1317,32 +1331,38 @@ async fn recover_owner_metadata(
     )
     .await
     .map_err(ServerError::MetadataRecovery)?;
-    // An admitted node that entered the voters restarts as a voter,
-    // and a voter proves its disk before it trusts it.
-    let entered_voter = topology.admission.is_some()
-        && matches!(
-            recovered.restore,
-            MetadataRestore::Voter {
-                entry_view: None,
-                ..
-            }
-        );
-    if entered_voter {
-        record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
-    }
-    let verify_storage = verify_storage || entered_voter;
-    let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
-        recovered
-            .snapshot
-            .as_ref()
-            .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number)
-    }) == 0
-        && recovered.recovered_state.is_none();
     check_recovered_roster(&recovered.mux_stm, topology.replica_count)?;
+    let metadata_group = resolve_metadata_group(
+        topology,
+        &recovered.restore,
+        recorded.map(|record| &record.source),
+    )?;
+    let voting_group = match &metadata_group {
+        Some(group) if group.learner.is_some() => None,
+        Some(group) => Some(group.configuration.members().len()),
+        None => Some(topology.replica_count),
+    };
+    let snapshot_op = recovered
+        .snapshot
+        .as_ref()
+        .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number);
+    restore_storage_revision(
+        &system_path,
+        voting_group,
+        marked_pending,
+        recovered.last_applied_op.unwrap_or(snapshot_op),
+    )
+    .await?;
+    // Learners wait for the adopted view head, voters for the other disks.
+    if voting_group != Some(1) {
+        env.frontier.begin_storage_verification();
+    }
+    let fresh_storage = recovered.last_journaled_op.unwrap_or(snapshot_op) == 0
+        && recovered.recovered_state.is_none();
     // A disk older than this release's storage records gets a birth
     // before its identity, so a crash between the two cannot date it later.
-    if verify_storage && stored_identity.is_none() && !fresh_storage {
-        date_storage_older_than_its_records(&config.get_system_path()).await?;
+    if voting_group.is_some_and(|count| count > 1) && stored_identity.is_none() && !fresh_storage {
+        date_storage_older_than_its_records(&system_path).await?;
     }
     let disk_identity = match stored_identity {
         Some(identity) => identity,
@@ -1372,22 +1392,46 @@ async fn recover_owner_metadata(
             recovered_state: recovered.recovered_state,
             snapshot_checkpoint: recovered.snapshot_checkpoint,
             history: recovered.history,
-            verify_storage,
             retirement_requests,
             storage_empty: fresh_storage,
-            metadata_role: recovered.restore,
-            metadata_source: recorded.map(|record| record.source),
+            metadata_group,
         }),
         root_credentials,
     ))
 }
 
+/// A learner has no voting group. A sole voter has no peer to answer a
+/// pending proof from an earlier group, so use the committed replay watermark.
+async fn restore_storage_revision(
+    system_path: &str,
+    voting_group: Option<u8>,
+    marked_pending: bool,
+    committed_op: u64,
+) -> Result<(), ServerError> {
+    match voting_group {
+        Some(1) => {
+            if storage_revision(system_path).await? == Some(STORAGE_REVISION_PENDING) {
+                record_storage_revision(system_path, committed_op).await?;
+            }
+        }
+        Some(_) if !marked_pending => {
+            record_storage_revision(system_path, STORAGE_REVISION_PENDING).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn metadata_recovery_identity(
-    identity: ReplicaIdentity,
+    topology: &TcpTopology,
     storage: StorageIncarnation,
     bootstrap: Option<MetadataBootstrap>,
-    admission: Option<&JoinRecord>,
 ) -> Result<MetadataRecoveryIdentity, ServerError> {
+    let identity = ReplicaIdentity {
+        cluster: topology.cluster_id,
+        replica_id: topology.self_replica_id,
+        replica_count: topology.replica_count,
+    };
     Ok(match bootstrap {
         Some(bootstrap) => {
             let replica_count = bootstrap.in_force().members().len();
@@ -1400,7 +1444,7 @@ fn metadata_recovery_identity(
                 bootstrap,
             }))
         }
-        None if let Some(admission) = admission => {
+        None if let Some(admission) = &topology.admission => {
             let group = admission.learner_configuration()?;
             let identity = ReplicaIdentity {
                 replica_count: group
@@ -1507,7 +1551,6 @@ fn assemble_metadata(
     owner_state: Option<RecoveredOwnerState>,
     mux_stm: &Rc<ServerMuxStateMachine>,
     change_log: &Rc<MetadataChangeLog>,
-    metadata_applied_frontier: Arc<AppliedFrontier>,
 ) -> Result<ServerMetadata, ServerError> {
     let ShardEnv {
         config,
@@ -1552,7 +1595,7 @@ fn assemble_metadata(
         Rc::clone(mux_stm),
         Some(PathBuf::from(&config.path)),
     )
-    .with_applied_frontier(metadata_applied_frontier)
+    .with_applied_frontier(Arc::clone(env.frontier))
     .with_change_log(Rc::clone(change_log));
     metadata.seed_applied_frontier_from_consensus();
     // Size the VSR client table before listeners bind and any client registers.
@@ -1780,14 +1823,15 @@ async fn wire_metadata_owner(
                 topology.admission.as_ref().and_then(|record| {
                     record.configuration.as_ref().map(|group| {
                         (
-                            record.operation_id,
+                            record.directory_revision,
+                            group.released_slots,
                             group
                                 .members
                                 .iter()
                                 .filter(|peer| {
                                     !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
                                 })
-                                .copied()
+                                .cloned()
                                 .collect(),
                         )
                     })
@@ -1801,15 +1845,9 @@ async fn wire_metadata_owner(
                 .map_or(StorageIncarnation::UNBOUND, |identity| {
                     identity.storage_incarnation
                 });
-        let static_endpoints = topology
-            .peers
-            .iter()
-            .copied()
-            .chain(
-                topology
-                    .replica_listen_addr
-                    .map(|address| (topology.self_replica_id, address)),
-            )
+        let static_endpoints = config
+            .cluster
+            .roster_replica_endpoints()
             .map(|(slot, endpoint)| {
                 let certificate = bus
                     .replica_handshake_ctx()

@@ -20,8 +20,9 @@ use crate::placement_plan::group_movement;
 use crate::stm::lifecycle::apply_with_lifecycle_completion;
 use crate::stm::placement_operation::PlacementKind;
 use crate::stm::shadow::{ShadowRetention, ShadowTopic};
+use crate::stm::snapshot::Snapshotable;
 use crate::stm::store_duties::{StoreClaim, StoreRelease};
-use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex};
+use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex, Streams};
 use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{WirePlacementStep, WirePromoteMetadataVoters};
@@ -154,6 +155,34 @@ fn given_an_expiry_past_the_longest_grant_when_admitting_should_refuse_and_chang
     let longest = admission_request(1, 0, None, START_US + MAX_ADMISSION_TTL_US);
     let committed = reply(&state.manage(&longest, &StreamsInner::new(), &client(10), at(START_US)));
     assert_eq!(committed.operation_id, 10);
+}
+
+#[test]
+fn given_a_replica_host_when_admitting_should_store_its_canonical_form() {
+    for (host, canonical) in [
+        ("Node.Example.org", "node.example.org"),
+        ("[2001:DB8::1]", "2001:db8::1"),
+        ("::ffff:10.0.0.9", "10.0.0.9"),
+    ] {
+        let mut state = ClusterState::default();
+        let request = admission_from(1, 0, None, host);
+        let committed =
+            reply(&state.manage(&request, &StreamsInner::new(), &client(10), at(START_US)));
+        let admission = state.admission(committed.operation_id).unwrap();
+        assert_eq!(admission.endpoint.ip, canonical);
+
+        let mut snapshot = Streams::default().to_snapshot();
+        snapshot.cluster = state.clone();
+        snapshot
+            .cluster
+            .admissions
+            .get_mut(&committed.operation_id)
+            .unwrap()
+            .endpoint
+            .ip = host.to_owned();
+        let restored = Streams::from_snapshot(snapshot).unwrap();
+        assert_eq!(restored.read(|inner| inner.cluster.clone()), state);
+    }
 }
 
 #[test]
