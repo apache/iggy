@@ -71,6 +71,7 @@ impl Default for Observability {
 }
 
 impl Observability {
+    /// Empty metrics, and a readiness that reads not ready until the gateway serves.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -93,12 +94,7 @@ impl Observability {
     }
 
     #[must_use]
-    pub const fn metrics(&self) -> &GatewayMetrics {
-        &self.metrics
-    }
-
-    #[must_use]
-    pub const fn readiness(&self) -> &Readiness {
+    pub(crate) const fn readiness(&self) -> &Readiness {
         &self.readiness
     }
 
@@ -157,7 +153,8 @@ impl Observability {
 
     /// Ends the census of the serving gateway, once its connections are gone.
     pub fn stopped(&self) {
-        self.census
+        let _: Option<Arc<dyn CensusSource>> = self
+            .census
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();

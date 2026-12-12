@@ -27,7 +27,13 @@ pub enum AssembleError {
     #[error(
         "the record at offset {found} does not follow the held one, which ends before {expected}"
     )]
-    Discontinuity { expected: u64, found: u64 },
+    Discontinuity {
+        /// The first offset after the held piece.
+        expected: u64,
+        /// The first offset in the next record.
+        found: u64,
+    },
+    /// The pieces failed wire-format validation while being joined.
     #[error("the pieces of a batch do not join: {0}")]
     Join(#[from] WireError),
 }
@@ -49,6 +55,7 @@ pub struct BatchAssembler {
 }
 
 impl BatchAssembler {
+    /// Starts with no partial batch held.
     #[must_use]
     pub const fn new() -> Self {
         Self { held: None }

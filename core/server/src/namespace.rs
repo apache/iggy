@@ -96,6 +96,10 @@ where
     resolve_partition_namespace(shard, stream_id, topic_id, partition_id)
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the partition `Operation`s named here carry a partition namespace, and every other operation is refused with `FeatureUnavailable`"
+)]
 pub fn resolve_partition_request_namespace<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     operation: Operation,
@@ -241,7 +245,6 @@ pub enum PrimaryLookup {
 /// from its own replica, as `lookup` says. Any other node answers with the
 /// committed epoch and the view the group's primary last reported in it, or
 /// the view the epoch started in before any report.
-#[allow(clippy::future_not_send)]
 pub async fn partition_primary<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
@@ -391,8 +394,8 @@ where
     match consumer.kind {
         KIND_CONSUMER_GROUP => {}
         KIND_EXTERNAL_GROUP => {
-            partition_id.ok_or(IggyError::InvalidIdentifier)?;
-            resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
+            let _: u32 = partition_id.ok_or(IggyError::InvalidIdentifier)?;
+            let _: u64 = resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
             return Ok(());
         }
         _ => return Ok(()),
@@ -410,7 +413,7 @@ where
             false,
         )
     else {
-        resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
+        let _: u64 = resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
         return Err(IggyError::ConsumerGroupPartitionNotOwned(
             client_id,
             partition_id,
@@ -484,6 +487,10 @@ fn topic_not_found(stream_id: &WireIdentifier, topic_id: &WireIdentifier) -> Igg
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{

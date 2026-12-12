@@ -159,7 +159,16 @@ async fn completed_commit_publishes_while_one_slot_is_held_and_another_job_waits
                 }
             }
             partitions::PartitionIoStep::Progress => {}
-            _ => panic!("offset commit must reach its directory sync"),
+            partitions::PartitionIoStep::WireActions(_)
+            | partitions::PartitionIoStep::Pending
+            | partitions::PartitionIoStep::Transition(_)
+            | partitions::PartitionIoStep::PrimaryTransfer(_)
+            | partitions::PartitionIoStep::ViewApplied { .. }
+            | partitions::PartitionIoStep::QuarantineFinished(_)
+            | partitions::PartitionIoStep::TransferReady
+            | partitions::PartitionIoStep::InstallFinished { .. } => {
+                panic!("offset commit must reach its directory sync")
+            }
         }
     }
     assert!(files_complete);
@@ -283,7 +292,6 @@ async fn held_materialization_and_offset_jobs_allow_other_partition_progress_and
     }
 }
 
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 async fn held_file_job_allows_progress(operation: Operation, durability: Durability) {
     let directory = tempfile::tempdir().unwrap();
     let bus = Rc::new(IggyMessageBus::new(0));
@@ -308,26 +316,7 @@ async fn held_file_job_allows_progress(operation: Operation, durability: Durabil
     });
     let (log_path, index_path) =
         attach_segment_files(partition, directory.path(), durability.is_persisted()).await;
-    let request = if operation == Operation::StoreConsumerOffset {
-        let dirs = [
-            "consumer_offsets",
-            "consumer_group_offsets",
-            "external_group_offsets",
-        ]
-        .map(|name| directory.path().join(name).to_str().unwrap().to_owned());
-        for dir in &dirs {
-            std::fs::create_dir(dir).unwrap();
-        }
-        partition.configure_consumer_offset_storage(
-            dirs,
-            ConsumerOffsets::new(),
-            ConsumerGroupOffsets::new(),
-        );
-        partition.stats.increment_messages_count(1);
-        store_request(namespace, AckLevel::NoAck)
-    } else {
-        send_request(namespace, 1)
-    };
+    let request = held_job_request(operation, namespace, partition, directory.path());
     let (reply, first) = consensus::oneshot_channel();
     partitions.on_request_with_reply(request, Some(reply)).await;
     let mut first = std::pin::pin!(first);
@@ -397,6 +386,37 @@ async fn held_file_job_allows_progress(operation: Operation, durability: Durabil
         assert!(std::fs::metadata(index_path).unwrap().len() > 0);
     } else {
         assert!(directory.path().join("consumer_offsets/1").is_file());
+    }
+}
+
+/// The request of `operation` to `partition`. A consumer offset store first
+/// gives the partition its offset directories under `directory` and one
+/// message to store an offset for.
+fn held_job_request(
+    operation: Operation,
+    namespace: IggyNamespace,
+    partition: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
+    directory: &Path,
+) -> Message<RoutedRequestHeader> {
+    if operation == Operation::StoreConsumerOffset {
+        let dirs = [
+            "consumer_offsets",
+            "consumer_group_offsets",
+            "external_group_offsets",
+        ]
+        .map(|name| directory.join(name).to_str().unwrap().to_owned());
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        partition.configure_consumer_offset_storage(
+            dirs,
+            ConsumerOffsets::new(),
+            ConsumerGroupOffsets::new(),
+        );
+        partition.stats.increment_messages_count(1);
+        store_request(namespace, AckLevel::NoAck)
+    } else {
+        send_request(namespace, 1)
     }
 }
 
@@ -1802,7 +1822,6 @@ async fn given_deleted_owner_when_file_job_times_out_should_stop_the_node() {
     );
 }
 
-#[allow(clippy::future_not_send)]
 async fn capture_first_write(
     owner: &IoTestShard,
 ) -> (usize, partitions::CapturedPartitionIo<HeldSuperblock>) {
@@ -1833,7 +1852,16 @@ async fn capture_first_write(
                 return (slot, captured);
             }
             partitions::PartitionIoStep::Progress => {}
-            _ => panic!("first send must reach its reservation write"),
+            partitions::PartitionIoStep::WireActions(_)
+            | partitions::PartitionIoStep::Pending
+            | partitions::PartitionIoStep::Transition(_)
+            | partitions::PartitionIoStep::PrimaryTransfer(_)
+            | partitions::PartitionIoStep::ViewApplied { .. }
+            | partitions::PartitionIoStep::QuarantineFinished(_)
+            | partitions::PartitionIoStep::TransferReady
+            | partitions::PartitionIoStep::InstallFinished { .. } => {
+                panic!("first send must reach its reservation write")
+            }
         }
     }
     panic!("reservation did not reach file execution");

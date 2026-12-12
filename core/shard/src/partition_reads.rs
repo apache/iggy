@@ -40,6 +40,10 @@ use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+/// The targets of a readiness wait and the partitions that it watches, by the
+/// shard that evaluates them.
+type ReadinessEvaluators = BTreeMap<u16, (Vec<ReadinessTarget>, Vec<IggyNamespace>)>;
+
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
     B: MessageBus + 'static,
@@ -55,7 +59,6 @@ where
     /// `LIST_CLIENTS_GATHER_TIMEOUT` is skipped and the partial result is
     /// logged, so one wedged shard cannot hang the read. Callers should
     /// treat the result as best-effort-complete.
-    #[allow(clippy::future_not_send)]
     pub async fn list_all_clients(&self) -> Vec<ConnectedClientInfo> {
         self.gather_clients().await.clients
     }
@@ -63,7 +66,6 @@ where
     /// Count every shard's connected clients, bounded like
     /// [`Self::list_all_clients`]. Each shard replies with one number, so the
     /// periodic readers build no client records.
-    #[allow(clippy::future_not_send)]
     pub async fn count_all_clients(&self) -> usize {
         let (count, _complete) = self
             .gather_replies(ListClientsReply::Count, 0usize, |count, shard_clients| {
@@ -74,18 +76,15 @@ where
     }
 
     /// Gather administrative client details with completeness information.
-    #[allow(clippy::future_not_send)]
     pub async fn gather_clients(&self) -> GatheredClients {
         self.gather_client_info(ListClientsReply::Clients).await
     }
 
     /// Gather bound session identities with completeness information for expiry decisions.
-    #[allow(clippy::future_not_send)]
     pub async fn gather_consumer_sessions(&self) -> GatheredClients<ConsumerSession> {
         self.gather_client_info(ListClientsReply::Sessions).await
     }
 
-    #[allow(clippy::future_not_send)]
     async fn gather_client_info<ClientInfo: Send + 'static>(
         &self,
         reply: fn(Sender<Vec<ClientInfo>>) -> ListClientsReply,
@@ -96,7 +95,6 @@ where
 
     /// Broadcast one [`LifecycleFrame::ListClients`] and fold each shard's
     /// reply into `gathered`. The flag is false if a shard did not answer.
-    #[allow(clippy::future_not_send)]
     async fn gather_replies<Reply: Send + 'static, Gathered>(
         &self,
         reply: fn(Sender<Reply>) -> ListClientsReply,
@@ -186,7 +184,6 @@ where
     /// admit an automatic commit. Callers must not treat a missing reply as an
     /// accepted empty poll or as evidence that retrying cannot advance progress
     /// again.
-    #[allow(clippy::future_not_send)]
     pub async fn partition_read(
         &self,
         namespace: IggyNamespace,
@@ -205,7 +202,6 @@ where
     /// hold one reply margin before that, so its answer still reaches the
     /// requester, and after [`PARTITION_BUILD_HOLD`] at the latest. The wait
     /// for the reply of a read that is not deferred ends with the budget too.
-    #[allow(clippy::future_not_send)]
     pub async fn partition_read_budgeted(
         &self,
         namespace: IggyNamespace,
@@ -235,7 +231,6 @@ where
     /// [`Self::partition_read`] with the end of a hold of `read`, see
     /// [`LifecycleFrame::PartitionRead`], and the reply budget of a read that
     /// is not deferred.
-    #[allow(clippy::future_not_send)]
     async fn partition_read_held(
         &self,
         namespace: IggyNamespace,
@@ -269,7 +264,6 @@ where
 
     /// Sends `read` and waits for its reply for `timeout` at most. See
     /// [`Self::partition_read`] for the reply.
-    #[allow(clippy::future_not_send)]
     async fn partition_read_within(
         &self,
         namespace: IggyNamespace,
@@ -307,8 +301,8 @@ where
         }
     }
 
-    /// [`PartitionRead::ConsumerOffsetOnPrimary`] for each of `reads`, in
-    /// order. The partitions that this shard owns are read in place, unless
+    /// [`PartitionRead::ConsumerOffsetOnPrimary`] for each of `offset_reads`,
+    /// in order. The partitions that this shard owns are read in place, unless
     /// one cannot serve yet and `hold_until` leaves time to hold it. The others
     /// go in one frame for each owner shard, all at once.
     ///
@@ -323,10 +317,9 @@ where
     /// A namespace that no shard owns, or an inbox that refuses the frame,
     /// returns [`PartitionReadReply::Rejected`] with
     /// [`IggyError::TransientNotAccepted`].
-    #[allow(clippy::future_not_send)]
     pub async fn consumer_offsets_on_primary(
         &self,
-        reads: Vec<ConsumerOffsetRead>,
+        offset_reads: Vec<ConsumerOffsetRead>,
         OffsetReadDeadlines {
             hold_until,
             answer_by,
@@ -339,13 +332,14 @@ where
             hold_until <= answer_by,
             "hold_until {hold_until} is after answer_by {answer_by}"
         );
-        let mut replies: Vec<Option<PartitionReadReply>> =
-            std::iter::repeat_with(|| None).take(reads.len()).collect();
+        let mut replies: Vec<Option<PartitionReadReply>> = std::iter::repeat_with(|| None)
+            .take(offset_reads.len())
+            .collect();
         let mut owners: BTreeMap<u16, (Vec<usize>, Vec<ConsumerOffsetRead>)> = BTreeMap::new();
         // The first reads of a fetch leave no time for a hold. They are read
         // in place, without the lookups that tell whether a partition can serve.
         let holdable = hold_until > self.bus.monotonic_micros();
-        for (index, read) in reads.into_iter().enumerate() {
+        for (index, read) in offset_reads.into_iter().enumerate() {
             match self.read_owner(read.namespace) {
                 // A read whose partition cannot serve yet goes through the
                 // inbox, where it is held.
@@ -426,7 +420,6 @@ where
     /// reply. A namespace that no shard owns, or an inbox that refuses the
     /// frame, returns [`PartitionReadReply::Rejected`] with
     /// [`IggyError::TransientNotAccepted`].
-    #[allow(clippy::future_not_send)]
     pub async fn deferred_read(
         &self,
         namespace: IggyNamespace,
@@ -541,12 +534,11 @@ where
     /// or within `admission_wait` when the caller gives a shorter one,
     /// returns `ShardCommunicationError`, unless another target is ready.
     /// The wait then returns the ready targets of the evaluators that answered.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub async fn wait_for_messages(
         &self,
         context: DeferredPollContext,
         targets: Vec<ReadinessTarget>,
-        wait: std::time::Duration,
+        max_wait: std::time::Duration,
         min_count: u32,
         admission_wait: Option<std::time::Duration>,
     ) -> Result<Vec<ReadyTarget>, IggyError>
@@ -554,7 +546,7 @@ where
         M: StreamsFrontend,
     {
         let now = self.bus.monotonic_micros();
-        let deadline = u64::try_from(wait.as_micros())
+        let deadline = u64::try_from(max_wait.as_micros())
             .ok()
             .and_then(|wait| now.checked_add(wait))
             .ok_or(IggyError::InvalidCommand)?;
@@ -563,127 +555,18 @@ where
         // A zero wait asks the owners, so that its answer covers every commit
         // that its client saw acknowledged. A `Next` start needs the stored
         // offset, which only the owner holds.
-        let mirrors = !wait.is_zero();
-        let mut evaluators: BTreeMap<u16, (Vec<ReadinessTarget>, Vec<IggyNamespace>)> =
-            BTreeMap::new();
-        let mut snapshots = Vec::new();
-        for target in targets {
-            let owner = self
-                .read_owner(target.namespace)
-                .ok_or(IggyError::TransientNotAccepted)?;
-            let mirrorable =
-                mirrors && owner != self.id && target.strategy.kind == PollingKind::Offset;
-            let mirror = if mirrorable {
-                self.mirror_use(owner, &target, context.primary, now)
-            } else {
-                MirrorUse::Owner
-            };
-            let shard = match mirror {
-                MirrorUse::Owner => owner,
-                MirrorUse::Current => self.id,
-                MirrorUse::Snapshot { pushes } => {
-                    snapshots.push((target.clone(), pushes));
-                    self.id
-                }
-            };
-            let (targets, watched) = evaluators.entry(shard).or_default();
-            if mirrorable && shard == owner {
-                watched.push(target.namespace);
-            }
-            targets.push(target);
-        }
-        // An evaluator answers at admission and at most once more.
-        let (reply, replies) = channel::<PartitionReadReply>(2 * evaluators.len());
+        let mirrors = !max_wait.is_zero();
+        let (evaluators, snapshots) =
+            self.readiness_evaluators(targets, mirrors, context.primary, now)?;
+        let (replies, admitting) =
+            self.send_readiness_waits(&context, evaluators, deadline, min_count, now)?;
         let mut parked = ParkedReadiness {
             senders: &self.senders,
             waiters: BTreeMap::new(),
         };
-        let mut admitting = BTreeSet::new();
-        for (shard, (targets, watched)) in evaluators {
-            let watch = (!watched.is_empty()).then(|| self.next_readiness_watch());
-            let wait = ReadinessWait {
-                context: context.clone(),
-                targets,
-                deadline,
-                min_count: if shard == self.id {
-                    min_count
-                } else {
-                    ANY_MESSAGE
-                },
-            };
-            if shard == self.id {
-                // The targets of this shard need no trip through its own inbox.
-                self.admit_readiness_wait(wait, &reply, watch);
-            } else {
-                let frame = ShardFrame::lifecycle(LifecycleFrame::ReadinessWait {
-                    wait: Box::new(wait),
-                    reply: reply.clone(),
-                    watch,
-                });
-                self.senders
-                    .get(usize::from(shard))
-                    .ok_or(IggyError::TransientNotAccepted)?
-                    .try_send(frame)
-                    .map_err(|_| IggyError::TransientNotAccepted)?;
-            }
-            if let Some(watch) = watch {
-                self.mirror_partitions(shard, watch.seq, &watched, now);
-            }
-            admitting.insert(shard);
-        }
-        drop(reply);
-        let mut ready = Vec::new();
-        // After the end, the answers that already came still count.
-        let mut ended = false;
-        loop {
-            let reply = if ended {
-                match replies.try_recv() {
-                    Ok(reply) => reply,
-                    Err(_) => break,
-                }
-            } else {
-                let now = self.bus.monotonic_micros();
-                let until = |end: u64| std::time::Duration::from_micros(end.saturating_sub(now));
-                let mut budget = until(deadline);
-                // Every admission answer counts, even after a short wait
-                // expires, but the caller cannot wait for one past its bound.
-                if !admitting.is_empty() {
-                    budget = budget.max(PARTITION_READ_TIMEOUT);
-                    if let Some(end) = admission_end {
-                        budget = budget.min(until(end));
-                    }
-                }
-                match bus_timeout(&self.bus, budget, replies.recv()).await {
-                    Some(Ok(reply)) => reply,
-                    // An evaluator without data drops its expired waiter
-                    // without an answer.
-                    Some(Err(_)) | None if admitting.is_empty() || !ready.is_empty() => {
-                        ended = true;
-                        continue;
-                    }
-                    Some(Err(_)) | None => return Err(IggyError::ShardCommunicationError),
-                }
-            };
-            match reply {
-                PartitionReadReply::Ready {
-                    shard,
-                    parked: waiter,
-                    partitions,
-                } => {
-                    if admitting.remove(&shard) {
-                        if let Some(waiter) = waiter {
-                            parked.waiters.insert(shard, waiter);
-                        }
-                    } else {
-                        parked.waiters.remove(&shard);
-                    }
-                    ready.extend(partitions);
-                    ended |= admitting.is_empty() && !ready.is_empty();
-                }
-                PartitionReadReply::Rejected(error) => return Err(error),
-                _ => return Err(IggyError::ShardCommunicationError),
-            }
-        }
+        let mut ready = self
+            .collect_readiness(&replies, admitting, &mut parked, deadline, admission_end)
+            .await?;
         if let Some(waiter) = parked.waiters.remove(&self.id) {
             ready.extend(self.take_readiness_wait(waiter)?);
         }
@@ -725,6 +608,179 @@ where
                 ready.extend(owned);
             }
             self.hold_mirrors(namespaces);
+        }
+        Ok(ready)
+    }
+
+    /// The shard that evaluates each of `requested`, with the targets and the
+    /// watched partitions of each, and the targets that a mirror snapshot
+    /// evaluates on this shard, with the push that the snapshot is from.
+    fn readiness_evaluators(
+        &self,
+        requested: Vec<ReadinessTarget>,
+        mirrors: bool,
+        primary: bool,
+        now: u64,
+    ) -> Result<(ReadinessEvaluators, Vec<(ReadinessTarget, u64)>), IggyError>
+    where
+        M: StreamsFrontend,
+    {
+        let mut evaluators: ReadinessEvaluators = BTreeMap::new();
+        let mut snapshots = Vec::new();
+        for target in requested {
+            let owner = self
+                .read_owner(target.namespace)
+                .ok_or(IggyError::TransientNotAccepted)?;
+            let mirrorable =
+                mirrors && owner != self.id && target.strategy.kind == PollingKind::Offset;
+            let mirror = if mirrorable {
+                self.mirror_use(owner, &target, primary, now)
+            } else {
+                MirrorUse::Owner
+            };
+            let shard = match mirror {
+                MirrorUse::Owner => owner,
+                MirrorUse::Current => self.id,
+                MirrorUse::Snapshot { pushes } => {
+                    snapshots.push((target.clone(), pushes));
+                    self.id
+                }
+            };
+            let (targets, watched) = evaluators.entry(shard).or_default();
+            if mirrorable && shard == owner {
+                watched.push(target.namespace);
+            }
+            targets.push(target);
+        }
+        Ok((evaluators, snapshots))
+    }
+
+    /// Admits the wait of each evaluator: in place on this shard, and through
+    /// the inbox of each other one. Returns the channel of their answers and
+    /// the evaluators whose answer at admission has yet to come.
+    fn send_readiness_waits(
+        &self,
+        context: &DeferredPollContext,
+        evaluators: ReadinessEvaluators,
+        deadline: u64,
+        min_count: u32,
+        now: u64,
+    ) -> Result<(Receiver<PartitionReadReply>, BTreeSet<u16>), IggyError>
+    where
+        M: StreamsFrontend,
+    {
+        // An evaluator answers at admission and at most once more.
+        let (reply, replies) = channel::<PartitionReadReply>(2 * evaluators.len());
+        let mut admitting = BTreeSet::new();
+        for (shard, (targets, watched)) in evaluators {
+            let watch = (!watched.is_empty()).then(|| self.next_readiness_watch());
+            let wait = ReadinessWait {
+                context: context.clone(),
+                targets,
+                deadline,
+                min_count: if shard == self.id {
+                    min_count
+                } else {
+                    ANY_MESSAGE
+                },
+            };
+            if shard == self.id {
+                // The targets of this shard need no trip through its own inbox.
+                self.admit_readiness_wait(wait, &reply, watch);
+            } else {
+                let frame = ShardFrame::lifecycle(LifecycleFrame::ReadinessWait {
+                    wait: Box::new(wait),
+                    reply: reply.clone(),
+                    watch,
+                });
+                self.senders
+                    .get(usize::from(shard))
+                    .ok_or(IggyError::TransientNotAccepted)?
+                    .try_send(frame)
+                    .map_err(|_| IggyError::TransientNotAccepted)?;
+            }
+            if let Some(watch) = watch {
+                self.mirror_partitions(shard, watch.seq, &watched, now);
+            }
+            let _: bool = admitting.insert(shard);
+        }
+        drop(reply);
+        Ok((replies, admitting))
+    }
+
+    /// The targets that the evaluators found ready, until the wait ends. An
+    /// evaluator that parks a waiter goes to `parked`, which cancels it when
+    /// the wait is over.
+    async fn collect_readiness(
+        &self,
+        replies: &Receiver<PartitionReadReply>,
+        mut admitting: BTreeSet<u16>,
+        parked: &mut ParkedReadiness<'_>,
+        deadline: u64,
+        admission_end: Option<u64>,
+    ) -> Result<Vec<ReadyTarget>, IggyError> {
+        let mut ready = Vec::new();
+        // After the end, the answers that already came still count.
+        let mut ended = false;
+        loop {
+            let reply = if ended {
+                match replies.try_recv() {
+                    Ok(reply) => reply,
+                    Err(_) => break,
+                }
+            } else {
+                let now = self.bus.monotonic_micros();
+                let until = |end: u64| std::time::Duration::from_micros(end.saturating_sub(now));
+                let mut budget = until(deadline);
+                // Every admission answer counts, even after a short wait
+                // expires, but the caller cannot wait for one past its bound.
+                if !admitting.is_empty() {
+                    budget = budget.max(PARTITION_READ_TIMEOUT);
+                    if let Some(end) = admission_end {
+                        budget = budget.min(until(end));
+                    }
+                }
+                match bus_timeout(&self.bus, budget, replies.recv()).await {
+                    Some(Ok(reply)) => reply,
+                    // An evaluator without data drops its expired waiter
+                    // without an answer.
+                    Some(Err(_)) | None if admitting.is_empty() || !ready.is_empty() => {
+                        ended = true;
+                        continue;
+                    }
+                    Some(Err(_)) | None => return Err(IggyError::ShardCommunicationError),
+                }
+            };
+            match reply {
+                PartitionReadReply::Ready {
+                    shard,
+                    parked: waiter,
+                    partitions,
+                } => {
+                    if admitting.remove(&shard) {
+                        if let Some(waiter) = waiter {
+                            let _: Option<u64> = parked.waiters.insert(shard, waiter);
+                        }
+                    } else {
+                        let _: Option<u64> = parked.waiters.remove(&shard);
+                    }
+                    ready.extend(partitions);
+                    ended |= admitting.is_empty() && !ready.is_empty();
+                }
+                PartitionReadReply::Rejected(error) => return Err(error),
+                PartitionReadReply::Primary { .. }
+                | PartitionReadReply::SessionsRetired(_)
+                | PartitionReadReply::RetirementDebt(_)
+                | PartitionReadReply::SessionRetirementFailed { .. }
+                | PartitionReadReply::Poll { .. }
+                | PartitionReadReply::ConsumerOffset { .. }
+                | PartitionReadReply::ConsumerOffsets(_)
+                | PartitionReadReply::GroupOffsetState { .. }
+                | PartitionReadReply::SegmentDeleteOffset { .. }
+                | PartitionReadReply::NotFound => {
+                    return Err(IggyError::ShardCommunicationError);
+                }
+            }
         }
         Ok(ready)
     }
@@ -809,7 +865,6 @@ where
     /// timeout warning fires once per stall episode, reset by the next reply
     /// that does arrive: one wedged group would otherwise log a line per
     /// request, and the counter carries the volume.
-    #[allow(clippy::future_not_send)]
     pub async fn await_partition_submit(
         &self,
         ticket: PartitionSubmitTicket,

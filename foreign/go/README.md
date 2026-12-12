@@ -532,6 +532,14 @@ IGGY_TCP_ADDRESS=127.0.0.1:8090 go test ./tests
 Add `IGGY_TCP_TLS_ENABLED=true` to run the TLS cases against a server started
 with `IGGY_TCP_TLS_ENABLED=true` and the certificate pair in `core/certs`.
 
+The TCP suite in `tests/tcp_test` also needs the root credentials. It skips
+when `IGGY_TCP_TLS_ENABLED` is `true`, because its client dials plaintext:
+
+```bash
+IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy \
+  go test ./tests/tcp_test
+```
+
 From the repository root, the integration harness builds a three-node fixture,
 seeds messages, moves metadata leadership independently of the partition
 primary, and runs the Go regression. It requires Go on `PATH`:

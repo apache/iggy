@@ -36,6 +36,7 @@
 //! again: its records can then land twice, which neither reader minds.
 
 use std::collections::VecDeque;
+use std::collections::vec_deque::Drain;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -251,7 +252,7 @@ fn next_send(pending: &mut VecDeque<Record>, max_bytes: u64) -> (Vec<IggyMessage
         }
         taken += 1;
     }
-    pending.drain(..taken);
+    let _: Drain<'_, Record> = pending.drain(..taken);
     (messages, taken)
 }
 
@@ -345,7 +346,8 @@ impl IggyBridge {
     /// [`BridgeError::Timeout`] when a call fails, which a retry can fix.
     pub async fn prepare_consumer_offsets(&self) -> Result<(), BridgeError> {
         if self.serves_consumer_offsets() {
-            self.consumer_offsets
+            let _: &OffsetsFeed = self
+                .consumer_offsets
                 .get_or_try_init(|| self.start_consumer_offsets())
                 .await?;
         }
@@ -485,7 +487,11 @@ fn prepare_call_failed(call: CoordinatorLogCall, stream: &str, source: BridgeErr
             "manage_topics on stream '{stream}', or an operator creates the topic and grants the \
              user read_topics, poll_messages and send_messages on it"
         ),
-        _ => format!("read_topics, poll_messages and send_messages on stream '{stream}' or on it"),
+        CoordinatorLogCall::ReadTopic
+        | CoordinatorLogCall::ReadGroup
+        | CoordinatorLogCall::CreateGroup => {
+            format!("read_topics, poll_messages and send_messages on stream '{stream}' or on it")
+        }
     };
     BridgeError::InvalidConfig(format!(
         "cannot {call} '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' for {CONSUMER_OFFSETS_TOPIC}: \

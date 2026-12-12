@@ -48,8 +48,11 @@ struct TestTopicCreateCmd {
 }
 
 impl TestTopicCreateCmd {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one field of the test case, so a params struct would repeat the case struct"
+    )]
+    const fn new(
         stream_id: u32,
         stream_name: String,
         topic_name: String,
@@ -78,7 +81,7 @@ impl TestTopicCreateCmd {
         match self.using_identifier {
             TestStreamId::Numeric => args.extend(vec![format!("{}", self.stream_id)]),
             TestStreamId::Named => args.extend(vec![self.stream_name.clone()]),
-        };
+        }
 
         args.push(self.topic_name.clone());
         args.push(format!("{}", self.partitions_count));
@@ -126,11 +129,10 @@ impl IggyCmdTestCase for TestTopicCreateCmd {
         let partitions_count = self.partitions_count;
         let topic_name = &self.topic_name;
         let compression_algorithm = &self.compression_algorithm;
-        let message_expiry = (match &self.message_expiry {
-            Some(value) => value.join(" "),
-            None => IggyExpiry::ServerDefault.to_string(),
-        })
-        .to_string();
+        let message_expiry = self.message_expiry.as_ref().map_or_else(
+            || IggyExpiry::ServerDefault.to_string(),
+            |value| value.join(" "),
+        );
 
         let max_topic_size = self.max_topic_size.to_string();
 
@@ -208,7 +210,7 @@ pub async fn should_be_successful() {
             String::from("main"),
             String::from("sync"),
             1,
-            Default::default(),
+            CompressionAlgorithm::default(),
             None,
             MaxTopicSize::ServerDefault,
             TestStreamId::Named,
@@ -220,7 +222,7 @@ pub async fn should_be_successful() {
             String::from("testing"),
             String::from("topic"),
             5,
-            Default::default(),
+            CompressionAlgorithm::default(),
             None,
             MaxTopicSize::ServerDefault,
             TestStreamId::Named,
@@ -232,7 +234,7 @@ pub async fn should_be_successful() {
             String::from("prod"),
             String::from("named"),
             1,
-            Default::default(),
+            CompressionAlgorithm::default(),
             Some(vec![String::from("3days"), String::from("5s")]),
             MaxTopicSize::Unlimited,
             TestStreamId::Named,
@@ -244,7 +246,7 @@ pub async fn should_be_successful() {
             String::from("big"),
             String::from("probe"),
             2,
-            Default::default(),
+            CompressionAlgorithm::default(),
             Some(vec![
                 String::from("1day"),
                 String::from("1h"),
@@ -260,10 +262,10 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["topic", "create", "--help"],
             format!(
                 r#"Create topic with given name, number of partitions, compression algorithm and expiry time for given stream ID
@@ -342,16 +344,16 @@ Options:
           Print help (see a summary with '-h')
 "#,
         )))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["topic", "create", "-h"],
             format!(
                 r#"Create topic with given name, number of partitions, compression algorithm and expiry time for given stream ID
@@ -377,5 +379,5 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }

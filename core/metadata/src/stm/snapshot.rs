@@ -28,13 +28,13 @@ use crate::stm::segment::StreamSegmentRef;
 use crate::stm::stream::{Stream, StreamsCapture, StreamsEncoder, StreamsSnapshot};
 use crate::stm::user::{UsersEncoder, UsersSnapshot};
 
-/// The snapshot format version written by this build.
+/// The snapshot format written before the metadata activation barrier.
 ///
 /// Each version identifies a serialized shape and its invariants. Bump it when
 /// fields change, including nested fields: `MessagePack` encodes structs
 /// positionally, so a layout change can reinterpret bytes without an error.
 ///
-/// [`MetadataSnapshot::decode`] accepts versions 21 through 24. It checks the
+/// [`MetadataSnapshot::decode`] accepts versions 21 through 26. It checks the
 /// version before deserializing the payload.
 ///
 /// Version 2: `status` sits at reply-header offset 216 (version 1 carried a
@@ -118,6 +118,8 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// topics a recovery restored, as a trailing, defaulted field, so versions 21
 /// through 24 stay readable.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 25;
+/// Metadata format after the ordered activation barrier.
+pub const ACTIVATED_SNAPSHOT_FORMAT_VERSION: u32 = 26;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -167,6 +169,13 @@ pub enum SnapshotError {
     MissingClientTable,
     /// I/O error during snapshot persist/load.
     Io(std::io::Error),
+    /// A segment listed by the snapshot could not be loaded.
+    ReferencedSegment {
+        /// Path of the segment named by the snapshot.
+        path: std::path::PathBuf,
+        /// Reason the segment could not be read or decoded.
+        source: Box<Self>,
+    },
     /// I/O error during a specific stage of snapshot persistence.
     /// The caller can inspect the stage to decide whether to retry
     /// (e.g. `Rename`) or start from scratch (e.g. `Write`, `Sync`).
@@ -262,6 +271,13 @@ impl fmt::Display for SnapshotError {
             Self::ClientTable(e) => write!(f, "snapshot client table is invalid: {e}"),
             Self::MissingClientTable => write!(f, "snapshot client table is missing"),
             Self::Io(e) => write!(f, "snapshot I/O error: {e}"),
+            Self::ReferencedSegment { path, source } => {
+                write!(
+                    f,
+                    "referenced metadata segment {}: {source}",
+                    path.display()
+                )
+            }
             Self::Persist { stage, source } => {
                 write!(f, "snapshot persist failed at {stage:?} stage: {source}")
             }
@@ -324,6 +340,7 @@ impl std::error::Error for SnapshotError {
             Self::Deserialize(e) => Some(e),
             Self::ClientTable(e) => Some(e),
             Self::Io(e) | Self::Persist { source: e, .. } => Some(e),
+            Self::ReferencedSegment { source, .. } => Some(source.as_ref()),
             Self::InvalidState(..)
             | Self::ChecksumMismatch { .. }
             | Self::MissingClientTable
@@ -445,7 +462,7 @@ impl MetadataSnapshot {
     ///
     /// # Errors
     /// [`SnapshotError::UnsupportedFormatVersion`] when the stamped version is
-    /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`SNAPSHOT_FORMAT_VERSION`],
+    /// outside [`MIN_READABLE_SNAPSHOT_FORMAT_VERSION`]..=[`ACTIVATED_SNAPSHOT_FORMAT_VERSION`],
     /// or [`SnapshotError::Deserialize`] if `MessagePack` deserialization fails.
     /// [`SnapshotError::InvalidState`] for a root that lists segment files and
     /// for state that does not restore.
@@ -511,6 +528,15 @@ impl MetadataSnapshot {
     /// Every restore validates first, so the refusal of listed segment files
     /// here keeps a root from restoring as an empty catalog.
     pub(crate) fn validate(&self) -> Result<(), SnapshotError> {
+        let activated = self
+            .streams
+            .as_ref()
+            .is_some_and(|streams| streams.cluster.activation.requires_activated_snapshot());
+        if activated != (self.version == ACTIVATED_SNAPSHOT_FORMAT_VERSION) {
+            return Err(SnapshotError::InvalidState(
+                "snapshot reader version disagrees with the metadata activation barrier",
+            ));
+        }
         if let Some(streams) = &self.streams {
             streams.validate_segments_folded()?;
         }
@@ -525,9 +551,30 @@ impl MetadataSnapshot {
             streams.validate_partition_members()?;
             streams.validate_partition_order()?;
             streams.cluster.validate()?;
+            if streams
+                .cluster
+                .activation
+                .latest()
+                .is_some_and(|generation| generation.updated_op > self.sequence_number)
+            {
+                return Err(SnapshotError::InvalidState(
+                    "release activation history extends past the checkpoint",
+                ));
+            }
             streams.validate_partition_moves()?;
+            streams.validate_activation_inventory()?;
         }
         self.change_log.validate(self.sequence_number)
+    }
+
+    pub(crate) fn stamp_activation_floor(&mut self) {
+        if self
+            .streams
+            .as_ref()
+            .is_some_and(|streams| streams.cluster.activation.requires_activated_snapshot())
+        {
+            self.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION;
+        }
     }
 }
 
@@ -895,12 +942,13 @@ pub fn peek_sequence_number(encoded: &[u8]) -> Result<u64, SnapshotError> {
 }
 
 fn ensure_readable_format_version(version: u32) -> Result<(), SnapshotError> {
-    if (MIN_READABLE_SNAPSHOT_FORMAT_VERSION..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
+    if (MIN_READABLE_SNAPSHOT_FORMAT_VERSION..=ACTIVATED_SNAPSHOT_FORMAT_VERSION).contains(&version)
+    {
         Ok(())
     } else {
         Err(SnapshotError::UnsupportedFormatVersion {
             found: version,
-            expected: SNAPSHOT_FORMAT_VERSION,
+            expected: ACTIVATED_SNAPSHOT_FORMAT_VERSION,
         })
     }
 }
@@ -1130,7 +1178,7 @@ macro_rules! impl_fill_restore {
                     })?;
                     $(let snap = snap.$index(snapshot);)?
                     self.inner
-                        .try_apply([<$wrapper Command>]::RestoreSnapshot(snap, snapshot.sequence_number))
+                        .try_apply([<$wrapper Command>]::RestoreSnapshot(Box::new(snap), snapshot.sequence_number))
                         .map_err(|err| {
                             SnapshotError::Io(std::io::Error::other(format!(
                                 "in-place restore on a reader-only state machine: {err}"
@@ -1847,11 +1895,11 @@ pub(crate) mod tests {
     #[test]
     fn given_unreadable_layout_when_peeking_sequence_number_should_refuse_it() {
         let mut foreign = MetadataSnapshot::new(3);
-        foreign.version = SNAPSHOT_FORMAT_VERSION + 1;
+        foreign.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
         assert!(matches!(
             peek_sequence_number(&foreign.encode().unwrap()),
             Err(SnapshotError::UnsupportedFormatVersion { found, .. })
-                if found == SNAPSHOT_FORMAT_VERSION + 1
+                if found == ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1
         ));
 
         // Two elements, then a value that a reader ignoring the length would take
@@ -1934,7 +1982,7 @@ pub(crate) mod tests {
         assert!(matches!(
             MetadataSnapshot::decode(&encoded),
             Err(SnapshotError::UnsupportedFormatVersion { found, expected })
-                if found == INDEPENDENT_OWNER_GENERATION_FORMAT && expected == SNAPSHOT_FORMAT_VERSION
+                if found == INDEPENDENT_OWNER_GENERATION_FORMAT && expected == ACTIVATED_SNAPSHOT_FORMAT_VERSION
         ));
     }
 
@@ -2582,9 +2630,9 @@ pub(crate) mod tests {
     fn decode_refuses_any_format_version_outside_the_readable_window() {
         // The stamps that this build reads, as literals: a change of either
         // bound must be a decision, not a side effect.
-        const READABLE: std::ops::RangeInclusive<u32> = 21..=25;
+        const READABLE: std::ops::RangeInclusive<u32> = 21..=26;
         // Version 0 is what a zeroed or absent stamp reads as.
-        for stamp in [0, 20, 21, 22, 23, 24, 25, 26] {
+        for stamp in [0, 20, 21, 22, 23, 24, 25, 27] {
             let mut snapshot = MetadataSnapshot::new(9);
             snapshot.version = stamp;
             let encoded = snapshot.encode().unwrap();
@@ -2600,7 +2648,7 @@ pub(crate) mod tests {
                         "refused a snapshot stamped {stamp}"
                     );
                     assert_eq!(found, stamp);
-                    assert_eq!(expected, SNAPSHOT_FORMAT_VERSION);
+                    assert_eq!(expected, ACTIVATED_SNAPSHOT_FORMAT_VERSION);
                 }
                 other => panic!("stamped {stamp}: {other:?}"),
             }
@@ -2615,7 +2663,7 @@ pub(crate) mod tests {
         // misparse. Emulated by appending an element, which is what a field append
         // looks like on the wire.
         let mut snapshot = MetadataSnapshot::new(4);
-        snapshot.version = SNAPSHOT_FORMAT_VERSION + 1;
+        snapshot.version = ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1;
         let current = snapshot.encode().unwrap();
         assert_eq!(current[0] & 0xf0, 0x90, "expected a msgpack fixarray");
         let mut future = vec![0x90 | ((current[0] & 0x0f) + 1)];
@@ -2624,7 +2672,7 @@ pub(crate) mod tests {
 
         match MetadataSnapshot::decode(&future) {
             Err(SnapshotError::UnsupportedFormatVersion { found, .. }) => {
-                assert_eq!(found, SNAPSHOT_FORMAT_VERSION + 1);
+                assert_eq!(found, ACTIVATED_SNAPSHOT_FORMAT_VERSION + 1);
             }
             other => panic!("expected an unsupported-version refusal, got {other:?}"),
         }

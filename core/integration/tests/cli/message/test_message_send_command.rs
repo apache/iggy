@@ -40,9 +40,9 @@ enum PartitionSelection {
 impl PartitionSelection {
     fn to_args(&self) -> Vec<String> {
         match self {
-            PartitionSelection::Balanced => vec![],
-            PartitionSelection::Id(id) => vec!["-p".into(), format!("{}", id)],
-            PartitionSelection::Key(key) => vec!["-m".into(), key.clone()],
+            Self::Balanced => vec![],
+            Self::Id(id) => vec!["-p".into(), format!("{}", id)],
+            Self::Key(key) => vec!["-m".into(), key.clone()],
         }
     }
 }
@@ -68,8 +68,11 @@ struct TestMessageSendCmd {
 }
 
 impl TestMessageSendCmd {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument sets one field of the test case, so a params struct would repeat the case struct"
+    )]
+    const fn new(
         stream_name: String,
         topic_name: String,
         partitions_count: u32,
@@ -98,14 +101,14 @@ impl TestMessageSendCmd {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -196,17 +199,14 @@ impl IggyCmdTestCase for TestMessageSendCmd {
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let message = format!(
             "Executing send messages to topic with ID: {topic_id} and stream with ID: {stream_id}\nSent messages to topic with ID: {topic_id} and stream with ID: {stream_id}\n"
@@ -227,48 +227,45 @@ impl IggyCmdTestCase for TestMessageSendCmd {
 
         // For Balanced partitioning, messages are distributed across all partitions
         // so we need to poll from all partitions and collect messages
-        let all_messages = match &self.partitioning {
-            PartitionSelection::Balanced => {
-                let mut collected_messages = Vec::new();
-                for partition_id in 0..self.partitions_count {
-                    let polled = client
-                        .poll_messages(
-                            &self.actual_stream_id.unwrap().try_into().unwrap(),
-                            &self.actual_topic_id.unwrap().try_into().unwrap(),
-                            partition_id,
-                            &Consumer::default(),
-                            &PollingStrategy::offset(0),
-                            PollOptions {
-                                count: self.messages.len() as u32,
-                                ..PollOptions::default()
-                            },
-                        )
-                        .await;
-                    if let Ok(polled) = polled {
-                        collected_messages.extend(polled.messages);
-                    }
-                }
-                collected_messages
-            }
-            _ => {
-                // For specific partition or key-based partitioning
-                let polled_messages = client
+        let all_messages = if matches!(&self.partitioning, PartitionSelection::Balanced) {
+            let mut collected_messages = Vec::new();
+            for partition_id in 0..self.partitions_count {
+                let polled = client
                     .poll_messages(
                         &self.actual_stream_id.unwrap().try_into().unwrap(),
                         &self.actual_topic_id.unwrap().try_into().unwrap(),
-                        self.get_partition_id(),
+                        partition_id,
                         &Consumer::default(),
                         &PollingStrategy::offset(0),
                         PollOptions {
-                            count: self.messages.len() as u32,
+                            count: u32::try_from(self.messages.len()).unwrap(),
                             ..PollOptions::default()
                         },
                     )
                     .await;
-
-                assert!(polled_messages.is_ok());
-                polled_messages.unwrap().messages
+                if let Ok(polled) = polled {
+                    collected_messages.extend(polled.messages);
+                }
             }
+            collected_messages
+        } else {
+            // For specific partition or key-based partitioning
+            let polled_messages = client
+                .poll_messages(
+                    &self.actual_stream_id.unwrap().try_into().unwrap(),
+                    &self.actual_topic_id.unwrap().try_into().unwrap(),
+                    self.get_partition_id(),
+                    &Consumer::default(),
+                    &PollingStrategy::offset(0),
+                    PollOptions {
+                        count: u32::try_from(self.messages.len()).unwrap(),
+                        ..PollOptions::default()
+                    },
+                )
+                .await;
+
+            assert!(polled_messages.is_ok());
+            polled_messages.unwrap().messages
         };
 
         assert_eq!(all_messages.len(), self.messages.len());
@@ -287,23 +284,22 @@ impl IggyCmdTestCase for TestMessageSendCmd {
                 for expected in &expected_messages {
                     assert!(
                         received_messages.contains(expected),
-                        "Expected message '{}' not found in received messages",
-                        expected
+                        "Expected message '{expected}' not found in received messages"
                     );
                 }
             }
-            _ => {
+            PartitionSelection::Id(_) | PartitionSelection::Key(_) => {
                 // For specific partition, order should be preserved
                 assert_eq!(received_messages, expected_messages);
             }
         }
 
         if let Some(expected_header) = &self.header {
-            all_messages.iter().for_each(|m| {
+            for m in &all_messages {
                 assert!(m.user_headers.is_some());
                 assert_eq!(expected_header, &m.user_headers_map().unwrap().unwrap());
-            })
-        };
+            }
+        }
 
         let topic = client
             .delete_topic(
@@ -406,10 +402,10 @@ pub async fn given_empty_message_when_sending_should_store_empty_payload() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["message", "send", "--help"],
             format!(
                 r#"Send messages to given topic ID and given stream ID
@@ -477,19 +473,19 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["message", "send", "-h"],
             format!(
-                r#"Send messages to given topic ID and given stream ID
+                r"Send messages to given topic ID and given stream ID
 
 {USAGE_PREFIX} message send [OPTIONS] <STREAM_ID> <TOPIC_ID> [MESSAGES]...
 
@@ -504,10 +500,10 @@ Options:
   -H, --headers <HEADERS>            Comma separated list of key:kind:value, sent as header with the message
       --input-file <INPUT_FILE>      Input file with messages to be sent
   -h, --help                         Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[test]

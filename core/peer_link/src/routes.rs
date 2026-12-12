@@ -27,8 +27,11 @@ const MAX_CACHED_ROUTES: usize = 4096;
 /// A partition of the peer cluster, as the caller names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionKey {
+    /// The stream ID or name on the peer.
     pub stream_id: WireIdentifier,
+    /// The topic ID or name within that stream.
     pub topic_id: WireIdentifier,
+    /// The partition number within that topic.
     pub partition_id: u32,
 }
 
@@ -47,9 +50,8 @@ impl Hash for PartitionKey {
 pub struct PartitionRoute {
     /// Changes when the partition is deleted and created again.
     pub incarnation: u64,
-    pub metadata_op: u64,
-    pub view: u32,
-    pub partitions_count: u32,
+    view: u32,
+    /// The replica that leads this partition in the reported view.
     pub primary_replica: u8,
 }
 
@@ -57,9 +59,7 @@ impl From<PartitionRouteResponse> for PartitionRoute {
     fn from(response: PartitionRouteResponse) -> Self {
         Self {
             incarnation: response.incarnation,
-            metadata_op: response.metadata_op,
             view: response.view,
-            partitions_count: response.partitions_count,
             primary_replica: response.primary_replica,
         }
     }
@@ -113,9 +113,9 @@ impl RouteCache {
             if self.entries.len() >= MAX_CACHED_ROUTES
                 && let Some(evicted) = self.entries.keys().next().cloned()
             {
-                self.entries.remove(&evicted);
+                let _: Option<Entry> = self.entries.remove(&evicted);
             }
-            self.entries.insert(key.clone(), Entry::default());
+            let _: Option<Entry> = self.entries.insert(key.clone(), Entry::default());
         }
         let entry = self.entries.get_mut(key)?;
         let recreated = entry
@@ -171,11 +171,15 @@ impl RouteCache {
 
     /// The partition has another history than the cached one.
     pub(crate) fn invalidate(&mut self, key: &PartitionKey) {
-        self.entries.remove(key);
+        let _: Option<Entry> = self.entries.remove(key);
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "setup seeds the route cache before testing subsequent lookups"
+)]
 mod tests {
     use super::*;
 
@@ -190,9 +194,7 @@ mod tests {
     const fn route(incarnation: u64, view: u32, primary_replica: u8) -> PartitionRoute {
         PartitionRoute {
             incarnation,
-            metadata_op: 9,
             view,
-            partitions_count: 3,
             primary_replica,
         }
     }

@@ -262,7 +262,11 @@ where
                 // read). Report the connection id with the "no user"
                 // sentinel + TCP default rather than impersonating root
                 // (user id 0 is a real user; server is 0-based).
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                              transport id, so the cast drops the shard tag and the nonce on purpose"
+                )]
                 ClientResponse {
                     client_id: transport_client_id as u32,
                     user_id: u32::MAX,
@@ -298,10 +302,7 @@ where
         )
         .collect::<Vec<_>>();
 
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        client.consumer_groups_count = consumer_groups.len() as u32;
-    }
+    client.consumer_groups_count = u32::try_from(consumer_groups.len()).unwrap_or(u32::MAX);
     ClientDetailsResponse {
         client,
         consumer_groups,
@@ -327,19 +328,20 @@ where
     SB: SuperblockStore + 'static,
 {
     let consumer_groups_count = info.vsr_client_id.map_or(0, |vsr_client_id| {
-        #[allow(clippy::cast_possible_truncation)]
         let count = shard
             .plane
             .metadata()
             .mux_stm
             .streams()
             .consumer_group_memberships(vsr_client_id)
-            .len() as u32;
-        count
+            .len();
+        u32::try_from(count).unwrap_or(u32::MAX)
     });
-    // The transport client id is a u128 `shard | boot nonce | seq`; the wire
-    // `client_id` is the u32 seq tail.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the wire client id is the low 32 bits of the sequence that ends the u128 \
+                  transport id, so the cast drops the shard tag and the nonce on purpose"
+    )]
     ClientResponse {
         client_id: info.client_id as u32,
         user_id: info.user_id.unwrap_or(u32::MAX),
@@ -442,8 +444,9 @@ where
             })
         }
         GET_PERSONAL_ACCESS_TOKENS_CODE => {
-            let _ = GetPersonalAccessTokensRequest::decode_from(body)
-                .map_err(|_| IggyError::InvalidCommand)?;
+            let _: GetPersonalAccessTokensRequest =
+                GetPersonalAccessTokensRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
             // Caller-scoped: both transport gates reject unauthenticated
             // callers before this read runs, so a missing id is a gate
             // bug; fail closed rather than serve another scope.
@@ -1244,12 +1247,12 @@ fn partitions_page(
 /// Only readable streams count toward the scan budget, including those that miss the name filter.
 fn streams_page(
     streams: &StreamsInner,
-    page: WirePageQuery,
+    wire_page: WirePageQuery,
     budget: PageBudget,
     permissions: Option<&Permissions>,
     ordered: Option<&GrantsByCreation>,
 ) -> Result<(PageResponse<StreamResponse>, Vec<SkippedEntry>), IggyError> {
-    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(page)?;
+    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(wire_page)?;
     let start = WalkStart::try_from(&query)?;
     // A caller that reads no stream gets the last page without a walk it would only skip.
     let Some(permissions) = permissions else {
@@ -1460,10 +1463,10 @@ fn consumer_groups_page(
 /// cannot read them.
 fn users_page(
     users: &UsersInner,
-    page: WirePageQuery,
+    wire_page: WirePageQuery,
     budget: PageBudget,
 ) -> Result<(PageResponse<UserResponse>, Vec<SkippedEntry>), IggyError> {
-    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(page)?;
+    let NamedPageQuery { page: query, name } = NamedPageQuery::try_from(wire_page)?;
     let start = WalkStart::try_from(&query)?;
     let limit = query.limit as usize;
     let mut skipped = Vec::new();

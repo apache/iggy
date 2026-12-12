@@ -42,7 +42,7 @@ pub struct BatchPositions {
     continuation: PollingStrategy,
 }
 
-pub fn make_message(
+pub const fn make_message(
     payload: Vec<u8>,
     user_headers: Vec<ffi::HeaderEntry>,
 ) -> ffi::IggyMessageToSend {
@@ -60,10 +60,10 @@ pub fn default_poll_options() -> ffi::PollOptions {
 
 impl ffi::PolledMessages {
     pub fn checkpoint(&self) -> Result<Box<Checkpoint>, String> {
-        match self.positions.offsets.len().checked_sub(1) {
-            Some(last) => self.checkpoint_at(last),
-            None => Err("Could not take a checkpoint: the batch is empty".to_owned()),
-        }
+        self.positions.offsets.len().checked_sub(1).map_or_else(
+            || Err("Could not take a checkpoint: the batch is empty".to_owned()),
+            |last| self.checkpoint_at(last),
+        )
     }
 
     pub fn checkpoint_at(&self, index: usize) -> Result<Box<Checkpoint>, String> {
@@ -104,16 +104,16 @@ impl From<&RustPolledMessages> for BatchPositions {
 }
 
 impl Checkpoint {
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.0.partition_id()
     }
 
-    pub fn offset(&self) -> u64 {
+    pub const fn offset(&self) -> u64 {
         self.0.offset()
     }
 
-    pub fn copy(&self) -> Box<Checkpoint> {
-        Box::new(Checkpoint(self.0))
+    pub fn copy(&self) -> Box<Self> {
+        Box::new(Self(self.0))
     }
 }
 
@@ -122,11 +122,11 @@ impl Continuation {
         self.0.kind.to_string()
     }
 
-    pub fn value(&self) -> u64 {
+    pub const fn value(&self) -> u64 {
         self.0.value
     }
 
-    pub fn copy(&self) -> Box<Continuation> {
-        Box::new(Continuation(self.0))
+    pub fn copy(&self) -> Box<Self> {
+        Box::new(Self(self.0))
     }
 }

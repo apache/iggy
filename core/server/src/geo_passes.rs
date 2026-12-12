@@ -65,6 +65,8 @@ pub struct GeoPasses {
 }
 
 impl GeoPasses {
+    /// The geo passes of one shard, set up from the `[geo]` section. The
+    /// first check of the topic objects of geo partitions is due at once.
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {

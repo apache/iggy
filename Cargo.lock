@@ -4977,6 +4977,8 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "482ce8a491a501da4cd806bd190275363d674f2845005c6ddbd5d3e1dd54495d"
 dependencies = [
+ "futures-channel",
+ "futures-core",
  "js-sys",
  "wasm-bindgen",
 ]
@@ -5959,6 +5961,7 @@ dependencies = [
  "chrono",
  "dioxus",
  "gloo-net 0.8.0",
+ "gloo-timers 0.4.0",
  "iggy_common",
  "js-sys",
  "roxmltree 0.20.0",

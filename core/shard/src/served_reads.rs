@@ -104,7 +104,7 @@ impl Shared {
         if self.landed.borrow().is_empty() {
             return Poll::Ready(());
         }
-        self.taken.replace(Some(context.waker().clone()));
+        let _: Option<Waker> = self.taken.replace(Some(context.waker().clone()));
         Poll::Pending
     }
 }
@@ -161,7 +161,7 @@ impl ServedReads {
     /// without a result frees its key and returns `None`.
     pub(crate) fn take_landed(&self) -> Option<LandedRead> {
         let (key, read) = self.shared.landed.borrow_mut().pop_front()?;
-        self.shared.keys.borrow_mut().remove(&key);
+        let _: bool = self.shared.keys.borrow_mut().remove(&key);
         if let Some(taken) = self.shared.taken.take() {
             taken.wake();
         }
@@ -179,7 +179,6 @@ impl ServedReads {
     }
 
     #[cfg(test)]
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn landed(&self) {
         poll_fn(|context| {
             self.register_waker(context.waker());

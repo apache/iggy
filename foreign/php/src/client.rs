@@ -31,9 +31,15 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    CompressionAlgorithm, Consumer as RustConsumer, IggyClient as RustIggyClient,
-    IggyClientBuilder, IggyExpiry, IggyMessage as RustMessage, MaxTopicSize, Partitioning,
-    PollOptions as RustPollOptions, PollingStrategy as RustPollingStrategy, *,
+    Client, ClusterClient, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
+    ConsumerOffsetClient, GeoMode, GeoTopicDurations, Identifier, IggyByteSize,
+    IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder, IggyDuration, IggyError,
+    IggyExpiry, IggyMessage as RustMessage, IggyTimestamp, MaxTopicSize, MessageClient,
+    MetadataChangesQuery, NonZeroIggyDuration, OptionKey, PartitionClient, PartitionResizePolicy,
+    Partitioning, PollOptions as RustPollOptions, PollingStrategy as RustPollingStrategy,
+    ReaderBuilder, StreamClient, StreamCreateOptions, StreamEncryptionKey, StreamUpdateOptions,
+    SystemClient, TopicClient, TopicCreateOptions, TopicReadCache, TopicType, TopicUpdateOptions,
+    TransportProtocol, UserClient, UserCreateOptions, UserStatus, UserUpdateOptions,
 };
 use iggy_common::ConnectionStringUtils;
 use tokio::sync::Mutex;
@@ -89,12 +95,12 @@ impl PendingOperationsConfig {
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn max_operations(&self) -> usize {
+    pub const fn max_operations(&self) -> usize {
         self.inner.max_operations.get()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn max_bytes(&self) -> usize {
+    pub const fn max_bytes(&self) -> usize {
         self.inner.max_bytes.get()
     }
 }
@@ -111,7 +117,7 @@ pub struct IggyClient {
 
 #[php_impl]
 impl IggyClient {
-    /// Constructs a new IggyClient from a TCP server address.
+    /// Constructs a new `IggyClient` from a TCP server address.
     #[php(constructor)]
     pub fn __construct(conn: Option<String>, pending_operations: Option<&Zval>) -> PhpResult<Self> {
         let pending_operations = pending_operations
@@ -142,14 +148,14 @@ impl IggyClient {
         })
     }
 
-    /// Constructs a new IggyClient from a connection string.
+    /// Constructs a new `IggyClient` from a connection string.
     ///
     /// The string is marked `#[\SensitiveParameter]`, so exception traces never hold it.
-    pub fn from_connection_string(connection_string: String) -> PhpResult<Self> {
+    pub fn from_connection_string(connection_string: &str) -> PhpResult<Self> {
         let client =
-            RustIggyClient::from_connection_string(&connection_string).map_err(to_php_exception)?;
+            RustIggyClient::from_connection_string(connection_string).map_err(to_php_exception)?;
         let protocol =
-            ConnectionStringUtils::parse_protocol(&connection_string).map_err(to_php_exception)?;
+            ConnectionStringUtils::parse_protocol(connection_string).map_err(to_php_exception)?;
 
         Ok(Self {
             inner: Arc::new(client),
@@ -178,24 +184,24 @@ impl IggyClient {
         })
     }
 
-    /// Logs out the user and keeps the connection. Until the next loginUser(), requests that need
+    /// Logs out the user and keeps the connection. Until the next `loginUser()`, requests that need
     /// a user throw Unauthenticated (40).
     pub fn logout_user(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.logout_user().await.map_err(to_php_exception) })
     }
 
-    /// Connects the IggyClient to its service.
+    /// Connects the `IggyClient` to its service.
     pub fn connect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.connect().await.map_err(to_php_exception) })
     }
 
-    /// Closes the current connection. Repeated calls are safe. Call connect() to use the client
-    /// again, and loginUser() after it, because the sign-in is dropped. Until then requests
+    /// Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
+    /// again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
     /// fail, and nothing connects the client in the background. A poll with
-    /// CommitPolicy::onRead() that waits throws FetchProgressUncertain (14010), and its partition
-    /// stays blocked across the reconnect until abandonOperation().
+    /// `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
+    /// stays blocked across the reconnect until `abandonOperation()`.
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
@@ -242,12 +248,12 @@ impl IggyClient {
     /// Operation IDs use decimal strings to preserve the full unsigned 64-bit range.
     pub fn resolve_operation(
         &self,
-        operation_id: String,
+        operation_id: &str,
         timeout_micros: Option<&Zval>,
     ) -> PhpResult {
-        let operation_id = operation_id_from_decimal(&operation_id)?;
+        let operation_id = operation_id_from_decimal(operation_id)?;
         let timeout = match optional_integer(timeout_micros, "timeout_micros")? {
-            Some(value) if value > 0 => Duration::from_micros(value as u64),
+            Some(value) if value > 0 => Duration::from_micros(value.unsigned_abs()),
             Some(_) => {
                 return Err(to_php_exception(
                     "'timeout_micros' must be greater than zero",
@@ -264,8 +270,8 @@ impl IggyClient {
     }
 
     /// Releases a retained operation without claiming whether it committed.
-    pub fn abandon_operation(&self, operation_id: String) -> PhpResult {
-        let operation_id = operation_id_from_decimal(&operation_id)?;
+    pub fn abandon_operation(&self, operation_id: &str) -> PhpResult {
+        let operation_id = operation_id_from_decimal(operation_id)?;
         runtime()
             .block_on(self.inner.abandon_operation(operation_id))
             .map_err(to_php_exception)
@@ -348,7 +354,7 @@ impl IggyClient {
     /// Gets a stream by id or name.
     ///
     /// Over TCP, QUIC and WebSocket, a stream with too many topics for one reply throws
-    /// ReplyTooLarge (97), and the connection stays usable. getTopicsPage() reads its topics
+    /// `ReplyTooLarge` (97), and the connection stays usable. `getTopicsPage()` reads its topics
     /// page by page.
     pub fn get_stream(&self, stream_id: PhpIdentifier) -> PhpResult<Option<StreamDetails>> {
         let stream_id = self.identifier(stream_id)?;
@@ -366,7 +372,7 @@ impl IggyClient {
     /// Reads all the streams the caller may read, in id order.
     ///
     /// The list is read page by page, so it is not one consistent read: a stream that someone
-    /// creates or deletes during the read can appear or not appear. getStreamsPage() reads the
+    /// creates or deletes during the read can appear or not appear. `getStreamsPage()` reads the
     /// list one page at a time.
     pub fn get_streams(&self) -> PhpResult<Vec<Stream>> {
         let inner = self.inner.clone();
@@ -381,7 +387,7 @@ impl IggyClient {
     }
 
     /// Creates a topic and returns its details. The counters in this reply are 0, so read them
-    /// with getTopic().
+    /// with `getTopic()`.
     ///
     /// Every option left null resolves against the server default at admission. The 64-bit
     /// sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -440,7 +446,10 @@ impl IggyClient {
     /// `read_cache_size` above 0. Each takes an int or a decimal string of bytes. 0 is sent as a
     /// value, and null leaves the server setting in force. The server refuses a value out of
     /// range with `Invalid option value`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     pub fn create_topic(
         &self,
         stream: PhpIdentifier,
@@ -455,15 +464,15 @@ impl IggyClient {
         messages_required_to_save: Option<&Zval>,
         size_of_messages_required_to_save: Option<&Zval>,
         preallocate_segments: Option<bool>,
-        partition_resize_policy: Option<String>,
+        partition_resize_policy: Option<&str>,
         replication_factor: Option<&Zval>,
         raw: Option<BTreeMap<String, String>>,
         segment_max_age_micros: Option<&Zval>,
         tiered_storage: Option<bool>,
         local_retention_age_micros: Option<&Zval>,
         local_retention_size: Option<&Zval>,
-        topic_type: Option<String>,
-        geo_mode: Option<String>,
+        topic_type: Option<&str>,
+        geo_mode: Option<&str>,
         fresh_upload_interval_micros: Option<&Zval>,
         consumer_offset_upload_interval_micros: Option<&Zval>,
         positions_publish_interval_micros: Option<&Zval>,
@@ -541,7 +550,10 @@ impl IggyClient {
     /// `geo_mode` switches a geo topic between `geo` and `geo_tiered`, and the topic stays
     /// `persisted`. The server refuses any other change of mode, and a mode on a normal topic,
     /// with `Invalid option value`. A mode cannot be reset either.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     #[php(defaults(reset = Vec::<TopicOptionKey>::new()))]
     pub fn update_topic(
         &self,
@@ -564,7 +576,7 @@ impl IggyClient {
         long_term_rewrite_max_interval_micros: Option<&Zval>,
         read_cache_size: Option<&Zval>,
         read_ahead: Option<&Zval>,
-        geo_mode: Option<String>,
+        geo_mode: Option<&str>,
     ) -> PhpResult {
         let options = topic_update_options(
             name,
@@ -639,9 +651,9 @@ impl IggyClient {
             since: optional_u64(since, "since")?.map(timestamp).transpose()?,
             until: optional_u64(until, "until")?.map(timestamp).transpose()?,
             limit: optional_unsigned(limit, "limit")?
-                .unwrap_or(MetadataChangesQuery::default().limit),
+                .unwrap_or_else(|| MetadataChangesQuery::default().limit),
         };
-        query.validate().map_err(to_php_exception)?;
+        let _: iggy_common::MetadataChangeGroups = query.validate().map_err(to_php_exception)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -673,7 +685,7 @@ impl IggyClient {
     /// Gets a topic by stream and topic id/name.
     ///
     /// Over TCP, QUIC and WebSocket, a topic with too many partitions for one reply throws
-    /// ReplyTooLarge (97), and the connection stays usable. getPartitionsPage() reads its
+    /// `ReplyTooLarge` (97), and the connection stays usable. `getPartitionsPage()` reads its
     /// partitions page by page.
     pub fn get_topic(
         &self,
@@ -694,7 +706,7 @@ impl IggyClient {
     }
 
     /// Reads all the topics the caller may read in a stream, in id order. A missing stream gives
-    /// an empty list. The list is read page by page, as in getStreams().
+    /// an empty list. The list is read page by page, as in `getStreams()`.
     pub fn get_topics(&self, stream_id: PhpIdentifier) -> PhpResult<Vec<Topic>> {
         let stream_id = self.identifier(stream_id)?;
         let inner = self.inner.clone();
@@ -724,7 +736,7 @@ impl IggyClient {
         order: Option<PageOrder>,
         descending: bool,
         limit: Option<&Zval>,
-        cursor: Option<String>,
+        cursor: Option<&str>,
         name: Option<String>,
     ) -> PhpResult<StreamsPage> {
         let query = named_page_query(order, descending, limit, cursor, name)?;
@@ -742,8 +754,8 @@ impl IggyClient {
     /// Reads one page of the topics the caller may read in a stream. A missing stream, or one the
     /// caller may read no topic of, gives an empty page without `next`. For a caller with a global
     /// read grant, a page read with a cursor throws code 1009 instead, which HTTP reports as code
-    /// 20 (ResourceNotFound), because the stream was deleted during the walk. The other arguments are those of
-    /// getStreamsPage().
+    /// 20 (`ResourceNotFound`), because the stream was deleted during the walk. The other arguments are those of
+    /// `getStreamsPage()`.
     #[php(defaults(descending = false))]
     pub fn get_topics_page(
         &self,
@@ -751,7 +763,7 @@ impl IggyClient {
         order: Option<PageOrder>,
         descending: bool,
         limit: Option<&Zval>,
-        cursor: Option<String>,
+        cursor: Option<&str>,
         name: Option<String>,
     ) -> PhpResult<TopicsPage> {
         let stream_id = self.identifier(stream_id)?;
@@ -768,7 +780,7 @@ impl IggyClient {
     }
 
     /// Reads one page of the partitions of a topic. Partition ids follow creation, so both
-    /// orders walk by id. The other arguments are those of getStreamsPage() except `name`,
+    /// orders walk by id. The other arguments are those of `getStreamsPage()` except `name`,
     /// because a partition has no name.
     #[php(defaults(descending = false))]
     pub fn get_partitions_page(
@@ -778,7 +790,7 @@ impl IggyClient {
         order: Option<PageOrder>,
         descending: bool,
         limit: Option<&Zval>,
-        cursor: Option<String>,
+        cursor: Option<&str>,
     ) -> PhpResult<PartitionsPage> {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
@@ -795,8 +807,11 @@ impl IggyClient {
     }
 
     /// Reads one page of the consumer groups of a topic. Group ids follow creation, so both
-    /// orders walk by id. The other arguments are those of getStreamsPage().
-    #[allow(clippy::too_many_arguments)]
+    /// orders walk by id. The other arguments are those of `getStreamsPage()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     #[php(defaults(descending = false))]
     pub fn get_consumer_groups_page(
         &self,
@@ -805,7 +820,7 @@ impl IggyClient {
         order: Option<PageOrder>,
         descending: bool,
         limit: Option<&Zval>,
-        cursor: Option<String>,
+        cursor: Option<&str>,
         name: Option<String>,
     ) -> PhpResult<ConsumerGroupsPage> {
         let stream_id = self.identifier(stream_id)?;
@@ -823,14 +838,14 @@ impl IggyClient {
     }
 
     /// Reads one page of the users, and `name` matches the username. The other arguments are
-    /// those of getStreamsPage().
+    /// those of `getStreamsPage()`.
     #[php(defaults(descending = false))]
     pub fn get_users_page(
         &self,
         order: Option<PageOrder>,
         descending: bool,
         limit: Option<&Zval>,
-        cursor: Option<String>,
+        cursor: Option<&str>,
         name: Option<String>,
     ) -> PhpResult<UsersPage> {
         let query = named_page_query(order, descending, limit, cursor, name)?;
@@ -845,7 +860,7 @@ impl IggyClient {
         })
     }
 
-    /// Creates a consumer group and returns its details. consumerGroup() creates a missing group
+    /// Creates a consumer group and returns its details. `consumerGroup()` creates a missing group
     /// by itself.
     pub fn create_consumer_group(
         &self,
@@ -921,7 +936,7 @@ impl IggyClient {
         &self,
         username: String,
         password: String,
-        status: Option<String>,
+        status: Option<&str>,
         permissions: Option<&ZendHashTable>,
         raw: Option<BTreeMap<String, String>>,
     ) -> PhpResult<UserInfoDetails> {
@@ -967,7 +982,7 @@ impl IggyClient {
         &self,
         user_id: PhpIdentifier,
         username: Option<String>,
-        status: Option<String>,
+        status: Option<&str>,
         raw: Option<BTreeMap<String, String>>,
         raw_reset: Option<Vec<String>>,
     ) -> PhpResult {
@@ -1028,26 +1043,29 @@ impl IggyClient {
 
     /// Polls messages from one partition of a topic, as the standalone consumer `consumer`.
     ///
-    /// PollingStrategy::next() starts at the stored offset of `consumer`. `options` defaults to
-    /// `new PollOptions()`: up to 1000 messages and no wait. With CommitPolicy::onRead(),
+    /// `PollingStrategy::next()` starts at the stored offset of `consumer`. `options` defaults to
+    /// `new PollOptions()`: up to 1000 messages and no wait. With `CommitPolicy::onRead()`,
     /// the server stores the offset of the batch for `consumer`.
     ///
     /// To read on, pass `$polled->continuation()` as the next strategy. It keeps the partition
     /// history of the batch, so a read after the partition was recreated fails with
-    /// HistoryUnavailable (87), and a read of another partition refuses it with InvalidCommand
+    /// `HistoryUnavailable` (87), and a read of another partition refuses it with `InvalidCommand`
     /// (3).
     ///
     /// A fresh strategy uses the context of its route. It can fail once with
-    /// HistoryUnavailable (87) after another client deleted and recreated the partition. The
+    /// `HistoryUnavailable` (87) after another client deleted and recreated the partition. The
     /// failed route is dropped, and the next call routes again.
     ///
     /// `consumer` polls as a standalone consumer, or as a member of the consumer group of that
     /// id when `group` is true, which reads only the partitions assigned to it.
     ///
-    /// Under CommitPolicy::onRead(), a lost reply throws FetchProgressUncertain (14010),
+    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
     /// because the server can still store the offset. The partition stays blocked, and the
-    /// next poll of it throws PartitionLaneBlocked (14009), until abandonOperation().
-    #[allow(clippy::too_many_arguments)]
+    /// next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     pub fn poll_messages(
         &self,
         stream: PhpIdentifier,
@@ -1074,10 +1092,13 @@ impl IggyClient {
         })
     }
 
-    /// Starts the poll of pollMessages() in the background and returns at once, so the caller
-    /// can wait for its batch in steps with PendingPoll::wait() or cancel it with
-    /// PendingPoll::cancel(). Invalid arguments throw here, a failed poll throws from wait().
-    #[allow(clippy::too_many_arguments)]
+    /// Starts the poll of `pollMessages()` in the background and returns at once, so the caller
+    /// can wait for its batch in steps with `PendingPoll::wait()` or cancel it with
+    /// `PendingPoll::cancel()`. Invalid arguments throw here, a failed poll throws from `wait()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     pub fn start_poll_messages(
         &self,
         stream: PhpIdentifier,
@@ -1107,9 +1128,9 @@ impl IggyClient {
     /// for a consumer group when `group` is true, under the partition history that delivered
     /// the checkpoint. The offset of the checkpoint is not used.
     ///
-    /// Throws HistoryUnavailable (87) after the partition was deleted and created again,
-    /// ConsumerGroupPartitionNotOwned (5009) after its consumer group owner changed, and
-    /// ConsumerOffsetNotFound (3021) when no offset is stored. HTTP sends no partition history,
+    /// Throws `HistoryUnavailable` (87) after the partition was deleted and created again,
+    /// `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner changed, and
+    /// `ConsumerOffsetNotFound` (3021) when no offset is stored. HTTP sends no partition history,
     /// so there the server deletes the offset of the history it holds.
     pub fn delete_consumer_position(
         &self,
@@ -1137,8 +1158,8 @@ impl IggyClient {
     /// when `group` is true, under the partition history that delivered the checkpoint, which
     /// covers every earlier message of its partition.
     ///
-    /// Throws HistoryUnavailable (87) after the partition was deleted and created again, and
-    /// ConsumerGroupPartitionNotOwned (5009) after its consumer group owner changed, instead of
+    /// Throws `HistoryUnavailable` (87) after the partition was deleted and created again, and
+    /// `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner changed, instead of
     /// storing the offset on the new partition.
     pub fn store_consumer_position(
         &self,
@@ -1164,8 +1185,8 @@ impl IggyClient {
 
     /// Stores `offset` on `partition_id` for a standalone consumer, or for a consumer group
     /// when `group` is true, under the partition history of its route. After another client
-    /// deleted and created the partition again, it can throw HistoryUnavailable (87) once, and
-    /// the next call routes again. Prefer storeConsumerPosition() with a checkpoint.
+    /// deleted and created the partition again, it can throw `HistoryUnavailable` (87) once, and
+    /// the next call routes again. Prefer `storeConsumerPosition()` with a checkpoint.
     pub fn store_consumer_offset(
         &self,
         stream: PhpIdentifier,
@@ -1218,8 +1239,8 @@ impl IggyClient {
     }
 
     /// Deletes the offset stored on `partition_id` for a standalone consumer, or for a consumer
-    /// group when `group` is true. Throws ConsumerOffsetNotFound (3021) when nothing is stored.
-    /// Prefer deleteConsumerPosition() with a checkpoint.
+    /// group when `group` is true. Throws `ConsumerOffsetNotFound` (3021) when nothing is stored.
+    /// Prefer `deleteConsumerPosition()` with a checkpoint.
     pub fn delete_consumer_offset(
         &self,
         stream: PhpIdentifier,
@@ -1244,14 +1265,17 @@ impl IggyClient {
     /// Builds a reader of chosen partitions as a standalone consumer.
     ///
     /// `partitions` must not be empty. `start` is the start of a partition without a stored
-    /// offset, PollingStrategy::next() when null, and a continuation is refused. `options`
+    /// offset, `PollingStrategy::next()` when null, and a continuation is refused. `options`
     /// defaults to a wait of 5 seconds for up to 1000 messages per request: a reader that waits
     /// 0 polls an idle topic in a busy loop. `prefetch_bytes`, 16 MiB when null, and
     /// `prefetch_messages`, 16000 when null, set the requested budgets for requests in flight and
     /// queued batches. Each effective budget holds at least 32 full batches so primary groups can
     /// wait independently: 32 MiB and 32000 messages with the default options. Larger budgets
     /// allow more queued batches.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     pub fn reader(
         &self,
         stream: PhpIdentifier,
@@ -1277,9 +1301,12 @@ impl IggyClient {
     /// Builds a reader of the partitions that a consumer group assigns to this member.
     ///
     /// The group must exist: the reader joins it, joins again after a session loss, and leaves
-    /// it in close(). HTTP cannot join a group, so it throws FeatureUnavailable. The other
-    /// arguments are those of reader().
-    #[allow(clippy::too_many_arguments)]
+    /// it in `close()`. HTTP cannot join a group, so it throws `FeatureUnavailable`. The other
+    /// arguments are those of `reader()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     pub fn group_reader(
         &self,
         stream: PhpIdentifier,
@@ -1329,19 +1356,22 @@ impl IggyClient {
     ///
     /// `stream` and `topic` are an int id or a string name. The member reads the partitions that
     /// the server assigns to it. `polling_strategy` is the start of a partition without a stored
-    /// offset, PollingStrategy::next() when null, and a continuation is refused. `poll_options`
+    /// offset, `PollingStrategy::next()` when null, and a continuation is refused. `poll_options`
     /// defaults to a wait of 5 seconds for up to 1000 messages per request: a consumer that waits
     /// 0 polls an idle topic in a busy loop.
-    /// The `commit` of `poll_options` says when offsets are stored. CommitPolicy::manual(), the
+    /// The `commit` of `poll_options` says when offsets are stored. `CommitPolicy::manual()`, the
     /// default, stores nothing: commit checkpoints after processing, or each restart reads the
-    /// same messages again. With CommitPolicy::onRead() the server stores the offset of each
-    /// batch that it reads, and CommitPolicy::auto() stores counted positions.
-    /// `prefetch_bytes` and `prefetch_messages` are those of reader().
-    #[allow(clippy::too_many_arguments)]
+    /// same messages again. With `CommitPolicy::onRead()` the server stores the offset of each
+    /// batch that it reads, and `CommitPolicy::auto()` stores counted positions.
+    /// `prefetch_bytes` and `prefetch_messages` are those of `reader()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     #[php(defaults(create_consumer_group_if_not_exists = true, allow_replay = false))]
     pub fn consumer_group(
         &self,
-        name: String,
+        name: &str,
         stream: PhpIdentifier,
         topic: PhpIdentifier,
         polling_strategy: Option<&PollingStrategy>,
@@ -1370,7 +1400,7 @@ impl IggyClient {
         // set them as the caller gives them: an id stays an id.
         let builder = self
             .inner
-            .consumer_group(&name, &stream.to_string(), &topic.to_string())
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
             .map_err(to_php_exception)?
             .stream(stream)
             .topic(topic)
@@ -1385,12 +1415,15 @@ impl IggyClient {
 
     /// Creates and initializes a standalone consumer of `partitions`, identified by `name`: it
     /// stores its offsets under that consumer name and joins no group. `partitions` must not be
-    /// empty. The other arguments are those of consumerGroup().
-    #[allow(clippy::too_many_arguments)]
+    /// empty. The other arguments are those of `consumerGroup()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     #[php(defaults(allow_replay = false))]
     pub fn consumer(
         &self,
-        name: String,
+        name: &str,
         stream: PhpIdentifier,
         topic: PhpIdentifier,
         partitions: Vec<u32>,
@@ -1418,7 +1451,7 @@ impl IggyClient {
         // As in consumer_group(), an id stays an id.
         let builder = self
             .inner
-            .consumer(&name, &stream.to_string(), &topic.to_string())
+            .consumer(name, &stream.to_string(), &topic.to_string())
             .map_err(to_php_exception)?
             .stream(stream)
             .topic(topic)
@@ -1501,16 +1534,18 @@ impl IggyClient {
     }
 }
 
-fn user_status(status: Option<String>) -> PhpResult<Option<UserStatus>> {
+fn user_status(status: Option<&str>) -> PhpResult<Option<UserStatus>> {
     status
-        .as_deref()
         .map(UserStatus::from_str)
         .transpose()
         .map_err(to_php_exception)
 }
 
 /// The options `createTopic()` sends for its arguments after the name.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the PHP method exposes these arguments separately"
+)]
 fn topic_create_options(
     partitions_count: u32,
     compression_algorithm: Option<String>,
@@ -1522,15 +1557,15 @@ fn topic_create_options(
     messages_required_to_save: Option<&Zval>,
     size_of_messages_required_to_save: Option<&Zval>,
     preallocate_segments: Option<bool>,
-    partition_resize_policy: Option<String>,
+    partition_resize_policy: Option<&str>,
     replication_factor: Option<&Zval>,
     raw: Option<BTreeMap<String, String>>,
     segment_max_age_micros: Option<&Zval>,
     tiered_storage: Option<bool>,
     local_retention_age_micros: Option<&Zval>,
     local_retention_size: Option<&Zval>,
-    topic_type: Option<String>,
-    geo_mode: Option<String>,
+    topic_type: Option<&str>,
+    geo_mode: Option<&str>,
     fresh_upload_interval_micros: Option<&Zval>,
     consumer_offset_upload_interval_micros: Option<&Zval>,
     positions_publish_interval_micros: Option<&Zval>,
@@ -1559,7 +1594,6 @@ fn topic_create_options(
         None => CompressionAlgorithm::default(),
     };
     let partition_resize_policy = partition_resize_policy
-        .as_deref()
         .map(PartitionResizePolicy::from_str)
         .transpose()
         .map_err(|_| {
@@ -1569,7 +1603,6 @@ fn topic_create_options(
             )
         })?;
     let topic_type = topic_type
-        .as_deref()
         .map(TopicType::from_str)
         .transpose()
         .map_err(|_| to_php_exception("'topic_type' must be 'normal' or 'geo'"))?;
@@ -1624,7 +1657,10 @@ fn topic_create_options(
 }
 
 /// The options `updateTopic()` sends for its arguments after the topic.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the PHP method exposes these arguments separately"
+)]
 fn topic_update_options(
     name: Option<String>,
     message_expiry_micros: Option<&Zval>,
@@ -1643,7 +1679,7 @@ fn topic_update_options(
     long_term_rewrite_max_interval_micros: Option<&Zval>,
     read_cache_size: Option<&Zval>,
     read_ahead: Option<&Zval>,
-    geo_mode: Option<String>,
+    geo_mode: Option<&str>,
 ) -> PhpResult<TopicUpdateOptions> {
     let message_expiry = optional_u64(message_expiry_micros, "message_expiry_micros")?
         .map(|micros| positive_update(micros, "message_expiry_micros").map(IggyExpiry::from))
@@ -1688,9 +1724,8 @@ fn topic_update_options(
 }
 
 /// A geo topic's mode by its catalog name, the same on create and update.
-fn geo_mode_argument(geo_mode: Option<String>) -> PhpResult<Option<GeoMode>> {
+fn geo_mode_argument(geo_mode: Option<&str>) -> PhpResult<Option<GeoMode>> {
     geo_mode
-        .as_deref()
         .map(GeoMode::from_str)
         .transpose()
         .map_err(|_| to_php_exception("'geo_mode' must be 'geo', 'geo_tiered' or 'geo_link'"))
@@ -1763,10 +1798,12 @@ fn build_reader(
     if let Some(options) = options {
         builder = builder.options(options.inner);
     }
-    if let Some(bytes) = optional_unsigned(prefetch_bytes, "prefetch_bytes")? {
+    let prefetch_bytes = optional_unsigned(prefetch_bytes, "prefetch_bytes")?;
+    if let Some(bytes) = prefetch_bytes {
         builder = builder.prefetch_bytes(bytes);
     }
-    if let Some(messages) = optional_unsigned(prefetch_messages, "prefetch_messages")? {
+    let prefetch_messages = optional_unsigned(prefetch_messages, "prefetch_messages")?;
+    if let Some(messages) = prefetch_messages {
         builder = builder.prefetch_messages(messages);
     }
 
@@ -1789,7 +1826,10 @@ struct ConsumerSettings {
 }
 
 impl ConsumerSettings {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
     fn new(
         polling_strategy: Option<&PollingStrategy>,
         poll_options: Option<&PollOptions>,
@@ -1882,7 +1922,7 @@ fn initialized_consumer(builder: IggyConsumerBuilder) -> PhpResult<IggyConsumer>
     })
 }
 
-pub(crate) fn non_zero_duration_micros(field: &str, micros: u64) -> PhpResult<NonZeroIggyDuration> {
+pub fn non_zero_duration_micros(field: &str, micros: u64) -> PhpResult<NonZeroIggyDuration> {
     NonZeroIggyDuration::try_from(micros)
         .map_err(|_| to_php_exception(format!("'{field}' must be greater than 0 microseconds")))
 }
@@ -1913,10 +1953,7 @@ fn optional_u64(value: Option<&Zval>, field: &str) -> PhpResult<Option<u64>> {
         .transpose()
 }
 
-pub(crate) fn unsigned_argument<T: TryFrom<i64> + FromStr>(
-    value: &Zval,
-    field: &str,
-) -> PhpResult<T> {
+pub fn unsigned_argument<T: TryFrom<i64> + FromStr>(value: &Zval, field: &str) -> PhpResult<T> {
     integer_or_decimal(value).ok_or_else(|| {
         to_php_exception(format!(
             "'{field}' must be a non-negative integer or a decimal string"
@@ -1925,7 +1962,7 @@ pub(crate) fn unsigned_argument<T: TryFrom<i64> + FromStr>(
 }
 
 /// An int or a decimal string, for a number that can leave the range of a PHP int.
-pub(crate) fn integer_or_decimal<T: TryFrom<i64> + FromStr>(value: &Zval) -> Option<T> {
+pub fn integer_or_decimal<T: TryFrom<i64> + FromStr>(value: &Zval) -> Option<T> {
     match (value.long(), value.str()) {
         (Some(number), _) => T::try_from(number).ok(),
         // The Rust parser also takes a plus sign.
@@ -1951,7 +1988,7 @@ fn stream_key(key: Binary<u8>) -> PhpResult<StreamEncryptionKey> {
         .map_err(to_php_exception)
 }
 
-pub(crate) fn optional_unsigned<T: TryFrom<i64>>(
+pub fn optional_unsigned<T: TryFrom<i64>>(
     value: Option<&Zval>,
     field: &str,
 ) -> PhpResult<Option<T>> {
@@ -1991,6 +2028,10 @@ fn operation_id_from_decimal(value: &str) -> PhpResult<u64> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::requests::system::{ResourceTarget, UpdateResourceRequest};
@@ -1999,8 +2040,9 @@ mod tests {
     use iggy_common::create_topic::CreateTopic;
     use iggy_common::resource_options_json;
     use iggy_common::wire_conversions::{identifier_to_wire, resource_options_from_wire};
-    use iggy_common::{DEFAULT_PARTITIONS_COUNT, OptionInputMap};
+    use iggy_common::{DEFAULT_PARTITIONS_COUNT, HeaderKey, OptionInputMap, ResourceOptions};
     use serde_json::Value;
+    use std::fmt::Write;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/resource_options.json");
 
@@ -2033,7 +2075,7 @@ mod tests {
                 None,
                 None,
                 None,
-                input["topic_type"].as_str().map(str::to_owned),
+                input["topic_type"].as_str(),
                 None,
                 fresh.as_ref(),
                 consumer_offset.as_ref(),
@@ -2165,7 +2207,7 @@ mod tests {
             None,
             None,
             None,
-            Some("geo".to_owned()),
+            Some("geo"),
             None,
             Some(&zero),
             None,
@@ -2238,7 +2280,7 @@ mod tests {
             None,
             None,
             None,
-            Some("geo".to_owned()),
+            Some("geo"),
             None,
             None,
             None,
@@ -2278,24 +2320,8 @@ mod tests {
     fn given_geo_mode_update_when_building_options_should_send_the_mode_and_refuse_a_reset() {
         let update = |reset: Vec<TopicOptionKey>, geo_mode: Option<&str>| {
             topic_update_options(
-                None,
-                None,
-                None,
-                reset,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                geo_mode.map(str::to_owned),
+                None, None, None, reset, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, geo_mode,
             )
         };
 
@@ -2304,9 +2330,9 @@ mod tests {
             .to_patch()
             .expect("a mode alone is a change")
             .set;
-        let sent = resource_options_from_wire(&set, true).expect("options decode");
-        assert_eq!(sent.len(), 1);
-        let mode = sent
+        let options = resource_options_from_wire(&set, true).expect("options decode");
+        assert_eq!(options.len(), 1);
+        let mode = options
             .get(&HeaderKey::from(OptionKey::GeoMode))
             .map(|option| option.value.as_str().expect("string mode").to_owned());
         assert_eq!(mode.as_deref(), Some("geo_tiered"));
@@ -2371,11 +2397,13 @@ mod tests {
     }
 
     fn identifier(value: &Value) -> Identifier {
-        match value.as_u64() {
-            Some(id) => Identifier::numeric(u32::try_from(id).expect("id fits u32")),
-            None => Identifier::named(text(value)),
-        }
-        .expect("identifier")
+        value
+            .as_u64()
+            .map_or_else(
+                || Identifier::named(text(value)),
+                |id| Identifier::numeric(u32::try_from(id).expect("id fits u32")),
+            )
+            .expect("identifier")
     }
 
     fn wire_identifier(value: &Value) -> WireIdentifier {
@@ -2398,6 +2426,12 @@ mod tests {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        bytes.iter().fold(
+            String::with_capacity(bytes.len() * 2),
+            |mut encoded, byte| {
+                write!(encoded, "{byte:02x}").expect("writing to a string succeeds");
+                encoded
+            },
+        )
     }
 }

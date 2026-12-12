@@ -54,7 +54,8 @@ pub fn print(version: &str) {
     let color = stdout.is_terminal()
         && env::var_os("TERM").is_none_or(|term| term != "dumb")
         && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
-    let _ = render(&mut stdout.lock(), version, color);
+    // The banner is decoration: boot goes on when stdout refuses it.
+    let _: Option<()> = render(&mut stdout.lock(), version, color).ok();
 }
 
 fn render(output: &mut impl Write, version: &str, color: bool) -> io::Result<()> {

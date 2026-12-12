@@ -23,12 +23,19 @@ use std::path::PathBuf;
 /// configuration, through a git dependency on this crate.
 #[derive(Debug, Clone, Builder)]
 pub struct ConnectorsRuntimeConfig {
+    /// The config file of the runtime, passed in its config path env var.
     #[builder(into)]
     pub config_path: Option<PathBuf>,
+    /// Default `true`. It deletes nothing by itself: the delete of the test
+    /// directory follows
+    /// [`TestHarnessBuilder::cleanup`](crate::harness::TestHarnessBuilder::cleanup).
     #[builder(default = true)]
     pub cleanup: bool,
+    /// Env vars of the process. They override the harness's own.
     #[builder(default)]
     pub extra_envs: HashMap<String, String>,
+    /// The runtime binary to run instead of the `iggy-connectors` that cargo
+    /// built.
     #[builder(into)]
     pub executable_path: Option<String>,
 }

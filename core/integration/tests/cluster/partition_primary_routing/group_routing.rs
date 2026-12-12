@@ -169,7 +169,7 @@ async fn given_split_primaries_when_http_auto_commits_on_a_backup_should_replica
             &consumer,
             &PollingStrategy::first(),
             PollOptions {
-                count: GROUP_PAYLOADS.len() as u32,
+                count: u32::try_from(GROUP_PAYLOADS.len()).unwrap(),
                 commit: CommitPolicy::OnRead,
                 ..PollOptions::default()
             },
@@ -331,7 +331,7 @@ async fn assert_group_offset_routing(
             .consumer_group(group_name, STREAM_NAME, TOPIC_NAME)
             .unwrap()
             .poll_options(PollOptions {
-                count: GROUP_PAYLOADS.len() as u32,
+                count: u32::try_from(GROUP_PAYLOADS.len()).unwrap(),
                 commit,
                 ..PollOptions::wait(IggyDuration::ONE_SECOND)
             })
@@ -411,56 +411,9 @@ async fn assert_group_auto_commit_routing(harness: &mut TestHarness, transport: 
         .await
         .unwrap();
     let metadata_address = address.unwrap().to_string();
-    timeout(PRECONDITION_BUDGET, async {
-        loop {
-            let polled = member
-                .poll_messages(
-                    &stream,
-                    &topic,
-                    PARTITION_ID,
-                    &Consumer::default(),
-                    &PollingStrategy::first(),
-                    PollOptions {
-                        count: u32::try_from(GROUP_PAYLOADS.len()).unwrap(),
-                        ..PollOptions::default()
-                    },
-                )
-                .await
-                .expect("the metadata leader can read the backup without committing offsets");
-            if polled.messages.len() == GROUP_PAYLOADS.len() {
-                break;
-            }
-            sleep(PRECONDITION_POLL).await;
-        }
-    })
-    .await
-    .expect("the metadata leader's backup must hold both seeded messages");
+    await_backup_seeded(&member, &stream, &topic).await;
     assert_group_offset_routing(harness, &member, &metadata_address).await;
-    member
-        .create_consumer_group(&stream, &topic, GROUP_NAME)
-        .await
-        .unwrap();
-    let group = Identifier::named(GROUP_NAME).unwrap();
-    member
-        .join_consumer_group(&stream, &topic, &group)
-        .await
-        .unwrap();
-    integration::harness::wait_for_consumer_group_assignment(
-        &member,
-        &stream,
-        &topic,
-        &group,
-        1,
-        PRECONDITION_BUDGET,
-    )
-    .await;
-    let membership = member
-        .get_consumer_group(&stream, &topic, &group)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(membership.members_count, 1);
-    assert_eq!(membership.members[0].partitions, [PARTITION_ID]);
+    let (group, membership) = join_single_member_group(&member, &stream, &topic).await;
     assert_eq!(
         member.get_connection_info().await.server_address,
         metadata_address
@@ -531,6 +484,68 @@ async fn assert_group_auto_commit_routing(harness: &mut TestHarness, transport: 
     .await;
 }
 
+/// Waits until the backup that `member` reads holds every seeded message.
+async fn await_backup_seeded(member: &IggyClient, stream: &Identifier, topic: &Identifier) {
+    timeout(PRECONDITION_BUDGET, async {
+        loop {
+            let polled = member
+                .poll_messages(
+                    stream,
+                    topic,
+                    PARTITION_ID,
+                    &Consumer::default(),
+                    &PollingStrategy::first(),
+                    PollOptions {
+                        count: u32::try_from(GROUP_PAYLOADS.len()).unwrap(),
+                        ..PollOptions::default()
+                    },
+                )
+                .await
+                .expect("the metadata leader can read the backup without committing offsets");
+            if polled.messages.len() == GROUP_PAYLOADS.len() {
+                break;
+            }
+            sleep(PRECONDITION_POLL).await;
+        }
+    })
+    .await
+    .expect("the metadata leader's backup must hold both seeded messages");
+}
+
+/// Creates the group and joins it with `member`, which gets the one partition.
+async fn join_single_member_group(
+    member: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> (Identifier, ConsumerGroupDetails) {
+    member
+        .create_consumer_group(stream, topic, GROUP_NAME)
+        .await
+        .unwrap();
+    let group = Identifier::named(GROUP_NAME).unwrap();
+    member
+        .join_consumer_group(stream, topic, &group)
+        .await
+        .unwrap();
+    integration::harness::wait_for_consumer_group_assignment(
+        member,
+        stream,
+        topic,
+        &group,
+        1,
+        PRECONDITION_BUDGET,
+    )
+    .await;
+    let membership = member
+        .get_consumer_group(stream, topic, &group)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(membership.members_count, 1);
+    assert_eq!(membership.members[0].partitions, [PARTITION_ID]);
+    (group, membership)
+}
+
 async fn assert_cached_route_after_primary_loss(
     harness: &mut TestHarness,
     member: &IggyClient,
@@ -550,7 +565,7 @@ async fn assert_cached_route_after_primary_loss(
         })
         .build();
     receiver.init().await.unwrap();
-    assert!(
+    assert_eq!(
         member
             .poll_messages(
                 stream,
@@ -566,8 +581,8 @@ async fn assert_cached_route_after_primary_loss(
             )
             .await
             .unwrap()
-            .messages
-            .is_empty()
+            .messages,
+        [] as [IggyMessage; 0]
     );
     let membership = member
         .get_consumer_group(stream, topic, &consumer.id)
@@ -575,34 +590,7 @@ async fn assert_cached_route_after_primary_loss(
         .unwrap()
         .unwrap();
     harness.stop_node(previous_primary).unwrap();
-    let route_request = GetPartitionRouteRequest {
-        stream_id: identifier_to_wire(stream).unwrap(),
-        topic_id: identifier_to_wire(topic).unwrap(),
-        partition_id: PARTITION_ID,
-    }
-    .to_bytes();
-    let primary = timeout(PRECONDITION_BUDGET, async {
-        loop {
-            match member
-                .send_binary_request(GET_PARTITION_ROUTE_CODE, route_request.clone())
-                .await
-            {
-                Ok(response) => {
-                    let route = PartitionRouteResponse::decode_from(&response).unwrap();
-                    let node = usize::from(route.primary_replica);
-                    assert!(node < harness.cluster_size());
-                    if node != previous_primary {
-                        break node;
-                    }
-                }
-                Err(IggyError::TransientNotAccepted) => {}
-                Err(error) => panic!("route discovery failed during partition election: {error:?}"),
-            }
-            sleep(PRECONDITION_POLL).await;
-        }
-    })
-    .await
-    .expect("the live metadata coordinator must discover the new partition primary");
+    let primary = await_new_primary(harness, member, previous_primary, stream, topic).await;
     let producer = connect_without_login(harness.node(primary).tcp_addr().unwrap()).await;
     producer
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
@@ -617,17 +605,13 @@ async fn assert_cached_route_after_primary_loss(
         )
         .await
         .unwrap();
-    let received = timeout(DATA_FAILOVER_BUDGET, async {
+    let delivered = timeout(DATA_FAILOVER_BUDGET, async {
         loop {
             match receiver.next().await.expect("the consumer must stay open") {
                 Ok(message) => break message,
                 // A refused read stored no offset.
                 Err(ReadError {
-                    error: IggyError::TransientNotAccepted,
-                    ..
-                }) => {}
-                Err(ReadError {
-                    error: IggyError::TransientNotCommitted,
+                    error: IggyError::TransientNotAccepted | IggyError::TransientNotCommitted,
                     ..
                 }) => {}
                 // The old owner stopped before this message was sent, so a lost reply cannot hide it.
@@ -655,7 +639,7 @@ async fn assert_cached_route_after_primary_loss(
     })
     .await
     .expect("IggyConsumer must resume after the data primary stops");
-    assert_eq!(received.message.payload.as_ref(), PAYLOAD.as_bytes());
+    assert_eq!(delivered.message.payload.as_ref(), PAYLOAD.as_bytes());
     let current = member
         .get_consumer_group(stream, topic, &consumer.id)
         .await
@@ -666,6 +650,44 @@ async fn assert_cached_route_after_primary_loss(
     primary
 }
 
+/// The node that the metadata coordinator names as the new primary of the partition.
+async fn await_new_primary(
+    harness: &TestHarness,
+    member: &IggyClient,
+    previous_primary: usize,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> usize {
+    let route_request = GetPartitionRouteRequest {
+        stream_id: identifier_to_wire(stream).unwrap(),
+        topic_id: identifier_to_wire(topic).unwrap(),
+        partition_id: PARTITION_ID,
+    }
+    .to_bytes();
+    timeout(PRECONDITION_BUDGET, async {
+        loop {
+            match member
+                .send_binary_request(GET_PARTITION_ROUTE_CODE, route_request.clone())
+                .await
+            {
+                Ok(response) => {
+                    let route = PartitionRouteResponse::decode_from(&response).unwrap();
+                    let node = usize::from(route.primary_replica);
+                    assert!(node < harness.cluster_size());
+                    if node != previous_primary {
+                        break node;
+                    }
+                }
+                Err(IggyError::TransientNotAccepted) => {}
+                Err(error) => panic!("route discovery failed during partition election: {error:?}"),
+            }
+            sleep(PRECONDITION_POLL).await;
+        }
+    })
+    .await
+    .expect("the live metadata coordinator must discover the new partition primary")
+}
+
 async fn assert_data_session_fences(
     harness: &TestHarness,
     member: &IggyClient,
@@ -674,19 +696,106 @@ async fn assert_data_session_fences(
     topic: &Identifier,
     consumer: &Consumer,
 ) {
-    const OTHER_USER: &str = "routing-other-user";
-    const OTHER_PASSWORD: &str = "routing-other-password";
     let strategy = PollingStrategy::next();
-    let poll = PollMessagesRequest {
+    let poll = auto_commit_poll(consumer, stream, topic, &strategy);
+    let route = member_route(member, stream, topic).await;
+    let address = harness.node(partition_primary).tcp_addr().unwrap();
+    let mut data = raw_tcp::connect_to(address).await;
+    let mut binding = bind_request_for(member).await;
+    let mut request = RequestHeader {
+        client: binding.identity.client_id,
+        session: binding.identity.session,
+        request: RAW_REQUEST_START,
+        ..Default::default()
+    };
+    let (_observer, _other, _anonymous) =
+        assert_foreign_binds_refused(harness, member, partition_primary, address, &binding).await;
+    attach_with_exact_epoch(&mut data, &mut request, &binding).await;
+    let (context, unbound) =
+        first_poll_contexts(&mut data, &mut request, &poll, &strategy, route.context()).await;
+
+    member
+        .leave_consumer_group(stream, topic, &consumer.id)
+        .await
+        .unwrap();
+    await_member_left(&mut data, &mut request, stream, topic, &consumer.id).await;
+    assert_polls_need_resync(&mut data, &mut request, &poll, &strategy, context, unbound).await;
+    assert_departed_commit_refused(&mut data, &mut request, consumer, stream, topic, context).await;
+
+    let context = rejoin_with_newer_owner(member, stream, topic, consumer, context).await;
+    binding.identity.metadata_watermark =
+        binding.identity.metadata_watermark.max(context.metadata_op);
+    data_request(
+        &mut data,
+        &mut request,
+        BIND_SESSION_CODE,
+        &binding.to_bytes(),
+        None,
+    )
+    .await
+    .unwrap();
+    member.logout_user().await.unwrap();
+    await_logout_fenced(&mut data, &mut request, &poll, context).await;
+    assert_eq!(data.peer_addr().unwrap(), address);
+}
+
+/// The bind request for the session of `member`, which must use a binary transport.
+async fn bind_request_for(member: &IggyClient) -> BindSessionRequest {
+    let client = member.client();
+    let client = client.read().await;
+    let (identity, bind_secret) = match &*client {
+        ClientWrapper::Tcp(client) => (
+            client.session_identity().await.unwrap(),
+            client.session_bind_secret().await,
+        ),
+        ClientWrapper::Quic(client) => (
+            client.session_identity().await.unwrap(),
+            client.session_bind_secret().await,
+        ),
+        ClientWrapper::WebSocket(client) => (
+            client.session_identity().await.unwrap(),
+            client.session_bind_secret().await,
+        ),
+        ClientWrapper::Http(_) | ClientWrapper::Iggy(_) => {
+            panic!("fixture requires a binary transport");
+        }
+    };
+    BindSessionRequest {
+        version_info: ClientVersionInfo {
+            protocol_version: IGGY_PROTOCOL_VERSION,
+            sdk_name: WireName::new("routing-test").unwrap(),
+            sdk_version: WireName::new("1.0.0").unwrap(),
+        },
+        identity,
+        bind_secret: bind_secret.unwrap(),
+    }
+}
+
+/// One message of the partition for `consumer`, with auto-commit.
+fn auto_commit_poll(
+    consumer: &Consumer,
+    stream: &Identifier,
+    topic: &Identifier,
+    strategy: &PollingStrategy,
+) -> Bytes {
+    PollMessagesRequest {
         consumer: consumer_to_wire(consumer).unwrap(),
         stream_id: identifier_to_wire(stream).unwrap(),
         topic_id: identifier_to_wire(topic).unwrap(),
         partition_id: Some(PARTITION_ID),
-        strategy: polling_strategy_to_wire(&strategy),
+        strategy: polling_strategy_to_wire(strategy),
         count: 1,
         auto_commit: true,
     }
-    .to_bytes();
+    .to_bytes()
+}
+
+/// The route of the partition as `member` reads it.
+async fn member_route(
+    member: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+) -> PartitionRouteResponse {
     let route_request = GetPartitionRouteRequest {
         stream_id: identifier_to_wire(stream).unwrap(),
         topic_id: identifier_to_wire(topic).unwrap(),
@@ -697,45 +806,22 @@ async fn assert_data_session_fences(
         .send_binary_request(GET_PARTITION_ROUTE_CODE, route_request)
         .await
         .unwrap();
-    let route = PartitionRouteResponse::decode_from(&response).unwrap();
-    let address = harness.node(partition_primary).tcp_addr().unwrap();
-    let mut data = raw_tcp::connect_to(address).await;
-    let mut binding = {
-        let client = member.client();
-        let client = client.read().await;
-        let (identity, bind_secret) = match &*client {
-            ClientWrapper::Tcp(client) => (
-                client.session_identity().await.unwrap(),
-                client.session_bind_secret().await,
-            ),
-            ClientWrapper::Quic(client) => (
-                client.session_identity().await.unwrap(),
-                client.session_bind_secret().await,
-            ),
-            ClientWrapper::WebSocket(client) => (
-                client.session_identity().await.unwrap(),
-                client.session_bind_secret().await,
-            ),
-            ClientWrapper::Http(_) | ClientWrapper::Iggy(_) => {
-                panic!("fixture requires a binary transport");
-            }
-        };
-        BindSessionRequest {
-            version_info: ClientVersionInfo {
-                protocol_version: IGGY_PROTOCOL_VERSION,
-                sdk_name: WireName::new("routing-test").unwrap(),
-                sdk_version: WireName::new("1.0.0").unwrap(),
-            },
-            identity,
-            bind_secret: bind_secret.unwrap(),
-        }
-    };
-    let mut request = RequestHeader {
-        client: binding.identity.client_id,
-        session: binding.identity.session,
-        request: RAW_REQUEST_START,
-        ..Default::default()
-    };
+    PartitionRouteResponse::decode_from(&response).unwrap()
+}
+
+/// Another user and an anonymous client cannot bind the session. Returns the clients it opened,
+/// which stay connected while the caller uses the session.
+async fn assert_foreign_binds_refused(
+    harness: &TestHarness,
+    member: &IggyClient,
+    partition_primary: usize,
+    address: SocketAddr,
+    binding: &BindSessionRequest,
+) -> (IggyClient, TcpClient, TcpClient) {
+    const WRONG_BIND_SECRET: [u8; 32] = [0; 32];
+    const OTHER_USER: &str = "routing-other-user";
+    const OTHER_PASSWORD: &str = "routing-other-password";
+
     member
         .create_user(
             OTHER_USER,
@@ -771,7 +857,6 @@ async fn assert_data_session_fences(
     );
     let anonymous = connect_without_login(address).await;
     let mut wrong_secret = binding.clone();
-    const WRONG_BIND_SECRET: [u8; 32] = [0; 32];
     wrong_secret.bind_secret = BindSecret::new(Box::new(WRONG_BIND_SECRET));
     assert!(matches!(
         anonymous
@@ -779,13 +864,23 @@ async fn assert_data_session_fences(
             .await,
         Err(IggyError::Unauthenticated)
     ));
+    (observer, other, anonymous)
+}
+
+/// Binding with a newer session epoch fails, and binding with the exact one attaches the
+/// connection.
+async fn attach_with_exact_epoch(
+    data: &mut TcpStream,
+    request: &mut RequestHeader,
+    binding: &BindSessionRequest,
+) {
     let mut wrong_epoch = binding.clone();
     wrong_epoch.identity.session += 1;
     assert!(
         matches!(
             data_request(
-                &mut data,
-                &mut request,
+                data,
+                request,
                 BIND_SESSION_CODE,
                 &wrong_epoch.to_bytes(),
                 None
@@ -795,25 +890,24 @@ async fn assert_data_session_fences(
         ),
         "attachment must require the exact parent epoch"
     );
-    data_request(
-        &mut data,
-        &mut request,
-        BIND_SESSION_CODE,
-        &binding.to_bytes(),
-        None,
-    )
-    .await
-    .unwrap();
-    let first_poll = data_request(
-        &mut data,
-        &mut request,
-        POLL_MESSAGES_CODE,
-        &poll,
-        Some(route.context()),
-    )
-    .await
-    .unwrap();
-    let context = PolledMessages::from_bytes(first_poll, &strategy)
+    data_request(data, request, BIND_SESSION_CODE, &binding.to_bytes(), None)
+        .await
+        .unwrap();
+}
+
+/// Polls once through the attached session and checks that owner 0 binds to the owner the primary
+/// installed. Returns the owner context and the same context with owner 0.
+async fn first_poll_contexts(
+    data: &mut TcpStream,
+    request: &mut RequestHeader,
+    poll: &[u8],
+    strategy: &PollingStrategy,
+    route_context: PartitionContext,
+) -> (PartitionContext, PartitionContext) {
+    let first_poll = data_request(data, request, POLL_MESSAGES_CODE, poll, Some(route_context))
+        .await
+        .unwrap();
+    let context = PolledMessages::from_bytes(first_poll, strategy)
         .unwrap()
         .context();
     assert_ne!(context.owner_generation, 0);
@@ -821,37 +915,37 @@ async fn assert_data_session_fences(
     // to the owner it installed for this session.
     let mut unbound = context;
     unbound.owner_generation = 0;
-    let response = data_request(
-        &mut data,
-        &mut request,
-        POLL_MESSAGES_CODE,
-        &poll,
-        Some(unbound),
-    )
-    .await
-    .expect("owner 0 must bind to the owner installed for this session");
+    let response = data_request(data, request, POLL_MESSAGES_CODE, poll, Some(unbound))
+        .await
+        .expect("owner 0 must bind to the owner installed for this session");
     assert_eq!(
-        PolledMessages::from_bytes(response, &strategy)
+        PolledMessages::from_bytes(response, strategy)
             .unwrap()
             .partition_id,
         PARTITION_ID
     );
+    (context, unbound)
+}
 
-    member
-        .leave_consumer_group(stream, topic, &consumer.id)
-        .await
-        .unwrap();
+/// Waits until the data node reports the group without members.
+async fn await_member_left(
+    data: &mut TcpStream,
+    request: &mut RequestHeader,
+    stream: &Identifier,
+    topic: &Identifier,
+    group_id: &Identifier,
+) {
     let membership_query = GetConsumerGroupRequest {
         stream_id: identifier_to_wire(stream).unwrap(),
         topic_id: identifier_to_wire(topic).unwrap(),
-        group_id: identifier_to_wire(&consumer.id).unwrap(),
+        group_id: identifier_to_wire(group_id).unwrap(),
     }
     .to_bytes();
     timeout(PRECONDITION_BUDGET, async {
         loop {
             let response = data_request(
-                &mut data,
-                &mut request,
+                data,
+                request,
                 GET_CONSUMER_GROUP_CODE,
                 &membership_query,
                 None,
@@ -867,37 +961,47 @@ async fn assert_data_session_fences(
     })
     .await
     .expect("the data node must observe the member leaving");
-    let response = data_request(
-        &mut data,
-        &mut request,
-        POLL_MESSAGES_CODE,
-        &poll,
-        Some(context),
-    )
-    .await
-    .unwrap();
-    let polled = PolledMessages::from_bytes(response, &strategy).unwrap();
+}
+
+/// After the member left, a poll with its owner context or with owner 0 asks the caller to resync.
+async fn assert_polls_need_resync(
+    data: &mut TcpStream,
+    request: &mut RequestHeader,
+    poll: &[u8],
+    strategy: &PollingStrategy,
+    context: PartitionContext,
+    unbound: PartitionContext,
+) {
+    let response = data_request(data, request, POLL_MESSAGES_CODE, poll, Some(context))
+        .await
+        .unwrap();
+    let polled = PolledMessages::from_bytes(response, strategy).unwrap();
     assert_eq!(
         polled.partition_id, RESYNC_REQUIRED_PARTITION_SENTINEL,
         "the attached session must respect the member leaving"
     );
-    assert!(polled.messages.is_empty());
-    let response = data_request(
-        &mut data,
-        &mut request,
-        POLL_MESSAGES_CODE,
-        &poll,
-        Some(unbound),
-    )
-    .await
-    .unwrap();
+    assert_eq!(polled.messages, [] as [IggyMessage; 0]);
+    let response = data_request(data, request, POLL_MESSAGES_CODE, poll, Some(unbound))
+        .await
+        .unwrap();
     assert_eq!(
-        PolledMessages::from_bytes(response, &strategy)
+        PolledMessages::from_bytes(response, strategy)
             .unwrap()
             .partition_id,
         RESYNC_REQUIRED_PARTITION_SENTINEL,
         "owner 0 must not outlive the membership"
     );
+}
+
+/// A member that left the group cannot store an offset through the attached session.
+async fn assert_departed_commit_refused(
+    data: &mut TcpStream,
+    request: &mut RequestHeader,
+    consumer: &Consumer,
+    stream: &Identifier,
+    topic: &Identifier,
+    context: PartitionContext,
+) {
     let offset_write = StoreConsumerOffsetRequest {
         consumer: consumer_to_wire(consumer).unwrap(),
         stream_id: identifier_to_wire(stream).unwrap(),
@@ -910,8 +1014,8 @@ async fn assert_data_session_fences(
     assert!(
         matches!(
             data_request(
-                &mut data,
-                &mut request,
+                data,
+                request,
                 STORE_CONSUMER_OFFSET_CODE,
                 &offset_write,
                 Some(context)
@@ -921,7 +1025,17 @@ async fn assert_data_session_fences(
         ),
         "a departed member must not commit through its attachment"
     );
+}
 
+/// Rejoins the group and polls until the partition installs an owner newer than the one of
+/// `context`. Returns the context of that owner.
+async fn rejoin_with_newer_owner(
+    member: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    consumer: &Consumer,
+    context: PartitionContext,
+) -> PartitionContext {
     member
         .join_consumer_group(stream, topic, &consumer.id)
         .await
@@ -935,7 +1049,7 @@ async fn assert_data_session_fences(
         PRECONDITION_BUDGET,
     )
     .await;
-    let replacement_context = timeout(PRECONDITION_BUDGET, async {
+    timeout(PRECONDITION_BUDGET, async {
         loop {
             match member
                 .poll_messages(
@@ -964,30 +1078,19 @@ async fn assert_data_session_fences(
         }
     })
     .await
-    .expect("rejoining must install a pollable owner within the routing budget");
-    let context = replacement_context;
-    binding.identity.metadata_watermark =
-        binding.identity.metadata_watermark.max(context.metadata_op);
-    data_request(
-        &mut data,
-        &mut request,
-        BIND_SESSION_CODE,
-        &binding.to_bytes(),
-        None,
-    )
-    .await
-    .unwrap();
-    member.logout_user().await.unwrap();
+    .expect("rejoining must install a pollable owner within the routing budget")
+}
+
+/// Polls through the attached session until the logout of its parent session refuses it.
+async fn await_logout_fenced(
+    data: &mut TcpStream,
+    request: &mut RequestHeader,
+    poll: &[u8],
+    context: PartitionContext,
+) {
     timeout(PRECONDITION_BUDGET, async {
         loop {
-            let result = data_request(
-                &mut data,
-                &mut request,
-                POLL_MESSAGES_CODE,
-                &poll,
-                Some(context),
-            )
-            .await;
+            let result = data_request(data, request, POLL_MESSAGES_CODE, poll, Some(context)).await;
             if matches!(result, Err(IggyError::Unauthenticated)) {
                 break;
             }
@@ -1000,5 +1103,4 @@ async fn assert_data_session_fences(
     })
     .await
     .expect("parent logout must fence the independent data session");
-    assert_eq!(data.peer_addr().unwrap(), address);
 }

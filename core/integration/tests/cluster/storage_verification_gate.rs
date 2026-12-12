@@ -288,6 +288,10 @@ async fn wait_for_replica_streams(client: &IggyClient, node: usize) -> Bytes {
 /// The output in `log` beyond `earlier`, an earlier read of the same node.
 /// Captured stdout starts empty at each boot, while a verbose run reads the
 /// node's own log, which keeps every boot.
+#[expect(
+    clippy::option_if_let_else,
+    reason = "the `None` arm returns `log` itself, which a `map_or` default cannot take while `strip_prefix` borrows it"
+)]
 pub(super) fn output_since(log: String, earlier: &str) -> String {
     match log.strip_prefix(earlier) {
         Some(since) => since.to_owned(),

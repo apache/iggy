@@ -32,7 +32,7 @@ pub enum SnapshotCompression {
     Deflated,
     /// Compress the file using BZIP2.
     Bzip2,
-    /// Compress the file using ZStandard.
+    /// Compress the file using `ZStandard`.
     Zstd,
     /// Compress the file using XZ.
     Xz,
@@ -41,11 +41,11 @@ pub enum SnapshotCompression {
 impl From<SnapshotCompression> for RustSnapshotCompression {
     fn from(compression: SnapshotCompression) -> Self {
         match compression {
-            SnapshotCompression::Stored => RustSnapshotCompression::Stored,
-            SnapshotCompression::Deflated => RustSnapshotCompression::Deflated,
-            SnapshotCompression::Bzip2 => RustSnapshotCompression::Bzip2,
-            SnapshotCompression::Zstd => RustSnapshotCompression::Zstd,
-            SnapshotCompression::Xz => RustSnapshotCompression::Xz,
+            SnapshotCompression::Stored => Self::Stored,
+            SnapshotCompression::Deflated => Self::Deflated,
+            SnapshotCompression::Bzip2 => Self::Bzip2,
+            SnapshotCompression::Zstd => Self::Zstd,
+            SnapshotCompression::Xz => Self::Xz,
         }
     }
 }
@@ -74,13 +74,13 @@ pub enum SystemSnapshotType {
 impl From<SystemSnapshotType> for RustSystemSnapshotType {
     fn from(snapshot_type: SystemSnapshotType) -> Self {
         match snapshot_type {
-            SystemSnapshotType::FilesystemOverview => RustSystemSnapshotType::FilesystemOverview,
-            SystemSnapshotType::ProcessList => RustSystemSnapshotType::ProcessList,
-            SystemSnapshotType::ResourceUsage => RustSystemSnapshotType::ResourceUsage,
-            SystemSnapshotType::Test => RustSystemSnapshotType::Test,
-            SystemSnapshotType::ServerLogs => RustSystemSnapshotType::ServerLogs,
-            SystemSnapshotType::ServerConfig => RustSystemSnapshotType::ServerConfig,
-            SystemSnapshotType::All => RustSystemSnapshotType::All,
+            SystemSnapshotType::FilesystemOverview => Self::FilesystemOverview,
+            SystemSnapshotType::ProcessList => Self::ProcessList,
+            SystemSnapshotType::ResourceUsage => Self::ResourceUsage,
+            SystemSnapshotType::Test => Self::Test,
+            SystemSnapshotType::ServerLogs => Self::ServerLogs,
+            SystemSnapshotType::ServerConfig => Self::ServerConfig,
+            SystemSnapshotType::All => Self::All,
         }
     }
 }

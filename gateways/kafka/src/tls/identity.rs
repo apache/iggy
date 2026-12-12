@@ -43,43 +43,66 @@ use x509_parser::x509::{AttributeTypeAndValue, RelativeDistinguishedName, X509Na
 /// Why a client certificate yielded no principal.
 #[derive(Debug, Error)]
 pub enum IdentityError {
+    /// The certificate is not a DER X.509 certificate.
     #[error("the client certificate could not be parsed: {0}")]
     Certificate(#[from] nom::Err<X509Error>),
+    /// No rule of `ssl.principal.mapping.rules` matches the subject.
     #[error("no principal mapping rule matches the certificate subject '{subject}'")]
-    NoMatchingRule { subject: String },
+    NoMatchingRule {
+        /// The subject distinguished name, as the rules see it.
+        subject: String,
+    },
 }
 
 /// Why `ssl.principal.mapping.rules` text did not parse.
 #[derive(Debug, Error)]
 pub enum MappingRuleError {
+    /// The text holds no rule.
     #[error("the rule list is empty; the default is DEFAULT")]
     Empty,
+    /// A comma with no rule after it.
     #[error("the rule list ends with a comma")]
     TrailingComma,
+    /// The list, from a rule that starts with neither `DEFAULT` nor `RULE:`.
     #[error("'{0}' is neither DEFAULT nor RULE:pattern/replacement/[LU]")]
     UnknownRule(String),
+    /// The list, from the text after a rule that is not a comma.
     #[error("expected ',' or the end of the list before '{0}'")]
     MissingSeparator(String),
+    /// The list, from a `RULE:` whose pattern has no closing `/`.
     #[error("rule '{0}' has no '/' after its pattern")]
     UnterminatedPattern(String),
+    /// The list, from a `RULE:` whose replacement has no closing `/`.
     #[error("rule '{0}' has no '/' after its replacement")]
     UnterminatedReplacement(String),
+    /// The pattern of a rule does not compile.
     #[error("rule pattern '{pattern}' is not a valid regex: {source}")]
     InvalidPattern {
+        /// The pattern of the rule.
         pattern: String,
+        /// Why `regex` refused it.
         #[source]
         source: regex::Error,
     },
+    /// The pattern of a rule uses a construct that Java's `Pattern` reads differently, so the
+    /// rule would not map a subject as Kafka does.
     #[error("rule pattern '{pattern}' uses '{construct}': {reason}")]
     JavaIncompatible {
+        /// The pattern of the rule.
         pattern: String,
+        /// The text of the construct.
         construct: String,
+        /// How Rust and Java differ on it.
         reason: JavaIncompatibility,
     },
+    /// The replacement of a rule would make Java's `Matcher` throw.
     #[error("replacement '{replacement}' of rule pattern '{pattern}' is invalid: {source}")]
     InvalidReplacement {
+        /// The pattern of the rule.
         pattern: String,
+        /// The replacement of the rule.
         replacement: String,
+        /// What is wrong with the replacement.
         #[source]
         source: ReplacementError,
     },
@@ -88,29 +111,38 @@ pub enum MappingRuleError {
 /// A pattern construct whose Rust `regex` meaning admits subjects Java's `Pattern` rejects.
 #[derive(Debug, Error, PartialEq, Eq, Clone, Copy)]
 pub enum JavaIncompatibility {
+    /// The `i` flag.
     #[error(
         "the case-insensitive flag folds Unicode in Rust (the Kelvin sign matches 'k'), ASCII in Java"
     )]
     CaseInsensitive,
+    /// The `u` or `U` flag.
     #[error("the 'u' and 'U' flags mean different things in Rust and Java")]
     UnicodeFlag,
+    /// A Unicode class, such as `\pL` or `\p{Greek}`.
     #[error("Unicode property classes are not supported")]
     UnicodeClass,
+    /// A `[:name:]` class.
     #[error("Java reads '[:name:]' as a set of literal characters, not a POSIX class")]
     PosixClass,
+    /// A word boundary assertion, such as `\b`.
     #[error("word boundaries are not supported")]
     WordBoundary,
+    /// The `m`, `x` or `R` flag.
     #[error(
         "the 'm', 'x' and 'R' flags differ between Rust and Java in which line ends and which \
          whitespace and comments they cover"
     )]
     LineOrWhitespaceFlag,
+    /// The `\v` escape.
     #[error("'\\v' is a vertical tab in Rust and any vertical whitespace in Java")]
     VerticalWhitespace,
+    /// A quantifier right after a quantifier.
     #[error(
         "Java reads a quantifier after a quantifier as possessive, Rust as a nested repetition"
     )]
     StackedQuantifier,
+    /// A `--` or `~~` inside a class.
     #[error(
         "Java reads '--' and '~~' inside a class as literal characters, Rust as set operations"
     )]
@@ -120,14 +152,19 @@ pub enum JavaIncompatibility {
 /// A replacement that `java.util.regex.Matcher` would throw on when the rule is applied.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ReplacementError {
+    /// The replacement ends with a `\`.
     #[error("a trailing '\\' escapes nothing")]
     DanglingEscape,
+    /// A `$` that starts no group reference.
     #[error("'$' is followed by neither a group number nor '{{name}}'")]
     IllegalGroupReference,
+    /// A `$n` past the groups of the pattern. Holds `n`.
     #[error("the pattern has no group {0}")]
     NoGroup(usize),
+    /// A `${` with no closing `}`.
     #[error("'${{' has no closing '}}'")]
     UnterminatedGroupName,
+    /// A `${name}` that names no group of the pattern. Holds the name.
     #[error("the pattern has no group named '{0}'")]
     NoNamedGroup(String),
 }
@@ -179,7 +216,8 @@ fn render_attribute(out: &mut String, attribute: &AttributeTypeAndValue<'_>) {
             None => push_hex(out, value),
         }
     } else {
-        let _ = write!(out, "{}=", attribute.attr_type());
+        // Writing to a `String` cannot fail.
+        let _: Option<()> = write!(out, "{}=", attribute.attr_type()).ok();
         push_hex(out, value);
     }
 }
@@ -233,7 +271,8 @@ fn push_hex(out: &mut String, value: &Any<'_>) {
         .to_der_vec()
         .unwrap_or_else(|_| value.as_bytes().to_vec());
     for byte in der {
-        let _ = write!(out, "{byte:02x}");
+        // Writing to a `String` cannot fail.
+        let _: Option<()> = write!(out, "{byte:02x}").ok();
     }
 }
 
@@ -476,7 +515,7 @@ impl JavaRewriter {
                 ) if flags.flag_state(flag) == Some(true) => {
                     return Err((item.span, JavaIncompatibility::LineOrWhitespaceFlag));
                 }
-                _ => {}
+                ast::FlagsItemKind::Negation | ast::FlagsItemKind::Flag(_) => {}
             }
         }
         if let Some(dot_all) = flags.flag_state(Flag::DotMatchesNewLine)
@@ -540,14 +579,19 @@ impl Visitor for JavaRewriter {
             Ast::Repetition(repetition) if matches!(*repetition.ast, Ast::Repetition(_)) => {
                 return Err((repetition.op.span, JavaIncompatibility::StackedQuantifier));
             }
-            _ => {}
+            Ast::Empty(_)
+            | Ast::Literal(_)
+            | Ast::ClassBracketed(_)
+            | Ast::Repetition(_)
+            | Ast::Alternation(_)
+            | Ast::Concat(_) => {}
         }
         Ok(())
     }
 
     fn visit_post(&mut self, node: &Ast) -> Result<(), Self::Err> {
         if let Ast::Group(_) = node {
-            self.dot_all.pop();
+            let _: Option<bool> = self.dot_all.pop();
         }
         Ok(())
     }
@@ -566,7 +610,11 @@ impl Visitor for JavaRewriter {
             {
                 return Err((literal.span, JavaIncompatibility::VerticalWhitespace));
             }
-            _ => {}
+            ClassSetItem::Empty(_)
+            | ClassSetItem::Literal(_)
+            | ClassSetItem::Range(_)
+            | ClassSetItem::Bracketed(_)
+            | ClassSetItem::Union(_) => {}
         }
         Ok(())
     }
@@ -587,7 +635,16 @@ const fn refuse_word_boundary(assertion: &Assertion) -> Result<(), (Span, JavaIn
         | AssertionKind::EndLine
         | AssertionKind::StartText
         | AssertionKind::EndText => Ok(()),
-        _ => Err((assertion.span, JavaIncompatibility::WordBoundary)),
+        AssertionKind::WordBoundary
+        | AssertionKind::NotWordBoundary
+        | AssertionKind::WordBoundaryStart
+        | AssertionKind::WordBoundaryEnd
+        | AssertionKind::WordBoundaryStartAngle
+        | AssertionKind::WordBoundaryEndAngle
+        | AssertionKind::WordBoundaryStartHalf
+        | AssertionKind::WordBoundaryEndHalf => {
+            Err((assertion.span, JavaIncompatibility::WordBoundary))
+        }
     }
 }
 
@@ -655,7 +712,7 @@ fn parse_replacement(replacement: &str, finder: &Regex) -> Result<Vec<Piece>, Re
                                 break;
                             }
                             group = candidate;
-                            chars.next();
+                            let _: Option<char> = chars.next();
                         }
                         Piece::Group(group)
                     }

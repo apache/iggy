@@ -63,17 +63,19 @@ async fn given_a_frontier_above_the_recovered_log_when_loading_a_replicated_dura
 
     let partitions = solo_partitions(&config);
     let mut partition = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
@@ -149,19 +151,27 @@ async fn given_a_recorded_frontier_when_rebuilding_a_refused_chain_of_a_wider_gr
 
         let partitions = solo_partitions(&config);
         let partition = Box::pin(load_partition_or_fence(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            TopicRuntimeOptions {
-                durability,
-                ..TopicRuntimeOptions::default()
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &Partition::new(
+                    0,
+                    namespace.inner(),
+                    IggyTimestamp::now(),
+                    0,
+                    0,
+                ),
+                topic_runtime: TopicRuntimeOptions {
+                    durability,
+                    ..TopicRuntimeOptions::default()
+                },
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
             },
-            CLUSTER,
-            REPLICA,
             ReplicaSet::all(REPLICAS),
             Rc::new(IggyMessageBus::new(0)),
             &partitions,
@@ -215,17 +225,19 @@ async fn given_a_stored_consumer_offset_inside_wal_data_when_loading_should_keep
     let offset_file = store_consumer_offset(&partitions_config).await;
 
     let partition = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         &partitions_config,
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
@@ -336,16 +348,18 @@ async fn given_a_failing_claim_when_rebuilding_a_fenced_chain_should_refuse_not_
     let partitions = solo_partitions(&config);
     let partition_metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
     let mut loaded = Box::pin(load_partition_or_fence(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
-        namespace,
-        Arc::clone(&stats),
-        &partition_metadata,
-        TopicRuntimeOptions::default(),
-        CLUSTER,
-        0,
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::clone(&stats),
+            partition_metadata: &partition_metadata,
+            topic_runtime: TopicRuntimeOptions::default(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
         ReplicaSet::all(1),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,

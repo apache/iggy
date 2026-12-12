@@ -20,7 +20,7 @@ use crate::{metadata_bootstrap, retired_nodes};
 use configs::cluster::ClusterNodeConfig;
 use consensus::{
     BootstrapEndpoint, BootstrapPhase, GroupConfiguration, MetadataBootstrap, MetadataHandle,
-    Sequencer as _,
+    Sequencer as _, VsrConsensus,
 };
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
@@ -28,6 +28,7 @@ use iggy_common::StorageIncarnation;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{IggyMessageBus, MessageBus};
+use metadata::IggyMetadata;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::cluster::{ClusterState, MetadataTransitionRecord};
 use server_common::Message;
@@ -100,6 +101,9 @@ struct ReportKey {
 }
 
 impl MetadataTransitionDriver {
+    /// A driver for node `node` of `cluster`, whose disk carries `storage`.
+    /// `recorded` is the bootstrap record that `data_dir` holds already, and
+    /// `system_path` is where `retired.nodes` lives.
     #[must_use]
     pub const fn new(
         data_dir: PathBuf,
@@ -125,9 +129,14 @@ impl MetadataTransitionDriver {
     }
 
     async fn drive(&self, shard: &ServerShard, formation: &[ClusterNodeConfig]) {
-        let cluster = shard.plane.metadata().mux_stm.streams().cluster_state();
-        self.enforce_retirements(shard, &cluster);
-        self.advance(shard, &cluster, async |path, record| {
+        let occupants = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| retired_nodes::disk_occupants(&state.cluster));
+        self.enforce_retirements(shard, occupants);
+        self.advance(shard, async |path, record| {
             if self.recorded.borrow().is_none() {
                 metadata_bootstrap::record_formation(
                     path,
@@ -143,11 +152,13 @@ impl MetadataTransitionDriver {
         .await;
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Take this node's next step for the newest metadata transition in the
+    /// shard's cluster. Store its bootstrap record through `persist`, report or cut
+    /// it, or enter its configuration. Does nothing on a shard without
+    /// metadata consensus or when no transition exists.
     pub async fn advance<B, J, S, M, T, SB>(
         &self,
         shard: &IggyShard<B, J, S, M, T, SB>,
-        cluster: &ClusterState,
         persist: impl AsyncFnOnce(
             &Path,
             &MetadataBootstrap,
@@ -165,108 +176,169 @@ impl MetadataTransitionDriver {
             return;
         };
         let now = consensus.message_bus().monotonic_now();
-        let Some(record) = cluster.metadata_transitions.values().next_back() else {
+        let transition = metadata.mux_stm.streams().read(|state| {
+            let cluster = &state.cluster;
+            let record = cluster.metadata_transitions.values().next_back()?;
+            let local = LocalGroup {
+                primary: consensus.is_primary(),
+                storage_verified: metadata.applied_frontier().storage_verified(),
+                view: consensus.view(),
+                epoch: consensus.configuration_epoch(),
+                commit_min: consensus.commit_min(),
+                idle_head: consensus
+                    .pipeline_is_empty()
+                    .then(|| consensus.sequencer().current_sequence()),
+                learners_hold_cut: match record.phase {
+                    BootstrapPhase::Cut { cut_op, .. } if consensus.is_primary() => self
+                        .learners_hold_cut(record, now, |node| {
+                            metadata.learner_staged(node, cut_op)
+                        }),
+                    BootstrapPhase::Authorized
+                    | BootstrapPhase::Cut { .. }
+                    | BootstrapPhase::Confirmed { .. } => true,
+                },
+            };
+            let recover_storage = matches!(
+                record.phase,
+                BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op
+            );
+            let step = self.next_step(cluster, record, &local);
+            Some((record.operation_id, recover_storage, step))
+        });
+        let Some((operation_id, recover_storage, step)) = transition else {
             return;
         };
-        let local = LocalGroup {
-            primary: consensus.is_primary(),
-            storage_verified: metadata.applied_frontier().storage_verified(),
-            view: consensus.view(),
-            epoch: consensus.configuration_epoch(),
-            commit_min: consensus.commit_min(),
-            idle_head: consensus
-                .pipeline_is_empty()
-                .then(|| consensus.sequencer().current_sequence()),
-            learners_hold_cut: match record.phase {
-                BootstrapPhase::Cut { cut_op, .. } if consensus.is_primary() => self
-                    .learners_hold_cut(record, now, |node| metadata.learner_staged(node, cut_op)),
-                _ => true,
-            },
-        };
-        let operation_id = record.operation_id;
-        match self.next_step(cluster, record, &local) {
+        match step {
             MetadataStep::Idle => {}
-            MetadataStep::Record(bootstrap) => match persist(&self.data_dir, &bootstrap).await {
-                Ok(()) => {
-                    info!(
-                        operation_id,
-                        "Node {} stored the bootstrap record of metadata transition {operation_id} at {:?}.",
-                        self.node,
-                        bootstrap.phase
-                    );
-                    *self.recorded.borrow_mut() = Some(*bootstrap);
-                }
-                Err(error) => warn!(
-                    operation_id,
-                    "Node {} cannot store the bootstrap record of metadata transition {operation_id}: {error}",
-                    self.node
-                ),
-            },
+            MetadataStep::Record(bootstrap) => {
+                self.store_bootstrap_record(persist, bootstrap, operation_id)
+                    .await;
+            }
             MetadataStep::Report(report) => {
                 if self.report_due(operation_id, &report, now) {
                     shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
                 }
             }
             MetadataStep::Cut(report) => {
-                if !self.report_due(operation_id, &report, now) {
-                    return;
-                }
-                match metadata
-                    .submit_report_cluster_transition_in_process(&report)
-                    .await
-                {
-                    Ok(true) => info!(
-                        operation_id,
-                        "The metadata group cut its configuration for transition {operation_id}."
-                    ),
-                    Ok(false) => warn!(
-                        operation_id,
-                        "The metadata group refused the cut of transition {operation_id}."
-                    ),
-                    Err(error) => warn!(
-                        operation_id,
-                        ?error,
-                        "The cut of metadata transition {operation_id} did not commit, the next pass cuts again."
-                    ),
-                }
+                self.submit_cut(metadata, &report, operation_id, now).await;
             }
             MetadataStep::Enter {
                 configuration,
                 view,
             } => {
-                if matches!(record.phase, BootstrapPhase::Confirmed { cut_op, .. } if local.commit_min > cut_op)
-                {
+                if recover_storage {
                     consensus.begin_storage_recovery();
                 }
-                match consensus.enter_configuration_in_place(*configuration, view) {
-                    Ok(()) => {
-                        // The entered view's log is the WAL through the cut, so it is
-                        // proven here and no view change certifies it.
-                        if !consensus.awaits_recovery_view()
-                            && let Some(journal) = metadata.journal.as_ref()
-                        {
-                            let (op, checksum) = metadata_wal_head(journal.handle(), u64::MAX);
-                            consensus.certify_view_log(op, checksum);
-                        }
-                        metadata.persist_superblock_if_needed(consensus).await;
-                        info!(
-                            operation_id,
-                            view,
-                            "Node {} entered metadata configuration epoch {} with voters {:?} at view {view}.",
-                            self.node,
-                            configuration.epoch(),
-                            configuration.members().nodes()
-                        );
-                    }
-                    Err(error) => warn!(
-                        operation_id,
-                        view,
-                        "Node {} cannot enter metadata configuration epoch {} yet: {error:?}",
-                        self.node,
-                        configuration.epoch()
-                    ),
-                }
+                self.enter_configuration(metadata, consensus, operation_id, configuration, view)
+                    .await;
             }
+        }
+    }
+
+    async fn store_bootstrap_record(
+        &self,
+        persist: impl AsyncFnOnce(
+            &Path,
+            &MetadataBootstrap,
+        ) -> Result<(), metadata_bootstrap::MetadataBootstrapFileError>,
+        bootstrap: Box<MetadataBootstrap>,
+        operation_id: u64,
+    ) {
+        match persist(&self.data_dir, &bootstrap).await {
+            Ok(()) => {
+                info!(
+                    operation_id,
+                    "Node {} stored the bootstrap record of metadata transition {operation_id} at {:?}.",
+                    self.node,
+                    bootstrap.phase
+                );
+                *self.recorded.borrow_mut() = Some(*bootstrap);
+            }
+            Err(error) => warn!(
+                operation_id,
+                "Node {} cannot store the bootstrap record of metadata transition {operation_id}: {error}",
+                self.node
+            ),
+        }
+    }
+
+    async fn submit_cut<B, J, S, M, SB>(
+        &self,
+        metadata: &IggyMetadata<VsrConsensus<B>, J, S, M, SB>,
+        report: &ReportClusterTransitionRequest,
+        operation_id: u64,
+        now: Instant,
+    ) where
+        B: MessageBus + Clone + 'static,
+        J: JournalHandle,
+        J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        SB: SuperblockStore,
+    {
+        if !self.report_due(operation_id, report, now) {
+            return;
+        }
+        match metadata
+            .submit_report_cluster_transition_in_process(report)
+            .await
+        {
+            Ok(true) => info!(
+                operation_id,
+                "The metadata group cut its configuration for transition {operation_id}."
+            ),
+            Ok(false) => warn!(
+                operation_id,
+                "The metadata group refused the cut of transition {operation_id}."
+            ),
+            Err(error) => warn!(
+                operation_id,
+                ?error,
+                "The cut of metadata transition {operation_id} did not commit, the next pass cuts again."
+            ),
+        }
+    }
+
+    async fn enter_configuration<B, J, S, M, SB>(
+        &self,
+        metadata: &IggyMetadata<VsrConsensus<B>, J, S, M, SB>,
+        consensus: &VsrConsensus<B>,
+        operation_id: u64,
+        configuration: Box<GroupConfiguration>,
+        view: u32,
+    ) where
+        B: MessageBus + Clone + 'static,
+        J: JournalHandle,
+        J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        SB: SuperblockStore,
+    {
+        match consensus.enter_configuration_in_place(*configuration, view) {
+            Ok(()) => {
+                // The entered view's log is the WAL through the cut, so it is
+                // proven here and no view change certifies it.
+                if !consensus.awaits_recovery_view()
+                    && let Some(journal) = metadata.journal.as_ref()
+                {
+                    let (op, checksum) = metadata_wal_head(journal.handle(), u64::MAX);
+                    consensus.certify_view_log(op, checksum);
+                }
+                let _: bool = metadata.persist_superblock_if_needed(consensus).await;
+                info!(
+                    operation_id,
+                    view,
+                    "Node {} entered metadata configuration epoch {} with voters {:?} at view {view}.",
+                    self.node,
+                    configuration.epoch(),
+                    configuration.members().nodes()
+                );
+            }
+            Err(error) => warn!(
+                operation_id,
+                view,
+                "Node {} cannot enter metadata configuration epoch {} yet: {error:?}",
+                self.node,
+                configuration.epoch()
+            ),
         }
     }
 
@@ -427,8 +499,7 @@ impl MetadataTransitionDriver {
     /// disk that took the slot over is let in without a restart. Reads the file
     /// without an await: the reconciler publishes the bus mask after each write,
     /// so a read that raced a write is overwritten by it.
-    fn enforce_retirements(&self, shard: &ServerShard, cluster: &ClusterState) {
-        let occupants = retired_nodes::disk_occupants(cluster);
+    fn enforce_retirements(&self, shard: &ServerShard, occupants: Vec<(u8, StorageIncarnation)>) {
         if self.occupants.borrow().as_ref() == Some(&occupants) {
             return;
         }
@@ -724,7 +795,10 @@ mod tests {
             .expect("record");
         match driver(node, None).next_step(state, record, &backup(1)) {
             MetadataStep::Record(bootstrap) => *bootstrap,
-            other => panic!("expected a record, got {other:?}"),
+            other @ (MetadataStep::Idle
+            | MetadataStep::Report(_)
+            | MetadataStep::Cut(_)
+            | MetadataStep::Enter { .. }) => panic!("expected a record, got {other:?}"),
         }
     }
 

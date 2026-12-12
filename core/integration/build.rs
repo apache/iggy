@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Defines the `secret_service_keyring` cfg alias for the targets whose
+//! keyring store, `zbus-secret-service-keyring-store`, is a dev-dependency.
+//! The CLI login tests read it to pick that store.
+
 #![recursion_limit = "256"]
 
 fn main() {

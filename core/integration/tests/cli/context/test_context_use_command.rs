@@ -34,7 +34,7 @@ struct TestContextUseCmd {
 }
 
 impl TestContextUseCmd {
-    fn new(test_iggy_context: TestIggyContext, new_context_key: String) -> Self {
+    const fn new(test_iggy_context: TestIggyContext, new_context_key: String) -> Self {
         Self {
             test_iggy_context,
             new_context_key,
@@ -100,13 +100,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "use", "--help"],
-            format!(
-                r#"Set the active context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "use", "--help"],
+        format!(
+            r"Set the active context
 
 Examples
  iggy context use dev
@@ -121,22 +120,20 @@ Arguments:
 Options:
   -h, --help
 {CLAP_INDENT}Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "use", "-h"],
-            format!(
-                r#"Set the active context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "use", "-h"],
+        format!(
+            r"Set the active context
 
 {USAGE_PREFIX} context use <CONTEXT_NAME>
 
@@ -145,8 +142,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

@@ -29,7 +29,7 @@
 //!   2. Send 100 messages
 //!   3. Restart server
 //!   4. Send more messages concurrently (every 10ms)
-//!   5. Consumer group polls with batch_size=10, Next strategy, auto_commit
+//!   5. Consumer group polls with `batch_size=10`, Next strategy, `auto_commit`
 //!   6. Assert: no offset gaps (previously skipped 3-6 messages)
 
 use bytes::Bytes;
@@ -157,113 +157,17 @@ pub async fn run(harness: &mut TestHarness) {
     let producer_done_clone = producer_done.clone();
 
     // Consumer task: polls with Next + auto_commit, checks contiguous offsets
-    let consumer_task = tokio::spawn(async move {
-        let stream = Identifier::named(STREAM_NAME).unwrap();
-        let topic = Identifier::named(TOPIC_NAME).unwrap();
-        let consumer = Consumer::group(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
-        let mut last_offset: Option<u64> = None;
-        let mut total_received = 0u64;
-        let mut consecutive_empty = 0u32;
-        let deadline = Instant::now() + MAX_TEST_DURATION;
-
-        loop {
-            if Instant::now() >= deadline {
-                panic!(
-                    "Consumer timed out after {MAX_TEST_DURATION:?}. \
-                     Received {total_received}, last_offset: {last_offset:?}"
-                );
-            }
-
-            let result = consumer_client
-                .poll_messages(
-                    &stream,
-                    &topic,
-                    0,
-                    &consumer,
-                    &PollingStrategy::next(),
-                    PollOptions {
-                        count: CONSUMER_BATCH_SIZE,
-                        commit: CommitPolicy::OnRead,
-                        ..PollOptions::default()
-                    },
-                )
-                .await;
-
-            match result {
-                Ok(polled) if polled.messages.is_empty() => {
-                    if producer_done_clone.load(Ordering::Relaxed) {
-                        consecutive_empty += 1;
-                        if consecutive_empty >= 20 {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }
-                Ok(polled) => {
-                    consecutive_empty = 0;
-                    for msg in &polled.messages {
-                        let offset = msg.header.offset;
-                        if let Some(last) = last_offset {
-                            assert_eq!(
-                                offset,
-                                last + 1,
-                                "OFFSET SKIP after restart! Expected {}, got {} \
-                                 (skipped {} messages). Journal base_offset was \
-                                 not initialized after bootstrap.",
-                                last + 1,
-                                offset,
-                                offset.saturating_sub(last + 1),
-                            );
-                        }
-                        last_offset = Some(offset);
-                        total_received += 1;
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Consumer poll error: {e:?}");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }
-
-        (total_received, last_offset)
-    });
+    let consumer_task = tokio::spawn(consume_contiguous(consumer_client, producer_done_clone));
 
     // Producer: sends messages every 10ms after restart (matches colleague's scenario)
-    let mut sent = 0u64;
-    while sent < POST_RESTART_MESSAGES {
-        let batch_count = PRODUCER_BATCH_SIZE.min((POST_RESTART_MESSAGES - sent) as u32);
-        let mut messages: Vec<IggyMessage> = (0..batch_count)
-            .map(|i| {
-                IggyMessage::builder()
-                    .payload(Bytes::from(format!("post-{}", sent + i as u64)))
-                    .build()
-                    .unwrap()
-            })
-            .collect();
-
-        producer_client
-            .send_messages(
-                &stream_id,
-                &topic_id,
-                &Partitioning::partition_id(0),
-                &mut messages,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("Producer send failed at sent={sent}: {e}"));
-
-        sent += batch_count as u64;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    send_post_restart(&producer_client, &stream_id, &topic_id).await;
 
     producer_done.store(true, Ordering::Relaxed);
 
     let (total_received, last_offset) = consumer_task.await.unwrap();
 
     let initial_burst = 20u64;
-    let expected_total = PRE_RESTART_MESSAGES as u64 + initial_burst + POST_RESTART_MESSAGES;
+    let expected_total = u64::from(PRE_RESTART_MESSAGES) + initial_burst + POST_RESTART_MESSAGES;
     assert_eq!(
         total_received,
         expected_total,
@@ -273,4 +177,117 @@ pub async fn run(harness: &mut TestHarness) {
     );
 
     producer_client.delete_stream(&stream_id).await.unwrap();
+}
+
+/// Sends the post-restart messages in small batches, 10 ms apart.
+async fn send_post_restart(
+    producer_client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+) {
+    let mut sent = 0u64;
+    while sent < POST_RESTART_MESSAGES {
+        let batch_count =
+            PRODUCER_BATCH_SIZE.min(u32::try_from(POST_RESTART_MESSAGES - sent).unwrap());
+        let mut messages: Vec<IggyMessage> = (0..batch_count)
+            .map(|i| {
+                IggyMessage::builder()
+                    .payload(Bytes::from(format!("post-{}", sent + u64::from(i))))
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+
+        producer_client
+            .send_messages(
+                stream_id,
+                topic_id,
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("Producer send failed at sent={sent}: {e}"));
+
+        sent += u64::from(batch_count);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Polls the group with auto-commit until the producer is done and the
+/// partition stays empty, and asserts that offsets never skip. Returns the
+/// count of messages and the last offset.
+async fn consume_contiguous(
+    consumer_client: IggyClient,
+    producer_done: Arc<AtomicBool>,
+) -> (u64, Option<u64>) {
+    let stream = Identifier::named(STREAM_NAME).unwrap();
+    let topic = Identifier::named(TOPIC_NAME).unwrap();
+    let consumer = Consumer::group(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
+    let mut last_offset: Option<u64> = None;
+    let mut total_received = 0u64;
+    let mut consecutive_empty = 0u32;
+    let deadline = Instant::now() + MAX_TEST_DURATION;
+
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "Consumer timed out after {MAX_TEST_DURATION:?}. \
+             Received {total_received}, last_offset: {last_offset:?}"
+        );
+
+        let result = consumer_client
+            .poll_messages(
+                &stream,
+                &topic,
+                0,
+                &consumer,
+                &PollingStrategy::next(),
+                PollOptions {
+                    count: CONSUMER_BATCH_SIZE,
+                    commit: CommitPolicy::OnRead,
+                    ..PollOptions::default()
+                },
+            )
+            .await;
+
+        match result {
+            Ok(polled) if polled.messages.is_empty() => {
+                if producer_done.load(Ordering::Relaxed) {
+                    consecutive_empty += 1;
+                    if consecutive_empty >= 20 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            Ok(polled) => {
+                consecutive_empty = 0;
+                for msg in &polled.messages {
+                    let offset = msg.header.offset;
+                    if let Some(last) = last_offset {
+                        assert_eq!(
+                            offset,
+                            last + 1,
+                            "OFFSET SKIP after restart! Expected {}, got {} \
+                             (skipped {} messages). Journal base_offset was \
+                             not initialized after bootstrap.",
+                            last + 1,
+                            offset,
+                            offset.saturating_sub(last + 1),
+                        );
+                    }
+                    last_offset = Some(offset);
+                    total_received += 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("Consumer poll error: {e:?}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    (total_received, last_offset)
 }

@@ -255,7 +255,7 @@ pub struct Disconnect {
 
 impl Disconnect {
     #[must_use]
-    pub const fn new(cause: CloseCause) -> Self {
+    pub(crate) const fn new(cause: CloseCause) -> Self {
         Self {
             cause,
             detail: None,
@@ -272,12 +272,13 @@ impl Disconnect {
     }
 
     #[must_use]
-    pub const fn cause(&self) -> CloseCause {
+    pub(crate) const fn cause(&self) -> CloseCause {
         self.cause
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn detail(&self) -> Option<&str> {
+    pub(crate) fn detail(&self) -> Option<&str> {
         self.detail.as_deref()
     }
 
@@ -299,6 +300,11 @@ impl Disconnect {
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`io::ErrorKind` is `#[non_exhaustive]` with 44 variants, and every kind but the \
+                  four named ones is an I/O fault"
+    )]
     fn from_io(error: &io::Error) -> Self {
         if let Some(timeout) = FrameTimeout::of(error) {
             return Self::new(match timeout {
@@ -321,10 +327,14 @@ impl Disconnect {
 /// the read or the write, so the disconnect names the right setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FrameTimeout {
+    /// The connection sent no next frame within `idle_timeout`, or `pre_auth_timeout` before it
+    /// authenticated.
     #[error("idle timeout")]
     Idle,
+    /// A frame did not arrive whole within `read_timeout` after its length prefix.
     #[error("read timeout")]
     Read,
+    /// A response, or a write of the authentication exchange, did not go out within `write_timeout`.
     #[error("write timeout")]
     Write,
 }
@@ -514,7 +524,21 @@ mod tests {
                         tracing::Level::INFO
                     }
                     CloseCause::InternalError => tracing::Level::ERROR,
-                    _ => tracing::Level::WARN,
+                    CloseCause::ReadTimeout
+                    | CloseCause::WriteTimeout
+                    | CloseCause::FrameTooLarge
+                    | CloseCause::InvalidFrame
+                    | CloseCause::InvalidRequest
+                    | CloseCause::RequestRefused
+                    | CloseCause::UnacknowledgedProduceFailed
+                    | CloseCause::IllegalSaslState
+                    | CloseCause::UnsupportedSaslMechanism
+                    | CloseCause::AuthenticationFailed
+                    | CloseCause::AuthenticationDropped
+                    | CloseCause::TlsHandshakeFailed
+                    | CloseCause::CertificateRejected
+                    | CloseCause::ConnectionLimit
+                    | CloseCause::IoError => tracing::Level::WARN,
                 };
                 (cause.label().to_string(), level)
             })

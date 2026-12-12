@@ -48,7 +48,7 @@ pub struct PeerLinkSettings {
     pub host_addresses: Vec<(String, IpAddr)>,
     /// `None` connects in plain TCP.
     pub tls: Option<PeerTlsSettings>,
-    pub credentials: Credentials,
+    pub(crate) credentials: Credentials,
     /// Covers the TCP connect, the TLS handshake and the session handshake.
     pub connect_timeout: Duration,
     /// Covers one call from the wait for a free request slot to the reply. A
@@ -60,7 +60,7 @@ pub struct PeerLinkSettings {
     /// The pause after the first failed connect to a node. It doubles for
     /// each failure in a row.
     pub reconnect_backoff: Duration,
-    pub reconnect_backoff_max: Duration,
+    pub(crate) reconnect_backoff_max: Duration,
     /// Requests that wait for a reply on one connection. Callers past this
     /// wait for a slot until their timeout.
     pub max_in_flight: usize,
@@ -80,6 +80,7 @@ pub struct PeerTlsSettings {
 }
 
 impl PeerLinkSettings {
+    /// Starts with these seed addresses and credentials, default timeouts and plain TCP.
     #[must_use]
     pub const fn new(addresses: Vec<SocketAddr>, credentials: Credentials) -> Self {
         Self {

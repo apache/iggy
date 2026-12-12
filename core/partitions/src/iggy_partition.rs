@@ -118,14 +118,9 @@ pub struct OffsetSpace {
 /// It holds the partition's consensus group, its log, its consumer offsets
 /// and the state that its commits apply. [`crate::IggyPartitions`] holds the
 /// partitions of one shard, and the shard's pump task drives them.
-#[cfg_attr(
-    any(test, feature = "fault-injection"),
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "the bools are unrelated flags of separate subsystems (materialization, WAL \
-                  recovery fence, transfer store wait and, with the fault injection gate, the \
-                  injected commit failure), not one state"
-    )
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "linked mode, materialization, WAL recovery and transfer store waits are independent flags"
 )]
 pub struct IggyPartition<B = IggyMessageBus, SB = PingPongSuperblock>
 where
@@ -179,6 +174,8 @@ where
     pub(crate) history_transition: Option<InstalledPartitionHistory>,
     /// The partition's state machines, applied at commit in op order.
     pub(crate) state_machines: StateMachines,
+    pub(crate) expected_release_floor:
+        Option<Box<crate::release_activation::PartitionReleaseFloor>>,
     /// The chain of a tiered partition, `None` until it opens one.
     pub(crate) segment_chain: Option<Box<crate::segment_chain::SegmentChain>>,
     /// Where polls read segments whose `.log` left the disk.

@@ -54,18 +54,17 @@ impl From<PageOrder> for RustPageOrder {
 /// The query that a page method sends. The Rust SDK checks a query only after its
 /// authentication check, so the query is checked here, and a refused one throws
 /// `Invalid command` (code 3) before anything is sent, also on a client that never connected.
-pub(crate) fn page_query(
+pub fn page_query(
     order: Option<PageOrder>,
     descending: bool,
     limit: Option<&Zval>,
-    cursor: Option<String>,
+    cursor: Option<&str>,
 ) -> PhpResult<PageQuery> {
     let query = PageQuery {
         order: order.map(Into::into).unwrap_or_default(),
         descending,
         limit: optional_unsigned(limit, "limit")?.unwrap_or(DEFAULT_PAGE_LIMIT),
         cursor: cursor
-            .as_deref()
             .map(PageCursor::from_str)
             .transpose()
             .map_err(to_php_exception)?,
@@ -75,11 +74,11 @@ pub(crate) fn page_query(
 }
 
 /// [`page_query`] with the name filter of the lists of named entities.
-pub(crate) fn named_page_query(
+pub fn named_page_query(
     order: Option<PageOrder>,
     descending: bool,
     limit: Option<&Zval>,
-    cursor: Option<String>,
+    cursor: Option<&str>,
     name: Option<String>,
 ) -> PhpResult<NamedPageQuery> {
     let query = NamedPageQuery {

@@ -26,6 +26,17 @@
 //! `create_topics_real_bridge_tests.rs` hand-builds its own: this crate builds with
 //! `default-features = false, features = ["broker"]`, which gives request `Decodable` and
 //! response `Encodable` but not the reverse.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 

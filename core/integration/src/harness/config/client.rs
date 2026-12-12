@@ -20,13 +20,18 @@ use iggy::prelude::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
 use iggy_common::TransportProtocol;
 use std::path::PathBuf;
 
+/// The user that a client logs in as right after it connects.
 #[derive(Debug, Clone)]
 pub struct AutoLoginConfig {
+    /// The user name.
     pub username: String,
+    /// The password, in plain text.
     pub password: String,
 }
 
 impl AutoLoginConfig {
+    /// The default root user of the server.
+    #[must_use]
     pub fn root() -> Self {
         Self {
             username: DEFAULT_ROOT_USERNAME.to_string(),
@@ -34,6 +39,7 @@ impl AutoLoginConfig {
         }
     }
 
+    /// Login as `username` with `password`.
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
@@ -42,20 +48,31 @@ impl AutoLoginConfig {
     }
 }
 
+/// A client that the harness connects to a server at start. The TLS fields
+/// apply to TCP and WebSocket only.
 #[derive(Debug, Clone, Builder)]
 pub struct ClientConfig {
+    /// The transport. Default TCP.
     #[builder(default)]
     pub transport: TransportProtocol,
+    /// Sets `TCP_NODELAY` on a TCP client. Default `false`.
     #[builder(default)]
     pub tcp_nodelay: bool,
+    /// Whether the client connects over TLS. Default `false`.
     #[builder(default)]
     pub tls_enabled: bool,
+    /// The server name that the client expects in the certificate. Empty when
+    /// `None`.
     #[builder(into)]
     pub tls_domain: Option<String>,
+    /// The CA certificate that the client trusts. The harness sets it to the
+    /// CA of the server when it generated one.
     #[builder(into)]
     pub tls_ca_file: Option<PathBuf>,
+    /// Whether the client validates the server certificate. Default `false`.
     #[builder(default)]
     pub tls_validate_certificate: bool,
+    /// The user to log in as after connect, none when `None`.
     pub auto_login: Option<AutoLoginConfig>,
 }
 
@@ -66,20 +83,26 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// A TCP client that does not log in.
+    #[must_use]
     pub fn tcp() -> Self {
         Self::default()
     }
 
     /// Creates TCP client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_tcp() -> Self {
         Self::builder().auto_login(AutoLoginConfig::root()).build()
     }
 
+    /// A QUIC client that does not log in.
+    #[must_use]
     pub fn quic() -> Self {
         Self::builder().transport(TransportProtocol::Quic).build()
     }
 
     /// Creates QUIC client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_quic() -> Self {
         Self::builder()
             .transport(TransportProtocol::Quic)
@@ -87,11 +110,14 @@ impl ClientConfig {
             .build()
     }
 
+    /// An HTTP client that does not log in.
+    #[must_use]
     pub fn http() -> Self {
         Self::builder().transport(TransportProtocol::Http).build()
     }
 
     /// Creates HTTP client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_http() -> Self {
         Self::builder()
             .transport(TransportProtocol::Http)
@@ -99,6 +125,8 @@ impl ClientConfig {
             .build()
     }
 
+    /// A WebSocket client that does not log in.
+    #[must_use]
     pub fn websocket() -> Self {
         Self::builder()
             .transport(TransportProtocol::WebSocket)
@@ -106,6 +134,7 @@ impl ClientConfig {
     }
 
     /// Creates WebSocket client that auto-logins as root after connect.
+    #[must_use]
     pub fn root_websocket() -> Self {
         Self::builder()
             .transport(TransportProtocol::WebSocket)
@@ -113,11 +142,16 @@ impl ClientConfig {
             .build()
     }
 
-    pub fn with_nodelay(mut self) -> Self {
+    /// Sets `TCP_NODELAY` on a TCP client.
+    #[must_use]
+    pub const fn with_nodelay(mut self) -> Self {
         self.tcp_nodelay = true;
         self
     }
 
+    /// Connects over TLS to the server name `domain`. `ca_file` is the CA to
+    /// trust, and `validate` turns on the check of the server certificate.
+    #[must_use]
     pub fn with_tls(
         mut self,
         domain: impl Into<String>,
@@ -132,6 +166,7 @@ impl ClientConfig {
     }
 
     /// Add auto-login to any client config.
+    #[must_use]
     pub fn with_auto_login(
         mut self,
         username: impl Into<String>,
@@ -142,6 +177,7 @@ impl ClientConfig {
     }
 
     /// Add root auto-login to any client config.
+    #[must_use]
     pub fn with_root_login(mut self) -> Self {
         self.auto_login = Some(AutoLoginConfig::root());
         self

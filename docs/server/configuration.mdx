@@ -67,13 +67,14 @@ Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING
 
 ## Command-line flags
 
-`iggy-server` accepts these five startup options, plus `--help` (`-h`) and `--version` (`-V`):
+`iggy-server` accepts these six startup options, plus `--help` (`-h`) and `--version` (`-V`):
 
 | Flag | Description |
 |------|-------------|
 | `--fresh`, `-f` | Delete the configured data directory (`local_data` by default, see `IGGY_PATH`) before boot and start on empty state. In cluster mode this wipes **this replica only**. It rejoins and refills by state transfer from the others. Wiping a quorum at the same time can destroy committed data. Do not put `--fresh` in a service unit: it would re-transfer the whole dataset on every restart. |
 | `--with-default-root-credentials` | Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to `iggy` unless they are already present in the environment. These values initialize the root user only at first creation. Development only. |
 | `--replica-id <N>` | Identify this node within `cluster.nodes`. Required when `cluster.enabled = true`. The value must match exactly one `replica_id` in the roster, unless `cluster.join.enabled = true`: then a value no roster entry lists names the slot this node's admission reserved. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster). |
+| `--storage-preflight` | Check a stopped replica's metadata checkpoint, referenced segments, WAL and disk identity, report available space and verify the filesystem store claim when configured. The command exits without modifying storage. See [Upgrading](/docs/server/upgrading). |
 | `--lost-voter <N>` | Retire voter `N`, whose disk will not return, so this restarted voter rejoins without it. Repeat it for each lost voter. Every other live voter must agree and refuses that node until it restarts with an empty data directory. An operation that only the lost voters and lost writes of this node held is gone. Do not put `--lost-voter` in a service unit. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter). |
 | `--list-config-env-vars` | Print the supported configuration environment-variable names and templates, then exit without starting the server. See [Environment variables](#environment-variables). |
 
@@ -507,11 +508,12 @@ Readahead takes the speculative fetch caps of `[tiered_storage.jobs]`: at most `
 
 ### `[node]`
 
-This node's own client-facing identity. The address is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. The key is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
+This node's own client-facing identity, and the free space it keeps on its data disk. `advertised_address` is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. `advertised_address` is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `advertised_address` | unset | The address clients dial, published in cluster metadata. A literal IP or a DNS hostname. Left unset, the server derives it from the bind address of the first enabled listener. That fails when the listener binds a wildcard, and the server refuses to start rather than publish an address no client can use. Declaring the unspecified address (`0.0.0.0`, `::`) is refused for the same reason. |
+| `free_space_reserve` | `"1 GiB"` | Free space the node keeps on the disk of its data directory. While less is free, the node refuses new messages for the partitions it leads with a transient error that SDKs retry, and accepts them again once space returns. `"0"` disables the reserve. While the data disk reports no size, as ramfs and a tmpfs mounted with `size=0` do, the reserve refuses nothing. With `"0"`, the metrics `data_disk_free_bytes`, `data_disk_free_space_reserve_bytes`, `data_disk_below_free_space_reserve` and `messages_refused_for_free_space_total` are absent. While the disk reports no size, `data_disk_below_free_space_reserve` is 0 and `data_disk_free_bytes` is absent, as it is before the first sample of the disk. An alert on a missing `data_disk_free_bytes` must allow for both. `/metrics` exports these metrics only to a token with the `read_servers` or `manage_servers` permission. A scrape with any other token gets HTTP 200 without them, so alerts on them need a token with one of the two. |
 
 ### `[cluster]`
 

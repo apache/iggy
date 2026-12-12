@@ -279,7 +279,11 @@ impl Credential {
                 AuthError::Unauthenticated(IggyError::Unauthenticated) if self.trusted_issuer => {
                     AuthError::SessionNotAccepted
                 }
-                error => error,
+                error @ (AuthError::Unauthenticated(_)
+                | AuthError::SessionNotAccepted
+                | AuthError::SessionUnavailable
+                | AuthError::SessionIdOwnedByAnotherUser
+                | AuthError::SessionIdTaken) => error,
             })
     }
 }
@@ -438,7 +442,7 @@ pub(in crate::http) async fn resolve_credential(
                 if state.lags_behind(user_id, &credential, cluster_uid)? {
                     return Err(AuthError::SessionNotAccepted);
                 }
-                ensure_active_user(&state.shard, user_id, &credential)?;
+                let _: u64 = ensure_active_user(&state.shard, user_id, &credential)?;
                 (user_id, credential)
             }
             TokenSubject::TrustedIssuer(issuer) => {
@@ -506,6 +510,10 @@ fn refused_member(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::http::reads::tests::read_state;

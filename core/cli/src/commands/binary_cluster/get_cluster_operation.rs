@@ -20,7 +20,8 @@ use crate::commands::utils::list_rows::{ListRows, print_next};
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
-    Client, ClusterNodeStop, ClusterOperation, ClusterOperationSelector, ClusterRequestId, Page,
+    Client, ClusterActivationBlockerReason, ClusterNodeStop, ClusterOperation,
+    ClusterOperationSelector, ClusterOperationState, ClusterRequestId, Page,
 };
 use std::mem;
 use std::sync::OnceLock;
@@ -93,6 +94,16 @@ impl CliCommand for GetClusterOperationCmd {
             print_operation(operation);
         }
         for group in &groups {
+            if let Some(activation) = group.activation {
+                event!(target: PRINT_TARGET, Level::INFO,
+                    "Group {}: created revision {}, barrier op {}, {}",
+                    group.namespace,
+                    group.created_revision,
+                    activation.barrier_op,
+                    if activation.crossed { "crossed" } else { "awaiting durable crossing" }
+                );
+                continue;
+            }
             event!(target: PRINT_TARGET, Level::INFO,
                 "Group {}: created revision {}, view {}, commit {}, age {}{}",
                 group.namespace,
@@ -132,17 +143,24 @@ impl CliCommand for GetClusterOperationCmd {
 }
 
 fn print_operation(operation: &ClusterOperation) {
-    event!(target: PRINT_TARGET, Level::INFO,
-        "Operation {} ({}) of node {}: {}, blocked by: {}, revision: {}, expires at: {}, request id: {}",
-        operation.operation_id,
-        operation.kind,
-        operation.node_id,
-        operation.state,
-        operation.blocker,
-        operation.revision,
-        operation.expires_at,
-        operation.request_id
-    );
+    if operation.activation.is_some() {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Operation {} ({}), {}, revision {}, request id {}",
+            operation.operation_id, operation.kind, operation.state, operation.revision, operation.request_id,
+        );
+    } else {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Operation {} ({}) of node {}: {}, blocked by: {}, revision: {}, expires at: {}, request id: {}",
+            operation.operation_id,
+            operation.kind,
+            operation.node_id,
+            operation.state,
+            operation.blocker,
+            operation.revision,
+            operation.expires_at,
+            operation.request_id
+        );
+    }
     if let Some(placement) = &operation.placement {
         event!(target: PRINT_TARGET, Level::INFO,
             "Placement {}: operation revision {}, groups remaining {}, moves in flight {}, started {}, completed {}, abandoned {}, last progress op {}, blocked group {:?}, blocked node {:?}, awaiting voters {:?}, choices {:?}, cancellable {}",
@@ -196,5 +214,32 @@ fn print_operation(operation: &ClusterOperation) {
             metadata.cut_op,
             metadata.confirm_op
         );
+    }
+    if let Some(activation) = &operation.activation {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Release activation {} to {}, groups crossed {} of {}, cancellable {}",
+            activation.source_level,
+            activation.target_level,
+            activation.groups_crossed,
+            activation.groups_total,
+            operation.state == ClusterOperationState::Pending,
+        );
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Activation history uses {} entries and at most {} bytes, reserves {} entries and {} bytes, and has {} entries and {} bytes available",
+            activation.used_entries, activation.used_bytes,
+            activation.reserved_entries, activation.reserved_bytes,
+            activation.remaining_entries, activation.remaining_bytes,
+        );
+        if let Some(blocker) = &activation.blocker {
+            let reason = match blocker.reason {
+                ClusterActivationBlockerReason::Readiness => "authenticated readiness",
+                ClusterActivationBlockerReason::DurableCrossing => "a durable crossing",
+            };
+            event!(target: PRINT_TARGET, Level::INFO,
+                "Waiting for {reason} from node {} disk {} for group {} incarnation {} at epoch {}",
+                blocker.node_id, blocker.storage_incarnation, blocker.namespace,
+                blocker.incarnation, blocker.configuration_epoch,
+            );
+        }
     }
 }

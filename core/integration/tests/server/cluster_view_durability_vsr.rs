@@ -55,7 +55,7 @@ use tokio::time::sleep;
 
 const STREAM_NAME: &str = "view-durability-stream";
 
-/// A view change plus a rejoin is not instant (primary timeout, SVC, DVC, StartView,
+/// A view change plus a rejoin is not instant (primary timeout, SVC, DVC, `StartView`,
 /// then the restarted node's probe and repair), and CI runners are slow. 60s bounds
 /// the worst case without hanging the suite.
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(60);
