@@ -22,11 +22,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use http::Method;
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -217,7 +217,7 @@ impl ServiceAccountKey {
         );
         let refused = || CredentialError::Refused("the service account key cannot sign".to_owned());
         let key_pair = RsaKeyPair::from_pkcs8(&self.pkcs8).map_err(|_| refused())?;
-        let mut signature = vec![0; key_pair.public().modulus_len()];
+        let mut signature = vec![0; key_pair.public_modulus_len()];
         key_pair
             .sign(
                 &RSA_PKCS1_SHA256,
@@ -255,7 +255,7 @@ fn pem_body(pem: &str) -> Option<Vec<u8>> {
     reason = "test code stops at the first broken assumption"
 )]
 pub mod tests {
-    use ring::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+    use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
     use serde_json::Value;
 
     use super::*;
