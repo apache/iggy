@@ -68,7 +68,7 @@ Enabling TLS is also a coordinated-restart change: a TLS dialer can't talk to a 
 
 Two certificate modes exist:
 
-- **CA mode** (`self_signed = false`, the default): `cert_file`, `key_file`, and `ca_file` are all required. Each node presents `cert_file` as the acceptor, and dialers verify it against the `ca_file` trust anchors. With `voter_certificate_sha256` set, each node also presents `cert_file` as the dialer, and the acceptor verifies it against `ca_file`. The dialer verifies each peer against the `ip` string from that peer's `cluster.nodes` entry, so certificates need matching IP SANs.
+- **CA mode** (`self_signed = false`, the default): `cert_file`, `key_file`, and `ca_file` are all required. Each node presents `cert_file` as the acceptor, and dialers verify it against the `ca_file` trust anchors. With `voter_certificate_sha256` set, each node also presents `cert_file` as the dialer, and the acceptor verifies it against `ca_file`. The dialer verifies the configured replica host, including on join links. Use a matching IP SAN for a literal IP and a DNS SAN for a hostname. DNS answers and client-facing overrides do not change this identity.
 - **Self-signed mode** (`self_signed = true`): the node auto-generates a certificate at boot and the dialer accepts ANY peer certificate. This gives you encrypted replica traffic without certificate management, but **no acceptor authentication at all**: peer authenticity rests entirely on the PSK handshake. Use CA mode when the replica network is not trusted.
 
 ## HTTP tokens across the cluster
@@ -80,7 +80,7 @@ Follower nodes forward control-plane HTTP requests (stream, topic, user, and sim
 
 Either way, matching JWT key material lets a bearer token minted on one node verify on another. If JWT keys are derived from the PSK, rotating the PSK also changes the JWT key: `previous_shared_secret` applies only to replica authentication. Use independently configured, shared JWT keys when HTTP tokens must remain valid across PSK rotation.
 
-Forwarded requests dial the primary at its roster `ip` and `ports.http`. The follower verifies the caller's bearer locally before forwarding, and the primary re-authenticates the request through its normal stack.
+Forwarded requests dial the primary at its roster or admitted hostname or IP and HTTP port. The follower verifies the caller's bearer locally before forwarding, and the primary re-authenticates the request through its normal stack.
 
 Partition requests use the current partition route and can be forwarded in one hop to its primary. The contacted node signs the route and request with a relay proof. The destination rejects invalid or stale proofs and authenticates the caller separately. Proofs live for ten seconds, so synchronize node clocks. An uncertain result is returned without treating it as proof that a fresh replay is safe. `ack=none` confirms dispatch only.
 

@@ -179,7 +179,8 @@ fn default_cluster_node(node: &EmbeddedClusterNode) -> ClusterNodeConfig {
     ClusterNodeConfig {
         rack: None,
         name: node.name.parse().unwrap(),
-        ip: node.ip.parse().unwrap(),
+        ip: Some(node.ip.parse().unwrap()),
+        hostname: None,
         advertised_address: None,
         advertised_addresses: Vec::new(),
         replica_id: u8::try_from(node.replica_id).expect(

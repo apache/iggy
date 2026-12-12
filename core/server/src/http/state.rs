@@ -19,10 +19,11 @@
 //! issuer, per-credential VSR session table, cluster roster) plus the axum
 //! `State` newtype and the per-response view-header stamp.
 
+use iggy_common::{ReplicaEndpoint, StorageIncarnation};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use std::task::{Poll, Waker};
 
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::Response;
+use configs::cluster::MAX_CLUSTER_REPLICAS;
 use configs::server::ServerConfig;
 use consensus::{Consensus, MetadataHandle, VsrConsensus};
 use futures::channel::oneshot;
@@ -39,6 +41,7 @@ use message_bus::InstanceToken;
 use message_bus::MessageBus;
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::cluster::ClusterState;
 use send_wrapper::SendWrapper;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -48,11 +51,12 @@ use crate::consumer_group::lease::{ConsumerGroupLiveness, SessionActivity};
 use crate::dispatch::session_ops::{submit_logout_on_owner, submit_register_on_owner};
 use crate::external_auth::{AccountRejection, validate_provisioned_account};
 use crate::http::admission::RelayTargets;
-use crate::http::error::{AuthError, ReadError, primary_http_socket, primary_redirect_location};
+use crate::http::error::{AuthError, ReadError, primary_http_authority, primary_redirect_location};
 use crate::http::relay_proof::RelayKey;
 
 use crate::http::jwt::{JwtManager, TrustedIssuer};
 use crate::http::metrics::HttpMetrics;
+use crate::http::peer::PeerResolver;
 use crate::http::session::{
     BarrierEntry, FIRST_REQUEST_ID, FRESH_ENTRY_WATERMARK, HttpSession, RegistrationBarrier,
     forget_if_same, live_entry, sweep_expired,
@@ -193,7 +197,10 @@ pub(in crate::http) struct ForwardState {
     /// exists (no configured JWT secret, no cluster PSK). Then forwarding is
     /// off and every relay field is refused.
     pub(in crate::http) relay_key: Option<RelayKey>,
+    pub(in crate::http) tls: Arc<rustls::ClientConfig>,
     pub(in crate::http) client: cyper::Client,
+    pub(in crate::http) peers: PeerResolver,
+    pub(in crate::http) owners: RefCell<HttpOwners>,
     /// Also read by the 307 redirect builder: the primary is assumed to serve
     /// the same scheme as this node (uniform cluster HTTP config).
     pub(in crate::http) scheme: &'static str,
@@ -334,6 +341,78 @@ pub(in crate::http) struct HttpInner {
     pub(in crate::http) metadata_watermarks: Rc<MetadataWatermarks>,
 }
 
+pub(super) struct HttpPeer {
+    pub(super) endpoint: ReplicaEndpoint,
+    pub(super) client: cyper::Client,
+    pub(super) peers: PeerResolver,
+    incarnation: StorageIncarnation,
+}
+
+#[derive(Default)]
+pub(in crate::http) struct HttpOwners {
+    revision: Option<u64>,
+    unavailable: u32,
+    slots: [Option<Rc<HttpPeer>>; MAX_CLUSTER_REPLICAS],
+}
+
+impl HttpOwners {
+    fn refresh(&mut self, cluster: &ClusterState, forward: &ForwardState) {
+        if self.revision == Some(cluster.revision) {
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.slots);
+        self.unavailable = cluster.released_slots();
+        for peer in cluster.bound_nodes() {
+            let slot = usize::from(peer.slot.get());
+            // Even a replacement with HTTP disabled supersedes its roster entry.
+            self.unavailable |= 1 << slot;
+            let Ok(endpoint) = ReplicaEndpoint::new(&peer.endpoint.ip, peer.endpoint.http) else {
+                continue;
+            };
+            // Cyper pools by URL authority. A different disk can inherit the same
+            // name and port, but must never inherit connections or pending lookups.
+            if let Some(old) = previous[slot].take()
+                && old.incarnation == peer.bound_incarnation
+                && old.endpoint == endpoint
+            {
+                self.slots[slot] = Some(old);
+                continue;
+            }
+            let peers = PeerResolver::default();
+            match peers.client(Arc::clone(&forward.tls)) {
+                Ok(client) => {
+                    self.slots[slot] = Some(Rc::new(HttpPeer {
+                        endpoint,
+                        client,
+                        peers,
+                        incarnation: peer.bound_incarnation,
+                    }));
+                }
+                Err(error) => warn!(slot, %error, "could not build HTTP client for admitted peer"),
+            }
+        }
+        self.revision = Some(cluster.revision);
+    }
+
+    fn get(
+        &mut self,
+        node: u8,
+        roster: &ClusterRoster,
+        forward: &ForwardState,
+    ) -> Option<Rc<HttpPeer>> {
+        let slot = self.slots.get_mut(usize::from(node))?;
+        if slot.is_none() && self.unavailable & (1 << node) == 0 {
+            *slot = Some(Rc::new(HttpPeer {
+                endpoint: primary_http_authority(roster, node)?,
+                client: forward.client.clone(),
+                peers: forward.peers.clone(),
+                incarnation: StorageIncarnation::UNBOUND,
+            }));
+        }
+        slot.clone()
+    }
+}
+
 impl HttpInner {
     /// True when this shard-0 node is the current VSR metadata primary, i.e.
     /// `primary_index(current_view) == own_replica_id` - the check consensus
@@ -371,25 +450,16 @@ impl HttpInner {
         })
     }
 
-    pub(in crate::http) fn node_http_socket(&self, node: u8) -> Option<SocketAddr> {
-        self.admitted_http_socket(node)
-            .or_else(|| primary_http_socket(&self.roster, node))
-    }
-
-    fn admitted_http_socket(&self, node: u8) -> Option<SocketAddr> {
+    pub(in crate::http) fn node_http_authority(&self, node: u8) -> Option<Rc<HttpPeer>> {
+        let mut owners = self.forward.owners.borrow_mut();
         self.shard
             .plane
             .metadata()
             .mux_stm
             .streams()
             .read(|streams| {
-                let endpoint = &streams
-                    .cluster
-                    .bound_nodes()
-                    .find(|peer| peer.slot.get() == node)?
-                    .endpoint;
-                let ip = endpoint.replica_endpoint()?.ip();
-                (endpoint.http != 0).then(|| SocketAddr::new(ip, endpoint.http))
+                owners.refresh(&streams.cluster, &self.forward);
+                owners.get(node, &self.roster, &self.forward)
             })
     }
 
@@ -399,17 +469,21 @@ impl HttpInner {
         client_ip: Option<IpAddr>,
     ) -> ReadError {
         let location = self.metadata_primary_node().and_then(|primary| {
-            self.admitted_http_socket(primary)
-                .map(|address| format!("{}://{address}{path_and_query}", self.forward.scheme))
-                .or_else(|| {
-                    primary_redirect_location(
-                        &self.roster,
-                        primary,
-                        self.forward.scheme,
-                        path_and_query,
-                        client_ip,
-                    )
-                })
+            let peer = self.node_http_authority(primary)?;
+            if peer.incarnation.is_bound() {
+                Some(format!(
+                    "{}://{}{path_and_query}",
+                    self.forward.scheme, peer.endpoint
+                ))
+            } else {
+                primary_redirect_location(
+                    &self.roster,
+                    primary,
+                    self.forward.scheme,
+                    path_and_query,
+                    client_ip,
+                )
+            }
         });
         location.map_or(ReadError::NotPrimary, ReadError::RedirectToPrimary)
     }
@@ -903,15 +977,148 @@ pub(in crate::http) fn ensure_active_user(
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
-    use super::{MetadataWatermarks, register_submit_auth_error, validate_provisioned_account};
+    use super::{
+        HttpOwners, MetadataWatermarks, register_submit_auth_error, validate_provisioned_account,
+    };
     use crate::external_auth::AccountRejection;
     use crate::http::error::AuthError;
+    use crate::http::forward::build_forward_state;
+    use configs::http::HttpTlsConfig;
     use iggy_binary_protocol::requests::users::login_register::CredentialProof;
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
+    use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, StorageIncarnation};
     use iggy_common::{HeaderKey, HeaderValue, OptionKey, OptionValue};
     use iggy_common::{IggyTimestamp, UserStatus};
     use metadata::MetadataSubmitError;
+    use metadata::stm::cluster::{AdmissionRecord, AdmissionState, ClusterState};
+    use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
     use metadata::stm::user::User;
+    use std::collections::BTreeSet;
+    use std::io::{self, Read, Write};
+    use std::rc::Rc;
+
+    #[compio::test]
+    async fn given_cached_http_owners_when_a_slot_is_reused_should_route_only_to_the_replacement() {
+        drop(rustls::crypto::ring::default_provider().install_default());
+        let forward = build_forward_state(&HttpTlsConfig::default(), 1024, None).unwrap();
+        let mut owners = HttpOwners::default();
+        let mut cluster = ClusterState::default();
+        owners.refresh(&cluster, &forward);
+        assert_eq!(owners.unavailable, 0);
+
+        cluster.revision = 2;
+        cluster.placements.insert(
+            1,
+            PlacementRecord {
+                operation_id: 1,
+                request_id: 1,
+                static_roster: 0b11,
+                kind: PlacementKind::Evacuate {
+                    node: 1,
+                    incarnation: StorageIncarnation::from(1),
+                },
+                phase: PlacementPhase::Completed,
+                revision: cluster.revision,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+                created_at_us: 0,
+            },
+        );
+        owners.refresh(&cluster, &forward);
+        assert_eq!(owners.unavailable, 1 << 1);
+        assert!(owners.slots[1].is_none());
+
+        cluster.revision = 4;
+        cluster.admissions.insert(
+            3,
+            AdmissionRecord {
+                operation_id: 3,
+                request_id: 3,
+                slot: ClusterNodeId::try_from(1).unwrap(),
+                endpoint: ClusterNodeEndpoint {
+                    name: "replacement".to_string(),
+                    ip: "replacement.example".to_string(),
+                    tcp: 8090,
+                    quic: 0,
+                    http: 4343,
+                    websocket: 0,
+                    replica: 9090,
+                },
+                rack: None,
+                verifier: None,
+                bound_incarnation: StorageIncarnation::from(2),
+                created_at_us: 0,
+                expires_at_op_timestamp: 10,
+                updated_op: cluster.revision,
+                state: AdmissionState::Bound,
+                certificate: None,
+            },
+        );
+        owners.refresh(&cluster, &forward);
+        let old = Rc::clone(owners.slots[1].as_ref().unwrap());
+        assert_eq!(old.endpoint.to_string(), "replacement.example:4343");
+        cluster.revision += 1;
+        owners.refresh(&cluster, &forward);
+        assert!(Rc::ptr_eq(&old, owners.slots[1].as_ref().unwrap()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        cluster.revision += 1;
+        cluster.admissions.get_mut(&3).unwrap().endpoint.http = address.port();
+        owners.refresh(&cluster, &forward);
+        let previous = Rc::clone(owners.slots[1].as_ref().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).unwrap(), 0);
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            socket
+        });
+        let url = format!("http://{}/ping", previous.endpoint);
+        let selection = previous
+            .peers
+            .share(&previous.endpoint, || async move { Ok(address.ip()) });
+        let response = previous.client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(response);
+        drop(selection);
+        let _socket = server.join().unwrap();
+        let _pending = previous
+            .peers
+            .share(&previous.endpoint, std::future::pending);
+
+        cluster.revision += 1;
+        cluster.admissions.get_mut(&3).unwrap().bound_incarnation = StorageIncarnation::from(3);
+        owners.refresh(&cluster, &forward);
+        let new = owners.slots[1].as_ref().unwrap();
+        assert_eq!(previous.endpoint, new.endpoint);
+        let _new_lookup = new.peers.share(&new.endpoint, || async {
+            Err(io::ErrorKind::NotFound.into())
+        });
+        let result = compio::time::timeout(
+            std::time::Duration::from_secs(2),
+            new.client.get(&url).unwrap().send(),
+        )
+        .await;
+        assert!(
+            result
+                .expect("the new disk cannot reuse a pending lookup or old connection")
+                .is_err()
+        );
+
+        cluster.revision += 1;
+        cluster.admissions.get_mut(&3).unwrap().endpoint.http = 0;
+        owners.refresh(&cluster, &forward);
+        assert!(owners.slots[1].is_none());
+        assert_eq!(owners.unavailable, 1 << 1);
+    }
 
     /// The floor is what the read gate waits for, so nothing may lower it: two
     /// concurrent requests by one user can have their committed replies land

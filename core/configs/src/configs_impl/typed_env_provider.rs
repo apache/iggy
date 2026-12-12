@@ -205,7 +205,11 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                 env_name, display_value
             );
 
-            let parsed_value = parse_env_value(&env_value);
+            let parsed_value = if mapping.raw_string {
+                FigmentValue::from(env_value)
+            } else {
+                parse_env_value(&env_value)
+            };
             Self::insert_at_path(&mut root_dict, mapping.config_path, parsed_value);
         }
 

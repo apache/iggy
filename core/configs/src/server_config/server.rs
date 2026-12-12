@@ -52,6 +52,8 @@ pub use crate::common::server::{
     TelemetryConfig, TelemetryLogsConfig, TelemetryTracesConfig, TelemetryTransport,
 };
 
+pub(super) const QUIC_ADDRESS: &str = "quic.address";
+
 /// Vars used by sibling binaries (iggy CLI) or test/CI-only. These suppress
 /// unknown-name warnings but are not advertised by the server.
 const SERVER_SCAN_ONLY_ENV_VARS: &[&str] = &[
@@ -264,7 +266,7 @@ impl ServerConfig {
                 enabled: self.websocket.enabled,
             },
             ClientListener {
-                key: "quic.address",
+                key: QUIC_ADDRESS,
                 address: &self.quic.address,
                 enabled: self.quic.enabled,
             },
