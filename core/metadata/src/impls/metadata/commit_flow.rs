@@ -511,28 +511,23 @@ where
             } else {
                 reply
             };
-            let had_in_process_subscriber = entry.has_reply_sender();
             if let Some(sender) = entry.take_reply_sender() {
-                let _: Option<()> = sender.send(reply.clone()).ok();
+                let _: Option<()> = sender.send(reply).ok();
+                // Skip wire send when an in-process subscriber consumed the
+                // reply: the caller (e.g. `complete_login_register`,
+                // `handle_logout_request`) ships its own full-body reply on
+                // the same socket. Sending both desyncs the SDK -- it reads
+                // the first frame, fails to decode the typed body, and
+                // leaves the second frame stuck in the socket buffer.
+                continue;
             }
 
-            // Skip wire send when an in-process subscriber consumed the
-            // reply: the caller (e.g. `complete_login_register`,
-            // `handle_logout_request`) ships its own full-body reply on
-            // the same socket. Sending both desyncs the SDK -- it reads
-            // the first frame, fails to decode the typed body, and
-            // leaves the second frame stuck in the socket buffer.
-            //
             // A server-originated op has no socket either. Its entry loses the
             // in-process sender after a view change or a boot re-pipeline, and
             // a send to the reserved id only fails with a false error.
-            let has_connection = match ClientKind::of(prepare_header.client) {
-                ClientKind::External => true,
-                ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => false,
-            };
-
-            if !had_in_process_subscriber && has_connection {
-                wire_replies.push((event, reply));
+            match ClientKind::of(prepare_header.client) {
+                ClientKind::External => wire_replies.push((event, reply)),
+                ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => {}
             }
         }
 
