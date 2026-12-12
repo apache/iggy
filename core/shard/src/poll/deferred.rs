@@ -732,6 +732,31 @@ struct Mirrors {
 }
 
 #[derive(Default)]
+struct PendingPush {
+    first: Option<IggyNamespace>,
+    rest: BTreeSet<IggyNamespace>,
+}
+
+impl PendingPush {
+    fn insert(&mut self, namespace: IggyNamespace) -> bool {
+        let Some(first) = &mut self.first else {
+            self.first = Some(namespace);
+            return true;
+        };
+        if namespace == *first {
+            return false;
+        }
+        let inserted = self.rest.insert(namespace.max(*first));
+        *first = namespace.min(*first);
+        inserted
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &IggyNamespace> {
+        self.first.iter().chain(&self.rest)
+    }
+}
+
+#[derive(Default)]
 struct State {
     next_id: u64,
     waiters: BTreeMap<u64, Waiter>,
@@ -747,7 +772,7 @@ struct State {
     watches: BTreeMap<IggyNamespace, Watch>,
     /// The watched partitions to push at the next flush, by watching shard.
     /// A flush reads the current state, so the latest state wins.
-    pushes: BTreeMap<u16, BTreeSet<IggyNamespace>>,
+    pushes: BTreeMap<u16, PendingPush>,
     watch_cursor: Option<IggyNamespace>,
     status_cursor: Option<IggyNamespace>,
     closed: bool,
@@ -2308,6 +2333,7 @@ where
             let mut state = self.deferred_polls.state.borrow_mut();
             let state = &mut *state;
             let mut disconnected = Vec::new();
+            let mut first_namespace = None;
             state.pushes.retain(|watcher, namespaces| {
                 let Some(sender) = self.senders.get(usize::from(*watcher)) else {
                     return false;
@@ -2319,27 +2345,33 @@ where
                 if lane.len() >= room {
                     return true;
                 }
-                let states: Vec<_> = namespaces
-                    .iter()
-                    .filter_map(|namespace| {
-                        let watch = state.watches.get_mut(namespace)?;
-                        let seq = watch
-                            .watchers
-                            .iter()
-                            .find(|candidate| candidate.shard == *watcher)?
-                            .seq;
+                let mut updates = namespaces.iter().filter_map(|namespace| {
+                    let watch = state.watches.get_mut(namespace)?;
+                    let seq = watch
+                        .watchers
+                        .iter()
+                        .find(|candidate| candidate.shard == *watcher)?
+                        .seq;
+                    let served = if first_namespace == Some(*namespace) {
+                        watch.last.clone()
+                    } else {
                         let served = self.served_state(*namespace, &watch.groups);
                         watch.last.clone_from(&served);
-                        Some(WatchedState {
-                            namespace: *namespace,
-                            seq,
-                            state: served,
-                        })
+                        let _: &mut IggyNamespace = first_namespace.get_or_insert(*namespace);
+                        served
+                    };
+                    Some(WatchedState {
+                        namespace: *namespace,
+                        seq,
+                        state: served,
                     })
-                    .collect();
-                if states.is_empty() {
+                });
+                let Some(first) = updates.next() else {
                     return false;
-                }
+                };
+                let mut states = Vec::with_capacity(1 + namespaces.rest.len().min(3));
+                states.push(first);
+                states.extend(updates);
                 let pushed = states.len() as u64;
                 let update = LifecycleFrame::ReadinessUpdate {
                     from: self.id,

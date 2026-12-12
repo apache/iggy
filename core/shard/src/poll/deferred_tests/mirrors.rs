@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::shard_mesh_channels;
 
 const WATCHER: u16 = 0;
 
@@ -593,6 +594,84 @@ async fn refused_push_goes_at_the_next_flush() {
         &states[..],
         [WatchedState { state: Some(state), .. }] if state.visibility.offset == Some(1)
     ));
+    assert!(owner.deferred_polls.state.borrow().pushes.is_empty());
+}
+
+#[test]
+fn pending_push_keeps_namespaces_unique_and_ordered() {
+    let mut pending = PendingPush::default();
+    let mut expected = BTreeSet::new();
+    for partition in [5, 5, 7, 3, 5, 1, 0, 3, 2, 6, 4, 0] {
+        let namespace = partition_namespace(partition);
+        assert_eq!(pending.insert(namespace), expected.insert(namespace));
+        assert!(pending.iter().eq(&expected));
+    }
+}
+
+#[compio::test]
+async fn shared_partitions_push_each_watch_sequence_and_retry_with_the_latest_state() {
+    let mut owner = owner_of(&[&["first"], &["other", "partition"]]).await;
+    let (senders, _main, mut replies) = shard_mesh_channels(3, INBOX, 1);
+    owner.attach_senders(senders);
+    let fast = replies[1].take().unwrap();
+    let slow = replies[2].take().unwrap();
+    let targets = [
+        readiness_target(&owner, 1, PollingStrategy::offset(0)),
+        group_target(&owner, 0, PollingStrategy::offset(0)),
+    ];
+    for (shard, seq) in [(1, 7), (2, 11)] {
+        owner.watch_partitions(ReadinessWatch { shard, seq }, &targets);
+        owner.set_readiness_interest(shard, vec![(namespace(), seq)], true);
+    }
+
+    let take_push = |lane: &Receiver<ShardFrame>, seq| {
+        let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReadinessUpdate { from, states })) =
+            lane.try_recv()
+        else {
+            panic!("expected a readiness update");
+        };
+        assert_eq!(from, owner.id);
+        states
+            .into_iter()
+            .map(|update| {
+                assert_eq!(update.seq, seq);
+                (update.namespace, update.state.unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    owner.flush_readiness_pushes();
+    let initial = take_push(&fast, 7);
+    let group = namespace();
+    let other = partition_namespace(1);
+    assert_eq!(
+        initial,
+        [
+            (
+                group,
+                owner.served_state(group, &BTreeSet::from([0])).unwrap()
+            ),
+            (other, owner.served_state(other, &BTreeSet::new()).unwrap()),
+        ]
+    );
+    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 4);
+
+    commit(&owner, &["second"], 2).await;
+    owner.service_deferred_polls().await;
+    owner.flush_readiness_pushes();
+    let next = take_push(&fast, 7);
+    assert!(
+        matches!(&next[..], [(key, state)] if *key == group && state.visibility.offset == Some(1))
+    );
+    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 5);
+
+    assert_eq!(take_push(&slow, 11), initial);
+    commit(&owner, &["third"], 3).await;
+    owner.flush_readiness_pushes();
+    let retried = take_push(&slow, 11);
+    assert!(
+        matches!(&retried[..], [(key, state)] if *key == group && state.visibility.offset == Some(2))
+    );
+    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 6);
     assert!(owner.deferred_polls.state.borrow().pushes.is_empty());
 }
 
