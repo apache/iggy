@@ -184,9 +184,11 @@ async fn given_more_requests_than_the_reply_queue_holds_when_the_client_reads_pr
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             CLIENT,
             non_replicated_request(CLIENT, PING_CODE),

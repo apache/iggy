@@ -19,6 +19,16 @@
 //!
 //! Records go in through the Iggy SDK, mapped by `to_iggy`, and come back as a response that
 //! `kafka_protocol`'s client-side decoder reads, the way a consumer would.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;

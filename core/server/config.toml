@@ -2151,5 +2151,9 @@ handshake_grace = "10 s"
 # cluster the same disk size, or watch 'data_disk_below_free_space_reserve' on
 # each node.
 #
-# "0" disables the reserve.
+# "0" disables the reserve, and its metrics are absent. While the data disk
+# reports no size, as ramfs and a tmpfs mounted with size=0 do, the reserve
+# refuses nothing, 'data_disk_below_free_space_reserve' is 0, and
+# 'data_disk_free_bytes' is absent. That gauge is also absent before the
+# first sample of the disk.
 free_space_reserve = "1 GiB"

@@ -399,6 +399,10 @@ const HELD_MESSAGES: u32 = 3;
 /// batch of [`HELD_MESSAGES`] messages and the second is empty. The shard
 /// of the fetch has no routing row for the targets `rowless`. Returns each
 /// section of the reply as (target, status, messages).
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a fetch of offset targets sends the owner only readiness waits and deferred polls, and any other frame fails the test"
+)]
 async fn fetch_after_create(rowless: &[usize]) -> Vec<(usize, u32, u32)> {
     const PARTITIONS: u32 = 16;
     let fixture = Fixture::new(PARTITIONS);

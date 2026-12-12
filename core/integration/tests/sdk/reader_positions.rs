@@ -155,8 +155,10 @@ async fn seed(client: &IggyClient) -> IggyTimestamp {
             .messages
             .iter()
             .find(|message| message.header.offset == offset)
-            .map(|message| message.header.timestamp)
-            .unwrap_or_else(|| panic!("the poll returns offset {offset}"))
+            .map_or_else(
+                || panic!("the poll returns offset {offset}"),
+                |message| message.header.timestamp,
+            )
     };
     let timestamp = timestamp_of(SECOND_BATCH.start);
     assert!(

@@ -269,7 +269,6 @@ fn given_different_dedup_limits_when_primary_fails_should_not_append_a_replay() 
 /// write. Fenced, they need replica 2 to bound their view, so no view starts
 /// until it builds the group, and the send acknowledged then is kept.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_late_member_and_preserve_acknowledged_writes()
  {
     const PROGRESS_STEPS: usize = 2_000;
@@ -790,7 +789,6 @@ fn successful_send_reply_count(replies: &[Message<ReplyHeader>]) -> usize {
 /// prepares. A third prepare is withheld from it, then placed on its inbox
 /// after simulator materialisation stages the parked prefix. Running the pump
 /// without advancing its tick forces the inbox arm to drain the prefix first.
-#[allow(clippy::too_many_lines)]
 fn parked_prepare_redispatch_trace(seed: u64) -> (usize, Vec<PartitionOffsets>, u64) {
     const CLIENT_ID: u128 = 1;
 

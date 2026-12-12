@@ -335,7 +335,7 @@ pub(in crate::http) async fn await_metadata_floor(
     deadline: Instant,
 ) -> Result<u64, ReadError> {
     let floor = metadata_floor(state, deadline).await?;
-    hold_for_frontier(
+    let _: FrontierWait = hold_for_frontier(
         state.shard.plane.metadata().applied_frontier(),
         floor,
         compio::time::sleep(deadline.saturating_duration_since(Instant::now())),
@@ -522,13 +522,12 @@ pub(in crate::http) fn check_partition_freshness(state: &HttpInner) -> Result<()
 pub(in crate::http) fn authorize_data_plane(
     state: &HttpInner,
     user_id: u32,
-    stream_id: &Identifier,
-    topic_id: &Identifier,
+    stream: &Identifier,
+    topic: &Identifier,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Result<(), IggyError> {
     check_partition_freshness(state)?;
-    let (Ok(wire_stream), Ok(wire_topic)) =
-        (identifier_to_wire(stream_id), identifier_to_wire(topic_id))
+    let (Ok(wire_stream), Ok(wire_topic)) = (identifier_to_wire(stream), identifier_to_wire(topic))
     else {
         return Ok(());
     };
@@ -573,6 +572,11 @@ pub(in crate::http) fn authorize_offset_write(
     )
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`HeaderKey::from_str` refuses only an empty text or one over 255 bytes, and \
+              \"durability\" is 10 bytes"
+)]
 static DURABILITY_KEY: std::sync::LazyLock<iggy_common::HeaderKey> =
     std::sync::LazyLock::new(|| "durability".parse().expect("catalog key is valid"));
 
@@ -624,11 +628,11 @@ impl TopicDurability {
 
 pub(in crate::http) fn topic_durability(
     state: &HttpInner,
-    stream: &Identifier,
-    topic: &Identifier,
+    stream_identifier: &Identifier,
+    topic_identifier: &Identifier,
 ) -> Option<TopicDurability> {
-    let stream = identifier_to_wire(stream).ok()?;
-    let topic = identifier_to_wire(topic).ok()?;
+    let wire_stream = identifier_to_wire(stream_identifier).ok()?;
+    let wire_topic = identifier_to_wire(topic_identifier).ok()?;
     state
         .shard
         .plane
@@ -636,8 +640,8 @@ pub(in crate::http) fn topic_durability(
         .mux_stm
         .streams()
         .read(|inner| {
-            let stream_id = inner.resolve_stream_id(&stream)?;
-            let topic_id = inner.resolve_topic_id(stream_id, &topic)?;
+            let stream_id = inner.resolve_stream_id(&wire_stream)?;
+            let topic_id = inner.resolve_topic_id(stream_id, &wire_topic)?;
             let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
             let created_revision = topic.partitions.first()?.created_revision;
             Some(TopicDurability {
@@ -655,6 +659,12 @@ pub(in crate::http) fn topic_durability(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 pub(in crate::http) mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::pending;
@@ -1033,7 +1043,10 @@ pub(in crate::http) mod tests {
 
     /// Account and path changes must not bypass either partition wait's gate.
     #[compio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the test changes the path only through the three `Operation`s named here, so the catch-all arm never runs"
+    )]
     async fn given_a_partition_read_waiting_on_its_owner_when_the_account_changes_should_reject() {
         for uri in [
             "/streams/stream/topics/topic/messages?consumer_id=1&partition_id=0&kind=offset&value=0&count=1",
@@ -1107,7 +1120,20 @@ pub(in crate::http) mod tests {
                                 current_offset: 0,
                             }
                         }
-                        _ => panic!("{uri} sent an unexpected partition read"),
+                        PartitionRead::Primary
+                        | PartitionRead::PrimaryNow
+                        | PartitionRead::DeferredPoll(_)
+                        | PartitionRead::SessionsRetired { .. }
+                        | PartitionRead::RetirementDebt { .. }
+                        | PartitionRead::PollOnPrimary { .. }
+                        | PartitionRead::Poll { .. }
+                        | PartitionRead::ConsumerOffset { .. }
+                        | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+                        | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+                        | PartitionRead::GroupOffsetState { .. }
+                        | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                            panic!("{uri} sent an unexpected partition read")
+                        }
                     };
                     (reply, body)
                 } else {
@@ -1372,7 +1398,6 @@ pub(in crate::http) mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::too_many_lines)]
     async fn given_a_partition_read_when_freshness_expires_before_retry_should_not_read_again() {
         for uri in [
             "/streams/stream/topics/topic/messages?consumer_id=1&partition_id=0&kind=offset&value=0&count=1",
@@ -1602,7 +1627,20 @@ pub(in crate::http) mod tests {
                 stored: Some(0),
                 current_offset: 0,
             },
-            _ => panic!("{uri} sent an unexpected partition read"),
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                panic!("{uri} sent an unexpected partition read")
+            }
         };
         let incarnation = metadata
             .mux_stm

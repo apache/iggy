@@ -50,7 +50,7 @@ use metadata::stm::stream::Streams;
 use partitions::{LONG_TERM_SEGMENT_BYTES, LocalEnvelope};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::Receiver;
+use shard::{PartitionSubmitTicket, Receiver};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -385,9 +385,15 @@ fn stage_active_segment_roll(
     // The pending-state check prevents another auto-commit roll from being
     // staged before this one is consumed.
     let request = roll_segment_request(namespace, metadata_op, incarnation, metadata_op);
-    let _ = shard.partition_submit(namespace, request);
+    // A refused submit stages no roll, so the next cleaner pass checks the
+    // roll again.
+    let _: Option<PartitionSubmitTicket> = shard.partition_submit(namespace, request).ok();
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`HEADER_SIZE` is the 256 bytes of a consensus header"
+)]
 fn roll_segment_request(
     namespace: IggyNamespace,
     metadata_op: u64,

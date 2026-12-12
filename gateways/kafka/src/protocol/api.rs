@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The API keys, versions and error codes that the gateway serves, the state that handlers share,
+//! and the dispatch of one request to its handler.
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -60,7 +63,7 @@ use crate::protocol::sasl::{
 
 pub use iggy_kafka_wire::api::*;
 
-pub const DEFAULT_KAFKA_PORT: u16 = 9093;
+pub(crate) const DEFAULT_KAFKA_PORT: u16 = 9093;
 
 /// Kafka's -1 for an offset or a timestamp that is not known.
 pub(crate) const UNKNOWN_OFFSET: i64 = -1;
@@ -97,6 +100,11 @@ impl HandleOutcome {
     /// # Panics
     ///
     /// Panics when the outcome is [`Self::NoResponse`] or [`Self::Close`].
+    #[expect(
+        clippy::panic,
+        reason = "a test assertion: only tests call it, the `tests/` targets among them, which \
+                  cannot see `#[cfg(test)]` items, and `msg` names what the test expected"
+    )]
     #[must_use]
     pub fn expect_response(self, msg: &str) -> Bytes {
         match self {
@@ -107,20 +115,25 @@ impl HandleOutcome {
         }
     }
 
+    /// Whether this is [`Self::NoResponse`].
     #[must_use]
     pub const fn is_no_response(&self) -> bool {
         matches!(self, Self::NoResponse)
     }
 
+    /// Whether this is [`Self::Close`].
     #[must_use]
     pub const fn is_close(&self) -> bool {
         matches!(self, Self::Close)
     }
 }
 
+/// The endpoint that Metadata and `FindCoordinator` give a client for one broker.
 #[derive(Debug, Clone)]
 pub struct BrokerAdvertise {
+    /// The host name or IP address that clients dial.
     pub host: String,
+    /// The port, as the Kafka wire carries it.
     pub port: i32,
 }
 
@@ -289,6 +302,8 @@ static SUPPORTED_RANGES: &[ApiVersionRange] = &[
     describe_log_dirs::RANGE,
 ];
 
+/// The API keys and versions that this gateway serves, which `ApiVersions` advertises. Requests
+/// of any other key or version are refused.
 #[must_use]
 pub fn supported_api_ranges() -> &'static [ApiVersionRange] {
     SUPPORTED_RANGES
@@ -304,7 +319,9 @@ pub fn supported_api_ranges() -> &'static [ApiVersionRange] {
 /// lockstep `IggyClient`, so those calls run one at a time across connections. See the README's
 /// "Concurrency ceiling".
 pub struct GatewayState {
+    /// The Iggy bridge that handlers call, `None` when every handler answers with its stub.
     pub bridge: Option<Arc<IggyBridge>>,
+    /// The largest request frame that a connection accepts, in bytes. Sizes the Produce memory cap.
     pub max_frame_size: usize,
     /// Shared across every connection this gateway serves: a producer id has to be unique for
     /// the process, not for the connection that asked for it.
@@ -397,6 +414,9 @@ impl GatewayState {
         )
     }
 
+    /// State for handlers that call `bridge`, with frames of at most `max_frame_size` bytes, producer
+    /// ids of the gateway `instance_id`, and the consumer groups of `groups`. It names this gateway
+    /// [`DEFAULT_NODE_ID`] and a random cluster id until the `with_*` methods set them.
     #[must_use]
     pub fn new(
         bridge: Option<Arc<IggyBridge>>,
@@ -497,6 +517,7 @@ impl GatewayState {
         Arc::clone(&self.partition_growth).lock_owned().await
     }
 
+    /// Names `cluster_id`, the id stored in Iggy, in place of the random one.
     #[must_use]
     pub fn with_cluster_id(mut self, cluster_id: ClusterId) -> Self {
         self.cluster_id = cluster_id;
@@ -609,7 +630,7 @@ impl ConnectionState {
     /// into its frame, and a group member keeps the id for as long as it stays in the group.
     pub fn note_client_id(&self, client_id: Option<&str>) {
         if let Some(client_id) = client_id.filter(|client_id| !client_id.is_empty()) {
-            self.client_id.get_or_init(|| {
+            let _: &StrBytes = self.client_id.get_or_init(|| {
                 let end = client_id.floor_char_boundary(MAX_CLIENT_ID_BYTES);
                 StrBytes::from_string(client_id[..end].to_owned())
             });
@@ -712,6 +733,7 @@ pub async fn handle_connection_request(
     dispatch(state, connection, principal, api_key, api_version, body).await
 }
 
+/// Whether this gateway serves `api_version` of `api_key`: the version firewall.
 #[must_use]
 pub fn is_supported_version(api_key: i16, api_version: i16) -> bool {
     SUPPORTED_RANGES
@@ -987,6 +1009,10 @@ pub fn encode_error_for_key(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use iggy_kafka_wire::bounds_guard::guarded_range;
 

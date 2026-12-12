@@ -375,10 +375,10 @@ impl Topic {
         F: FnOnce() -> Fut,
         Fut: Future<Output = TopicProbed> + Send + 'static,
     {
-        let mut newest = self.newest.subscribe();
+        let mut newest_rx = self.newest.subscribe();
         let mut load = Some(load);
         loop {
-            if let Some(snapshot) = newest
+            if let Some(snapshot) = newest_rx
                 .borrow_and_update()
                 .as_ref()
                 .filter(|snapshot| snapshot.started >= since)
@@ -394,7 +394,7 @@ impl Topic {
             {
                 let topic = Arc::clone(self);
                 let pending = load();
-                tokio::spawn(async move {
+                drop(tokio::spawn(async move {
                     let started = Instant::now();
                     let probe = pending.await;
                     // Unlock first. A waiter that this wakes and that wants a newer probe must
@@ -408,14 +408,15 @@ impl Topic {
                             .as_ref()
                             .and_then(|newest| newest.good()),
                     };
-                    topic.newest.send_replace(Some(Arc::new(Snapshot {
-                        started,
-                        probe,
-                        last_good,
-                    })));
-                });
+                    let _: Option<Arc<Snapshot>> =
+                        topic.newest.send_replace(Some(Arc::new(Snapshot {
+                            started,
+                            probe,
+                            last_good,
+                        })));
+                }));
             }
-            timeout_at(deadline, newest.changed()).await.ok()?.ok()?;
+            timeout_at(deadline, newest_rx.changed()).await.ok()?.ok()?;
         }
     }
 
@@ -491,7 +492,7 @@ impl ProbeBoard {
     pub fn wrote(&self, topic: &str) {
         let topics = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(topic) = topics.by_name.get(topic) {
-            topic.written.send_replace(Some(Instant::now()));
+            let _: Option<Instant> = topic.written.send_replace(Some(Instant::now()));
         }
     }
 
@@ -728,14 +729,14 @@ impl Drop for WaitGuard {
                     .iter()
                     .position(|waiter| Arc::ptr_eq(&waiter.wake, &self.wake))
                 {
-                    waiters.swap_remove(at);
+                    let _: Waiter = waiters.swap_remove(at);
                 }
                 if waiters.is_empty() {
-                    offsets.remove(&from.offset);
+                    let _: Option<Vec<Waiter>> = offsets.remove(&from.offset);
                 }
             }
             if offsets.is_empty() {
-                waits.remove(&from.partition);
+                let _: Option<PartitionWaits> = waits.remove(&from.partition);
             }
         }
     }
@@ -847,11 +848,12 @@ impl TopicWatch {
     /// Waits up to `limit` for a Fetch to wait on the topic. Whether one does.
     pub async fn until_waiting(&self, limit: Duration) -> bool {
         let mut new_waits = pin!(self.new_waits());
-        new_waits.as_mut().enable();
+        let _: bool = new_waits.as_mut().enable();
         if self.waiting() {
             return true;
         }
-        let _ = timeout(limit, new_waits).await;
+        // A Fetch can register as the timeout expires. Check the waiters in either case.
+        let _: Option<()> = timeout(limit, new_waits).await.ok();
         self.waiting()
     }
 
@@ -874,7 +876,7 @@ impl TopicWatch {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for &(partition, start) in starts {
-            let _ = covers.insert(partition, (start, id));
+            let _: Option<(u64, u64)> = covers.insert(partition, (start, id));
         }
         drop(covers);
         Cover {
@@ -930,7 +932,7 @@ impl TopicWatch {
             for &end in ends {
                 match seen.entry(end.partition) {
                     Entry::Vacant(vacant) => {
-                        vacant.insert((end, now));
+                        let _: &mut (SeenEnd, Instant) = vacant.insert((end, now));
                     }
                     Entry::Occupied(mut occupied) => {
                         let (mark, at) = occupied.get_mut();
@@ -998,7 +1000,7 @@ impl Drop for Cover {
             if let Some(&(start, id)) = covers.get(&partition)
                 && id == self.id
             {
-                let _ = covers.remove(&partition);
+                let _: Option<(u64, u64)> = covers.remove(&partition);
                 ended.push((partition, start));
             }
         }
@@ -1033,6 +1035,14 @@ impl Drop for TopicWatch {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

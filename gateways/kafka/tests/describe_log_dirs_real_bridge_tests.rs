@@ -18,6 +18,16 @@
 //! `DescribeLogDirs` against a real `iggy-server` process, through [`describe_log_dirs::handle`]
 //! with a connected [`GatewayState`]. The partition sizes must be the bytes Iggy reports for the
 //! same partitions.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

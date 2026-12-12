@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use std::sync::Arc;
 
 use consensus::{LocalPipeline, Sequencer, VsrConsensus, oneshot_channel};
@@ -57,7 +62,6 @@ const SEGMENT_FLOOR: u64 = 1024 * 1024;
 
 /// Commit one batch starting at offset zero and keep it resident. Each call
 /// creates an independent partition history, even for the same namespace.
-#[allow(clippy::future_not_send)]
 pub(super) async fn partition_with_messages<B: MessageBus + Clone>(
     bus: &B,
     namespace: IggyNamespace,
@@ -66,7 +70,6 @@ pub(super) async fn partition_with_messages<B: MessageBus + Clone>(
     partition_with_messages_at_revision(bus, namespace, payloads, 1).await
 }
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
     bus: &B,
     namespace: IggyNamespace,
@@ -147,7 +150,6 @@ pub(super) fn primary_with_pending_view_write<B: MessageBus>(
 /// Append `payloads` as one batch from the fixture client and commit it.
 /// `request` numbers the batch among the client's requests, and
 /// `metadata_watermark` must reach the partition's metadata fences.
-#[allow(clippy::future_not_send)]
 pub(super) async fn commit_messages<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -205,7 +207,6 @@ const STORING_CLIENT: u128 = 2;
 /// Stores `offset` for `consumer` as a client store does, through the commit
 /// of the partition with `ack`. `request` numbers the store among the
 /// storing client's requests.
-#[allow(clippy::future_not_send)]
 pub(super) async fn store_consumer_offset<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -276,7 +277,6 @@ pub(super) async fn store_consumer_offset<B: MessageBus + Clone>(
     assert_eq!(partition.get_consumer_offset(consumer), Some(offset));
 }
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn install_group_owner<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -299,7 +299,6 @@ pub(super) async fn install_group_owner<B: MessageBus + Clone>(
 }
 
 /// Commit the delete fence that closes the partition's current incarnation.
-#[allow(clippy::future_not_send)]
 pub(super) async fn delete_history<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -325,7 +324,6 @@ pub(super) async fn delete_history<B: MessageBus + Clone>(
     op
 }
 
-#[allow(clippy::future_not_send)]
 async fn commit_lifecycle_fence<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,

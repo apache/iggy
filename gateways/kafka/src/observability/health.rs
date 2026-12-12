@@ -98,9 +98,10 @@ impl Readiness {
     pub(super) fn serving(&self, iggy: Option<watch::Receiver<Reach>>) {
         *self.iggy.lock().unwrap_or_else(PoisonError::into_inner) = iggy;
         // A shutdown that began first stays: a drain never turns back into serving.
-        let _ = self
+        let _: Option<u8> = self
             .phase
-            .compare_exchange(STARTING, SERVING, Ordering::AcqRel, Ordering::Acquire);
+            .compare_exchange(STARTING, SERVING, Ordering::AcqRel, Ordering::Acquire)
+            .ok();
     }
 
     pub(super) fn draining(&self) {
@@ -109,6 +110,10 @@ impl Readiness {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

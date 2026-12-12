@@ -56,17 +56,28 @@ pub(in crate::boot) struct LocalClientAcceptFns {
     wss: AcceptedWssClientFn,
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// What the listeners of shard 0 serve with: the roster, the callbacks for
+/// accepted and dialed sockets, and the cap on client sockets.
+pub(in crate::boot) struct ListenerWiring<'a> {
+    pub roster: Rc<ClusterRoster>,
+    pub accepted_replica: AcceptedReplicaFn,
+    pub dialed_replica: DialedReplicaFn,
+    pub accepted_clients: LocalClientAcceptFns,
+    pub connections: &'a Rc<ConnectionCap>,
+}
+
 pub(in crate::boot) async fn start_tcp_runtime(
     shard: &Rc<ServerShard>,
     session_liveness: Rc<std::cell::RefCell<crate::consumer_group::lease::ConsumerGroupLiveness>>,
     config: &ServerConfig,
     topology: &TcpTopology,
-    roster: Rc<ClusterRoster>,
-    accepted_replica: AcceptedReplicaFn,
-    dialed_replica: DialedReplicaFn,
-    accepted_clients: LocalClientAcceptFns,
-    connections: &Rc<ConnectionCap>,
+    ListenerWiring {
+        roster,
+        accepted_replica,
+        dialed_replica,
+        accepted_clients,
+        connections,
+    }: ListenerWiring<'_>,
     shard_metrics_all: &[ShardMetrics],
     root_credentials: Option<&RootCredentials>,
 ) -> Result<(), ServerError> {
@@ -118,6 +129,50 @@ pub(in crate::boot) async fn start_tcp_runtime(
         .await?
     };
 
+    warn_unreachable_listeners(config, topology);
+
+    let http = http.map(http::PreparedHttp::bind).transpose()?;
+    bound.http = http.as_ref().map(|http| http.bound_addr);
+    roster.bound_ports.publish(TransportPorts::from(&bound));
+    let roster_id = topology
+        .admission
+        .is_none()
+        .then_some(topology.self_replica_id);
+    write_current_config(config, roster_id, &bound).await?;
+
+    if let Some(http) = http {
+        http::start(
+            http,
+            shard,
+            session_liveness,
+            http::HttpSettings {
+                http_config: &config.http,
+                clients_table_max: config.metadata.clients_table_max,
+                server_config: Arc::new(config.clone()),
+            },
+            roster,
+            connections,
+            shard_metrics_all,
+        )?;
+    }
+
+    initialize_root_user(
+        shard,
+        root_credentials,
+        shard.bus.token(),
+        compio::time::sleep,
+    )
+    .await?;
+    if !shard.bus.token().is_triggered() {
+        info!("Root user initialization complete.");
+    }
+
+    Ok(())
+}
+
+/// Warn about each client listener that the address in cluster metadata does
+/// not reach, when that address is derived from another listener.
+fn warn_unreachable_listeners(config: &ServerConfig, topology: &TcpTopology) {
     // Cluster metadata carries one host for all four transports, so a listener
     // the derived host does not reach is unreachable at it. Only a derived
     // address is judged, and never against the listener it was derived from.
@@ -155,47 +210,13 @@ pub(in crate::boot) async fn start_tcp_runtime(
             }
         }
     }
-
-    let http = http.map(http::PreparedHttp::bind).transpose()?;
-    bound.http = http.as_ref().map(|http| http.bound_addr);
-    roster.bound_ports.publish(TransportPorts::from(&bound));
-    let roster_id = topology
-        .admission
-        .is_none()
-        .then_some(topology.self_replica_id);
-    write_current_config(config, roster_id, &bound).await?;
-
-    if let Some(http) = http {
-        http::start(
-            http,
-            shard,
-            session_liveness,
-            &config.http,
-            config.metadata.clients_table_max,
-            Arc::new(config.clone()),
-            roster,
-            connections,
-            shard_metrics_all,
-        )?;
-    }
-
-    initialize_root_user(
-        shard,
-        root_credentials,
-        shard.bus.token(),
-        compio::time::sleep,
-    )
-    .await?;
-    if !shard.bus.token().is_triggered() {
-        info!("Root user initialization complete.");
-    }
-
-    Ok(())
 }
 
-// ws/wss bindings intentionally mirror the transport names (same convention as
-// `replica_io::start_on_shard_zero`).
-#[allow(clippy::similar_names)]
+#[expect(
+    clippy::similar_names,
+    reason = "the ws and wss bindings name their transports, as in \
+              `replica_io::start_on_shard_zero`"
+)]
 async fn start_via_replica_io(
     shard: &Rc<ServerShard>,
     config: &ServerConfig,
@@ -204,6 +225,11 @@ async fn start_via_replica_io(
     dialed_replica: DialedReplicaFn,
     accepted_clients: LocalClientAcceptFns,
 ) -> Result<BoundAddresses, ServerError> {
+    #[expect(
+        clippy::expect_used,
+        reason = "`resolve_tcp_topology`, the only non-test constructor of `TcpTopology`, sets \
+                  `replica_listen_addr` on every path"
+    )]
     let replica_addr = topology
         .replica_listen_addr
         .expect("topology must include replica listener address");
@@ -314,6 +340,11 @@ async fn start_manual_runtime(
     accepted_clients: LocalClientAcceptFns,
 ) -> Result<BoundAddresses, ServerError> {
     let bound_replica = if config.cluster.enabled {
+        #[expect(
+            clippy::expect_used,
+            reason = "`resolve_tcp_topology`, the only non-test constructor of `TcpTopology`, sets \
+                      `replica_listen_addr` on every path"
+        )]
         let replica_addr = topology
             .replica_listen_addr
             .expect("cluster-enabled topology must include replica listener address");
@@ -387,11 +418,11 @@ async fn start_manual_runtime(
 /// dial-pending so the reconnect sweep skips it until the owning
 /// shard's handshake outcome arrives (or the entry expires).
 pub(in crate::boot) fn make_replica_delegation_fns(
-    coord: Rc<shard::coordinator::ShardZeroCoordinator>,
-    bus: &Rc<IggyMessageBus>,
+    coordinator: Rc<shard::coordinator::ShardZeroCoordinator>,
+    shard_bus: &Rc<IggyMessageBus>,
 ) -> (AcceptedReplicaFn, DialedReplicaFn) {
-    let inbound_bus = Rc::clone(bus);
-    let inbound_coord = Rc::clone(&coord);
+    let inbound_bus = Rc::clone(shard_bus);
+    let inbound_coord = Rc::clone(&coordinator);
     let accepted: AcceptedReplicaFn = Rc::new(move |stream| {
         let coord = Rc::clone(&inbound_coord);
         let bus = Rc::clone(&inbound_bus);
@@ -409,7 +440,7 @@ pub(in crate::boot) fn make_replica_delegation_fns(
                     "inbound replica link delegated"
                 ),
                 Err(error) => {
-                    bus.release_replica_handshake_slot(slot);
+                    let _: bool = bus.release_replica_handshake_slot(slot);
                     warn!(
                         replica = link.replica,
                         link = link.link,
@@ -422,9 +453,9 @@ pub(in crate::boot) fn make_replica_delegation_fns(
         );
     });
 
-    let outbound_bus = Rc::clone(bus);
+    let outbound_bus = Rc::clone(shard_bus);
     let dialed: DialedReplicaFn = Rc::new(move |stream, link, owner| {
-        match coord.delegate_replica_outbound(stream, link, owner) {
+        match coordinator.delegate_replica_outbound(stream, link, owner) {
             Ok(()) => {
                 outbound_bus.mark_dial_pending(link.replica, link.link);
                 info!(
@@ -455,9 +486,11 @@ pub(in crate::boot) fn make_replica_delegation_fns(
 /// Each socket callback takes a slot in `connections` first and closes the
 /// socket when the cap is full. QUIC does not count, because its
 /// connections hold no descriptor of their own.
-// ws/wss bindings intentionally mirror the transport names (same convention as
-// `replica_io::start_on_shard_zero`).
-#[allow(clippy::similar_names)]
+#[expect(
+    clippy::similar_names,
+    reason = "the ws and wss bindings name their transports, as in \
+              `replica_io::start_on_shard_zero`"
+)]
 pub(in crate::boot) fn make_shard_zero_client_accept_fns(
     coord: Rc<shard::coordinator::ShardZeroCoordinator>,
     bus: &Rc<IggyMessageBus>,

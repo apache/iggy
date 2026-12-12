@@ -35,7 +35,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_LEAVE_GROUP,
     min_version: 0,
     max_version: 5,
@@ -46,7 +46,7 @@ const FIRST_BATCHED_VERSION: i16 = 3;
 /// Two length prefixes and the error code around each echoed identity, as encoded at v3.
 const PER_MEMBER_OVERHEAD: usize = 6;
 
-pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> HandleOutcome {
+pub(crate) async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> HandleOutcome {
     if !is_supported_version(API_KEY_LEAVE_GROUP, api_version) {
         return unsupported_version_response(API_KEY_LEAVE_GROUP, api_version, |version| {
             encode_error_response(version, ERROR_UNSUPPORTED_VERSION)

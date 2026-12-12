@@ -22,8 +22,10 @@
 //! primary of each partition, and reads batches with [`PeerLink::fetch`] into
 //! buffers that a partition can append without a copy.
 
-// A link and everything it holds stay on the shard thread that made them.
-#![allow(clippy::future_not_send)]
+#![expect(
+    clippy::future_not_send,
+    reason = "a link and its futures stay on the shard thread that owns the connection"
+)]
 
 mod assemble;
 mod connection;
@@ -37,8 +39,17 @@ mod transport;
 mod wire;
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "the scripted peer reuses names at each protocol step"
+)]
 mod testing;
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "tests repeat node fixtures and discard setup replies"
+)]
 mod tests;
 
 pub use assemble::{AssembleError, BatchAssembler};

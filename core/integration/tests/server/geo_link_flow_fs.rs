@@ -603,8 +603,7 @@ pub(super) async fn read_range(
                 },
             )
             .await
-            .map(|polled| polled.messages)
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |polled| polled.messages);
         if polled.is_empty() {
             assert!(
                 Instant::now() < deadline,
@@ -804,7 +803,7 @@ pub(super) async fn read_series(
     series(&scrape(&http).await, name, labels)
 }
 
-async fn scrape(http: &HttpClient) -> String {
+pub(super) async fn scrape(http: &HttpClient) -> String {
     let response = http.get("/metrics").await;
     assert!(
         response.status().is_success(),
@@ -815,11 +814,20 @@ async fn scrape(http: &HttpClient) -> String {
 }
 
 /// The value of the series `name` with every label of `labels`.
-fn series(exposition: &str, name: &str, labels: &[(&'static str, String)]) -> Option<u64> {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the geo link series are nonnegative integer gauges and counters"
+)]
+pub(super) fn series(
+    exposition: &str,
+    name: &str,
+    labels: &[(&str, impl AsRef<str>)],
+) -> Option<u64> {
     let prefix = format!("{name}{{");
     let wanted: Vec<String> = labels
         .iter()
-        .map(|(label, value)| format!("{label}=\"{value}\""))
+        .map(|(label, value)| format!("{label}=\"{}\"", value.as_ref()))
         .collect();
     exposition
         .lines()

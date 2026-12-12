@@ -274,7 +274,7 @@ struct Record {
 }
 
 impl Record {
-    fn message_count(&self) -> usize {
+    const fn message_count(&self) -> usize {
         self.messages.len()
     }
 }

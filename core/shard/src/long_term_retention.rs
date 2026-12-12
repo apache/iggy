@@ -93,14 +93,17 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::RetainLongTerm {
-            namespace,
-            created_revision,
-            now,
-            message_expiry,
-            max_bytes,
-            local,
-        }));
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainLongTerm {
+                namespace,
+                created_revision,
+                now,
+                message_expiry,
+                max_bytes,
+                local,
+            }))
+            .ok();
     }
 
     /// Run a retention pass over `namespace` on the pump, when its partition
@@ -110,7 +113,6 @@ where
     /// asks for now and the expiry of registrations that are due at `now`.
     /// Both go out on every pass until they commit, since only then does the
     /// log change.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_retain_long_term(
         &self,
         namespace: IggyNamespace,
@@ -181,7 +183,6 @@ where
     /// `up_to_offset` the way a client write is committed. Nothing waits for
     /// the reply: a command that is refused or lost leaves the segments
     /// listed, and the next pass decides again.
-    #[allow(clippy::future_not_send)]
     async fn trim_segments(&self, namespace: IggyNamespace, up_to_offset: u64)
     where
         MJ: JournalHandle,

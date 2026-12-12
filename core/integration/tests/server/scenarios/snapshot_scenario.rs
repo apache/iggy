@@ -34,7 +34,7 @@ pub async fn run(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert!(!snapshot.0.is_empty());
+    assert_ne!(snapshot.0, [] as [u8; 0]);
 
     let cursor = Cursor::new(snapshot.0);
     let mut zip = ZipArchive::new(cursor).unwrap();

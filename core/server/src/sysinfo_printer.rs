@@ -90,8 +90,10 @@ struct SysinfoLine {
 }
 
 impl SysinfoLine {
-    // Precision loss starts above 2^53 bytes, far beyond any host's memory.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "precision loss starts above 2^53 bytes, far beyond the memory of any host"
+    )]
     fn free_memory_percent(&self) -> f64 {
         if self.system.total_memory == 0 {
             return 0.0;

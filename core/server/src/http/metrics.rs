@@ -81,8 +81,8 @@ impl Collector for StatsRollupUnderflows {
 }
 
 /// Exports the node's free-space reserve, read at encode time. Absent when
-/// the reserve is disabled. It describes the host's volume, so it lives in
-/// the stats registry next to [`DiskUsageMetrics`].
+/// the reserve is 0. It describes the host's volume, so it lives in the stats
+/// registry next to [`DiskUsageMetrics`].
 #[derive(Debug)]
 struct DataDiskFreeSpace;
 
@@ -99,12 +99,20 @@ fn encode_free_space(
     encoder: &mut DescriptorEncoder,
     reserve: &partitions::FreeSpaceReserve,
 ) -> Result<(), std::fmt::Error> {
-    let gauges = [
-        (
+    // One read, so the gauges agree with each other and with the sample.
+    let free_bytes = reserve.free_bytes();
+    // Before the first sample and while the disk reports no size, the free
+    // bytes are unknown, not `u64::MAX`.
+    if free_bytes != u64::MAX {
+        let gauge = ConstGauge::new(free_bytes);
+        gauge.encode(encoder.encode_descriptor(
             "data_disk_free_bytes",
             "estimated free space on the disk of the data directory in bytes: the last sample minus what Iggy wrote since and what it accepted and has not written yet",
-            reserve.free_bytes(),
-        ),
+            None,
+            gauge.metric_type(),
+        )?)?;
+    }
+    let gauges = [
         (
             "data_disk_free_space_reserve_bytes",
             "free space the node keeps on the disk of the data directory in bytes",
@@ -113,7 +121,7 @@ fn encode_free_space(
         (
             "data_disk_below_free_space_reserve",
             "1 while the data disk is below its reserve and the node refuses new messages, else 0",
-            u64::from(reserve.is_short()),
+            u64::from(free_bytes < reserve.reserve_bytes()),
         ),
     ];
     for (name, help, value) in gauges {
@@ -538,12 +546,32 @@ pub(in crate::http) fn gauge_value(count: u64) -> i64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
+    use partitions::DiskSample;
     use prometheus_client::encoding::text::encode;
     use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
 
     const MIB: u64 = 1024 * 1024;
+
+    /// Measures a 102 MiB data disk as the sampler does: the sample goes with
+    /// the settled bytes of its re-base.
+    fn observe_disk(reserve: &partitions::FreeSpaceReserve, usage: &DiskUsage, free: u64) {
+        let (sample, settled_bytes) = usage
+            .rebase(|| {
+                let sample = DiskSample {
+                    total: 102 * MIB,
+                    free,
+                };
+                Some((sample, 102 * MIB - free))
+            })
+            .unwrap();
+        reserve.observe(sample, settled_bytes);
+    }
 
     #[derive(Debug)]
     struct SampledFreeSpace(Arc<partitions::FreeSpaceReserve>);
@@ -557,9 +585,8 @@ mod tests {
     #[test]
     fn given_a_short_data_disk_when_scraping_should_export_the_reserve_and_the_refusals() {
         static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), 100 * MIB)));
         let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
-        reserve.observe(2 * MIB, 100 * MIB);
+        observe_disk(&reserve, &USAGE, 2 * MIB);
         // Written since the sample, so the scrape shows it before the next one.
         drop(USAGE.charge(MIB + 1));
         assert!(!reserve.admit(0));
@@ -569,8 +596,7 @@ mod tests {
 
         let mut short = String::new();
         encode(&mut short, &registry).unwrap();
-        USAGE.rebase(|| Some(((), 98 * MIB)));
-        reserve.observe(4 * MIB, 98 * MIB);
+        observe_disk(&reserve, &USAGE, 4 * MIB);
         let mut recovered = String::new();
         encode(&mut recovered, &registry).unwrap();
 
@@ -590,6 +616,58 @@ mod tests {
             assert!(
                 recovered.lines().any(|found| found == line),
                 "{line}\n{recovered}"
+            );
+        }
+    }
+
+    fn scrape(registry: &Registry) -> String {
+        let mut exposition = String::new();
+        encode(&mut exposition, registry).unwrap();
+        exposition
+    }
+
+    /// A remount with size=0 lifts the size of a tmpfs under a running server.
+    #[test]
+    fn given_a_short_data_disk_when_it_loses_its_size_should_drop_only_the_free_bytes() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(SampledFreeSpace(Arc::clone(&reserve))));
+        let unsampled = scrape(&registry);
+        observe_disk(&reserve, &USAGE, MIB - 1);
+        assert!(!reserve.admit(0));
+        reserve.count_refusal();
+        let short = scrape(&registry);
+
+        let (no_size, settled_bytes) = USAGE
+            .rebase(|| Some((DiskSample { total: 0, free: 0 }, 0)))
+            .unwrap();
+        reserve.observe(no_size, settled_bytes);
+        let sizeless = scrape(&registry);
+
+        assert!(reserve.admit(1));
+        assert!(
+            short
+                .lines()
+                .any(|line| line == "data_disk_below_free_space_reserve 1"),
+            "{short}"
+        );
+        for exposition in [&unsampled, &sizeless] {
+            assert!(!exposition.contains("data_disk_free_bytes"), "{exposition}");
+            assert!(
+                exposition
+                    .lines()
+                    .any(|line| line == "data_disk_below_free_space_reserve 0"),
+                "{exposition}"
+            );
+        }
+        for line in [
+            format!("data_disk_free_space_reserve_bytes {MIB}"),
+            "messages_refused_for_free_space_total 1".to_owned(),
+        ] {
+            assert!(
+                sizeless.lines().any(|found| found == line),
+                "{line}\n{sizeless}"
             );
         }
     }

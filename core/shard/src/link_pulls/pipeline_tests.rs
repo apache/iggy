@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use iggy_binary_protocol::PartitionContext;
 use peer_link::{FetchStart, FetchedPartition, LinkError};
 

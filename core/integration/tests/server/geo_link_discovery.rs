@@ -29,6 +29,7 @@ use integration::harness::{
 };
 use tokio::time::{Instant, sleep};
 
+use super::geo_link_flow_fs::{scrape, series};
 use super::http_client::HttpClient;
 
 const STREAM: &str = "orders";
@@ -437,33 +438,6 @@ async fn wait_for_link_state(cluster: &GeoCluster, state: &str) {
         );
         sleep(POLL_INTERVAL).await;
     }
-}
-
-async fn scrape(http: &HttpClient) -> String {
-    let response = http.get("/metrics").await;
-    assert!(
-        response.status().is_success(),
-        "/metrics scrape failed: {}",
-        response.status()
-    );
-    response.text().await.expect("the metrics text")
-}
-
-/// The value of the series `name` with every label of `labels`. Every
-/// shard exports the node's gauges, so any shard's series holds it.
-fn series(exposition: &str, name: &str, labels: &[(&str, &str)]) -> Option<u64> {
-    let prefix = format!("{name}{{");
-    let wanted: Vec<String> = labels
-        .iter()
-        .map(|(label, value)| format!("{label}=\"{value}\""))
-        .collect();
-    exposition
-        .lines()
-        .filter(|line| line.starts_with(&prefix))
-        .find(|line| wanted.iter().all(|label| line.contains(label.as_str())))
-        .and_then(|line| line.rsplit(' ').next())
-        .and_then(|value| value.parse::<f64>().ok())
-        .map(|value| value as u64)
 }
 
 fn named(name: &str) -> Identifier {

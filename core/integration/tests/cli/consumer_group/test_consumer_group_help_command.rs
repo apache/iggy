@@ -21,13 +21,13 @@ use serial_test::parallel;
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-group", "help"],
             format!(
-                r#"consumer group operations
+                r"consumer group operations
 
 {USAGE_PREFIX} consumer-group <COMMAND>
 
@@ -40,8 +40,8 @@ Commands:
 
 Options:
   -h, --help  Print help
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

@@ -141,7 +141,7 @@ impl RelayTargets {
         if self.in_flight.get() >= MAX_IN_FLIGHT_RELAY_TARGETS {
             return Err(RelayTargetRefusal::BudgetSaturated);
         }
-        per_credential.insert(credential.clone(), held + 1);
+        let _: Option<u32> = per_credential.insert(credential.clone(), held + 1);
         drop(per_credential);
         self.in_flight.set(self.in_flight.get() + 1);
         Ok(RelayTargetGuard {
@@ -157,7 +157,7 @@ impl Drop for RelayTargetGuard<'_> {
         if let Some(held) = per_credential.get_mut(&self.credential) {
             *held -= 1;
             if *held == 0 {
-                per_credential.remove(&self.credential);
+                let _: Option<u32> = per_credential.remove(&self.credential);
             }
         }
         drop(per_credential);

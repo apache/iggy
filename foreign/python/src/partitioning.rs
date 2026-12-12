@@ -49,8 +49,8 @@ impl Partitioning {
     /// that partition when the batch is sent.
     ///
     /// Raises:
-    ///     TypeError: If `partition_id` is not an integer.
-    ///     OverflowError: If `partition_id` is outside the supported unsigned
+    ///     `TypeError`: If `partition_id` is not an integer.
+    ///     `OverflowError`: If `partition_id` is outside the supported unsigned
     ///         32-bit range.
     #[staticmethod]
     pub fn partition_id(partition_id: u32) -> Self {
@@ -65,8 +65,8 @@ impl Partitioning {
     /// key must contain between 1 and 255 bytes.
     ///
     /// Raises:
-    ///     ValueError: If the encoded key is empty or exceeds 255 bytes.
-    ///     TypeError: If `key` is not `str` or `bytes`.
+    ///     `ValueError`: If the encoded key is empty or exceeds 255 bytes.
+    ///     `TypeError`: If `key` is not `str` or `bytes`.
     #[staticmethod]
     pub fn messages_key(py: Python<'_>, key: PyMessagesKey) -> PyResult<Self> {
         let key = match key {
@@ -91,7 +91,7 @@ pub enum PyMessagesKey {
 impl_stub_type!(PyMessagesKey = String | PyBytes);
 
 #[derive(FromPyObject)]
-pub(crate) enum PyPartitioning {
+pub enum PyPartitioning {
     #[pyo3(transparent, annotation = "Partitioning")]
     Strategy(Partitioning),
     #[pyo3(transparent, annotation = "int")]

@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 mod builds;
 mod chain_waits;
 mod cleaner;
@@ -30,7 +39,7 @@ mod tombstones;
 
 use super::{
     CommittedTarget, Convergence, DISK_VISITS_PER_PASS, FailureCause, FailureRecord,
-    FullRoundTrigger, LIFECYCLE_FENCE_RETRY_MICROS, PassCounters, REPAIR_INTERVAL,
+    FreshPartition, FullRoundTrigger, LIFECYCLE_FENCE_RETRY_MICROS, PassCounters, REPAIR_INTERVAL,
     REPAIR_SLICE_INTERVAL, ReconcilerCtx, RepairCycle, RepairWalk, StorageDates, TreePosition,
     VISITS_PER_YIELD, build_partition_fresh, delete_partitions_from_disk,
     fetch_partition_build_inputs, fill_pending, fold_changes, read_committed_targets,
@@ -518,7 +527,10 @@ fn drain_lifecycle_reports(
             shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
                 shard::MetadataSubmit::CompleteLifecycle { request, reply, .. },
             )) => batches.push((request, reply)),
-            _ => {}
+            shard::ShardFrame::Consensus { .. }
+            | shard::ShardFrame::Replica { .. }
+            | shard::ShardFrame::Lifecycle(_)
+            | _ => {}
         }
     }
     (fences, batches)

@@ -170,6 +170,9 @@ const CAP_IN_DOUBT: &str = "timed out waiting for Iggy to raise the size cap of 
 /// A rejection or verdict for one topic: the Kafka code and its text.
 type Verdict = (i16, Option<StrBytes>);
 
+/// Answers one `CreatePartitions` request: grows each named topic in Iggy. A `principal` without
+/// Iggy's `manage_topics` is refused every topic. `None`, on a listener that authenticates no one,
+/// is not checked.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -765,7 +768,9 @@ async fn reread_aged_out<B: GrowthBridge>(
                     Some(StrBytes::from_static_str(NOTHING_ADDED)),
                 )
             }
-            observed => settle(bridge, kafka_topic, plan, observed, settle_by).await,
+            observed @ (Observed::Grown | Observed::Replaced | Observed::Count { .. }) => {
+                settle(bridge, kafka_topic, plan, observed, settle_by).await
+            }
         },
         Err(error) => {
             tracing::warn!(
@@ -804,7 +809,9 @@ async fn settle_unknown_outcome<B: GrowthBridge>(
         if let Ok(after) = read_by(bridge, kafka_topic, settle_by).await {
             match plan.observe(after) {
                 Observed::Count { count, .. } if count == plan.before.partitions_count => {}
-                observed => return settle(bridge, kafka_topic, plan, observed, settle_by).await,
+                observed @ (Observed::Grown | Observed::Replaced | Observed::Count { .. }) => {
+                    return settle(bridge, kafka_topic, plan, observed, settle_by).await;
+                }
             }
         }
         if Instant::now() + SETTLE_POLL >= settle_by {
@@ -1189,37 +1196,63 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
             );
             StrBytes::from_static_str(NOTHING_ADDED)
         }
+        BridgeError::Iggy(error) => refusal_message(kafka_topic, error)
+            .unwrap_or_else(|| internal_failure(kafka_topic, err)),
+        other @ (BridgeError::InvalidConfig(_)
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::InvalidPartitionCount { .. }
+        | BridgeError::ShadowTopic { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. }) => internal_failure(kafka_topic, other),
+    };
+    (error_code, message)
+}
+
+/// The fixed text of a refusal that Iggy makes for a valid request, logged with its cause.
+/// `None` for any other error.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and only the named ones \
+              are refusals with a cause that an operator can act on"
+)]
+fn refusal_message(kafka_topic: &str, error: &IggyError) -> Option<StrBytes> {
+    let message = match error {
         // Unreachable through `grow_locked`, which checks `within_per_request_cap` first, but
         // the bridge method is public and the fixed text is right either way.
-        BridgeError::Iggy(IggyError::TooManyPartitions) => {
+        IggyError::TooManyPartitions => {
             tracing::debug!(
                 kafka_topic,
                 "CreatePartitions refused: more partitions than Iggy adds in one call"
             );
             too_many_added_message()
         }
-        BridgeError::Iggy(IggyError::PartitionsLimitReached) => {
+        IggyError::PartitionsLimitReached => {
             tracing::warn!(
                 kafka_topic,
                 "CreatePartitions refused: the Iggy node is at metadata.partitions_max"
             );
             StrBytes::from_static_str("the Iggy node has reached its partition limit")
         }
-        BridgeError::Iggy(IggyError::PartitionResizeDisabled) => {
+        IggyError::PartitionResizeDisabled => {
             tracing::debug!(
                 kafka_topic,
                 "CreatePartitions refused: the topic was created with a fixed partition count"
             );
             StrBytes::from_static_str(FIXED_PARTITION_COUNT)
         }
-        BridgeError::Iggy(IggyError::PartitionIdSpaceExhausted) => {
+        IggyError::PartitionIdSpaceExhausted => {
             tracing::warn!(
                 kafka_topic,
                 "CreatePartitions refused: Iggy has no partition ids left for this topic"
             );
             StrBytes::from_static_str("Iggy has no partition ids left for this topic")
         }
-        BridgeError::Iggy(IggyError::ShadowStreamReadOnly) => {
+        IggyError::ShadowStreamReadOnly => {
             tracing::debug!(
                 kafka_topic,
                 "CreatePartitions refused: the topic is the shadow of another datacenter's geo topic"
@@ -1230,23 +1263,26 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
         }
         // Iggy refuses writes while a view change or a lifecycle step runs. Routine, and the
         // retriable code already tells the client to try again.
-        BridgeError::Iggy(IggyError::TransientNotAccepted) => {
+        IggyError::TransientNotAccepted => {
             tracing::debug!(
                 kafka_topic,
                 "CreatePartitions refused: Iggy is not accepting writes right now"
             );
             StrBytes::from_static_str("Iggy is not accepting writes right now; retry")
         }
-        other => {
-            tracing::error!(
-                kafka_topic,
-                %other,
-                "CreatePartitions failed against the Iggy bridge"
-            );
-            StrBytes::from_static_str("internal error adding partitions to this topic")
-        }
+        _ => return None,
     };
-    (error_code, message)
+    Some(message)
+}
+
+/// The fixed text of an error that no Kafka code describes, logged at `error!` with its cause.
+fn internal_failure(kafka_topic: &str, other: &BridgeError) -> StrBytes {
+    tracing::error!(
+        kafka_topic,
+        %other,
+        "CreatePartitions failed against the Iggy bridge"
+    );
+    StrBytes::from_static_str("internal error adding partitions to this topic")
 }
 
 /// Well-formed `CreatePartitions` response with no results.

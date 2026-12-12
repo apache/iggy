@@ -20,17 +20,32 @@ use bon::Builder;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// The settings of one `iggy-server` process. The harness turns them into
+/// `IGGY_*` env vars of the process. TCP is always on.
 #[derive(Debug, Clone, Builder)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool switches one independent option of the test server, and tests set them by field name through the bon builder, so an enum would change the public config"
+)]
 pub struct TestServerConfig {
+    /// Whether the QUIC listener runs. Default `true`.
     #[builder(default = true)]
     pub quic_enabled: bool,
+    /// Whether the WebSocket listener runs. Default `true`.
     #[builder(default = true)]
     pub websocket_enabled: bool,
+    /// Whether the HTTP listener runs. Default `true`.
     #[builder(default = true)]
     pub http_enabled: bool,
+    /// Server-side encryption of message payloads, off when `None`.
     pub encryption: Option<EncryptionConfig>,
+    /// TLS of the TCP listener, off when `None`.
     pub tls: Option<TlsConfig>,
+    /// TLS of the WebSocket listener, off when `None`.
     pub websocket_tls: Option<TlsConfig>,
+    /// Default `true`. It deletes nothing by itself: the delete of the test
+    /// directory follows
+    /// [`TestHarnessBuilder::cleanup`](crate::harness::TestHarnessBuilder::cleanup).
     #[builder(default = true)]
     pub cleanup: bool,
     /// Archive each previous process's captures before restarting. This forces
@@ -41,12 +56,19 @@ pub struct TestServerConfig {
     /// bounded tails, and forces file capture even with `IGGY_TEST_VERBOSE`.
     #[builder(default = true)]
     pub dump_logs_on_failure: bool,
+    /// The IP family of every listener. Default IPv4.
     #[builder(default)]
     pub ip_kind: IpAddrKind,
+    /// Env vars of the process. They override the harness's own, and the
+    /// start panics when a name matches no server config field.
     #[builder(default)]
     pub extra_envs: HashMap<String, String>,
+    /// Env vars that the process does not get, neither from the test nor from
+    /// the harness.
     #[builder(default)]
     pub removed_envs: Vec<String>,
+    /// The server binary to run instead of the `iggy-server` that cargo
+    /// built.
     #[builder(into)]
     pub executable_path: Option<String>,
     /// Working directory of the server process. Unset, the server inherits

@@ -28,7 +28,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
-use partitions::handover::{GroupCut, HANDOVER_DRAIN_DEADLINE, Handover};
+use partitions::handover::{AppliedCut, GroupCut, HANDOVER_DRAIN_DEADLINE, Handover};
 use partitions::{IggyPartition, PartitionIncarnation};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -76,7 +76,7 @@ impl Handovers {
             .get(&(operation_id, step))
             .is_none_or(|sent| now.saturating_duration_since(*sent) >= STEP_RESEND_INTERVAL);
         if due {
-            self.sent.insert((operation_id, step), now);
+            let _: Option<Instant> = self.sent.insert((operation_id, step), now);
         }
         due
     }
@@ -104,7 +104,7 @@ impl Handovers {
             }
         }
         let result = Rc::new(Cell::new(None));
-        self.store_checks.insert(
+        let _: Option<StoreCheck> = self.store_checks.insert(
             operation,
             StoreCheck {
                 copy,
@@ -264,7 +264,7 @@ where
         else {
             return;
         };
-        self.handovers.borrow_mut().staging.insert(namespace);
+        let _: bool = self.handovers.borrow_mut().staging.insert(namespace);
         if *consensus.learners() == learners {
             return;
         }
@@ -411,7 +411,10 @@ where
                 );
                 HandoverAction::Idle
             }
-            _ => {
+            MovePhase::Staging
+            | MovePhase::Confirmed { .. }
+            | MovePhase::Completed
+            | MovePhase::Abandoned => {
                 partition.end_handover_drain();
                 HandoverAction::Idle
             }
@@ -456,7 +459,7 @@ where
     }
     let blocker = cut_blocker(record, staged);
     if blocker.is_none() {
-        handovers.blocked.remove(&record.operation_id);
+        let _: bool = handovers.blocked.remove(&record.operation_id);
     }
     let deadline = partition.handover_drain_deadline();
     match drain_step(
@@ -499,7 +502,7 @@ where
         }
         DrainStep::Expire => {
             partition.end_handover_drain();
-            handovers
+            let _: Option<Instant> = handovers
                 .drain_retry_at
                 .insert(namespace, now + DRAIN_RETRY_BACKOFF);
             debug!(
@@ -619,7 +622,7 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    partition.handover().and_then(Handover::open_cut)?;
+    let _: AppliedCut = partition.handover().and_then(Handover::open_cut)?;
     let (applied, header) = partition.committed_cut()?;
     (applied.cut.authorized_op == record.operation_id).then_some(
         ReportClusterTransitionRequest::CutCommitted {

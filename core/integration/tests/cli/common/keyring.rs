@@ -43,7 +43,7 @@ mod backend {
     }
 
     #[cfg(not(any(target_os = "macos", target_env = "musl")))]
-    pub(crate) fn ensure_keyring_store() {
+    pub fn ensure_keyring_store() {
         if let Err(msg) = init_store() {
             panic!("{msg}");
         }
@@ -54,7 +54,7 @@ mod backend {
     /// Runs on both the setup and teardown paths. Errors are swallowed rather
     /// than asserted on: an absent entry is the normal case, and on teardown a
     /// panic during unwind aborts the process and buries the failure under test.
-    pub(crate) fn clear_session_entry(address: SocketAddr) {
+    pub fn clear_session_entry(address: SocketAddr) {
         if init_store().is_err() {
             return;
         }
@@ -67,11 +67,19 @@ mod backend {
     use std::net::SocketAddr;
 
     #[cfg(not(any(target_os = "macos", target_env = "musl")))]
-    pub(crate) fn ensure_keyring_store() {}
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "a `const` stub makes its callers `const` candidates in this build only, and the keyring backend that they call in the other build is not `const`"
+    )]
+    pub fn ensure_keyring_store() {}
 
-    pub(crate) fn clear_session_entry(_address: SocketAddr) {}
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "a `const` stub makes its callers `const` candidates in this build only, and the keyring backend that they call in the other build is not `const`"
+    )]
+    pub fn clear_session_entry(_address: SocketAddr) {}
 }
 
-pub(crate) use backend::clear_session_entry;
+pub use backend::clear_session_entry;
 #[cfg(not(any(target_os = "macos", target_env = "musl")))]
-pub(crate) use backend::ensure_keyring_store;
+pub use backend::ensure_keyring_store;

@@ -70,6 +70,10 @@ static MARKING: Mutex<()> = Mutex::new(());
 /// Marks secret parameters `#[\SensitiveParameter]`, so traces hold a `SensitiveParameterValue`.
 // Request startup, because the module startup hook runs before the classes are registered. The
 // lock holds every request until the first one has marked them, so no script reads them mid-change.
+#[expect(
+    unsafe_code,
+    reason = "request startup serializes updates to the registered Zend function table"
+)]
 pub extern "C" fn mark_sensitive_parameters(_type: i32, _module_number: i32) -> i32 {
     let _marking = MARKING.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((add_attribute, get_parameter_attribute)) = attribute_functions() else {
@@ -103,7 +107,7 @@ pub extern "C" fn mark_sensitive_parameters(_type: i32, _module_number: i32) -> 
             .is_null();
             if !marked {
                 // Offset 0 addresses the function itself, parameters start at 1.
-                add_attribute(
+                let _: *mut c_void = add_attribute(
                     attributes,
                     &raw mut *name,
                     0,
@@ -120,6 +124,10 @@ pub extern "C" fn mark_sensitive_parameters(_type: i32, _module_number: i32) -> 
 
 // Resolved at run time because `cargo php stubs` loads the module with stand-ins for the
 // ext-php-rs bindings only, and an unresolved Zend symbol would fail that load.
+#[expect(
+    unsafe_code,
+    reason = "the resolved Zend exports have the declared C signatures"
+)]
 fn attribute_functions() -> Option<(AddAttribute, GetParameterAttribute)> {
     let add_attribute = resolve(c"zend_add_attribute")?;
     let get_parameter_attribute = resolve(c"zend_get_parameter_attribute_str")?;
@@ -132,6 +140,7 @@ fn attribute_functions() -> Option<(AddAttribute, GetParameterAttribute)> {
     }
 }
 
+#[expect(unsafe_code, reason = "dlsym reads the NUL-terminated symbol name")]
 fn resolve(symbol: &CStr) -> Option<*mut c_void> {
     // SAFETY: dlsym only reads the NUL-terminated name.
     let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };

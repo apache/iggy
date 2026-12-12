@@ -360,7 +360,19 @@ fn failed(error: &LinkError, store_end: u64) -> PeerAnswer {
                 | IggyError::TopicNameNotFound(..)
                 | IggyError::PartitionNotFound(..)
         ),
-        _ => false,
+        LinkError::Transient(_)
+        | LinkError::NotCommitted
+        | LinkError::NotPrimary
+        | LinkError::ConnectionLost
+        | LinkError::Timeout
+        | LinkError::Unreachable
+        | LinkError::Fenced
+        | LinkError::NotRead
+        | LinkError::SessionChanged
+        | LinkError::Permission(_)
+        | LinkError::Protocol(_)
+        | LinkError::InvalidRequest(_)
+        | LinkError::Settings(_) => false,
     };
     if holds_nothing {
         PeerAnswer::Holds {

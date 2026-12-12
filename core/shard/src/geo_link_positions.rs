@@ -55,7 +55,9 @@ use crate::geo_positions::{LocalLog, LogPositions};
 /// so a node answers for a log only when both match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LinkLog {
+    /// Origin, stream, topic and creation revision of the log.
     pub log: GeoLog,
+    /// Identifies the incarnation of the cluster that owns the log.
     pub origin_cluster_uid: u128,
 }
 
@@ -63,7 +65,9 @@ pub struct LinkLog {
 /// its own `geo_link` topics, or a linked shadow topic of a peer's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkLocalLog {
+    /// Log identity sent to the peer when requesting positions.
     pub link: LinkLog,
+    /// The topic in this cluster that holds the log.
     pub local: LocalLog,
 }
 
@@ -232,27 +236,28 @@ impl LinkPositions {
     pub fn record(&self, found: BTreeMap<LinkLog, LogPositions>, held: &BTreeSet<LinkLog>) {
         let mut board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
         board.logs.retain(|link, _| held.contains(link));
-        for (link, partitions) in found {
+        for (link, reported) in found {
             if !held.contains(&link) {
                 continue;
             }
             let mut positions = board
                 .logs
                 .get(&link)
-                .map_or_else(LogPositions::new, |held| held.positions.clone());
-            for (partition_id, holders) in partitions {
-                positions.insert(partition_id, without_link_holders(holders));
+                .map_or_else(LogPositions::new, |previous| previous.positions.clone());
+            for (partition_id, holders) in reported {
+                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                    positions.insert(partition_id, without_link_holders(holders));
             }
             if board
                 .logs
                 .get(&link)
-                .is_some_and(|held| held.positions == positions)
+                .is_some_and(|previous| previous.positions == positions)
             {
                 continue;
             }
             let partitions = to_wire(&positions);
             let marker = positions_marker(&partitions);
-            board.logs.insert(
+            let _: Option<HeldLog> = board.logs.insert(
                 link,
                 HeldLog {
                     positions,
@@ -399,6 +404,12 @@ pub fn without_link_holders(
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::shadow_unrelated,
+        unused_results,
+        reason = "tests check the resulting state at each step"
+    )]
+
     use iggy_binary_protocol::WireEncode;
     use iggy_common::LINK_GROUP_PREFIX;
 
@@ -442,7 +453,11 @@ mod tests {
                 partitions,
                 next_partition_id: None,
             } => (marker, from_wire(partitions)),
-            other => panic!("expected positions, got {other:?}"),
+            other @ (GeoPositionsResponse::NotHeld
+            | GeoPositionsResponse::Unchanged { .. }
+            | GeoPositionsResponse::Positions { .. }) => {
+                panic!("expected positions, got {other:?}")
+            }
         }
     }
 
