@@ -839,7 +839,7 @@ async fn owned_segments_retry_unowned_tail_cleanup_after_crash_before_directory_
     for non_empty in [false, true] {
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
-        let storage = UnlinkLosingStorage::default();
+        let storage = FaultyStorage::default();
         let mut journal =
             PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
                 .await
@@ -867,7 +867,7 @@ async fn owned_segments_retry_unowned_tail_cleanup_after_crash_before_directory_
             .await
             .err()
             .expect("simulated crash before directory sync must fail open");
-        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(err.kind(), INJECTED_FAULT);
         assert!(
             err.to_string()
                 .contains("simulated crash before directory sync"),
@@ -900,6 +900,90 @@ async fn owned_segments_retry_unowned_tail_cleanup_after_crash_before_directory_
         assert!(!stray_log.exists());
         assert!(!stray_index.exists());
     }
+}
+
+#[compio::test]
+async fn owned_segments_remove_unreadable_unowned_tail_file_durably() {
+    const BODY_BYTES: usize = 8192;
+    for extension in ["index", "log"] {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let storage = FaultyStorage::default();
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+        let expected =
+            append_segment_prepares_and_checkpoint_at_two(&mut journal, 4, BODY_BYTES).await;
+        drop(journal);
+
+        let stray = partition
+            .path()
+            .join(format!("00000000000000000003.{extension}"));
+        std::fs::write(&stray, b"stray bytes").unwrap();
+        storage.fail_open(stray.clone());
+
+        let (result, events) = server_common::tracing_capture::logged_events_while(
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone()),
+        )
+        .await;
+        let journal = result.expect("unreadable unowned tail file must still be removed");
+        assert!(!stray.exists());
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), expected.len());
+        for (actual, expected) in recovered.iter().zip(expected.iter()) {
+            assert_eq!(actual.as_slice(), expected.as_slice());
+        }
+
+        let stray_display = stray.display().to_string();
+        let warning = events
+            .iter()
+            .find(|event| {
+                event.level == tracing::Level::WARN
+                    && event.target == "journal::partition_journal::segments"
+            })
+            .expect("must warn when removing an unowned tail file");
+        assert_eq!(warning.field("path"), Some(stray_display.as_str()));
+        assert!(
+            warning.field("length_error").is_some(),
+            "expected length_error in warning fields: {:?}",
+            warning.fields
+        );
+        assert_eq!(warning.field("length"), None);
+
+        drop(journal);
+        storage.lose_power();
+        assert!(!stray.exists());
+    }
+
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    append_segment_prepares_and_checkpoint_at_two(&mut journal, 4, BODY_BYTES).await;
+    drop(journal);
+
+    let stray = partition.path().join("00000000000000000003.index");
+    std::fs::write(&stray, b"stray index").unwrap();
+    storage.fail(stray.clone());
+
+    let err = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
+        .await
+        .err()
+        .expect("removal failure must still abort recovery");
+    assert_eq!(err.kind(), INJECTED_FAULT);
+    assert!(stray.exists());
 }
 
 #[compio::test]

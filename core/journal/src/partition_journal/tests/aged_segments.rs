@@ -398,7 +398,7 @@ async fn given_an_age_roll_rewind_when_replacement_does_not_roll_should_remove_s
  {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await
@@ -450,7 +450,7 @@ async fn given_nested_age_roll_rewinds_when_replacement_does_not_roll_should_rem
  {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await
@@ -504,7 +504,7 @@ async fn given_nested_age_roll_rewinds_when_replacement_does_not_roll_should_rem
 async fn given_a_stale_segment_at_tail_when_reanchored_should_remove_stale_segment_before_reopen() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await

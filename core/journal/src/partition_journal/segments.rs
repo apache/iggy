@@ -1053,18 +1053,21 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             }
             let path = parent.join(&entry.name);
             if offset < cursor.position.next_offset {
-                let length = self
-                    .storage
-                    .open(&path, OpenMode::Read)
-                    .await?
-                    .length()
-                    .await?;
+                let file_length = async {
+                    self.storage
+                        .open(&path, OpenMode::Read)
+                        .await?
+                        .length()
+                        .await
+                }
+                .await;
                 tracing::warn!(
                     group = self.state.group,
                     incarnation = self.state.incarnation,
                     start_offset = offset,
                     path = %path.display(),
-                    length,
+                    length = file_length.as_ref().ok(),
+                    length_error = file_length.as_ref().err().map(tracing::field::display),
                     "removing unowned segment file inside the WAL tail"
                 );
             }

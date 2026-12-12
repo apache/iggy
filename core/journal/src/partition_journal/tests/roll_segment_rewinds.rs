@@ -20,133 +20,19 @@ use super::*;
 #[compio::test]
 async fn given_reopened_uncommitted_roll_segment_when_truncated_and_overwritten_without_rolling_should_unlink_empty_file_durably()
  {
-    const BODY_BYTES: usize = 8192;
-    let partition = tempdir().unwrap();
-    let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
-    let mut journal =
-        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
-            .await
-            .unwrap();
-    journal
-        .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
-        .await
-        .unwrap();
-    let first = segment_prepare(1, 0, 0, BODY_BYTES);
-    let roll = roll_segment_prepare(2, first.header().checksum);
-    journal.append(first.clone().into_frozen()).await.unwrap();
-    journal.append(roll.into_frozen()).await.unwrap();
-    drop(journal);
-
-    let mut journal =
-        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
-            .await
-            .unwrap();
-    let empty_rolled = partition.path().join("00000000000000000001.log");
-    assert_eq!(std::fs::metadata(&empty_rolled).unwrap().len(), 0);
-
-    journal.truncate_from(2).await.unwrap();
-    let replacement_one = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
-    let replacement_two = segment_prepare(3, replacement_one.header().checksum, 2, BODY_BYTES);
-    journal
-        .append(replacement_one.clone().into_frozen())
-        .await
-        .unwrap();
-    journal
-        .append(replacement_two.clone().into_frozen())
-        .await
-        .unwrap();
-    journal.checkpoint(3).await.unwrap();
-    drop(journal);
-
-    storage.lose_power();
-    assert!(!empty_rolled.exists());
-
-    let journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
-        .await
-        .unwrap();
-    assert_eq!(
-        segment_names(partition.path()),
-        ["00000000000000000000.log"]
-    );
-    assert_eq!(
-        journal.segment_checkpoint(),
-        Some(SegmentPosition {
-            start_offset: 0,
-            length: (3 * BODY_BYTES) as u64,
-            next_offset: 3,
-            first_timestamp: 0,
-        })
-    );
-    let recovered = journal.prepares().await.unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].as_slice(), replacement_two.as_slice());
+    assert_rewound_uncommitted_roll_segment_unlinks_empty_file_durably(async |journal| {
+        journal.truncate_from(2).await
+    })
+    .await;
 }
 
 #[compio::test]
 async fn given_reopened_uncommitted_roll_segment_when_discarded_at_boot_and_overwritten_without_rolling_should_unlink_empty_file_durably()
  {
-    const BODY_BYTES: usize = 8192;
-    let partition = tempdir().unwrap();
-    let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
-    let mut journal =
-        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
-            .await
-            .unwrap();
-    journal
-        .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
-        .await
-        .unwrap();
-    let first = segment_prepare(1, 0, 0, BODY_BYTES);
-    let roll = roll_segment_prepare(2, first.header().checksum);
-    journal.append(first.clone().into_frozen()).await.unwrap();
-    journal.append(roll.into_frozen()).await.unwrap();
-    drop(journal);
-
-    let mut journal =
-        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
-            .await
-            .unwrap();
-    let empty_rolled = partition.path().join("00000000000000000001.log");
-    assert_eq!(std::fs::metadata(&empty_rolled).unwrap().len(), 0);
-
-    journal.discard_unacknowledged_tail(2).await.unwrap();
-    let replacement_one = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
-    let replacement_two = segment_prepare(3, replacement_one.header().checksum, 2, BODY_BYTES);
-    journal
-        .append(replacement_one.clone().into_frozen())
-        .await
-        .unwrap();
-    journal
-        .append(replacement_two.clone().into_frozen())
-        .await
-        .unwrap();
-    journal.checkpoint(3).await.unwrap();
-    drop(journal);
-
-    storage.lose_power();
-    assert!(!empty_rolled.exists());
-
-    let journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
-        .await
-        .unwrap();
-    assert_eq!(
-        segment_names(partition.path()),
-        ["00000000000000000000.log"]
-    );
-    assert_eq!(
-        journal.segment_checkpoint(),
-        Some(SegmentPosition {
-            start_offset: 0,
-            length: (3 * BODY_BYTES) as u64,
-            next_offset: 3,
-            first_timestamp: 0,
-        })
-    );
-    let recovered = journal.prepares().await.unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].as_slice(), replacement_two.as_slice());
+    assert_rewound_uncommitted_roll_segment_unlinks_empty_file_durably(async |journal| {
+        journal.discard_unacknowledged_tail(2).await
+    })
+    .await;
 }
 
 #[compio::test]
@@ -155,7 +41,7 @@ async fn given_reopened_uncommitted_roll_segment_when_deeply_rewound_should_remo
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await
@@ -224,7 +110,7 @@ async fn given_reopened_uncommitted_roll_segment_when_replaced_by_another_roll_a
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await
@@ -298,7 +184,7 @@ async fn given_reopened_uncommitted_roll_segment_when_truncated_and_reanchored_p
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await
@@ -352,7 +238,7 @@ async fn given_two_consecutive_roll_segments_when_truncating_only_the_second_sho
     const BODY_BYTES: usize = 8192;
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
-    let storage = UnlinkLosingStorage::default();
+    let storage = FaultyStorage::default();
     let mut journal =
         PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
             .await
@@ -414,19 +300,65 @@ async fn given_two_consecutive_roll_segments_when_truncating_only_the_second_sho
     assert_eq!(recovered[0].as_slice(), replacement.as_slice());
 }
 
-fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
-    let size = size_of::<PrepareHeader>();
-    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
-        header.command = Command::Prepare;
-        header.operation = Operation::RollSegment;
-        header.group = 42;
-        header.op = op;
-        header.parent = parent;
-        header.client = 0;
-        header.request = op;
-        header.session = 1;
-        header.retry_capacity = 0;
-        header.size = u32::try_from(size).unwrap();
-        header.checksum = header.identity_checksum();
-    })
+async fn assert_rewound_uncommitted_roll_segment_unlinks_empty_file_durably(
+    rewind: impl AsyncFnOnce(&mut PartitionPrepareJournal<FaultyStorage>) -> io::Result<()>,
+) {
+    const BODY_BYTES: usize = 8192;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    journal.append(first.clone().into_frozen()).await.unwrap();
+    journal.append(roll.into_frozen()).await.unwrap();
+    drop(journal);
+
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    let empty_rolled = partition.path().join("00000000000000000001.log");
+    assert_eq!(std::fs::metadata(&empty_rolled).unwrap().len(), 0);
+
+    rewind(&mut journal).await.unwrap();
+    let replacement_one = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
+    let replacement_two = segment_prepare(3, replacement_one.header().checksum, 2, BODY_BYTES);
+    journal.append(replacement_one.into_frozen()).await.unwrap();
+    journal
+        .append(replacement_two.clone().into_frozen())
+        .await
+        .unwrap();
+    journal.checkpoint(3).await.unwrap();
+    drop(journal);
+
+    storage.lose_power();
+    assert!(!empty_rolled.exists());
+
+    let journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage)
+        .await
+        .unwrap();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log"]
+    );
+    assert_eq!(
+        journal.segment_checkpoint(),
+        Some(SegmentPosition {
+            start_offset: 0,
+            length: (3 * BODY_BYTES) as u64,
+            next_offset: 3,
+            first_timestamp: 0,
+        })
+    );
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].as_slice(), replacement_two.as_slice());
 }
