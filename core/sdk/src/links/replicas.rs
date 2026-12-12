@@ -36,6 +36,7 @@ use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
 use async_broadcast::{Receiver, Sender};
 use futures::{FutureExt, future::join_all};
+use iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
 use iggy_binary_protocol::requests::system::{
@@ -74,7 +75,7 @@ const TEST_JITTER_DRAW: f64 = 0.5;
 
 /// The reconnection configuration, the same for every transport.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReconnectPolicy {
+pub struct ReconnectPolicy {
     /// Without it, a lost link stays down, and a sweep makes one pass.
     pub(super) enabled: bool,
     /// The attempts of a slot after its first, and the passes of a sweep
@@ -124,7 +125,7 @@ reconnect_policy_from!(
 
 /// Where a request goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     /// The metadata primary of the last roster, else the bootstrap link.
     MetadataPrimary,
     Replica(u8),
@@ -133,7 +134,7 @@ pub(crate) enum Target {
 /// The links of one client. Dropping it aborts every task and drops every
 /// link, without a runtime.
 #[derive(Debug)]
-pub(crate) struct ReplicaLinks {
+pub struct ReplicaLinks {
     shared: Arc<LinksShared>,
 }
 
@@ -326,7 +327,7 @@ impl ReplicaLinks {
             self.shared.sweep_stop.notify_waiters();
             table.clear()
         };
-        join_all(links.into_iter().map(Link::shutdown)).await;
+        let _: Vec<()> = join_all(links.into_iter().map(Link::shutdown)).await;
         self.shared.dialer.shutdown().await;
         let mut table = self.shared.table();
         if !table.shutdown_complete {
@@ -397,12 +398,19 @@ impl ReplicaLinks {
     /// Whether the client is up or comes back without the caller. A
     /// disconnected client comes back only when a keepalive restarts it, and
     /// a shutdown is final.
+    #[expect(
+        clippy::significant_drop_in_scrutinee,
+        reason = "the state and the keepalive check are read under one table lock"
+    )]
     pub(crate) fn can_recover(&self) -> bool {
         let epoch = self.shared.session.epoch();
         match self.shared.table().state {
             ClientState::Shutdown => false,
             ClientState::Disconnected => self.shared.keepalive_restarts(epoch),
-            _ => true,
+            ClientState::Connecting
+            | ClientState::Connected
+            | ClientState::Authenticating
+            | ClientState::Authenticated => true,
         }
     }
 
@@ -419,6 +427,10 @@ impl ReplicaLinks {
 
     /// The link for `target`. A request never dials, so a target without a
     /// ready link fails with `NotConnected`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the link is chosen from one consistent table"
+    )]
     pub(crate) fn link(&self, target: Target) -> Result<Arc<Link>, IggyError> {
         let epoch = self.shared.session.epoch();
         let table = self.shared.table();
@@ -463,9 +475,12 @@ impl ReplicaLinks {
         self.shared.dialer.reply_body_limit()
     }
 
-    /// Records that `link` carries the session of `fence`. A sign-in calls it
-    /// before it binds the session, so the slots keep this link when they
-    /// close the links of the old session.
+    /// Binds the session of the sign-in reply `registered` on `link`, where
+    /// `fence` is the fence that the sign-in started at. If the server speaks
+    /// another protocol than `declared`, the link first binds the session
+    /// again at that protocol. Then the link is marked bound, and the session
+    /// and its protocol are published. That fails if the fence moved since
+    /// the sign-in.
     pub(crate) async fn bind_registered(
         &self,
         link: &Arc<Link>,
@@ -478,6 +493,10 @@ impl ReplicaLinks {
             .await
     }
 
+    /// Records that `link` carries the session of `fence`, when the server
+    /// answered a session bind on it. The caller binds the session after
+    /// this, so the slots keep this link when they close the links of the old
+    /// session.
     pub(crate) fn mark_bound(&self, link: &Arc<Link>, fence: u64) {
         self.shared.mark_bound(link, fence);
     }
@@ -496,6 +515,10 @@ impl ReplicaLinks {
         self.shared.subscribers.clone()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     pub(crate) fn publish(&self, event: DiagnosticEvent) {
         let table = self.shared.table();
         if event == DiagnosticEvent::SignedIn && table.state != ClientState::Authenticated {
@@ -524,10 +547,12 @@ impl ReplicaLinks {
             .metadata_primary
             .and_then(|id| table.slots.get(&id))
             .map(|slot| &slot.endpoint)
-            .or(table
-                .bootstrap
-                .as_ref()
-                .map(|bootstrap| &bootstrap.endpoint))
+            .or_else(|| {
+                table
+                    .bootstrap
+                    .as_ref()
+                    .map(|bootstrap| &bootstrap.endpoint)
+            })
             .unwrap_or(&self.shared.configured_endpoint)
             .clone()
     }
@@ -550,15 +575,21 @@ impl LinksShared {
     /// install and a last close publish under the table lock, so their events
     /// keep the order of the table changes.
     fn publish(&self, event: DiagnosticEvent) {
-        let _ = self.events.try_broadcast(event);
+        // With overflow on, a full channel drops its oldest event instead of this one, and
+        // `subscribers` keeps a receiver, so the channel stays open.
+        let _: Option<Option<DiagnosticEvent>> = self.events.try_broadcast(event).ok();
     }
 
     /// Whether a keepalive restarts the links that stopped, see
     /// [`ReplicaLinks::keepalive`].
-    fn keepalive_restarts(&self, epoch: SessionEpoch) -> bool {
+    const fn keepalive_restarts(&self, epoch: SessionEpoch) -> bool {
         self.policy.enabled && (epoch.bound || epoch.sign_in_owed)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the state changes and the links leave the table under one lock"
+    )]
     fn disconnect(&self) {
         let links = {
             let mut table = self.table();
@@ -573,7 +604,9 @@ impl LinksShared {
             self.sweep_stop.notify_waiters();
             links
         };
-        links.iter().for_each(|link| link.close());
+        for link in &links {
+            link.close();
+        }
     }
 
     async fn sweep_in(
@@ -629,7 +662,9 @@ impl LinksShared {
             table.state = ClientState::Connecting;
             (self.candidates(&table.roster), table.clear())
         };
-        stopped.iter().for_each(|link| link.close());
+        for link in &stopped {
+            link.close();
+        }
 
         let mut pass = 0;
         loop {
@@ -716,6 +751,9 @@ impl LinksShared {
         self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
+        if !self.session.epoch().bound {
+            self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
+        }
         if let Err(failure) = self.resume_or_sign_in(&link, automatic_sign_in).await {
             if failure.link_lost {
                 warn!(
@@ -753,6 +791,10 @@ impl LinksShared {
         Ok(())
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the bootstrap is installed under the lock that checked the state"
+    )]
     fn install_bootstrap(&self, endpoint: &str, link: &Arc<Link>) -> Result<(), IggyError> {
         let mut table = self.table();
         sweeping(table.state)?;
@@ -791,6 +833,10 @@ impl LinksShared {
     }
 
     /// Watches a bootstrap link that the sweep is done with, until it closes.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the handle of the watcher goes into the bootstrap that this lock found, so the bootstrap cannot change in between"
+    )]
     fn watch_bootstrap(self: &Arc<Self>, link: &Arc<Link>) {
         let mut table = self.table();
         let Some(bootstrap) = table
@@ -809,6 +855,10 @@ impl LinksShared {
         bootstrap.watcher = Some(watcher.abort_handle());
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     fn bootstrap_down(&self, link: &Arc<Link>) {
         let mut table = self.table();
         if !table.is_bootstrap(link) {
@@ -816,7 +866,7 @@ impl LinksShared {
         }
         table.bootstrap = None;
         let last = table.ready_count() == 0;
-        table.settle();
+        let _: bool = table.settle();
         if last {
             self.publish(DiagnosticEvent::Disconnected);
         }
@@ -843,7 +893,7 @@ impl LinksShared {
                 Err(error) if session_lost(&error) => {
                     info!("The session ended ({error}). Signing in again.");
                     if automatic_sign_in {
-                        self.session.reset_if_fence(epoch.fence, true)?;
+                        let _: Option<u64> = self.session.reset_if_fence(epoch.fence, true)?;
                     } else {
                         self.session.reset_for_sign_in(epoch.lineage)?;
                     }
@@ -908,6 +958,10 @@ impl LinksShared {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     fn finish_sign_in(
         &self,
         link: &Arc<Link>,
@@ -983,21 +1037,31 @@ impl LinksShared {
                 session: registered.session,
                 metadata_watermark: self.session.metadata_watermark(),
             };
-            self.bind_identity(link, identity, version).await?;
+            let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
         }
         self.mark_bound(link, fence);
-        self.session
+        let _: bool = self
+            .session
             .publish_registered(fence, registered.session, version)?;
         Ok(())
     }
 
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
         let identity = self.session.identity()?;
-        let declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
-        let reply = self.bind_identity(link, identity, declared).await?;
+        let mut declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
+        let reply = match self.bind_identity(link, identity, declared).await {
+            Err(IggyError::IncompatibleProtocolVersion(..))
+                if declared != IGGY_PROTOCOL_VERSION_MIN =>
+            {
+                declared = IGGY_PROTOCOL_VERSION_MIN;
+                self.session.record_protocol(declared);
+                self.bind_identity(link, identity, declared).await?
+            }
+            result => result?,
+        };
         let version = SessionOwner::server_protocol(reply.server_protocol_version);
         if version != declared {
-            self.bind_identity(link, identity, version).await?;
+            let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
             self.session.record_protocol(version);
         }
         Ok(())
@@ -1066,7 +1130,7 @@ impl LinksShared {
             // client never dials `ip:0`.
             let port = transport_port(node, protocol);
             if port != 0 {
-                wanted.insert(node.replica_id, node_address(node, port));
+                let _: Option<String> = wanted.insert(node.replica_id, node_address(node, port));
             }
         }
         // A single node advertises its own view of its address, such as a
@@ -1115,7 +1179,7 @@ impl LinksShared {
                 SlotStart::Adopt(Arc::clone(&ready.link))
             });
             let task = self.spawn_slot(*id, endpoint.clone(), start);
-            table.slots.insert(
+            let _: Option<Slot> = table.slots.insert(
                 *id,
                 Slot {
                     endpoint: endpoint.clone(),
@@ -1184,23 +1248,21 @@ impl LinksShared {
             SlotStart::Restart => (None, true),
         };
         loop {
-            let link = match adopted.take() {
-                Some(link) => link,
-                None => {
-                    if retry > 0 && !self.policy.allows(retry) {
-                        break;
-                    }
-                    if jitter {
-                        sleep(self.policy.pause(retry)).await;
-                    }
-                    jitter = true;
-                    match self.open(id, &endpoint, &mut signs_in_at).await {
-                        Some(link) => link,
-                        None => {
-                            retry = retry.saturating_add(1);
-                            continue;
-                        }
-                    }
+            let link = if let Some(link) = adopted.take() {
+                link
+            } else {
+                if retry > 0 && !self.policy.allows(retry) {
+                    break;
+                }
+                if jitter {
+                    sleep(self.policy.pause(retry)).await;
+                }
+                jitter = true;
+                if let Some(link) = self.open(id, &endpoint, &mut signs_in_at).await {
+                    link
+                } else {
+                    retry = retry.saturating_add(1);
+                    continue;
                 }
             };
             let up_since = Instant::now();
@@ -1230,7 +1292,7 @@ impl LinksShared {
         let owed = *signs_in_at;
         // An extra link has no use without a session.
         let mut epochs = self.session.subscribe_epoch();
-        epochs
+        let _: watch::Ref<'_, SessionEpoch> = epochs
             .wait_for(|epoch| epoch.bound || Some(epoch.fence) == owed)
             .await
             .ok()?;
@@ -1404,6 +1466,10 @@ impl LinksShared {
 
     /// Sets the state for a sign-in on `link`, unless a disconnect or a
     /// roster change took the link away.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "events go out under the table lock, so they keep the order of the table changes"
+    )]
     fn set_state_on(&self, link: &Arc<Link>, state: ClientState) {
         let signing_in_again =
             state == ClientState::Authenticating && self.session.epoch().sign_in_owed;
@@ -1423,7 +1489,7 @@ impl Table {
             .and_then(|id| self.slots.get(&id))
             .and_then(|slot| slot.link.as_ref())
             .filter(|ready| serves(ready, epoch))
-            .or(self.bootstrap.as_ref().map(|bootstrap| &bootstrap.link))
+            .or_else(|| self.bootstrap.as_ref().map(|bootstrap| &bootstrap.link))
     }
 
     fn links(&self) -> impl Iterator<Item = &ReadyLink> {
@@ -1533,17 +1599,20 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
-fn sweeping(state: ClientState) -> Result<(), IggyError> {
+const fn sweeping(state: ClientState) -> Result<(), IggyError> {
     match state {
         ClientState::Connecting => Ok(()),
         ClientState::Shutdown => Err(IggyError::ClientShutdown),
-        _ => Err(IggyError::Disconnected),
+        ClientState::Disconnected
+        | ClientState::Connected
+        | ClientState::Authenticating
+        | ClientState::Authenticated => Err(IggyError::Disconnected),
     }
 }
 
 /// Whether a bind failed because the server no longer knows the session.
-/// `StaleClient` is left out because no server path answers a BindSession with it.
-fn session_lost(error: &IggyError) -> bool {
+/// `StaleClient` is left out because no server path answers a `BindSession` with it.
+const fn session_lost(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::Unauthenticated | IggyError::TransientNotCommitted
@@ -1552,7 +1621,7 @@ fn session_lost(error: &IggyError) -> bool {
 
 /// Whether the server rejected the credentials of a sign-in for good, so a
 /// replay gets the same answer.
-fn rejects_credentials(error: &IggyError) -> bool {
+const fn rejects_credentials(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::InvalidCredentials
@@ -1567,6 +1636,11 @@ fn rejects_credentials(error: &IggyError) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
 mod tests {
     use super::*;
     use crate::links::dial::DIAL_TIMEOUT;
@@ -1616,7 +1690,10 @@ mod tests {
         eventually("both slots are ready", || links.ready_replicas() == [0, 2]).await;
 
         assert_eq!(slot_endpoints(&links), [(0, endpoint(0)), (2, endpoint(2))]);
-        assert!(cluster.dials_to(&format!("{}:0", ip(1))).is_empty());
+        assert_eq!(
+            cluster.dials_to(&format!("{}:0", ip(1))),
+            Vec::<Instant>::new()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1704,7 +1781,7 @@ mod tests {
         let link = links.link(Target::Replica(0)).unwrap();
         links.refresh_roster(&link).await.unwrap();
 
-        assert!(cluster.dials_to(&endpoint(0)).is_empty());
+        assert_eq!(cluster.dials_to(&endpoint(0)), Vec::<Instant>::new());
         assert_eq!(slot_endpoints(&links), [(0, MAPPED.to_owned())]);
         assert!(Arc::ptr_eq(&links.link(Target::Replica(0)).unwrap(), &link));
         assert_eq!(links.connection_address(), MAPPED);
@@ -2321,7 +2398,7 @@ mod tests {
         );
         assert_eq!(links.state(), ClientState::Shutdown);
         assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
-        assert!(links.ready_replicas().is_empty());
+        assert_eq!(links.ready_replicas(), Vec::<u8>::new());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2682,7 +2759,7 @@ mod tests {
         assert_eq!(connected.unwrap_err(), IggyError::InvalidCredentials);
         assert_eq!(links.state(), ClientState::Connected);
         assert!(links.link(Target::MetadataPrimary).is_ok());
-        assert!(cluster.dials_to(&endpoint(1)).is_empty());
+        assert_eq!(cluster.dials_to(&endpoint(1)), Vec::<Instant>::new());
     }
 
     #[tokio::test(start_paused = true)]

@@ -380,6 +380,7 @@ async fn write_request(
     let writes_producers = bridge.writes_producers();
     let mut held = Some(held);
     let mut topics = Vec::with_capacity(request.topic_data.len());
+    let mut first = true;
     for topic in &request.topic_data {
         let name = topic.name.as_str();
         let target = bridge
@@ -388,6 +389,12 @@ async fn write_request(
         let mut responses = Vec::with_capacity(topic.partition_data.len());
         let mut wrote = false;
         for partition in &topic.partition_data {
+            // Planning is sync CPU work. Let other connections on this worker run between two
+            // partitions, and not after the last one, whose answer would wait behind them.
+            if !first {
+                tokio::task::yield_now().await;
+            }
+            first = false;
             let (outcome, kept) = match (&target, held.take()) {
                 (Ok(target), Some(kept)) if !deadline.passed() => {
                     match plan(&budget, zstd, name, partition, max_send) {
@@ -410,8 +417,6 @@ async fn write_request(
             held = kept;
             wrote |= outcome.is_ok();
             responses.push(partition_outcome(partition.index, outcome));
-            // Planning is sync CPU work. Let other connections on this worker run.
-            tokio::task::yield_now().await;
         }
         if wrote {
             board.wrote(name);

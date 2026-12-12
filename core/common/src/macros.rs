@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Nests types or values into right-nested pairs that end in `()`:
+/// `variadic!(A, B)` is `(A, (B, ()))`. A last item written `...T` stands for
+/// the whole tail, so `variadic!(A, ...T)` is `(A, T)`.
 #[macro_export]
 macro_rules! variadic {
     () => (());

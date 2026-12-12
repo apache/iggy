@@ -262,7 +262,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: TopicRuntimeOptions::from_resource_options(&topic.options),
+                            runtime: topic.resolved.runtime,
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption
@@ -386,6 +386,9 @@ pub(in crate::boot) async fn build_shard_for_thread(
             Err(error) => return Err(error),
         };
         let mut partition = partition;
+        let () = metadata.mux_stm.streams().read(|state| {
+            shard::enforce_published_partition_release(&state.cluster.activation, &mut partition);
+        });
         partition.set_encryptor(encryptor);
         // A shadow partition holds none of its peer's messages on disk, so
         // it follows the peer's log again after every start.
@@ -726,7 +729,7 @@ fn partition_budget_shares(
 }
 
 /// The `[sharding]` deferred poll limits in the units the shard compares.
-fn deferred_poll_config(config: &ServerConfig) -> DeferredPollConfig {
+const fn deferred_poll_config(config: &ServerConfig) -> DeferredPollConfig {
     let sharding = &config.sharding;
     DeferredPollConfig {
         max_wait_us: sharding.deferred_poll_max_wait.as_micros(),

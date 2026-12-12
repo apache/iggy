@@ -27,6 +27,7 @@ use crate::dispatch::failure::ClientOrigin;
 use crate::dispatch::partition::{
     fence_poll_context, polling_consumer_from_wire, refuse_view_routes,
 };
+use crate::fetch_chains::ChainTicket;
 use crate::namespace::resolve_partition_namespace;
 use crate::reply_frame::{
     build_fetch_messages_reply, current_metadata_commit, fetch_section_records,
@@ -36,7 +37,8 @@ use crate::shell::{ShellBus, ShellShard};
 use ahash::AHashMap;
 use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
-use futures::future::{Either, join, select};
+use futures::FutureExt;
+use futures::future::{Either, join, pending, select};
 use futures::stream::{FuturesUnordered, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy;
@@ -99,6 +101,15 @@ type NextStart = Result<(u64, u64), IggyError>;
 /// meanwhile can wait for it, at most until its hold ends (see
 /// [`wait_for_ready_and_starts`]).
 ///
+/// A chained target (see [`crate::fetch_chains`]) of the connection
+/// `connection_id` first waits for the read before it in its chain, at most
+/// until half a margin before the read deadline, and starts where that read
+/// ended. Those waits end early once another target of the fetch holds
+/// messages, so a quiet chain never holds up a busy partition. The wait of
+/// the fetch starts after them. A target whose read before it did not
+/// answer by then has no section, and the next read of its chain continues
+/// where that read ends.
+///
 /// The request timeout `T` starts with this future. Each read must commit
 /// before `T - 2 x FETCH_REPLY_MARGIN_US`, and the reply leaves at the latest
 /// at `T - FETCH_REPLY_MARGIN_US` with the sections that arrived, so a read
@@ -112,7 +123,7 @@ pub(super) async fn fetch_messages<B, MJ, S, SB>(
     sessions: &Rc<RefCell<SessionManager>>,
     (origin, request): (ClientOrigin, &Message<RoutedRequestHeader>),
     (wire, commit_gate): (&FetchMessagesRequest, Option<CommitGate>),
-    (consumer_client_id, attachment, user_id): (u128, &SessionAttachment, u32),
+    (connection_id, consumer_client_id, attachment, user_id): (u128, u128, &SessionAttachment, u32),
 ) -> Result<(BusMessage, Vec<FetchReadGuard>), IggyError>
 where
     B: ShellBus,
@@ -138,6 +149,13 @@ where
         quota: PollQuotaIdentity::Session(consumer_client_id),
         primary: true,
     };
+    let (mut chains, wait_from) = start_chains(
+        shard,
+        (sessions, connection_id),
+        (&mut targets, &caller, wire.min_count),
+        (started, owner_wait_end(read_deadline)),
+    )
+    .await;
     let turn = OversizedTurn::default();
     let early = early_read(shard, sessions, &targets, wire, consumer_client_id);
     let asked: Vec<usize> = (0..targets.len())
@@ -186,7 +204,7 @@ where
             &mut targets,
             wire,
             (caller, commit_gate),
-            (started, timeout),
+            (started, wait_from, timeout),
             (turn, first),
         )
         .await?;
@@ -221,11 +239,170 @@ where
         shard.metrics().record_fetch(&fetch);
         return Err(IggyError::DeferredPollCapacityExceeded);
     }
+    settle_chains(&mut chains, &sections);
     let sections = in_request_order(wire, sections, &refused);
     let reply = build_fetch_messages_reply(request.header(), commit, sections)?;
     fetch.fire_to_reply = Duration::from_micros(shard.bus.monotonic_micros().saturating_sub(fired));
     shard.metrics().record_fetch(&fetch);
     Ok((reply, held_reads))
+}
+
+/// Puts the chained targets of a fetch of `connection_id` at the end of
+/// their chains and gives each the start that its chain gives it, waiting
+/// for the reads before them at most until `cutoff`, and no longer once the
+/// other targets hold `min_count` messages for `caller`. A target that gets
+/// no start by then leaves `targets`. Returns the tickets to settle and when
+/// the wait of the fetch starts: at `started` without chained targets.
+#[allow(clippy::future_not_send)]
+async fn start_chains<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    (sessions, connection_id): (&Rc<RefCell<SessionManager>>, u128),
+    (targets, caller, min_count): (&mut Vec<FetchTarget>, &DeferredPollContext, u32),
+    (started, cutoff): (u64, u64),
+) -> (Vec<ChainTicket>, u64)
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let mut chains = sessions.borrow_mut().link_fetch_chains(
+        connection_id,
+        targets.iter().filter_map(|target| {
+            target
+                .chain_after
+                .map(|after| (target.namespace, target.partition_id, target.start, after))
+        }),
+    );
+    if chains.is_empty() {
+        return (chains, started);
+    }
+    chain_starts(shard, (targets, caller, min_count), &mut chains, cutoff).await;
+    targets.retain_mut(|target| {
+        let Some(ticket) = chains
+            .iter()
+            .find(|ticket| ticket.partition_id == target.partition_id)
+        else {
+            return true;
+        };
+        ticket
+            .start
+            .inspect(|start| target.start = *start)
+            .is_some()
+    });
+    (chains, shard.bus.monotonic_micros())
+}
+
+/// Settles each ticket where the section of its target ended, or where it
+/// started for a target without a served section.
+fn settle_chains(chains: &mut [ChainTicket], sections: &[Section]) {
+    for ticket in chains {
+        let read = sections
+            .iter()
+            .find(|(header, _)| header.partition_id == ticket.partition_id)
+            .filter(|(header, _)| header.status == STATUS_OK)
+            .map(|(header, _)| header.next_offset);
+        ticket.settle(read);
+    }
+}
+
+/// Waits for the read before each ticket in its chain, at most until
+/// `cutoff`, and sets the start of each ticket that got one. Meanwhile it
+/// waits for the targets that can read already, those without a ticket and
+/// those whose ticket got its start, and stops once they hold `min_count`
+/// messages: the fetch then answers with them, and the tickets still
+/// without a start leave it.
+#[allow(clippy::future_not_send)]
+async fn chain_starts<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    (targets, caller, min_count): (&[FetchTarget], &DeferredPollContext, u32),
+    tickets: &mut [ChainTicket],
+    cutoff: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let mut starts: FuturesUnordered<_> = tickets
+        .iter()
+        .enumerate()
+        .map(|(index, ticket)| {
+            let floor = ticket.floor;
+            let previous = ticket.previous();
+            async move {
+                let start = match previous {
+                    Some(previous) => previous.resolve(floor).await,
+                    None => floor,
+                };
+                (index, start)
+            }
+        })
+        .collect();
+    let now = shard.bus.monotonic_micros();
+    let mut timer = pin!(
+        shard
+            .bus
+            .sleep(Duration::from_micros(cutoff.saturating_sub(now)))
+    );
+    // Whether the targets that can read are worth a wait: one that found
+    // them empty or failed is asked again only once another ticket starts.
+    let mut ask = true;
+    loop {
+        while let Some(Some((index, start))) = starts.next().now_or_never() {
+            tickets[index].start = Some(start);
+            ask = true;
+        }
+        if starts.is_empty() {
+            return;
+        }
+        let readable = readable_targets(targets, tickets);
+        let asked = ask;
+        let ready = async move {
+            if !asked || readable.is_empty() {
+                return pending().await;
+            }
+            let now = shard.bus.monotonic_micros();
+            let left = Duration::from_micros(cutoff.saturating_sub(now));
+            shard
+                .wait_for_messages(caller.clone(), readable, left, min_count, Some(left))
+                .await
+        };
+        match select(select(starts.next(), timer.as_mut()), pin!(ready)).await {
+            Either::Left((Either::Left((Some((index, start)), _)), _)) => {
+                tickets[index].start = Some(start);
+                ask = true;
+            }
+            Either::Left((Either::Left((None, _)) | Either::Right(_), _)) => return,
+            Either::Right((Ok(ready), _)) if !ready.is_empty() => return,
+            Either::Right(_) => ask = false,
+        }
+    }
+}
+
+/// What a wait for messages watches of the targets that can read before
+/// every ticket has its start: those without a ticket, from their own
+/// start, and those whose ticket got one, from there.
+fn readable_targets(targets: &[FetchTarget], tickets: &[ChainTicket]) -> Vec<ReadinessTarget> {
+    targets
+        .iter()
+        .filter(|target| target.start_known())
+        .filter_map(|target| {
+            let start = match tickets
+                .iter()
+                .find(|ticket| ticket.partition_id == target.partition_id)
+            {
+                Some(ticket) => ticket.start?,
+                None => target.start,
+            };
+            Some(ReadinessTarget {
+                strategy: PollingStrategy::offset(start),
+                ..target.readiness()
+            })
+        })
+        .collect()
 }
 
 /// The time by which each read of a fetch must commit.
@@ -265,7 +442,7 @@ async fn wait_and_read<B, MJ, S, SB>(
     targets: &mut Vec<FetchTarget>,
     wire: &FetchMessagesRequest,
     (caller, commit_gate): (DeferredPollContext, Option<CommitGate>),
-    (started, timeout): (u64, u64),
+    (started, wait_from, timeout): (u64, u64, u64),
     (turn, first): (OversizedTurn, Option<PartitionReadReply>),
 ) -> Result<
     (
@@ -295,7 +472,7 @@ where
     };
     // The wait ends where the request asked, whatever the stored-offset reads
     // took, and never after the read deadline.
-    let wait_end = started
+    let wait_end = wait_from
         .saturating_add(shard.deferred_wait_us(wire.wait_us))
         .min(timeout.saturating_sub(2 * FETCH_REPLY_MARGIN_US));
     let skip = usize::from(first.is_some()).min(targets.len());
@@ -788,6 +965,8 @@ struct FetchTarget {
     max_bytes: u32,
     next: bool,
     start: u64,
+    /// `Some` for a chained target: `true` when it continues its chain.
+    chain_after: Option<bool>,
     /// The current offset that the stored-offset read of a `Next` target
     /// returned, for the section that carries its start.
     resolved: Option<u64>,
@@ -826,7 +1005,7 @@ impl FetchTarget {
         )
     }
 
-    fn readiness(&self) -> ReadinessTarget {
+    const fn readiness(&self) -> ReadinessTarget {
         ReadinessTarget {
             namespace: self.namespace,
             partition_id: self.partition_id,
@@ -1015,6 +1194,7 @@ where
                 max_bytes: target.max_bytes,
                 next,
                 start: if next { 0 } else { target.strategy.value },
+                chain_after: chain_after(&target.strategy),
                 resolved: None,
             })
         })();
@@ -1025,6 +1205,14 @@ where
         }
     }
     Ok((targets, refused))
+}
+
+/// `Some(true)` for a target that continues its chain, `Some(false)` for
+/// one that starts it, `None` for a target that is not chained.
+fn chain_after(strategy: &WirePollingStrategy) -> Option<bool> {
+    strategy
+        .is_chained()
+        .then(|| strategy.kind == WirePollingStrategy::chain_after(0).kind)
 }
 
 /// The start after the stored offset of each target of `asked`, in that

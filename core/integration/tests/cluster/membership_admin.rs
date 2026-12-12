@@ -16,13 +16,20 @@
 // under the License.
 
 use super::crash_recovery_corruption::stderr_is_captured;
+#[cfg(target_os = "linux")]
+use super::metadata_membership::refused_boot;
 use super::register_forwarding::connect_without_login;
-use super::storage_verification_gate::output_since;
+#[cfg(target_os = "linux")]
+use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
 use crate::server::http_client::{HttpClient, leader_and_follower, node_url};
 use iggy::prelude::*;
+#[cfg(target_os = "linux")]
+use iggy_binary_protocol::Operation;
 use iggy_common::login_user::LoginUser;
 use integration::harness::TestHarness;
 use integration::iggy_harness;
+#[cfg(target_os = "linux")]
+use journal::prepare_journal::find_prepare_header;
 use reqwest::{Response, StatusCode};
 use secrecy::SecretString;
 use std::fs;
@@ -81,6 +88,12 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
 
     let (leader, follower) = leader_and_follower(harness).await;
     let refused_admission = admission(0, "10.250.0.9");
+    let refused_activation = ActivateRelease {
+        request_id: ClusterRequestId::generate().expect("activation request id"),
+        expected_revision: before.revision,
+        source_level: 1,
+        target_level: 2,
+    };
     for node in [leader, follower] {
         let reader = binary_reader(harness, node).await;
         assert_unauthorized(
@@ -104,6 +117,13 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
                 .map(|_| ()),
             "binary admission",
         );
+        assert_unauthorized(
+            reader
+                .activate_release(&refused_activation)
+                .await
+                .map(|_| ()),
+            "binary activation",
+        );
     }
 
     let leader_http = http_reader(harness, leader).await;
@@ -126,6 +146,21 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
             .await
             .expect("admission request");
         assert_status(admitted, StatusCode::FORBIDDEN, label, "/cluster/members").await;
+        let activated = http
+            .client
+            .post(http.url("/cluster/activations"))
+            .bearer_auth(&http.token)
+            .json(&refused_activation)
+            .send()
+            .await
+            .expect("activation request");
+        assert_status(
+            activated,
+            StatusCode::FORBIDDEN,
+            label,
+            "/cluster/activations",
+        )
+        .await;
     }
     // The primary ignores the forward marker and authorizes the caller as
     // usual. A follower takes the marker as a hop already made and relays
@@ -161,6 +196,16 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
             .await
             .expect("spoofed write");
         assert_status(write, write_status, label, "/cluster/members").await;
+        let activate = http
+            .client
+            .post(http.url("/cluster/activations"))
+            .bearer_auth(&http.token)
+            .header(FORWARDED_HEADER, "1")
+            .json(&refused_activation)
+            .send()
+            .await
+            .expect("spoofed activation");
+        assert_status(activate, write_status, label, "/cluster/activations").await;
     }
 
     let after = root
@@ -271,7 +316,6 @@ async fn given_a_bound_learner_when_the_whole_cluster_restarts_should_follow_met
         disk,
     } = boot_bound_learner(harness).await;
     drop(root);
-    let first_boot = harness.node(node).stdout_plain();
     harness
         .node_mut(node)
         .remove_env("IGGY_CLUSTER_JOIN_SECRET");
@@ -296,16 +340,8 @@ async fn given_a_bound_learner_when_the_whole_cluster_restarts_should_follow_met
         );
         sleep(APPLY_POLL).await;
     };
-    await_learner_revision(harness, node, next.revision, &first_boot).await;
-    let local = harness
-        .root_client_for_node(node)
-        .await
-        .expect("log in through the learner");
-    let page = local
-        .get_cluster_members_page(&PageQuery::default())
-        .await
-        .expect("read the learner's membership");
-    assert_eq!(page.observation.observer_role, ClusterObserverRole::Learner);
+    let page = await_learner_revision(harness, node, next.revision).await;
+    assert_eq!(page.active_operation, Some(next.operation_id));
     let learner = page
         .members
         .items
@@ -354,7 +390,6 @@ async fn given_a_join_record_on_a_differently_identified_disk_when_the_learner_b
     harness: &mut TestHarness,
 ) {
     let learner = boot_bound_learner(harness).await;
-    let first_boot = harness.node(learner.node).stdout_plain();
     harness.stop_node(learner.node).expect("stop the learner");
     harness
         .node_mut(learner.node)
@@ -401,7 +436,7 @@ async fn given_a_join_record_on_a_differently_identified_disk_when_the_learner_b
     harness
         .start_node(learner.node)
         .expect("the admitted disk boots again");
-    await_learner_revision(harness, learner.node, learner.revision, &first_boot).await;
+    await_learner_revision(harness, learner.node, learner.revision).await;
 }
 
 async fn admitted_learner_follows_metadata(harness: &mut TestHarness, checkpointed: bool) {
@@ -416,7 +451,7 @@ async fn admitted_learner_follows_metadata(harness: &mut TestHarness, checkpoint
         .admit_cluster_node(&admission(revision, "10.250.0.12"))
         .await
         .expect("commit new metadata");
-    await_learner_revision(harness, node, second.revision, "").await;
+    await_learner_revision(harness, node, second.revision).await;
     if checkpointed {
         assert!(
             harness
@@ -425,7 +460,6 @@ async fn admitted_learner_follows_metadata(harness: &mut TestHarness, checkpoint
             "the learner must install the snapshot that covers the evicted metadata"
         );
     }
-    let first_boot = harness.node(node).stdout_plain();
     harness.stop_node(node).expect("stop the learner");
     harness
         .node_mut(node)
@@ -439,15 +473,7 @@ async fn admitted_learner_follows_metadata(harness: &mut TestHarness, checkpoint
         .await
         .expect("commit while the learner is offline");
     harness.start_node(node).expect("restart the learner");
-    await_learner_revision(harness, node, cancelled.revision, &first_boot).await;
-    let local = harness
-        .root_client_for_node(node)
-        .await
-        .expect("log in through the learner");
-    let page = local
-        .get_cluster_members_page(&PageQuery::default())
-        .await
-        .expect("read the learner's membership revision");
+    let page = await_learner_revision(harness, node, cancelled.revision).await;
     assert_eq!(page.observation.observer, committed.node_id);
     assert_eq!(page.observation.observer_role, ClusterObserverRole::Learner);
     assert_eq!(page.revision, cancelled.revision);
@@ -541,12 +567,24 @@ async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
     }
 }
 
-/// Wait until `node` logs, beyond its `earlier` output, that it applied
-/// membership `revision`.
-async fn await_learner_revision(harness: &TestHarness, node: usize, revision: u64, earlier: &str) {
-    let marker = format!("1 learners at membership revision {revision}.");
+async fn await_learner_revision(
+    harness: &TestHarness,
+    node: usize,
+    revision: u64,
+) -> ClusterMembers {
     let deadline = Instant::now() + APPLY_TIMEOUT;
-    while !output_since(harness.node(node).stdout_plain(), earlier).contains(&marker) {
+    let local = harness
+        .root_client_for_node(node)
+        .await
+        .expect("log in through the learner");
+    loop {
+        if let Ok(page) = local.get_cluster_members_page(&PageQuery::default()).await
+            && page.observation.observer_role == ClusterObserverRole::Learner
+            && usize::from(page.observation.observer.get()) == node
+            && page.revision >= revision
+        {
+            return page;
+        }
         assert!(
             Instant::now() < deadline,
             "the learner did not apply membership revision {revision}"
@@ -650,4 +688,319 @@ pub(super) async fn assert_status(
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     assert_eq!(status, expected, "{label} {path}: {body}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires two historical server builds and the old server launcher"]
+async fn audit_bound_learner_across_release_restart() {
+    restart_bound_learner_across_release(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires two historical server builds and the old server launcher"]
+async fn given_a_checkpointed_learner_binding_when_restarting_on_another_build_should_keep_the_same_disk()
+ {
+    restart_bound_learner_across_release(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_bound_learner_across_release(checkpointed: bool) {
+    let old_build = ServerBuild::from_env("OLD");
+    let new_build = ServerBuild::from_env("NEW");
+    old_build.assert_distinct(&new_build);
+    let launcher = std::env::var("CARGO_BIN_EXE_iggy-server").expect("old server launcher");
+    assert!(std::path::Path::new(&launcher).is_absolute());
+    let mut harness = learner_release_harness(Some(launcher));
+    harness.start().await.expect("start the historical voters");
+    let BoundLearner {
+        root,
+        node,
+        committed,
+        revision,
+        disk,
+    } = boot_bound_learner(&mut harness).await;
+
+    let records = [
+        (committed.operation_id, Operation::ManageClusterResolved),
+        (revision, Operation::BindClusterNode),
+    ];
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    loop {
+        let all_copies = harness.all_servers()[..STATIC_NODES].iter().all(|server| {
+            let wal = server.data_path().join("metadata/journal.wal");
+            records.iter().all(|(op, expected)| {
+                find_prepare_header(&wal, *op)
+                    .expect("inspect source journal")
+                    .header
+                    .is_some_and(|header| header.operation == *expected)
+            })
+        });
+        if all_copies {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all voter WALs must contain the admission and binding"
+        );
+        sleep(APPLY_POLL).await;
+    }
+    if checkpointed {
+        for index in 0..140 {
+            root.create_stream(
+                &format!("learner-checkpoint-{index}"),
+                &StreamCreateOptions::default(),
+            )
+            .await
+            .expect("fill the journal past its checkpoint boundary");
+        }
+        let deadline = Instant::now() + APPLY_TIMEOUT;
+        while !harness.all_servers()[..STATIC_NODES]
+            .iter()
+            .all(|server| server.stdout_contains("forced checkpoint completed"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "all three voters must checkpoint"
+            );
+            sleep(APPLY_POLL).await;
+        }
+    }
+    drop(root);
+    harness
+        .node_mut(node)
+        .remove_env("IGGY_CLUSTER_JOIN_SECRET");
+
+    assert_eq!(harness.cluster_size(), 4);
+    for (slot, server) in harness.all_servers().iter().enumerate() {
+        old_build.assert_running(server, slot);
+    }
+    harness
+        .stop_all_at_once()
+        .await
+        .expect("stop every old process");
+    for server in &harness.all_servers()[..STATIC_NODES] {
+        let metadata = server.data_path().join("metadata");
+        assert_eq!(
+            metadata.join("snapshot.bin").is_file(),
+            checkpointed,
+            "the admission fixture must have its selected recovery source"
+        );
+        for (op, expected) in records {
+            let durable = find_prepare_header(&metadata.join("journal.wal"), op)
+                .expect("inspect stopped source journal")
+                .header;
+            assert_eq!(
+                durable.map(|header| header.operation),
+                (!checkpointed).then_some(expected)
+            );
+        }
+    }
+    for slot in 0..harness.cluster_size() {
+        assert_stopped_cleanly(harness.node(slot));
+        new_build.select(harness.node_mut(slot));
+    }
+    for slot in 0..harness.cluster_size() {
+        harness
+            .start_node(slot)
+            .expect("restart on the destination build");
+        new_build.assert_running(harness.node(slot), slot);
+    }
+
+    let (root, mut current) = read_reopened_membership(&harness).await;
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    let next = loop {
+        match root
+            .admit_cluster_node(&admission(current.revision, "10.250.0.13"))
+            .await
+        {
+            Ok(next) => break next,
+            Err(IggyError::ClusterRevisionChanged) if Instant::now() < deadline => {
+                current = root
+                    .get_cluster_members_page(&PageQuery::default())
+                    .await
+                    .expect("read the new revision");
+            }
+            Err(error) => panic!("the restarted cluster refused the new admission: {error}"),
+        }
+    };
+    let page = await_learner_revision(&harness, node, next.revision).await;
+    assert_eq!(page.active_operation, Some(next.operation_id));
+    let learner = page
+        .members
+        .items
+        .iter()
+        .find(|member| member.node_id == committed.node_id)
+        .expect("learner");
+    assert_eq!(learner.committed_role, ClusterCommittedRole::Learner);
+    assert_eq!(learner.storage_incarnation, disk);
+    println!(
+        "voters and learner reopened, and the same learner disk applied new metadata without the join secret"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires pinned source and destination builds"]
+async fn given_cancelled_and_expired_grants_when_restarting_on_another_build_should_refuse_both_joiners()
+ {
+    let source = ServerBuild::from_env("OLD");
+    let destination = ServerBuild::from_env("NEW");
+    source.assert_distinct(&destination);
+    let mut harness = learner_release_harness(None);
+    for slot in 0..STATIC_NODES {
+        source.select(harness.node_mut(slot));
+    }
+    harness.start().await.expect("start historical voters");
+    for (slot, voter) in harness.all_servers().iter().enumerate() {
+        source.assert_running(voter, slot);
+    }
+    let root = harness.tcp_root_client().await.expect("root client");
+    let mut grants = Vec::new();
+    for (slot, expected) in [
+        (3, ClusterOperationState::Cancelled),
+        (4, ClusterOperationState::Expired),
+    ] {
+        let current = root
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("formed source roster");
+        let mut joiner = harness
+            .node(0)
+            .joiner(slot)
+            .expect("reserve joiner endpoints");
+        let endpoint = joiner.join_endpoint().expect("replica endpoint");
+        let secret = JoinGrantSecret::generate().expect("generate grant");
+        let mut request = admission(current.revision, &endpoint.ip().to_string());
+        request.requested_slot = Some(ClusterNodeId::try_from(slot).expect("slot"));
+        request.endpoint.name = format!("candidate-{slot}");
+        request.endpoint.replica = endpoint.port();
+        request.endpoint.tcp = joiner.tcp_addr().expect("TCP endpoint").port();
+        request.endpoint.http = joiner.http_addr().expect("HTTP endpoint").port();
+        request.grant_verifier = secret.verifier(current.cluster_id);
+        if expected == ClusterOperationState::Expired {
+            request.expires_at = IggyTimestamp::from(IggyTimestamp::now().as_micros() + 3_000_000);
+        }
+        let committed = root
+            .admit_cluster_node(&request)
+            .await
+            .expect("admit the joiner");
+        assert_eq!(committed.node_id.get(), slot);
+        if expected == ClusterOperationState::Cancelled {
+            root.cancel_cluster_admission(&CancelClusterAdmission {
+                expected_revision: committed.revision,
+                operation_id: committed.operation_id,
+                request_id: ClusterRequestId::generate().expect("cancellation id"),
+            })
+            .await
+            .expect("revoke the grant before stopping");
+        }
+
+        let seeds = current
+            .members
+            .items
+            .iter()
+            .filter(|member| member.committed_role == ClusterCommittedRole::Voter)
+            .map(|member| {
+                member
+                    .endpoint
+                    .replica_endpoint()
+                    .expect("seed replica endpoint")
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        joiner.add_env("IGGY_CLUSTER_JOIN_ENABLED", "true");
+        joiner.add_env("IGGY_CLUSTER_JOIN_SEEDS", format!("[{seeds}]"));
+        joiner.add_env(
+            "IGGY_CLUSTER_JOIN_OPERATION_ID",
+            committed.operation_id.to_string(),
+        );
+        joiner.add_env("IGGY_CLUSTER_JOIN_SECRET", secret.expose_hex());
+        destination.select(&mut joiner);
+        let node = harness.add_node(joiner);
+        grants.push((node, committed, request.expires_at, expected));
+    }
+    drop(root);
+    harness.stop_all_at_once().await.expect("stop every voter");
+    for slot in 0..STATIC_NODES {
+        assert_stopped_cleanly(harness.node(slot));
+        destination.select(harness.node_mut(slot));
+    }
+    for slot in 0..STATIC_NODES {
+        harness.start_node(slot).expect("reopen the voters");
+        destination.assert_running(harness.node(slot), slot);
+    }
+    let (root, _) = read_reopened_membership(&harness).await;
+    for (node, grant, expires_at, expected) in grants {
+        if expected == ClusterOperationState::Expired {
+            let deadline = Instant::now() + APPLY_TIMEOUT;
+            while IggyTimestamp::now().as_micros() <= expires_at.as_micros() {
+                assert!(Instant::now() < deadline, "grant never reached its expiry");
+                sleep(APPLY_POLL).await;
+            }
+        }
+        let operation = root
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(grant.operation_id),
+                &PageQuery::default(),
+            )
+            .await
+            .expect("read the recovered admission operation");
+        assert_eq!(operation.state, expected);
+        assert!(!operation.bound_incarnation.is_bound());
+        let refusal = refused_boot(&mut harness, node);
+        assert!(
+            refusal.contains(&format!(
+                "refused admission operation {}: {expected}",
+                grant.operation_id
+            )),
+            "unexpected join refusal: {refusal}"
+        );
+        assert!(!harness.node(node).data_path().join("join.record").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn learner_release_harness(launcher: Option<String>) -> TestHarness {
+    let settings = std::collections::HashMap::from([
+        ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "0..1".to_owned()),
+        ("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "256".to_owned()),
+        ("IGGY_CLUSTER_AUTH_ENABLED".to_owned(), "true".to_owned()),
+        (
+            "IGGY_CLUSTER_AUTH_SHARED_SECRET".to_owned(),
+            "membership-admin-test-secret-0123456789abcdef".to_owned(),
+        ),
+    ]);
+    TestHarness::builder()
+        .cluster_nodes(STATIC_NODES)
+        .server(
+            integration::harness::TestServerConfig::builder()
+                .extra_envs(settings)
+                .maybe_executable_path(launcher)
+                .build(),
+        )
+        .build()
+        .expect("release restart harness")
+}
+
+#[cfg(target_os = "linux")]
+async fn read_reopened_membership(harness: &TestHarness) -> (IggyClient, ClusterMembers) {
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    loop {
+        if let Ok(root) = harness.tcp_root_client().await
+            && let Ok(current) = root.get_cluster_members_page(&PageQuery::default()).await
+        {
+            return (root, current);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restarted cluster did not serve membership"
+        );
+        sleep(APPLY_POLL).await;
+    }
 }

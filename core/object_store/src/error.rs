@@ -91,6 +91,14 @@ pub enum ObjectStoreError {
         /// The key of the object that the upload creates.
         key: String,
     },
+    /// Another writer changed the object under `key` during a check that
+    /// needs it to stay put between its puts. Says nothing about what the
+    /// store supports.
+    #[error("another writer changed {key:?} during the check")]
+    Contended {
+        /// The key of the object the check writes.
+        key: String,
+    },
     /// The store refused the credentials or the permission, such as with an
     /// HTTP 401 or 403, or a filesystem that refuses every write. Nothing
     /// passes until an operator changes the credentials or the permissions.
@@ -172,7 +180,8 @@ impl ObjectStoreError {
             | Self::Transport(_)
             | Self::NotSent(_)
             | Self::ChecksumMismatch { .. }
-            | Self::UploadConflict { .. } => ErrorClass::Transient,
+            | Self::UploadConflict { .. }
+            | Self::Contended { .. } => ErrorClass::Transient,
             Self::Auth(_)
             | Self::BucketNotFound(_)
             | Self::Archived { .. }
@@ -236,6 +245,10 @@ mod tests {
             ),
             (
                 ObjectStoreError::UploadConflict { key: key() },
+                ErrorClass::Transient,
+            ),
+            (
+                ObjectStoreError::Contended { key: key() },
                 ErrorClass::Transient,
             ),
             (

@@ -23,6 +23,7 @@ import org.apache.iggy.client.blocking.IggyBaseClient;
 import org.apache.iggy.client.blocking.UsersClient;
 import org.apache.iggy.client.blocking.UsersClientBaseTest;
 import org.apache.iggy.exception.IggyAuthenticationException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.user.UserInfo;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,6 +53,17 @@ class UsersTcpClientTest extends UsersClientBaseTest {
         assertThatThrownBy(() -> usersClient.login("iggy", "invalid-password"))
                 .isInstanceOf(IggyAuthenticationException.class);
         assertThat(usersClient.login("iggy", "iggy").userId()).isEqualTo(0L);
+    }
+
+    @Test
+    void shouldRejectAStreamReadAfterLogoutAsUnauthenticated() {
+        usersClient.login("iggy", "iggy");
+        usersClient.logout();
+
+        assertThatThrownBy(() -> client.streams().getStream(1L))
+                .isInstanceOfSatisfying(
+                        IggyServerException.class,
+                        error -> assertThat(error.getRawErrorCode()).isEqualTo(40));
     }
 
     // After a sign-in the client attaches its session to the partition primaries in the background. The pauses

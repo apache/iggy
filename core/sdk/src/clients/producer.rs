@@ -32,7 +32,8 @@ use iggy_common::{
 use iggy_common::{
     Durability, EncryptorKind, IdKind, Identifier, IggyError, IggyExpiry, IggyMessage,
     IggyTimestamp, MaxTopicSize, Partitioner, Partitioning, PartitioningKind,
-    SendMessagesConfirmationResponse, SendMessagesResponse, with_binary_lineage,
+    SendMessagesConfirmationResponse, SendMessagesResponse, StreamDetails, TopicDetails,
+    with_binary_lineage,
 };
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -46,6 +47,10 @@ use tracing::{error, info, trace};
 #[cfg(test)]
 use mockall::automock;
 
+/// The write path of a producer. The worker [`Shard`]s of a [`ProducerDispatcher`] send each
+/// batch through it, and [`ProducerCore`] implements it.
+///
+/// [`Shard`]: crate::clients::producer_sharding::Shard
 #[cfg_attr(test, automock)]
 pub trait ProducerCoreBackend: Send + Sync + 'static {
     /// Sends `msgs`, returning the confirmations of every chunk the send was
@@ -61,12 +66,15 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
 
 /// Reply for a send that produced no confirmation: nothing was sent, or the
 /// send is still queued on a background dispatcher.
-pub(crate) fn no_confirmations() -> SendMessagesResponse {
+pub(crate) const fn no_confirmations() -> SendMessagesResponse {
     SendMessagesResponse {
         confirmations: Vec::new(),
     }
 }
 
+/// The state that the sends of an [`IggyProducer`] share: the client, the stream and the topic,
+/// the send options and the idempotent mode. A background producer hands it to its
+/// [`ProducerDispatcher`].
 pub struct ProducerCore {
     initialized: AtomicBool,
     client: IggyRwLock<ClientWrapper>,
@@ -91,6 +99,17 @@ pub struct ProducerCore {
 }
 
 impl ProducerCore {
+    /// Makes sure that the stream and the topic exist, creating them when the builder allows it,
+    /// and takes a producer id for an idempotent producer. See [`IggyProducer::init`].
+    ///
+    /// # Errors
+    ///
+    /// - [`IggyError::StreamIdNotFound`] or [`IggyError::TopicIdNotFound`] when the stream or the
+    ///   topic does not exist and is named by a numeric id, which cannot create it.
+    /// - [`IggyError::StreamNameNotFound`] or [`IggyError::TopicNameNotFound`] when the stream or
+    ///   the topic does not exist and its creation is off.
+    /// - Any error of the server while it looks up or creates the stream or the topic, or while
+    ///   it gives an idempotent producer its id.
     pub async fn init(&self) -> Result<(), IggyError> {
         if self.initialized.load(Ordering::SeqCst) {
             return Ok(());
@@ -120,7 +139,7 @@ impl ProducerCore {
                 }
 
                 info!("Creating stream: {name}");
-                client
+                let _: StreamDetails = client
                     .create_stream(&name, &StreamCreateOptions::default())
                     .await?;
             }
@@ -145,7 +164,7 @@ impl ProducerCore {
                 }
 
                 info!("Creating topic: {name} for stream: {stream_id}");
-                client
+                let _: TopicDetails = client
                     .create_topic(
                         &stream_id,
                         &name,
@@ -167,9 +186,11 @@ impl ProducerCore {
                     .await?;
             }
 
-            let _ = self
+            // A concurrent init that set the flag first leaves the same state.
+            let _: Option<bool> = self
                 .initialized
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .ok();
             info!("Producer has been initialized for stream: {stream_id} and topic: {topic_id}.");
             Ok(())
         })
@@ -236,6 +257,12 @@ impl ProducerCore {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the sequence guard of the partition moves into the chunk, which holds it over \
+                  every resend, so the chunks of one partition go one at a time and an unwritten \
+                  chunk ends its epoch when it drops"
+    )]
     async fn send_idempotent_to(
         &self,
         idempotence: &Idempotence,
@@ -322,12 +349,18 @@ impl ProducerCore {
 
     /// Frees the lane of an uncertain chunk that this producer sends again.
     async fn abandon_operation(&self, op: u64) {
-        self.uncertain_operations().remove(&op);
+        let _: bool = self.uncertain_operations().remove(&op);
         if let Err(error) = self.client.read().await.abandon_operation(op).await {
             trace!("Uncertain operation {op} was already released: {error}");
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the send, the resolve of a blocking operation and the resend go through one \
+                  client read guard, which blocks only a caller that takes the write side of \
+                  the shared client lock"
+    )]
     async fn try_send_messages(
         &self,
         stream: &Identifier,
@@ -368,7 +401,7 @@ impl ProducerCore {
                     .await;
             }
             if let Err(IggyError::OperationUncertain(op)) = &result {
-                self.uncertain_operations().insert(*op);
+                let _: bool = self.uncertain_operations().insert(*op);
             }
             result
         })
@@ -377,14 +410,14 @@ impl ProducerCore {
     fn uncertain_operations(&self) -> MutexGuard<'_, HashSet<u64>> {
         self.uncertain_operations
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn prune_uncertain_operations(&self, client: &ClientWrapper) {
         let operations: Vec<_> = self.uncertain_operations().iter().copied().collect();
         for op in operations {
             if !client.retains_operation(op).await {
-                self.uncertain_operations().remove(&op);
+                let _: bool = self.uncertain_operations().remove(&op);
             }
         }
     }
@@ -393,11 +426,13 @@ impl ProducerCore {
         if let Some(encryptor) = &self.encryptor {
             for message in messages {
                 message.payload = Bytes::from(encryptor.encrypt(&message.payload)?);
-                message.header.payload_length = message.payload.len() as u32;
+                message.header.payload_length = u32::try_from(message.payload.len())
+                    .map_err(|_| IggyError::TooBigMessagePayload)?;
 
                 if let Some(ref user_headers) = message.user_headers {
                     let encrypted_headers = encryptor.encrypt(user_headers)?;
-                    message.header.user_headers_length = encrypted_headers.len() as u32;
+                    message.header.user_headers_length = u32::try_from(encrypted_headers.len())
+                        .map_err(|_| IggyError::TooBigUserHeaders)?;
                     message.user_headers = Some(Bytes::from(encrypted_headers));
                 }
             }
@@ -497,65 +532,56 @@ impl ProducerCoreBackend for ProducerCore {
                 }
             };
 
-            match &self.direct_config {
-                Some(cfg) => {
-                    let linger_time_micros = cfg.linger_time.as_micros();
-                    if linger_time_micros > 0 {
-                        Self::wait_before_sending(
-                            linger_time_micros,
-                            self.last_sent_at.load(ORDERING),
-                        )
+            if let Some(cfg) = &self.direct_config {
+                let linger_time_micros = cfg.linger_time.as_micros();
+                if linger_time_micros > 0 {
+                    Self::wait_before_sending(linger_time_micros, self.last_sent_at.load(ORDERING))
                         .await;
-                    }
-
-                    let max = NonZeroU32::new(cfg.batch_length)
-                        .unwrap_or(MAX_BATCH_LENGTH)
-                        .get() as usize;
-                    let mut index = 0;
-                    let mut confirmations = Vec::with_capacity(msgs.len().div_ceil(max));
-                    while index < msgs.len() {
-                        let end = (index + max).min(msgs.len());
-                        let chunk = &mut msgs[index..end];
-
-                        match self.send_chunk(stream, topic, &part, chunk).await {
-                            Ok(response) => confirmations.extend(response.confirmations),
-                            Err(err) => {
-                                let failed_tail = msgs.split_off(index);
-                                return Err(self.make_failed_error(
-                                    err,
-                                    failed_tail,
-                                    end - index,
-                                    confirmations,
-                                ));
-                            }
-                        }
-                        self.last_sent_at
-                            .store(IggyTimestamp::now().into(), ORDERING);
-                        index = end;
-                    }
-                    Ok(SendMessagesResponse { confirmations })
                 }
-                // background send on
-                _ => {
-                    let response = self
-                        .send_chunk(stream, topic, &part, &mut msgs)
-                        .await
-                        .map_err(|err| {
-                            let sent = msgs.len();
-                            self.make_failed_error(err, msgs, sent, Vec::new())
-                        })?;
+
+                let max = NonZeroU32::new(cfg.batch_length)
+                    .unwrap_or(MAX_BATCH_LENGTH)
+                    .get() as usize;
+                let mut index = 0;
+                let mut confirmations = Vec::with_capacity(msgs.len().div_ceil(max));
+                while index < msgs.len() {
+                    let end = (index + max).min(msgs.len());
+                    let chunk = &mut msgs[index..end];
+
+                    match self.send_chunk(stream, topic, &part, chunk).await {
+                        Ok(response) => confirmations.extend(response.confirmations),
+                        Err(err) => {
+                            let failed_tail = msgs.split_off(index);
+                            return Err(self.make_failed_error(
+                                err,
+                                failed_tail,
+                                end - index,
+                                confirmations,
+                            ));
+                        }
+                    }
                     self.last_sent_at
                         .store(IggyTimestamp::now().into(), ORDERING);
-                    Ok(response)
+                    index = end;
                 }
+                Ok(SendMessagesResponse { confirmations })
+            } else {
+                // background send on
+                let response = self
+                    .send_chunk(stream, topic, &part, &mut msgs)
+                    .await
+                    .map_err(|err| {
+                        let sent = msgs.len();
+                        self.make_failed_error(err, msgs, sent, Vec::new())
+                    })?;
+                self.last_sent_at
+                    .store(IggyTimestamp::now().into(), ORDERING);
+                Ok(response)
             }
         })
         .await
     }
 }
-
-unsafe impl Send for IggyProducer {}
-unsafe impl Sync for IggyProducer {}
 
 /// Appends messages to one topic of one stream.
 ///
@@ -920,8 +946,18 @@ pub struct IggyProducer {
     dispatcher: Option<ProducerDispatcher>,
 }
 
+// Callers move a producer into spawned tasks, so a new field must not take Send or Sync away.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<IggyProducer>();
+};
+
 impl IggyProducer {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the only caller is IggyProducerBuilder::build, which passes each of its \
+                  options once, so a params struct would repeat the builder"
+    )]
     pub(crate) fn new(
         client: IggyRwLock<ClientWrapper>,
         stream: Identifier,
@@ -961,13 +997,13 @@ impl IggyProducer {
             uncertain_operations: Mutex::default(),
             direct_config: match mode {
                 SendMode::Direct(ref cfg) => Some(cfg.clone()),
-                _ => None,
+                SendMode::Background(_) => None,
             },
             idempotence: idempotent.then(Idempotence::default),
         });
         let dispatcher = match mode {
             SendMode::Background(cfg) => Some(ProducerDispatcher::new(core.clone(), cfg)),
-            _ => None,
+            SendMode::Direct(_) => None,
         };
 
         Self { core, dispatcher }
@@ -1081,6 +1117,10 @@ impl IggyProducer {
     ///
     /// This has the same mode-dependent confirmation, backpressure, retry, and error semantics as
     /// [`IggyProducer::send`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send`].
     pub async fn send_one(&self, message: IggyMessage) -> Result<SendMessagesResponse, IggyError> {
         self.send(vec![message]).await
     }
@@ -1091,6 +1131,10 @@ impl IggyProducer {
     ///
     /// A [`partitioner()`](crate::clients::producer_builder::IggyProducerBuilder::partitioner) still
     /// wins over the argument, since it computes the partition from the messages themselves.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send`].
     pub async fn send_with_partitioning(
         &self,
         messages: Vec<IggyMessage>,
@@ -1110,6 +1154,11 @@ impl IggyProducer {
     /// The target has to exist, since [`init()`](Self::init) only creates the producer's own stream
     /// and topic. Everything else stays in force: encryption, partitioning, retries, and for a
     /// `background` producer the routing to a worker [`Shard`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send`]. A target that does not exist fails the write like any other
+    /// refusal of the server.
     ///
     /// [`Shard`]: crate::clients::producer_sharding::Shard
     pub async fn send_to(
@@ -1158,6 +1207,12 @@ impl IggyProducer {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
 mod tests {
     use super::IggyProducer;
     use crate::client_wrappers::client_wrapper::ClientWrapper;

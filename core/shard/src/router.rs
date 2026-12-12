@@ -121,6 +121,19 @@ where
             Some(FrameOrigin {
                 link_node,
                 queued_at: configuration_installs(),
+                link: None,
+            }),
+        );
+    }
+
+    /// Dispatch a frame and keep its installed link identity through shard routing.
+    pub fn dispatch_from_replica_link(&self, link: ReplicaLinkId, message: Message<GenericHeader>) {
+        self.route_message(
+            message,
+            Some(FrameOrigin {
+                link_node: link.replica,
+                queued_at: configuration_installs(),
+                link: Some(link),
             }),
         );
     }
@@ -776,6 +789,11 @@ where
             // After every event too: a commit frees the room that the sends
             // of a stored fresh object wait for, and it can come in any arm.
             self.feed_fresh_sends_awaiting_room().await;
+            // Before the sends a switch held, which wait behind these: a
+            // switch of mode or a lost view ends the hold at once.
+            self.end_stale_whole_tail_holds();
+            // And here, as the sends a switch of mode held wait for those.
+            self.release_held_sends().await;
         }
 
         self.poll_completions.close();
@@ -1565,6 +1583,9 @@ where
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;
             }
+            LifecycleFrame::LinkedHandover { ticket } => {
+                self.on_linked_handover(ticket).await;
+            }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
             }
@@ -1623,13 +1644,14 @@ where
                 now,
                 message_expiry,
                 max_bytes,
+                local,
             } => {
                 self.on_retain_long_term(
                     namespace,
                     created_revision,
                     now,
-                    message_expiry,
-                    max_bytes,
+                    (message_expiry, max_bytes),
+                    local,
                 )
                 .await;
             }

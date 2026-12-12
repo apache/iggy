@@ -500,6 +500,7 @@ TEST(OptionKeyTest, ReturnsCatalogNames) {
     EXPECT_EQ(iggy::to_string(iggy::TopicType::Geo), "geo");
     EXPECT_EQ(iggy::to_string(iggy::GeoMode::Geo), "geo");
     EXPECT_EQ(iggy::to_string(iggy::GeoMode::GeoTiered), "geo_tiered");
+    EXPECT_EQ(iggy::to_string(iggy::GeoMode::GeoLink), "geo_link");
     EXPECT_EQ(iggy::to_string(iggy::UserOptionKey::Status), "status");
     EXPECT_EQ(iggy::to_string(iggy::OptionsScope::User), "user");
     EXPECT_EQ(iggy::to_string(iggy::StreamEncryptionSource::Server), "server");

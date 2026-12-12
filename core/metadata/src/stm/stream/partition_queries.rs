@@ -36,6 +36,9 @@ impl Streams {
         self.inner.read(|inner| inner.placement_index.partitions)
     }
 
+    /// The resolved `(stream id, topic id)` of a topic and the id that its
+    /// next partition takes: one above the highest, `0` without partitions.
+    /// `None` when the stream or topic does not resolve.
     #[must_use]
     pub fn partition_count_context(
         &self,
@@ -59,20 +62,13 @@ impl Streams {
         })
     }
 
-    #[must_use]
-    pub fn current_partition_count(
-        &self,
-        stream_id: &WireIdentifier,
-        topic_id: &WireIdentifier,
-    ) -> Option<u32> {
-        self.partition_count_context(stream_id, topic_id)
-            .map(|(_, next_partition_id)| next_partition_id)
-    }
-
     /// Pick the next partition for a `Balanced` send, advancing the topic's
     /// round-robin counter. `None` if the topic has no partitions.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a partition id at or above `MAX_PARTITIONS`, which fits `u32`"
+    )]
     pub fn next_balanced_partition(
         &self,
         stream_id: &WireIdentifier,
@@ -99,7 +95,10 @@ impl Streams {
     /// Pick the partition for a `MessagesKey` send by hashing the key modulo
     /// the partition count. `None` if the topic has no partitions.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a partition id at or above `MAX_PARTITIONS`, which fits `u32`"
+    )]
     pub fn partition_by_messages_key(
         &self,
         stream_id: &WireIdentifier,
@@ -119,6 +118,8 @@ impl Streams {
         })
     }
 
+    /// The namespace of partition `partition_id` of a topic. `None` when the
+    /// stream, topic or partition does not resolve.
     #[must_use]
     pub fn namespace_from_partition(
         &self,
@@ -162,6 +163,7 @@ impl Streams {
     /// Committed [`Partition::created_view`](super::Partition::created_view) for the exact
     /// partition the `namespace` tuple denotes; resolved like
     /// [`Self::created_revision_for_namespace`].
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn created_view_for_namespace(&self, namespace: IggyNamespace) -> Option<u32> {
         self.with_committed_partition(namespace, |partition| partition.created_view)
@@ -293,6 +295,7 @@ impl Streams {
 
     /// The directory's latest report of `namespace`, if it still names the
     /// committed incarnation.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn partition_status(&self, namespace: IggyNamespace) -> Option<PartitionStatusEntry> {
         self.inner.read(|inner| {
@@ -445,7 +448,7 @@ impl Streams {
     }
 
     #[must_use]
-    pub fn highest_partition_consensus_group_id(&self) -> u64 {
+    pub(crate) fn highest_partition_consensus_group_id(&self) -> u64 {
         self.inner.read(|inner| {
             inner
                 .items

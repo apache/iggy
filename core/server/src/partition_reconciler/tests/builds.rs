@@ -538,15 +538,16 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
             created_revision: snapshot_epoch,
             delete_watermark: 0,
         };
-        let convergence = reconcile_target(
+        let dates = StorageDates::read(&ctx.config.get_system_path())
+            .await
+            .unwrap();
+        let convergence = Box::pin(reconcile_target(
             &ctx,
-            StorageDates::read(&ctx.config.get_system_path())
-                .await
-                .unwrap(),
+            dates,
             ns,
             target,
             &mut PassCounters::default(),
-        )
+        ))
         .await;
 
         assert_eq!(convergence, Convergence::Pending, "marked: {marked}");
@@ -1079,4 +1080,79 @@ async fn reconcile_removes_partitions_on_delete_stream() {
         shard.shards_table().namespaces().is_empty(),
         "shards_table must be empty after DeleteStream"
     );
+}
+
+/// A switch between `geo` and `geo_tiered` is a topic update, so the
+/// reconciler is what tells each live partition how to write its next sends.
+#[compio::test]
+async fn given_a_live_geo_partition_when_its_topic_switches_mode_should_write_the_new_way() {
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    let geo_options = ResourceOptions::from_iter(
+        [
+            (OptionKey::TopicType, "geo"),
+            (OptionKey::GeoMode, "geo"),
+            (OptionKey::Durability, "persisted"),
+            (OptionKey::ConsumerOffsetDurability, "persisted"),
+        ]
+        .map(|(key, value)| {
+            (
+                HeaderKey::from(key),
+                OptionValue::explicit(HeaderValue::try_from(value).expect("a short text value")),
+            )
+        }),
+    );
+    let request = CreateTopicWithAssignmentsRequest {
+        request: CreateTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+            name: WireName::new("topic-a").expect("test topic name fits WireName"),
+            options: resource_options_to_wire(&geo_options, OptionsProvenance::All)
+                .expect("options fit the wire"),
+        },
+        derived_options: WireOptions::empty(),
+        partitions: vec![assignment(0, 1)],
+    };
+    mux.update(build_prepare(
+        2,
+        Operation::CreateTopicWithAssignments,
+        &request,
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let partitions = shard.plane.partitions();
+    let places = || partitions.with_partition(&ns, IggyPartition::places_batches);
+    assert_eq!(places(), Some(true), "a geo partition places its batches");
+
+    for (op, mode, placed) in [(3, "geo_tiered", false), (4, "geo", true)] {
+        let switch = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(
+                &ResourceOptions::from([(
+                    HeaderKey::from(OptionKey::GeoMode),
+                    OptionValue::explicit(HeaderValue::try_from(mode).expect("a mode name")),
+                )]),
+                OptionsProvenance::All,
+            )
+            .expect("options fit the wire"),
+            derived_options: WireOptions::empty(),
+        };
+        let applied = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(build_prepare(op, Operation::UpdateTopicResolved, &switch))
+            .expect("UpdateTopic apply succeeds");
+        assert_eq!(applied.code, 0, "{mode}");
+        reconcile_pass(&ctx).await;
+        assert_eq!(places(), Some(placed), "{mode}");
+    }
 }

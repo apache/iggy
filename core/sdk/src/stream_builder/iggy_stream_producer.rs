@@ -21,6 +21,7 @@ use crate::prelude::{IggyError, SystemClient};
 use crate::stream_builder::{IggyProducerConfig, build};
 use tracing::trace;
 
+/// Builds a producer of one stream and topic.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct IggyStreamProducer;
 

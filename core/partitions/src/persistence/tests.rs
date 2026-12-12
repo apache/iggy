@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use super::*;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;
@@ -207,6 +212,29 @@ async fn dirty_file_count_requests_a_checkpoint_below_the_byte_threshold() {
     }
     assert!(persistence.needs_checkpoint());
     assert_eq!(persistence.disk_bytes.get(), 0);
+}
+
+#[compio::test]
+async fn given_an_older_checkpoint_when_it_finishes_should_still_request_the_activation_barrier() {
+    let directory = tempdir().unwrap();
+    let (persistence, _) = PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    persistence.append(first.into_frozen(), false).unwrap();
+    persistence.append(second.into_frozen(), false).unwrap();
+    persistence.request_checkpoint_through(2);
+    persistence.checkpoint(1);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 1);
+    assert!(persistence.needs_checkpoint());
+    persistence.checkpoint(2);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 2);
+    assert!(!persistence.needs_checkpoint());
 }
 
 #[compio::test]

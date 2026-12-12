@@ -621,7 +621,9 @@ fn persisted_offset(path: &str) -> Option<u64> {
     };
     match decode_offset_record(&bytes) {
         OffsetRecord::Value { offset, .. } => Some(offset),
-        record => panic!("{path} holds {record:?}"),
+        record @ (OffsetRecord::Torn | OffsetRecord::Corrupt { .. }) => {
+            panic!("{path} holds {record:?}")
+        }
     }
 }
 

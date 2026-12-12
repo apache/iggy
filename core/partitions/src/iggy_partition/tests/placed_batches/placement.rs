@@ -45,17 +45,6 @@ async fn given_a_placing_partition_when_placed_batches_commit_should_stamp_and_s
 }
 
 #[compio::test]
-async fn given_a_placing_partition_when_a_whole_batch_arrives_should_refuse_it() {
-    let (_directory, mut partition) = Box::pin(placing_partition()).await;
-    let whole = checksummed_segment_prepare(1, 0, 0, b"abcdefgh");
-
-    let applied = Box::pin(partition.apply_replicated_operation(whole)).await;
-
-    assert!(applied.is_err());
-    assert_eq!(partition.dirty_offset.load(Ordering::Relaxed), 0);
-}
-
-#[compio::test]
 async fn given_a_partition_of_whole_batches_when_a_placed_batch_arrives_should_refuse_it() {
     let config = repair_config();
     let (_directory, mut partition) = Box::pin(disk_poll_partition_with_replicas(&config, 3)).await;

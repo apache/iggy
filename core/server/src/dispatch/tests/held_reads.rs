@@ -87,6 +87,63 @@ async fn given_unverified_storage_when_reading_should_allow_discovery_and_refuse
     }
 }
 
+/// A caller checks the cluster behind an address against this answer, so it
+/// must name the configured origin and the id of the change log, and say that
+/// the id is unknown while no operation has set it.
+#[compio::test]
+async fn given_a_bound_session_when_reading_the_cluster_identity_should_name_origin_and_uid() {
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+    host.sessions()
+        .borrow_mut()
+        .set_cluster_roster(Rc::new(ClusterRoster {
+            geo_origin: "dc-a".to_owned(),
+            ..ClusterRoster::disabled()
+        }));
+    let identity = |frame: &[u8]| {
+        assert_eq!(reply_status(frame), 0);
+        ClusterIdentityResponse::decode_from(&frame[size_of::<ReplyHeader>()..]).unwrap()
+    };
+
+    host.on_client_request(
+        ROOT_TRANSPORT,
+        root_read(GET_CLUSTER_IDENTITY_CODE, 1).into_generic(),
+    );
+    await_replies(&bus, 1).await;
+    assert_eq!(
+        identity(&bus.client_replies.borrow()[0].1),
+        ClusterIdentityResponse {
+            name: "single-node".to_owned(),
+            geo_origin: "dc-a".to_owned(),
+            cluster_uid: None,
+            predecessors: Vec::new(),
+        }
+    );
+
+    shard
+        .plane
+        .metadata()
+        .change_log()
+        .append(
+            &PrepareHeader {
+                op: 1,
+                checksum: 0x5eed,
+                ..PrepareHeader::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    host.on_client_request(
+        ROOT_TRANSPORT,
+        root_read(GET_CLUSTER_IDENTITY_CODE, 2).into_generic(),
+    );
+    await_replies(&bus, 2).await;
+    assert_eq!(
+        identity(&bus.client_replies.borrow()[1].1).cluster_uid,
+        Some(0x5eed)
+    );
+}
+
 #[compio::test]
 async fn given_root_session_when_reading_metadata_changes_should_answer_pages_and_refuse_bad_bodies()
  {

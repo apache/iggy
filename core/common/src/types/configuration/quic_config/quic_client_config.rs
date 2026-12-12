@@ -35,7 +35,7 @@ pub struct QuicClientConfig {
     pub auto_login: AutoLogin,
     /// Shared limits across this client's mutation lanes.
     pub pending_operations: PendingOperationsConfig,
-    // Whether to automatically reconnect when disconnected.
+    /// Whether and how to reconnect after a connection is lost.
     pub reconnection: QuicClientReconnectionConfig,
     /// The size of the response buffer.
     pub response_buffer_size: u64,
@@ -60,8 +60,9 @@ pub struct QuicClientConfig {
 }
 
 impl Default for QuicClientConfig {
-    fn default() -> QuicClientConfig {
-        QuicClientConfig {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
+    fn default() -> Self {
+        Self {
             client_address: "127.0.0.1:0".to_string(),
             server_address: "127.0.0.1:8080".to_string(),
             server_name: "localhost".to_string(),
@@ -84,7 +85,7 @@ impl Default for QuicClientConfig {
 
 impl From<ConnectionString<QuicConnectionStringOptions>> for QuicClientConfig {
     fn from(connection_string: ConnectionString<QuicConnectionStringOptions>) -> Self {
-        QuicClientConfig {
+        Self {
             client_address: "127.0.0.1:0".to_string(),
             server_address: connection_string.server_address().into(),
             server_name: "localhost".to_string(),

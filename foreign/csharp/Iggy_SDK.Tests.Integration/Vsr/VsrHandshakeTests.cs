@@ -73,7 +73,7 @@ public class VsrHandshakeTests
 
         await Should.ThrowAsync<Exception>(client.CreateStreamAsync($"vsr-logout-{Guid.NewGuid():N}"));
 
-        await client.LoginUserAsync("iggy", "iggy");
+        (await client.LoginUserAsync("iggy", "iggy")).ShouldNotBeNull();
 
         var name = $"vsr-logout-relogin-{Guid.NewGuid():N}";
         (await client.CreateStreamAsync(name)).ShouldNotBeNull();

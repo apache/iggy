@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use dioxus::prelude::*;
 
 use crate::api::ApiError;
-use crate::components::{ErrorView, Loading, PageHeader, api_client, use_session};
+use crate::components::{ErrorView, Loading, PageHeader, use_api, use_hold_under_dialog};
 use crate::format;
 use crate::forms::{EditUserForm, NewUserForm};
 use crate::models::{ROOT_USER_ID, UserInfo, UserStatus};
@@ -107,27 +107,48 @@ struct LoadedUsers {
 
 #[component]
 pub fn Users() -> Element {
-    let mut session = use_session();
+    let api = use_api();
+    let mut session = api.session();
     let mut search = use_signal(String::new);
     let sort = use_signal(Sort::default);
     let mut page = use_signal(|| 0_usize);
     let mut dialog = use_signal(|| None::<UserDialog>);
     let mut loaded = use_signal(LoadedUsers::default);
-    // Loads the users a page at a time and shows each page as it arrives, so
-    // a server with many accounts does not hold back the first rows.
+    // Loads the users a page at a time. The first load shows each page as it
+    // arrives, so a server with many accounts does not hold back the first
+    // rows. A refresh keeps the shown list until the new one is complete, so
+    // the table does not empty on every tick.
     let mut loader = use_resource(move || async move {
-        let client = api_client(session);
-        loaded.set(LoadedUsers::default());
+        let client = api.client();
+        let refreshing = loaded.peek().complete;
+        let mut walked = Vec::new();
+        if !refreshing {
+            loaded.set(LoadedUsers::default());
+        }
         let mut cursor: Option<String> = None;
         loop {
             let users_page = client
                 .users_page(USERS_PER_REQUEST, cursor.as_deref())
                 .await?;
-            let mut list = loaded.write();
-            list.users.extend(users_page.items);
+            if refreshing {
+                walked.extend(users_page.items);
+            } else {
+                loaded.write().users.extend(users_page.items);
+            }
             match users_page.next {
                 None => {
-                    list.complete = true;
+                    // Set only on a change, so an unchanged tick does not
+                    // filter and sort the whole list again.
+                    if refreshing {
+                        if loaded.peek().users != walked {
+                            loaded.set(LoadedUsers {
+                                users: walked,
+                                complete: true,
+                            });
+                        }
+                    } else {
+                        loaded.write().complete = true;
+                    }
                     return Ok::<_, ApiError>(());
                 }
                 Some(next) if cursor.as_ref() == Some(&next) => {
@@ -139,6 +160,7 @@ pub fn Users() -> Element {
             }
         }
     });
+    use_hold_under_dialog(dialog, loader);
     let shown = use_memo(move || {
         let query = search.read().trim().to_lowercase();
         visible_users(&loaded.read().users, &query, sort())
@@ -154,8 +176,8 @@ pub fn Users() -> Element {
         loaded.set(LoadedUsers::default());
         loader.clear();
         loader.restart();
-        // The sidebar's username comes from a resource that depends only on
-        // the session, so rewriting the session reloads it after a self-rename.
+        // A save does not reload the sidebar's username, so rewriting the
+        // session reloads it at once after a self-rename.
         if edited_self {
             drop(session.write());
         }

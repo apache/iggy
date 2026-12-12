@@ -191,11 +191,12 @@ fn given_delete_and_rename_between_pages_when_continuing_should_seek_past_the_la
     let names: Vec<_> = second
         .items
         .iter()
-        .map(|item| match decoded_item(item) {
-            WireMetadataCurrentItem::Stream(body) => {
-                (body.key.stream_id, body.name.as_str().to_owned())
-            }
-            other => panic!("expected a stream, got {other:?}"),
+        .map(|item| {
+            let decoded = decoded_item(item);
+            let WireMetadataCurrentItem::Stream(body) = &decoded else {
+                panic!("expected a stream, got {decoded:?}");
+            };
+            (body.key.stream_id, body.name.as_str().to_owned())
         })
         .collect();
     assert_eq!(
@@ -442,11 +443,12 @@ fn given_users_and_members_when_paging_should_match_their_read_projections() {
         .expect("group exists");
     let members: Vec<_> = items
         .iter()
-        .filter_map(|item| match item {
-            WireMetadataCurrentItem::ConsumerGroupMember(member) => {
+        .filter_map(|item| {
+            if let WireMetadataCurrentItem::ConsumerGroupMember(member) = item {
                 Some((member.member_id, member.partition_ids.clone()))
+            } else {
+                None
             }
-            _ => None,
         })
         .collect();
     assert_eq!(

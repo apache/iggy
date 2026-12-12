@@ -23,7 +23,8 @@ use crate::error::ObjectStoreError;
 use crate::memory::{Objects, checked_crc32c, read_body};
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
-    PutOptions, validate_delete, validate_key, validate_metadata, validate_prefix, validate_range,
+    PutOptions, PutOutcome, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 
 /// An [`ObjectStore`] in the memory of the process that answers each call
@@ -117,26 +118,14 @@ impl ObjectStore for MockS3Store {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
-        self.put_with_etag(key, body, options).await.map(drop)
-    }
-
-    async fn put_with_etag(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> Result<Option<String>, ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options);
         wait(self.latency.of(self.latency.put, bytes.len() as u64)).await;
         let crc32c = crc32c?;
-        self.write(|objects| {
-            objects.insert(key, bytes, crc32c, options, SystemTime::now())?;
-            Ok(objects.etag(key))
-        })
+        self.write(|objects| objects.insert(key, bytes, crc32c, options, SystemTime::now()))
     }
 
     async fn get_range(
@@ -225,7 +214,7 @@ mod tests {
             let (missing, missing_took) = timed(store.get_range("a/missing", 0..1)).await;
             let (deleted, delete_took) = timed(store.delete(&["a/b".to_owned()])).await;
 
-            put.unwrap();
+            let _: crate::PutOutcome = put.unwrap();
             assert_eq!(read.unwrap().bytes, "bytes");
             assert_eq!(head.unwrap().size, 5);
             assert_eq!(page.unwrap().objects.len(), 1);
@@ -310,7 +299,7 @@ mod tests {
         let bytes = Bytes::from(vec![7u8; 4096]);
 
         let read = shard_runtime().block_on(async {
-            store
+            let _: crate::PutOutcome = store
                 .put(
                     "a/b",
                     PutBody::from_bytes(bytes.clone()),
@@ -340,7 +329,7 @@ mod tests {
             })
             .collect();
         for writer in writers {
-            writer.join().unwrap().unwrap();
+            let _: crate::PutOutcome = writer.join().unwrap().unwrap();
         }
 
         let reader = store.clone();

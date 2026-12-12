@@ -20,6 +20,7 @@
 
 use super::segment_uploads::namespace;
 use super::*;
+use crate::geo_link_positions::LinkPositions;
 use crate::geo_positions::GeoPositionSettings;
 use crate::peers::{PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use crate::tier_service::TierServiceConfig;
@@ -82,6 +83,8 @@ fn wait_for_peers(
         publish_interval: Duration::from_secs(1),
         offset_upload_interval: None,
         resume_timeout,
+        link_peers: Vec::new(),
+        link_positions: LinkPositions::default(),
     }));
     owner
 }

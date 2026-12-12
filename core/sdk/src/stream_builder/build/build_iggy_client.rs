@@ -35,7 +35,7 @@ use iggy_common::Client;
 /// If the connection string is invalid or the client cannot be initialized,
 /// an `IggyError` will be returned.
 ///
-pub(crate) async fn build_iggy_client(connection_string: &str) -> Result<IggyClient, IggyError> {
+pub async fn build_iggy_client(connection_string: &str) -> Result<IggyClient, IggyError> {
     let client = IggyClient::from_connection_string(connection_string)?;
     client.connect().await?;
     Ok(client)

@@ -117,6 +117,37 @@ async fn given_a_seed_that_lists_the_joiner_as_a_member_when_joining_should_refu
 }
 
 #[compio::test]
+async fn given_a_joiner_when_preflighting_should_require_an_existing_admission_without_contacting_the_seed()
+ {
+    let directory = tempdir().unwrap();
+    let authority = ModelAuthority::new(SLOT);
+    let seed = spawn_seed(CLUSTER_SECRET, authority.clone()).await;
+    let config = joiner_config(&directory, &[seed]);
+    assert!(matches!(
+        inspect_join_record(&config, Some(SLOT)).await,
+        Err(JoinError::NotAdmitted { slot: SLOT, .. })
+    ));
+    assert_eq!(authority.calls.get(), 0);
+    assert!(!directory.path().join(JOIN_RECORD_FILE).exists());
+    assert!(!directory.path().join(STORAGE_IDENTITY_FILE).exists());
+
+    let admitted = admit(&directory, seed).await;
+    let calls = authority.calls.get();
+    let mut offline = joiner_config(&directory, &[unreachable_seed().await]);
+    offline.cluster.join.secret.clear();
+    assert_eq!(
+        inspect_join_record(&offline, Some(SLOT)).await.unwrap(),
+        Some(admitted)
+    );
+    offline.cluster.join.enabled = false;
+    assert!(matches!(
+        inspect_join_record(&offline, Some(SLOT)).await,
+        Err(JoinError::AdmittedNodeRequiresLearner { slot: SLOT })
+    ));
+    assert_eq!(authority.calls.get(), calls);
+}
+
+#[compio::test]
 async fn given_a_bound_disk_when_the_local_roster_promotes_it_should_refuse_voter_boot() {
     let directory = tempdir().expect("data directory");
     let seed = spawn_seed(CLUSTER_SECRET, ModelAuthority::new(SLOT)).await;

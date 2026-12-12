@@ -107,9 +107,9 @@ pub enum ChainLoss {
 /// account for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainLost {
-    pub from: u64,
-    pub to: u64,
-    pub reason: ChainLostReason,
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) reason: ChainLostReason,
 }
 
 /// Why a range below the local front is not accounted for.
@@ -121,42 +121,89 @@ pub enum ChainLostReason {
     /// disk makes it a gap.
     MissingObject,
     /// The object of the segment starting at `start` has no `.index`.
-    MissingIndex { start: u64 },
+    MissingIndex {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The `.index` of the segment starting at `start` is empty or not a
     /// whole number of entries.
-    IndexSize { start: u64, size: u64 },
+    IndexSize {
+        /// The first offset of the segment.
+        start: u64,
+        /// The bytes the listing reports for the `.index`.
+        size: u64,
+    },
     /// The metadata of the `.log` object starting at `start` does not decode.
-    UnreadableMetadata { start: u64 },
+    UnreadableMetadata {
+        /// The first offset in the object's key.
+        start: u64,
+    },
     /// The `.log` object keyed `start` records another first offset.
-    MisplacedObject { start: u64, recorded: u64 },
+    MisplacedObject {
+        /// The first offset in the object's key.
+        start: u64,
+        /// The first offset the object's metadata records.
+        recorded: u64,
+    },
     /// The `.log` object starting at `start` is not the size its metadata
     /// records.
     SizeMismatch {
+        /// The first offset of the segment.
         start: u64,
+        /// The bytes the listing reports for the object.
         listed: u64,
+        /// The bytes the object's metadata records.
         recorded: u64,
     },
     /// The `.log` object starting at `start` holds no bytes.
-    EmptyObject { start: u64 },
+    EmptyObject {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The object starting at `start` reaches the segment that the WAL
     /// checkpoint names, which recovery keeps on disk.
-    AtCheckpoint { start: u64, checkpoint_start: u64 },
+    AtCheckpoint {
+        /// The first offset of the object's segment.
+        start: u64,
+        /// The first offset of the segment the WAL checkpoint names.
+        checkpoint_start: u64,
+    },
     /// The range reaches past the tiered floor, so no advance confirmed it.
-    AboveFloor { floor: Option<u64> },
+    AboveFloor {
+        /// The tiered floor, `None` before the first advance.
+        floor: Option<u64>,
+    },
     /// The object starting at `start` reaches the local front.
-    OverlapsFront { start: u64, end: u64 },
+    OverlapsFront {
+        /// The first offset of the object's segment.
+        start: u64,
+        /// The last offset the object's metadata records.
+        end: u64,
+    },
     /// Neither the store nor the manifest gives the CRC32C of the object
     /// starting at `start`.
-    NoChecksum { start: u64 },
+    NoChecksum {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The manifest records the segment starting at `start` differently.
-    ManifestDisagrees { start: u64 },
+    ManifestDisagrees {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The manifest lists a segment starting at `start` that the walk passed.
-    ManifestSkipped { start: u64 },
+    ManifestSkipped {
+        /// The first offset of the segment the manifest lists.
+        start: u64,
+    },
     /// The manifest names another partition or incarnation.
     ForeignManifest,
     /// An `.index` or `.anchor` starting at `start` stays on disk for a
     /// segment the walk did not find.
-    StrayFile { start: u64 },
+    StrayFile {
+        /// The start offset in the file's name.
+        start: u64,
+    },
 }
 
 impl fmt::Display for ChainLostReason {
@@ -269,6 +316,8 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
 /// What a rebuild asks of the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreViewRequest {
+    /// The object prefix of the incarnation, which names every object the
+    /// walk reads.
     pub prefix: ObjectPrefix,
     /// The first offset retention kept, where the walk starts.
     pub from: u64,
@@ -298,16 +347,21 @@ pub struct StoreView {
     pub listed: BTreeMap<u64, ListedSegment>,
     /// What a HEAD found of each `.log` object the walk may take, by start.
     pub logs: BTreeMap<u64, StoredLog>,
+    /// What the read of the incarnation's manifest found.
     pub manifest: ManifestRead,
 }
 
 /// What a HEAD found of a listed `.log` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredLog {
+    /// The HEAD found the object.
     Found {
+        /// The bytes of the object, as the HEAD reports them.
         size: u64,
         /// What the store computed, `None` when it keeps no CRC32C.
         crc32c: Option<u32>,
+        /// The segment metadata the object carries, or why it does not
+        /// decode.
         metadata: Result<SegmentMetadata, SegmentMetadataError>,
     },
     /// Deleted between the listing and the HEAD.
@@ -320,18 +374,23 @@ pub enum StoredLog {
 /// What a rebuild read of the incarnation's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestRead {
+    /// The store holds no manifest of the incarnation.
     Absent,
+    /// The manifest, decoded.
     Read(PartitionManifest),
     /// Larger than [`MANIFEST_CROSS_CHECK_BYTES_MAX`], so not decoded.
     TooLarge {
+        /// The bytes of the manifest.
         size: u64,
     },
+    /// The manifest's bytes do not decode.
     Undecodable(ManifestError),
 }
 
 /// Local facts the walk needs beside [`LocalFront`].
 #[derive(Debug, Clone, Copy)]
 pub struct RebuildInput<'a> {
+    /// What the partition knows of its own front.
     pub local: LocalFront<'a>,
     /// The incarnation every rebuilt record names.
     pub created_revision: u64,
@@ -344,6 +403,10 @@ pub struct RebuildInput<'a> {
     /// The first offset of the segment the WAL checkpoint names, which
     /// recovery keeps on disk.
     pub checkpoint_start: Option<u64>,
+    /// Where the gap before the first local segment starts, when its first
+    /// batch says that the log holds no offset between the segment before
+    /// it and the front.
+    pub front_gap_start: Option<u64>,
 }
 
 /// Why a rebuild wrote no chain.
@@ -353,7 +416,12 @@ pub enum RebuildFailure {
     Lost(ChainLost),
     /// The HEAD of the object starting at `start`, which the walk needs,
     /// failed, so the view says nothing of it yet.
-    Unread { start: u64, error: String },
+    Unread {
+        /// The first offset of the object.
+        start: u64,
+        /// The error of the HEAD, as text.
+        error: String,
+    },
 }
 
 impl From<ChainLost> for RebuildFailure {
@@ -365,11 +433,18 @@ impl From<ChainLost> for RebuildFailure {
 /// The chain a rebuild writes, and what it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebuiltFront {
+    /// The records of the chain, in file order: the trim point when there is
+    /// one, a remote record for each segment the walk took, then an advance
+    /// for each local sealed segment that the store holds as it ends.
     pub records: Vec<ChainRecord>,
     /// The segments the chain holds only remotely.
     pub remote_segments: usize,
     /// The local segments the chain lets the replica confirm again.
     pub confirmed_local: usize,
+    /// The trim point the records open with. It is the offset before the
+    /// first segment the walk took, or before the local front when it took
+    /// none, if that segment starts above the first offset retention kept.
+    /// Else it is the committed watermark, and `None` while that is 0.
     pub trim_point: Option<u64>,
 }
 
@@ -413,6 +488,7 @@ pub fn rebuild_front(
         front,
         floor: local.floor,
         checkpoint_start: input.checkpoint_start,
+        front_gap_start: input.front_gap_start,
     };
     let mut walked = walk.objects(from)?;
     walk.cross_check(&mut walked, from)?;
@@ -448,6 +524,7 @@ pub fn rebuild_front(
             hash: metadata.hash,
             crc32c,
             source: HashSource::Disk,
+            starts_after_gap: metadata.starts_after_gap,
         }));
     }
     let remote_end = records.len();
@@ -493,6 +570,8 @@ pub struct ExecutorStoreViewReader<E> {
 }
 
 impl<E> ExecutorStoreViewReader<E> {
+    /// A reader that runs its jobs on `executor` and keys the objects it
+    /// reads by `layout`.
     #[must_use]
     pub fn new(executor: E, layout: KeyLayout) -> Self {
         Self {
@@ -550,7 +629,7 @@ impl<E: TierExecutor + 'static> StoreViewReader for ExecutorStoreViewReader<E> {
 /// # Errors
 /// As [`read_listing`] and [`read_manifest`].
 #[cfg(test)]
-async fn read_store_view<S: ObjectStore>(
+pub async fn read_store_view<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     request: StoreViewRequest,
@@ -604,7 +683,7 @@ async fn read_listing<S: ObjectStore>(
 }
 
 /// What a HEAD finds of the `.log` object of the segment keyed `start`.
-async fn head_log<S: ObjectStore>(
+pub async fn head_log<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: ObjectPrefix,
@@ -668,38 +747,55 @@ struct Walk<'a> {
     front: u64,
     floor: Option<u64>,
     checkpoint_start: Option<u64>,
+    front_gap_start: Option<u64>,
 }
 
 impl Walk<'_> {
     /// The objects from the one that holds `from` up to the front, each
-    /// starting right after the one before it or past a gap an anchor names.
+    /// starting right after the one before it, past a gap an anchor names,
+    /// or past one the next segment says it starts after.
     fn objects(&self, from: u64) -> Result<Vec<Walked>, RebuildFailure> {
         let mut walked: Vec<Walked> = Vec::new();
         let mut next = from;
         while next < self.front {
-            let start = match walked.last() {
-                None => match self.leading_gap(next) {
+            let holder = match walked.last() {
+                None => self
+                    .view
+                    .listed
+                    .range(..=next)
+                    .next_back()
+                    .map(|(start, _)| *start)
+                    .filter(|_| self.leading_gap(next).is_none())
+                    .filter(|start| !self.ends_below(*start, next)),
+                Some(_) => self.view.listed.contains_key(&next).then_some(next),
+            };
+            let start = if holder.is_some() {
+                holder
+            } else {
+                let planted = walked
+                    .last()
+                    .map_or_else(
+                        || self.leading_gap(next),
+                        |previous| {
+                            self.anchored_gap(&previous.metadata)
+                                .filter(|planted| *planted > next && *planted <= self.front)
+                        },
+                    )
+                    .or_else(|| self.marked_gap(next, walked.is_empty()));
+                match planted {
                     Some(planted) if planted == self.front => break,
                     Some(planted) => {
                         next = planted;
                         self.view.listed.contains_key(&planted).then_some(planted)
                     }
-                    None => self
+                    None if walked.is_empty() => self
                         .view
                         .listed
                         .range(..=next)
                         .next_back()
                         .map(|(start, _)| *start),
-                },
-                Some(_) if self.view.listed.contains_key(&next) => Some(next),
-                Some(previous) => match self.anchored_gap(&previous.metadata) {
-                    Some(planted) if planted == self.front => break,
-                    Some(planted) if planted > next && planted < self.front => {
-                        next = planted;
-                        self.view.listed.contains_key(&planted).then_some(planted)
-                    }
-                    _ => None,
-                },
+                    None => None,
+                }
             };
             if self.floor.is_none_or(|floor| next > floor) {
                 return Err(self
@@ -852,6 +948,52 @@ impl Walk<'_> {
         proves.then_some(*planted)
     }
 
+    /// Whether the store's object keyed `start` records an end below `next`.
+    fn ends_below(&self, start: u64, next: u64) -> bool {
+        self.recorded(start)
+            .is_some_and(|metadata| metadata.end_offset < next)
+    }
+
+    /// What the `.log` object keyed `start` records of its segment.
+    fn recorded(&self, start: u64) -> Option<&SegmentMetadata> {
+        match self.view.logs.get(&start) {
+            Some(StoredLog::Found {
+                metadata: Ok(metadata),
+                ..
+            }) => Some(metadata),
+            _ => None,
+        }
+    }
+
+    /// Where the first segment above `next` stands, when it says that it
+    /// starts after a gap: the first object the store lists there, or the
+    /// front when the store lists none. The log never held the offsets from
+    /// `next` up to it.
+    ///
+    /// The front's first batch records where its gap starts, which must be
+    /// `next`, the offset after the segment the walk took last: a lost object
+    /// or a cut one ends lower. With no segment taken yet, retention may have
+    /// removed the ones before the gap, so it may start at or below `next`.
+    /// An object's metadata carries only the mark.
+    fn marked_gap(&self, next: u64, leading: bool) -> Option<u64> {
+        match self.view.listed.range(next..self.front).next() {
+            Some((start, _)) => self
+                .recorded(*start)
+                .is_some_and(|metadata| metadata.starts_after_gap)
+                .then_some(*start),
+            None => self
+                .front_gap_start
+                .is_some_and(|gap_start| {
+                    if leading {
+                        gap_start <= next
+                    } else {
+                        gap_start == next
+                    }
+                })
+                .then_some(self.front),
+        }
+    }
+
     /// Where the anchor that names `previous` as the segment before its gap
     /// stands.
     fn anchored_gap(&self, previous: &SegmentMetadata) -> Option<u64> {
@@ -918,7 +1060,7 @@ impl Walk<'_> {
                     ChainLostReason::ManifestDisagrees { start },
                 ));
             }
-            object.crc32c.get_or_insert(segment.crc32c);
+            let _: &mut u32 = object.crc32c.get_or_insert(segment.crc32c);
         }
         Ok(())
     }

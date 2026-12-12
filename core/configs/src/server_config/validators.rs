@@ -167,7 +167,7 @@ impl ServerConfig {
             format!("{COMPONENT} (error: {e}) - failed to validate geo config")
         })?;
         // The tier services of the peers run on the tiered storage tuning.
-        if !self.geo.peers.is_empty() {
+        if self.geo.has_store_peers() {
             self.tiered_storage
                 .validate_tuning()
                 .error(|e: &ConfigurationError| {

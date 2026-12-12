@@ -34,7 +34,8 @@ use iggy_binary_protocol::requests::cluster::{
 use iggy_binary_protocol::responses::PageResponse;
 use iggy_binary_protocol::responses::cluster::{
     ClusterGroupProgressResponse, ClusterMemberResponse, ClusterMembersResponse,
-    ClusterOperationResponse, WireGroupMovement,
+    ClusterOperationResponse, WireActivationBlocker, WireActivationBlockerReason,
+    WireActivationStatus, WireGroupMovement, WireOperationGroup,
 };
 use iggy_binary_protocol::{PrepareHeader, WireDecode, WireEncode, WireName};
 use iggy_common::{ClusterOperationState, IggyError, PageQuery, StorageIncarnation};
@@ -47,6 +48,7 @@ use metadata::placement_plan::{
     PlacementContext, group_movement, metadata_transition_status, placement_groups_page,
     placement_status,
 };
+use metadata::stm::activation::{ActivationOperation, ActivationPhase};
 use metadata::stm::cluster::{
     AdmissionRecord, AdmissionState, ClusterState, MetadataTransitionRecord, MovePhase, MoveRecord,
     node_mask,
@@ -237,6 +239,7 @@ where
             metadata_view: 0,
             configuration_epoch: 0,
             nodes: Vec::new(),
+            activation_readiness_blocker: None,
         });
     };
     let metadata_role = if consensus.is_learner() {
@@ -253,7 +256,7 @@ where
     } else {
         Vec::new()
     };
-    Ok(observed_evidence(
+    let mut evidence = observed_evidence(
         consensus.cluster(),
         observer,
         consensus.view(),
@@ -261,7 +264,11 @@ where
         metadata_role,
         &observations,
         shard.bus.monotonic_now(),
-    ))
+    );
+    if metadata_role == WireObserverRole::Primary {
+        evidence.activation_readiness_blocker = shard.release_activation_readiness_blocker();
+    }
+    Ok(evidence)
 }
 
 /// Only the primary of `metadata_view` holds `observations`. Without them the
@@ -295,6 +302,7 @@ fn observed_evidence(
         metadata_view,
         configuration_epoch,
         nodes,
+        activation_readiness_blocker: None,
     }
 }
 
@@ -427,6 +435,7 @@ enum SelectedOperation<'a> {
     Move(&'a MoveRecord),
     Placement(&'a PlacementRecord),
     Metadata(&'a MetadataTransitionRecord),
+    Activation(&'a ActivationOperation),
 }
 
 /// One cluster operation with one page of its group progress in ascending
@@ -472,6 +481,7 @@ fn operation_response(
                 observation,
                 placement: None,
                 metadata: None,
+                activation: None,
                 groups,
             }
         }
@@ -496,42 +506,158 @@ fn operation_response(
             observation,
             placement: None,
             metadata: None,
+            activation: None,
             groups,
         },
         SelectedOperation::Placement(record) => {
-            let (status, blocker) = placement_status(inner, record, context);
-            ClusterOperationResponse {
-                operation_id: record.operation_id,
-                request_id: record.request_id,
-                kind: match record.kind {
-                    PlacementKind::Evacuate { .. } => WireClusterOperationKind::Evacuation,
-                    PlacementKind::Redistribute { .. } => WireClusterOperationKind::Redistribution,
-                    PlacementKind::Replace { .. } => WireClusterOperationKind::Replacement,
-                    PlacementKind::Maintain { .. } => WireClusterOperationKind::Maintenance,
-                },
-                state: match record.phase {
-                    PlacementPhase::Completed => WireClusterOperationState::Completed,
-                    PlacementPhase::Cancelled => WireClusterOperationState::Cancelled,
-                    PlacementPhase::AwaitingMetadataMembership { .. }
-                    | PlacementPhase::Moving
-                    | PlacementPhase::Maintaining => WireClusterOperationState::InProgress,
-                },
-                revision: cluster.revision,
-                node_id: record.kind.subject_node(),
-                created_at_us: record.created_at_us,
-                expires_at_us: 0,
-                updated_op: record.revision,
-                bound_incarnation: 0,
-                blocker,
-                observation,
-                placement: Some(status),
-                metadata: None,
-                groups,
-            }
+            placement_operation(record, inner, context, observation, groups)
         }
         SelectedOperation::Metadata(record) => {
             metadata_operation(record, cluster.revision, observation, groups)
         }
+        SelectedOperation::Activation(record) => activation_operation(
+            record,
+            cluster,
+            observation,
+            groups,
+            evidence.activation_readiness_blocker,
+        ),
+    })
+}
+
+fn placement_operation(
+    record: &PlacementRecord,
+    inner: &StreamsInner,
+    context: Option<&PlacementContext>,
+    observation: WireClusterObservation,
+    groups: PageResponse<WireOperationGroup>,
+) -> ClusterOperationResponse {
+    let (status, blocker) = placement_status(inner, record, context);
+    ClusterOperationResponse {
+        operation_id: record.operation_id,
+        request_id: record.request_id,
+        kind: match record.kind {
+            PlacementKind::Evacuate { .. } => WireClusterOperationKind::Evacuation,
+            PlacementKind::Redistribute { .. } => WireClusterOperationKind::Redistribution,
+            PlacementKind::Replace { .. } => WireClusterOperationKind::Replacement,
+            PlacementKind::Maintain { .. } => WireClusterOperationKind::Maintenance,
+        },
+        state: match record.phase {
+            PlacementPhase::Completed => WireClusterOperationState::Completed,
+            PlacementPhase::Cancelled => WireClusterOperationState::Cancelled,
+            PlacementPhase::AwaitingMetadataMembership { .. }
+            | PlacementPhase::Moving
+            | PlacementPhase::Maintaining => WireClusterOperationState::InProgress,
+        },
+        revision: inner.cluster.revision,
+        node_id: record.kind.subject_node(),
+        created_at_us: record.created_at_us,
+        expires_at_us: 0,
+        updated_op: record.revision,
+        bound_incarnation: 0,
+        blocker,
+        observation,
+        placement: Some(status),
+        metadata: None,
+        activation: None,
+        groups,
+    }
+}
+
+fn activation_operation(
+    record: &ActivationOperation,
+    cluster: &ClusterState,
+    observation: WireClusterObservation,
+    groups: PageResponse<WireOperationGroup>,
+    readiness: Option<(u64, u8, StorageIncarnation)>,
+) -> ClusterOperationResponse {
+    let capacity = cluster.activation.capacity();
+    let state = match record.phase {
+        ActivationPhase::Intent => WireClusterOperationState::Pending,
+        ActivationPhase::DispatchAuthorized => WireClusterOperationState::InProgress,
+        ActivationPhase::Cancelled => WireClusterOperationState::Cancelled,
+        ActivationPhase::Complete => WireClusterOperationState::Completed,
+    };
+    let groups_crossed = record
+        .groups
+        .values()
+        .filter(|group| group.all_crossed())
+        .count();
+    let node_id = record.subject_node().unwrap_or_default();
+    let blocker = match record.phase {
+        ActivationPhase::Intent => readiness
+            .filter(|(generation, _, _)| *generation == record.generation)
+            .and_then(|(_, node, disk)| activation_readiness_blocker(record, node, disk)),
+        ActivationPhase::DispatchAuthorized => activation_crossing_blocker(record),
+        ActivationPhase::Cancelled | ActivationPhase::Complete => None,
+    };
+    ClusterOperationResponse {
+        operation_id: record.generation,
+        request_id: record.request.request_id,
+        kind: WireClusterOperationKind::ReleaseActivation,
+        state,
+        revision: cluster.revision,
+        node_id,
+        created_at_us: record.created_at_us,
+        expires_at_us: 0,
+        updated_op: record.updated_op,
+        bound_incarnation: 0,
+        blocker: WireClusterBlocker::None,
+        observation,
+        placement: None,
+        metadata: None,
+        activation: Some(WireActivationStatus {
+            source_level: record.source_level,
+            target_level: record.target_level,
+            groups_total: record.groups.len() as u64,
+            groups_crossed: groups_crossed as u64,
+            used_entries: capacity.used as u64,
+            reserved_entries: capacity.reserved as u64,
+            remaining_entries: capacity.remaining as u64,
+            used_bytes: capacity.used_bytes_upper_bound as u64,
+            reserved_bytes: capacity.reserved_bytes_upper_bound as u64,
+            remaining_bytes: capacity.remaining_bytes as u64,
+            blocker,
+        }),
+        groups,
+    }
+}
+
+fn activation_crossing_blocker(record: &ActivationOperation) -> Option<WireActivationBlocker> {
+    record.groups.iter().find_map(|(key, group)| {
+        let binding = group
+            .participants
+            .iter()
+            .find(|binding| group.crossed_slots & (1u32 << binding.slot) == 0)?;
+        Some(WireActivationBlocker {
+            reason: WireActivationBlockerReason::DurableCrossing,
+            namespace: key.namespace,
+            incarnation: key.incarnation,
+            configuration_epoch: key.configuration_epoch,
+            node_id: binding.slot,
+            storage_incarnation: binding.disk.into(),
+        })
+    })
+}
+
+fn activation_readiness_blocker(
+    record: &ActivationOperation,
+    node: u8,
+    disk: StorageIncarnation,
+) -> Option<WireActivationBlocker> {
+    let (key, _) = record.groups.iter().find(|(_, group)| {
+        group
+            .participants
+            .iter()
+            .any(|binding| binding.slot == node && binding.disk == disk)
+    })?;
+    Some(WireActivationBlocker {
+        reason: WireActivationBlockerReason::Readiness,
+        namespace: key.namespace,
+        incarnation: key.incarnation,
+        configuration_epoch: key.configuration_epoch,
+        node_id: node,
+        storage_incarnation: disk.into(),
     })
 }
 
@@ -539,7 +665,7 @@ fn metadata_operation(
     record: &MetadataTransitionRecord,
     revision: u64,
     observation: WireClusterObservation,
-    groups: PageResponse<ClusterGroupProgressResponse>,
+    groups: PageResponse<WireOperationGroup>,
 ) -> ClusterOperationResponse {
     let status = metadata_transition_status(record);
     let changed = status.source_voters ^ status.target_voters;
@@ -565,6 +691,7 @@ fn metadata_operation(
         observation,
         placement: None,
         metadata: Some(status),
+        activation: None,
         groups,
     }
 }
@@ -577,15 +704,22 @@ fn operation_groups(
     selected: &SelectedOperation<'_>,
     (after, limit): (Option<u64>, usize),
     now: Instant,
-) -> (Vec<ClusterGroupProgressResponse>, Option<u64>) {
+) -> (Vec<WireOperationGroup>, Option<u64>) {
     let cluster = &inner.cluster;
-    let progress = |namespace: u64, movement: WireGroupMovement| {
-        let report = directory
+    let report_for = |namespace: u64| {
+        directory
             .progress_after(namespace.checked_sub(1), 1)
             .0
             .into_iter()
-            .find(|progress| progress.report.namespace == namespace);
-        group_progress(namespace, report, movement, now)
+            .find(|progress| progress.report.namespace == namespace)
+    };
+    let progress = |namespace, movement| {
+        WireOperationGroup::Partition(group_progress(
+            namespace,
+            report_for(namespace),
+            movement,
+            now,
+        ))
     };
     let moving = |namespace: u64| {
         cluster
@@ -601,7 +735,12 @@ fn operation_groups(
                 .into_iter()
                 .map(|report| {
                     let namespace = report.report.namespace;
-                    group_progress(namespace, Some(report), moving(namespace), now)
+                    WireOperationGroup::Partition(group_progress(
+                        namespace,
+                        Some(report),
+                        moving(namespace),
+                        now,
+                    ))
                 })
                 .collect();
             (groups, next)
@@ -624,6 +763,33 @@ fn operation_groups(
             (groups, next)
         }
         SelectedOperation::Metadata(_) => (Vec::new(), None),
+        SelectedOperation::Activation(record) => {
+            let mut candidates = record
+                .groups
+                .iter()
+                .filter(|(key, _)| after.is_none_or(|after| key.namespace > after));
+            let mut last = None;
+            let groups = candidates
+                .by_ref()
+                .take(limit)
+                .map(|(key, group)| {
+                    last = Some(key.namespace);
+                    let report = report_for(key.namespace)
+                        .filter(|progress| progress.report.created_revision == key.incarnation);
+                    let progress = ClusterGroupProgressResponse {
+                        created_revision: key.incarnation,
+                        ..group_progress(key.namespace, report, WireGroupMovement::NONE, now)
+                    };
+                    WireOperationGroup::Activation {
+                        progress,
+                        barrier_op: group.barrier.map_or(0, |barrier| barrier.op),
+                        crossed: group.all_crossed(),
+                    }
+                })
+                .collect();
+            let next = last.filter(|_| candidates.next().is_some());
+            (groups, next)
+        }
     }
 }
 
@@ -637,8 +803,14 @@ fn select_operation(
 ) -> Option<SelectedOperation<'_>> {
     let by_id = |operation_id: u64| {
         cluster
-            .admission(operation_id)
-            .map(SelectedOperation::Admission)
+            .activation
+            .operation(operation_id)
+            .map(SelectedOperation::Activation)
+            .or_else(|| {
+                cluster
+                    .admission(operation_id)
+                    .map(SelectedOperation::Admission)
+            })
             .or_else(|| {
                 cluster
                     .move_record(operation_id)
@@ -658,8 +830,14 @@ fn select_operation(
     };
     match selector {
         WireClusterOperationSelector::Active => cluster
-            .active_operation(now_us)
-            .map(SelectedOperation::Admission)
+            .activation
+            .active()
+            .map(SelectedOperation::Activation)
+            .or_else(|| {
+                cluster
+                    .active_operation(now_us)
+                    .map(SelectedOperation::Admission)
+            })
             .or_else(|| {
                 cluster
                     .metadata_transition()
@@ -680,9 +858,15 @@ fn select_operation(
             }),
         WireClusterOperationSelector::Operation(operation_id) => by_id(operation_id),
         WireClusterOperationSelector::Request(request_id) => cluster
-            .requests
-            .get(&request_id)
-            .and_then(|record| by_id(record.operation_id)),
+            .activation
+            .operation_of_request(request_id)
+            .map(SelectedOperation::Activation)
+            .or_else(|| {
+                cluster
+                    .requests
+                    .get(&request_id)
+                    .and_then(|record| by_id(record.operation_id))
+            }),
     }
 }
 
@@ -803,6 +987,68 @@ mod tests {
     const VIEW: u32 = 4;
     const NOW_US: u64 = 1_000_000;
 
+    #[test]
+    fn given_owner_activation_evidence_when_reading_status_should_name_its_required_disk() {
+        let mut inner = StreamsInner::new();
+        let mut cluster = ClusterState::default();
+        for node in 0..3u8 {
+            assert!(
+                cluster
+                    .static_bindings
+                    .insert(node, StorageIncarnation::from(u128::from(node) + 1))
+                    .is_none()
+            );
+        }
+        let request = ManageClusterResolvedRequest {
+            static_roster: 0b111,
+            request: ManageClusterRequest {
+                request_id: 17,
+                expected_revision: 0,
+                action: WireClusterAction::ActivateRelease {
+                    source_level: 1,
+                    target_level: 2,
+                },
+            },
+        };
+        assert_eq!(
+            cluster
+                .manage(
+                    &request,
+                    &inner,
+                    &ApplyContext {
+                        metadata_op: 20,
+                        ..ApplyContext::default()
+                    },
+                    IggyTimestamp::from(NOW_US),
+                )
+                .code,
+            0,
+        );
+        inner.cluster = cluster;
+        let now = Instant::now();
+        let mut evidence = observed_evidence(1, 0, VIEW, 0, WireObserverRole::Primary, &[], now);
+        let request = GetClusterOperationRequest {
+            selector: WireClusterOperationSelector::Request(17),
+            page: WirePageQuery::default(),
+        };
+        let directory = PartitionDirectory::default();
+        for generation in [19, 20] {
+            evidence.activation_readiness_blocker =
+                Some((generation, 2, StorageIncarnation::from(3)));
+            let response =
+                operation_response(&inner, &evidence, &directory, &request, None, (NOW_US, now))
+                    .unwrap();
+            let status = response.activation.unwrap();
+            if generation == 20 {
+                let blocker = status.blocker.unwrap();
+                assert_eq!(blocker.reason, WireActivationBlockerReason::Readiness);
+                assert_eq!((blocker.node_id, blocker.storage_incarnation), (2, 3));
+            } else {
+                assert_eq!(status.blocker, None);
+            }
+        }
+    }
+
     fn roster() -> ClusterRoster {
         let node = |replica_id: u8| {
             ResolvedClusterNode::try_from(ClusterNodeConfig {
@@ -823,6 +1069,7 @@ mod tests {
         ClusterRoster {
             enabled: true,
             name: "test-cluster".to_owned(),
+            geo_origin: String::new(),
             nodes: vec![node(0), node(1), node(2)],
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts::default(),
@@ -876,6 +1123,7 @@ mod tests {
             session: 1,
             request: 1,
             user_id: 1,
+            ..ApplyContext::default()
         };
         assert_eq!(
             cluster

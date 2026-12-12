@@ -28,7 +28,8 @@ use iggy_binary_protocol::{WireDecode, WireEncode, WireName};
 use iggy_common::create_topic::CreateTopic;
 use iggy_common::wire_conversions::{identifier_to_wire, resource_options_from_wire};
 use iggy_common::{
-    DEFAULT_PARTITIONS_COUNT, OptionInputMap, OptionInputValue, ReaderStamp as RustReaderStamp,
+    ClusterUid, DEFAULT_PARTITIONS_COUNT, OptionInputMap, OptionInputValue,
+    ReaderStamp as RustReaderStamp,
 };
 use serde_json::{Map, Value};
 
@@ -119,6 +120,8 @@ fn given_optional_bridge_fields_when_converting_should_preserve_presence() {
         local_retention_age_value: 5,
         has_local_retention_size: false,
         local_retention_size: "unlimited".to_owned(),
+        has_geo_mode: false,
+        geo_mode: String::new(),
         geo_durations: ffi::GeoTopicDurations {
             fresh_upload_interval_micros: 5,
             ..ffi::GeoTopicDurations::default()
@@ -213,6 +216,8 @@ fn given_raw_reset_names_when_converting_should_leave_them_to_the_server() {
         local_retention_age_value: 0,
         has_local_retention_size: false,
         local_retention_size: String::new(),
+        has_geo_mode: false,
+        geo_mode: String::new(),
         geo_durations: ffi::GeoTopicDurations::default(),
         read_cache: ffi::TopicReadCache::default(),
         reset: vec!["max_topic_size".to_owned()],
@@ -247,6 +252,8 @@ fn given_tiering_fields_when_converting_topic_update_should_carry_them() {
         local_retention_age_value: 1_800_000_000,
         has_local_retention_size: true,
         local_retention_size: size.to_owned(),
+        has_geo_mode: false,
+        geo_mode: String::new(),
         geo_durations: ffi::GeoTopicDurations::default(),
         read_cache: ffi::TopicReadCache::default(),
         reset: Vec::new(),
@@ -415,59 +422,135 @@ fn given_topic_response_vectors_when_bridging_should_match_type_mode_geo_duratio
 
 #[test]
 fn given_geo_topic_options_when_bridging_should_carry_topic_type_and_geo_mode() {
-    let geo_tiered: ResourceOptions = [
-        (
-            OptionKey::TopicType,
-            HeaderValue::from_str(RustTopicType::Geo.as_ref()).expect("type"),
-        ),
-        (
-            OptionKey::GeoMode,
-            HeaderValue::from_str(RustGeoMode::GeoTiered.as_ref()).expect("mode"),
-        ),
-        (OptionKey::PositionsResumeTimeout, HeaderValue::from(0u64)),
-        (OptionKey::ReadCacheSize, HeaderValue::from(0u64)),
-    ]
-    .into_iter()
-    .map(|(key, value)| (HeaderKey::from(key), OptionValue::explicit(value)))
-    .collect();
-    let topic = ffi::Topic::from(RustTopic {
-        id: 1,
-        created_at: IggyTimestamp::from(2),
-        name: "orders".to_owned(),
-        size: RustIggyByteSize::from(0),
-        messages_count: 0,
-        partitions_count: 1,
-        options: geo_tiered.clone(),
-    });
-    let details = ffi::TopicDetails::from(RustTopicDetails {
-        id: 1,
-        created_at: IggyTimestamp::from(2),
-        name: "orders".to_owned(),
-        size: RustIggyByteSize::from(0),
-        messages_count: 0,
-        partitions_count: 0,
-        partitions: Vec::new(),
-        options: geo_tiered,
-    });
-    let zero_resume_timeout = ffi::GeoTopicDurations {
-        has_positions_resume_timeout: true,
-        ..ffi::GeoTopicDurations::default()
-    };
-    let zero_read_cache_size = ffi::TopicReadCache {
-        has_read_cache_size: true,
-        ..ffi::TopicReadCache::default()
-    };
+    for (mode, bridged_mode) in [
+        (RustGeoMode::GeoTiered, ffi::GeoMode::GeoTiered),
+        (RustGeoMode::GeoLink, ffi::GeoMode::GeoLink),
+    ] {
+        let options: ResourceOptions = [
+            (
+                OptionKey::TopicType,
+                HeaderValue::from_str(RustTopicType::Geo.as_ref()).expect("type"),
+            ),
+            (
+                OptionKey::GeoMode,
+                HeaderValue::from_str(mode.as_ref()).expect("mode"),
+            ),
+            (OptionKey::PositionsResumeTimeout, HeaderValue::from(0u64)),
+            (OptionKey::ReadCacheSize, HeaderValue::from(0u64)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (HeaderKey::from(key), OptionValue::explicit(value)))
+        .collect();
+        let topic = ffi::Topic::from(RustTopic {
+            id: 1,
+            created_at: IggyTimestamp::from(2),
+            name: "orders".to_owned(),
+            size: RustIggyByteSize::from(0),
+            messages_count: 0,
+            partitions_count: 1,
+            options: options.clone(),
+        });
+        let details = ffi::TopicDetails::from(RustTopicDetails {
+            id: 1,
+            created_at: IggyTimestamp::from(2),
+            name: "orders".to_owned(),
+            size: RustIggyByteSize::from(0),
+            messages_count: 0,
+            partitions_count: 0,
+            partitions: Vec::new(),
+            options,
+        });
+        let zero_resume_timeout = ffi::GeoTopicDurations {
+            has_positions_resume_timeout: true,
+            ..ffi::GeoTopicDurations::default()
+        };
+        let zero_read_cache_size = ffi::TopicReadCache {
+            has_read_cache_size: true,
+            ..ffi::TopicReadCache::default()
+        };
 
-    assert!(topic.topic_type == ffi::TopicType::Geo);
-    assert!(topic.has_geo_mode);
-    assert!(topic.geo_mode == ffi::GeoMode::GeoTiered);
-    assert_eq!(topic.geo_durations, zero_resume_timeout);
-    assert_eq!(topic.read_cache, zero_read_cache_size);
-    assert!(details.topic_type == ffi::TopicType::Geo);
-    assert!(details.has_geo_mode);
-    assert!(details.geo_mode == ffi::GeoMode::GeoTiered);
-    assert_eq!(details.geo_durations, zero_resume_timeout);
-    assert_eq!(details.read_cache, zero_read_cache_size);
+        assert!(topic.topic_type == ffi::TopicType::Geo, "{mode}");
+        assert!(topic.has_geo_mode, "{mode}");
+        assert!(topic.geo_mode == bridged_mode, "{mode}");
+        assert_eq!(topic.geo_durations, zero_resume_timeout, "{mode}");
+        assert_eq!(topic.read_cache, zero_read_cache_size, "{mode}");
+        assert!(details.topic_type == ffi::TopicType::Geo, "{mode}");
+        assert!(details.has_geo_mode, "{mode}");
+        assert!(details.geo_mode == bridged_mode, "{mode}");
+        assert_eq!(details.geo_durations, zero_resume_timeout, "{mode}");
+        assert_eq!(details.read_cache, zero_read_cache_size, "{mode}");
+    }
+}
+
+#[test]
+fn given_geo_mode_text_when_converting_create_options_should_select_the_mode() {
+    for mode in [
+        RustGeoMode::Geo,
+        RustGeoMode::GeoTiered,
+        RustGeoMode::GeoLink,
+    ] {
+        let options = RustTopicCreateOptions::try_from(ffi::TopicCreateOptions {
+            has_topic_type: true,
+            topic_type: RustTopicType::Geo.as_ref().to_owned(),
+            has_geo_mode: true,
+            geo_mode: mode.as_ref().to_owned(),
+            ..ffi::TopicCreateOptions::default()
+        })
+        .expect("options convert");
+
+        assert_eq!(options.topic_type, Some(RustTopicType::Geo), "{mode}");
+        assert_eq!(options.geo_mode, Some(mode), "{mode}");
+    }
+}
+
+#[test]
+fn given_cluster_identity_when_bridging_should_split_the_uid_into_its_halves() {
+    let cluster_uid = ClusterUid::from((7u128 << 64) | 9);
+    let identity = ffi::ClusterIdentity::from(RustClusterIdentity {
+        name: "iggy-cluster".to_owned(),
+        geo_origin: Some("dc-a".to_owned()),
+        cluster_uid: Some(cluster_uid),
+    });
+
+    assert_eq!(
+        identity,
+        ffi::ClusterIdentity {
+            name: "iggy-cluster".to_owned(),
+            has_geo_origin: true,
+            geo_origin: "dc-a".to_owned(),
+            has_cluster_uid: true,
+            cluster_uid_lo: 9,
+            cluster_uid_hi: 7,
+        }
+    );
+    assert_eq!(
+        format!(
+            "{:016x}{:016x}",
+            identity.cluster_uid_hi, identity.cluster_uid_lo
+        ),
+        cluster_uid.to_string()
+    );
+}
+
+#[test]
+fn given_cluster_identity_without_origin_or_uid_when_bridging_should_clear_both_flags() {
+    let identity = ffi::ClusterIdentity::from(RustClusterIdentity {
+        name: "iggy-cluster".to_owned(),
+        geo_origin: None,
+        cluster_uid: None,
+    });
+
+    assert_eq!(
+        identity,
+        ffi::ClusterIdentity {
+            name: "iggy-cluster".to_owned(),
+            has_geo_origin: false,
+            geo_origin: String::new(),
+            has_cluster_uid: false,
+            cluster_uid_lo: 0,
+            cluster_uid_hi: 0,
+        }
+    );
 }
 
 #[test]
@@ -612,6 +695,37 @@ fn given_zero_and_unset_geo_durations_when_bridging_should_send_zero_and_omit_un
         Some(OptionInputValue::U64(0))
     ));
     assert!(!posted.contains_key("tombstone_grace"));
+}
+
+#[test]
+fn given_geo_mode_update_when_bridging_should_send_the_mode_and_refuse_a_reset() {
+    let update = |geo_mode: &str| {
+        RustTopicUpdateOptions::try_from(ffi::TopicUpdateOptions {
+            has_geo_mode: true,
+            geo_mode: geo_mode.to_owned(),
+            ..ffi::TopicUpdateOptions::default()
+        })
+    };
+
+    let switched = update("geo_tiered").expect("update options convert");
+    assert_eq!(switched.geo_mode, Some(RustGeoMode::GeoTiered));
+    let patched = switched.to_patch().expect("update encodes").set;
+    let sent = resource_options_from_wire(&patched, true).expect("options decode");
+    assert_eq!(sent.len(), 1);
+    let mode = sent
+        .get(&HeaderKey::from(OptionKey::GeoMode))
+        .map(|option| option.value.as_str().expect("string mode").to_owned());
+    assert_eq!(mode.as_deref(), Some("geo_tiered"));
+    assert!(update("tiered").is_err_and(|error| error.starts_with("invalid geo mode 'tiered'")));
+
+    let reset = RustTopicUpdateOptions::try_from(ffi::TopicUpdateOptions {
+        reset: vec!["geo_mode".to_owned()],
+        ..ffi::TopicUpdateOptions::default()
+    })
+    .expect("update options convert")
+    .to_patch()
+    .expect_err("a mode cannot be reset");
+    assert_eq!(reset, IggyError::OptionNotResettable("geo_mode".to_owned()));
 }
 
 #[test]
