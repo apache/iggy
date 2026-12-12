@@ -403,6 +403,9 @@ It regroups after a primary moves, keeps a prefetch, and stays usable after an e
 
 A standalone consumer names its partitions with `reader.WithPartitions`.
 A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
+The server refuses the join of a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000), also for a group that the caller names.
+The reader reports it as `ierror.ErrConsumerGroupNameNotFound` (5003), as the Rust SDK does, and the error still wraps the refusal of the server.
+If the group disappears later, the join after the lost membership fails the same way, and `Next` returns that error in a `reader.ReadError`.
 A join or a leave with an unknown outcome blocks the metadata writes of the client, also the writes of the application.
 So the reader abandons such a join at once, and `Close` abandons such a leave.
 If the first join has an unknown outcome, `reader.NewPartitionReader` returns the error.

@@ -64,8 +64,12 @@ func EnsureNoAccess(ctx context.Context, cli iggcon.Client, current Tenant, tena
 	if err != nil {
 		return err
 	}
-	if _, err := cli.GetStream(ctx, own); err != nil {
+	ownStream, err := cli.GetStream(ctx, own)
+	if err != nil {
 		return fmt.Errorf("tenant %s cannot read its own stream %q: %w", current.User, current.Stream, err)
+	}
+	if ownStream == nil {
+		return fmt.Errorf("the stream %q of tenant %s does not exist", current.Stream, current.User)
 	}
 	log.Printf("Tenant %d (%s) can read its own stream %q", current.ID, current.User, current.Stream)
 
@@ -77,16 +81,20 @@ func EnsureNoAccess(ctx context.Context, cli iggcon.Client, current Tenant, tena
 		if err != nil {
 			return err
 		}
-		if _, err := cli.GetStream(ctx, identifier); err != nil {
-			if errors.Is(err, ierror.ErrUnauthorized) || errors.Is(err, ierror.ErrStreamIdNotFound) {
-				log.Printf("Tenant %d (%s) was refused stream %q as expected",
-					current.ID, current.User, other.Stream)
-				continue
-			}
+		stream, err := cli.GetStream(ctx, identifier)
+		switch {
+		case errors.Is(err, ierror.ErrUnauthorized):
+			log.Printf("Tenant %d (%s) was refused stream %q as expected",
+				current.ID, current.User, other.Stream)
+		case err != nil:
 			return fmt.Errorf("read stream %q as %s: %w", other.Stream, current.User, err)
+		case stream == nil:
+			return fmt.Errorf("the stream %q of tenant %s does not exist, so the check proves nothing",
+				other.Stream, other.User)
+		default:
+			return fmt.Errorf("tenant %s can read stream %q, the server should have refused it",
+				current.User, other.Stream)
 		}
-		return fmt.Errorf("tenant %s can read stream %q, the server should have refused it",
-			current.User, other.Stream)
 	}
 	return nil
 }

@@ -61,14 +61,14 @@ func (deferredPollingSteps) givenStreamWithTopic(ctx context.Context, stream, to
 		return fmt.Errorf("stream id %q: %w", stream, err)
 	}
 	// A run that ended before its cleanup leaves the stream behind.
-	_, err = client.GetStream(ctx, name)
-	switch {
-	case err == nil:
+	existing, err := client.GetStream(ctx, name)
+	if err != nil {
+		return fmt.Errorf("get stream %s: %w", stream, err)
+	}
+	if existing != nil {
 		if err := client.DeleteStream(ctx, name); err != nil {
 			return fmt.Errorf("delete stream %s: %w", stream, err)
 		}
-	case !errors.Is(err, ierror.ErrStreamIdNotFound):
-		return fmt.Errorf("get stream %s: %w", stream, err)
 	}
 	options := resourceOptionsSteps{}
 	if err := options.createStream(ctx, stream); err != nil {
