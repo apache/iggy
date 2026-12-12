@@ -136,6 +136,7 @@ fn given_invalid_roster_address_fields_when_validating_should_fail() {
         (None, Some("node:9090")),
         (None, Some("node.123")),
         (None, Some("node.0xabc")),
+        (None, Some("xn--0.pt")),
         (None, Some("a..b")),
     ] {
         let mut cluster = join_cluster();

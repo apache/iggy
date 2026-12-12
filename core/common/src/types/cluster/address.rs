@@ -253,6 +253,9 @@ pub enum ReplicaEndpointError {
     /// TLS or URL parsing could interpret this name differently.
     #[error("hostname '{0}' has a numeric final label that URL parsers can interpret as IPv4")]
     NumericSuffix(String),
+    /// The URL parser would refuse or rewrite the hostname.
+    #[error("hostname '{0}' is not a valid URL domain")]
+    InvalidDomain(String),
 }
 
 impl AdvertisedAddress {
@@ -270,6 +273,9 @@ impl AdvertisedAddress {
                     .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
             {
                 return Err(ReplicaEndpointError::NumericSuffix(text.to_owned()));
+            }
+            if !matches!(url::Host::parse(name), Ok(url::Host::Domain(domain)) if domain == *name) {
+                return Err(ReplicaEndpointError::InvalidDomain(text.to_owned()));
             }
         }
         Ok(host)

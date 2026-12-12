@@ -21,7 +21,7 @@ use crate::boot::topology::TcpTopology;
 use crate::replica_credentials::replica_tls_client;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
-use configs::cluster::{ClusterConfig, ClusterTlsConfig};
+use configs::cluster::{ClusterConfig, ClusterNodeConfig, ClusterTlsConfig};
 use configs::server::ServerConfig;
 use consensus::{BootstrapEndpoint, MetadataBootstrap, MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
@@ -389,25 +389,22 @@ pub(in crate::boot) fn load_replica_tls_ctx(
     }
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
-        let san = topology
-            .admission
-            .as_ref()
-            .map(|record| record.endpoint.host().to_string())
-            .or_else(|| {
-                config
-                    .cluster
-                    .nodes
-                    .iter()
-                    .find(|node| node.replica_id == topology.self_replica_id)
-                    .and_then(configs::cluster::ClusterNodeConfig::replica_target)
-                    .map(|endpoint| endpoint.host().to_string())
-            })
-            .ok_or_else(|| {
-                credential_error(std::io::Error::other(format!(
-                    "replica id {} not present in cluster.nodes",
-                    topology.self_replica_id
-                )))
-            })?;
+        let san = if let Some(record) = &topology.admission {
+            record.endpoint.host().to_string()
+        } else {
+            let node = config
+                .cluster
+                .nodes
+                .iter()
+                .find(|node| node.replica_id == topology.self_replica_id)
+                .ok_or_else(|| {
+                    credential_error(std::io::Error::other(format!(
+                        "replica id {} not present in cluster.nodes",
+                        topology.self_replica_id
+                    )))
+                })?;
+            static_tls_host(node)?
+        };
         let (cert_chain, key_der) = server_common::generate_self_signed_certificate(&san)
             .map_err(|error| credential_error(std::io::Error::other(error.to_string())))?;
         TlsServerCredentials {
@@ -447,8 +444,8 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         .nodes
         .iter()
         .map(|node| {
-            let host = node.replica_host().map_err(ServerError::Config)?;
-            let name = ServerName::try_from(host.to_string()).map_err(|error| {
+            let host = static_tls_host(node)?;
+            let name = ServerName::try_from(host.as_str()).map_err(|error| {
                 credential_error(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
@@ -457,7 +454,7 @@ pub(in crate::boot) fn load_replica_tls_ctx(
                     ),
                 ))
             })?;
-            Ok((node.replica_id, name))
+            Ok((node.replica_id, name.to_owned()))
         })
         .collect::<Result<HashMap<_, _>, ServerError>>()?;
 
@@ -479,6 +476,13 @@ pub(in crate::boot) fn load_replica_tls_ctx(
             })
             .collect::<Result<Vec<_>, ServerError>>()?,
     }))
+}
+
+// A mapped IPv6 SAN carries 16 octets even when the dial address
+// canonicalizes to IPv4. Verify the literal the certificate was issued for.
+fn static_tls_host(node: &ClusterNodeConfig) -> Result<String, ServerError> {
+    let host = node.replica_host().map_err(ServerError::Config)?;
+    Ok(node.ip.clone().unwrap_or_else(|| host.to_string()))
 }
 
 fn restored_replica_tls(
@@ -612,6 +616,26 @@ fn warn_ignored_certificate_files(section: &str, cert_file: &str, key_file: &str
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+
+    #[test]
+    fn given_a_mapped_ipv6_peer_when_loading_tls_should_preserve_the_original_ip_family() {
+        drop(rustls::crypto::ring::default_provider().install_default());
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.cluster.enabled = true;
+        config.cluster.tls.enabled = true;
+        config.cluster.tls.self_signed = true;
+        let literal = "::ffff:10.0.0.9";
+        config.cluster.nodes[0].ip = Some(literal.into());
+        let topology = crate::boot::topology::resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let tls = load_replica_tls_ctx(&config, &topology, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tls.peer_names[&0], ServerName::try_from(literal).unwrap());
+        assert_eq!(
+            topology.replica_listen_addr.unwrap().ip().to_string(),
+            "10.0.0.9"
+        );
+    }
 
     #[test]
     fn given_a_bootstrap_pin_when_restarting_should_restore_it_even_with_an_empty_pin_table() {

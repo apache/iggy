@@ -169,14 +169,25 @@ async fn race_addresses<T, F: Future<Output = io::Result<T>>>(
     {
         addresses.swap(1, other);
     }
+    // Bound a stalled pair only while another answer is queued. The
+    // last pair can use all of the remaining shared deadline.
+    let queued = addresses.len().saturating_sub(MAX_PARALLEL_DIALS);
+    let waves = addresses.len().div_ceil(MAX_PARALLEL_DIALS);
     let dial = &dial;
     let current = &current;
-    let attempts = stream::iter(addresses)
-        .map(|ip| async move {
+    let attempts = stream::iter(addresses.into_iter().enumerate())
+        .map(|(index, ip)| async move {
             if !current() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            dial(SocketAddr::new(ip, port)).await
+            let attempt = dial(SocketAddr::new(ip, port));
+            if index >= queued {
+                return attempt.await;
+            }
+            let slice = budget / u32::try_from(waves).unwrap_or(u32::MAX);
+            compio::time::timeout(slice, attempt)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
         })
         .buffer_unordered(MAX_PARALLEL_DIALS);
     compio::time::timeout(budget, async {
@@ -478,6 +489,29 @@ mod tests {
             std::task::Poll::Ready(addresses[2])
         );
         assert_eq!(started.get(), MAX_PARALLEL_DIALS);
+    }
+
+    #[compio::test]
+    async fn stalled_first_pair_should_leave_time_for_a_third_address() {
+        let answers =
+            ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|host| host.parse::<IpAddr>().unwrap());
+        let dial = |addr: SocketAddr| async move {
+            if addr.ip() == answers[2] {
+                Ok(addr.ip())
+            } else {
+                futures::future::pending().await
+            }
+        };
+        let selected = race_addresses(
+            answers.to_vec(),
+            9090,
+            Duration::from_millis(200),
+            || true,
+            dial,
+        )
+        .await
+        .expect("reach the third answer before the shared deadline");
+        assert_eq!(selected, answers[2]);
     }
 
     #[compio::test]

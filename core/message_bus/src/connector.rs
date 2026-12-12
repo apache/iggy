@@ -161,12 +161,14 @@ async fn connect_one(
 ) {
     let peer_id = link.replica;
     let directory = bus.peer_directory();
-    let occupant = directory.peer(peer_id);
+    let (initial, _) = directory.snapshot();
+    let occupant = initial.iter().find(|peer| peer.slot == peer_id);
     let current = || {
+        let (peers, released) = directory.snapshot();
         bus.wants_replica_dial(link)
-            && directory.peer(peer_id) == occupant
-            && occupant.as_ref().map_or_else(
-                || directory.released_slots() & (1 << peer_id) == 0,
+            && peers.iter().find(|peer| peer.slot == peer_id) == occupant
+            && occupant.map_or_else(
+                || released & (1 << peer_id) == 0,
                 |peer| peer.endpoint == addr,
             )
     };
