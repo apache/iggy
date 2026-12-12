@@ -1034,25 +1034,6 @@ fn topic_response(topic: &StoredEntry<'_>) -> Result<TopicResponse, IggyError> {
     })
 }
 
-/// Segments one committed partition reports. The single source for every
-/// client-facing segment count, so the `[stats]` total and the per-partition
-/// detail cannot disagree about the same partition.
-fn partition_segments_count(
-    streams: &metadata::stm::stream::StreamsInner,
-    stream_id: usize,
-    topic_id: usize,
-    partition_id: usize,
-) -> u32 {
-    streams
-        .stats_registry
-        .partition_get(stream_id, topic_id, partition_id)
-        .map_or(MATERIALIZED_SEGMENTS_FLOOR, |stats| {
-            stats
-                .segments_count_inconsistent()
-                .max(MATERIALIZED_SEGMENTS_FLOOR)
-        })
-}
-
 fn partition_response(
     streams: &metadata::stm::stream::StreamsInner,
     stream_id: usize,
@@ -1084,13 +1065,15 @@ fn partition_response(
     let stats = streams
         .stats_registry
         .partition_get(stream_id, topic_id, partition.id);
-    let (current_offset, size_bytes, messages_count) = stats.map_or((0, 0, 0), |stats| {
-        (
-            stats.current_offset(),
-            stats.size_bytes_inconsistent(),
-            stats.messages_count_inconsistent(),
-        )
-    });
+    let (segments_count, current_offset, size_bytes, messages_count) =
+        stats.map_or((0, 0, 0, 0), |stats| {
+            (
+                stats.segments_count_inconsistent(),
+                stats.current_offset(),
+                stats.size_bytes_inconsistent(),
+                stats.messages_count_inconsistent(),
+            )
+        });
     let members = partition.replica_set(nodes).nodes().to_vec();
     // The primary's last report, narrowed on the metadata primary to the nodes
     // it hears from. No report yet leaves nobody known in sync.
@@ -1114,7 +1097,7 @@ fn partition_response(
     Ok(PartitionResponse {
         id: usize_to_u32(partition.id)?,
         created_at: partition.created_at.as_micros(),
-        segments_count: partition_segments_count(streams, stream_id, topic_id, partition.id),
+        segments_count: segments_count.max(MATERIALIZED_SEGMENTS_FLOOR),
         current_offset,
         size_bytes,
         messages_count,

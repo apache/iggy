@@ -31,7 +31,7 @@ use crate::stm::shadow::ShadowTopic;
 use crate::stm::stream::StreamsInner;
 use crate::stm::{ApplyContext, StateHandler};
 use ahash::AHashMap;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use consensus::ReplicaSet;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::primitives::metadata_changes::{
@@ -50,7 +50,7 @@ use iggy_binary_protocol::requests::topics::{
 };
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
-use iggy_binary_protocol::responses::topics::get_topic::PartitionResponse;
+use iggy_binary_protocol::responses::topics::get_topic::{GetTopicResponse, PartitionResponse};
 use iggy_binary_protocol::{WireName, WireOptions};
 use iggy_common::wire_conversions::{
     resource_options_from_wire, resource_options_to_wire, resource_options_to_wire_split,
@@ -718,18 +718,11 @@ fn encode_create_topic_reply(
         return Bytes::new();
     };
 
-    let mut buf = BytesMut::with_capacity(
-        header.encoded_size()
-            + partitions_resp
-                .iter()
-                .map(WireEncode::encoded_size)
-                .sum::<usize>(),
-    );
-    header.encode(&mut buf);
-    for partition in &partitions_resp {
-        partition.encode(&mut buf);
+    GetTopicResponse {
+        topic: header,
+        partitions: partitions_resp,
     }
-    buf.freeze()
+    .to_bytes()
 }
 
 impl StateHandler for UpdateTopicResolvedRequest {
