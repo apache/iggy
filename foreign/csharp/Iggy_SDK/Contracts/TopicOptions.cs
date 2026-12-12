@@ -30,10 +30,11 @@ namespace Apache.Iggy.Contracts;
 /// <remarks>
 ///     <see cref="MessageExpiry" />, <see cref="MaxTopicSize" />, <see cref="LocalRetentionAge" /> and
 ///     <see cref="LocalRetentionSize" /> can change later through a <see cref="TopicUpdate" />, which can also turn
-///     <see cref="TieredStorage" /> on and set the six durations of a geo topic again. Every other setting is fixed
-///     at creation. A property left null emits no key, which leaves the server default in place, or for a duration
-///     of a geo topic the server setting of each node. <see cref="IIggySystem.DescribeOptionsAsync" /> enumerates
-///     the keys a given server accepts, with the kind, default and mutability of each.
+///     <see cref="TieredStorage" /> on and set <see cref="ReadCacheSize" />, <see cref="ReadAhead" /> and the six
+///     durations of a geo topic again. Every other setting is fixed at creation. A property left null emits no key,
+///     which leaves the server default in place, or for the read cache and a duration of a geo topic the server
+///     setting of each node. <see cref="IIggySystem.DescribeOptionsAsync" /> enumerates the keys a given server
+///     accepts, with the kind, default and mutability of each.
 /// </remarks>
 public sealed class TopicOptions
 {
@@ -144,18 +145,24 @@ public sealed class TopicOptions
     /// </summary>
     /// <remarks>
     ///     A geo topic needs an object store on every node of the cluster: while one is not ready, the server
-    ///     refuses <see cref="Enums.TopicType.Geo" /> with <c>feature_unavailable</c>. A geo topic refuses tiered
-    ///     storage and an encrypted stream, and keeps its name, options and partition count.
+    ///     refuses <see cref="Enums.TopicType.Geo" /> with <c>feature_unavailable</c>. The <see cref="GeoMode" />
+    ///     of a geo topic fixes its tiered storage: on with <see cref="Enums.GeoMode.GeoLink" />, off with the
+    ///     other modes. The server refuses a <see cref="TieredStorage" /> that says otherwise with error code
+    ///     4042, <c>invalid_option_value</c>. A geo topic also refuses an encrypted stream, keeps its name and
+    ///     options, and can add partitions but never delete one.
     /// </remarks>
     public TopicType? TopicType { get; init; }
 
     /// <summary>
     ///     How a geo topic writes its messages. A geo topic created without one uses
-    ///     <see cref="Enums.GeoMode.Geo" />. Fixed at creation.
+    ///     <see cref="Enums.GeoMode.Geo" />.
     /// </summary>
     /// <remarks>
-    ///     The server refuses <see cref="Enums.GeoMode.GeoTiered" /> with <c>feature_unavailable</c> for now.
-    ///     Only a geo topic takes a mode: the server refuses one on a normal topic with error code 4042,
+    ///     <see cref="Enums.GeoMode.GeoLink" /> needs a cluster with a <c>[geo] origin</c>, and fixes
+    ///     <see cref="TieredStorage" /> to on. Every mode fixes both durabilities to persisted, and the server
+    ///     ignores a durability the topic sets. A topic update switches a geo topic between
+    ///     <see cref="Enums.GeoMode.Geo" /> and <see cref="Enums.GeoMode.GeoTiered" />. Only a geo topic takes a
+    ///     mode: the server refuses one on a normal topic, and any other change of mode, with error code 4042,
     ///     <c>invalid_option_value</c>.
     /// </remarks>
     public GeoMode? GeoMode { get; init; }
@@ -203,6 +210,25 @@ public sealed class TopicOptions
     ///     least one second. Overrides the server's <c>[geo] long_term_rewrite_max_interval</c>.
     /// </summary>
     public TimeSpan? LongTermRewriteMaxInterval { get; init; }
+
+    /// <summary>
+    ///     The memory in bytes that each node keeps for what the topic's reads fetch from the object store, divided
+    ///     between its partitions. Zero keeps nothing that they fetch, otherwise at least 512 KiB. Overrides the
+    ///     server's <c>[tiered_storage] read_cache_size</c>.
+    /// </summary>
+    /// <remarks>
+    ///     This and <see cref="ReadAhead" /> apply to a normal or a geo topic. Zero is a value for them and is sent,
+    ///     unlike a zero <see cref="MaxTopicSize" />. Null leaves each node to apply its own server setting of the
+    ///     same name. The share of a partition is a limit within the read cache of its shard, not a reservation.
+    /// </remarks>
+    public ulong? ReadCacheSize { get; init; }
+
+    /// <summary>
+    ///     The most bytes that readahead fetches from the object store in front of a sequential reader of the topic.
+    ///     Zero turns readahead off, otherwise at least 128 KiB, and at most an eighth of a nonzero
+    ///     <see cref="ReadCacheSize" />. Overrides the server's <c>[tiered_storage] read_ahead</c>.
+    /// </summary>
+    public ulong? ReadAhead { get; init; }
 
     /// <summary>
     ///     Option keys with no property of their own, keyed by option name, for keys newer than this build. A
@@ -317,12 +343,7 @@ public sealed class TopicOptions
 
         if (GeoMode is { } geoMode)
         {
-            options[Name(TopicOptionKey.GeoMode)] = HeaderValue.FromString(geoMode switch
-            {
-                Enums.GeoMode.Geo => "geo",
-                Enums.GeoMode.GeoTiered => "geo_tiered",
-                _ => throw new ArgumentOutOfRangeException(nameof(GeoMode), geoMode, "Unknown geo mode")
-            });
+            options[Name(TopicOptionKey.GeoMode)] = OptionKeys.GeoModeValue(geoMode, nameof(GeoMode));
         }
 
         AddGeoDuration(options, TopicOptionKey.FreshUploadInterval, FreshUploadInterval, nameof(FreshUploadInterval));
@@ -335,6 +356,16 @@ public sealed class TopicOptions
             nameof(PositionsResumeTimeout));
         AddGeoDuration(options, TopicOptionKey.LongTermRewriteMaxInterval, LongTermRewriteMaxInterval,
             nameof(LongTermRewriteMaxInterval));
+
+        if (ReadCacheSize is { } readCacheSize)
+        {
+            options[Name(TopicOptionKey.ReadCacheSize)] = HeaderValue.FromUInt64(readCacheSize);
+        }
+
+        if (ReadAhead is { } readAhead)
+        {
+            options[Name(TopicOptionKey.ReadAhead)] = HeaderValue.FromUInt64(readAhead);
+        }
 
         return options;
     }

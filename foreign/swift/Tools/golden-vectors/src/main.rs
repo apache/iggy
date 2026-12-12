@@ -88,13 +88,14 @@ use iggy_binary_protocol::responses::personal_access_tokens::{
 use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::get_stats::{CacheMetricEntry, StatsResponse};
 use iggy_binary_protocol::responses::system::{
-    ClusterMetadataResponse, ClusterNodeResponse, DescribeOptionsResponse,
+    ClusterIdentityResponse, ClusterMetadataResponse, ClusterNodeResponse, DescribeOptionsResponse,
     GetMetadataChangesResponse, OptionDescriptor, WireMetadataChangeRecord,
 };
 use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionResponse};
 use iggy_binary_protocol::responses::users::{
     IdentityResponse, LoginRegisterResponse, UserDetailsResponse, UserResponse,
 };
+use iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
 use iggy_binary_protocol::{
     AckLevel, ClientVersionInfo, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, WireConsumer,
     WireIdentifier, WireName, WirePartitioning, WirePollingStrategy,
@@ -103,8 +104,8 @@ use iggy_common::{
     CompressionAlgorithm, DeferredPollOptions, Durability, GeoMode, GeoTopicDurations,
     IggyByteSize, IggyDuration, IggyError, IggyExpiry, MaxTopicSize, NO_ASSIGNED_PARTITION,
     OptionKey, OptionsPatch, RESYNC_REQUIRED_PARTITION_SENTINEL, StreamCreateOptions,
-    StreamEncryptionKey, StreamUpdateOptions, TopicCreateOptions, TopicType, TopicUpdateOptions,
-    UserStatus, UserUpdateOptions, stream_key_fingerprint,
+    StreamEncryptionKey, StreamUpdateOptions, TopicCreateOptions, TopicReadCache, TopicType,
+    TopicUpdateOptions, UserStatus, UserUpdateOptions, stream_key_fingerprint,
 };
 use secrecy::SecretString;
 use serde::Serialize;
@@ -215,7 +216,7 @@ fn update_resource(target: ResourceTarget, patch: OptionsPatch) -> UpdateResourc
 
 fn version_info() -> ClientVersionInfo {
     ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version: PLACEMENT_STATUS_PROTOCOL,
         sdk_name: name("swift-sdk"),
         sdk_version: name(swift_sdk_version()),
     }
@@ -1072,6 +1073,11 @@ fn main() {
     );
     add(
         &mut vectors,
+        "request.get_cluster_identity",
+        &GetClusterIdentityRequest,
+    );
+    add(
+        &mut vectors,
         "request.get_snapshot",
         &GetSnapshotRequest {
             compression: 2,
@@ -1736,6 +1742,30 @@ fn main() {
             ],
         },
     );
+    add(
+        &mut vectors,
+        "response.cluster_identity",
+        &ClusterIdentityResponse {
+            name: "prod-cluster".to_owned(),
+            geo_origin: "dc-a".to_owned(),
+            cluster_uid: Some(u128::MAX - 2),
+            // A recovered cluster names the clusters it took over. The SDK
+            // has no use for them and must read past them.
+            predecessors: vec![u128::MAX - 7],
+        },
+    );
+    // A cluster that sets no origin, read before its first metadata
+    // operation committed: the uid bytes stay on the wire as zeros.
+    add(
+        &mut vectors,
+        "response.cluster_identity.unset",
+        &ClusterIdentityResponse {
+            name: "prod-cluster".to_owned(),
+            geo_origin: String::new(),
+            cluster_uid: None,
+            predecessors: Vec::new(),
+        },
+    );
     let stream_created = WireMetadataChange::StreamCreated(WireStreamBody {
         key: WireStreamKey {
             stream_id: 3,
@@ -1901,8 +1931,8 @@ fn main() {
         },
     );
 
-    // Domain option blocks. The zero duration is a value of a geo topic, sent
-    // rather than dropped as a default.
+    // Domain option blocks. The zero duration of a geo topic and the zero
+    // readahead are values, sent rather than dropped as a default.
     let geo_durations = GeoTopicDurations {
         fresh_upload_interval: Some(IggyDuration::from(50_000u64)),
         consumer_offset_upload_interval: Some(IggyDuration::from(0u64)),
@@ -1910,6 +1940,10 @@ fn main() {
         tombstone_grace: Some(IggyDuration::new_from_secs(3_600)),
         positions_resume_timeout: Some(IggyDuration::new_from_secs(30)),
         long_term_rewrite_max_interval: Some(IggyDuration::new_from_secs(20)),
+    };
+    let read_cache = TopicReadCache {
+        size: Some(IggyByteSize::from(16_777_216)),
+        read_ahead: Some(IggyByteSize::from(0)),
     };
     let create_options = TopicCreateOptions {
         partitions_count: Some(3),
@@ -1937,6 +1971,7 @@ fn main() {
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoTiered),
         geo_durations,
+        read_cache,
         raw: BTreeMap::new(),
     };
     add(
@@ -1953,6 +1988,7 @@ fn main() {
         ))),
         local_retention_size: Some(MaxTopicSize::Custom(IggyByteSize::from(536_870_912))),
         geo_durations,
+        read_cache,
         ..Default::default()
     };
     add(
@@ -1970,6 +2006,17 @@ fn main() {
         &mut vectors,
         "options.topic_create.raw",
         &raw_options.to_wire().expect("encodes"),
+    );
+    let geo_link_options = TopicCreateOptions {
+        tiered_storage: Some(true),
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..Default::default()
+    };
+    add(
+        &mut vectors,
+        "options.topic_create.geo_link",
+        &geo_link_options.to_wire().expect("encodes"),
     );
 
     vectors.insert(

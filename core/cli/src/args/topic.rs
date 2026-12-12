@@ -18,12 +18,16 @@
 use crate::args::common::{GetOutput, ListOutputArgs, NamedPageArgs, parse_key_value, split_reset};
 use clap::{Args, Subcommand};
 use iggy::prelude::{
-    CompressionAlgorithm, GeoTopicDurations, Identifier, IggyExpiry, MaxTopicSize,
+    CompressionAlgorithm, GeoTopicDurations, Identifier, IggyExpiry, MaxTopicSize, TopicReadCache,
     TopicUpdateOptions,
 };
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum TopicAction {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub enum TopicAction {
     /// Create topic with given name, number of partitions, compression algorithm and expiry time for given stream ID
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -89,7 +93,11 @@ pub(crate) enum TopicAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct TopicCreateArgs {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct TopicCreateArgs {
     /// Stream ID to create topic
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -133,7 +141,7 @@ pub(crate) struct TopicCreateArgs {
 
 /// Parse one `--set key=value` occurrence.
 #[derive(Debug, Clone, Args)]
-pub(crate) struct TopicDeleteArgs {
+pub struct TopicDeleteArgs {
     /// Stream ID to delete topic
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -147,7 +155,11 @@ pub(crate) struct TopicDeleteArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct TopicUpdateArgs {
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct TopicUpdateArgs {
     /// Stream ID to update topic
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -186,15 +198,18 @@ pub(crate) struct TopicUpdateArgs {
 impl From<&TopicUpdateArgs> for TopicUpdateOptions {
     fn from(args: &TopicUpdateArgs) -> Self {
         let (reset, raw_reset) = split_reset(&args.reset);
-        TopicUpdateOptions {
+        Self {
             name: args.name.clone(),
             message_expiry: args.message_expiry.clone().map(IggyExpiry::from),
             max_topic_size: args.max_topic_size,
             tiered_storage: None,
             local_retention_age: None,
             local_retention_size: None,
-            // `--set` carries them, as every other geo topic option.
+            // `--set` carries them, as every other geo topic option such as
+            // `geo_mode`, and the read cache settings of any topic.
             geo_durations: GeoTopicDurations::default(),
+            geo_mode: None,
+            read_cache: TopicReadCache::default(),
             reset,
             raw_reset,
             raw: args.set.iter().cloned().collect(),
@@ -203,7 +218,7 @@ impl From<&TopicUpdateArgs> for TopicUpdateOptions {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct TopicGetArgs {
+pub struct TopicGetArgs {
     /// Stream ID to get topic
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -221,7 +236,7 @@ pub(crate) struct TopicGetArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct TopicListArgs {
+pub struct TopicListArgs {
     /// Stream ID to list topics
     ///
     /// Stream ID can be specified as a stream name or ID
@@ -273,9 +288,30 @@ mod update_tests {
             }
         );
     }
+
+    #[test]
+    fn given_a_geo_mode_set_when_parsing_topic_update_should_send_it_in_the_patch() {
+        let parsed = Update::try_parse_from(["iggy", "1", "2", "--set", "geo_mode=geo_tiered"])
+            .expect("a mode switch parses");
+
+        let patch = TopicUpdateOptions::from(&parsed.args)
+            .to_patch()
+            .expect("the patch encodes");
+        let set = iggy_common::wire_conversions::resource_options_from_wire(&patch.set, false)
+            .expect("the patch decodes");
+        assert_eq!(
+            set.get(&iggy_common::HeaderKey::from(OptionKey::GeoMode))
+                .map(|option| option.value.as_bytes().to_vec()),
+            Some(b"geo_tiered".to_vec())
+        );
+    }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod durability_tests {
     use super::TopicCreateArgs;
     use clap::Parser;

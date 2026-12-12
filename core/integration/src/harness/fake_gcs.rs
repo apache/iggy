@@ -58,6 +58,7 @@ pub struct FakeGcsBucket {
     /// The URL of the emulator, with a host name, so that the provider's
     /// resolver runs.
     pub endpoint: String,
+    /// The bucket name, `iggy-` and 16 random hex digits.
     pub bucket: String,
 }
 

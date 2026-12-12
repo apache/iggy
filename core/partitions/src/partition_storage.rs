@@ -102,7 +102,8 @@ pub async fn create_partition_file_hierarchy(
 }
 
 /// File in a partition directory that names the incarnation the directory
-/// belongs to: the partition's `created_revision`, as 8 little-endian bytes.
+/// belongs to: the partition's `created_revision`, as a revision record
+/// ([`write_revision_record`]).
 ///
 /// Ids are reused after a delete, and a delete that did not finish before a
 /// restart leaves the directory behind, so the path alone does not say whose
@@ -128,13 +129,28 @@ pub async fn write_created_revision(
 ///
 /// # Errors
 ///
-/// The underlying I/O error, and `InvalidData` for a record that is not 8 bytes.
+/// The underlying I/O error, and `InvalidData` for a damaged record.
 pub async fn read_created_revision(partition_dir: &str) -> std::io::Result<Option<u64>> {
-    read_revision_record(partition_dir, CREATED_REVISION_FILE).await
+    let record = read_revision_record(partition_dir, CREATED_REVISION_FILE).await?;
+    Ok(record.map(|record| record.revision))
 }
 
-/// Durably replace the 8-byte little-endian record `name` in `directory`: write
-/// a temporary sibling, sync it, rename it over the record, sync the directory.
+/// Bytes of the revision in a revision record. Its crc32c follows them.
+const REVISION_LEN: usize = 8;
+const REVISION_CHECKSUM_LEN: usize = 4;
+
+/// What a revision record holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionRecord {
+    /// The revision, from the record's first 8 little-endian bytes.
+    pub revision: u64,
+    /// `false` for the 8 bytes alone that a server before the checksum wrote.
+    pub checked: bool,
+}
+
+/// Durably replace the record `name` in `directory` with `revision` as 8
+/// little-endian bytes and their crc32c: write a temporary sibling, sync it,
+/// rename it over the record, sync the directory.
 ///
 /// # Errors
 /// Returns the underlying open, write, rename, or synchronization error.
@@ -152,37 +168,54 @@ pub async fn write_revision_record(
         .open(&temporary)
         .await
         .note_descriptor_exhaustion(|| format!("opening {}", temporary.display()))?;
-    file.write_all_at(revision.to_le_bytes(), 0).await.0?;
+    let value = revision.to_le_bytes();
+    let mut record = [0u8; REVISION_LEN + REVISION_CHECKSUM_LEN];
+    record[..REVISION_LEN].copy_from_slice(&value);
+    record[REVISION_LEN..].copy_from_slice(&crc32c::crc32c(&value).to_le_bytes());
+    file.write_all_at(record, 0).await.0?;
     file.sync_all().await?;
     if let Err(error) = compio::fs::rename(&temporary, path).await {
-        let _ = compio::fs::remove_file(&temporary).await;
+        // The rename error is the one to return. The next write of the record
+        // truncates a temporary left behind.
+        let _: Option<()> = compio::fs::remove_file(&temporary).await.ok();
         return Err(error);
     }
     DiskStorage.sync_directory(Path::new(directory)).await
 }
 
-/// Read the 8-byte little-endian record `name` in `directory`, `None` when it
-/// is absent.
+/// Read the revision record `name` in `directory`, `None` when it is absent.
+/// A record of the 8 bytes alone, from a server before the checksum, loads
+/// unchecked.
 ///
 /// # Errors
-/// Returns an I/O error or `InvalidData` if the record is not exactly eight bytes.
-pub async fn read_revision_record(directory: &str, name: &str) -> std::io::Result<Option<u64>> {
+/// Returns an I/O error, or `InvalidData` for a record of another length or
+/// one that does not match its checksum.
+pub async fn read_revision_record(
+    directory: &str,
+    name: &str,
+) -> std::io::Result<Option<RevisionRecord>> {
     let path = Path::new(directory).join(name);
-    match compio::fs::read(&path)
+    let bytes = match compio::fs::read(&path)
         .await
         .note_descriptor_exhaustion(|| format!("reading {}", path.display()))
     {
-        Ok(bytes) => {
-            let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{name} in {directory} is not an 8-byte record"),
-                )
-            })?;
-            Ok(Some(u64::from_le_bytes(bytes)))
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match bytes.split_first_chunk::<REVISION_LEN>() {
+        Some((revision, checksum))
+            if checksum.is_empty() || *checksum == crc32c::crc32c(revision).to_le_bytes() =>
+        {
+            Ok(Some(RevisionRecord {
+                revision: u64::from_le_bytes(*revision),
+                checked: !checksum.is_empty(),
+            }))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{name} in {directory} is not a valid revision record"),
+        )),
     }
 }
 
@@ -242,7 +275,6 @@ pub async fn configure_consumer_offsets_with_storage<S: DurableStorage, B: Messa
 /// The errors of [`configure_consumer_offsets_with_storage`], except the clamp one. Consumer
 /// recovery may already have seeded the partition when group recovery fails, so callers must
 /// discard a failed recovery.
-#[allow(clippy::too_many_lines)]
 pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: MessageBus>(
     storage: &S,
     partition: &mut IggyPartition<B>,
@@ -270,7 +302,8 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     let mut consumer_offsets = ConsumerOffsets::new();
     for offset in recovered_consumers.entries {
         seed_recovered_offset(partition, ConsumerKind::Consumer, &offset);
-        consumer_offsets.insert(offset.consumer_id as usize, offset);
+        let _: Option<ConsumerOffset> =
+            consumer_offsets.insert(offset.consumer_id as usize, offset);
     }
 
     let recovered_groups = load_partition_group_offsets(
@@ -285,7 +318,7 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
     let mut consumer_group_offsets = ConsumerGroupOffsets::new();
     for (group_id, offset) in recovered_groups.entries {
         seed_recovered_offset(partition, ConsumerKind::ConsumerGroup, &offset);
-        consumer_group_offsets.insert(group_id, offset);
+        let _: Option<ConsumerOffset> = consumer_group_offsets.insert(group_id, offset);
     }
 
     // A partition made before this kind existed has no directory for it. The checkpoint syncs
@@ -352,6 +385,16 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
         }
     }
     restore_emptied_marker(storage, partition).await?;
+    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
+    Ok(())
+}
+
+fn warn_offsets_over_limit<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    stream_id: usize,
+    topic_id: usize,
+    partition_id: usize,
+) {
     for kind in ConsumerKind::ALL {
         let count = partition.occupied_consumer_offset_count(kind);
         let limit = partition.consumer_offset_capacity_for(kind).limit();
@@ -367,7 +410,6 @@ pub async fn recover_consumer_offsets_with_storage<S: DurableStorage, B: Message
             );
         }
     }
-    Ok(())
 }
 
 /// Load the emptied-table marker, or remove it when the recovered table is not
@@ -549,7 +591,7 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
     // A descriptor cached by a replayed store would keep writing the replaced inode.
     partition.retire_consumer_offset_file(&offset.path);
     let Some(last_offset) = last_offset else {
-        delete_persisted_offset_with_storage(storage, &offset.path).await?;
+        let _: bool = delete_persisted_offset_with_storage(storage, &offset.path).await?;
         partition.forget_recovered_consumer_offset(offset.kind, offset.consumer_id);
         return Ok(());
     };
@@ -939,7 +981,10 @@ fn add_recovered_log<B: MessageBus>(
                 partition_id,
                 reason: PartitionRecoveryRefusal::ForeignChain { recorded },
             },
-            other => {
+            other @ (ChainError::Io(_)
+            | ChainError::Header
+            | ChainError::Record { .. }
+            | ChainError::NoDirectory) => {
                 error!(stream_id, topic_id, partition_id, error = %other, "failed to keep the recovered segment chain");
                 IggyError::CannotReadPartitions.into()
             }
@@ -1033,6 +1078,11 @@ async fn load_partition_group_offsets<S: DurableStorage>(
 /// sync) is transient I/O and stays node-fatal: a retried boot can still
 /// serve the partition, while fencing would quarantine healthy data (and at
 /// `replica_count = 1` tombstone the partition outright).
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only `SegmentSizeMismatchAtOpen` of `IggyError` refuses the partition, and every \
+              other error passes on as it is"
+)]
 fn hydrate_reopen_error(
     source: IggyError,
     partition_dir: &str,
@@ -1085,6 +1135,47 @@ mod tests {
         assert!(
             !temporary.exists(),
             "the failed rename must clean up its temporary file"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_flipped_bit_in_a_revision_record_when_reading_should_refuse_it() {
+        const CREATED_REVISION: u64 = 3;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().to_str().unwrap();
+        write_created_revision(directory, CREATED_REVISION)
+            .await
+            .unwrap();
+        let record = root.path().join(CREATED_REVISION_FILE);
+        let mut bytes = std::fs::read(&record).unwrap();
+        bytes[0] ^= 0b10;
+        std::fs::write(&record, bytes).unwrap();
+
+        let error = read_created_revision(directory).await.unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[compio::test]
+    async fn given_a_revision_record_without_a_checksum_when_reading_should_load_it() {
+        const CREATED_REVISION: u64 = 3;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(CREATED_REVISION_FILE),
+            CREATED_REVISION.to_le_bytes(),
+        )
+        .unwrap();
+
+        let record = read_revision_record(root.path().to_str().unwrap(), CREATED_REVISION_FILE)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            record,
+            Some(RevisionRecord {
+                revision: CREATED_REVISION,
+                checked: false,
+            })
         );
     }
 

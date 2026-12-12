@@ -55,10 +55,7 @@ async fn seed_a2a_user(
             println!("A2A user created successfully with ID: {}", user.id);
         }
         Err(e) => {
-            println!(
-                "Note: Could not create A2A user (may already exist): {:?}",
-                e
-            );
+            println!("Note: Could not create A2A user (may already exist): {e:?}");
         }
     }
     Ok(())
@@ -198,7 +195,8 @@ fn create_algorithm_confusion_jwt() -> String {
 
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some(TEST_KEY_ID.to_string());
-    let encoding_key = EncodingKey::from_secret(b"attacker-controlled-hmac-secret");
+    let encoding_key = EncodingKey::from_secret(b"attacker-controlled-hmac-secret")
+        .expect("create a key from the non-empty test secret");
 
     encode(&header, &claims, &encoding_key).unwrap()
 }
@@ -225,11 +223,11 @@ fn create_jwt_with_kid(kid: &str) -> String {
     encode(&header, &claims, &encoding_key).unwrap()
 }
 
-/// Create an IggyClient with the provided JWT token
-async fn create_client_with_jwt(http_addr: &str, token: String) -> iggy::prelude::IggyClient {
+/// Create an `IggyClient` with the provided JWT token
+fn create_client_with_jwt(http_addr: &str, token: String) -> iggy::prelude::IggyClient {
     IggyClientBuilder::new()
         .with_http()
-        .with_api_url(format!("http://{}", http_addr))
+        .with_api_url(format!("http://{http_addr}"))
         .with_jwt(token)
         .build()
         .expect("failed to build client")
@@ -262,11 +260,11 @@ async fn test_a2a_jwt_valid_token(harness: &TestHarness) {
         .expect("http address should be available");
 
     let token = create_valid_jwt(3600);
-    let client = create_client_with_jwt(&http_addr.to_string(), token).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), token);
 
     // get_streams() should succeed with valid JWT token
     let result = client.get_streams().await;
-    assert!(result.is_ok(), "Expected Ok, got {:?}", result);
+    assert!(result.is_ok(), "Expected Ok, got {result:?}");
 }
 
 /// Test that valid A2A JWT token with array audience allows access to API
@@ -285,11 +283,11 @@ async fn test_a2a_jwt_array_audience(harness: &TestHarness) {
         .expect("http address should be available");
 
     let token = create_valid_jwt_with_array_aud(3600);
-    let client = create_client_with_jwt(&http_addr.to_string(), token).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), token);
 
     // get_streams() should succeed with valid JWT token
     let result = client.get_streams().await;
-    assert!(result.is_ok(), "Expected Ok, got {:?}", result);
+    assert!(result.is_ok(), "Expected Ok, got {result:?}");
 }
 
 /// Test that expired A2A JWT token is rejected
@@ -307,21 +305,19 @@ async fn test_a2a_jwt_expired_token(harness: &TestHarness) {
         .expect("http address should be available");
 
     let token = create_expired_jwt();
-    let client = create_client_with_jwt(&http_addr.to_string(), token).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), token);
 
     // get_streams() should fail with Unauthenticated error
     let result = client.get_streams().await;
     assert!(
         result.is_err(),
-        "Expected Unauthenticated error, got {:?}",
-        result
+        "Expected Unauthenticated error, got {result:?}"
     );
     let err = result.unwrap_err();
     assert_eq!(
         err.as_code(),
         iggy::prelude::IggyError::Unauthenticated.as_code(),
-        "Expected Unauthenticated error, got {:?}",
-        err
+        "Expected Unauthenticated error, got {err:?}"
     );
 }
 
@@ -340,21 +336,19 @@ async fn test_a2a_jwt_unknown_issuer(harness: &TestHarness) {
         .expect("http address should be available");
 
     let token = create_unknown_issuer_jwt();
-    let client = create_client_with_jwt(&http_addr.to_string(), token).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), token);
 
     // get_streams() should fail with Unauthenticated error
     let result = client.get_streams().await;
     assert!(
         result.is_err(),
-        "Expected Unauthenticated error, got {:?}",
-        result
+        "Expected Unauthenticated error, got {result:?}"
     );
     let err = result.unwrap_err();
     assert_eq!(
         err.as_code(),
         iggy::prelude::IggyError::Unauthenticated.as_code(),
-        "Expected Unauthenticated error, got {:?}",
-        err
+        "Expected Unauthenticated error, got {err:?}"
     );
 }
 
@@ -381,28 +375,26 @@ async fn test_a2a_jwt_algorithm_confusion(harness: &TestHarness) {
     // Only then can the rejection below be attributed to the HMAC-vs-RSA
     // algorithm check rather than an incidental JWKS-fetch failure, which would
     // also surface as Unauthenticated and pass the assertion for the wrong reason.
-    let valid_client = create_client_with_jwt(&http_addr.to_string(), create_valid_jwt(3600)).await;
+    let valid_client = create_client_with_jwt(&http_addr.to_string(), create_valid_jwt(3600));
     assert!(
         valid_client.get_streams().await.is_ok(),
         "valid RS256 token must authenticate (JWKS reachable, kid resolvable)"
     );
 
     let token = create_algorithm_confusion_jwt();
-    let client = create_client_with_jwt(&http_addr.to_string(), token).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), token);
 
     // get_streams() should fail with Unauthenticated error
     let result = client.get_streams().await;
     assert!(
         result.is_err(),
-        "algorithm-confusion token must be rejected, got {:?}",
-        result
+        "algorithm-confusion token must be rejected, got {result:?}"
     );
     let err = result.unwrap_err();
     assert_eq!(
         err.as_code(),
         iggy::prelude::IggyError::Unauthenticated.as_code(),
-        "Expected Unauthenticated error, got {:?}",
-        err
+        "Expected Unauthenticated error, got {err:?}"
     );
 }
 
@@ -428,7 +420,7 @@ async fn test_a2a_jwt_refresh_rejected(harness: &TestHarness) {
     // Pre-set the A2A token as the client's bearer. `HttpClient`'s retry
     // middleware bridges the HTTP-listener warmup the readiness gate does not.
     let client = HttpClient::create(Arc::new(HttpClientConfig {
-        api_url: format!("http://{}", http_addr),
+        api_url: format!("http://{http_addr}"),
         jwt: Some(create_valid_jwt(3600)),
         ..HttpClientConfig::default()
     }))
@@ -447,15 +439,13 @@ async fn test_a2a_jwt_refresh_rejected(harness: &TestHarness) {
     let result = client.refresh_access_token().await;
     assert!(
         result.is_err(),
-        "trusted-issuer token must not be refreshable, got {:?}",
-        result
+        "trusted-issuer token must not be refreshable, got {result:?}"
     );
     let err = result.unwrap_err();
     assert_eq!(
         err.as_code(),
         iggy::prelude::IggyError::Unauthenticated.as_code(),
-        "Expected Unauthenticated error, got {:?}",
-        err
+        "Expected Unauthenticated error, got {err:?}"
     );
 }
 
@@ -476,7 +466,7 @@ async fn test_a2a_jwt_missing_token(harness: &TestHarness) {
     // Create client without JWT token
     let client = IggyClientBuilder::new()
         .with_http()
-        .with_api_url(format!("http://{}", http_addr))
+        .with_api_url(format!("http://{http_addr}"))
         .build()
         .expect("failed to build client");
 
@@ -484,15 +474,13 @@ async fn test_a2a_jwt_missing_token(harness: &TestHarness) {
     let result = client.get_streams().await;
     assert!(
         result.is_err(),
-        "Expected Unauthenticated error, got {:?}",
-        result
+        "Expected Unauthenticated error, got {result:?}"
     );
     let err = result.unwrap_err();
     assert_eq!(
         err.as_code(),
         iggy::prelude::IggyError::Unauthenticated.as_code(),
-        "Expected Unauthenticated error, got {:?}",
-        err
+        "Expected Unauthenticated error, got {err:?}"
     );
 }
 
@@ -517,12 +505,11 @@ async fn test_a2a_jwt_unknown_kid_does_not_amplify_jwks_fetch(harness: &TestHarn
     // the trusted issuer and would fetch its JWKS on every request if unbounded.
     let token = create_jwt_with_kid("novel-unknown-kid");
     for _ in 0..8 {
-        let client = create_client_with_jwt(&http_addr.to_string(), token.clone()).await;
+        let client = create_client_with_jwt(&http_addr.to_string(), token.clone());
         let result = client.get_streams().await;
         assert!(
             result.is_err(),
-            "unknown-kid token must be rejected, got {:?}",
-            result
+            "unknown-kid token must be rejected, got {result:?}"
         );
     }
 
@@ -551,7 +538,7 @@ async fn test_a2a_jwt_rejected_after_mapped_user_deleted(harness: &TestHarness) 
         .expect("server should be available")
         .http_addr()
         .expect("http address should be available");
-    let client = create_client_with_jwt(&http_addr.to_string(), create_valid_jwt(3600)).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), create_valid_jwt(3600));
     assert!(
         client.get_streams().await.is_ok(),
         "A2A token must authenticate before the delete"
@@ -609,7 +596,7 @@ async fn test_a2a_jwt_writes_follow_username_after_rename(harness: &TestHarness)
         .await
         .expect("grant manage_streams");
 
-    let client = create_client_with_jwt(&http_addr.to_string(), create_valid_jwt(3600)).await;
+    let client = create_client_with_jwt(&http_addr.to_string(), create_valid_jwt(3600));
     client
         .create_stream("a2a-before-rename", &StreamCreateOptions::default())
         .await

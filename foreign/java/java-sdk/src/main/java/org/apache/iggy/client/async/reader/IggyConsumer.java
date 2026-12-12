@@ -33,6 +33,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Function;
@@ -51,6 +52,9 @@ import java.util.function.Function;
  *       and {@link #shutdown()} moves the offset back to the last message handed over.
  * </ul>
  *
+ * <p>When a partition leaves the assignment, the consumer drops its held messages under {@code Manual} and
+ * {@code Auto}, as it does after a lost membership. Under {@code OnRead} it still hands them over.
+ *
  * <p>One caller at a time calls {@link #next()} or runs {@link #consume}.
  */
 public final class IggyConsumer {
@@ -63,7 +67,9 @@ public final class IggyConsumer {
     private long seeks;
     private ReceivedMessage uncounted;
     private CompletableFuture<ReceivedMessage> waiting;
-    private CompletableFuture<PolledMessages> reading;
+    // The wait of an IggyGeoConsumer for a held message, which hands nothing over.
+    private CompletableFuture<Void> arrival;
+    private CompletableFuture<PartitionReader.Entry> reading;
     private boolean waitingProcesses;
     private volatile boolean stopping;
     private CompletableFuture<Void> loop = CompletableFuture.completedFuture(null);
@@ -98,6 +104,46 @@ public final class IggyConsumer {
         loop = done;
         step(handler, done);
         return done;
+    }
+
+    /**
+     * Hands the next held message over at once, as {@link #next()} does, or returns empty when the consumer holds none.
+     * An {@link IggyGeoConsumer} takes a message only when it yields it, so the messages that it does not yield stay
+     * uncounted.
+     */
+    synchronized Optional<ReceivedMessage> poll() {
+        countUncounted();
+        dropUndeliverable();
+        if (stopping || held.isEmpty()) {
+            return Optional.empty();
+        }
+        ReceivedMessage message = handOver(held.peekFirst());
+        if (after == CommitAfter.PROCESSING) {
+            uncounted = message;
+        }
+        return Optional.of(message);
+    }
+
+    /**
+     * Completes once the consumer holds a message for {@link #poll()}, and fails with the error of a read. It hands
+     * nothing over, and a cancel leaves the batch of its read in the reader.
+     */
+    synchronized CompletableFuture<Void> awaitHeld() {
+        CompletableFuture<Void> result = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                synchronized (IggyConsumer.this) {
+                    boolean cancelled = super.cancel(mayInterruptIfRunning);
+                    if (cancelled && arrival == this && reading != null && (waiting == null || waiting.isDone())) {
+                        reading.cancel(false);
+                    }
+                    return cancelled;
+                }
+            }
+        };
+        arrival = result;
+        resumeArrival();
+        return result;
     }
 
     /** See {@link PartitionReader#commit}. */
@@ -151,6 +197,9 @@ public final class IggyConsumer {
         synchronized (this) {
             if (waiting != null && !waiting.isDone()) {
                 waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
+            }
+            if (arrival != null && !arrival.isDone()) {
+                arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
             }
             running = loop;
         }
@@ -246,10 +295,7 @@ public final class IggyConsumer {
             waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
             return;
         }
-        while (!held.isEmpty()
-                && held.peekFirst().index == held.peekFirst().batch.messages().size()) {
-            held.pollFirst();
-        }
+        dropUndeliverable();
         if (!held.isEmpty()) {
             CompletableFuture<ReceivedMessage> result = waiting;
             waiting = null;
@@ -260,6 +306,28 @@ public final class IggyConsumer {
             result.complete(message);
             return;
         }
+        read();
+    }
+
+    private void resumeArrival() {
+        if (arrival == null || arrival.isDone()) {
+            return;
+        }
+        if (stopping) {
+            arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
+            return;
+        }
+        dropUndeliverable();
+        if (!held.isEmpty()) {
+            CompletableFuture<Void> ready = arrival;
+            arrival = null;
+            ready.complete(null);
+            return;
+        }
+        read();
+    }
+
+    private void read() {
         if (reading != null) {
             return;
         }
@@ -267,22 +335,42 @@ public final class IggyConsumer {
         reading.whenComplete(this::receiveBatch);
     }
 
+    /**
+     * Drops the batches at the head of {@link #held} that have no message to hand over. Under Manual and Auto these
+     * include the batches of an earlier generation: the owner after it reads from the stored offset, so their messages
+     * would arrive twice. Under OnRead the server already stored them, so they are still handed over.
+     */
+    private void dropUndeliverable() {
+        while (!held.isEmpty() && !deliverable(held.peekFirst())) {
+            held.pollFirst();
+        }
+    }
+
+    private boolean deliverable(Held next) {
+        return next.index < next.batch.messages().size()
+                && (reader.commitsOnRead() || next.generation == reader.partitionGeneration(next.batch.partitionId()));
+    }
+
     /** The reader hands a batch of a sought partition over before it applies the seek, so the batch waits for it. */
-    private synchronized void receiveBatch(PolledMessages next, Throwable error) {
+    private synchronized void receiveBatch(PartitionReader.Entry next, Throwable error) {
         reading = null;
         if (error != null) {
             if (waiting != null) {
                 waiting.completeExceptionally(unwrap(error));
             }
+            if (arrival != null) {
+                arrival.completeExceptionally(unwrap(error));
+            }
             return;
         }
-        Parked kept = parked.get(next.partitionId());
+        Parked kept = parked.get(next.partition());
         if (kept != null) {
             kept.batches().add(new Held(next));
         } else {
             held.addLast(new Held(next));
         }
         resumeTake();
+        resumeArrival();
     }
 
     private synchronized void applied(long partitionId, long seek, boolean moved) {
@@ -298,6 +386,7 @@ public final class IggyConsumer {
             parked.remove(partitionId);
             held.addAll(kept.batches());
             resumeTake();
+            resumeArrival();
         }
     }
 
@@ -310,14 +399,15 @@ public final class IggyConsumer {
                 batch.messages().get(at),
                 checkpoint,
                 at == batch.messages().size() - 1);
-        reader.deliverMessage(checkpoint);
+        reader.deliverMessage(checkpoint, next.generation);
         if (after == CommitAfter.DELIVERY) {
             reader.countDelivered(checkpoint, 1, message.endsBatch());
         }
         return message;
     }
 
-    private void countUncounted() {
+    /** Under {@link CommitAfter#PROCESSING}, counts the message that {@link #next()} handed over last. */
+    synchronized void countUncounted() {
         if (uncounted != null) {
             ReceivedMessage message = uncounted;
             uncounted = null;
@@ -325,13 +415,15 @@ public final class IggyConsumer {
         }
     }
 
-    /** A batch and the index of its next message to hand over. */
+    /** A batch, the generation that read it, and the index of its next message to hand over. */
     private static final class Held {
         private final PolledMessages batch;
+        private final long generation;
         private int index;
 
-        private Held(PolledMessages batch) {
-            this.batch = batch;
+        private Held(PartitionReader.Entry entry) {
+            this.batch = entry.batch();
+            this.generation = entry.generation();
         }
     }
 

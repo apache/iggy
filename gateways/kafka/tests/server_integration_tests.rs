@@ -15,6 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Tests `read_frame` over a real TCP connection: a valid frame, the invalid lengths it refuses,
+//! and a pipelined frame that it leaves for the next read.
+#![expect(
+    clippy::expect_used,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
+
 #[path = "common/codec.rs"]
 mod codec;
 

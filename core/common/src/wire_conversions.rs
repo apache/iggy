@@ -21,27 +21,54 @@
 //! Collection conversions (`Vec<T>`) and tuple conversions use free functions instead,
 //! since neither the container nor the wire type is local.
 
+use crate::types::metadata_changes::mirror_wire_enum;
 use crate::{
-    CacheMetrics, CacheMetricsKey, ClientInfo, ClientInfoDetails, ClusterMetadata, ClusterNode,
-    ClusterNodeRole, ClusterNodeStatus, Consumer, ConsumerGroup, ConsumerGroupDetails,
-    ConsumerGroupInfo, ConsumerGroupMember, ConsumerOffsetInfo, GlobalPermissions, HeaderKey,
-    HeaderKind, HeaderValue, IdKind, Identifier, IdentityInfo, IggyByteSize, IggyError,
-    OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET,
-    OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec, OptionValue, OptionsProvenance, OptionsScope,
-    Page, PageCursor, Partition, Permissions, PersonalAccessTokenInfo, RawPersonalAccessToken,
-    ResourceOptions, Stats, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
+    ActivateRelease, AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission,
+    ClientInfo, ClientInfoDetails, ClusterActivationBlocker, ClusterActivationBlockerReason,
+    ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
+    ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMetadataTransition,
+    ClusterMutation, ClusterNode, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole,
+    ClusterNodeStatus, ClusterNodeStop, ClusterObservation, ClusterObserverRole, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
+    ClusterReachability, ClusterRequestId, ClusterStoreBlocker, ClusterUid, Consumer,
+    ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
+    ConsumerOffsetInfo, EvacuateClusterNode, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue,
+    IdKind, Identifier, IdentityInfo, IggyByteSize, IggyDuration, IggyError, MaintainClusterNode,
+    MemberObservation, MoveClusterPartition, OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY,
+    OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec,
+    OptionValue, OptionsProvenance, OptionsScope, Page, PageCursor, Partition, Permissions,
+    PersonalAccessTokenInfo, PromoteMetadataVoters, RawPersonalAccessToken,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ResourceOptions, Stats,
+    StorageIncarnation, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
     TopicPermissions, TransportEndpoints, UserInfo, UserInfoDetails, UserStatus, descriptors_for,
 };
 use bytes::{BufMut, BytesMut};
+use iggy_binary_protocol::primitives::cluster::{
+    NO_ANSWER_AGE, NO_NODE, WireClusterBlocker, WireClusterObservation, WireClusterOperationKind,
+    WireClusterOperationState, WireCommittedRole, WireGroupMovePhase, WireMemberIntent,
+    WireNodeEndpoint, WireNodeStopKind, WireObserverRole, WirePlacementPhase, WireReachability,
+    choices,
+};
 use iggy_binary_protocol::primitives::options::{MAX_OPTIONS, MAX_OPTIONS_BYTES, WireOptions};
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
+};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireClusterOperationSelector,
+    WireMovePartition, WirePromoteMetadataVoters,
 };
 use iggy_binary_protocol::responses::clients::client_response::{
     ClientResponse, ConsumerGroupInfoResponse,
 };
 use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
+use iggy_binary_protocol::responses::cluster::{
+    ClusterGroupProgressResponse, ClusterMemberResponse, ClusterMembersResponse,
+    ClusterOperationResponse, ManageClusterResponse, WireActivationBlockerReason,
+    WireActivationStatus, WireMetadataTransitionStatus, WireOperationGroup, WirePlacementStatus,
+};
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
@@ -54,6 +81,7 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 };
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -62,7 +90,7 @@ use iggy_binary_protocol::responses::topics::get_topic::{GetTopicResponse, Parti
 use iggy_binary_protocol::responses::users::UserDetailsResponse;
 use iggy_binary_protocol::responses::users::login_user::IdentityResponse;
 use iggy_binary_protocol::responses::users::user_response::UserResponse;
-use iggy_binary_protocol::{WireConsumer, WireIdentifier, WireUserHeaderIterator};
+use iggy_binary_protocol::{WireConsumer, WireIdentifier, WireName, WireUserHeaderIterator};
 use std::collections::{BTreeMap, HashMap};
 
 /// Sentinel value in the wire protocol indicating no authenticated user.
@@ -120,6 +148,10 @@ impl TryFrom<GetStreamResponse> for StreamDetails {
 
 /// A wire page with each item converted by `convert`. The items keep the
 /// order of the server.
+///
+/// # Errors
+///
+/// The first error that `convert` returns.
 pub fn page_from_wire<W, T>(
     page: PageResponse<W>,
     convert: impl FnMut(W) -> Result<T, IggyError>,
@@ -294,6 +326,7 @@ impl From<ClientDetailsResponse> for ClientInfoDetails {
     }
 }
 
+/// The clients of a `GetClients` reply, sorted by client id.
 pub fn clients_from_wire(w: GetClientsResponse) -> Vec<ClientInfo> {
     let mut clients: Vec<ClientInfo> = w.clients.into_iter().map(ClientInfo::from).collect();
     clients.sort_by_key(|c| c.client_id);
@@ -375,6 +408,7 @@ impl From<PersonalAccessTokenResponse> for PersonalAccessTokenInfo {
     }
 }
 
+/// The tokens of a `GetPersonalAccessTokens` reply, sorted by name.
 pub fn personal_access_tokens_from_wire(
     w: GetPersonalAccessTokensResponse,
 ) -> Vec<PersonalAccessTokenInfo> {
@@ -399,7 +433,7 @@ impl From<RawPersonalAccessTokenResponse> for RawPersonalAccessToken {
 // System - Stats
 // ---------------------------------------------------------------------------
 
-fn cache_metric_from_wire(w: CacheMetricEntry) -> (CacheMetricsKey, CacheMetrics) {
+const fn cache_metric_from_wire(w: &CacheMetricEntry) -> (CacheMetricsKey, CacheMetrics) {
     (
         CacheMetricsKey {
             stream_id: w.stream_id,
@@ -416,11 +450,8 @@ fn cache_metric_from_wire(w: CacheMetricEntry) -> (CacheMetricsKey, CacheMetrics
 
 impl From<StatsResponse> for Stats {
     fn from(w: StatsResponse) -> Self {
-        let cache_metrics: HashMap<CacheMetricsKey, CacheMetrics> = w
-            .cache_metrics
-            .into_iter()
-            .map(cache_metric_from_wire)
-            .collect();
+        let cache_metrics: HashMap<CacheMetricsKey, CacheMetrics> =
+            w.cache_metrics.iter().map(cache_metric_from_wire).collect();
         Self {
             process_id: w.process_id,
             cpu_usage: w.cpu_usage,
@@ -512,12 +543,598 @@ impl TryFrom<ClusterMetadataResponse> for ClusterMetadata {
     }
 }
 
+impl From<ClusterIdentityResponse> for ClusterIdentity {
+    fn from(wire: ClusterIdentityResponse) -> Self {
+        Self {
+            name: wire.name,
+            geo_origin: Some(wire.geo_origin).filter(|origin| !origin.is_empty()),
+            cluster_uid: wire.cluster_uid.map(ClusterUid::from),
+        }
+    }
+}
+
+impl From<ClusterIdentity> for ClusterIdentityResponse {
+    fn from(identity: ClusterIdentity) -> Self {
+        Self {
+            name: identity.name,
+            geo_origin: identity.geo_origin.unwrap_or_default(),
+            cluster_uid: identity.cluster_uid.map(u128::from),
+            predecessors: Vec::new(),
+        }
+    }
+}
+
 /// Helper to convert a `ClusterMetadataResponse` into domain `ClusterMetadata`.
-/// Errors if node role or status codes are unrecognized.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidCommand`] when a node has an unknown role or status
+/// code.
 pub fn cluster_metadata_from_wire(
     w: ClusterMetadataResponse,
 ) -> Result<ClusterMetadata, IggyError> {
     ClusterMetadata::try_from(w)
+}
+
+// ---------------------------------------------------------------------------
+// System - Cluster membership
+// ---------------------------------------------------------------------------
+
+mirror_wire_enum!(ClusterMemberIntent, WireMemberIntent, Voter, Learner);
+mirror_wire_enum!(
+    ClusterCommittedRole,
+    WireCommittedRole,
+    None,
+    Voter,
+    Learner
+);
+mirror_wire_enum!(
+    ClusterReachability,
+    WireReachability,
+    Unknown,
+    Reachable,
+    Unreachable
+);
+mirror_wire_enum!(
+    ClusterObserverRole,
+    WireObserverRole,
+    Unknown,
+    Primary,
+    Backup,
+    Learner
+);
+mirror_wire_enum!(
+    ClusterOperationKind,
+    WireClusterOperationKind,
+    Admission,
+    PartitionMove,
+    Evacuation,
+    Redistribution,
+    Replacement,
+    Maintenance,
+    MetadataMembership,
+    ReleaseActivation
+);
+mirror_wire_enum!(
+    ClusterOperationState,
+    WireClusterOperationState,
+    Pending,
+    Bound,
+    Cancelled,
+    Expired,
+    InProgress,
+    Completed,
+    Abandoned
+);
+mirror_wire_enum!(
+    ClusterOperationBlocker,
+    WireClusterBlocker,
+    None,
+    AwaitingJoiner,
+    Expired,
+    NoEligibleDestination,
+    FailureBudget,
+    GroupBusy,
+    AwaitingMetadataMembership,
+    AwaitingMoves,
+    StorageUnknown,
+    HistoryFull,
+    PrimaryDuties,
+    UnavailableVoter,
+    RackLoss,
+    UniqueRepairSource,
+    StoreDuty,
+    ConfigurationEpochExhausted
+);
+mirror_wire_enum!(
+    ClusterPlacementPhase,
+    WirePlacementPhase,
+    AwaitingMetadataMembership,
+    Moving,
+    Completed,
+    Cancelled,
+    Maintaining
+);
+
+impl From<WireNodeEndpoint> for ClusterNodeEndpoint {
+    fn from(w: WireNodeEndpoint) -> Self {
+        Self {
+            name: w.name.to_string(),
+            ip: w.ip.to_string(),
+            tcp: w.tcp,
+            quic: w.quic,
+            http: w.http,
+            websocket: w.websocket,
+            replica: w.replica,
+        }
+    }
+}
+
+impl TryFrom<&ClusterNodeEndpoint> for WireNodeEndpoint {
+    type Error = IggyError;
+
+    fn try_from(endpoint: &ClusterNodeEndpoint) -> Result<Self, Self::Error> {
+        Ok(Self {
+            name: WireName::new(endpoint.name.as_str()).map_err(|_| IggyError::InvalidFormat)?,
+            ip: WireName::new(endpoint.ip.as_str()).map_err(|_| IggyError::InvalidFormat)?,
+            tcp: endpoint.tcp,
+            quic: endpoint.quic,
+            http: endpoint.http,
+            websocket: endpoint.websocket,
+            replica: endpoint.replica,
+        })
+    }
+}
+
+impl TryFrom<WireClusterObservation> for ClusterObservation {
+    type Error = IggyError;
+
+    fn try_from(w: WireClusterObservation) -> Result<Self, Self::Error> {
+        Ok(Self {
+            observer: ClusterNodeId::try_from(w.observer)?,
+            observer_role: w.observer_role.into(),
+            metadata_view: w.metadata_view,
+            configuration_epoch: w.configuration_epoch,
+            served_at: w.served_at_us.into(),
+        })
+    }
+}
+
+impl TryFrom<ClusterMemberResponse> for ClusterMember {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterMemberResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            node_id: ClusterNodeId::try_from(w.node_id)?,
+            endpoint: w.endpoint.into(),
+            rack: w.rack.map(|rack| rack.to_string()),
+            intent: w.intent.into(),
+            committed_role: w.committed_role.into(),
+            storage_incarnation: StorageIncarnation::from(w.storage_incarnation),
+            observation: MemberObservation {
+                reachability: w.reachability.into(),
+                ready: w.ready,
+                answer_age: (w.answer_age_us != NO_ANSWER_AGE)
+                    .then(|| IggyDuration::from(w.answer_age_us)),
+            },
+        })
+    }
+}
+
+impl TryFrom<ClusterMembersResponse> for ClusterMembers {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterMembersResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            cluster_id: w.cluster_id,
+            revision: w.revision,
+            observation: w.observation.try_into()?,
+            active_operation: (w.active_operation != 0).then_some(w.active_operation),
+            members: page_from_wire(w.members, ClusterMember::try_from)?,
+        })
+    }
+}
+
+impl TryFrom<WireOperationGroup> for ClusterGroupProgress {
+    type Error = IggyError;
+
+    fn try_from(group: WireOperationGroup) -> Result<Self, Self::Error> {
+        match group {
+            WireOperationGroup::Partition(progress) => Self::try_from(progress),
+            WireOperationGroup::Activation {
+                progress,
+                barrier_op,
+                crossed,
+            } => Ok(Self {
+                activation: Some(ClusterGroupActivation {
+                    barrier_op,
+                    crossed,
+                }),
+                ..Self::try_from(progress)?
+            }),
+        }
+    }
+}
+
+impl TryFrom<ClusterGroupProgressResponse> for ClusterGroupProgress {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterGroupProgressResponse) -> Result<Self, Self::Error> {
+        let movement = w.movement;
+        let phase = move_phase(movement.phase);
+        Ok(Self {
+            namespace: w.namespace,
+            created_revision: w.created_revision,
+            view: w.view,
+            commit: w.commit,
+            age: IggyDuration::from(w.age_us),
+            stale: w.stale,
+            activation: None,
+            movement: phase
+                .map(|phase| -> Result<ClusterGroupMovement, IggyError> {
+                    Ok(ClusterGroupMovement {
+                        phase,
+                        operation_id: movement.operation_id,
+                        target_epoch: movement.target_epoch,
+                        target_nodes: nodes_from_mask(movement.target_nodes)?,
+                        primary_node: optional_node(movement.primary_node)?,
+                        cut_op: movement.cut_op,
+                        confirm_op: movement.confirm_op,
+                        witnesses_needed: movement.witnesses_needed,
+                        witnesses_present: nodes_from_mask(movement.witnesses_present)?,
+                        missing_nodes: nodes_from_mask(movement.missing_nodes)?,
+                        released_nodes: nodes_from_mask(movement.released_nodes)?,
+                        store_blocker: movement
+                            .store_blocker
+                            .map(|(node, reason)| {
+                                ClusterNodeId::try_from(node)
+                                    .map(|node| ClusterStoreBlocker { node, reason })
+                            })
+                            .transpose()?,
+                    })
+                })
+                .transpose()?,
+        })
+    }
+}
+
+impl TryFrom<WireMetadataTransitionStatus> for ClusterMetadataTransition {
+    type Error = IggyError;
+
+    fn try_from(w: WireMetadataTransitionStatus) -> Result<Self, Self::Error> {
+        Ok(Self {
+            phase: move_phase(w.phase).ok_or(IggyError::InvalidCommand)?,
+            target_epoch: w.target_epoch,
+            source_voters: nodes_from_mask(w.source_voters)?,
+            target_voters: nodes_from_mask(w.target_voters)?,
+            primary_node: ClusterNodeId::try_from(w.primary_node)?,
+            staged_nodes: nodes_from_mask(w.staged_nodes)?,
+            cut_op: w.cut_op,
+            confirm_op: w.confirm_op,
+        })
+    }
+}
+
+impl TryFrom<WirePlacementStatus> for ClusterPlacementStatus {
+    type Error = IggyError;
+
+    fn try_from(w: WirePlacementStatus) -> Result<Self, Self::Error> {
+        let choices = [
+            (choices::CANCEL, ClusterOperationChoice::Cancel),
+            (choices::WAIT, ClusterOperationChoice::Wait),
+            (choices::ADD_NODE, ClusterOperationChoice::AddNode),
+            (choices::RESTORE_NODE, ClusterOperationChoice::RestoreNode),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| w.choices & bit != 0)
+        .map(|(_, choice)| choice)
+        .collect();
+        let stop = match w.stop.kind {
+            WireNodeStopKind::None => None,
+            WireNodeStopKind::Removed => Some(ClusterNodeStop::Removed {
+                node_id: ClusterNodeId::try_from(w.stop.node)?,
+                incarnation: StorageIncarnation::from(w.stop.incarnation),
+                decided_op: w.stop.decided_op,
+            }),
+            WireNodeStopKind::Assessed => Some(ClusterNodeStop::Assessed {
+                node_id: ClusterNodeId::try_from(w.stop.node)?,
+                safe: w.stop.safe,
+                primaries: w.stop.primaries,
+                revision: w.stop.decided_op,
+            }),
+        };
+        Ok(Self {
+            phase: w.phase.into(),
+            operation_revision: w.operation_revision,
+            subject_nodes: nodes_from_mask(w.subject_nodes)?,
+            awaiting_voters: nodes_from_mask(w.awaiting_voters)?,
+            groups_remaining: w.groups_remaining,
+            moves_in_flight: w.moves_in_flight,
+            moves_started: w.moves_started,
+            moves_completed: w.moves_completed,
+            moves_abandoned: w.moves_abandoned,
+            last_progress_op: w.last_progress_op,
+            blocked_group: w.blocked_group,
+            blocked_node: optional_node(w.blocked_node)?,
+            choices,
+            cancellable: w.cancellable,
+            stop,
+        })
+    }
+}
+
+const fn move_phase(phase: WireGroupMovePhase) -> Option<ClusterGroupMovePhase> {
+    match phase {
+        WireGroupMovePhase::None => None,
+        WireGroupMovePhase::Planned => Some(ClusterGroupMovePhase::Planned),
+        WireGroupMovePhase::Staging => Some(ClusterGroupMovePhase::Staging),
+        WireGroupMovePhase::CutCommitted => Some(ClusterGroupMovePhase::CutCommitted),
+        WireGroupMovePhase::Confirmed => Some(ClusterGroupMovePhase::Confirmed),
+        WireGroupMovePhase::Completed => Some(ClusterGroupMovePhase::Completed),
+        WireGroupMovePhase::Abandoned => Some(ClusterGroupMovePhase::Abandoned),
+    }
+}
+
+fn nodes_from_mask(mask: u32) -> Result<Vec<ClusterNodeId>, IggyError> {
+    (0..u32::BITS)
+        .filter(|bit| mask & (1 << bit) != 0)
+        .map(|bit| {
+            ClusterNodeId::try_from(u8::try_from(bit).map_err(|_| IggyError::InvalidCommand)?)
+        })
+        .collect()
+}
+
+fn optional_node(node: u8) -> Result<Option<ClusterNodeId>, IggyError> {
+    if node == NO_NODE {
+        return Ok(None);
+    }
+    ClusterNodeId::try_from(node).map(Some)
+}
+
+impl TryFrom<ClusterOperationResponse> for ClusterOperation {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterOperationResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            operation_id: w.operation_id,
+            request_id: ClusterRequestId::try_from(w.request_id)?,
+            kind: w.kind.into(),
+            state: w.state.into(),
+            revision: w.revision,
+            node_id: ClusterNodeId::try_from(w.node_id)?,
+            created_at: w.created_at_us.into(),
+            expires_at: w.expires_at_us.into(),
+            updated_op: w.updated_op,
+            bound_incarnation: StorageIncarnation::from(w.bound_incarnation),
+            blocker: w.blocker.into(),
+            observation: w.observation.try_into()?,
+            placement: w
+                .placement
+                .map(ClusterPlacementStatus::try_from)
+                .transpose()?,
+            metadata: w
+                .metadata
+                .map(ClusterMetadataTransition::try_from)
+                .transpose()?,
+            activation: w
+                .activation
+                .map(ClusterActivationStatus::try_from)
+                .transpose()?,
+            groups: page_from_wire(w.groups, ClusterGroupProgress::try_from)?,
+        })
+    }
+}
+
+impl From<ClusterOperationSelector> for WireClusterOperationSelector {
+    fn from(selector: ClusterOperationSelector) -> Self {
+        match selector {
+            ClusterOperationSelector::Active => Self::Active,
+            ClusterOperationSelector::Operation(operation_id) => Self::Operation(operation_id),
+            ClusterOperationSelector::Request(request_id) => Self::Request(request_id.into()),
+        }
+    }
+}
+
+impl TryFrom<&AdmitClusterNode> for ManageClusterRequest {
+    type Error = IggyError;
+
+    fn try_from(admit: &AdmitClusterNode) -> Result<Self, Self::Error> {
+        Ok(Self {
+            request_id: admit.request_id.into(),
+            expected_revision: admit.expected_revision,
+            action: WireClusterAction::AdmitNode(WireAdmitNode {
+                requested_slot: admit.requested_slot.map(u8::from),
+                endpoint: WireNodeEndpoint::try_from(&admit.endpoint)?,
+                rack: admit
+                    .rack
+                    .as_deref()
+                    .map(WireName::new)
+                    .transpose()
+                    .map_err(|_| IggyError::InvalidFormat)?,
+                grant_verifier: *admit.grant_verifier.as_bytes(),
+                expires_at_us: admit.expires_at.as_micros(),
+            }),
+        })
+    }
+}
+
+impl From<&CancelClusterAdmission> for ManageClusterRequest {
+    fn from(cancel: &CancelClusterAdmission) -> Self {
+        Self {
+            request_id: cancel.request_id.into(),
+            expected_revision: cancel.expected_revision,
+            action: WireClusterAction::CancelAdmission {
+                operation_id: cancel.operation_id,
+            },
+        }
+    }
+}
+
+impl From<&MoveClusterPartition> for ManageClusterRequest {
+    fn from(movement: &MoveClusterPartition) -> Self {
+        Self {
+            request_id: movement.request_id.into(),
+            expected_revision: movement.expected_revision,
+            action: WireClusterAction::MovePartition(WireMovePartition {
+                stream_id: movement.stream_id,
+                topic_id: movement.topic_id,
+                partition_id: movement.partition_id,
+                target_nodes: movement
+                    .target_nodes
+                    .iter()
+                    .copied()
+                    .map(u8::from)
+                    .collect(),
+                primary_node: movement.primary_node.into(),
+            }),
+        }
+    }
+}
+
+impl From<&EvacuateClusterNode> for ManageClusterRequest {
+    fn from(evacuation: &EvacuateClusterNode) -> Self {
+        Self {
+            request_id: evacuation.request_id.into(),
+            expected_revision: evacuation.expected_revision,
+            action: WireClusterAction::EvacuateNode {
+                node: evacuation.node_id.into(),
+            },
+        }
+    }
+}
+
+impl From<&RedistributeClusterNodes> for ManageClusterRequest {
+    fn from(redistribution: &RedistributeClusterNodes) -> Self {
+        Self {
+            request_id: redistribution.request_id.into(),
+            expected_revision: redistribution.expected_revision,
+            action: WireClusterAction::RedistributeNodes {
+                nodes: redistribution
+                    .node_ids
+                    .iter()
+                    .copied()
+                    .map(u8::from)
+                    .collect(),
+            },
+        }
+    }
+}
+
+impl From<&ReplaceClusterNode> for ManageClusterRequest {
+    fn from(replacement: &ReplaceClusterNode) -> Self {
+        Self {
+            request_id: replacement.request_id.into(),
+            expected_revision: replacement.expected_revision,
+            action: WireClusterAction::ReplaceNode {
+                node: replacement.node_id.into(),
+                spare: replacement.spare_node_id.into(),
+            },
+        }
+    }
+}
+
+impl From<&MaintainClusterNode> for ManageClusterRequest {
+    fn from(maintenance: &MaintainClusterNode) -> Self {
+        Self {
+            request_id: maintenance.request_id.into(),
+            expected_revision: maintenance.expected_revision,
+            action: WireClusterAction::MaintainNode {
+                node: maintenance.node_id.into(),
+            },
+        }
+    }
+}
+
+impl From<&PromoteMetadataVoters> for ManageClusterRequest {
+    fn from(promotion: &PromoteMetadataVoters) -> Self {
+        Self {
+            request_id: promotion.request_id.into(),
+            expected_revision: promotion.expected_revision,
+            action: WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                nodes: promotion.nodes.iter().copied().map(u8::from).collect(),
+                primary_node: promotion.primary_node.into(),
+            }),
+        }
+    }
+}
+
+mirror_wire_enum!(
+    ClusterActivationBlockerReason,
+    WireActivationBlockerReason,
+    Readiness,
+    DurableCrossing
+);
+
+impl TryFrom<WireActivationStatus> for ClusterActivationStatus {
+    type Error = IggyError;
+
+    fn try_from(activation: WireActivationStatus) -> Result<Self, Self::Error> {
+        let blocker = activation
+            .blocker
+            .map(|blocker| {
+                Ok::<_, IggyError>(ClusterActivationBlocker {
+                    reason: blocker.reason.into(),
+                    namespace: blocker.namespace,
+                    incarnation: blocker.incarnation,
+                    configuration_epoch: blocker.configuration_epoch,
+                    node_id: ClusterNodeId::try_from(blocker.node_id)?,
+                    storage_incarnation: StorageIncarnation::from(blocker.storage_incarnation),
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            source_level: activation.source_level,
+            target_level: activation.target_level,
+            groups_total: activation.groups_total,
+            groups_crossed: activation.groups_crossed,
+            used_entries: activation.used_entries,
+            reserved_entries: activation.reserved_entries,
+            remaining_entries: activation.remaining_entries,
+            used_bytes: activation.used_bytes,
+            reserved_bytes: activation.reserved_bytes,
+            remaining_bytes: activation.remaining_bytes,
+            blocker,
+        })
+    }
+}
+
+impl From<&ActivateRelease> for ManageClusterRequest {
+    fn from(request: &ActivateRelease) -> Self {
+        Self {
+            request_id: request.request_id.into(),
+            expected_revision: request.expected_revision,
+            action: WireClusterAction::ActivateRelease {
+                source_level: request.source_level,
+                target_level: request.target_level,
+            },
+        }
+    }
+}
+
+impl From<&RemoveMetadataVoter> for ManageClusterRequest {
+    fn from(removal: &RemoveMetadataVoter) -> Self {
+        Self {
+            request_id: removal.request_id.into(),
+            expected_revision: removal.expected_revision,
+            action: WireClusterAction::RemoveMetadataVoter {
+                node: removal.node.into(),
+                primary_node: removal.primary_node.into(),
+            },
+        }
+    }
+}
+
+impl TryFrom<ManageClusterResponse> for ClusterMutation {
+    type Error = IggyError;
+
+    fn try_from(w: ManageClusterResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            operation_id: w.operation_id,
+            revision: w.revision,
+            node_id: ClusterNodeId::try_from(w.node_id)?,
+            existing: w.existing,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +1157,11 @@ impl TryFrom<&WireIdentifier> for Identifier {
 // ---------------------------------------------------------------------------
 
 /// Convert a domain `Identifier` to `WireIdentifier`.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidIdentifier`] when the value does not match its kind,
+/// or a name does not fit a wire identifier.
 pub fn identifier_to_wire(
     id: &crate::Identifier,
 ) -> Result<iggy_binary_protocol::WireIdentifier, IggyError> {
@@ -557,6 +1179,10 @@ pub fn identifier_to_wire(
 }
 
 /// Convert a domain `Consumer` to `WireConsumer`.
+///
+/// # Errors
+///
+/// The error of [`identifier_to_wire`] for the consumer id.
 pub fn consumer_to_wire(consumer: &Consumer) -> Result<WireConsumer, IggyError> {
     let wire_id = identifier_to_wire(&consumer.id)?;
     Ok(WireConsumer {
@@ -566,7 +1192,8 @@ pub fn consumer_to_wire(consumer: &Consumer) -> Result<WireConsumer, IggyError> 
 }
 
 /// Convert a domain `PollingStrategy` to `WirePollingStrategy`.
-pub fn polling_strategy_to_wire(
+#[must_use]
+pub const fn polling_strategy_to_wire(
     strategy: &crate::PollingStrategy,
 ) -> iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy {
     iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy {
@@ -576,6 +1203,11 @@ pub fn polling_strategy_to_wire(
 }
 
 /// Convert a domain `Partitioning` to `WirePartitioning`.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidCommand`] when a partition id value holds fewer than
+/// 4 bytes.
 pub fn partitioning_to_wire(
     partitioning: &crate::Partitioning,
 ) -> Result<iggy_binary_protocol::primitives::partitioning::WirePartitioning, IggyError> {
@@ -617,7 +1249,7 @@ impl From<WireGlobalPermissions> for GlobalPermissions {
     }
 }
 
-fn wire_topic_permissions_to_domain(w: WireTopicPermissions) -> (usize, TopicPermissions) {
+const fn wire_topic_permissions_to_domain(w: &WireTopicPermissions) -> (usize, TopicPermissions) {
     (
         w.topic_id as usize,
         TopicPermissions {
@@ -629,13 +1261,13 @@ fn wire_topic_permissions_to_domain(w: WireTopicPermissions) -> (usize, TopicPer
     )
 }
 
-fn wire_stream_permissions_to_domain(w: WireStreamPermissions) -> (usize, StreamPermissions) {
+fn wire_stream_permissions_to_domain(w: &WireStreamPermissions) -> (usize, StreamPermissions) {
     let topics: Option<BTreeMap<usize, TopicPermissions>> = if w.topics.is_empty() {
         None
     } else {
         Some(
             w.topics
-                .into_iter()
+                .iter()
                 .map(wire_topic_permissions_to_domain)
                 .collect(),
         )
@@ -661,7 +1293,7 @@ impl From<WirePermissions> for Permissions {
         } else {
             Some(
                 w.streams
-                    .into_iter()
+                    .iter()
                     .map(wire_stream_permissions_to_domain)
                     .collect(),
             )
@@ -674,6 +1306,7 @@ impl From<WirePermissions> for Permissions {
 }
 
 /// Convert `&WirePermissions` to domain `Permissions` without consuming the input.
+#[must_use]
 pub fn wire_permissions_to_permissions(wp: &WirePermissions) -> Permissions {
     Permissions::from(wp.clone())
 }
@@ -683,6 +1316,7 @@ pub fn wire_permissions_to_permissions(wp: &WirePermissions) -> Permissions {
 // ---------------------------------------------------------------------------
 
 /// Convert domain `Permissions` to `WirePermissions`.
+#[must_use]
 pub fn permissions_to_wire(perms: &Permissions) -> WirePermissions {
     let streams: Vec<WireStreamPermissions> = perms
         .streams
@@ -710,6 +1344,10 @@ pub fn permissions_to_wire(perms: &Permissions) -> WirePermissions {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "permission keys come from u32 stream ids"
+)]
 fn stream_permissions_to_wire(stream_id: usize, sp: &StreamPermissions) -> WireStreamPermissions {
     let topics: Vec<WireTopicPermissions> = sp
         .topics
@@ -732,7 +1370,11 @@ fn stream_permissions_to_wire(stream_id: usize, sp: &StreamPermissions) -> WireS
     }
 }
 
-fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopicPermissions {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "permission keys come from u32 topic ids"
+)]
+const fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopicPermissions {
     WireTopicPermissions {
         topic_id: topic_id as u32,
         manage_topic: tp.manage_topic,
@@ -745,6 +1387,7 @@ fn topic_permissions_to_wire(topic_id: usize, tp: &TopicPermissions) -> WireTopi
 // -- User Headers conversions --
 
 /// Encode domain user headers into a [`WireUserHeaders`](iggy_binary_protocol::WireUserHeaders) wrapper.
+#[must_use]
 pub fn user_headers_to_wire(
     headers: &BTreeMap<HeaderKey, HeaderValue>,
 ) -> iggy_binary_protocol::WireUserHeaders {
@@ -761,11 +1404,17 @@ pub fn user_headers_to_wire(
     let mut buf = BytesMut::with_capacity(size);
     for (key, value) in headers {
         buf.put_u8(key.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(key.as_bytes().len() as u32);
         buf.put_slice(key.as_bytes());
         buf.put_u8(value.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(value.as_bytes().len() as u32);
         buf.put_slice(value.as_bytes());
     }
@@ -783,6 +1432,12 @@ pub fn user_headers_to_wire(
 /// Wire-level validation accepts unknown kind codes for forward compatibility
 /// (VSR rolling upgrades). Domain-level `from_code()` rejects them - the wire
 /// layer stores structurally valid data, the domain layer requires known semantics.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidHeaderKind`] for an unknown kind code, and
+/// [`IggyError::InvalidHeaderKey`] or [`IggyError::InvalidHeaderValue`] for a
+/// field that does not fit its kind.
 pub fn user_headers_from_wire(
     wire: &iggy_binary_protocol::WireUserHeaders,
 ) -> Result<BTreeMap<HeaderKey, HeaderValue>, IggyError> {
@@ -837,7 +1492,7 @@ fn headers_from_validated_slice(
             }
         };
 
-        headers.insert(
+        let _: Option<HeaderValue> = headers.insert(
             HeaderKey::from_raw(key_kind, entry.key)?,
             HeaderValue::from_raw(value_kind, entry.value)?,
         );
@@ -847,9 +1502,10 @@ fn headers_from_validated_slice(
 
 // -- Options conversions --
 
-/// The `DescribeOptions` response for `scope`: every catalog entry a client
-/// may see, with its kind, flags, default and description. Internal keys stay
-/// out. `server_defaults` fills in the defaults a server setting decides,
+/// The `DescribeOptions` response for `scope`.
+///
+/// It holds every catalog entry a client may see, with its kind, flags,
+/// default and description. Internal keys stay out. `server_defaults` fills in the defaults a server setting decides,
 /// such as `replication_factor`.
 ///
 /// # Errors
@@ -974,8 +1630,10 @@ pub fn resource_options_to_wire_split(
 const OPTION_ENTRY_OVERHEAD: usize = 2 * (1 + 4);
 
 /// Encode domain resource options into a [`WireOptions`] block, keeping only
-/// the entries matching `provenance`. Encoding just the explicit ones is what
-/// lets a client round-trip a create without pinning server defaults.
+/// the entries matching `provenance`.
+///
+/// Encoding just the explicit ones is what lets a client round-trip a create
+/// without pinning server defaults.
 ///
 /// # Errors
 ///
@@ -1008,11 +1666,17 @@ pub fn resource_options_to_wire(
             "option key must be a string"
         );
         buf.put_u8(key.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(key.as_bytes().len() as u32);
         buf.put_slice(key.as_bytes());
         buf.put_u8(option.value.kind().as_code());
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a header key or value holds at most 255 bytes"
+        )]
         buf.put_u32_le(option.value.as_bytes().len() as u32);
         buf.put_slice(option.value.as_bytes());
     }
@@ -1055,8 +1719,248 @@ pub(crate) fn options_block_size<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy_binary_protocol::WireUserHeaders;
+    use iggy_binary_protocol::responses::cluster::WireNodeStop;
+    use iggy_binary_protocol::{WireDecode, WireEncode, WireUserHeaders};
     use std::str::FromStr;
+
+    #[test]
+    fn given_no_answer_age_when_reading_a_member_should_return_none() {
+        let wire = ClusterMemberResponse {
+            node_id: 0,
+            endpoint: WireNodeEndpoint {
+                name: WireName::new("n").unwrap(),
+                ip: WireName::new("1.2.3.4").unwrap(),
+                tcp: 1,
+                quic: 0,
+                http: 0,
+                websocket: 0,
+                replica: 2,
+            },
+            rack: None,
+            intent: WireMemberIntent::Voter,
+            committed_role: WireCommittedRole::Voter,
+            storage_incarnation: 0,
+            reachability: WireReachability::Reachable,
+            ready: true,
+            answer_age_us: NO_ANSWER_AGE,
+        };
+        assert_eq!(
+            ClusterMember::try_from(wire)
+                .unwrap()
+                .observation
+                .answer_age,
+            None
+        );
+    }
+
+    #[test]
+    fn given_zero_request_id_when_reading_an_operation_should_fail() {
+        let wire = ClusterOperationResponse {
+            operation_id: 40,
+            request_id: 0,
+            kind: WireClusterOperationKind::Admission,
+            state: WireClusterOperationState::Pending,
+            revision: 40,
+            node_id: 3,
+            created_at_us: 11,
+            expires_at_us: 12,
+            updated_op: 40,
+            bound_incarnation: 0,
+            blocker: WireClusterBlocker::AwaitingJoiner,
+            observation: WireClusterObservation {
+                metadata_view: 2,
+                configuration_epoch: 1,
+                observer: 0,
+                observer_role: WireObserverRole::Backup,
+                served_at_us: 13,
+            },
+            placement: None,
+            metadata: None,
+            activation: None,
+            groups: PageResponse {
+                items: vec![],
+                next: None,
+            },
+        };
+        assert!(ClusterOperation::try_from(wire).is_err());
+    }
+
+    #[test]
+    fn given_a_metadata_voter_change_when_reading_the_operation_should_carry_its_transition() {
+        let node = |id: u8| ClusterNodeId::try_from(id).unwrap();
+        let status = WireMetadataTransitionStatus {
+            phase: WireGroupMovePhase::CutCommitted,
+            target_epoch: 2,
+            source_voters: 0b0111,
+            target_voters: 0b1111,
+            primary_node: 1,
+            staged_nodes: 0b1000,
+            cut_op: 90,
+            confirm_op: 0,
+        };
+        let wire = |transition: WireMetadataTransitionStatus| ClusterOperationResponse {
+            operation_id: 40,
+            request_id: 6,
+            kind: WireClusterOperationKind::MetadataMembership,
+            state: WireClusterOperationState::InProgress,
+            revision: 40,
+            node_id: 3,
+            created_at_us: 11,
+            expires_at_us: 0,
+            updated_op: 90,
+            bound_incarnation: 0,
+            blocker: WireClusterBlocker::None,
+            observation: WireClusterObservation {
+                metadata_view: 2,
+                configuration_epoch: 1,
+                observer: 0,
+                observer_role: WireObserverRole::Primary,
+                served_at_us: 13,
+            },
+            placement: None,
+            metadata: Some(transition),
+            activation: None,
+            groups: PageResponse {
+                items: vec![],
+                next: None,
+            },
+        };
+
+        let operation = ClusterOperation::try_from(wire(status)).unwrap();
+        assert_eq!(operation.kind, ClusterOperationKind::MetadataMembership);
+        assert_eq!(
+            operation.metadata,
+            Some(ClusterMetadataTransition {
+                phase: ClusterGroupMovePhase::CutCommitted,
+                target_epoch: 2,
+                source_voters: vec![node(0), node(1), node(2)],
+                target_voters: vec![node(0), node(1), node(2), node(3)],
+                primary_node: node(1),
+                staged_nodes: vec![node(3)],
+                cut_op: 90,
+                confirm_op: 0,
+            })
+        );
+        let without_phase = WireMetadataTransitionStatus {
+            phase: WireGroupMovePhase::None,
+            ..status
+        };
+        assert!(ClusterOperation::try_from(wire(without_phase)).is_err());
+    }
+
+    #[test]
+    fn given_metadata_voter_requests_when_encoding_should_decode_to_their_wire_actions() {
+        let node = |id: u8| ClusterNodeId::try_from(id).unwrap();
+        let promotion = PromoteMetadataVoters {
+            request_id: ClusterRequestId::generate().unwrap(),
+            expected_revision: 7,
+            nodes: vec![node(3), node(4)],
+            primary_node: node(0),
+        };
+        let removal = RemoveMetadataVoter {
+            request_id: ClusterRequestId::generate().unwrap(),
+            expected_revision: 8,
+            node: node(2),
+            primary_node: node(1),
+        };
+        for (request, expected) in [
+            (
+                ManageClusterRequest::from(&promotion),
+                ManageClusterRequest {
+                    request_id: promotion.request_id.into(),
+                    expected_revision: 7,
+                    action: WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                        nodes: vec![3, 4],
+                        primary_node: 0,
+                    }),
+                },
+            ),
+            (
+                ManageClusterRequest::from(&removal),
+                ManageClusterRequest {
+                    request_id: removal.request_id.into(),
+                    expected_revision: 8,
+                    action: WireClusterAction::RemoveMetadataVoter {
+                        node: 2,
+                        primary_node: 1,
+                    },
+                },
+            ),
+        ] {
+            assert_eq!(request, expected);
+            assert_eq!(
+                ManageClusterRequest::decode_from(&request.to_bytes()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_removal_and_an_assessment_when_reading_a_placement_should_tell_them_apart() {
+        let mut status = WirePlacementStatus {
+            phase: WirePlacementPhase::Completed,
+            operation_revision: 50,
+            subject_nodes: 1 << 2,
+            awaiting_voters: 0,
+            groups_remaining: 0,
+            moves_in_flight: 0,
+            moves_started: 3,
+            moves_completed: 3,
+            moves_abandoned: 0,
+            last_progress_op: 49,
+            blocked_group: None,
+            blocked_node: NO_NODE,
+            choices: choices::WAIT | choices::ADD_NODE,
+            cancellable: false,
+            stop: WireNodeStop {
+                kind: WireNodeStopKind::Removed,
+                node: 2,
+                safe: true,
+                incarnation: 9,
+                primaries: 0,
+                decided_op: 50,
+            },
+        };
+        let removed = ClusterPlacementStatus::try_from(status).unwrap();
+        assert_eq!(
+            removed.stop,
+            Some(ClusterNodeStop::Removed {
+                node_id: ClusterNodeId::try_from(2).unwrap(),
+                incarnation: StorageIncarnation::from(9),
+                decided_op: 50,
+            })
+        );
+        assert_eq!(
+            removed.choices,
+            vec![
+                ClusterOperationChoice::Wait,
+                ClusterOperationChoice::AddNode
+            ]
+        );
+        assert_eq!(
+            removed.subject_nodes,
+            vec![ClusterNodeId::try_from(2).unwrap()]
+        );
+        assert_eq!(removed.blocked_node, None);
+
+        status.stop = WireNodeStop {
+            kind: WireNodeStopKind::Assessed,
+            node: 2,
+            safe: false,
+            incarnation: 0,
+            primaries: 4,
+            decided_op: 61,
+        };
+        assert_eq!(
+            ClusterPlacementStatus::try_from(status).unwrap().stop,
+            Some(ClusterNodeStop::Assessed {
+                node_id: ClusterNodeId::try_from(2).unwrap(),
+                safe: false,
+                primaries: 4,
+                revision: 61,
+            })
+        );
+    }
 
     fn sample_headers() -> BTreeMap<HeaderKey, HeaderValue> {
         BTreeMap::from([
@@ -1167,7 +2071,7 @@ mod tests {
         let wire = ClusterNodeResponse::from(node);
         assert_eq!(wire.replica_id, 2);
 
-        let node = ClusterNode::try_from(wire).unwrap();
-        assert_eq!(node.replica_id, 2);
+        let decoded = ClusterNode::try_from(wire).unwrap();
+        assert_eq!(decoded.replica_id, 2);
     }
 }

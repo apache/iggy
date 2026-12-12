@@ -49,12 +49,17 @@ use crate::protocol::handlers::{
     unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_ALTER_CONFIGS,
     min_version: 0,
     max_version: 2,
 };
 
+/// Answers one `AlterConfigs` request: each named topic gets the whole set of settings that the
+/// request carries.
+///
+/// A `principal` without Iggy's `manage_topics` is refused every resource. `None`, on a listener
+/// that authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     principal: Option<&AuthenticatedPrincipal>,
@@ -256,10 +261,16 @@ async fn alter_one(
         );
     }
 
+    // Before the lookup, so `validate_only` answers as the alter itself does.
+    if let Err(error) = bridge.refuse_internal(name) {
+        let (code, message) = bridge_failure(&error, "AlterConfigs", "altering");
+        return resource_error(resource, code, message);
+    }
+
     // Existence is checked before config keys. A missing topic is
     // UNKNOWN_TOPIC_OR_PARTITION even when a key would also be invalid.
     // A deadline that has already passed must not start the lockstep Iggy call.
-    let topic = match cache.lookup(bridge, name, deadline, "AlterConfigs").await {
+    let snapshot = match cache.lookup(bridge, name, deadline, "AlterConfigs").await {
         TopicLoad::Found(topic) => *topic,
         TopicLoad::Missing => {
             return resource_error(resource, ERROR_UNKNOWN_TOPIC_OR_PARTITION, None);
@@ -275,7 +286,7 @@ async fn alter_one(
 
     // Kafka's AlterConfigs replaces the whole configuration, so a stored key the resource
     // leaves out, or an empty list, goes back to its default.
-    let update = match plan_replace(configs(), &topic, &alter.context) {
+    let update = match plan_replace(configs(), &snapshot, &alter.context) {
         Ok(update) => update,
         Err(fault) => {
             return resource_error(
@@ -334,6 +345,7 @@ mod tests {
             },
             topic_reads: Arc::default(),
             permissions_known,
+            cached_login: None,
         }
     }
 

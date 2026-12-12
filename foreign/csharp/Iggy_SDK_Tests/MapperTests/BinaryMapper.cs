@@ -22,6 +22,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Contracts.Auth;
+using Apache.Iggy.Contracts.Tcp;
 using Apache.Iggy.Encryption;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
@@ -145,6 +146,50 @@ public sealed class BinaryMapper
         Assert.Equal(payload1, response2.Payload);
         Assert.Equal(offset + 1, response2.Header.Offset);
         Assert.Equal(timestamp + 5, response2.Header.OriginTimestamp);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MapRentedMessages_EmptyPayload_ReturnsEmptyPayloadWithZeroPayloadLength(bool withUserHeaders)
+    {
+        var userHeaders = new Dictionary<HeaderKey, HeaderValue>
+        {
+            [HeaderKey.FromString("kind")] = HeaderValue.FromString("tombstone")
+        };
+        var headerBytes = new byte[withUserHeaders ? TcpContracts.HeadersByteLength(userHeaders) : 0];
+        if (withUserHeaders)
+        {
+            TcpContracts.WriteHeadersTo(headerBytes, userHeaders);
+        }
+
+        var guid = Guid.NewGuid();
+        var frame = BinaryFactory.CreateMessageFrame(0, guid, 0, 0, headerBytes, ReadOnlySpan<byte>.Empty);
+        var record = BinaryFactory.CreateBatchRecord(7, 12345, 12345, frame);
+        var combined = new byte[DeferredPollOptions.POLL_REPLY_HEADER_SIZE + record.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(combined.AsSpan(12, 4), 1);
+        record.CopyTo(combined.AsSpan(DeferredPollOptions.POLL_REPLY_HEADER_SIZE));
+
+        using var rental = Mappers.BinaryMapper.MapRentedMessages(combined, EmptyMemoryOwner.Instance);
+
+        var message = Assert.Single(rental.Messages);
+        Assert.Equal(guid.ToUInt128(), message.Header.Id);
+        Assert.Equal(7ul, message.Header.Offset);
+        Assert.True(message.Payload.IsEmpty);
+        Assert.Equal(0, message.Header.PayloadLength);
+        Assert.Equal(headerBytes.Length, message.Header.UserHeadersLength);
+        if (withUserHeaders)
+        {
+            Assert.Equal("tombstone", message.UserHeaders![HeaderKey.FromString("kind")].ToString());
+        }
+        else
+        {
+            Assert.Null(message.UserHeaders);
+        }
+
+        var materialized = Assert.Single(Mappers.BinaryMapper.MaterializeMessages(rental).Messages);
+        Assert.Empty(materialized.Payload);
+        Assert.Equal(0, materialized.Header.PayloadLength);
     }
 
     [Fact]
@@ -419,20 +464,23 @@ public sealed class BinaryMapper
         Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapTopic(payload));
     }
 
-    [Fact]
-    public void MapTopic_ReadsTheTypeAndModeOfAGeoTopic()
+    [Theory]
+    [InlineData("geo", GeoMode.Geo)]
+    [InlineData("geo_tiered", GeoMode.GeoTiered)]
+    [InlineData("geo_link", GeoMode.GeoLink)]
+    public void MapTopic_ReadsTheTypeAndModeOfAGeoTopic(string geoModeName, GeoMode geoMode)
     {
         const byte stringKind = 2;
         var (topicId, _, topicName, _, sizeBytes, messagesCount, createdAt, _) =
             TopicFactory.CreateTopicResponseFields();
         var payload = BinaryFactory.CreateTopicPayload(topicId, 0, topicName, sizeBytes, messagesCount, createdAt,
             BinaryFactory.CreateOptionEntry(stringKind, "topic_type", stringKind, "geo"u8.ToArray()),
-            BinaryFactory.CreateOptionEntry(stringKind, "geo_mode", stringKind, "geo_tiered"u8.ToArray()));
+            BinaryFactory.CreateOptionEntry(stringKind, "geo_mode", stringKind, Encoding.UTF8.GetBytes(geoModeName)));
 
         var response = Mappers.BinaryMapper.MapTopic(payload);
 
         Assert.Equal(TopicType.Geo, response.TopicType);
-        Assert.Equal(GeoMode.GeoTiered, response.GeoMode);
+        Assert.Equal(geoMode, response.GeoMode);
     }
 
     [Fact]
@@ -476,6 +524,22 @@ public sealed class BinaryMapper
         Assert.Null(response.PositionsPublishInterval);
         Assert.Null(response.PositionsResumeTimeout);
         Assert.Null(response.LongTermRewriteMaxInterval);
+    }
+
+    [Fact]
+    public void MapTopic_ReadsAZeroReadCacheAsZeroAndAnUnsetReadAheadAsNull()
+    {
+        const byte stringKind = 2;
+        const byte uint64Kind = 12;
+        var (topicId, _, topicName, _, sizeBytes, messagesCount, createdAt, _) =
+            TopicFactory.CreateTopicResponseFields();
+        var payload = BinaryFactory.CreateTopicPayload(topicId, 0, topicName, sizeBytes, messagesCount, createdAt,
+            BinaryFactory.CreateOptionEntry(stringKind, "read_cache_size", uint64Kind, BitConverter.GetBytes(0UL)));
+
+        var response = Mappers.BinaryMapper.MapTopic(payload);
+
+        Assert.Equal(0UL, response.ReadCacheSize);
+        Assert.Null(response.ReadAhead);
     }
 
     private static byte[] PinnedTopicHeader(uint partitionsCount)
@@ -1036,6 +1100,62 @@ public sealed class BinaryMapper
     }
 
     [Fact]
+    public void MapClusterIdentity_GoldenVector_ReadsEveryField()
+    {
+        var identity = Mappers.BinaryMapper.MapClusterIdentity(ClusterIdentityGoldenVector());
+
+        Assert.Equal("c", identity.Name);
+        Assert.Equal("dc", identity.GeoOrigin);
+        Assert.Equal((UInt128)0x0102, identity.ClusterUid);
+    }
+
+    [Fact]
+    public void MapClusterIdentity_WithoutUidMarker_ReadsNoUid()
+    {
+        var payload = ClusterIdentityGoldenVector();
+        payload.AsSpan(CLUSTER_IDENTITY_MARKER_POSITION).Clear();
+
+        var identity = Mappers.BinaryMapper.MapClusterIdentity(payload);
+
+        Assert.Equal("dc", identity.GeoOrigin);
+        Assert.Null(identity.ClusterUid);
+    }
+
+    [Fact]
+    public void MapClusterIdentity_EmptyGeoOrigin_ReadsNoOrigin()
+    {
+        byte[] payload = [7, 0, 0, 0, .. "cluster"u8, 0, 0, 0, 0, 1, .. new byte[16]];
+        BinaryPrimitives.WriteUInt128LittleEndian(payload.AsSpan(^16), UInt128.MaxValue - 2);
+
+        var identity = Mappers.BinaryMapper.MapClusterIdentity(payload);
+
+        Assert.Equal("cluster", identity.Name);
+        Assert.Null(identity.GeoOrigin);
+        Assert.Equal(UInt128.MaxValue - 2, identity.ClusterUid);
+    }
+
+    [Fact]
+    public void MapClusterIdentity_UnknownUidMarker_Throws()
+    {
+        var payload = ClusterIdentityGoldenVector();
+        payload[CLUSTER_IDENTITY_MARKER_POSITION] = 2;
+
+        Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapClusterIdentity(payload));
+    }
+
+    [Fact]
+    public void MapClusterIdentity_EveryTruncation_Throws()
+    {
+        var payload = ClusterIdentityGoldenVector();
+
+        for (var length = 0; length < payload.Length; length++)
+        {
+            var truncated = payload[..length];
+            Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapClusterIdentity(truncated));
+        }
+    }
+
+    [Fact]
     public void MapClient_OversizedConsumerGroupsCount_Throws()
     {
         var payload = new byte[17];
@@ -1168,6 +1288,15 @@ public sealed class BinaryMapper
         var bytes = new byte[] { 2, 1, 0, 0, 0, 65, 6, 2, 0, 0, 0, 7, 0 };
 
         Assert.Throws<MalformedResponseException>(() => Mappers.BinaryMapper.MapHeaders(bytes));
+    }
+
+    /// <summary>The marker byte of <see cref="ClusterIdentityGoldenVector" />, after both names.</summary>
+    private const int CLUSTER_IDENTITY_MARKER_POSITION = 4 + 1 + 4 + 2;
+
+    /// <summary>What the Rust encoder writes for the name "c", the origin "dc" and the uid 0x0102.</summary>
+    private static byte[] ClusterIdentityGoldenVector()
+    {
+        return [1, 0, 0, 0, (byte)'c', 2, 0, 0, 0, (byte)'d', (byte)'c', 1, 2, 1, .. new byte[14]];
     }
 
     private static byte[] CreateClusterMetadataPayload(string clusterName,

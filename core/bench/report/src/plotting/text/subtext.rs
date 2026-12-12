@@ -22,7 +22,10 @@ use crate::{
 use human_repr::HumanCount;
 
 impl BenchmarkReport {
-    pub fn subtext(&self) -> String {
+    /// Chart subtext: the run parameters on the first line, then the latency and the throughput
+    /// line of each group, and the total throughput for the kinds that both send and poll.
+    #[must_use]
+    pub(crate) fn subtext(&self) -> String {
         let params_text = self.format_params();
         let mut stats = Vec::new();
 
@@ -62,7 +65,7 @@ impl BenchmarkReport {
         self.group_metrics
             .iter()
             .filter(|s| s.summary.kind != GroupMetricsKind::ProducersAndConsumers) // Skip total summary
-            .map(|summary| summary.format_latency())
+            .map(BenchmarkGroupMetrics::format_latency)
             .collect::<Vec<String>>()
             .join("\n")
     }
@@ -71,12 +74,12 @@ impl BenchmarkReport {
         self.group_metrics
             .iter()
             .filter(|s| s.summary.kind != GroupMetricsKind::ProducersAndConsumers) // Skip total summary as it will be added separately
-            .map(|summary| summary.format_throughput_per_actor_kind())
+            .map(BenchmarkGroupMetrics::format_throughput_per_actor_kind)
             .collect::<Vec<String>>()
             .join("\n")
     }
 
-    pub fn format_params(&self) -> String {
+    fn format_params(&self) -> String {
         let actors_info = self.params.format_actors_info();
         let message_batches = self.params.message_batches;
         let messages_per_batch = self.params.messages_per_batch;
@@ -86,32 +89,30 @@ impl BenchmarkReport {
         let polled_msgs = self.total_messages_received();
         let total_bytes = self.total_bytes();
 
-        let mut user_data_print = String::new();
-
-        if sent_msgs > 0 && polled_msgs > 0 {
-            user_data_print.push_str(&format!(
+        let user_data_print = if sent_msgs > 0 && polled_msgs > 0 {
+            format!(
                 "Sent {} Messages, Polled {} Messages, {} in Total",
                 sent_msgs.human_count_bare(),
                 polled_msgs.human_count_bare(),
                 total_bytes.human_count_bytes(),
-            ));
+            )
         } else if polled_msgs > 0 {
-            user_data_print.push_str(&format!(
+            format!(
                 "Polled {} Messages, {} in Total",
                 polled_msgs.human_count_bare(),
                 total_bytes.human_count_bytes(),
-            ));
+            )
         } else {
-            user_data_print.push_str(&format!(
+            format!(
                 "Sent {} Messages, {} in Total",
                 sent_msgs.human_count_bare(),
                 total_bytes.human_count_bytes(),
-            ));
-        }
+            )
+        };
 
         let topics = "1 Topic per Stream".to_owned();
         let partitions = if self.params.partitions == 0 {
-            "".to_owned()
+            String::new()
         } else {
             format!("  •  {} Partitions per Topic", self.params.partitions)
         };

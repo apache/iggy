@@ -22,12 +22,14 @@ use std::io;
 use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use futures::stream::{self, LocalBoxStream, Stream, StreamExt};
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
+use crate::layout::KeyLayout;
 
 /// Most keys one `list` page returns and one `delete` call takes: S3's limit
 /// for both.
@@ -47,6 +49,14 @@ pub const MAX_KEY_SEGMENTS: usize = 254;
 /// Most bytes of user metadata on one object, names and values together:
 /// S3's limit.
 pub const MAX_METADATA_LEN: usize = 2048;
+
+/// The user metadata entry that names the put that stored an object.
+///
+/// Its value is 32 lowercase hex digits. Every attempt of one put carries the
+/// same value, so a put that finds an object under its key tells its own from
+/// another writer's, and the temporaries of an upload in parts are named
+/// after it.
+pub const PUT_ID_METADATA: &str = "put-id";
 
 /// An object's user metadata, by name.
 ///
@@ -96,12 +106,16 @@ pub trait ObjectStore {
     /// A failed put stores nothing and leaves an earlier object as it was, and
     /// so does a put that is dropped before the provider took its whole body.
     /// A put that ends without an answer after the provider took the whole
-    /// body is the exception: one dropped then, or one that failed with
-    /// [`ObjectStoreError::Malformed`] or with a
-    /// [`crate::ErrorClass::Transient`] error other than
-    /// [`ObjectStoreError::ChecksumMismatch`]. The store can commit such a put
-    /// and lose its answer, so a retry with `IfAbsent` can meet the caller's
-    /// own object, which [`ObjectMeta::crc32c`] tells apart.
+    /// body is the exception: one dropped then, or one that failed with an
+    /// error for which [`ObjectStoreError::put_may_have_stored`] holds. The
+    /// store can commit such a put and lose its answer, so a retry with
+    /// `IfAbsent` can meet the caller's own object, which
+    /// [`ObjectMeta::crc32c`] tells apart. A put that failed with
+    /// [`ObjectStoreError::NotSent`] never reached the store.
+    ///
+    /// Returns the etag of the stored object as the store's answer names it,
+    /// in the form that [`PutMode::IfMatch`] takes, so a writer that replaces
+    /// the object again needs no read in between. See [`PutOutcome::etag`].
     ///
     /// # Errors
     /// [`ObjectStoreError::InvalidKey`] for a key that [`validate_key`]
@@ -109,7 +123,8 @@ pub trait ObjectStore {
     /// [`validate_metadata`] refuses, [`ObjectStoreError::Unsupported`] for a
     /// mode that the provider cannot honor,
     /// [`ObjectStoreError::PreconditionFailed`] when `IfAbsent` finds an
-    /// object, [`ObjectStoreError::ChecksumMismatch`] when the CRC32C differs,
+    /// object, or `IfMatch` finds none or one of another etag,
+    /// [`ObjectStoreError::ChecksumMismatch`] when the CRC32C differs,
     /// [`ObjectStoreError::Body`] when the body fails or yields a length other
     /// than the one it declared, and any error the store returns.
     fn put(
@@ -117,7 +132,7 @@ pub trait ObjectStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> impl Future<Output = Result<(), ObjectStoreError>>;
+    ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>>;
 
     /// Reads `range` of the object under `key`, with the etag and the size of
     /// the object that the bytes come from, so a reader needs no separate
@@ -187,25 +202,276 @@ pub trait ObjectStore {
         &self,
         request: &ListRequest<'_>,
     ) -> impl Future<Output = Result<ListPage, ObjectStoreError>>;
+
+    /// How the provider uploads one object in parts, `None` when it does not
+    /// and takes every object in one put. Only a provider that returns
+    /// limits takes the other calls of an upload in parts, and a caller
+    /// uploads in parts only a put whose [`PutOptions::parts`] allows it.
+    fn parts_limits(&self) -> Option<PartsLimits> {
+        None
+    }
+
+    /// Begins an upload in parts of the object under `key`, with the mode,
+    /// the user metadata and the CRC32C of `options`. Nothing is visible
+    /// under `key` until [`Self::complete_parts`] creates the object whole,
+    /// and only then is the mode decided. A provider that keeps the parts as
+    /// objects of its own names them under [`KeyLayout::uploads_prefix`] of
+    /// `layout`, after the [`PUT_ID_METADATA`] of `options` when it holds one.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::Unsupported`] when the store does not take an
+    /// upload in parts the way the provider asks for it, so the caller puts
+    /// the object whole, and any error the store returns.
+    fn begin_parts(
+        &self,
+        key: &str,
+        options: &PutOptions,
+        layout: &KeyLayout,
+    ) -> impl Future<Output = Result<PartsUpload, ObjectStoreError>> {
+        let _: (&str, &PutOptions, &KeyLayout) = (key, options, layout);
+        std::future::ready(Err(parts_unsupported()))
+    }
+
+    /// Stores part `number`, from 1, of `upload`. `crc32c` is the CRC32C of
+    /// the part's bytes, which the store checks. Sending the same part again
+    /// with the same bytes stores it once more or finds it stored, so a part
+    /// can be retried freely. A provider whose parts are objects of their own
+    /// creates each one only where none is, so an attempt that lands late
+    /// never replaces the part that a retry stored.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::NotFound`] when the store holds no such upload,
+    /// [`ObjectStoreError::ChecksumMismatch`] when the bytes do not hash to
+    /// `crc32c`, and any error the store returns.
+    fn put_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        body: PutBody,
+        crc32c: u32,
+    ) -> impl Future<Output = Result<StoredPart, ObjectStoreError>> {
+        let _: (&PartsUpload, u32, PutBody, u32) = (upload, number, body, crc32c);
+        std::future::ready(Err(parts_unsupported()))
+    }
+
+    /// Creates the object of `upload` from `parts`, in order, `len` bytes in
+    /// all. With [`PutMode::IfAbsent`] it creates nothing when the key holds
+    /// an object. With [`PutOptions::crc32c`], it creates nothing unless the
+    /// whole object hashes to that value. What the upload keeps apart from
+    /// the object stays for [`Self::release_parts`].
+    ///
+    /// The same as [`ObjectStore::put`], a completion that ends without an
+    /// answer can have created the object, and a retry can then meet it, or
+    /// find the upload gone.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::PreconditionFailed`] when `IfAbsent` finds an
+    /// object, [`ObjectStoreError::NotFound`] when the upload or one of its
+    /// parts is gone, [`ObjectStoreError::ChecksumMismatch`] when the object
+    /// does not hash to the CRC32C, and any error the store returns.
+    fn complete_parts(
+        &self,
+        upload: &PartsUpload,
+        parts: &[StoredPart],
+        options: &PutOptions,
+        len: u64,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        let _: (&PartsUpload, &[StoredPart], &PutOptions, u64) = (upload, parts, options, len);
+        std::future::ready(Err(parts_unsupported()))
+    }
+
+    /// Removes what `upload` kept apart from the object that
+    /// [`Self::complete_parts`] created. A provider that keeps nothing apart
+    /// from the object once the upload completes does nothing.
+    ///
+    /// # Errors
+    /// Any error the store returns.
+    fn release_parts(
+        &self,
+        upload: &PartsUpload,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        let _: &PartsUpload = upload;
+        std::future::ready(Ok(()))
+    }
+
+    /// Ends `upload` without an object and removes what it kept, `parts`
+    /// parts at most. An upload that is gone already counts as aborted.
+    ///
+    /// # Errors
+    /// Any error the store returns.
+    fn abort_parts(
+        &self,
+        upload: &PartsUpload,
+        parts: u32,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        let _: (&PartsUpload, u32) = (upload, parts);
+        std::future::ready(Err(parts_unsupported()))
+    }
+
+    /// Removes one page of the uploads in parts under the root of `layout`
+    /// that began more than `older_than` ago by the store's clock, as far as
+    /// the provider can tell it, after `after`: the uploads that a crash or a
+    /// cancelled put left. It never touches an object of the root, nor an
+    /// upload under a key that `layout` does not build. A provider that
+    /// keeps nothing of an upload apart from the object removes nothing.
+    ///
+    /// Each request of the page, the listing and every removal, waits at
+    /// most `request_timeout` for its answer. A removal that gets none counts
+    /// as failed, and the page goes on with the next upload.
+    ///
+    /// # Errors
+    /// Any error the store returns for the listing. An upload that the store
+    /// refuses to remove counts in [`SweptUploads::failed`].
+    fn sweep_uploads(
+        &self,
+        layout: &KeyLayout,
+        older_than: Duration,
+        after: Option<&str>,
+        request_timeout: Duration,
+    ) -> impl Future<Output = Result<SweptUploads, ObjectStoreError>> {
+        let _: (&KeyLayout, Duration, Option<&str>, Duration) =
+            (layout, older_than, after, request_timeout);
+        std::future::ready(Ok(SweptUploads::default()))
+    }
+
+    /// Copies the object under `from` in the bucket of `source` to `to` in
+    /// this store, inside the provider, so that no byte passes through this
+    /// node. `size` is the size of the source object. The copy replaces an
+    /// object under `to`, and appears whole or not at all, as a put does.
+    ///
+    /// The provider sends the request with this store's credentials, so
+    /// they must be allowed to read `from`. A failed copy can still have
+    /// stored its object, as a put whose answer was lost can.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::Unsupported`] when the provider cannot copy from
+    /// `source`, such as one of another provider, an endpoint its own does
+    /// not reach, or an object larger than it copies in one request,
+    /// [`ObjectStoreError::NotFound`] without an object under `from`, and any
+    /// error the store returns.
+    fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
+        let _: (&CopySource, &str, &str, u64) = (source, from, to, size);
+        std::future::ready(Err(copies_unsupported()))
+    }
+
+    /// [`Self::copy_from`] that asks `admits` before each request it sends,
+    /// a retry included, and fails with its error once it refuses. A store
+    /// that retries a copy inside itself asks before each attempt.
+    ///
+    /// # Errors
+    /// The error of `admits`, and any error of [`Self::copy_from`].
+    fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
+        async move {
+            admits()?;
+            self.copy_from(source, from, to, size).await
+        }
+    }
+}
+
+/// The error of a store that makes no server-side copy.
+#[must_use]
+pub fn copies_unsupported() -> ObjectStoreError {
+    ObjectStoreError::Unsupported("server-side copies".to_owned())
+}
+
+/// What a provider takes of an upload in parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartsLimits {
+    /// The fewest bytes of a part other than the last.
+    pub min_part_len: u64,
+    /// The most parts of one upload.
+    pub max_parts: u32,
+}
+
+/// An upload in parts that [`ObjectStore::begin_parts`] began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartsUpload {
+    /// The key of the object that the upload creates.
+    pub key: String,
+    /// The provider's name of the upload: the upload id on S3, the key
+    /// prefix of the temporary objects on GCS.
+    pub id: String,
+}
+
+/// A part that [`ObjectStore::put_part`] stored, as its completion names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPart {
+    /// From 1.
+    pub number: u32,
+    /// What the store answered for the part: its etag on S3, the generation
+    /// of its temporary object on GCS.
+    pub tag: String,
+    /// CRC32C of the part's bytes, as [`ObjectStore::put_part`] was given it.
+    pub crc32c: u32,
+}
+
+/// What one page of [`ObjectStore::sweep_uploads`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweptUploads {
+    /// Uploads aborted, or temporary objects deleted.
+    pub removed: u64,
+    /// Uploads younger than the cutoff, which the sweep left alone.
+    pub kept: u64,
+    /// Uploads the store refused to remove.
+    pub failed: u64,
+    /// Where the next page starts, `None` after the last one.
+    pub next: Option<String>,
+}
+
+fn parts_unsupported() -> ObjectStoreError {
+    ObjectStoreError::Unsupported("uploads in parts".to_owned())
 }
 
 /// The bytes of one put: a declared length and the pieces that make it up.
 ///
 /// A provider sends each piece as it comes, so a large body never sits in
-/// memory whole.
+/// memory whole. A body held in memory can be sent again, see
+/// [`Self::try_clone`], and one that streams cannot.
 pub struct PutBody {
     len: u64,
-    pieces: LocalBoxStream<'static, io::Result<Bytes>>,
+    source: BodySource,
+}
+
+enum BodySource {
+    /// Bytes in memory, handed over `piece_len` bytes at a time.
+    Memory {
+        bytes: Bytes,
+        piece_len: usize,
+    },
+    Stream(LocalBoxStream<'static, io::Result<Bytes>>),
 }
 
 impl PutBody {
-    /// A body held in memory.
+    /// A body held in memory, handed over in one piece.
     #[must_use]
     pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
+        Self::from_bytes_in_pieces(bytes, usize::MAX)
+    }
+
+    /// A body held in memory, handed over `piece_len` bytes at a time, so a
+    /// provider that sums or copies what it sends does so in steps.
+    #[must_use]
+    pub fn from_bytes_in_pieces(bytes: impl Into<Bytes>, piece_len: usize) -> Self {
         let bytes = bytes.into();
         Self {
             len: bytes.len() as u64,
-            pieces: stream::iter([Ok(bytes)]).boxed_local(),
+            source: BodySource::Memory {
+                bytes,
+                piece_len: piece_len.max(1),
+            },
         }
     }
 
@@ -219,18 +485,71 @@ impl PutBody {
     pub fn from_stream(len: u64, pieces: impl Stream<Item = io::Result<Bytes>> + 'static) -> Self {
         Self {
             len,
-            pieces: pieces.boxed_local(),
+            source: BodySource::Stream(pieces.boxed_local()),
         }
     }
 
+    /// The declared length, which the put holds the pieces to.
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.len
     }
 
+    /// Whether the declared length is zero.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Whether [`Self::try_clone`] gives a copy: the body is held in memory.
+    #[must_use]
+    pub const fn is_repeatable(&self) -> bool {
+        matches!(self.source, BodySource::Memory { .. })
+    }
+
+    /// The bytes of `range` of a body held in memory, in pieces of the same
+    /// length, as a body of their own. `None` for a body that streams, and
+    /// for a range past the end.
+    #[must_use]
+    pub fn try_slice(&self, range: Range<u64>) -> Option<Self> {
+        let BodySource::Memory { bytes, piece_len } = &self.source else {
+            return None;
+        };
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        (start <= end && end <= bytes.len()).then(|| Self {
+            len: range.end - range.start,
+            source: BodySource::Memory {
+                bytes: bytes.slice(start..end),
+                piece_len: *piece_len,
+            },
+        })
+    }
+
+    /// The CRC32C of a body held in memory, `None` for one that streams.
+    #[must_use]
+    pub fn crc32c(&self) -> Option<u32> {
+        match &self.source {
+            BodySource::Memory { bytes, .. } => Some(crc32c::crc32c(bytes)),
+            BodySource::Stream(_) => None,
+        }
+    }
+
+    /// Another body of the same bytes, in the same pieces, for a put that
+    /// sends them again. `None` for a body that streams, which yields its
+    /// pieces once.
+    #[must_use]
+    pub fn try_clone(&self) -> Option<Self> {
+        match &self.source {
+            BodySource::Memory { bytes, piece_len } => Some(Self {
+                len: self.len,
+                source: BodySource::Memory {
+                    bytes: bytes.clone(),
+                    piece_len: *piece_len,
+                },
+            }),
+            BodySource::Stream(_) => None,
+        }
     }
 
     /// The pieces for a provider to send, checked against the declared
@@ -245,8 +564,18 @@ impl PutBody {
     /// byte of a failed body. An empty body has no last byte, so a provider
     /// reads it to its end before it sends the request.
     pub fn into_pieces(self) -> impl Stream<Item = io::Result<Bytes>> + Unpin + 'static {
+        let pieces = match self.source {
+            BodySource::Memory { bytes, piece_len } => {
+                let len = bytes.len();
+                stream::iter((0..len).step_by(piece_len).map(move |start| {
+                    Ok(bytes.slice(start..len.min(start.saturating_add(piece_len))))
+                }))
+                .boxed_local()
+            }
+            BodySource::Stream(pieces) => pieces,
+        };
         ExactLen {
-            pieces: self.pieces,
+            pieces,
             remaining: self.len,
             last: None,
             done: false,
@@ -259,6 +588,7 @@ impl fmt::Debug for PutBody {
         formatter
             .debug_struct("PutBody")
             .field("len", &self.len)
+            .field("repeatable", &self.is_repeatable())
             .finish_non_exhaustive()
     }
 }
@@ -330,11 +660,21 @@ pub enum PutMode {
     /// Create the object only when no object exists under the key when the
     /// put commits. Of the puts that race on one key, at most one succeeds.
     IfAbsent,
+    /// Replace the object only when the one under the key when the put
+    /// commits has this etag, as [`ObjectRange::etag`] or
+    /// [`ObjectMeta::etag`] reported it. Of the puts that race on one etag,
+    /// at most one succeeds.
+    IfMatch(String),
 }
 
+/// How a put stores its object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PutOptions {
+    /// When the put may commit: always, only on a free key, or only over an
+    /// object of one etag.
     pub mode: PutMode,
+    /// The user metadata that the object carries, which [`validate_metadata`]
+    /// must accept.
     pub metadata: UserMetadata,
     /// CRC32C of the whole body, which the put compares with the bytes, see
     /// [`ObjectStore::put`]. A provider never holds a whole body in memory or
@@ -342,11 +682,53 @@ pub struct PutOptions {
     /// provider that can send a checksum after the body, as S3 can in a
     /// trailer, compares one.
     pub crc32c: Option<u32>,
+    /// Whether the put may go up in parts. Whole by default.
+    pub parts: PutParts,
+}
+
+/// Whether a put may go up in parts.
+///
+/// A provider's [`ObjectStore::put`] ignores it. Only the caller that drives
+/// the calls of an upload in parts reads it. An upload in parts adds the
+/// round trips of its begin and its completion, and on GCS the deletes of its
+/// temporary objects, so only a large object that no producer waits for, a
+/// long-term segment, asks for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PutParts {
+    /// One request sends the whole body.
+    #[default]
+    Whole,
+    /// A body that is long enough may go up in parts, see
+    /// [`ObjectStore::begin_parts`].
+    Allowed,
+}
+
+/// What a put that [`ObjectStore::put`] stored returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PutOutcome {
+    /// The etag of the object this put stored, as [`ObjectRange::etag`] and
+    /// [`ObjectMeta::etag`] report it, so [`PutMode::IfMatch`] takes it.
+    /// `None` when the store's answer names none, as an S3-compatible store
+    /// may leave out `ETag`. A caller that needs it then reads the object,
+    /// and never heads it after the put: another writer's object can be
+    /// there by then.
+    pub etag: Option<String>,
+}
+
+impl PutOutcome {
+    /// The outcome of a put whose answer named `etag`.
+    #[must_use]
+    pub fn with_etag(etag: impl Into<String>) -> Self {
+        Self {
+            etag: Some(etag.into()),
+        }
+    }
 }
 
 /// What [`ObjectStore::head`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMeta {
+    /// The bytes of the object.
     pub size: u64,
     /// Changes when the object is replaced with other bytes. Compare it,
     /// never parse it.
@@ -355,6 +737,7 @@ pub struct ObjectMeta {
     /// second or finer. Housekeeping compares it with its grace period, so it
     /// is never a time that a writer chose.
     pub last_modified: SystemTime,
+    /// The user metadata that the put stored with the object.
     pub metadata: UserMetadata,
     /// CRC32C that the store computed over the bytes it holds, never one that
     /// a writer declared, as a hash in `metadata` is. A caller that finds an
@@ -410,6 +793,8 @@ impl<'a> ListRequest<'a> {
         }
     }
 
+    /// The same request, for a page of at most `max_keys` objects, clamped
+    /// as [`Self::page_len`] says.
     #[must_use]
     pub const fn with_max_keys(self, max_keys: usize) -> Self {
         Self { max_keys, ..self }
@@ -423,17 +808,22 @@ impl<'a> ListRequest<'a> {
     }
 }
 
+/// One page of a listing, see [`ObjectStore::list`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListPage {
+    /// The objects of the page, in the byte order of their keys.
     pub objects: Vec<ListedObject>,
     /// Opaque continuation that resumes the listing strictly after the last
     /// key of this page, `None` on the last page.
     pub next: Option<String>,
 }
 
+/// One object of a [`ListPage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedObject {
+    /// The whole key of the object, prefix included.
     pub key: String,
+    /// The bytes of the object.
     pub size: u64,
     /// The same value [`ObjectStore::head`] reports.
     pub etag: String,
@@ -459,9 +849,12 @@ impl DeleteOutcome {
     }
 }
 
+/// A key of a batch delete that was not deleted.
 #[derive(Debug)]
 pub struct DeleteFailure {
+    /// The key, as the batch named it.
     pub key: String,
+    /// Why the key was not deleted.
     pub error: ObjectStoreError,
 }
 
@@ -774,6 +1167,40 @@ mod tests {
         assert!(!body.is_empty());
         assert!(PutBody::from_bytes(Bytes::new()).is_empty());
         assert_eq!(drain(body).unwrap(), b"segment");
+    }
+
+    #[test]
+    fn given_bytes_in_pieces_when_draining_should_hand_over_each_piece_and_the_rest() {
+        let body = PutBody::from_bytes_in_pieces(Bytes::from_static(b"abcdefg"), 3);
+
+        let yielded: Vec<Bytes> = block_on(body.into_pieces().try_collect()).unwrap();
+
+        assert_eq!(yielded, ["abc", "def", "g"]);
+        let empty = PutBody::from_bytes_in_pieces(Bytes::new(), 3);
+        assert_eq!(drain(empty).unwrap(), b"");
+    }
+
+    #[test]
+    fn given_body_in_memory_when_cloning_should_give_a_copy_of_the_same_pieces() {
+        let body = PutBody::from_bytes_in_pieces(Bytes::from_static(b"segment"), 4);
+
+        let copy = body.try_clone().unwrap();
+
+        assert!(body.is_repeatable() && copy.is_repeatable());
+        assert_eq!(copy.len(), 7);
+        let pieces: Vec<Bytes> = block_on(copy.into_pieces().try_collect()).unwrap();
+        assert_eq!(pieces, ["segm", "ent"]);
+        assert_eq!(drain(body).unwrap(), b"segment");
+        assert!(PutBody::from_bytes("bytes").try_clone().is_some());
+    }
+
+    #[test]
+    fn given_streamed_body_when_cloning_should_refuse() {
+        let body = PutBody::from_stream(6, pieces(&[b"ab", b"cdef"]));
+
+        assert!(!body.is_repeatable());
+        assert!(body.try_clone().is_none());
+        assert_eq!(drain(body).unwrap(), b"abcdef");
     }
 
     #[test]

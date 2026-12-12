@@ -93,6 +93,8 @@ export const translateErrorCode = (code: number): string => {
     case '90': return "Deferred poll capacity exceeded; retry after backoff on the same replica";
     case '96': return "Tiered data cannot be read from the object store; a retry does not help";
     case '97': return "The reply is larger than the reply size limit";
+    case '98': return "The partition moved to another voter set, so this client must route by epoch";
+    case '99': return "The reply needs a newer binary protocol than this connection negotiated";
 
     case '100': return "Client with ID: {0} was not found.";
     case '101': return "Invalid client ID";
@@ -202,10 +204,13 @@ export const translateErrorCode = (code: number): string => {
     case '4018': return "Invalid header key";
     case '4019': return "Invalid header value";
     case '4020': return "Cannot read message length";
-    case '4021': return "Cannot save messages to segment";
+    case '4021': return "Cannot read message payload";
     case '4022': return "Too big message payload";
     case '4023': return "Too many messages";
+    // Obsolete: nothing raises it, because an empty payload is valid.
     case '4024': return "Empty message payload";
+    // Obsolete: nothing raises it. An empty payload is valid, and a record
+    // that does not decode raises 4021 CannotReadMessagePayload.
     case '4025': return "Invalid message payload length";
     case '4026': return "Cannot read message checksum";
     case '4027': return "Invalid message checksum: {0}, expected: {1}, for offset: {2}";
@@ -292,6 +297,41 @@ export const translateErrorCode = (code: number): string => {
     case '14007': return "Lane blocked by operation {0} with an unknown outcome";
     case '14009': return "Lane of partition {0} blocked by operation {1} with an unknown outcome";
     case '14010': return "Read {0} has unknown progress and requires explicit abandonment";
+
+    case '15000': return "Cluster membership changed since the revision the request expected";
+    case '15001': return "Cluster request identity was used with other parameters";
+    case '15002': return "Another cluster operation is in progress";
+    case '15003': return "Cluster operation not found";
+    case '15004': return "Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node";
+    case '15005': return "Cluster operation history is full";
+    case '15006': return "Joining a cluster requires replica authentication";
+    case '15007': return "Cluster admission refused";
+    case '15008': return "Cluster admission expiry is outside the allowed TTL window";
+    case '15009': return "Partition move target is the partition's current voter set";
+    case '15010': return "Partition move primary is not one of its target nodes";
+    case '15011': return "Cluster node has no known storage incarnation";
+    case '15012': return "Partition configuration epoch cannot advance";
+    case '15013': return "Static cluster node slot is bound to another disk";
+    case '15014': return "Cluster transition report contradicts its operation";
+    case '15015': return "Cluster transition report precedes the step it follows";
+    case '15030': return "Cluster placement step was planned against an older operation revision";
+    case '15031': return "Cluster node is not a member of the cluster";
+    case '15032': return "Cluster placement step breaks a placement rule";
+    case '15033': return "Cluster spare node already stores partition copies";
+    case '15034': return "Cluster operation already finished";
+    case '15040': return "Cluster node is not a voter of the metadata group";
+    case '15041': return "Cluster node is not a bound learner of the metadata group";
+    case '15042': return "Metadata group cannot lose its last voter";
+    case '15043': return "Metadata group primary is not one of its target voters";
+    case '15044': return "Partition move target is not yet a voter of the metadata group";
+    case '15045': return "Cluster node still stores partition copies";
+    case '15046': return "Cluster node has no replica certificate pin, which this cluster requires of every voter";
+    case '15051': return "Cluster node claims the store root until the claim moves to a successor";
+    case '15052': return "Cluster node has store objects that it has not settled or handed to a successor";
+    case '15053': return "Release activation requires authenticated replica links";
+    case '15054': return "Release activation source level differs from the active cluster level";
+    case '15055': return "Release activation cancellation closed when dispatch was authorized";
+    case '15056': return "No node claims the store root required for release activation";
 
     default: return 'error';
   }

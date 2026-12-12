@@ -19,7 +19,7 @@ use iggy::prelude::{
     CompressionAlgorithm, GeoMode as RustGeoMode, GeoTopicDurations, IggyByteSize, IggyError,
     IggyExpiry as RustIggyExpiry, MaxTopicSize as RustMaxTopicSize, OptionKey as RustOptionKey,
     PartitionResizePolicy as RustPartitionResizePolicy, StreamCreateOptions, StreamEncryptionKey,
-    TopicCreateOptions, TopicType as RustTopicType, UserCreateOptions,
+    TopicCreateOptions, TopicReadCache, TopicType as RustTopicType, UserCreateOptions,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -139,6 +139,14 @@ pub enum OptionKey {
     LongTermRewriteMaxInterval,
     /// The geo origin a shadow stream serves, computed by the server.
     ShadowOrigin,
+    // Appended after the keys of earlier releases, so that each of those
+    // keeps its integer value.
+    /// Memory each node keeps for what a topic's reads fetch from the object
+    /// store. An update can set it, not reset it.
+    ReadCacheSize,
+    /// Most bytes readahead fetches in front of a sequential reader of a
+    /// topic. An update can set it, not reset it.
+    ReadAhead,
 }
 
 /// Whether partitions can be added to or deleted from a topic after creation.
@@ -173,10 +181,13 @@ pub enum GeoMode {
     Geo,
     /// A batch is replicated first, and sealed segments are uploaded later.
     GeoTiered,
+    /// A batch is replicated first, sealed segments are uploaded later, and
+    /// the other datacenters pull it over a link between the clusters.
+    GeoLink,
 }
 
 #[derive(FromPyObject)]
-pub(crate) enum PyStreamKey<'py> {
+pub enum PyStreamKey<'py> {
     #[pyo3(transparent, annotation = "bytes")]
     Raw(Bound<'py, PyBytes>),
     #[pyo3(transparent, annotation = "str")]
@@ -189,7 +200,7 @@ impl StreamOptions {
     /// Constructs stream create options.
     ///
     /// Args:
-    ///     encryption_key: The stream's own data key: exactly 32 bytes, or
+    ///     `encryption_key`: The stream's own data key: exactly 32 bytes, or
     ///         their canonical standard padded base64 text. Use 32 random
     ///         bytes, for example `secrets.token_bytes(32)`. The key travels
     ///         inside the create request over whatever transport the client
@@ -202,9 +213,9 @@ impl StreamOptions {
     ///         wins on collision.
     ///
     /// Raises:
-    ///     ValueError: If `encryption_key` is not exactly 32 bytes or their
+    ///     `ValueError`: If `encryption_key` is not exactly 32 bytes or their
     ///         canonical base64 text. The message never contains the key.
-    ///     TypeError: If `encryption_key` is neither `bytes` nor `str`.
+    ///     `TypeError`: If `encryption_key` is neither `bytes` nor `str`.
     #[new]
     #[pyo3(signature = (*, encryption_key=None, raw=None))]
     fn new(
@@ -225,7 +236,7 @@ impl StreamOptions {
 
     /// Whether an encryption key is set, without exposing the key itself.
     #[getter]
-    fn has_encryption_key(&self) -> bool {
+    const fn has_encryption_key(&self) -> bool {
         self.inner.encryption_key.is_some()
     }
 
@@ -261,9 +272,9 @@ impl TopicOptions {
     ///
     /// Every setting left as `None` resolves against the server default at
     /// admission. Only `message_expiry`, `max_topic_size`, `tiered_storage`,
-    /// `local_retention_age`, `local_retention_size`, the six durations of a
-    /// geo topic and the name can change after creation, through
-    /// `update_topic`.
+    /// `local_retention_age`, `local_retention_size`, the six durations and
+    /// the `geo_mode` of a geo topic, `read_cache_size`, `read_ahead` and the
+    /// name can change after creation, through `update_topic`.
     ///
     /// The six durations, `fresh_upload_interval` to
     /// `long_term_rewrite_max_interval`, are `datetime.timedelta | None` and
@@ -274,26 +285,26 @@ impl TopicOptions {
     /// kind `invalid_option_value`.
     ///
     /// Args:
-    ///     partitions_count: Number of partitions as `int`, at most 1000.
+    ///     `partitions_count`: Number of partitions as `int`, at most 1000.
     ///         Defaults to 1.
-    ///     compression_algorithm: Compression algorithm as `str | None`.
-    ///     message_expiry: Message expiry as `IggyExpiry | None`.
+    ///     `compression_algorithm`: Compression algorithm as `str | None`.
+    ///     `message_expiry`: Message expiry as `IggyExpiry | None`.
     ///         `IggyExpiry.ServerDefault()` is the same as `None`.
-    ///     max_topic_size: Maximum topic size as `MaxTopicSize | None`.
+    ///     `max_topic_size`: Maximum topic size as `MaxTopicSize | None`.
     ///         `MaxTopicSize.ServerDefault()` is the same as `None`.
-    ///     segment_size: Per-topic segment size in bytes as `int | None`.
+    ///     `segment_size`: Per-topic segment size in bytes as `int | None`.
     ///     durability: Message completion policy, defaulting to replicated.
-    ///     consumer_offset_durability: Independent offset policy, defaulting
+    ///     `consumer_offset_durability`: Independent offset policy, defaulting
     ///         to replicated.
-    ///     partition_resize_policy: `PartitionResizePolicy.Fixed` makes the
+    ///     `partition_resize_policy`: `PartitionResizePolicy.Fixed` makes the
     ///         server reject later partition creation and deletion on this
     ///         topic.
-    ///     messages_required_to_save: Message-count flush threshold as
+    ///     `messages_required_to_save`: Message-count flush threshold as
     ///         `int | None`.
-    ///     size_of_messages_required_to_save: Byte flush threshold as
+    ///     `size_of_messages_required_to_save`: Byte flush threshold as
     ///         `int | None`.
-    ///     preallocate_segments: Reserve segment bytes on open as `bool | None`.
-    ///     replication_factor: Nodes that store each partition as
+    ///     `preallocate_segments`: Reserve segment bytes on open as `bool | None`.
+    ///     `replication_factor`: Nodes that store each partition as
     ///         `int | None`, 1 to 32 and at most the cluster's node count.
     ///         `None` applies the server's `[cluster] default_replication_factor`,
     ///         every node unless an operator set a number. A write commits on
@@ -301,66 +312,86 @@ impl TopicOptions {
     ///         accepting writes while either node is down. The server rejects
     ///         an out-of-range value with an `OptionError` of kind
     ///         `invalid_replication_factor`.
-    ///     segment_max_age: Age past a segment's first batch at which a batch
+    ///     `segment_max_age`: Age past a segment's first batch at which a batch
     ///         starts the next segment, as `IggyExpiry | None`, at least 10
     ///         minutes. `IggyExpiry.ServerDefault()` is the same as `None`,
     ///         which rolls segments by size alone. The server refuses a
     ///         duration together with `preallocate_segments=True`.
-    ///     tiered_storage: Move sealed segments to the object store as
+    ///     `tiered_storage`: Move sealed segments to the object store as
     ///         `bool | None`. `None` leaves it off. The server refuses `True`
     ///         with `FeatureUnavailable` until it tiers topics.
-    ///     local_retention_age: How long a tiered topic keeps an uploaded
+    ///     `local_retention_age`: How long a tiered topic keeps an uploaded
     ///         segment on local disk as `IggyExpiry | None`, one day when
     ///         `None`. `IggyExpiry.ServerDefault()` is the same as `None`.
     ///         The server refuses an age above a finite `message_expiry`.
-    ///     local_retention_size: Topic-wide cap on the uploaded segments a
+    ///     `local_retention_size`: Topic-wide cap on the uploaded segments a
     ///         tiered topic keeps on local disk as `MaxTopicSize | None`,
     ///         unlimited when `None`. `MaxTopicSize.ServerDefault()` is the
     ///         same as `None`. The server refuses a size above a finite
     ///         `max_topic_size`.
-    ///     topic_type: `TopicType.Geo` also makes the topic's messages
+    ///     `topic_type`: `TopicType.Geo` also makes the topic's messages
     ///         readable in the other datacenters, through the object store.
     ///         `None` creates a normal topic. A geo topic needs an object
     ///         store on every node of the cluster: while one is not ready,
     ///         the server refuses `TopicType.Geo` with `FeatureUnavailable`.
-    ///         A geo topic refuses tiered storage and an encrypted stream,
-    ///         and keeps its name, options and partition count.
-    ///     geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
-    ///         `None` resolves to `GeoMode.Geo` on a geo topic. The server
-    ///         refuses `GeoMode.GeoTiered` with `FeatureUnavailable` for now,
-    ///         and any mode on a normal topic.
-    ///     fresh_upload_interval: Longest time a send waits for the upload of
+    ///         A geo topic refuses an encrypted stream, and tiered storage
+    ///         outside `GeoMode.GeoLink`, keeps its name and options, and can
+    ///         add partitions but never delete one.
+    ///     `geo_mode`: How a geo topic writes its messages, as `GeoMode | None`.
+    ///         `None` resolves to `GeoMode.Geo` on a geo topic.
+    ///         `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
+    ///         fixes `tiered_storage` to on. Every mode fixes both durability
+    ///         policies to `Durability.PERSISTED`. A topic update switches a
+    ///         geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
+    ///         server refuses any mode on a normal topic.
+    ///     `fresh_upload_interval`: Longest time a send waits for the upload of
     ///         its fresh object to start, at most 10 seconds. One object
     ///         carries the sends of every partition a shard leads.
-    ///     consumer_offset_upload_interval: Shortest time between two uploads
+    ///     `consumer_offset_upload_interval`: Shortest time between two uploads
     ///         of the positions that the offsets consumer groups store
     ///         themselves wait for, at most 1 second. Zero answers such a
     ///         store at its local commit.
-    ///     positions_publish_interval: How often a node uploads the changed
+    ///     `positions_publish_interval`: How often a node uploads the changed
     ///         positions of the topic's consumer groups, above zero.
-    ///     tombstone_grace: How long the tombstone and the objects of the
+    ///     `tombstone_grace`: How long the tombstone and the objects of the
     ///         deleted topic stay in the object store, above zero.
-    ///     positions_resume_timeout: How long, after a node starts, the group
+    ///     `positions_resume_timeout`: How long, after a node starts, the group
     ///         polls of the topic's partitions wait for the positions of the
     ///         geo peers. Zero does not wait.
-    ///     long_term_rewrite_max_interval: Longest wait between two long-term
+    ///     `long_term_rewrite_max_interval`: Longest wait between two long-term
     ///         rewrites of a partition, at least 1 second.
+    ///     `read_cache_size`: Memory in bytes as `int | None` that each node
+    ///         keeps for what the topic's reads fetch from the object store,
+    ///         divided between its partitions. A partition's share is a limit
+    ///         within the read cache of its shard, not a reservation. Zero
+    ///         keeps nothing they fetch, otherwise at least 512 KiB. `None`
+    ///         leaves it unset, so each node applies its `[tiered_storage]`
+    ///         setting of the same name. Any topic type takes it.
+    ///     `read_ahead`: Most bytes as `int | None` that readahead fetches in
+    ///         front of a sequential reader of the topic. Zero turns readahead
+    ///         off, otherwise at least 128 KiB, and at most an eighth of a
+    ///         `read_cache_size` above zero. `None` leaves it unset, so each
+    ///         node applies its `[tiered_storage]` setting of the same name.
+    ///         Any topic type takes it.
     ///     raw: Additional option keys as `dict[str, str]`, sent as string
     ///         values so a key newer than this build can be set. A typed field
     ///         wins on collision.
     ///
     /// Raises:
-    ///     ValueError: If `message_expiry`, `max_topic_size`,
+    ///     `ValueError`: If `message_expiry`, `max_topic_size`,
     ///         `segment_max_age`, `local_retention_age` or
     ///         `local_retention_size` is out of range, or a duration is
     ///         negative or longer than `2**64 - 1` microseconds.
-    ///     RuntimeError: If `compression_algorithm` names no known algorithm.
-    ///     TypeError: If a durability is not a `Durability`.
+    ///     `RuntimeError`: If `compression_algorithm` names no known algorithm.
+    ///     `TypeError`: If a durability is not a `Durability`.
     #[new]
     #[pyo3(
-        signature = (*, partitions_count = 1, compression_algorithm = None, message_expiry = None, max_topic_size = None, segment_size = None, durability = None, consumer_offset_durability = None, partition_resize_policy = None, messages_required_to_save = None, size_of_messages_required_to_save = None, preallocate_segments = None, replication_factor = None, segment_max_age = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, topic_type = None, geo_mode = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None, raw = None)
+        signature = (*, partitions_count = 1, compression_algorithm = None, message_expiry = None, max_topic_size = None, segment_size = None, durability = None, consumer_offset_durability = None, partition_resize_policy = None, messages_required_to_save = None, size_of_messages_required_to_save = None, preallocate_segments = None, replication_factor = None, segment_max_age = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, topic_type = None, geo_mode = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None, read_cache_size = None, read_ahead = None, raw = None)
     )]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
     fn new(
         partitions_count: u32,
         #[gen_stub(override_type(type_repr = "builtins.str | None"))] compression_algorithm: Option<
@@ -414,6 +445,8 @@ impl TopicOptions {
         positions_resume_timeout: Option<Py<PyDelta>>,
         #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
         long_term_rewrite_max_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_cache_size: Option<u64>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_ahead: Option<u64>,
         #[gen_stub(override_type(type_repr = "builtins.dict[builtins.str, builtins.str] | None"))]
         raw: Option<BTreeMap<String, String>>,
     ) -> PyResult<Self> {
@@ -472,6 +505,7 @@ impl TopicOptions {
                     positions_resume_timeout,
                     long_term_rewrite_max_interval,
                 ])?,
+                read_cache: topic_read_cache(read_cache_size, read_ahead),
                 raw: raw.unwrap_or_default(),
             },
         })
@@ -504,6 +538,10 @@ impl UserOptions {
 #[gen_stub_pymethods]
 #[pymethods]
 impl OptionKey {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows the Python object for this method"
+    )]
     fn __str__(&self) -> &'static str {
         RustOptionKey::from(*self).into()
     }
@@ -519,9 +557,9 @@ impl OptionKey {
 ///     key: Exactly 32 bytes, or their canonical standard padded base64 text.
 ///
 /// Raises:
-///     ValueError: If `key` is not exactly 32 bytes or their canonical base64
+///     `ValueError`: If `key` is not exactly 32 bytes or their canonical base64
 ///         text. The message never contains the key.
-///     TypeError: If `key` is neither `bytes` nor `str`.
+///     `TypeError`: If `key` is neither `bytes` nor `str`.
 #[gen_stub_pyfunction]
 #[pyfunction]
 pub fn encryption_key_fingerprint(
@@ -532,9 +570,7 @@ pub fn encryption_key_fingerprint(
 
 /// The durations of a geo topic, in catalog order, as `TopicOptions` and
 /// `update_topic` take them. A `None` stays unset and zero is a value.
-pub(crate) fn geo_topic_durations(
-    durations: [Option<Py<PyDelta>>; 6],
-) -> PyResult<GeoTopicDurations> {
+pub fn geo_topic_durations(durations: [Option<Py<PyDelta>>; 6]) -> PyResult<GeoTopicDurations> {
     let mut parsed = GeoTopicDurations::default();
     for (key, delta) in GeoTopicDurations::KEYS.into_iter().zip(durations) {
         let Some(delta) = delta else {
@@ -552,6 +588,15 @@ pub(crate) fn geo_topic_durations(
         parsed.set(key, duration);
     }
     Ok(parsed)
+}
+
+/// The read cache settings of a topic in bytes, as `TopicOptions` and
+/// `update_topic` take them. A `None` stays unset and zero is a value.
+pub fn topic_read_cache(size: Option<u64>, read_ahead: Option<u64>) -> TopicReadCache {
+    TopicReadCache {
+        size: size.map(IggyByteSize::from),
+        read_ahead: read_ahead.map(IggyByteSize::from),
+    }
 }
 
 impl From<OptionKey> for RustOptionKey {
@@ -587,6 +632,8 @@ impl From<OptionKey> for RustOptionKey {
             OptionKey::TombstoneGrace => Self::TombstoneGrace,
             OptionKey::PositionsResumeTimeout => Self::PositionsResumeTimeout,
             OptionKey::LongTermRewriteMaxInterval => Self::LongTermRewriteMaxInterval,
+            OptionKey::ReadCacheSize => Self::ReadCacheSize,
+            OptionKey::ReadAhead => Self::ReadAhead,
             OptionKey::ShadowOrigin => Self::ShadowOrigin,
         }
     }
@@ -615,6 +662,7 @@ impl From<GeoMode> for RustGeoMode {
         match mode {
             GeoMode::Geo => Self::Geo,
             GeoMode::GeoTiered => Self::GeoTiered,
+            GeoMode::GeoLink => Self::GeoLink,
         }
     }
 }
@@ -633,6 +681,7 @@ impl From<RustGeoMode> for GeoMode {
         match mode {
             RustGeoMode::Geo => Self::Geo,
             RustGeoMode::GeoTiered => Self::GeoTiered,
+            RustGeoMode::GeoLink => Self::GeoLink,
         }
     }
 }
@@ -650,6 +699,10 @@ impl TryFrom<PyStreamKey<'_>> for StreamEncryptionKey {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::options::OptionSpec;
@@ -785,6 +838,16 @@ mod tests {
                     assert_eq!(
                         attribute::<Option<Duration>>(topic.as_any(), key)
                             .map(|duration| duration.as_micros().to_string()),
+                        expected[key].as_str().map(str::to_owned),
+                        "{key}"
+                    );
+                }
+                // Likewise a read cache setting, where zero stays a value.
+                for key in TopicReadCache::KEYS {
+                    let key: &str = key.into();
+                    assert_eq!(
+                        attribute::<Option<u64>>(topic.as_any(), key)
+                            .map(|bytes| bytes.to_string()),
                         expected[key].as_str().map(str::to_owned),
                         "{key}"
                     );
@@ -933,6 +996,74 @@ mod tests {
     }
 
     #[test]
+    fn given_read_cache_update_vector_when_encoding_typed_options_should_match_wire_bytes() {
+        let vector = case("update_resource", "topic_set_read_cache");
+        let input = &vector["input"];
+        assert!(
+            input
+                .as_object()
+                .expect("input object")
+                .keys()
+                .all(|key| is_read_cache_key(key)),
+            "the vector sets only read cache settings"
+        );
+        let [size, read_ahead] = TopicReadCache::KEYS.map(|key| decimal(&input[<&str>::from(key)]));
+        let options = TopicUpdateOptions {
+            read_cache: topic_read_cache(Some(size), Some(read_ahead)),
+            ..TopicUpdateOptions::default()
+        };
+
+        let patch = options.to_patch().expect("patch encodes");
+        let target = &vector["target"];
+        let request = UpdateResourceRequest {
+            target: ResourceTarget::Topic {
+                stream_id: wire_identifier(&target["stream_id"]),
+                topic_id: wire_identifier(&target["topic_id"]),
+            },
+            reset: patch.reset,
+            options: patch.set,
+        };
+        assert_eq!(
+            request.to_bytes().as_ref(),
+            decode_hex(&vector["body_hex"]).as_slice()
+        );
+        // HTTP sends each setting as a JSON number of bytes, zero included.
+        let body = serde_json::to_value(options.to_update_body().expect("HTTP body encodes"))
+            .expect("HTTP body serializes");
+        for key in TopicReadCache::KEYS {
+            let key: &str = key.into();
+            assert_eq!(body[key], json!(decimal(&input[key])), "{key}");
+        }
+    }
+
+    #[test]
+    fn given_geo_mode_update_when_encoding_should_send_the_mode_and_refuse_a_reset() {
+        let patch = TopicUpdateOptions {
+            geo_mode: Some(RustGeoMode::from(GeoMode::GeoTiered)),
+            ..TopicUpdateOptions::default()
+        }
+        .to_patch()
+        .expect("patch encodes");
+        let options = resource_options_from_wire(&patch.set, true).expect("options decode");
+        assert_eq!(options.len(), 1);
+        let sent = options
+            .get(&HeaderKey::from(RustOptionKey::GeoMode))
+            .map(|option| option.value.as_str().expect("string").to_owned());
+        assert_eq!(sent.as_deref(), Some("geo_tiered"));
+
+        let refusal = TopicUpdateOptions {
+            reset: [RustOptionKey::from(OptionKey::GeoMode)].into(),
+            ..TopicUpdateOptions::default()
+        }
+        .to_patch()
+        .expect_err("a mode cannot be reset");
+        assert_eq!(
+            refusal,
+            IggyError::OptionNotResettable("geo_mode".to_owned())
+        );
+    }
+
+    #[test]
     fn given_zero_and_unset_durations_when_encoding_should_send_zero_and_omit_unset() {
         Python::initialize();
         Python::attach(|py| {
@@ -1070,6 +1201,9 @@ mod tests {
                 .expect("topic type")
                 .into_any(),
                 duration if is_geo_duration(duration) => delta(py, value).into_any(),
+                setting if is_read_cache_key(setting) => {
+                    decimal(value).into_pyobject(py).expect("int").into_any()
+                }
                 other => panic!("no typed argument for {other}"),
             };
             kwargs.set_item(key, argument).expect("argument");
@@ -1089,6 +1223,12 @@ mod tests {
         GeoTopicDurations::KEYS
             .into_iter()
             .any(|duration| <&str>::from(duration) == key)
+    }
+
+    fn is_read_cache_key(key: &str) -> bool {
+        TopicReadCache::KEYS
+            .into_iter()
+            .any(|setting| <&str>::from(setting) == key)
     }
 
     /// `Durability` checks its argument against the class in the
@@ -1124,7 +1264,11 @@ mod tests {
             Value::Number(id) => {
                 Identifier::numeric(u32::try_from(id.as_u64().expect("id")).expect("u32 id"))
             }
-            other => Identifier::named(other.as_str().expect("name")),
+            other @ (Value::Null
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Array(_)
+            | Value::Object(_)) => Identifier::named(other.as_str().expect("name")),
         }
         .expect("identifier")
     }

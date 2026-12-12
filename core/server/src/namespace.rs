@@ -96,6 +96,10 @@ where
     resolve_partition_namespace(shard, stream_id, topic_id, partition_id)
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the partition `Operation`s named here carry a partition namespace, and every other operation is refused with `FeatureUnavailable`"
+)]
 pub fn resolve_partition_request_namespace<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     operation: Operation,
@@ -224,13 +228,27 @@ where
         .is_none_or(|members| members.is_none_or(|members| members.member(node).is_some()))
 }
 
+/// What [`partition_primary`] asks of the shard that owns a partition which
+/// cannot serve yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryLookup {
+    /// The owner holds the lookup while the partition starts, also while an
+    /// older incarnation is in its place, for [`shard::PARTITION_BUILD_HOLD`]
+    /// at most.
+    Hold,
+    /// The owner answers at once with what the partition says now. A primary
+    /// on this node that cannot serve yet is no primary.
+    AnswerNow,
+}
+
 /// The primary of `namespace`'s group. A node storing the partition answers
-/// from its own replica; any other node answers with the view the group's
-/// primary last reported, or the committed initial view before any report.
-#[allow(clippy::future_not_send)]
+/// from its own replica, as `lookup` says. Any other node answers with the
+/// committed epoch and the view the group's primary last reported in it, or
+/// the view the epoch started in before any report.
 pub async fn partition_primary<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
+    lookup: PrimaryLookup,
 ) -> Option<PartitionReadReply>
 where
     B: ShellBus,
@@ -246,19 +264,27 @@ where
         .mux_stm
         .streams()
         .partition_route_inputs(namespace);
-    let stored = route.as_ref().is_none_or(|(members, _, _)| {
-        members.is_none_or(|members| members.member(topology.self_replica_id).is_some())
+    let stored = route.as_ref().is_none_or(|route| {
+        route
+            .members
+            .is_none_or(|members| members.member(topology.self_replica_id).is_some())
     });
     if stored {
-        return shard
-            .partition_read(namespace, PartitionRead::Primary)
-            .await;
+        let read = match lookup {
+            PrimaryLookup::Hold => PartitionRead::Primary,
+            PrimaryLookup::AnswerNow => PartitionRead::PrimaryNow,
+        };
+        return shard.partition_read(namespace, read).await;
     }
-    let (members, created_view, reported) = route?;
-    // A stale view costs one NotPrimary hop; no view leaves the route empty.
-    let view = reported.unwrap_or(created_view);
-    let primary = metadata::stm::stream::primary_of(members, view, topology.replica_count)?;
-    Some(PartitionReadReply::Primary { view, primary })
+    let route = route?;
+    // A stale view costs one NotPrimary hop, no view leaves the route empty.
+    let primary =
+        metadata::stm::stream::primary_of(route.members, route.view, topology.replica_count)?;
+    Some(PartitionReadReply::Primary {
+        configuration_epoch: route.configuration_epoch,
+        view: route.view,
+        primary,
+    })
 }
 
 pub fn resolve_partition_namespace<B, MJ, S, SB>(
@@ -368,8 +394,8 @@ where
     match consumer.kind {
         KIND_CONSUMER_GROUP => {}
         KIND_EXTERNAL_GROUP => {
-            partition_id.ok_or(IggyError::InvalidIdentifier)?;
-            resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
+            let _: u32 = partition_id.ok_or(IggyError::InvalidIdentifier)?;
+            let _: u64 = resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
             return Ok(());
         }
         _ => return Ok(()),
@@ -387,7 +413,7 @@ where
             false,
         )
     else {
-        resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
+        let _: u64 = resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
         return Err(IggyError::ConsumerGroupPartitionNotOwned(
             client_id,
             partition_id,
@@ -461,6 +487,10 @@ fn topic_not_found(stream_id: &WireIdentifier, topic_id: &WireIdentifier) -> Igg
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{
@@ -517,12 +547,13 @@ mod tests {
             &[1, 2],
         );
 
-        let route = partition_primary(&shard, namespace).await;
+        let route = partition_primary(&shard, namespace, PrimaryLookup::Hold).await;
 
         assert!(
             matches!(
                 route,
                 Some(PartitionReadReply::Primary {
+                    configuration_epoch: 0,
                     view: CREATED_VIEW,
                     primary: 2,
                 })

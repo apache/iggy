@@ -18,6 +18,7 @@
 //! The polling and lifecycle tests of the consumer.
 
 use std::convert::identity;
+use std::future::ready;
 use std::iter::repeat_n;
 use std::num::NonZeroU32;
 use std::pin::Pin;
@@ -25,10 +26,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
+use futures::future::lazy;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CONSUMER_GROUP_CODE, GET_STREAM_CODE, JOIN_CONSUMER_GROUP_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
+    FETCH_MESSAGES_CODE, GET_CONSUMER_GROUP_CODE, GET_STREAM_CODE, GET_TOPIC_CODE,
+    JOIN_CONSUMER_GROUP_CODE, POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+    SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy;
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
@@ -60,6 +63,10 @@ use crate::links::{OPERATION_TIMEOUT, ReconnectPolicy};
 use crate::tcp::tcp_client::TcpClient;
 
 const METADATA_PRIMARY: u8 = 0;
+const INIT_RETRIES: u32 = 2;
+const INIT_RETRY_INTERVAL: NonZeroIggyDuration = NonZeroIggyDuration::ONE_SECOND;
+/// How many retry intervals a slow topic lookup takes, below the operation timeout.
+const SLOW_LOOKUP_INTERVALS: u32 = 3;
 /// The other partition of the topic of `connect_to_three_replicas`.
 const OTHER_PARTITION: u32 = 0;
 const OTHER_GROUP: u32 = 2;
@@ -88,8 +95,8 @@ const ONE_LOOKUP: usize = 1;
 struct RejectMessages;
 
 impl MessageConsumer for RejectMessages {
-    async fn consume(&self, _: ReceivedMessage) -> Result<(), IggyError> {
-        panic!("no message may reach the handler")
+    fn consume(&self, _: ReceivedMessage) -> impl Future<Output = Result<(), IggyError>> + Send {
+        lazy(|_| -> Result<(), IggyError> { panic!("no message may reach the handler") })
     }
 }
 
@@ -117,7 +124,10 @@ impl RecordMessages {
 }
 
 impl MessageConsumer for RecordMessages {
-    async fn consume(&self, received: ReceivedMessage) -> Result<(), IggyError> {
+    fn consume(
+        &self,
+        received: ReceivedMessage,
+    ) -> impl Future<Output = Result<(), IggyError>> + Send {
         let offset = received.message.header.offset;
         self.offsets.lock().unwrap().push(offset);
         let mut stop_after = self.stop_after.lock().unwrap();
@@ -125,7 +135,7 @@ impl MessageConsumer for RecordMessages {
             let (_, shutdown) = stop_after.take().unwrap();
             shutdown.send(()).unwrap();
         }
-        Ok(())
+        ready(Ok(()))
     }
 }
 
@@ -219,10 +229,10 @@ async fn given_history_unavailable_when_consuming_callbacks_should_end_with_its_
     let handler = RecordMessages::default();
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
+    let outcome = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
 
     assert_eq!(
-        consumed,
+        outcome,
         Ok(Err(ReadError::new(
             Some(POLLED_PARTITION),
             IggyError::HistoryUnavailable
@@ -253,7 +263,7 @@ async fn given_a_message_that_does_not_decode_when_consuming_callbacks_should_en
     let handler = RecordMessages::default();
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
+    let outcome = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
 
     let skip = PollingStrategy::continuation(
         POLLED_PARTITION,
@@ -262,7 +272,7 @@ async fn given_a_message_that_does_not_decode_when_consuming_callbacks_should_en
         PartitionContext::default(),
     );
     assert_eq!(
-        consumed,
+        outcome,
         Ok(Err(ReadError {
             partition_id: Some(POLLED_PARTITION),
             error: IggyError::InvalidMessagesCount,
@@ -293,7 +303,7 @@ async fn given_a_committing_next_continuation_that_does_not_decode_when_consumin
     );
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(
+    let outcome = timeout(
         TEST_BUDGET,
         consumer.consume_messages(&RejectMessages, receiver),
     )
@@ -315,7 +325,7 @@ async fn given_a_committing_next_continuation_that_does_not_decode_when_consumin
         )
     );
     assert_eq!(
-        consumed,
+        outcome,
         Ok(Err(ReadError {
             partition_id: Some(POLLED_PARTITION),
             error: IggyError::InvalidNumberEncoding,
@@ -344,9 +354,9 @@ async fn given_a_shutdown_signal_inside_a_batch_when_consuming_callbacks_should_
     for offset in offsets {
         let (handler, receiver) = RecordMessages::until(offset);
 
-        let consumed = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
+        let outcome = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
 
-        assert_eq!(consumed, Ok(Ok(())));
+        assert_eq!(outcome, Ok(Ok(())));
         assert_eq!(handler.offsets(), [offset]);
     }
 }
@@ -614,7 +624,7 @@ async fn init_should_refuse_an_encryptor_with_on_read() {
     .await;
 
     assert_eq!(refused, (Err(IggyError::InvalidConfiguration), NO_LOOKUP));
-    assert_reaches_the_server(accepted, "an encryptor without OnRead");
+    assert_reaches_the_server(&accepted, "an encryptor without OnRead");
 }
 
 #[tokio::test(start_paused = true)]
@@ -631,7 +641,7 @@ async fn given_each_commit_policy_when_initializing_should_refuse_only_the_polic
         })
         .await;
 
-        assert_reaches_the_server(initialized, &format!("{commit:?}"));
+        assert_reaches_the_server(&initialized, &format!("{commit:?}"));
     }
 
     let never_commits = init_without_stream(standalone(), |builder| {
@@ -690,6 +700,45 @@ async fn given_an_uncertain_join_when_initializing_again_should_abandon_it_and_j
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_topic_that_appears_on_the_last_retry_when_initializing_should_wait_before_each_lookup()
+ {
+    let (mut consumer, cluster) = consumer_finding_the_topic_on_the_last_retry().await;
+    let started = Instant::now();
+
+    consumer.init().await.unwrap();
+
+    assert_eq!(cluster.count(GET_TOPIC_CODE), INIT_RETRIES as usize + 1);
+    assert!(
+        started.elapsed() >= INIT_RETRY_INTERVAL.get_duration() * INIT_RETRIES,
+        "every retry waits one interval before its lookup, waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_lookup_slower_than_the_interval_when_initializing_should_still_wait_before_each_retry()
+ {
+    let (mut consumer, cluster) = consumer_finding_the_topic_on_the_last_retry().await;
+    cluster.hold(GET_TOPIC_CODE);
+    let initializing = tokio::spawn(async move { consumer.init().await });
+    eventually("the first topic lookup arrives", || {
+        cluster.count(GET_TOPIC_CODE) == 1
+    })
+    .await;
+    sleep(INIT_RETRY_INTERVAL.get_duration() * SLOW_LOOKUP_INTERVALS).await;
+    let released = Instant::now();
+    cluster.release(GET_TOPIC_CODE);
+
+    initializing.await.unwrap().unwrap();
+
+    assert!(
+        released.elapsed() >= INIT_RETRY_INTERVAL.get_duration() * INIT_RETRIES,
+        "a slow lookup does not shorten the waits of the retries after it, waited {:?}",
+        released.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_another_callers_uncertain_join_when_initializing_a_group_should_leave_it_retained() {
     let (client, cluster) = connect_to_three_replicas().await;
     let mut consumer = builder_on(client, group()).build();
@@ -744,9 +793,9 @@ async fn given_a_poll_lost_to_a_disconnect_when_consuming_callbacks_should_deliv
     consumer.init().await.unwrap();
     let (handler, receiver) = RecordMessages::until(OFFSET);
 
-    let consumed = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
+    let outcome = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
 
-    assert_eq!(consumed, Ok(Ok(())));
+    assert_eq!(outcome, Ok(Ok(())));
     assert_eq!(handler.offsets(), [OFFSET]);
 }
 
@@ -771,13 +820,13 @@ async fn given_a_last_replica_link_that_gives_up_when_a_keepalive_restarts_the_l
         client.read().await.keepalive().await
     };
 
-    let (consumed, keepalive) = tokio::join!(
+    let (outcome, keepalive) = tokio::join!(
         timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)),
         heartbeat
     );
 
     assert_eq!(keepalive, Ok(true));
-    assert_eq!(consumed, Ok(Ok(())));
+    assert_eq!(outcome, Ok(Ok(())));
     assert_eq!(handler.offsets(), [OFFSET]);
 }
 
@@ -791,7 +840,7 @@ async fn given_reconnection_disabled_when_every_replica_link_is_lost_should_end_
     let (mut consumer, _cluster) = disconnected_consumer(ReconnectPolicy::from(&disabled)).await;
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(
+    let outcome = timeout(
         POLL_TIMEOUT,
         consumer.consume_messages(&RejectMessages, receiver),
     )
@@ -800,13 +849,13 @@ async fn given_reconnection_disabled_when_every_replica_link_is_lost_should_end_
     // The read finds no link, or it loses its link, depending on when the links went down.
     assert!(
         matches!(
-            consumed,
+            outcome,
             Ok(Err(ReadError {
                 error: IggyError::Disconnected | IggyError::NotConnected,
                 ..
             }))
         ),
-        "{consumed:?}"
+        "{outcome:?}"
     );
 }
 
@@ -816,7 +865,7 @@ async fn given_a_shut_down_client_when_consuming_callbacks_should_end_with_clien
     consumer.client.read().await.shutdown().await.unwrap();
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(
+    let outcome = timeout(
         POLL_TIMEOUT,
         consumer.consume_messages(&RejectMessages, receiver),
     )
@@ -824,13 +873,13 @@ async fn given_a_shut_down_client_when_consuming_callbacks_should_end_with_clien
 
     assert!(
         matches!(
-            consumed,
+            outcome,
             Ok(Err(ReadError {
                 error: IggyError::ClientShutdown,
                 ..
             }))
         ),
-        "{consumed:?}"
+        "{outcome:?}"
     );
 }
 
@@ -839,14 +888,14 @@ async fn given_an_uninitialized_consumer_when_consuming_callbacks_should_end_at_
     let mut consumer = builder_for(standalone()).build();
     let (_shutdown, receiver) = oneshot::channel();
 
-    let consumed = timeout(
+    let outcome = timeout(
         POLL_TIMEOUT,
         consumer.consume_messages(&RejectMessages, receiver),
     )
     .await;
 
     assert_eq!(
-        consumed,
+        outcome,
         Ok(Err(ReadError::new(None, IggyError::InvalidConfiguration)))
     );
 }
@@ -860,7 +909,10 @@ async fn given_the_default_client_commit_and_next_when_consuming_callbacks_shoul
         1,
         "a run warns once, not per message: {warnings:?}"
     );
-    assert!(warnings[0].contains("never stores offsets"), "{warnings:?}");
+    assert!(
+        warnings[0].contains("stores no offsets unless the handler commits"),
+        "{warnings:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1040,6 +1092,23 @@ fn poll_now(consumer: &mut IggyConsumer) -> Poll<Option<Result<ReceivedMessage, 
     Pin::new(consumer).poll_next(&mut Context::from_waker(Waker::noop()))
 }
 
+/// A standalone consumer whose topic lookups find nothing until its last init retry.
+async fn consumer_finding_the_topic_on_the_last_retry() -> (IggyConsumer, Arc<FakeCluster>) {
+    let (client, cluster) = connect_to_three_replicas().await;
+    cluster.script(
+        &endpoint(METADATA_PRIMARY),
+        GET_TOPIC_CODE,
+        repeat_n(Answer::Body(Vec::new()), INIT_RETRIES as usize),
+    );
+    answer_lookups(&cluster);
+    let consumer = builder_on(client, standalone())
+        .partitions([POLLED_PARTITION])
+        .polling_strategy(PollingStrategy::first())
+        .init_retries(INIT_RETRIES, INIT_RETRY_INTERVAL)
+        .build();
+    (consumer, cluster)
+}
+
 /// The outcome of `init` for a consumer that `configure` sets up, on replicas that know no
 /// stream, with the stream lookups that reached them.
 async fn init_without_stream(
@@ -1054,7 +1123,7 @@ async fn init_without_stream(
 
 /// Asserts that `init` accepted the configuration of `case`: it looked the stream up and found
 /// none.
-fn assert_reaches_the_server(initialized: (Result<(), IggyError>, usize), case: &str) {
+fn assert_reaches_the_server(initialized: &(Result<(), IggyError>, usize), case: &str) {
     assert!(
         matches!(
             initialized,
@@ -1239,9 +1308,9 @@ async fn consume_three_messages(
     let recorder = LevelReports::warnings();
     let _subscriber = tracing::subscriber::set_default(recorder.clone());
 
-    let consumed = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
+    let outcome = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;
 
-    assert_eq!(consumed, Ok(Ok(())));
+    assert_eq!(outcome, Ok(Ok(())));
     assert_eq!(handler.offsets(), OFFSETS);
     recorder.events.lock().unwrap().clone()
 }

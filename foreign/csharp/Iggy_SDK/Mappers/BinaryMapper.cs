@@ -48,6 +48,7 @@ internal static partial class BinaryMapper
     private const int MIN_OPTION_SPEC_SIZE = 1 + 1 + 1 + 4 + 4;
     private const int CLUSTER_NODE_TAIL_SIZE = 4 * 2 + 1 + 1;
     private const int MIN_CLUSTER_NODE_SIZE = 1 + 4 + 4 + CLUSTER_NODE_TAIL_SIZE;
+    private const int CLUSTER_UID_TAIL_SIZE = 1 + 16;
 
     internal static RawPersonalAccessToken MapRawPersonalAccessToken(ReadOnlySpan<byte> payload)
     {
@@ -553,32 +554,31 @@ internal static partial class BinaryMapper
 
     internal static PolledMessagesRental ToRentedMessages(PolledMessages messages)
     {
-        var rentedMessages = new List<RentedMessageResponse>(messages.Messages.Count);
-        foreach (var message in messages.Messages)
-        {
-            // Raw headers decode on first access, so only headers that came decoded are copied.
-            rentedMessages.Add(message.RawUserHeaders is { } raw
-                ? new RentedMessageResponse
-                {
-                    Header = message.Header,
-                    Payload = message.Payload,
-                    RawUserHeaders = raw
-                }
-                : new RentedMessageResponse
-                {
-                    Header = message.Header,
-                    Payload = message.Payload,
-                    UserHeaders = message.UserHeaders
-                });
-        }
-
         return new PolledMessagesRental(EmptyMemoryOwner.Instance)
         {
             PartitionId = messages.PartitionId,
             Context = messages.Context,
             CurrentOffset = messages.CurrentOffset,
-            Messages = rentedMessages
+            Messages = [.. messages.Messages.Select(ToRentedMessage)]
         };
+    }
+
+    internal static RentedMessageResponse ToRentedMessage(MessageResponse message)
+    {
+        // Raw headers decode on first access, so only headers that came decoded are copied.
+        return message.RawUserHeaders is { } raw
+            ? new RentedMessageResponse
+            {
+                Header = message.Header,
+                Payload = message.Payload,
+                RawUserHeaders = raw
+            }
+            : new RentedMessageResponse
+            {
+                Header = message.Header,
+                Payload = message.Payload,
+                UserHeaders = message.UserHeaders
+            };
     }
 
     internal static Dictionary<HeaderKey, HeaderValue> MapHeaders(ReadOnlySpan<byte> payload)
@@ -1408,6 +1408,36 @@ internal static partial class BinaryMapper
         {
             Name = clusterName,
             Nodes = nodes
+        };
+    }
+
+    /// <summary>
+    ///     Maps a GetClusterIdentity reply (code 19): the cluster name and the geo origin, each behind a u32 length,
+    ///     then a marker byte and the cluster uid. The uid is on the wire whatever the marker says.
+    /// </summary>
+    internal static ClusterIdentity MapClusterIdentity(ReadOnlySpan<byte> payload)
+    {
+        var position = 0;
+        var name = ReadString(payload, ref position, "Cluster name");
+        var geoOrigin = ReadString(payload, ref position, "Cluster geo origin");
+        if (payload.Length - position < CLUSTER_UID_TAIL_SIZE)
+        {
+            throw new MalformedResponseException($"Cluster uid at byte {position} is truncated.");
+        }
+
+        var hasClusterUid = payload[position] switch
+        {
+            0 => false,
+            1 => true,
+            var marker => throw new MalformedResponseException(
+                $"Cluster uid marker at byte {position} must be 0 or 1, got {marker}.")
+        };
+
+        return new ClusterIdentity
+        {
+            Name = name,
+            GeoOrigin = geoOrigin.Length == 0 ? null : geoOrigin,
+            ClusterUid = hasClusterUid ? BinaryPrimitives.ReadUInt128LittleEndian(payload[(position + 1)..]) : null
         };
     }
 

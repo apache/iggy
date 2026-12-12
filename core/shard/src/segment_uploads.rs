@@ -158,17 +158,19 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
-            namespace,
-            created_revision,
-            resend_advance,
-            committed_up_to,
-        }));
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
+                namespace,
+                created_revision,
+                resend_advance,
+                committed_up_to,
+            }))
+            .ok();
     }
 
     /// Run an upload pass over `namespace` on the pump, when its partition is
     /// the incarnation `created_revision` the pass was staged for.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_upload_segments(
         &self,
         namespace: IggyNamespace,
@@ -181,7 +183,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let now = Instant::now();
+        let now = self.bus.monotonic_now();
         // The watermark belongs to `created_revision`. Noted into any other
         // incarnation it would let a floor advance pass over offsets nothing
         // committed as deleted there. The finished uploads are still settled:
@@ -192,7 +194,7 @@ where
             .get_by_ns(&namespace)
             .is_some_and(|partition| partition.created_revision() == created_revision);
         if !staged_for_this_incarnation {
-            self.settle_undelivered_uploads(namespace, now).await;
+            let _: bool = self.settle_undelivered_uploads(namespace, now).await;
             return;
         }
         if let Some(committed_up_to) = committed_up_to {
@@ -231,7 +233,6 @@ where
     /// settles all of them, whatever partition it is for, so a result is not
     /// left waiting for a pass over a deleted partition. Returns whether one
     /// of them sent the floor advance of `namespace`.
-    #[allow(clippy::future_not_send)]
     async fn settle_undelivered_uploads(&self, namespace: IggyNamespace, now: Instant) -> bool
     where
         MJ: JournalHandle,
@@ -249,7 +250,6 @@ where
     }
 
     /// [`Self::on_upload_segments`] at a given time.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn upload_segments_at(
         &self,
         namespace: IggyNamespace,
@@ -301,14 +301,15 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedSegmentUpload {
+            let finished_upload = Box::new(FinishedSegmentUpload {
                 namespace,
                 created_revision,
                 attempt,
                 record,
                 outcome: uploader.upload(upload, scope).await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::SegmentUploadFinished(finished));
+            let frame =
+                ShardFrame::lifecycle(LifecycleFrame::SegmentUploadFinished(finished_upload));
             // The partition starts no other upload until it sees this result,
             // so a refused frame must not lose it.
             if let Err(
@@ -322,7 +323,6 @@ where
         });
     }
 
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_segment_upload_finished(&self, finished: FinishedSegmentUpload)
     where
         MJ: JournalHandle,
@@ -330,12 +330,11 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        self.segment_upload_finished_at(finished, Instant::now())
+        self.segment_upload_finished_at(finished, self.bus.monotonic_now())
             .await;
     }
 
     /// [`Self::on_segment_upload_finished`] at a given time.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn segment_upload_finished_at(
         &self,
         finished: FinishedSegmentUpload,
@@ -349,7 +348,7 @@ where
         let namespace = finished.namespace;
         let created_revision = finished.created_revision;
         let stored = matches!(finished.outcome, Ok(Ok(())));
-        self.settle_segment_upload(finished, now).await;
+        let _: bool = self.settle_segment_upload(finished, now).await;
         // A backlog drains without waiting for the timer. A failure waits for
         // it, so a store that refuses every upload is not asked in a loop.
         if stored {
@@ -365,7 +364,6 @@ where
     /// store, so it changes no wait. Neither does the result of an attempt
     /// the partition gave up: the attempt that replaced it is the one whose
     /// outcome counts.
-    #[allow(clippy::future_not_send)]
     async fn settle_segment_upload(&self, finished: FinishedSegmentUpload, now: Instant) -> bool
     where
         MJ: JournalHandle,
@@ -433,7 +431,6 @@ where
     /// Commit a floor advance the way a client write is committed. Nothing
     /// waits for the reply: an advance that is refused or lost leaves its
     /// segment above the floor, and the next timed pass sends it again.
-    #[allow(clippy::future_not_send)]
     async fn submit_floor_advance(&self, request: Message<RoutedRequestHeader>)
     where
         MJ: JournalHandle,

@@ -65,6 +65,7 @@ impl FetchedSection {
     }
 
     /// [`Self::decode`] then decrypts the messages with `encryptor`.
+    #[must_use]
     pub fn with_encryptor(mut self, encryptor: Option<Arc<EncryptorKind>>) -> Self {
         self.encryptor = encryptor;
         self
@@ -81,9 +82,13 @@ impl FetchedSection {
     }
 
     /// [`Self::decode`], keeping the record of the message that does not decode or decrypt.
+    ///
+    /// # Errors
+    /// The errors of [`Self::decode`], with the record of the failing message
+    /// when the reply holds it.
     pub fn decode_records(&self) -> Result<PolledMessages, DecodeError> {
         self.status.clone().map_err(DecodeError::without_record)?;
-        let mut messages = messages_from_batches(self.records.clone(), self.messages_count)?;
+        let mut messages = messages_from_batches(&self.records, self.messages_count)?;
         if let Some(encryptor) = &self.encryptor {
             for (index, message) in messages.iter_mut().enumerate() {
                 encryptor
@@ -124,6 +129,10 @@ impl FetchedSection {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the value that it checks"
+)]
 mod tests {
     use super::*;
     use crate::{Aes256GcmEncryptor, PollingKind, UndecodedRecord};
@@ -370,7 +379,7 @@ mod tests {
 
         let error = section.decode_records().unwrap_err();
 
-        assert_eq!(error.error, IggyError::InvalidMessagePayloadLength);
+        assert_eq!(error.error, IggyError::CannotReadMessagePayload);
         let record = error.record.unwrap();
         assert_eq!(
             record.offset,

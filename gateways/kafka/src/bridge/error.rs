@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The errors of the Iggy bridge, and the Kafka error code that answers each.
+
 use iggy::prelude::IggyError;
 use thiserror::Error;
 
@@ -61,13 +63,21 @@ pub enum BridgeError {
         "partition {partition} out of range for topic '{topic}' ({partitions_count} partitions)"
     )]
     PartitionOutOfRange {
+        /// The Kafka topic the caller asked about.
         topic: String,
+        /// The partition index asked about.
         partition: u32,
+        /// The partitions the topic has.
         partitions_count: u32,
     },
     /// Iggy loads the partition, so its high watermark reads too low. Retriable: 6.
     #[error("partition {partition} of topic '{topic}' is loading")]
-    PartitionLoading { topic: String, partition: u32 },
+    PartitionLoading {
+        /// The Kafka topic the caller asked about.
+        topic: String,
+        /// The partition index that Iggy loads.
+        partition: u32,
+    },
     /// `ensure_topic` was asked to ensure a topic that already exists with a different partition
     /// count. `ensure_topic`'s whole contract is "the topic has `partition_count` partitions
     /// afterward" - silently keeping the old count and returning `Ok(())` would let two
@@ -77,8 +87,11 @@ pub enum BridgeError {
         "topic '{topic}' already exists with {existing} partitions, but {requested} were requested"
     )]
     PartitionCountMismatch {
+        /// The Kafka topic the caller asked about.
         topic: String,
+        /// The partitions the topic has in Iggy.
         existing: u32,
+        /// The partitions the caller asked for.
         requested: u32,
     },
     /// A Kafka-side topic name failed Kafka's own naming rules (empty, whitespace-padded, over
@@ -86,14 +99,50 @@ pub enum BridgeError {
     /// client library validates topic names before sending them, so this is defense against a
     /// raw or non-conformant client, not an expected path.
     #[error("invalid Kafka topic name '{kafka_topic}': {reason}")]
-    InvalidKafkaTopicName { kafka_topic: String, reason: String },
+    InvalidKafkaTopicName {
+        /// The name as the client sent it.
+        kafka_topic: String,
+        /// The rule the name breaks.
+        reason: String,
+    },
     /// `ensure_stream_and_topic`, `create_kafka_topic` or `create_kafka_partitions` was asked
     /// for `partition_count == 0`. Enforced here, not only at the wire-validation layer of the
     /// handlers that call them - the methods are `pub`, so a future caller (a test, or a later
     /// Produce auto-create path) bypassing that layer must not be able to provision a topic
     /// nothing can produce to, or spend a replicated log entry adding nothing.
     #[error("partition count must be at least 1, got 0 for topic '{kafka_topic}'")]
-    InvalidPartitionCount { kafka_topic: String },
+    InvalidPartitionCount {
+        /// The Kafka topic the caller asked about.
+        kafka_topic: String,
+    },
+    /// A write to the read-only shadow of a geo topic of another datacenter, or a create of a
+    /// name that such a shadow takes. 17, as for an invalid topic.
+    #[error(
+        "topic '{kafka_topic}' is the read-only shadow of a geo topic of datacenter '{origin}'. \
+         Write to that geo topic, and manage it, in its own datacenter"
+    )]
+    ShadowTopic {
+        /// The Kafka topic the caller asked about.
+        kafka_topic: String,
+        /// The datacenter that owns the geo topic.
+        origin: String,
+    },
+    /// A write to `__consumer_offsets`, which the gateway fills itself. 17, as Kafka refuses a
+    /// client's append to an internal topic.
+    #[error("topic '{kafka_topic}' is internal: the gateway writes it, Kafka clients only read it")]
+    InternalTopic {
+        /// The Kafka topic the caller asked about.
+        kafka_topic: String,
+    },
+    /// The bridge has not read Iggy's shadows yet, so it cannot tell whether `kafka_topic` names
+    /// one. Retriable: 6.
+    #[error(
+        "the gateway has not read Iggy's shadow topics yet, so '{kafka_topic}' is not resolved"
+    )]
+    ShadowsLoading {
+        /// The Kafka topic the caller asked about.
+        kafka_topic: String,
+    },
     /// The message Iggy holds as the cluster id is not one. Read once, at startup.
     #[error(
         "the earliest stored message of Iggy topic '{stream}/{topic}' is not a Kafka cluster \
@@ -101,8 +150,11 @@ pub enum BridgeError {
          delete the topic to start a new cluster"
     )]
     InvalidClusterId {
+        /// The Iggy stream of the cluster id.
         stream: String,
+        /// The Iggy topic of the cluster id.
         topic: &'static str,
+        /// Why the message is not a cluster id.
         source: InvalidClusterId,
     },
     /// A call to Iggy for the cluster id failed. Made only at startup.
@@ -112,9 +164,13 @@ pub enum BridgeError {
         call.permission_hint(source, stream)
     )]
     ClusterIdCall {
+        /// The call that failed.
         call: ClusterIdCall,
+        /// The Iggy stream of the cluster id.
         stream: String,
+        /// The Iggy topic of the cluster id.
         topic: &'static str,
+        /// The error of the call.
         source: Box<Self>,
     },
     /// A call to Iggy that prepares the coordinator log failed. Made only at startup.
@@ -123,9 +179,13 @@ pub enum BridgeError {
         call.permission_hint(source, stream)
     )]
     CoordinatorLogCall {
+        /// The call that failed.
         call: CoordinatorLogCall,
+        /// The Iggy stream of the coordinator log.
         stream: String,
+        /// The Iggy topic of the call.
         topic: &'static str,
+        /// The error of the call.
         source: Box<Self>,
     },
 }
@@ -147,9 +207,13 @@ impl BridgeError {
             Self::Iggy(err) => iggy_error_to_kafka_code(err),
             Self::Timeout | Self::SendLost(_) => ERROR_REQUEST_TIMED_OUT,
             Self::PartitionOutOfRange { .. } => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            Self::PartitionLoading { .. } => ERROR_NOT_LEADER_OR_FOLLOWER,
+            Self::PartitionLoading { .. } | Self::ShadowsLoading { .. } => {
+                ERROR_NOT_LEADER_OR_FOLLOWER
+            }
             Self::PartitionCountMismatch { .. } => ERROR_TOPIC_ALREADY_EXISTS,
-            Self::InvalidKafkaTopicName { .. } => ERROR_INVALID_TOPIC_EXCEPTION,
+            Self::InvalidKafkaTopicName { .. }
+            | Self::ShadowTopic { .. }
+            | Self::InternalTopic { .. } => ERROR_INVALID_TOPIC_EXCEPTION,
             // Same code the wire-validation layer already uses for this exact condition - this
             // is the same failure reached through a different door, not a new kind of error.
             Self::InvalidPartitionCount { .. } => ERROR_INVALID_PARTITIONS,
@@ -205,7 +269,21 @@ impl BridgeError {
                 | IggyError::ClientShutdown,
             ) => ERROR_NOT_LEADER_OR_FOLLOWER,
             Self::Iggy(IggyError::RequestTooOld) => ERROR_REQUEST_TIMED_OUT,
-            _ => self.to_kafka_error_code(),
+            Self::InvalidConfig(_)
+            | Self::Iggy(_)
+            | Self::Timeout
+            | Self::SendLost(_)
+            | Self::PartitionOutOfRange { .. }
+            | Self::PartitionLoading { .. }
+            | Self::PartitionCountMismatch { .. }
+            | Self::InvalidKafkaTopicName { .. }
+            | Self::InvalidPartitionCount { .. }
+            | Self::ShadowTopic { .. }
+            | Self::InternalTopic { .. }
+            | Self::ShadowsLoading { .. }
+            | Self::InvalidClusterId { .. }
+            | Self::ClusterIdCall { .. }
+            | Self::CoordinatorLogCall { .. } => self.to_kafka_error_code(),
         }
     }
 
@@ -221,7 +299,21 @@ impl BridgeError {
                 | IggyError::LifecycleBusy
                 | IggyError::ClientShutdown,
             ) => ERROR_NOT_LEADER_OR_FOLLOWER,
-            _ => self.to_kafka_error_code(),
+            Self::InvalidConfig(_)
+            | Self::Iggy(_)
+            | Self::Timeout
+            | Self::SendLost(_)
+            | Self::PartitionOutOfRange { .. }
+            | Self::PartitionLoading { .. }
+            | Self::PartitionCountMismatch { .. }
+            | Self::InvalidKafkaTopicName { .. }
+            | Self::InvalidPartitionCount { .. }
+            | Self::ShadowTopic { .. }
+            | Self::InternalTopic { .. }
+            | Self::ShadowsLoading { .. }
+            | Self::InvalidClusterId { .. }
+            | Self::ClusterIdCall { .. }
+            | Self::CoordinatorLogCall { .. } => self.to_kafka_error_code(),
         }
     }
 
@@ -233,7 +325,19 @@ impl BridgeError {
             Self::ClusterIdCall { source, .. } | Self::CoordinatorLogCall { source, .. } => {
                 source.is_retriable()
             }
-            _ => matches!(
+            Self::InvalidConfig(_)
+            | Self::Iggy(_)
+            | Self::Timeout
+            | Self::SendLost(_)
+            | Self::PartitionOutOfRange { .. }
+            | Self::PartitionLoading { .. }
+            | Self::PartitionCountMismatch { .. }
+            | Self::InvalidKafkaTopicName { .. }
+            | Self::InvalidPartitionCount { .. }
+            | Self::ShadowTopic { .. }
+            | Self::InternalTopic { .. }
+            | Self::ShadowsLoading { .. }
+            | Self::InvalidClusterId { .. } => matches!(
                 self.to_kafka_error_code(),
                 ERROR_NOT_LEADER_OR_FOLLOWER | ERROR_REQUEST_TIMED_OUT
             ),
@@ -296,6 +400,11 @@ impl BridgeError {
     clippy::match_same_arms,
     reason = "aged-out requests must explicitly retain a non-retryable code"
 )]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and each one without a \
+              closer Kafka code answers `UNKNOWN_SERVER_ERROR`"
+)]
 const fn iggy_error_to_kafka_code(err: &IggyError) -> i16 {
     match err {
         IggyError::StreamIdNotFound(_)
@@ -305,6 +414,9 @@ const fn iggy_error_to_kafka_code(err: &IggyError) -> i16 {
         | IggyError::PartitionNotFound(_, _, _)
         | IggyError::ResourceNotFound(_) => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
         IggyError::Unauthorized => ERROR_TOPIC_AUTHORIZATION_FAILED,
+        // A shadow is the read-only copy of another datacenter's geo topic. Kafka refuses a write
+        // to one of its internal topics with the same code.
+        IggyError::ShadowStreamReadOnly => ERROR_INVALID_TOPIC_EXCEPTION,
         IggyError::Disconnected
         | IggyError::EmptyResponse
         | IggyError::Unauthenticated
@@ -564,6 +676,24 @@ mod tests {
             reason: "must not have leading or trailing whitespace".to_string(),
         };
         assert_eq!(err.to_kafka_error_code(), ERROR_INVALID_TOPIC_EXCEPTION);
+    }
+
+    #[test]
+    fn given_a_write_to_a_shadow_should_answer_invalid_topic_as_kafka_does_for_an_internal_topic() {
+        let refused = BridgeError::Iggy(IggyError::ShadowStreamReadOnly);
+        let created = BridgeError::ShadowTopic {
+            kafka_topic: "dc-a.orders".to_string(),
+            origin: "dc-a".to_string(),
+        };
+
+        assert_eq!(
+            refused.to_produce_error_code(),
+            ERROR_INVALID_TOPIC_EXCEPTION
+        );
+        assert_eq!(refused.to_kafka_error_code(), ERROR_INVALID_TOPIC_EXCEPTION);
+        assert_eq!(created.to_kafka_error_code(), ERROR_INVALID_TOPIC_EXCEPTION);
+        assert!(!refused.is_retriable());
+        assert!(created.to_string().contains("datacenter 'dc-a'"));
     }
 
     #[test]

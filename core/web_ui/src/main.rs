@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The binary that `dx` bundles for the browser. The app lives in the library.
+
 fn main() {
     iggy_web_ui::launch();
 }

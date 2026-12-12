@@ -22,9 +22,11 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_object_store::{
-    FreshObjectId, KeyLayout, ObjectStore, ObjectStoreError, PutBody, PutMode, PutOptions,
-    TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken,
+    FreshObjectId, KeyLayout, ObjectStore, ObjectStoreError, PutMode, PutOptions, TierExecutor,
+    TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken,
 };
+
+use crate::segment_upload::memory_body;
 
 /// The result of an upload: the store's answer, or that the job's scope was
 /// cancelled first.
@@ -40,6 +42,13 @@ pub trait FreshObjectUploader {
         bytes: Bytes,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, FreshUploadOutcome>;
+
+    /// Whether the store behind the uploader retries a failed put within a
+    /// budget of its own, so the shard stores each object with one upload
+    /// and never starts that budget over.
+    fn store_retries(&self) -> bool {
+        false
+    }
 }
 
 /// Uploads through a tier executor, in its class for fresh uploads.
@@ -59,12 +68,26 @@ pub trait FreshObjectUploader {
 pub struct ExecutorFreshUploader<E> {
     executor: E,
     layout: KeyLayout,
+    store_retries: bool,
 }
 
 impl<E> ExecutorFreshUploader<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
-        Self { executor, layout }
+        Self {
+            executor,
+            layout,
+            store_retries: false,
+        }
+    }
+
+    /// The uploader over an executor whose store retries a failed put, see
+    /// [`FreshObjectUploader::store_retries`].
+    #[must_use]
+    pub const fn with_store_retries(mut self) -> Self {
+        self.store_retries = true;
+        self
     }
 
     /// The executor the uploads go through.
@@ -92,10 +115,7 @@ impl<E: TierExecutor> FreshObjectUploader for ExecutorFreshUploader<E> {
                     crc32c: Some(crc32c),
                     ..PutOptions::default()
                 };
-                match store
-                    .put(&key, PutBody::from_bytes(bytes.clone()), &options)
-                    .await
-                {
+                match store.put(&key, memory_body(&bytes), &options).await {
                     Err(ObjectStoreError::PreconditionFailed { .. }) => {
                         if holds_sent_bytes(&*store, &key, &bytes, crc32c).await? {
                             Ok(())
@@ -103,10 +123,14 @@ impl<E: TierExecutor> FreshObjectUploader for ExecutorFreshUploader<E> {
                             Err(ObjectStoreError::PreconditionFailed { key })
                         }
                     }
-                    put => put,
+                    put => put.map(drop),
                 }
             })
             .boxed_local()
+    }
+
+    fn store_retries(&self) -> bool {
+        self.store_retries
     }
 }
 
@@ -129,11 +153,16 @@ async fn holds_sent_bytes<S: ObjectStore>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy_object_store::{
         DeleteOutcome, FreshObject, InlineTierExecutor, ListPage, ListRequest, MemoryStore,
-        ObjectMeta, ObjectRange, RecordingStore, StoreCall, TierJobHandle, TierScope,
+        ObjectMeta, ObjectRange, PutBody, PutOutcome, PutParts, RecordingStore, StoreCall,
+        TierJobHandle, TierScope,
     };
     use std::cell::RefCell;
     use std::future::Future;
@@ -222,6 +251,78 @@ mod tests {
         assert_eq!(
             uploader.executor().requests.take(),
             [(TierJobClass::FreshUpload, size)]
+        );
+    }
+
+    /// A store that keeps the options of each put it takes.
+    struct KeepsPutOptions {
+        inner: MemoryStore,
+        puts: RefCell<Vec<PutOptions>>,
+    }
+
+    impl ObjectStore for KeepsPutOptions {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<PutOutcome, ObjectStoreError> {
+            self.puts.borrow_mut().push(options.clone());
+            self.inner.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.inner.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.inner.list(request).await
+        }
+    }
+
+    /// Producers wait for the upload, so the begin and the completion of an
+    /// upload in parts must never come before their answer.
+    #[compio::test]
+    async fn given_a_fresh_object_when_uploading_should_put_it_whole() {
+        let uploader = ExecutorFreshUploader::new(
+            InlineTierExecutor::new(KeepsPutOptions {
+                inner: MemoryStore::new(),
+                puts: RefCell::default(),
+            }),
+            layout(),
+        );
+        let bytes = object(b"messages");
+
+        let outcome = uploader
+            .upload(
+                FreshObjectId::new(1, 2, 3, 4).unwrap(),
+                bytes.clone(),
+                TierScope::new().token(),
+            )
+            .await;
+
+        assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+        let puts = uploader.executor().store().puts.take();
+        assert_eq!(
+            puts,
+            [PutOptions {
+                mode: PutMode::IfAbsent,
+                crc32c: Some(crc32c::crc32c(&bytes)),
+                parts: PutParts::Whole,
+                ..PutOptions::default()
+            }]
         );
     }
 
@@ -320,7 +421,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.0.put(key, body, options).await
         }
 

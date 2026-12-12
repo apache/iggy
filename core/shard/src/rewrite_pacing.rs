@@ -43,10 +43,10 @@
 //! Every decision takes the time it is made at, so nothing here reads a
 //! clock.
 
-use partitions::{PlannedSegment, RewriteError};
+use partitions::{PlannedSegment, RewriteBudget, RewriteError};
 use server_common::sharding::IggyNamespace;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -110,6 +110,36 @@ pub fn backlog_delay(backlog: u64, limit: u64) -> Option<Duration> {
     ))
 }
 
+/// Whether a send that goes to its partition with its messages is refused
+/// for a backlog of `backlog` bytes past `limit`.
+///
+/// From twice the limit on, where [`backlog_delay`] stops growing. Only the
+/// rewrite takes those messages off the local disk, so a delay alone would
+/// let the disk fill while the store does not answer. Never for a limit of
+/// zero.
+#[must_use]
+pub const fn backlog_refuses(backlog: u64, limit: u64) -> bool {
+    limit > 0 && backlog > limit.saturating_mul(2)
+}
+
+/// A send to a shard's partition that went straight to it, counted among
+/// the sends that wait on the shard until it is dropped.
+#[derive(Debug)]
+pub struct DirectSend(Rc<Cell<usize>>);
+
+impl DirectSend {
+    fn new(count: &Rc<Cell<usize>>) -> Self {
+        count.set(count.get().saturating_add(1));
+        Self(Rc::clone(count))
+    }
+}
+
+impl Drop for DirectSend {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
 /// A partition incarnation: slab ids are reused after a delete, so the
 /// namespace alone can name a later partition.
 pub type RewriteKey = (IggyNamespace, u64);
@@ -118,7 +148,7 @@ pub type RewriteKey = (IggyNamespace, u64);
 /// pump's next tick to hand to the partition.
 #[derive(Debug)]
 pub struct BacklogCount {
-    pub key: RewriteKey,
+    pub(crate) key: RewriteKey,
     /// The number the partition gave the walk.
     pub walk: u64,
     /// The bytes, `None` when the walk could not read the log.
@@ -129,21 +159,23 @@ pub struct BacklogCount {
 /// pump's next tick to hand to the partition.
 #[derive(Debug)]
 pub struct FinishedPlan {
-    pub key: RewriteKey,
+    pub(crate) key: RewriteKey,
     /// The number the partition gave the plan.
     pub id: u64,
-    pub outcome: Result<PlannedSegment, RewriteError>,
+    pub(crate) outcome: Result<PlannedSegment, RewriteError>,
 }
 
 /// What a rewrite pass over a partition ended as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewriteResult {
-    /// It stored a segment of this many bytes, of the `cap` a segment holds
-    /// at most. `reached_commit` is false for a segment that ended before
-    /// the commit point its rewrite started at.
+    /// It stored a segment.
     Stored {
+        /// The size of the stored segment, in bytes.
         bytes: u64,
+        /// The most bytes a segment holds.
         cap: u64,
+        /// False for a segment that ended before the commit point its
+        /// rewrite started at.
         reached_commit: bool,
     },
     /// Nothing was there to rewrite, or this replica is not the primary.
@@ -181,7 +213,9 @@ struct Pace {
 /// The waits of the partitions of one shard.
 #[derive(Debug)]
 pub struct RewritePacing {
-    partitions: HashMap<RewriteKey, Pace>,
+    /// In key order, so the passes over them run in the same order on every
+    /// run of the same input, as the simulator's replay needs.
+    partitions: BTreeMap<RewriteKey, Pace>,
     /// The longest wait, never below [`REWRITE_INTERVAL_MIN`].
     max_interval_micros: u64,
     /// The backlog past which the sends to a partition are delayed, zero
@@ -194,17 +228,32 @@ pub struct RewritePacing {
     /// Whether the shard has yet to look over all its partitions for the
     /// ones to pace. A partition that sleeps is not looked at otherwise.
     sweep_wanted: bool,
+    /// Whether a partition the shard leads was past the backlog limit at
+    /// the last tick.
+    behind: Rc<Cell<bool>>,
+    /// Sends to the shard's partitions that went straight to them, not
+    /// through the object store, and are not answered yet.
+    direct_sends: Rc<Cell<usize>>,
+    /// Whether the store the rewrites use is on this node.
+    store_on_node: bool,
+    /// The share of the shard's time that its rewrites keep to, once the
+    /// first of them asked for it.
+    budget: Option<Rc<RewriteBudget>>,
 }
 
 impl Default for RewritePacing {
     fn default() -> Self {
         Self {
-            partitions: HashMap::new(),
+            partitions: BTreeMap::new(),
             max_interval_micros: micros(REWRITE_INTERVAL_MAX),
             backlog_limit: LONG_TERM_BACKLOG_LIMIT,
             backlog_counts: Rc::default(),
             plans: Rc::default(),
             sweep_wanted: false,
+            behind: Rc::default(),
+            direct_sends: Rc::default(),
+            store_on_node: false,
+            budget: None,
         }
     }
 }
@@ -394,6 +443,57 @@ impl RewritePacing {
         self.backlog_limit
     }
 
+    /// Note whether a partition the shard leads is past the backlog limit.
+    ///
+    /// One such partition is enough for all the rewrites of the shard to
+    /// stop keeping to their share, those of the partitions within the
+    /// limit too: the rewrites share one budget, and the sends to the
+    /// partition behind wait for its rewrite, which waits behind the
+    /// others. With a limit of zero no partition is ever past it, and the
+    /// rewrites keep to their share whenever sends wait.
+    pub fn set_behind(&self, behind: bool) {
+        self.behind.set(behind);
+    }
+
+    /// Whether a partition the shard leads was past the backlog limit at
+    /// the last tick, for the rewrites the shard runs. See
+    /// [`Self::set_behind`].
+    #[must_use]
+    pub fn behind(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.behind)
+    }
+
+    /// Count a send to one of the shard's partitions that goes straight to
+    /// it, until the returned guard is dropped with its reply.
+    #[must_use]
+    pub fn direct_send(&self) -> DirectSend {
+        DirectSend::new(&self.direct_sends)
+    }
+
+    /// The sends that [`Self::direct_send`] counts and that are not
+    /// answered yet.
+    #[must_use]
+    pub fn direct_sends(&self) -> Rc<Cell<usize>> {
+        Rc::clone(&self.direct_sends)
+    }
+
+    /// Note whether the store the rewrites use is on this node. A rewrite
+    /// started after this keeps to a budget that knows it.
+    pub fn set_store_on_node(&mut self, on_node: bool) {
+        self.store_on_node = on_node;
+        self.budget = None;
+    }
+
+    /// The budget of the shard's rewrites, which `start` makes the first
+    /// time, from whether the store is on this node.
+    pub fn budget(&mut self, start: impl FnOnce(bool) -> RewriteBudget) -> Rc<RewriteBudget> {
+        let store_on_node = self.store_on_node;
+        Rc::clone(
+            self.budget
+                .get_or_insert_with(|| Rc::new(start(store_on_node))),
+        )
+    }
+
     /// Where a walk of a partition's log leaves its count, from a task
     /// apart from the pump.
     #[must_use]
@@ -432,7 +532,7 @@ impl RewritePacing {
 
     /// Drop `key`: its partition is gone, or the shard cannot rewrite now.
     pub fn forget(&mut self, key: &RewriteKey) {
-        self.partitions.remove(key);
+        let _: Option<Pace> = self.partitions.remove(key);
     }
 
     /// The most messages one partition here committed that no long-term
@@ -918,6 +1018,21 @@ mod tests {
             backlog_delay(u64::MAX, u64::MAX - 1),
             Some(BACKLOG_DELAY_MIN)
         );
+    }
+
+    #[test]
+    fn given_a_backlog_when_asking_whether_a_direct_send_is_refused_should_refuse_only_past_twice_the_limit()
+     {
+        let limit = 1_000_000;
+
+        assert!(!backlog_refuses(limit, limit));
+        assert!(!backlog_refuses(2 * limit, limit));
+        assert!(backlog_refuses(2 * limit + 1, limit));
+        assert!(
+            !backlog_refuses(u64::MAX, u64::MAX / 2 + 1),
+            "twice it saturates"
+        );
+        assert!(!backlog_refuses(u64::MAX, 0), "zero turns the refusal off");
     }
 
     #[test]

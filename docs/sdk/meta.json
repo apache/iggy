@@ -6,6 +6,8 @@
     "deferred-polling",
     "idempotent-producers",
     "metadata-changes",
+    "cluster-membership",
+    "cluster-placement",
     "rust",
     "python",
     "java",

@@ -795,6 +795,28 @@ func (e ReplyTooLarge) Is(target error) bool {
 	return ok
 }
 
+type EpochRoutesRequired struct{}
+
+func (e EpochRoutesRequired) Error() string {
+	return "the partition moved to another voter set, so this client must route by epoch"
+}
+func (e EpochRoutesRequired) Code() Code { return 98 }
+func (e EpochRoutesRequired) Is(target error) bool {
+	_, ok := target.(EpochRoutesRequired)
+	return ok
+}
+
+type ReplyNeedsNewerProtocol struct{}
+
+func (e ReplyNeedsNewerProtocol) Error() string {
+	return "the reply needs a newer binary protocol than this connection negotiated"
+}
+func (e ReplyNeedsNewerProtocol) Code() Code { return 99 }
+func (e ReplyNeedsNewerProtocol) Is(target error) bool {
+	_, ok := target.(ReplyNeedsNewerProtocol)
+	return ok
+}
+
 type ClientNotFound struct {
 	ID uint32
 }
@@ -1931,7 +1953,7 @@ func (e CannotReadMessageLength) Is(target error) bool {
 
 type CannotReadMessagePayload struct{}
 
-func (e CannotReadMessagePayload) Error() string { return "cannot save messages to segment" }
+func (e CannotReadMessagePayload) Error() string { return "cannot read message payload" }
 func (e CannotReadMessagePayload) Code() Code    { return 4021 }
 func (e CannotReadMessagePayload) Is(target error) bool {
 	_, ok := target.(CannotReadMessagePayload)
@@ -2940,6 +2962,366 @@ func (e FetchProgressUncertain) Is(target error) bool {
 	return ok
 }
 
+type ClusterRevisionChanged struct{}
+
+func (e ClusterRevisionChanged) Error() string {
+	return "cluster membership changed since the revision the request expected"
+}
+func (e ClusterRevisionChanged) Code() Code { return 15000 }
+func (e ClusterRevisionChanged) Is(target error) bool {
+	_, ok := target.(ClusterRevisionChanged)
+	return ok
+}
+
+type ClusterRequestMismatch struct{}
+
+func (e ClusterRequestMismatch) Error() string {
+	return "cluster request identity was used with other parameters"
+}
+func (e ClusterRequestMismatch) Code() Code { return 15001 }
+func (e ClusterRequestMismatch) Is(target error) bool {
+	_, ok := target.(ClusterRequestMismatch)
+	return ok
+}
+
+type ClusterOperationActive struct{}
+
+func (e ClusterOperationActive) Error() string { return "another cluster operation is in progress" }
+func (e ClusterOperationActive) Code() Code    { return 15002 }
+func (e ClusterOperationActive) Is(target error) bool {
+	_, ok := target.(ClusterOperationActive)
+	return ok
+}
+
+type ClusterOperationNotFound struct{}
+
+func (e ClusterOperationNotFound) Error() string { return "cluster operation not found" }
+func (e ClusterOperationNotFound) Code() Code    { return 15003 }
+func (e ClusterOperationNotFound) Is(target error) bool {
+	_, ok := target.(ClusterOperationNotFound)
+	return ok
+}
+
+type ClusterNodeConflict struct{}
+
+func (e ClusterNodeConflict) Error() string {
+	return "cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+}
+func (e ClusterNodeConflict) Code() Code { return 15004 }
+func (e ClusterNodeConflict) Is(target error) bool {
+	_, ok := target.(ClusterNodeConflict)
+	return ok
+}
+
+type ClusterHistoryFull struct{}
+
+func (e ClusterHistoryFull) Error() string { return "cluster operation history is full" }
+func (e ClusterHistoryFull) Code() Code    { return 15005 }
+func (e ClusterHistoryFull) Is(target error) bool {
+	_, ok := target.(ClusterHistoryFull)
+	return ok
+}
+
+type ClusterJoinRequiresAuth struct{}
+
+func (e ClusterJoinRequiresAuth) Error() string {
+	return "joining a cluster requires replica authentication"
+}
+func (e ClusterJoinRequiresAuth) Code() Code { return 15006 }
+func (e ClusterJoinRequiresAuth) Is(target error) bool {
+	_, ok := target.(ClusterJoinRequiresAuth)
+	return ok
+}
+
+type ClusterAdmissionRefused struct{}
+
+func (e ClusterAdmissionRefused) Error() string { return "cluster admission refused" }
+func (e ClusterAdmissionRefused) Code() Code    { return 15007 }
+func (e ClusterAdmissionRefused) Is(target error) bool {
+	_, ok := target.(ClusterAdmissionRefused)
+	return ok
+}
+
+type ClusterInvalidAdmissionExpiry struct{}
+
+func (e ClusterInvalidAdmissionExpiry) Error() string {
+	return "cluster admission expiry is outside the allowed TTL window"
+}
+func (e ClusterInvalidAdmissionExpiry) Code() Code { return 15008 }
+func (e ClusterInvalidAdmissionExpiry) Is(target error) bool {
+	_, ok := target.(ClusterInvalidAdmissionExpiry)
+	return ok
+}
+
+type ClusterMoveTargetUnchanged struct{}
+
+func (e ClusterMoveTargetUnchanged) Error() string {
+	return "partition move target is the partition's current voter set"
+}
+func (e ClusterMoveTargetUnchanged) Code() Code { return 15009 }
+func (e ClusterMoveTargetUnchanged) Is(target error) bool {
+	_, ok := target.(ClusterMoveTargetUnchanged)
+	return ok
+}
+
+type ClusterMovePrimaryNotInTarget struct{}
+
+func (e ClusterMovePrimaryNotInTarget) Error() string {
+	return "partition move primary is not one of its target nodes"
+}
+func (e ClusterMovePrimaryNotInTarget) Code() Code { return 15010 }
+func (e ClusterMovePrimaryNotInTarget) Is(target error) bool {
+	_, ok := target.(ClusterMovePrimaryNotInTarget)
+	return ok
+}
+
+type ClusterNodeStorageUnknown struct{}
+
+func (e ClusterNodeStorageUnknown) Error() string {
+	return "cluster node has no known storage incarnation"
+}
+func (e ClusterNodeStorageUnknown) Code() Code { return 15011 }
+func (e ClusterNodeStorageUnknown) Is(target error) bool {
+	_, ok := target.(ClusterNodeStorageUnknown)
+	return ok
+}
+
+type ClusterConfigurationEpochExhausted struct{}
+
+func (e ClusterConfigurationEpochExhausted) Error() string {
+	return "partition configuration epoch cannot advance"
+}
+func (e ClusterConfigurationEpochExhausted) Code() Code { return 15012 }
+func (e ClusterConfigurationEpochExhausted) Is(target error) bool {
+	_, ok := target.(ClusterConfigurationEpochExhausted)
+	return ok
+}
+
+type ClusterStaticDiskConflict struct{}
+
+func (e ClusterStaticDiskConflict) Error() string {
+	return "static cluster node slot is bound to another disk"
+}
+func (e ClusterStaticDiskConflict) Code() Code { return 15013 }
+func (e ClusterStaticDiskConflict) Is(target error) bool {
+	_, ok := target.(ClusterStaticDiskConflict)
+	return ok
+}
+
+type ClusterTransitionMismatch struct{}
+
+func (e ClusterTransitionMismatch) Error() string {
+	return "cluster transition report contradicts its operation"
+}
+func (e ClusterTransitionMismatch) Code() Code { return 15014 }
+func (e ClusterTransitionMismatch) Is(target error) bool {
+	_, ok := target.(ClusterTransitionMismatch)
+	return ok
+}
+
+type ClusterTransitionOutOfOrder struct{}
+
+func (e ClusterTransitionOutOfOrder) Error() string {
+	return "cluster transition report precedes the step it follows"
+}
+func (e ClusterTransitionOutOfOrder) Code() Code { return 15015 }
+func (e ClusterTransitionOutOfOrder) Is(target error) bool {
+	_, ok := target.(ClusterTransitionOutOfOrder)
+	return ok
+}
+
+type ClusterPlacementStale struct{}
+
+func (e ClusterPlacementStale) Error() string {
+	return "cluster placement step was planned against an older operation revision"
+}
+func (e ClusterPlacementStale) Code() Code { return 15030 }
+func (e ClusterPlacementStale) Is(target error) bool {
+	_, ok := target.(ClusterPlacementStale)
+	return ok
+}
+
+type ClusterNodeUnknown struct{}
+
+func (e ClusterNodeUnknown) Error() string { return "cluster node is not a member of the cluster" }
+func (e ClusterNodeUnknown) Code() Code    { return 15031 }
+func (e ClusterNodeUnknown) Is(target error) bool {
+	_, ok := target.(ClusterNodeUnknown)
+	return ok
+}
+
+type ClusterPlacementRefused struct{}
+
+func (e ClusterPlacementRefused) Error() string {
+	return "cluster placement step breaks a placement rule"
+}
+func (e ClusterPlacementRefused) Code() Code { return 15032 }
+func (e ClusterPlacementRefused) Is(target error) bool {
+	_, ok := target.(ClusterPlacementRefused)
+	return ok
+}
+
+type ClusterSpareInUse struct{}
+
+func (e ClusterSpareInUse) Error() string {
+	return "cluster spare node already stores partition copies"
+}
+func (e ClusterSpareInUse) Code() Code { return 15033 }
+func (e ClusterSpareInUse) Is(target error) bool {
+	_, ok := target.(ClusterSpareInUse)
+	return ok
+}
+
+type ClusterOperationFinished struct{}
+
+func (e ClusterOperationFinished) Error() string { return "cluster operation already finished" }
+func (e ClusterOperationFinished) Code() Code    { return 15034 }
+func (e ClusterOperationFinished) Is(target error) bool {
+	_, ok := target.(ClusterOperationFinished)
+	return ok
+}
+
+type ClusterNotMetadataVoter struct{}
+
+func (e ClusterNotMetadataVoter) Error() string {
+	return "cluster node is not a voter of the metadata group"
+}
+func (e ClusterNotMetadataVoter) Code() Code { return 15040 }
+func (e ClusterNotMetadataVoter) Is(target error) bool {
+	_, ok := target.(ClusterNotMetadataVoter)
+	return ok
+}
+
+type ClusterNotBoundLearner struct{}
+
+func (e ClusterNotBoundLearner) Error() string {
+	return "cluster node is not a bound learner of the metadata group"
+}
+func (e ClusterNotBoundLearner) Code() Code { return 15041 }
+func (e ClusterNotBoundLearner) Is(target error) bool {
+	_, ok := target.(ClusterNotBoundLearner)
+	return ok
+}
+
+type ClusterMetadataGroupTooSmall struct{}
+
+func (e ClusterMetadataGroupTooSmall) Error() string {
+	return "metadata group cannot lose its last voter"
+}
+func (e ClusterMetadataGroupTooSmall) Code() Code { return 15042 }
+func (e ClusterMetadataGroupTooSmall) Is(target error) bool {
+	_, ok := target.(ClusterMetadataGroupTooSmall)
+	return ok
+}
+
+type ClusterMetadataPrimaryNotInTarget struct{}
+
+func (e ClusterMetadataPrimaryNotInTarget) Error() string {
+	return "metadata group primary is not one of its target voters"
+}
+func (e ClusterMetadataPrimaryNotInTarget) Code() Code { return 15043 }
+func (e ClusterMetadataPrimaryNotInTarget) Is(target error) bool {
+	_, ok := target.(ClusterMetadataPrimaryNotInTarget)
+	return ok
+}
+
+type ClusterMoveTargetNotMetadataVoter struct{}
+
+func (e ClusterMoveTargetNotMetadataVoter) Error() string {
+	return "partition move target is not yet a voter of the metadata group"
+}
+func (e ClusterMoveTargetNotMetadataVoter) Code() Code { return 15044 }
+func (e ClusterMoveTargetNotMetadataVoter) Is(target error) bool {
+	_, ok := target.(ClusterMoveTargetNotMetadataVoter)
+	return ok
+}
+
+type ClusterNodeHoldsCopies struct{}
+
+func (e ClusterNodeHoldsCopies) Error() string { return "cluster node still stores partition copies" }
+func (e ClusterNodeHoldsCopies) Code() Code    { return 15045 }
+func (e ClusterNodeHoldsCopies) Is(target error) bool {
+	_, ok := target.(ClusterNodeHoldsCopies)
+	return ok
+}
+
+type ClusterVoterCertificateUnpinned struct{}
+
+func (e ClusterVoterCertificateUnpinned) Error() string {
+	return "cluster node has no replica certificate pin, which this cluster requires of every voter"
+}
+func (e ClusterVoterCertificateUnpinned) Code() Code { return 15046 }
+func (e ClusterVoterCertificateUnpinned) Is(target error) bool {
+	_, ok := target.(ClusterVoterCertificateUnpinned)
+	return ok
+}
+
+type ClusterStoreClaimHeld struct{}
+
+func (e ClusterStoreClaimHeld) Error() string {
+	return "cluster node claims the store root until the claim moves to a successor"
+}
+func (e ClusterStoreClaimHeld) Code() Code { return 15051 }
+func (e ClusterStoreClaimHeld) Is(target error) bool {
+	_, ok := target.(ClusterStoreClaimHeld)
+	return ok
+}
+
+type ClusterStoreObjectsHeld struct{}
+
+func (e ClusterStoreObjectsHeld) Error() string {
+	return "cluster node has store objects that it has not settled or handed to a successor"
+}
+func (e ClusterStoreObjectsHeld) Code() Code { return 15052 }
+func (e ClusterStoreObjectsHeld) Is(target error) bool {
+	_, ok := target.(ClusterStoreObjectsHeld)
+	return ok
+}
+
+type ClusterActivationRequiresAuth struct{}
+
+func (e ClusterActivationRequiresAuth) Error() string {
+	return "release activation requires authenticated replica links"
+}
+func (e ClusterActivationRequiresAuth) Code() Code { return 15053 }
+func (e ClusterActivationRequiresAuth) Is(target error) bool {
+	_, ok := target.(ClusterActivationRequiresAuth)
+	return ok
+}
+
+type ClusterActivationLevelMismatch struct{}
+
+func (e ClusterActivationLevelMismatch) Error() string {
+	return "release activation source level differs from the active cluster level"
+}
+func (e ClusterActivationLevelMismatch) Code() Code { return 15054 }
+func (e ClusterActivationLevelMismatch) Is(target error) bool {
+	_, ok := target.(ClusterActivationLevelMismatch)
+	return ok
+}
+
+type ClusterActivationCancellationClosed struct{}
+
+func (e ClusterActivationCancellationClosed) Error() string {
+	return "release activation cancellation closed when dispatch was authorized"
+}
+func (e ClusterActivationCancellationClosed) Code() Code { return 15055 }
+func (e ClusterActivationCancellationClosed) Is(target error) bool {
+	_, ok := target.(ClusterActivationCancellationClosed)
+	return ok
+}
+
+type ClusterStoreAuthorityUnknown struct{}
+
+func (e ClusterStoreAuthorityUnknown) Error() string {
+	return "no node claims the store root required for release activation"
+}
+func (e ClusterStoreAuthorityUnknown) Code() Code { return 15056 }
+func (e ClusterStoreAuthorityUnknown) Is(target error) bool {
+	_, ok := target.(ClusterStoreAuthorityUnknown)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3016,6 +3398,8 @@ var (
 	ErrDeferredPollCapacityExceeded               = DeferredPollCapacityExceeded{}
 	ErrTieredReadFailed                           = TieredReadFailed{}
 	ErrReplyTooLarge                              = ReplyTooLarge{}
+	ErrEpochRoutesRequired                        = EpochRoutesRequired{}
+	ErrReplyNeedsNewerProtocol                    = ReplyNeedsNewerProtocol{}
 	ErrClientNotFound                             = ClientNotFound{}
 	ErrInvalidClientId                            = InvalidClientId{}
 	ErrConnectionClosed                           = ConnectionClosed{}
@@ -3205,6 +3589,40 @@ var (
 	ErrOperationNotRetained                       = OperationNotRetained{}
 	ErrPartitionLaneBlocked                       = PartitionLaneBlocked{}
 	ErrFetchProgressUncertain                     = FetchProgressUncertain{}
+	ErrClusterRevisionChanged                     = ClusterRevisionChanged{}
+	ErrClusterRequestMismatch                     = ClusterRequestMismatch{}
+	ErrClusterOperationActive                     = ClusterOperationActive{}
+	ErrClusterOperationNotFound                   = ClusterOperationNotFound{}
+	ErrClusterNodeConflict                        = ClusterNodeConflict{}
+	ErrClusterHistoryFull                         = ClusterHistoryFull{}
+	ErrClusterJoinRequiresAuth                    = ClusterJoinRequiresAuth{}
+	ErrClusterAdmissionRefused                    = ClusterAdmissionRefused{}
+	ErrClusterInvalidAdmissionExpiry              = ClusterInvalidAdmissionExpiry{}
+	ErrClusterMoveTargetUnchanged                 = ClusterMoveTargetUnchanged{}
+	ErrClusterMovePrimaryNotInTarget              = ClusterMovePrimaryNotInTarget{}
+	ErrClusterNodeStorageUnknown                  = ClusterNodeStorageUnknown{}
+	ErrClusterConfigurationEpochExhausted         = ClusterConfigurationEpochExhausted{}
+	ErrClusterStaticDiskConflict                  = ClusterStaticDiskConflict{}
+	ErrClusterTransitionMismatch                  = ClusterTransitionMismatch{}
+	ErrClusterTransitionOutOfOrder                = ClusterTransitionOutOfOrder{}
+	ErrClusterPlacementStale                      = ClusterPlacementStale{}
+	ErrClusterNodeUnknown                         = ClusterNodeUnknown{}
+	ErrClusterPlacementRefused                    = ClusterPlacementRefused{}
+	ErrClusterSpareInUse                          = ClusterSpareInUse{}
+	ErrClusterOperationFinished                   = ClusterOperationFinished{}
+	ErrClusterNotMetadataVoter                    = ClusterNotMetadataVoter{}
+	ErrClusterNotBoundLearner                     = ClusterNotBoundLearner{}
+	ErrClusterMetadataGroupTooSmall               = ClusterMetadataGroupTooSmall{}
+	ErrClusterMetadataPrimaryNotInTarget          = ClusterMetadataPrimaryNotInTarget{}
+	ErrClusterMoveTargetNotMetadataVoter          = ClusterMoveTargetNotMetadataVoter{}
+	ErrClusterNodeHoldsCopies                     = ClusterNodeHoldsCopies{}
+	ErrClusterVoterCertificateUnpinned            = ClusterVoterCertificateUnpinned{}
+	ErrClusterStoreClaimHeld                      = ClusterStoreClaimHeld{}
+	ErrClusterStoreObjectsHeld                    = ClusterStoreObjectsHeld{}
+	ErrClusterActivationRequiresAuth              = ClusterActivationRequiresAuth{}
+	ErrClusterActivationLevelMismatch             = ClusterActivationLevelMismatch{}
+	ErrClusterActivationCancellationClosed        = ClusterActivationCancellationClosed{}
+	ErrClusterStoreAuthorityUnknown               = ClusterStoreAuthorityUnknown{}
 )
 
 type Code uint32
@@ -3285,6 +3703,8 @@ const (
 	DeferredPollCapacityExceededCode               Code = 90
 	TieredReadFailedCode                           Code = 96
 	ReplyTooLargeCode                              Code = 97
+	EpochRoutesRequiredCode                        Code = 98
+	ReplyNeedsNewerProtocolCode                    Code = 99
 	ClientNotFoundCode                             Code = 100
 	InvalidClientIdCode                            Code = 101
 	ConnectionClosedCode                           Code = 206
@@ -3474,6 +3894,40 @@ const (
 	OperationNotRetainedCode                       Code = 14008
 	PartitionLaneBlockedCode                       Code = 14009
 	FetchProgressUncertainCode                     Code = 14010
+	ClusterRevisionChangedCode                     Code = 15000
+	ClusterRequestMismatchCode                     Code = 15001
+	ClusterOperationActiveCode                     Code = 15002
+	ClusterOperationNotFoundCode                   Code = 15003
+	ClusterNodeConflictCode                        Code = 15004
+	ClusterHistoryFullCode                         Code = 15005
+	ClusterJoinRequiresAuthCode                    Code = 15006
+	ClusterAdmissionRefusedCode                    Code = 15007
+	ClusterInvalidAdmissionExpiryCode              Code = 15008
+	ClusterMoveTargetUnchangedCode                 Code = 15009
+	ClusterMovePrimaryNotInTargetCode              Code = 15010
+	ClusterNodeStorageUnknownCode                  Code = 15011
+	ClusterConfigurationEpochExhaustedCode         Code = 15012
+	ClusterStaticDiskConflictCode                  Code = 15013
+	ClusterTransitionMismatchCode                  Code = 15014
+	ClusterTransitionOutOfOrderCode                Code = 15015
+	ClusterPlacementStaleCode                      Code = 15030
+	ClusterNodeUnknownCode                         Code = 15031
+	ClusterPlacementRefusedCode                    Code = 15032
+	ClusterSpareInUseCode                          Code = 15033
+	ClusterOperationFinishedCode                   Code = 15034
+	ClusterNotMetadataVoterCode                    Code = 15040
+	ClusterNotBoundLearnerCode                     Code = 15041
+	ClusterMetadataGroupTooSmallCode               Code = 15042
+	ClusterMetadataPrimaryNotInTargetCode          Code = 15043
+	ClusterMoveTargetNotMetadataVoterCode          Code = 15044
+	ClusterNodeHoldsCopiesCode                     Code = 15045
+	ClusterVoterCertificateUnpinnedCode            Code = 15046
+	ClusterStoreClaimHeldCode                      Code = 15051
+	ClusterStoreObjectsHeldCode                    Code = 15052
+	ClusterActivationRequiresAuthCode              Code = 15053
+	ClusterActivationLevelMismatchCode             Code = 15054
+	ClusterActivationCancellationClosedCode        Code = 15055
+	ClusterStoreAuthorityUnknownCode               Code = 15056
 )
 
 func (c Code) String() string {
@@ -3628,6 +4082,10 @@ func (c Code) String() string {
 		return "TieredReadFailed"
 	case ReplyTooLargeCode:
 		return "ReplyTooLarge"
+	case EpochRoutesRequiredCode:
+		return "EpochRoutesRequired"
+	case ReplyNeedsNewerProtocolCode:
+		return "ReplyNeedsNewerProtocol"
 	case ClientNotFoundCode:
 		return "ClientNotFound"
 	case InvalidClientIdCode:
@@ -4006,6 +4464,74 @@ func (c Code) String() string {
 		return "PartitionLaneBlocked"
 	case FetchProgressUncertainCode:
 		return "FetchProgressUncertain"
+	case ClusterRevisionChangedCode:
+		return "ClusterRevisionChanged"
+	case ClusterRequestMismatchCode:
+		return "ClusterRequestMismatch"
+	case ClusterOperationActiveCode:
+		return "ClusterOperationActive"
+	case ClusterOperationNotFoundCode:
+		return "ClusterOperationNotFound"
+	case ClusterNodeConflictCode:
+		return "ClusterNodeConflict"
+	case ClusterHistoryFullCode:
+		return "ClusterHistoryFull"
+	case ClusterJoinRequiresAuthCode:
+		return "ClusterJoinRequiresAuth"
+	case ClusterAdmissionRefusedCode:
+		return "ClusterAdmissionRefused"
+	case ClusterInvalidAdmissionExpiryCode:
+		return "ClusterInvalidAdmissionExpiry"
+	case ClusterMoveTargetUnchangedCode:
+		return "ClusterMoveTargetUnchanged"
+	case ClusterMovePrimaryNotInTargetCode:
+		return "ClusterMovePrimaryNotInTarget"
+	case ClusterNodeStorageUnknownCode:
+		return "ClusterNodeStorageUnknown"
+	case ClusterConfigurationEpochExhaustedCode:
+		return "ClusterConfigurationEpochExhausted"
+	case ClusterStaticDiskConflictCode:
+		return "ClusterStaticDiskConflict"
+	case ClusterTransitionMismatchCode:
+		return "ClusterTransitionMismatch"
+	case ClusterTransitionOutOfOrderCode:
+		return "ClusterTransitionOutOfOrder"
+	case ClusterPlacementStaleCode:
+		return "ClusterPlacementStale"
+	case ClusterNodeUnknownCode:
+		return "ClusterNodeUnknown"
+	case ClusterPlacementRefusedCode:
+		return "ClusterPlacementRefused"
+	case ClusterSpareInUseCode:
+		return "ClusterSpareInUse"
+	case ClusterOperationFinishedCode:
+		return "ClusterOperationFinished"
+	case ClusterNotMetadataVoterCode:
+		return "ClusterNotMetadataVoter"
+	case ClusterNotBoundLearnerCode:
+		return "ClusterNotBoundLearner"
+	case ClusterMetadataGroupTooSmallCode:
+		return "ClusterMetadataGroupTooSmall"
+	case ClusterMetadataPrimaryNotInTargetCode:
+		return "ClusterMetadataPrimaryNotInTarget"
+	case ClusterMoveTargetNotMetadataVoterCode:
+		return "ClusterMoveTargetNotMetadataVoter"
+	case ClusterNodeHoldsCopiesCode:
+		return "ClusterNodeHoldsCopies"
+	case ClusterVoterCertificateUnpinnedCode:
+		return "ClusterVoterCertificateUnpinned"
+	case ClusterStoreClaimHeldCode:
+		return "ClusterStoreClaimHeld"
+	case ClusterStoreObjectsHeldCode:
+		return "ClusterStoreObjectsHeld"
+	case ClusterActivationRequiresAuthCode:
+		return "ClusterActivationRequiresAuth"
+	case ClusterActivationLevelMismatchCode:
+		return "ClusterActivationLevelMismatch"
+	case ClusterActivationCancellationClosedCode:
+		return "ClusterActivationCancellationClosed"
+	case ClusterStoreAuthorityUnknownCode:
+		return "ClusterStoreAuthorityUnknown"
 	default:
 		return "Unknown error code"
 	}
@@ -4163,6 +4689,10 @@ func FromCode(code Code) IggyError {
 		return ErrTieredReadFailed
 	case ReplyTooLargeCode:
 		return ErrReplyTooLarge
+	case EpochRoutesRequiredCode:
+		return ErrEpochRoutesRequired
+	case ReplyNeedsNewerProtocolCode:
+		return ErrReplyNeedsNewerProtocol
 	case ClientNotFoundCode:
 		return ErrClientNotFound
 	case InvalidClientIdCode:
@@ -4541,6 +5071,74 @@ func FromCode(code Code) IggyError {
 		return ErrPartitionLaneBlocked
 	case FetchProgressUncertainCode:
 		return ErrFetchProgressUncertain
+	case ClusterRevisionChangedCode:
+		return ErrClusterRevisionChanged
+	case ClusterRequestMismatchCode:
+		return ErrClusterRequestMismatch
+	case ClusterOperationActiveCode:
+		return ErrClusterOperationActive
+	case ClusterOperationNotFoundCode:
+		return ErrClusterOperationNotFound
+	case ClusterNodeConflictCode:
+		return ErrClusterNodeConflict
+	case ClusterHistoryFullCode:
+		return ErrClusterHistoryFull
+	case ClusterJoinRequiresAuthCode:
+		return ErrClusterJoinRequiresAuth
+	case ClusterAdmissionRefusedCode:
+		return ErrClusterAdmissionRefused
+	case ClusterInvalidAdmissionExpiryCode:
+		return ErrClusterInvalidAdmissionExpiry
+	case ClusterMoveTargetUnchangedCode:
+		return ErrClusterMoveTargetUnchanged
+	case ClusterMovePrimaryNotInTargetCode:
+		return ErrClusterMovePrimaryNotInTarget
+	case ClusterNodeStorageUnknownCode:
+		return ErrClusterNodeStorageUnknown
+	case ClusterConfigurationEpochExhaustedCode:
+		return ErrClusterConfigurationEpochExhausted
+	case ClusterStaticDiskConflictCode:
+		return ErrClusterStaticDiskConflict
+	case ClusterTransitionMismatchCode:
+		return ErrClusterTransitionMismatch
+	case ClusterTransitionOutOfOrderCode:
+		return ErrClusterTransitionOutOfOrder
+	case ClusterPlacementStaleCode:
+		return ErrClusterPlacementStale
+	case ClusterNodeUnknownCode:
+		return ErrClusterNodeUnknown
+	case ClusterPlacementRefusedCode:
+		return ErrClusterPlacementRefused
+	case ClusterSpareInUseCode:
+		return ErrClusterSpareInUse
+	case ClusterOperationFinishedCode:
+		return ErrClusterOperationFinished
+	case ClusterNotMetadataVoterCode:
+		return ErrClusterNotMetadataVoter
+	case ClusterNotBoundLearnerCode:
+		return ErrClusterNotBoundLearner
+	case ClusterMetadataGroupTooSmallCode:
+		return ErrClusterMetadataGroupTooSmall
+	case ClusterMetadataPrimaryNotInTargetCode:
+		return ErrClusterMetadataPrimaryNotInTarget
+	case ClusterMoveTargetNotMetadataVoterCode:
+		return ErrClusterMoveTargetNotMetadataVoter
+	case ClusterNodeHoldsCopiesCode:
+		return ErrClusterNodeHoldsCopies
+	case ClusterVoterCertificateUnpinnedCode:
+		return ErrClusterVoterCertificateUnpinned
+	case ClusterStoreClaimHeldCode:
+		return ErrClusterStoreClaimHeld
+	case ClusterStoreObjectsHeldCode:
+		return ErrClusterStoreObjectsHeld
+	case ClusterActivationRequiresAuthCode:
+		return ErrClusterActivationRequiresAuth
+	case ClusterActivationLevelMismatchCode:
+		return ErrClusterActivationLevelMismatch
+	case ClusterActivationCancellationClosedCode:
+		return ErrClusterActivationCancellationClosed
+	case ClusterStoreAuthorityUnknownCode:
+		return ErrClusterStoreAuthorityUnknown
 	default:
 		return ErrError
 	}

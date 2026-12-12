@@ -52,7 +52,7 @@ use crate::records::{
     decode_batch, is_compressed, producer_id, record_slots, to_iggy,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_PRODUCE,
     min_version: 3,
     max_version: 9,
@@ -180,11 +180,11 @@ pub async fn handle(
         tracing::debug!("Produce deadline passed while waiting to decode");
         return timed_out(api_version, &request);
     };
-    let partition = Allowance {
+    let per_partition = Allowance {
         bytes: state.max_frame_size,
         records: state.max_frame_size / FRAME_BYTES_PER_RECORD,
     };
-    let budget = DecompressionBudget::new(partition, partition.times(REQUEST_ALLOWANCES));
+    let budget = DecompressionBudget::new(per_partition, per_partition.times(REQUEST_ALLOWANCES));
     let zstd = if api_version >= ZSTD_MIN_VERSION {
         Zstd::Allowed
     } else {
@@ -380,12 +380,21 @@ async fn write_request(
     let writes_producers = bridge.writes_producers();
     let mut held = Some(held);
     let mut topics = Vec::with_capacity(request.topic_data.len());
+    let mut first = true;
     for topic in &request.topic_data {
         let name = topic.name.as_str();
-        let target = bridge.topic_target(name);
+        let target = bridge
+            .refuse_internal(name)
+            .and_then(|()| bridge.topic_target(name));
         let mut responses = Vec::with_capacity(topic.partition_data.len());
         let mut wrote = false;
         for partition in &topic.partition_data {
+            // Planning is sync CPU work. Let other connections on this worker run between two
+            // partitions, and not after the last one, whose answer would wait behind them.
+            if !first {
+                tokio::task::yield_now().await;
+            }
+            first = false;
             let (outcome, kept) = match (&target, held.take()) {
                 (Ok(target), Some(kept)) if !deadline.passed() => {
                     match plan(&budget, zstd, name, partition, max_send) {
@@ -408,8 +417,6 @@ async fn write_request(
             held = kept;
             wrote |= outcome.is_ok();
             responses.push(partition_outcome(partition.index, outcome));
-            // Planning is sync CPU work. Let other connections on this worker run.
-            tokio::task::yield_now().await;
         }
         if wrote {
             board.wrote(name);
@@ -638,7 +645,8 @@ const fn record_error_code(error: &RecordCodecError) -> i16 {
             ERROR_UNSUPPORTED_VERSION
         }
         RecordCodecError::ZstdTooEarly => ERROR_UNSUPPORTED_COMPRESSION_TYPE,
-        // `IggyMessage::new`'s other refusal is an empty payload, which the codec never builds.
+        // `IggyMessage::new` refuses only the two sizes above. The rest come from a stored header
+        // that does not decode, which only Fetch reads.
         RecordCodecError::Iggy(_)
         // Reachable from Produce.
         | RecordCodecError::TimestampOutOfRange(_)
@@ -725,6 +733,10 @@ fn partition_response(index: i32, error_code: i16) -> PartitionProduceResponse {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use super::*;
     use bytes::BytesMut;
@@ -968,6 +980,7 @@ mod tests {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         }
     }
 
@@ -1456,7 +1469,7 @@ mod tests {
                 count: i32::MAX,
                 limit: 1,
             },
-            RecordCodecError::Iggy(IggyError::InvalidMessagePayloadLength),
+            RecordCodecError::Iggy(IggyError::InvalidHeaderValue),
         ] {
             assert_eq!(
                 record_error_code(&error),

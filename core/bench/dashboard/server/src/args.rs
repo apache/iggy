@@ -17,6 +17,7 @@
 
 use crate::embed_cache::DEFAULT_MAX_GIB;
 use crate::error::IggyBenchDashboardServerError;
+use crate::public_url::PublicUrl;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use serde::Deserialize;
 use std::fs;
@@ -68,8 +69,19 @@ pub struct IggyBenchDashboardServerArgs {
     pub config: PathBuf,
 
     /// Directory containing OpenMessaging Benchmark (OMB) results, one run per subdirectory
+    #[expect(
+        clippy::doc_markdown,
+        reason = "clap prints this comment as the help of `--omb-results-dir`, where backticks show"
+    )]
     #[arg(long, value_name = "DIR")]
     pub omb_results_dir: Option<PathBuf>,
+
+    /// Address at which readers open the dashboard, for example
+    /// `https://benchmarks.iggy.apache.org`. robots.txt, sitemap.xml and the page heads use it for
+    /// absolute links. Without it, robots.txt names no sitemap, /sitemap.xml answers 404, and the
+    /// pages have no canonical link and no preview image
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<PublicUrl>,
 }
 
 /// An `--omb-results-dir` that the server can't use.
@@ -125,7 +137,7 @@ impl IggyBenchDashboardServerArgs {
     }
 
     pub fn validate(&self) {
-        let mut cmd = IggyBenchDashboardServerArgs::command();
+        let mut cmd = Self::command();
         if !self.results_dir.exists() {
             cmd.error(
                 ErrorKind::InvalidValue,
@@ -183,9 +195,9 @@ fn prepare_cache_dir(
 ) -> Result<(), IggyBenchDashboardServerError> {
     let results_dir = results_dir
         .canonicalize()
-        .map_err(|e| path_error(e, "resolve", results_dir))?;
+        .map_err(|e| path_error(&e, "resolve", results_dir))?;
     let resolved_cache_dir =
-        resolve_path(cache_dir).map_err(|e| path_error(e, "resolve", cache_dir))?;
+        resolve_path(cache_dir).map_err(|e| path_error(&e, "resolve", cache_dir))?;
     if resolved_cache_dir.starts_with(&results_dir) {
         return Err(IggyBenchDashboardServerError::InvalidPath(format!(
             "--cache-dir '{}' is inside --results-dir '{}'. Use a cache directory outside the \
@@ -194,7 +206,7 @@ fn prepare_cache_dir(
             results_dir.display()
         )));
     }
-    fs::create_dir_all(cache_dir).map_err(|e| path_error(e, "create", cache_dir))?;
+    fs::create_dir_all(cache_dir).map_err(|e| path_error(&e, "create", cache_dir))?;
     Ok(())
 }
 
@@ -256,7 +268,8 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for component in std::path::absolute(path)?.components() {
         if component == Component::ParentDir {
-            resolved.pop();
+            // `..` of the root is the root, as `canonicalize` has it.
+            let _: bool = resolved.pop();
         } else {
             resolved.push(component);
         }
@@ -267,7 +280,7 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn path_error(error: io::Error, action: &str, path: &Path) -> io::Error {
+fn path_error(error: &io::Error, action: &str, path: &Path) -> io::Error {
     io::Error::new(
         error.kind(),
         format!("Can't {action} '{}': {error}", path.display()),

@@ -78,13 +78,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["ping", "--help"],
-            format!(
-                r#"ping iggy server
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["ping", "--help"],
+        format!(
+            r"ping iggy server
 
 Check if iggy server is up and running and what's the response ping response time
 
@@ -98,30 +97,27 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["ping", "-h"],
-            format!(
-                r#"ping iggy server
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["ping", "-h"],
+        format!(
+            r"ping iggy server
 
 {USAGE_PREFIX} ping [OPTIONS]
 
 Options:
   -c, --count <COUNT>  Stop after sending count Ping packets [default: 1]
   -h, --help           Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

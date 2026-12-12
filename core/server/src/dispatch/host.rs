@@ -37,7 +37,8 @@
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::submit::{CompletionRelays, handle_metadata_submit};
 use crate::dispatch::{
-    ActiveClientRequests, ClientRequestQueues, enqueue_client_request, upgrade_shard_handle,
+    ActiveClientRequests, ClientDispatch, ClientRequestQueue, ClientRequestQueues,
+    enqueue_client_request, upgrade_shard_handle,
 };
 use crate::session_manager::SessionManager;
 use crate::shell::{ShellBus, ShellShardHandle};
@@ -107,8 +108,9 @@ where
             // has buffered spawn a second drain over the same queue. The drain
             // task's own guard covers every exit, the panic compio catches
             // included.
-            queues_for_disconnect.borrow_mut().remove(&client_id);
-            sessions_for_disconnect
+            let _: Option<ClientRequestQueue> =
+                queues_for_disconnect.borrow_mut().remove(&client_id);
+            let _: Option<(u128, u64)> = sessions_for_disconnect
                 .borrow_mut()
                 .remove_connection(client_id);
         }));
@@ -153,15 +155,18 @@ where
     SB: SuperblockStore + 'static,
 {
     fn on_replica_message(&self, replica_id: u8, message: Message<GenericHeader>) {
-        if matches!(
-            message.header().command,
-            Command::PrimaryRebalance | Command::SegmentDelete
-        ) && message.header().replica != replica_id
-        {
-            return;
-        }
         if let Some(shard) = upgrade_shard_handle(&self.shard_handle) {
-            shard.dispatch(message);
+            shard.dispatch_from_replica(replica_id, message);
+        }
+    }
+
+    fn on_replica_link_message(
+        &self,
+        link: message_bus::ReplicaLinkId,
+        message: Message<GenericHeader>,
+    ) {
+        if let Some(shard) = upgrade_shard_handle(&self.shard_handle) {
+            shard.dispatch_from_replica_link(link, message);
         }
     }
 
@@ -175,9 +180,11 @@ where
         enqueue_client_request(
             &self.bus,
             &self.shard_handle,
-            &self.sessions,
-            &self.server_config,
-            &self.queues,
+            ClientDispatch {
+                sessions: &self.sessions,
+                server_config: &self.server_config,
+                queues: &self.queues,
+            },
             &self.active,
             client_id,
             message,
@@ -198,27 +205,34 @@ where
     }
 
     fn on_list_clients(&self, reply: ListClientsReply) {
+        // A gather past its deadline dropped its receiver and already reports
+        // the list as incomplete, so a failed send needs no handling.
         match reply {
             ListClientsReply::Clients(reply) => {
-                let _ = reply.try_send(self.sessions.borrow().iter_clients().collect());
+                let _: Option<()> = reply
+                    .try_send(self.sessions.borrow().iter_clients().collect())
+                    .ok();
             }
             ListClientsReply::Sessions(reply) => {
-                let _ = reply.try_send(
-                    self.sessions
-                        .borrow()
-                        .iter_consumer_sessions(
-                            if self.server_config.heartbeat.enabled {
-                                self.server_config.heartbeat.session_timeout()
-                            } else {
-                                Duration::MAX
-                            },
-                            self.bus.monotonic_now(),
-                        )
-                        .collect(),
-                );
+                let _: Option<()> = reply
+                    .try_send(
+                        self.sessions
+                            .borrow()
+                            .iter_consumer_sessions(
+                                if self.server_config.heartbeat.enabled {
+                                    self.server_config.heartbeat.session_timeout()
+                                } else {
+                                    Duration::MAX
+                                },
+                                self.bus.monotonic_now(),
+                                self.bus.realtime_micros(),
+                            )
+                            .collect(),
+                    )
+                    .ok();
             }
             ListClientsReply::Count(reply) => {
-                let _ = reply.try_send(self.sessions.borrow().client_count());
+                let _: Option<()> = reply.try_send(self.sessions.borrow().client_count()).ok();
             }
         }
     }
@@ -236,7 +250,7 @@ mod tests {
     use metadata::impls::metadata::IggySnapshot;
     use server_common::MessageBag;
     use server_common::sharding::METADATA_GROUP;
-    use shard::{ShardFrame, shard_channel};
+    use shard::{FrameOrigin, ShardFrame, shard_channel};
 
     const REBALANCE_KINDS: [PrimaryRebalanceKind; 7] = [
         PrimaryRebalanceKind::MetadataProbe,
@@ -280,8 +294,10 @@ mod tests {
             .into_generic()
     }
 
+    /// The owner's sender binding drops a frame that names another node than
+    /// the link it arrived on, so the host routes it with that link's node.
     #[test]
-    fn given_rebalance_ingress_when_sender_is_spoofed_should_drop_before_routing() {
+    fn given_rebalance_ingress_when_routed_should_carry_the_node_of_its_link() {
         let bus = SpyBus::default();
         let mut shard = test_shard(&bus, 0, 3, FIRST_BOOT);
         let (sender, inbox, _reply_inbox) = shard_channel(0, 1, 1);
@@ -290,21 +306,20 @@ mod tests {
         let handle = Rc::new(RefCell::new(Some(Rc::downgrade(&shard))));
         let host = ServerHost::new(&bus, &handle, Arc::new(ServerConfig::default()));
         for kind in REBALANCE_KINDS {
-            host.on_replica_message(1, rebalance_frame(kind));
-            assert!(
-                inbox.try_recv().is_err(),
-                "spoofed {kind:?} reached the owner"
-            );
-            host.on_replica_message(2, rebalance_frame(kind));
-            let Ok(ShardFrame::Consensus {
-                target_shard: 0,
-                message: MessageBag::PrimaryRebalance(message),
-            }) = inbox.try_recv()
-            else {
-                panic!("authenticated {kind:?} must reach the metadata owner");
-            };
-            assert_eq!(message.header().kind, kind);
-            assert_eq!(message.header().replica, 2);
+            for link_node in [1, 2] {
+                host.on_replica_message(link_node, rebalance_frame(kind));
+                let Ok(ShardFrame::Replica {
+                    target_shard: 0,
+                    message: MessageBag::PrimaryRebalance(message),
+                    origin,
+                }) = inbox.try_recv()
+                else {
+                    panic!("{kind:?} from node {link_node} must reach the metadata owner");
+                };
+                assert_eq!(message.header().kind, kind);
+                assert_eq!(message.header().replica, 2);
+                assert_eq!(origin.link_node, link_node);
+            }
         }
 
         let commit = shard::commit_batch::encode_commit_batch(
@@ -318,21 +333,25 @@ mod tests {
                 0,
                 HeartbeatState::Busy,
                 0,
+                0,
             )],
         )
         .unwrap();
         host.on_replica_message(1, commit.into_generic());
         assert!(matches!(
             inbox.try_recv(),
-            Ok(ShardFrame::Consensus {
+            Ok(ShardFrame::Replica {
                 message: MessageBag::Commit(_),
+                origin: FrameOrigin { link_node: 1, .. },
                 ..
             })
         ));
     }
 
+    /// A client connection never carries it. A replica link carries it to the
+    /// owner's sender binding with the node of that link.
     #[test]
-    fn given_segment_resolution_ingress_when_received_should_require_the_authenticated_replica() {
+    fn given_segment_resolution_ingress_when_routed_should_carry_the_node_of_its_link() {
         let bus = SpyBus::default();
         let mut shard = test_shard(&bus, 0, 3, FIRST_BOOT);
         let (sender, inbox, _reply_inbox) = shard_channel(0, 1, 1);
@@ -357,18 +376,20 @@ mod tests {
                     header.seal();
                 },
             );
-            host.on_replica_message(1, frame.clone().into_generic());
-            assert!(inbox.try_recv().is_err());
             host.on_client_request(7, frame.clone().into_generic());
             assert!(host.queues.borrow().is_empty());
-            host.on_replica_message(2, frame.into_generic());
-            assert!(matches!(
-                inbox.try_recv(),
-                Ok(ShardFrame::Consensus {
+            for link_node in [1, 2] {
+                host.on_replica_message(link_node, frame.clone().into_generic());
+                let Ok(ShardFrame::Replica {
                     target_shard: 0,
                     message: MessageBag::SegmentDelete(_),
-                })
-            ));
+                    origin,
+                }) = inbox.try_recv()
+                else {
+                    panic!("{kind:?} from node {link_node} must reach the metadata owner");
+                };
+                assert_eq!(origin.link_node, link_node);
+            }
         }
     }
 

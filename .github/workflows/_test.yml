@@ -64,15 +64,11 @@ jobs:
 
       - name: Upload Python coverage to Codecov
         if: matrix.component == 'sdk-python' && matrix.task == 'test'
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: python
           files: reports/python-coverage.lcov
-          disable_search: true
-          flags: python
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       # PHP SDK
       - name: Run PHP SDK task
@@ -83,15 +79,11 @@ jobs:
 
       - name: Upload PHP coverage to Codecov
         if: matrix.component == 'sdk-php' && matrix.task == 'test'
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: php
           files: reports/php-coverage.lcov
-          disable_search: true
-          flags: php
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       # Node SDK
       - name: Run Node SDK task
@@ -105,20 +97,16 @@ jobs:
           matrix.component == 'sdk-node' &&
           (matrix.task == 'test' ||
           matrix.task == 'e2e')
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: >-
+            ${{ matrix.task == 'test' && 'node' ||
+            format('node-{0}', matrix.task) }}
           files: >-
             reports/node-coverage/${{
             matrix.task == 'test' && 'unit' || matrix.task
             }}/lcov.info
-          disable_search: true
-          flags: >-
-            ${{ matrix.task == 'test' && 'node' ||
-            format('node-{0}', matrix.task) }}
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       # Go SDK
       - name: Run Go SDK task
@@ -129,15 +117,14 @@ jobs:
 
       - name: Upload Go coverage to Codecov
         if: matrix.component == 'sdk-go' && (matrix.task == 'test' || matrix.task == 'e2e')
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          name: go-${{ matrix.task }}
+          flag: go
           files: reports/${{ matrix.task == 'test' && 'go-coverage.out' || 'go-coverage-e2e.out' }}
-          disable_search: true
-          flags: go
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          # The test and e2e legs both upload the go flag.
+          parts: 2
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       # Java SDK
       - name: Run Java SDK task
@@ -169,39 +156,30 @@ jobs:
 
       - name: Upload C++ coverage to Codecov
         if: matrix.component == 'sdk-cpp' && matrix.task == 'test'
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: cpp
           files: reports/cpp-coverage.lcov
-          disable_search: true
-          flags: cpp
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload Java coverage to Codecov
         if: matrix.component == 'sdk-java' && matrix.task == 'test'
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          flag: java
           files: reports/java-coverage/jacocoAggregated.xml
-          disable_search: true
-          flags: java
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload C# coverage to Codecov
         if: matrix.component == 'sdk-csharp' && (matrix.task == 'test' || startsWith(matrix.task, 'e2e'))
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          name: csharp-${{ matrix.task }}
+          flag: csharp
           files: foreign/csharp/reports/coverage.cobertura.xml
-          disable_search: true
-          flags: csharp
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          # The test, e2e-net8.0 and e2e-net10.0 legs all upload the csharp flag.
+          parts: 3
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       # Web UI
       - name: Setup Node.js for Web UI

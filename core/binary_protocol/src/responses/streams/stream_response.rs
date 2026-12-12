@@ -36,13 +36,21 @@ use bytes::{BufMut, BytesMut};
 /// server filled or computes, such as the encryption key source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamResponse {
+    /// Numeric id of the stream.
     pub id: u32,
+    /// Creation time of the stream in microseconds.
     pub created_at: u64,
+    /// Number of topics of the stream.
     pub topics_count: u32,
+    /// Size in bytes of the stored messages. A node-local counter, not a consistent read.
     pub size_bytes: u64,
+    /// Number of stored messages. A node-local counter, not a consistent read.
     pub messages_count: u64,
+    /// Stream name.
     pub name: WireName,
+    /// Options that the client set.
     pub options: WireOptions,
+    /// Options that the server filled or computes.
     pub derived_options: WireOptions,
 }
 

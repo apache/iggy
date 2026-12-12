@@ -19,8 +19,9 @@ ARG RUST_VERSION=1.100
 ARG ALPINE_VERSION=3.23
 # Source stage of LICENSE-binary in `runtime-prebuilt`. CI test images set
 # `license-skip`: they are never distributed, and cargo-about costs over a
-# minute per build. The C# coverage build keeps the default, so `license-gen`
-# stays under test. Release images build `runtime`, which ignores this.
+# minute per build. The pre-merge third-party license job builds `license-gen`
+# on its own, so it stays under test. Release images build `runtime`, which
+# ignores this.
 ARG LICENSE_STAGE=license-gen
 
 # ── from-source path ─────────────────────────────────────────────────────────
@@ -150,6 +151,7 @@ ARG PREBUILT_IGGY_SERVER
 ARG PREBUILT_IGGY_CLI
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libhwloc-dev \
     libudev-dev \
     pkg-config \
@@ -180,6 +182,7 @@ ARG PROFILE=release
 ARG LIBC=musl
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libhwloc15 \
     libudev1 \
     pkg-config \

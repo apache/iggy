@@ -457,7 +457,10 @@ fn add_infrastructure_arguments(parts: &mut Vec<String>, args: &IggyBenchArgs) {
         | BenchmarkKind::BalancedConsumerGroup
         | BenchmarkKind::BalancedProducer
         | BenchmarkKind::EndToEndProducingConsumerGroup => DEFAULT_BALANCED_NUMBER_OF_STREAMS.get(),
-        _ => DEFAULT_PINNED_NUMBER_OF_STREAMS.get(),
+        BenchmarkKind::PinnedProducer
+        | BenchmarkKind::PinnedConsumer
+        | BenchmarkKind::PinnedProducerAndConsumer
+        | BenchmarkKind::EndToEndProducingConsumer => DEFAULT_PINNED_NUMBER_OF_STREAMS.get(),
     };
     if streams != default_streams {
         parts.push(format!("--streams {streams}"));
@@ -471,7 +474,10 @@ fn add_infrastructure_arguments(parts: &mut Vec<String>, args: &IggyBenchArgs) {
         | BenchmarkKind::EndToEndProducingConsumerGroup => {
             DEFAULT_BALANCED_NUMBER_OF_PARTITIONS.get()
         }
-        _ => DEFAULT_PINNED_NUMBER_OF_PARTITIONS.get(),
+        BenchmarkKind::PinnedProducer
+        | BenchmarkKind::PinnedConsumer
+        | BenchmarkKind::PinnedProducerAndConsumer
+        | BenchmarkKind::EndToEndProducingConsumer => DEFAULT_PINNED_NUMBER_OF_PARTITIONS.get(),
     };
     if partitions != 0 && partitions != default_partitions {
         parts.push(format!("--partitions {partitions}"));
@@ -516,6 +522,11 @@ fn add_output_arguments(parts: &mut Vec<String>, args: &IggyBenchArgs) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names across steps"
+)]
 mod tests {
     use super::{MAX_RUN_DIR_ATTEMPTS, create_run_dir, options_from_args, recreate_bench_command};
     use crate::args::common::IggyBenchArgs;

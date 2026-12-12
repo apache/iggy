@@ -17,7 +17,7 @@
 
 use crate::binary::impl_binary_client;
 use crate::driver::OperationDriver;
-use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
+use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks, tls_crypto_provider};
 use crate::quic::skip_server_verification::SkipServerVerification;
 use crate::session_owner::SessionOwner;
 use iggy_common::{
@@ -27,13 +27,12 @@ use iggy_common::{
 use iggy_common::{IggyError, QuicClientConfig};
 use quinn::crypto::rustls::QuicClientConfig as QuinnQuicClientConfig;
 use quinn::{ClientConfig, IdleTimeout, VarInt};
-use rustls::crypto::CryptoProvider;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OnceCell;
-use tracing::{error, warn};
+use tracing::error;
 
 /// QUIC client whose replica links share one session and operation driver.
 #[derive(Debug)]
@@ -43,6 +42,10 @@ pub struct QuicClient {
 }
 
 impl Default for QuicClient {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the default config names valid addresses and QUIC limits, the inputs that create checks"
+    )]
     fn default() -> Self {
         Self::create(Arc::new(QuicClientConfig::default())).unwrap()
     }
@@ -51,6 +54,12 @@ impl Default for QuicClient {
 impl_binary_client!(QuicClient);
 
 impl QuicClient {
+    /// Creates a QUIC client that binds `client_address` and connects to `server_address`,
+    /// whose certificate must name `server_name` when `validate_certificate` is set.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::create`].
     pub fn new(
         client_address: &str,
         server_address: &str,
@@ -68,6 +77,12 @@ impl QuicClient {
         }))
     }
 
+    /// Creates a QUIC client from an Iggy connection string.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidConnectionString`] when the string names another transport, the error
+    /// of parsing a malformed connection string, else an error of [`Self::create`].
     pub fn from_connection_string(connection_string: &str) -> Result<Self, IggyError> {
         if ConnectionStringUtils::parse_protocol(connection_string)? != TransportProtocol::Quic {
             return Err(IggyError::InvalidConnectionString);
@@ -79,11 +94,17 @@ impl QuicClient {
     }
 
     /// Creates the client without spawning tasks or opening sockets.
+    ///
+    /// # Errors
+    ///
+    /// An error of the server address check, [`IggyError::InvalidClientAddress`] when
+    /// `client_address` is not a socket address, and [`IggyError::InvalidConfiguration`] when a
+    /// QUIC limit is out of range or the TLS setup fails.
     pub fn create(config: Arc<QuicClientConfig>) -> Result<Self, IggyError> {
         validate_server_address(&config.server_address)?;
-        config
+        let _: SocketAddr = config
             .client_address
-            .parse::<SocketAddr>()
+            .parse()
             .map_err(|_| IggyError::InvalidClientAddress)?;
         let client_config = configure(&config)?;
         let session = Arc::new(SessionOwner::with_pending_operations(
@@ -108,73 +129,84 @@ impl QuicClient {
 }
 
 fn configure(config: &QuicClientConfig) -> Result<ClientConfig, IggyError> {
-    let max_concurrent_bidi_streams = VarInt::try_from(config.max_concurrent_bidi_streams);
-    if max_concurrent_bidi_streams.is_err() {
+    let Ok(max_concurrent_bidi_streams) = VarInt::try_from(config.max_concurrent_bidi_streams)
+    else {
         error!(
             "Invalid 'max_concurrent_bidi_streams': {}",
             config.max_concurrent_bidi_streams
         );
         return Err(IggyError::InvalidConfiguration);
-    }
+    };
 
-    let receive_window = VarInt::try_from(config.receive_window);
-    if receive_window.is_err() {
+    let Ok(receive_window) = VarInt::try_from(config.receive_window) else {
         error!("Invalid 'receive_window': {}", config.receive_window);
         return Err(IggyError::InvalidConfiguration);
-    }
+    };
+
+    let Ok(datagram_send_buffer_size) = usize::try_from(config.datagram_send_buffer_size) else {
+        error!(
+            "Invalid 'datagram_send_buffer_size': {}",
+            config.datagram_send_buffer_size
+        );
+        return Err(IggyError::InvalidConfiguration);
+    };
 
     let mut transport = quinn::TransportConfig::default();
-    transport.initial_mtu(config.initial_mtu);
-    transport.send_window(config.send_window);
-    transport.receive_window(receive_window.unwrap());
-    transport.datagram_send_buffer_size(config.datagram_send_buffer_size as usize);
-    transport.max_concurrent_bidi_streams(max_concurrent_bidi_streams.unwrap());
+    let _: &mut quinn::TransportConfig = transport
+        .initial_mtu(config.initial_mtu)
+        .send_window(config.send_window)
+        .receive_window(receive_window)
+        .datagram_send_buffer_size(datagram_send_buffer_size)
+        .max_concurrent_bidi_streams(max_concurrent_bidi_streams);
     if config.keep_alive_interval > 0 {
-        transport.keep_alive_interval(Some(Duration::from_millis(config.keep_alive_interval)));
+        let _: &mut quinn::TransportConfig =
+            transport.keep_alive_interval(Some(Duration::from_millis(config.keep_alive_interval)));
     }
     if config.max_idle_timeout > 0 {
-        let max_idle_timeout =
-            IdleTimeout::try_from(Duration::from_millis(config.max_idle_timeout));
-        if max_idle_timeout.is_err() {
+        let Ok(max_idle_timeout) =
+            IdleTimeout::try_from(Duration::from_millis(config.max_idle_timeout))
+        else {
             error!("Invalid 'max_idle_timeout': {}", config.max_idle_timeout);
             return Err(IggyError::InvalidConfiguration);
-        }
-        transport.max_idle_timeout(Some(max_idle_timeout.unwrap()));
+        };
+        let _: &mut quinn::TransportConfig = transport.max_idle_timeout(Some(max_idle_timeout));
     }
 
-    if CryptoProvider::get_default().is_none()
-        && let Err(e) = rustls::crypto::ring::default_provider().install_default()
-    {
-        warn!(
-            "Failed to install rustls crypto provider. Error: {:?}. This may be normal if another thread installed it first.",
-            e
-        );
-    }
-    let mut client_config = match config.validate_certificate {
-        true => ClientConfig::try_with_platform_verifier().map_err(|error| {
+    let provider = tls_crypto_provider()?;
+    let mut client_config = if config.validate_certificate {
+        ClientConfig::try_with_platform_verifier().map_err(|error| {
             error!("Failed to create QUIC client configuration: {error}");
             IggyError::InvalidConfiguration
-        })?,
-        false => {
-            match QuinnQuicClientConfig::try_from(
-                rustls::ClientConfig::builder()
-                    .dangerous()
-                    .with_custom_certificate_verifier(SkipServerVerification::new())
-                    .with_no_client_auth(),
-            ) {
-                Ok(config) => ClientConfig::new(Arc::new(config)),
-                Err(error) => {
-                    error!("Failed to create QUIC client configuration: {error}");
-                    return Err(IggyError::InvalidConfiguration);
-                }
+        })?
+    } else {
+        match QuinnQuicClientConfig::try_from(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|error| {
+                    error!("Failed to configure QUIC TLS protocol versions: {error}");
+                    IggyError::InvalidConfiguration
+                })?
+                .dangerous()
+                .with_custom_certificate_verifier(SkipServerVerification::new())
+                .with_no_client_auth(),
+        ) {
+            Ok(crypto) => ClientConfig::new(Arc::new(crypto)),
+            Err(error) => {
+                error!("Failed to create QUIC client configuration: {error}");
+                return Err(IggyError::InvalidConfiguration);
             }
         }
     };
-    client_config.transport_config(Arc::new(transport));
+    let _: &mut ClientConfig = client_config.transport_config(Arc::new(transport));
     Ok(client_config)
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::MAX_RECORD_REPLY_SIZE;
@@ -184,9 +216,32 @@ mod tests {
     };
     use secrecy::ExposeSecret;
 
+    #[test]
+    fn connection_string_options_reach_quic_transport_configuration() {
+        let canonical = QuicClient::from_connection_string(
+            "iggy+quic://user:secret@127.0.0.1:8080?tls_validate_certificate=false&reestablish_after=250ms",
+        )
+        .unwrap();
+        let deprecated = QuicClient::from_connection_string(
+            "iggy+quic://user:secret@127.0.0.1:8080?validate_certificate=false&reconnection_reestablish_after=250ms",
+        )
+        .unwrap();
+
+        assert!(!canonical.config.validate_certificate);
+        assert!(!deprecated.config.validate_certificate);
+        assert_eq!(
+            canonical.config.reconnection.reestablish_after,
+            IggyDuration::from_str("250ms").unwrap()
+        );
+        assert_eq!(
+            deprecated.config.reconnection.reestablish_after,
+            canonical.config.reconnection.reestablish_after
+        );
+    }
+
     #[tokio::test]
     async fn given_a_cancelled_shutdown_when_called_again_should_finish_cleanup_once() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let config = quinn::ServerConfig::with_single_cert(
             vec![certified.cert.der().clone()],
@@ -392,13 +447,16 @@ mod tests {
             quic_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &quic_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) => {
-                assert_eq!(u, &username.to_string());
-                assert_eq!(p.expose_secret(), password);
-            }
-            other => panic!("expected UsernamePassword auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) =
+            &quic_client_config.auto_login
+        else {
+            panic!(
+                "expected UsernamePassword auto_login, got {:?}",
+                quic_client_config.auto_login
+            );
+        };
+        assert_eq!(u, &username.to_string());
+        assert_eq!(p.expose_secret(), password);
 
         assert_eq!(
             quic_client_config.response_buffer_size,
@@ -450,13 +508,16 @@ mod tests {
             quic_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &quic_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) => {
-                assert_eq!(u, &username.to_string());
-                assert_eq!(p.expose_secret(), password);
-            }
-            other => panic!("expected UsernamePassword auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::UsernamePassword(u, p)) =
+            &quic_client_config.auto_login
+        else {
+            panic!(
+                "expected UsernamePassword auto_login, got {:?}",
+                quic_client_config.auto_login
+            );
+        };
+        assert_eq!(u, &username.to_string());
+        assert_eq!(p.expose_secret(), password);
 
         assert_eq!(
             quic_client_config.response_buffer_size,
@@ -506,12 +567,15 @@ mod tests {
             quic_client_config.server_address,
             format!("{server_address}:{port}")
         );
-        match &quic_client_config.auto_login {
-            AutoLogin::Enabled(Credentials::PersonalAccessToken(t)) => {
-                assert_eq!(t.expose_secret(), pat);
-            }
-            other => panic!("expected PersonalAccessToken auto_login, got {other:?}"),
-        }
+        let AutoLogin::Enabled(Credentials::PersonalAccessToken(t)) =
+            &quic_client_config.auto_login
+        else {
+            panic!(
+                "expected PersonalAccessToken auto_login, got {:?}",
+                quic_client_config.auto_login
+            );
+        };
+        assert_eq!(t.expose_secret(), pat);
 
         assert_eq!(
             quic_client_config.response_buffer_size,
@@ -594,3 +658,6 @@ mod tests {
         assert!(client.is_err());
     }
 }
+
+#[cfg(test)]
+mod tls_tests;

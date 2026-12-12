@@ -34,6 +34,9 @@ struct SessionE2ETests {
             await #expect(throws: IggyError(.unauthenticated)) {
                 try await client.getClusterMetadata()
             }
+            await #expect(throws: IggyError(.unauthenticated)) {
+                try await client.getClusterIdentity()
+            }
         }
     }
 
@@ -356,7 +359,7 @@ struct UserE2ETests {
             try await client.updatePermissions(userID, permissions: nil)
             #expect(try await client.getUser(userID)?.permissions == nil)
             try await client.deleteUser(userID)
-            #expect(try await client.getUser(userID) == nil)
+            #expect(try await client.getUser(Identifier(named: updated.username)) == nil)
         }
     }
 
@@ -706,6 +709,12 @@ struct SystemE2ETests {
             let metadata = try await client.getClusterMetadata()
             #expect(!metadata.nodes.isEmpty)
             #expect(metadata.nodes.allSatisfy { $0.endpoints.tcp != 0 })
+
+            let identity = try await client.getClusterIdentity()
+            #expect(identity.name == metadata.name)
+            if let uid = identity.clusterUID {
+                #expect(ClusterUID(uid.description) == uid)
+            }
         }
     }
 

@@ -38,7 +38,7 @@ See [Maven Central](https://central.sonatype.com/artifact/org.apache.iggy/iggy) 
 
 ### Snapshot Versions
 
-Development builds of the next release carry the version `0.9.6-SNAPSHOT`. Get them from the ASF snapshot repository:
+This checkout builds `0.10.3-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
 
 **Gradle:**
 
@@ -51,7 +51,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'org.apache.iggy:iggy:0.9.6-SNAPSHOT'
+    implementation 'org.apache.iggy:iggy:0.10.3-SNAPSHOT'
 }
 ```
 
@@ -72,14 +72,14 @@ dependencies {
     <dependency>
         <groupId>org.apache.iggy</groupId>
         <artifactId>iggy</artifactId>
-        <version>0.9.6-SNAPSHOT</version>
+        <version>0.10.3-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```
 
-### Unreleased 0.11.1 protocol
+### Source checkout
 
-The source checkout uses protocol 0.11.1. Build it with a matching server.
+The source checkout uses client protocol 0.12.4. Build it with a matching server.
 `CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use
 `CommandCode.System.BIND_SESSION` (code 15), which requires the registered
 session's private bind secret. Auxiliary poll connections reuse that session
@@ -89,10 +89,9 @@ Transport loss retains the logical identity and reconnect uses `BindSession`.
 A definitive stale or unauthenticated bind reply permits a fresh Register, and
 transient replies retain the identity. A stale-client eviction during the bind
 is a lost connection, so the next connection binds the same session again. An
-unauthenticated eviction during the bind ends the session. The bind proof is an
-independent session credential: password/PAT changes or expiry do not end an
-established session. Logout, lease expiry and user deactivation end session
-access.
+unauthenticated eviction during the bind ends the session.
+
+With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.
 
 A reply with status 30 (`STALE_CLIENT`) means that the server no longer attaches
 the connection to the session. The client closes that connection, and the next
@@ -375,9 +374,16 @@ A geo topic also takes six durations in microseconds: `freshUploadInterval`,
 `consumerOffsetUploadInterval`, `positionsPublishInterval`, `tombstoneGrace`,
 `positionsResumeTimeout` and `longTermRewriteMaxInterval`. Each one overrides the server setting of
 the same name on every node. Zero is a value for them, so the SDK sends it. On a geo topic, an
-update can set them, and they are the only options that it can change there. An update cannot reset
-them. The server refuses them on a normal topic. When the topic does not set a duration, a topic
-read returns an empty `Optional` for it.
+update can set them. An update cannot reset them. The server refuses them on a normal topic. When the
+topic does not set a duration, a topic read returns an empty `Optional` for it.
+
+Any topic, normal or geo, takes two byte sizes for its reads from the object store.
+`readCacheSize` is the memory each node keeps for what the topic's reads fetch, divided between its
+partitions, and zero keeps nothing. `readAhead` is the most bytes that readahead fetches in front of a
+sequential reader, and zero turns readahead off. Zero is a value for them, so the SDK sends it. Left
+unset, each node applies its `[tiered_storage]` setting of the same name, and a topic read returns an
+empty `Optional`. An update can change them on any topic, geo included, but cannot reset them. They
+and the six durations are the only options that an update can change on a geo topic.
 
 ### Metadata Changes
 
@@ -574,7 +580,8 @@ A fetch takes only an offset or `Next`. So the reader first polls a timestamp or
 
   If the partition has not read yet, the seek first looks up the stored offset, so the next read still starts after it. It writes first and moves the partition only once its writes succeed, and the partition starts no read meanwhile. A failed write fails the seek and leaves the position and the queued batches of the partition as they were.
   A seek that waits when `closeAsync()` starts still runs, unless its caller cancelled it: its writes then go before the rewind, and a refused write fails the seek, or the close. `commit` and `mark` are refused.
-- `Auto(AutoCommit)`: the reader counts each batch as `CommitAfter` says (`PROCESSING` at the next `next()` or the close, `DELIVERY` when `next()` returns it, `MARKED` on `mark(checkpoint)`), and stores the latest counted position at its `interval`, on its `every` event, before a rebalance takes a partition away, and on close.
+- `Auto(AutoCommit)`: the reader counts each batch as `CommitAfter` says (`PROCESSING` at the next `next()` or the close, `DELIVERY` when `next()` returns it, `MARKED` on `mark(checkpoint)`), and stores the latest counted position at its `interval`, on its `every` event, before a rebalance takes a partition away, and on close. A message that counts after its partition left the assignment is stored at once, and the server takes that store until it hands the partition over.
+  A refused store of such a partition goes again, and the close fails while it is still not stored.
   A store whose outcome stays unknown is released in the client, so the next store of the partition goes through. `AutoCommit.defaults()` stores every 10,000 messages or 5 s after processing.
 
 A `ReadException` names its partition. `HISTORY_UNAVAILABLE` (87) stops a partition until `seek` when its position came from an earlier read of a history that is gone. `TIERED_READ_FAILED` (96) stops a partition until `seek` at the first refusal: the object store refused the read of tiered data for a reason that a retry does not change, so neither the reader nor a poll sends the request again.
@@ -596,6 +603,8 @@ The blocking client builds a blocking reader with `org.apache.iggy.client.blocki
 
 An `IggyConsumer` hands over one message at a time from a reader. Under `Auto` with `PROCESSING`, a message counts when the next one is asked for, or after its handler succeeds in `consume`. A handler that fails leaves its message uncounted and ends `consume` with its error. During a `seek`, the consumer holds the messages of its partition back. A seek that moves drops them, and a failed one hands them over.
 
+When a partition leaves the assignment or the membership is lost, the consumer drops its held messages under `Manual` and `Auto`, and still hands them over under `OnRead`. After a lost membership the reader reads again from the stored offset once a sync grants the partition.
+
 ```java
 IggyConsumer consumer = IggyConsumer.build(client.reader(streamId, topicId, Consumer.group(groupId))
         .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.auto())))
@@ -605,6 +614,40 @@ consumer.shutdown().get();
 ```
 
 `shutdown()` stops a running loop after its current handler, counts the last message under `PROCESSING`, stores, moves offsets back under `OnRead`, and leaves the group.
+
+### Geo topic with its shadow topics
+
+`withShadows()` on the reader builder of a consumer group reads a geo topic and the shadow topic of each other datacenter as one `IggyGeoConsumer`. It joins a group of the same name on each topic, so offsets stay per log. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none. A change of the reader builder after `build()` reaches no topic.
+
+```java
+IggyGeoConsumer consumer = client.reader(StreamId.of("orders"), TopicId.of("payments"),
+                Consumer.group(ConsumerId.of("billing")))
+        .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.manual()))
+        .withShadows()
+        .build()
+        .get();
+while (running) {
+    GeoReceivedMessage received;
+    try {
+        received = consumer.next().get();
+    } catch (ExecutionException error) {
+        // A GeoReadException of one topic: the consumer reads on.
+        continue;
+    }
+    // received.origin() tells where the message was written.
+    process(received.message());
+    consumer.commit(received.checkpoint()).get();
+}
+consumer.shutdown().get();
+```
+
+- The consumer finds the shadow streams of `orders`, such as `__shadow_dc-b_orders`, by `shadow_origin` and by name, and reads their topic `payments`. It lists the streams again every `discoveryInterval` (5 s by default): it starts to read a shadow topic that appears later without a restart, and stops reading one that is gone.
+- `origin()` is the `shadow_origin` of the shadow stream, or `GeoOrigin.local()` for the topic in this cluster, whose origin a client cannot read. Order holds within one origin and partition only. A topic that is slow or has no messages does not hold back the others.
+- `sources(GeoSources)` chooses the topics: `BOTH` (default), `LOCAL_ONLY` or `SHADOWS_ONLY`.
+- An error of one topic fails `next()` with a `GeoReadException` that names its origin, and the other topics are read on. A shadow topic that cannot be opened is reported once and tried again later. `seek(origin, partition, start)` moves a partition of one topic.
+- A message counts in its topic only once `next()` yields it. `shutdown()` stores nothing past the messages that the consumer read and did not yield, and a failed `seek` keeps them. Once a message is on its way to the future of `next()`, a cancel or a timeout of that future returns false, and the future completes with the message.
+- The futures of `next()` and `build()` complete on the thread of the consumer, which serves every topic, or on the thread that calls `next()`. A callback must not block: run blocking work with an async variant such as `thenApplyAsync` on an executor of the application.
+- `build()` refuses a standalone consumer, a group named by its id, and a transport that cannot list the streams. When it reads the topic in this cluster, it refuses a topic that is not a geo topic and a stream that is itself a shadow stream. The HTTP client has no reader.
 
 ### Transport notes
 

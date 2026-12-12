@@ -93,7 +93,7 @@ TEST_F(E2E_Topic, CreateTopicWithAllOptionCombinations) {
     }
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         EXPECT_EQ(stream_details.Name(), stream_name);
         EXPECT_EQ(stream_details.TopicsCount(), expected_topics_count);
         ASSERT_EQ(stream_details.Topics().size(), expected_topics_count);
@@ -127,7 +127,7 @@ TEST_F(E2E_Topic, CreateTopicWithBoundaryPartitionsCountValues) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), zero_partitions_topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(0)));
 
-    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     EXPECT_EQ(stream_details.TopicsCount(), 3u);
 
     std::unordered_map<std::string, std::uint32_t> topic_partitions;
@@ -244,7 +244,7 @@ TEST_F(E2E_Topic, CreateTopicWithOptionsReturnsCanonicalKindAndDerivedRemainder)
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name, options));
 
     const auto topic_details =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
 
     // Admission re-encodes the block from its own parse, so a value comes back
     // in its key's catalog kind rather than in the kind that was sent.
@@ -308,7 +308,7 @@ TEST_F(E2E_Topic, CreateTopicWithTypedOptionHelpersReportsThemAsExplicitOptions)
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name, options));
 
     const auto topic_details =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
 
     const auto &explicit_options = topic_details.Options().Explicit();
     EXPECT_EQ(explicit_options.count("segment_size"), 1u);
@@ -332,6 +332,9 @@ TEST_F(E2E_Topic, CreateTopicWithTypedOptionHelpersReportsThemAsExplicitOptions)
     EXPECT_FALSE(topic_details.TombstoneGrace().has_value());
     EXPECT_FALSE(topic_details.PositionsResumeTimeout().has_value());
     EXPECT_FALSE(topic_details.LongTermRewriteMaxInterval().has_value());
+    // A topic that sets no read cache leaves it to each node's setting.
+    EXPECT_FALSE(topic_details.ReadCacheSize().has_value());
+    EXPECT_FALSE(topic_details.ReadAhead().has_value());
 
     auto check_kind = [&](const std::string &key, iggy::HeaderKind expected) {
         auto it = explicit_options.find(key);
@@ -380,8 +383,9 @@ TEST_F(E2E_Topic, DescribeOptionsServesTopicCatalogAndRejectsUnknownScope) {
 
     iggy::ffi::Client *client = GetLoggedInClient();
 
+    iggy::ffi::ErrorInfo error_info{};
     rust::Vec<iggy::ffi::OptionSpec> topic_options;
-    ASSERT_NO_THROW({ topic_options = client->describe_options("topic"); });
+    ASSERT_NO_THROW({ topic_options = client->describe_options("topic", error_info); });
 
     const iggy::ffi::OptionSpec *segment_size = nullptr;
     bool found_durability                     = false;
@@ -401,13 +405,13 @@ TEST_F(E2E_Topic, DescribeOptionsServesTopicCatalogAndRejectsUnknownScope) {
     EXPECT_FALSE(segment_size->description.empty());
 
     ASSERT_NO_THROW({
-        const auto stream_options = client->describe_options("stream");
+        const auto stream_options = client->describe_options("stream", error_info);
         ASSERT_FALSE(stream_options.empty());
         EXPECT_EQ(static_cast<std::string>(stream_options[0].key), "name");
         EXPECT_TRUE(stream_options[0].updatable);
     });
 
-    ASSERT_THROW(client->describe_options("not_a_scope"), std::exception);
+    ASSERT_THROW(client->describe_options("not_a_scope", error_info), std::exception);
 }
 
 TEST_F(E2E_Topic, CreateTopicWithMaxTopicSizeBelowSegmentSizeThrows) {
@@ -603,7 +607,7 @@ TEST_F(E2E_Topic, GetTopicReturnsTopicForExistingTopic) {
 
     ASSERT_NO_THROW({
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
         EXPECT_EQ(topic_details.Name(), topic_name);
         EXPECT_EQ(topic_details.PartitionsCount(), 3u);
         EXPECT_EQ(topic_details.Partitions().size(), 3u);
@@ -640,8 +644,8 @@ TEST_F(E2E_Topic, GetTopicBeforeLoginThrows) {
         iggy::IggyException);
 }
 
-TEST_F(E2E_Topic, GetTopicWithWrongStreamIdThrows) {
-    RecordProperty("description", "Rejects get_topic when the topic belongs to a different stream.");
+TEST_F(E2E_Topic, GetTopicWithWrongStreamIdReturnsNothing) {
+    RecordProperty("description", "Returns no topic when the topic belongs to a different stream.");
     const std::string first_stream_name  = GetRandomName();
     const std::string second_stream_name = GetRandomName();
     const std::string topic_name         = GetRandomName();
@@ -654,12 +658,12 @@ TEST_F(E2E_Topic, GetTopicWithWrongStreamIdThrows) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(first_stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    ASSERT_THROW(client.GetTopic(iggy::Identifier::String(second_stream_name), iggy::Identifier::String(topic_name)),
-                 iggy::IggyException);
+    ASSERT_FALSE(client.GetTopic(iggy::Identifier::String(second_stream_name), iggy::Identifier::String(topic_name))
+                     .has_value());
 }
 
-TEST_F(E2E_Topic, GetTopicWithWrongTopicThrows) {
-    RecordProperty("description", "Rejects get_topic when the topic does not exist in the stream.");
+TEST_F(E2E_Topic, GetTopicWithWrongTopicReturnsNothing) {
+    RecordProperty("description", "Returns no topic when the topic does not exist in the stream.");
     const std::string stream_name      = GetRandomName();
     const std::string topic_name       = GetRandomName();
     const std::string wrong_topic_name = GetRandomName();
@@ -670,12 +674,12 @@ TEST_F(E2E_Topic, GetTopicWithWrongTopicThrows) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    ASSERT_THROW(client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(wrong_topic_name)),
-                 iggy::IggyException);
+    ASSERT_FALSE(
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(wrong_topic_name)).has_value());
 }
 
-TEST_F(E2E_Topic, GetTopicAfterStreamDeletionThrows) {
-    RecordProperty("description", "Rejects get_topic after the stream has been deleted.");
+TEST_F(E2E_Topic, GetTopicAfterStreamDeletionReturnsNothing) {
+    RecordProperty("description", "Returns no topic after the stream has been deleted.");
     const std::string stream_name = GetRandomName();
     const std::string topic_name  = GetRandomName();
 
@@ -687,12 +691,12 @@ TEST_F(E2E_Topic, GetTopicAfterStreamDeletionThrows) {
     ASSERT_NO_THROW(client.DeleteStream(iggy::Identifier::String(stream_name)));
     ForgetTrackedStream(stream_name);
 
-    ASSERT_THROW(client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)),
-                 iggy::IggyException);
+    ASSERT_FALSE(
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).has_value());
 }
 
-TEST_F(E2E_Topic, GetTopicAfterTopicDeletionThrows) {
-    RecordProperty("description", "Rejects get_topic after the topic has been deleted.");
+TEST_F(E2E_Topic, GetTopicAfterTopicDeletionReturnsNothing) {
+    RecordProperty("description", "Returns no topic after the topic has been deleted.");
     const std::string stream_name = GetRandomName();
     const std::string topic_name  = GetRandomName();
 
@@ -703,8 +707,8 @@ TEST_F(E2E_Topic, GetTopicAfterTopicDeletionThrows) {
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
     ASSERT_NO_THROW(client.DeleteTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)));
 
-    ASSERT_THROW(client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)),
-                 iggy::IggyException);
+    ASSERT_FALSE(
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).has_value());
 }
 
 TEST_F(E2E_Topic, GetTopicReturnsEmptyPartitionsForZeroPartitionTopic) {
@@ -720,7 +724,7 @@ TEST_F(E2E_Topic, GetTopicReturnsEmptyPartitionsForZeroPartitionTopic) {
 
     ASSERT_NO_THROW({
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
         EXPECT_EQ(topic_details.Name(), topic_name);
         EXPECT_EQ(topic_details.PartitionsCount(), 0u);
         EXPECT_TRUE(topic_details.Partitions().empty());
@@ -740,7 +744,7 @@ TEST_F(E2E_Topic, GetTopicReturnsMaxBoundaryPartitionCount) {
 
     ASSERT_NO_THROW({
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
         EXPECT_EQ(topic_details.Name(), topic_name);
         EXPECT_EQ(topic_details.PartitionsCount(), 1000u);
         EXPECT_EQ(topic_details.Partitions().size(), 1000u);
@@ -765,9 +769,9 @@ TEST_F(E2E_Topic, GetTopicIsStableAcrossBackToBackCalls) {
 
     ASSERT_NO_THROW({
         const auto first_topic =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
         const auto second_topic =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
 
         EXPECT_EQ(second_topic.Name(), first_topic.Name());
         EXPECT_EQ(second_topic.MessageExpiry(), first_topic.MessageExpiry());
@@ -795,12 +799,12 @@ TEST_F(E2E_Topic, GetTopicAgreesWithGetStreamTopicSummary) {
                                .SetMaxTopicSize(iggy::MaxTopicSize::FromBytes(1024ULL * 1024ULL * 1024ULL))));
 
     ASSERT_NO_THROW({
-        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+        const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
         ASSERT_EQ(stream_details.Topics().size(), 1u);
 
         const auto &topic_summary = stream_details.Topics().front();
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
 
         EXPECT_EQ(topic_details.Name(), topic_summary.Name());
         EXPECT_EQ(topic_details.MessageExpiry(), topic_summary.MessageExpiry());
@@ -973,7 +977,8 @@ TEST_F(E2E_Topic, UpdateTopicWorksCorrectly) {
 
     ASSERT_NO_THROW({
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(updated_topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(updated_topic_name))
+                .value();
         const auto topics = client.GetTopics(iggy::Identifier::String(stream_name));
         ASSERT_EQ(topics.size(), 1u);
 
@@ -1011,7 +1016,8 @@ TEST_F(E2E_Topic, UpdateTopicDoesNotChangePartitionsCount) {
 
     ASSERT_NO_THROW({
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(updated_topic_name));
+            client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(updated_topic_name))
+                .value();
         EXPECT_EQ(topic_details.PartitionsCount(), partitions_count);
         EXPECT_EQ(topic_details.Partitions().size(), partitions_count);
     });
@@ -1032,7 +1038,7 @@ TEST_F(E2E_Topic, UpdateTopicDoesNotChangeMessages) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), original_topic,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    const auto created_stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto created_stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(created_stream.Topics().size(), 1u);
     const auto topic_id = created_stream.Topics().front().Id();
 
@@ -1093,7 +1099,7 @@ TEST_F(E2E_Topic, UpdateTopicWithAllOptionCombinationsUpdatesInputFields) {
                                        iggy::TopicCreateOptions().SetPartitionsCount(2)));
 
     const auto initial_topic =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
     std::uint64_t expected_message_expiry = initial_topic.MessageExpiry();
     std::uint64_t expected_max_topic_size = initial_topic.MaxTopicSize();
 
@@ -1120,7 +1126,7 @@ TEST_F(E2E_Topic, UpdateTopicWithAllOptionCombinationsUpdatesInputFields) {
             }
 
             const auto updated_topic =
-                client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+                client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
             EXPECT_EQ(updated_topic.Name(), updated_topic_name);
             EXPECT_EQ(updated_topic.CompressionAlgorithm(), initial_topic.CompressionAlgorithm());
             EXPECT_EQ(updated_topic.MessageExpiry(), expected_message_expiry);
@@ -1142,7 +1148,7 @@ TEST_F(E2E_Topic, UpdateTopicWithSameOptionsIsIdempotent) {
                                        iggy::TopicCreateOptions().SetPartitionsCount(2)));
 
     const auto created_topic =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(original_topic));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(original_topic)).value();
 
     ASSERT_NO_THROW(client.UpdateTopic(iggy::Identifier::String(stream_name),
                                        iggy::Identifier::Numeric(created_topic.Id()),
@@ -1151,7 +1157,7 @@ TEST_F(E2E_Topic, UpdateTopicWithSameOptionsIsIdempotent) {
                                            .SetMaxTopicSize(iggy::MaxTopicSize::FromBytes(1024ULL * 1024ULL * 1024ULL))
                                            .SetName(updated_topic_name)));
     const auto first_update =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::Numeric(created_topic.Id()));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::Numeric(created_topic.Id())).value();
 
     ASSERT_NO_THROW(client.UpdateTopic(iggy::Identifier::String(stream_name),
                                        iggy::Identifier::Numeric(created_topic.Id()),
@@ -1160,7 +1166,7 @@ TEST_F(E2E_Topic, UpdateTopicWithSameOptionsIsIdempotent) {
                                            .SetMaxTopicSize(iggy::MaxTopicSize::FromBytes(1024ULL * 1024ULL * 1024ULL))
                                            .SetName(updated_topic_name)));
     const auto second_update =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::Numeric(created_topic.Id()));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::Numeric(created_topic.Id())).value();
 
     EXPECT_EQ(second_update.Id(), first_update.Id());
     EXPECT_EQ(second_update.Name(), first_update.Name());
@@ -1239,7 +1245,7 @@ TEST_F(E2E_Topic, UpdateTopicFailedValidationDoesNotMutateTopic) {
                                .SetMaxTopicSize(iggy::MaxTopicSize::FromBytes(1024ULL * 1024ULL * 1024ULL))));
 
     const auto topic_before_update =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
 
     ASSERT_THROW(client.UpdateTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
                                     iggy::TopicUpdateOptions()
@@ -1250,7 +1256,7 @@ TEST_F(E2E_Topic, UpdateTopicFailedValidationDoesNotMutateTopic) {
                  iggy::IggyException);
 
     const auto topic_after_failed_update =
-        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+        client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)).value();
 
     EXPECT_EQ(topic_after_failed_update.Id(), topic_before_update.Id());
     EXPECT_EQ(topic_after_failed_update.Name(), topic_before_update.Name());
@@ -1259,8 +1265,8 @@ TEST_F(E2E_Topic, UpdateTopicFailedValidationDoesNotMutateTopic) {
     EXPECT_EQ(topic_after_failed_update.MessageExpiry(), topic_before_update.MessageExpiry());
     EXPECT_EQ(topic_after_failed_update.MaxTopicSize(), topic_before_update.MaxTopicSize());
 
-    EXPECT_THROW(client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(updated_topic_name)),
-                 iggy::IggyException);
+    EXPECT_FALSE(client.GetTopic(iggy::Identifier::String(stream_name), iggy::Identifier::String(updated_topic_name))
+                     .has_value());
 }
 
 TEST_F(E2E_Topic, UpdateTopicBeforeLoginThrows) {

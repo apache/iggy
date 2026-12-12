@@ -763,7 +763,11 @@ fn offsets_of(reply: &Message<ReplyHeader>) -> Vec<u64> {
 }
 
 /// Steps that cover `micros` of virtual time, one consensus tick per step.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`CONSENSUS_TICK_INTERVAL` is 10 ms, so its micros fit a u64, and a usize holds \
+              every u64 on the 64-bit targets the simulator runs on"
+)]
 const fn steps_of(micros: u64) -> usize {
     micros.div_ceil(CONSENSUS_TICK_INTERVAL.as_micros() as u64) as usize
 }

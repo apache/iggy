@@ -32,7 +32,7 @@ Notes:
   - validate requires helm.
   - smoke requires helm, kubectl, curl, docker, and kind, plus the kind cluster HELM_SMOKE_KIND_NAME with Gateway API CRDs and Envoy Gateway installed (scripts/ci/setup-helm-smoke-cluster.sh).
   - smoke builds the Kafka gateway image from this checkout and loads it into kind. Set HELM_SMOKE_KAFKA_GATEWAY_IMAGE=name:tag to load that local image instead.
-  - the gateways get their own Iggy server, apache/iggy:HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG (default 0.10.0), since the iggy chart's server can lag the gateway's SDK.
+  - the gateways get their own Iggy server, apache/iggy:HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG (default 0.10.1-edge.2, a build that takes protocol 0.12.3 of the gateway SDK), since the iggy chart's server can lag that SDK.
   - pass --cleanup with smoke to remove the Helm smoke namespace after a successful run.
   - cleanup-smoke requires kubectl and optionally helm.
   - collect-smoke-diagnostics is best-effort and does not fail on missing resources.
@@ -64,7 +64,7 @@ HELM_SMOKE_KAFKA_GATEWAY_REPLICAS="${HELM_SMOKE_KAFKA_GATEWAY_REPLICAS:-2}"
 HELM_SMOKE_KAFKA_GATEWAY_PF_PORT="${HELM_SMOKE_KAFKA_GATEWAY_PF_PORT:-19096}"
 HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_RELEASE:-${HELM_SMOKE_RELEASE}-kafka}"
 # Must speak the protocol of the SDK in this checkout.
-HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG:-0.10.0}"
+HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG="${HELM_SMOKE_KAFKA_GATEWAY_IGGY_TAG:-0.10.1-edge.2}"
 # A well-formed 32-byte AES-256-GCM key, base64 encoded. Render-only: it never
 # reaches a running server.
 HELM_TEST_ENCRYPTION_KEY="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
@@ -288,6 +288,41 @@ validate() {
     > "$HELM_RENDER_DIR/env-root-credentials.yaml"
   grep -q 'name: IGGY_ROOT_PASSWORD' "$HELM_RENDER_DIR/env-root-credentials.yaml"
 
+  cat > "$HELM_RENDER_DIR/ca-bundle-values.yaml" <<'EOF'
+server:
+  initContainers:
+    - name: ca-bundle
+      image: alpine:3.23
+      command: ["sh", "-c", "cat /etc/ssl/certs/ca-certificates.crt /private-ca/ca.crt > /ca-bundle/ca.crt"]
+      volumeMounts:
+        - name: private-ca
+          mountPath: /private-ca
+        - name: ca-bundle
+          mountPath: /ca-bundle
+  extraVolumes:
+    - name: private-ca
+      configMap:
+        name: private-ca
+    - name: ca-bundle
+      emptyDir: {}
+  extraVolumeMounts:
+    - name: ca-bundle
+      mountPath: /etc/iggy/ca
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/ca-bundle-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^      initContainers:$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^          name: ca-bundle$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^            - mountPath: /etc/iggy/ca$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^        - configMap:$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^        - emptyDir: {}$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  if grep -q 'initContainers:' "$HELM_RENDER_DIR/default.yaml"; then
+    echo "Error: the default render must not include initContainers" >&2
+    exit 1
+  fi
+
   helm template iggy "$CHART_DIR" \
     -f "$CHART_DIR/examples/cluster-3-node.yaml" \
     --set server.cluster.selfReplicaId=1 \
@@ -319,6 +354,119 @@ validate() {
     --set server.strategy.type=RollingUpdate \
     > "$HELM_RENDER_DIR/persistence-rolling.yaml"
   grep -q '^    type: RollingUpdate$' "$HELM_RENDER_DIR/persistence-rolling.yaml"
+
+  cat > "$HELM_RENDER_DIR/extra-claim-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: iggy-data
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-claim-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-claim.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-claim.yaml"
+
+  cat > "$HELM_RENDER_DIR/extra-claim-read-only-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: iggy-data
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-claim-read-only-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-claim-read-only.yaml"
+  if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-claim-read-only.yaml"; then
+    echo "Error: a read-only extra PVC mount set an update strategy" >&2
+    exit 1
+  fi
+
+  cat > "$HELM_RENDER_DIR/extra-claim-init-values.yaml" <<'EOF'
+server:
+  initContainers:
+    - name: seed
+      image: alpine:3.23
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  extraVolumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: iggy-data
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-claim-init-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-claim-init.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-claim-init.yaml"
+
+  cat > "$HELM_RENDER_DIR/extra-nfs-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      nfs:
+        server: nfs.example.com
+        path: /iggy
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-nfs-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-nfs.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-nfs.yaml"
+
+  cat > "$HELM_RENDER_DIR/extra-nfs-read-only-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      nfs:
+        server: nfs.example.com
+        path: /iggy
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-nfs-read-only-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-nfs-read-only.yaml"
+  if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-nfs-read-only.yaml"; then
+    echo "Error: a read-only extra NFS mount set an update strategy" >&2
+    exit 1
+  fi
+
+  cat > "$HELM_RENDER_DIR/extra-host-path-values.yaml" <<'EOF'
+server:
+  extraVolumes:
+    - name: data
+      hostPath:
+        path: /var/lib/iggy
+        type: DirectoryOrCreate
+  extraVolumeMounts:
+    - name: data
+      mountPath: /data
+EOF
+  helm template iggy "$CHART_DIR" \
+    -f "$HELM_RENDER_DIR/extra-host-path-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-host-path.yaml"
+  grep -q '^    type: Recreate$' "$HELM_RENDER_DIR/extra-host-path.yaml"
+
+  if grep -q '^  strategy:$' "$HELM_RENDER_DIR/extra-volumes.yaml"; then
+    echo "Error: the configMap and emptyDir CA bundle volumes set an update strategy" >&2
+    exit 1
+  fi
 
   helm template iggy "$CHART_DIR" \
     --set server.encryption.enabled=true \
@@ -595,6 +743,22 @@ validate_kafka_gateway() {
   fi
   grep -q 'name: iggy-credentials' "$render/existing-secret.yaml"
 
+  # The gateway does not start when the two names of the partition count hold different counts,
+  # so the chart sets only one of them. extraEnv may set neither, further down.
+  helm template kafka "$chart" "${required[@]}" \
+    --set kafka.autoCreateTopics.enabled=true \
+    > "$render/auto-create.yaml"
+  grep -A1 'name: IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS$' "$render/auto-create.yaml" | grep -q 'value: "1"'
+  helm template kafka "$chart" "${required[@]}" \
+    --set kafka.autoCreateTopics.enabled=true \
+    --set kafka.topicPartitions=48 \
+    > "$render/topic-partitions.yaml"
+  grep -A1 'name: IGGY_KAFKA_TOPIC_PARTITIONS$' "$render/topic-partitions.yaml" | grep -q 'value: "48"'
+  if grep -q 'IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS' "$render/topic-partitions.yaml"; then
+    echo "Error: the Kafka gateway chart set both names of the partition count" >&2
+    exit 1
+  fi
+
   CHART_DIR="$chart" assert_render_rejected "a gateway without an Iggy address" \
     --set iggy.password=secret
   CHART_DIR="$chart" assert_render_rejected "a gateway without Iggy credentials" \
@@ -603,7 +767,8 @@ validate_kafka_gateway() {
   CHART_DIR="$chart" assert_render_rejected "one port for Kafka and HTTP" "${required[@]}" \
     --set http.port=9093
   for env_name in IGGY_KAFKA_ADVERTISED_HOST IGGY_KAFKA_COORDINATOR_LOG IGGY_KAFKA_LISTENERS \
-    IGGY_KAFKA_ADVERTISED_LISTENERS IGGY_KAFKA_TLS_CERT_FILE; do
+    IGGY_KAFKA_ADVERTISED_LISTENERS IGGY_KAFKA_TLS_CERT_FILE IGGY_KAFKA_TOPIC_PARTITIONS \
+    IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS; do
     CHART_DIR="$chart" assert_render_rejected "extraEnv with ${env_name}" "${required[@]}" \
       --set "extraEnv[0].name=${env_name},extraEnv[0].value=x"
   done

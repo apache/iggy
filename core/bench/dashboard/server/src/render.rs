@@ -16,8 +16,10 @@
 // under the License.
 
 use crate::cache::read_report;
+use crate::card::CardRenderer;
 use crate::dedicated_thread::{DedicatedThread, ThreadStopped};
 use crate::error::IggyBenchDashboardServerError;
+use bench_dashboard_shared::card::RunCard;
 use bench_dashboard_shared::embed::ChartType;
 use bench_report::report::BenchmarkReport;
 use charming::Chart;
@@ -29,10 +31,11 @@ use tracing::info;
 
 /// charming writes the text between two of these marks as JavaScript, and keeps its own copy of
 /// the mark private.
-pub(crate) const RAW_MARK: &str = "#*#*#*#";
+pub const RAW_MARK: &str = "#*#*#*#";
 
 const RENDER_THREAD: &str = "png-render";
 const CHART_THREAD: &str = "embed-chart";
+const CARD_THREAD: &str = "card-render";
 
 /// A run's chart with the line that names its machine and server version.
 pub struct EmbedChart {
@@ -53,16 +56,20 @@ pub fn without_raw_mark(text: &str) -> String {
 
 /// Dedicated threads that build and render the charts of the embed endpoints.
 ///
-/// charming's SSR uses deno_core (V8) which has global state that is not
+/// charming's SSR uses `deno_core` (V8) which has global state that is not
 /// safe to use from multiple OS threads. All rendering is pinned to a single
 /// thread; actix workers send jobs via channel and await results without blocking.
 ///
 /// A chart build reads a whole report, up to 90 MB of JSON, so it runs on a second thread. That
 /// keeps the read and parse off the actix workers, and one build at a time bounds their memory,
 /// as in `SeriesBuilder`.
+///
+/// A preview card needs no V8, so it renders on a third thread. That thread loads the system fonts
+/// for its first card.
 pub struct PngRenderPool {
     thread: DedicatedThread<RenderJob, Result<Vec<u8>, String>>,
     charts: DedicatedThread<ChartJob, Result<EmbedChart, IggyBenchDashboardServerError>>,
+    cards: DedicatedThread<RunCard, Result<Vec<u8>, String>>,
 }
 
 impl PngRenderPool {
@@ -77,10 +84,24 @@ impl PngRenderPool {
         let thread = DedicatedThread::start(RENDER_THREAD, move |job: RenderJob| {
             render(&job.chart, job.width, job.height, job.dark)
         })?;
-        let charts = DedicatedThread::start(CHART_THREAD, EmbedChart::load)?;
+        let charts = DedicatedThread::start(CHART_THREAD, |job: ChartJob| EmbedChart::load(&job))?;
+        let mut card_renderer = None;
+        let cards = DedicatedThread::start(CARD_THREAD, move |card: RunCard| {
+            if card_renderer.is_none() {
+                card_renderer = Some(CardRenderer::new()?);
+            }
+            card_renderer.as_ref().map_or_else(
+                || Err("no card renderer".to_owned()),
+                |renderer| renderer.render(&card),
+            )
+        })?;
 
-        info!("PNG render and embed chart threads started");
-        Ok(Self { thread, charts })
+        info!("PNG render, embed chart and card threads started");
+        Ok(Self {
+            thread,
+            charts,
+            cards,
+        })
     }
 
     /// The `chart_type` chart of the report at `report`, with `subtext` in place of the report's
@@ -114,15 +135,23 @@ impl PngRenderPool {
         height: u32,
         dark: bool,
     ) -> Result<Vec<u8>, String> {
-        self.thread
-            .run(RenderJob {
-                chart,
-                width,
-                height,
-                dark,
-            })
+        // The job holds a whole chart, so its future waits for a queue slot on the heap.
+        Box::pin(self.thread.run(RenderJob {
+            chart,
+            width,
+            height,
+            dark,
+        }))
+        .await
+        .map_err(|ThreadStopped| "render pool shut down".to_string())?
+    }
+
+    /// The preview card as a PNG of [`bench_dashboard_shared::card::CARD_SIZE`].
+    pub async fn render_card(&self, card: RunCard) -> Result<Vec<u8>, String> {
+        self.cards
+            .run(card)
             .await
-            .map_err(|ThreadStopped| "render pool shut down".to_string())?
+            .map_err(|ThreadStopped| "card render thread shut down".to_owned())?
     }
 
     fn render(chart: &Chart, width: u32, height: u32, dark: bool) -> Result<Vec<u8>, String> {
@@ -151,7 +180,7 @@ struct RenderJob {
 }
 
 impl EmbedChart {
-    fn load(job: ChartJob) -> Result<Self, IggyBenchDashboardServerError> {
+    fn load(job: &ChartJob) -> Result<Self, IggyBenchDashboardServerError> {
         let report = read_report(&job.report)?;
         let subtext = &job.subtext;
         let chart = match job.chart_type {

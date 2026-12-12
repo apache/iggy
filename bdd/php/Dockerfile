@@ -23,7 +23,13 @@ FROM ubuntu:24.04
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN set -e; \
+    for delay in 10 30 0; do \
+        apt-get update --error-on=any && break; \
+        [ "$delay" -gt 0 ] || exit 1; \
+        sleep "$delay"; \
+    done; \
+    apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
     clang \
@@ -45,7 +51,6 @@ ENV RUSTUP_HOME=/usr/local/rustup
 ENV PATH=/usr/local/cargo/bin:$PATH
 ENV PHP=/usr/bin/php8.3
 ENV PHP_CONFIG=/usr/bin/php-config8.3
-ENV BDD_FEATURE_FILE=/workspace/bdd/scenarios/basic_messaging.feature
 
 RUN rustup component add llvm-tools-preview \
     && cargo install cargo-php --locked --version 0.2.1 \

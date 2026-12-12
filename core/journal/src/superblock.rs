@@ -40,10 +40,6 @@
 //! `parent_checksum` an N-copy in-place quorum variant would need, so that
 //! migration stays contained to a second `impl SuperblockStore`.
 
-// Every future here drives compio single-threaded file I/O and is `!Send` by
-// construction, like the sibling `FileStorage`/`PrepareJournal`.
-#![allow(clippy::future_not_send)]
-
 use std::cell::Cell;
 use std::hash::Hasher;
 use std::io;
@@ -59,8 +55,9 @@ use twox_hash::XxHash3_64;
 
 /// Identifies a superblock file and rejects a foreign or zeroed one. "SBLK".
 const SUPERBLOCK_MAGIC: u32 = 0x5342_4C4B;
-/// On-disk record format version. Bump when the framing or payload contract
-/// changes; `read` rejects an unknown version rather than misparsing it.
+/// On-disk record format version. Bump when the framing changes. The payload
+/// carries a version of its own. `read` rejects an unknown version rather than
+/// misparsing it.
 const SUPERBLOCK_VERSION: u16 = 2;
 
 /// Fixed framing ahead of the payload (28 bytes): magic, version, a reserved
@@ -115,7 +112,10 @@ pub enum SuperblockContents {
     /// copy, or one clean record beside a copy that does not verify, whose lost
     /// `sequence` may have been the newer. `version` names an unrecognized format
     /// version when that was the cause (a downgrade). Never "fresh".
-    Unreadable { version: Option<u16> },
+    Unreadable {
+        /// The unrecognized format version, when that was the cause.
+        version: Option<u16>,
+    },
 }
 
 /// A durable store for a single small record.
@@ -184,6 +184,16 @@ pub struct PingPongSuperblock {
 }
 
 impl PingPongSuperblock {
+    /// Read both slots without opening a writer or cleaning up temporary files.
+    ///
+    /// # Errors
+    /// Returns the I/O error if a slot cannot be read.
+    pub async fn inspect(dir: &Path) -> io::Result<SuperblockContents> {
+        let a = read_slot(&dir.join(FILE_A)).await?;
+        let b = read_slot(&dir.join(FILE_B)).await?;
+        Ok(combine_slots(a, b))
+    }
+
     /// Open the superblock rooted at `dir`, which must already exist. Classifies
     /// both slots to resume the sequence counter and aim the next write at the
     /// staler slot. Missing files mean a fresh store.
@@ -284,9 +294,7 @@ impl SuperblockStore for PingPongSuperblock {
     }
 
     async fn read_latest(&self) -> io::Result<SuperblockContents> {
-        let a = read_slot(&self.dir.join(FILE_A)).await?;
-        let b = read_slot(&self.dir.join(FILE_B)).await?;
-        Ok(combine_slots(a, b))
+        Self::inspect(&self.dir).await
     }
 }
 
@@ -561,6 +569,10 @@ async fn atomic_replace(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step of a scenario"
+)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -803,7 +815,7 @@ mod tests {
         // Polling both together parks the first on its `atomic_replace` await
         // holding the writer flag, so the second trips the assert on the same poll.
         let (first, second) = futures::future::join(sb.write(b"first"), sb.write(b"second")).await;
-        let _ = (first, second);
+        drop((first, second));
     }
 
     // A dropped write future must not latch the tripwire: the flag is a
@@ -848,6 +860,110 @@ mod tests {
             SuperblockContents::Empty,
             "a refused write must leave the store untouched"
         );
+    }
+
+    /// The record framing is 28 header bytes and an 8-byte checksum, so 36
+    /// bytes hold an empty payload and anything shorter is no record.
+    #[test]
+    fn given_slots_around_the_shortest_record_when_decoding_should_accept_only_a_whole_record() {
+        let empty = build_record(1, &[]).unwrap();
+        assert_eq!(empty.len(), 36);
+        assert_eq!(
+            decode_slots(Some(&empty), None),
+            SuperblockContents::Present(Vec::new())
+        );
+        // Each prefix keeps the magic and version, so only its length is wrong.
+        for length in [35, 27, 6] {
+            assert_eq!(
+                decode_slots(Some(&empty[..length]), None),
+                SuperblockContents::Unreadable { version: None },
+                "a {length}-byte slot"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_payload_at_the_64_kib_ceiling_when_writing_should_round_trip_it() {
+        const CEILING: usize = 65_536;
+        let dir = tempdir().unwrap();
+        let sb = PingPongSuperblock::open(dir.path()).await.unwrap();
+        let payload = vec![0x5A; CEILING];
+
+        sb.write(&payload).await.unwrap();
+
+        assert_eq!(
+            sb.read_latest().await.unwrap(),
+            SuperblockContents::Present(payload)
+        );
+        let error = sb.write(&vec![0x5A; CEILING + 1]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// A crash during the first write after a reopen must not destroy the
+    /// newest record, so that write goes to the slot holding the older one.
+    #[compio::test]
+    async fn given_two_written_slots_when_reopening_and_writing_should_keep_the_newest_slot() {
+        let dir = tempdir().unwrap();
+        {
+            let sb = PingPongSuperblock::open(dir.path()).await.unwrap();
+            sb.write(b"first").await.unwrap(); // slot A, seq 1
+            sb.write(b"second").await.unwrap(); // slot B, seq 2
+        }
+        // The first reopen finds B newer, the second finds A newer.
+        for (payload, newest_slot) in [(&b"third"[..], FILE_B), (&b"fourth"[..], FILE_A)] {
+            let newest_path = dir.path().join(newest_slot);
+            let newest = std::fs::read(&newest_path).unwrap();
+            let sb = PingPongSuperblock::open(dir.path()).await.unwrap();
+
+            sb.write(payload).await.unwrap();
+
+            assert_eq!(std::fs::read(&newest_path).unwrap(), newest);
+            assert_eq!(
+                present(sb.read_latest().await.unwrap()).as_deref(),
+                Some(payload)
+            );
+        }
+    }
+
+    /// A slot that exists but cannot be opened is not a fresh store. Reading
+    /// it as empty would boot the replica without its persisted view.
+    #[compio::test]
+    async fn given_a_slot_that_cannot_be_opened_when_opening_should_return_the_error() {
+        let dir = tempdir().unwrap();
+        let slot = dir.path().join(FILE_A);
+        std::os::unix::fs::symlink(&slot, &slot).unwrap();
+
+        for result in [
+            PingPongSuperblock::open(dir.path()).await.map(|_| ()),
+            PingPongSuperblock::inspect(dir.path()).await.map(|_| ()),
+        ] {
+            assert_ne!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    /// The largest record is 28 header bytes, a 64 KiB payload and an 8-byte
+    /// checksum. A longer slot is judged by its size alone, so the unknown
+    /// version inside it is not reported as a downgrade.
+    #[compio::test]
+    async fn given_slots_around_the_largest_record_when_opening_should_read_only_the_record_size() {
+        const LARGEST_RECORD: usize = 65_572;
+        // Version 0 is unknown to every build.
+        let mut bytes = SUPERBLOCK_MAGIC.to_le_bytes().to_vec();
+        for (length, version) in [(LARGEST_RECORD, Some(0)), (LARGEST_RECORD + 1, None)] {
+            let dir = tempdir().unwrap();
+            bytes.resize(length, 0);
+            std::fs::write(dir.path().join(FILE_A), &bytes).unwrap();
+
+            let (_, latest) = PingPongSuperblock::open_with_latest(dir.path())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                latest,
+                SuperblockContents::Unreadable { version },
+                "a {length}-byte slot"
+            );
+        }
     }
 
     #[compio::test]

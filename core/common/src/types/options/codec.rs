@@ -19,7 +19,8 @@ use super::key::OptionKey;
 use super::{
     CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX, Durability, FRESH_UPLOAD_INTERVAL_MAX, GeoMode,
     LONG_TERM_REWRITE_MAX_INTERVAL_MIN, MAX_MESSAGES_REQUIRED_TO_SAVE, MAX_REPLICATION_FACTOR,
-    MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE, MIN_SEGMENT_MAX_AGE, PartitionResizePolicy, TopicType,
+    MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE, MIN_SEGMENT_MAX_AGE, PartitionResizePolicy,
+    TOPIC_READ_AHEAD_MIN, TOPIC_READ_CACHE_SIZE_MIN, TopicType,
 };
 use crate::types::compression::compression_algorithm::CompressionAlgorithm;
 use crate::types::message::{HeaderKind, HeaderValue};
@@ -35,6 +36,7 @@ use std::str::FromStr;
 /// `key` itself. Bounds that depend on another key or on stored state are
 /// checked by the caller.
 pub trait OptionValueCodec: Sized {
+    /// The canonical kind: what admission stores a value of this type as.
     const KIND: HeaderKind;
 
     /// # Errors
@@ -48,6 +50,8 @@ pub trait OptionValueCodec: Sized {
     /// `InvalidHeaderValue` when the canonical form does not fit a header value.
     fn encode(&self) -> Result<HeaderValue, IggyError>;
 
+    /// The value as text, in a form that `decode` reads back from a `String`
+    /// entry.
     fn to_option_string(&self) -> String;
 }
 
@@ -120,7 +124,36 @@ impl OptionValueCodec for IggyDuration {
             OptionKey::LongTermRewriteMaxInterval => {
                 duration.get_duration() >= LONG_TERM_REWRITE_MAX_INTERVAL_MIN
             }
-            _ => true,
+            OptionKey::Name
+            | OptionKey::Username
+            | OptionKey::Status
+            | OptionKey::CompressionAlgorithm
+            | OptionKey::MessageExpiry
+            | OptionKey::MaxTopicSize
+            | OptionKey::SegmentSize
+            | OptionKey::Durability
+            | OptionKey::ConsumerOffsetDurability
+            | OptionKey::PartitionResizePolicy
+            | OptionKey::MessagesRequiredToSave
+            | OptionKey::SizeOfMessagesRequiredToSave
+            | OptionKey::PreallocateSegments
+            | OptionKey::ReplicationFactor
+            | OptionKey::EncryptionKey
+            | OptionKey::EncryptionKeyWrapped
+            | OptionKey::EncryptionKeySource
+            | OptionKey::EncryptionKeyFingerprint
+            | OptionKey::EncryptionKekFingerprint
+            | OptionKey::SegmentMaxAge
+            | OptionKey::TieredStorage
+            | OptionKey::LocalRetentionAge
+            | OptionKey::LocalRetentionSize
+            | OptionKey::TopicType
+            | OptionKey::GeoMode
+            | OptionKey::PositionsResumeTimeout
+            | OptionKey::ReadCacheSize
+            | OptionKey::ReadAhead
+            | OptionKey::ShadowOrigin
+            | OptionKey::CriticalKeys => true,
         };
         if !bounded {
             return Err(invalid(key));
@@ -157,12 +190,58 @@ impl OptionValueCodec for IggyByteSize {
     const KIND: HeaderKind = HeaderKind::Uint64;
 
     fn decode(key: OptionKey, entry: &WireUserHeaderEntry<'_>) -> Result<Self, IggyError> {
+        // The byte-size parser reads `unlimited` as 0, which for the read
+        // cache keys turns them off, the opposite of what it says.
+        let names_no_bound = |text: &str| {
+            matches!(key, OptionKey::ReadCacheSize | OptionKey::ReadAhead)
+                && text.eq_ignore_ascii_case("unlimited")
+        };
         let bytes = decode_u64_or(key, entry, |text| {
+            if names_no_bound(text) {
+                return None;
+            }
             Self::from_str(text).ok().map(|size| size.as_bytes_u64())
         })?;
-        if key == OptionKey::SizeOfMessagesRequiredToSave
-            && bytes > MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE
-        {
+        let bounded = match key {
+            OptionKey::SizeOfMessagesRequiredToSave => {
+                bytes <= MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE
+            }
+            OptionKey::ReadCacheSize => bytes == 0 || bytes >= TOPIC_READ_CACHE_SIZE_MIN,
+            OptionKey::ReadAhead => bytes == 0 || bytes >= TOPIC_READ_AHEAD_MIN,
+            OptionKey::Name
+            | OptionKey::Username
+            | OptionKey::Status
+            | OptionKey::CompressionAlgorithm
+            | OptionKey::MessageExpiry
+            | OptionKey::MaxTopicSize
+            | OptionKey::SegmentSize
+            | OptionKey::Durability
+            | OptionKey::ConsumerOffsetDurability
+            | OptionKey::PartitionResizePolicy
+            | OptionKey::MessagesRequiredToSave
+            | OptionKey::PreallocateSegments
+            | OptionKey::ReplicationFactor
+            | OptionKey::EncryptionKey
+            | OptionKey::EncryptionKeyWrapped
+            | OptionKey::EncryptionKeySource
+            | OptionKey::EncryptionKeyFingerprint
+            | OptionKey::EncryptionKekFingerprint
+            | OptionKey::SegmentMaxAge
+            | OptionKey::TieredStorage
+            | OptionKey::LocalRetentionAge
+            | OptionKey::LocalRetentionSize
+            | OptionKey::TopicType
+            | OptionKey::GeoMode
+            | OptionKey::FreshUploadInterval
+            | OptionKey::ConsumerOffsetUploadInterval
+            | OptionKey::PositionsPublishInterval
+            | OptionKey::TombstoneGrace
+            | OptionKey::PositionsResumeTimeout
+            | OptionKey::LongTermRewriteMaxInterval
+            | OptionKey::ShadowOrigin
+            | OptionKey::CriticalKeys => true,
+        };
+        if !bounded {
             return Err(invalid(key));
         }
         Ok(Self::from(bytes))
@@ -185,7 +264,7 @@ impl OptionValueCodec for Durability {
     }
 
     fn encode(&self) -> Result<HeaderValue, IggyError> {
-        HeaderValue::from_str(self.as_ref())
+        Ok(HeaderValue::from(*self))
     }
 
     fn to_option_string(&self) -> String {

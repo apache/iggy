@@ -23,12 +23,15 @@ use iggy_common::Identifier;
 use iggy_common::delete_user::DeleteUser;
 use tracing::{Level, event};
 
+/// Deletes a user.
 pub struct DeleteUserCmd {
     delete_user: DeleteUser,
 }
 
 impl DeleteUserCmd {
-    pub fn new(user_id: Identifier) -> Self {
+    /// Creates the command for the user `user_id`.
+    #[must_use]
+    pub const fn new(user_id: Identifier) -> Self {
         Self {
             delete_user: DeleteUser { user_id },
         }

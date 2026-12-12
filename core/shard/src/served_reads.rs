@@ -43,7 +43,7 @@ use iggy_binary_protocol::{RequestPreparesHeader, RequestStateChunkHeader};
 use journal::local_gate::LocalGate;
 use message_bus::MessageBus;
 use partitions::ReleasedBodies;
-use partitions::state_transfer::SegmentLoadError;
+use partitions::state_transfer::{SegmentLoadError, TransferPeer};
 use server_common::Message;
 
 /// Keys that one shard reads or waits to read for. A waiting key holds its
@@ -53,10 +53,16 @@ pub const SERVED_READS_MAX: usize = 64;
 /// What a read serves. A request whose key reads waits for that read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServedReadKey {
-    /// Released bodies that a repair, or a replay when `live`, sends `target`.
-    Prepares { group: u64, target: u8, live: bool },
+    /// Released bodies that a repair, or a replay when `live`, sends `target`,
+    /// or the learner node `learner`, which holds no member index.
+    Prepares {
+        group: u64,
+        target: u8,
+        learner: Option<u8>,
+        live: bool,
+    },
     /// Segment bytes of the transfer chunk that `requester` pulls.
-    Chunk { group: u64, requester: u8 },
+    Chunk { group: u64, requester: TransferPeer },
 }
 
 /// A read that landed, with the request that it serves.
@@ -64,10 +70,12 @@ pub enum LandedRead {
     Prepares {
         request: Message<RequestPreparesHeader>,
         live: bool,
+        learner: Option<u8>,
         bodies: ReleasedBodies,
     },
     Chunk {
         header: RequestStateChunkHeader,
+        requester: TransferPeer,
         /// The offered artifact that `load` read.
         artifact: StateArtifact,
         load: Result<Vec<u8>, SegmentLoadError>,
@@ -96,7 +104,7 @@ impl Shared {
         if self.landed.borrow().is_empty() {
             return Poll::Ready(());
         }
-        self.taken.replace(Some(context.waker().clone()));
+        let _: Option<Waker> = self.taken.replace(Some(context.waker().clone()));
         Poll::Pending
     }
 }
@@ -153,7 +161,7 @@ impl ServedReads {
     /// without a result frees its key and returns `None`.
     pub(crate) fn take_landed(&self) -> Option<LandedRead> {
         let (key, read) = self.shared.landed.borrow_mut().pop_front()?;
-        self.shared.keys.borrow_mut().remove(&key);
+        let _: bool = self.shared.keys.borrow_mut().remove(&key);
         if let Some(taken) = self.shared.taken.take() {
             taken.wake();
         }
@@ -171,7 +179,6 @@ impl ServedReads {
     }
 
     #[cfg(test)]
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn landed(&self) {
         poll_fn(|context| {
             self.register_waker(context.waker());

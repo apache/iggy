@@ -15,19 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The compio runtime of a shard thread.
+
+use compio::driver::ProactorBuilder;
 use compio::runtime::Runtime;
 
 const DEFAULT_SHARD_RUNTIME_CAPACITY: u32 = 4096;
 const SHARD_RUNTIME_CAPACITY_ENV: &str = "IGGY_SHARD_RUNTIME_CAPACITY";
 
-/// How many tasks the runtime polls between driver (io_uring) sweeps. The
+/// How many tasks the runtime polls between driver (`io_uring`) sweeps. The
 /// default suits the stock task population; a deployment expecting far more
 /// connected clients (each connection is roughly one task) can raise it via
 /// [`SHARD_EVENT_INTERVAL_ENV`] to amortise driver sweeps across more work.
 const DEFAULT_SHARD_EVENT_INTERVAL: usize = 128;
 const SHARD_EVENT_INTERVAL_ENV: &str = "IGGY_SHARD_EVENT_INTERVAL";
 
-/// Resolves the per-shard io_uring SQ/CQ capacity from `IGGY_SHARD_RUNTIME_CAPACITY`,
+/// Resolves the per-shard `io_uring` SQ/CQ capacity from `IGGY_SHARD_RUNTIME_CAPACITY`,
 /// falling back to [`DEFAULT_SHARD_RUNTIME_CAPACITY`] when the var is missing or
 /// fails to parse as `u32`.
 fn shard_capacity_from_env() -> u32 {
@@ -68,9 +71,9 @@ fn shard_event_interval_from_env() -> usize {
 /// Falling back to default flags would silently degrade shard performance -
 /// do not add a retry with reduced flags here.
 pub fn create_shard_executor() -> Result<Runtime, std::io::Error> {
-    let mut proactor = compio::driver::ProactorBuilder::new();
+    let mut proactor = ProactorBuilder::new();
 
-    proactor
+    let _: &mut ProactorBuilder = proactor
         .capacity(shard_capacity_from_env())
         .coop_taskrun(true)
         .taskrun_flag(true);
@@ -85,10 +88,10 @@ pub fn create_shard_executor() -> Result<Runtime, std::io::Error> {
     // threads, which `core/partitions` messages_writer relies on to justify
     // running fallocate inline (`spawn_blocking` would hit that same panic).
     #[cfg(not(target_os = "macos"))]
-    proactor.thread_pool_limit(0);
+    let _: &mut ProactorBuilder = proactor.thread_pool_limit(0);
 
     compio::runtime::RuntimeBuilder::new()
-        .with_proactor(proactor.to_owned())
+        .with_proactor(proactor.clone())
         .event_interval(shard_event_interval_from_env())
         .build()
 }
@@ -101,6 +104,11 @@ mod tests {
     };
     use serial_test::serial;
 
+    #[expect(
+        unsafe_code,
+        reason = "the tests of this module are serial, so no other thread reads or writes \
+                  the environment while one runs"
+    )]
     fn with_env<R>(name: &str, value: Option<&str>, f: impl FnOnce() -> R) -> R {
         // SAFETY: tests in this module are #[serial], so no other thread races
         // on the process-wide environment while the guard is active.

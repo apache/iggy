@@ -33,6 +33,7 @@ pub mod consumer_timestamp_polling_scenario;
 pub mod cross_protocol_pat_scenario;
 pub mod delete_segments_scenario;
 pub mod delete_stats_rollback_scenario;
+pub mod empty_payload_scenario;
 pub mod encryption_scenario;
 pub mod external_group_offsets_scenario;
 pub mod geo_mode_faults_scenario;
@@ -105,7 +106,10 @@ const fn batch_size(messages_count: u64) -> u64 {
 fn create_messages(messages_count: u64) -> Vec<IggyMessage> {
     (0..messages_count)
         .map(|offset| {
-            let payload = Bytes::from(vec![0xD; MESSAGE_PAYLOAD_SIZE_BYTES as usize]);
+            let payload = Bytes::from(vec![
+                0xD;
+                usize::try_from(MESSAGE_PAYLOAD_SIZE_BYTES).unwrap()
+            ]);
             IggyMessage::builder()
                 .id(u128::from(offset) + 1)
                 .payload(payload)
@@ -236,7 +240,7 @@ async fn poll_until_expected_count(
                 &Consumer::default(),
                 &next,
                 PollOptions {
-                    count: expected_count - messages.len() as u32,
+                    count: expected_count - u32::try_from(messages.len()).unwrap(),
                     max_bytes: POLL_REPLY_MAX_BYTES,
                     ..PollOptions::default()
                 },

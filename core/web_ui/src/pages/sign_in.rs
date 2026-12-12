@@ -17,11 +17,11 @@
 
 use dioxus::prelude::*;
 
+use crate::Route;
 use crate::api::ApiClient;
 use crate::auth::Session;
-use crate::components::use_session;
+use crate::components::{Logo, use_session};
 use crate::models::LoginUser;
-use crate::{LOGO, Route};
 
 #[component]
 pub fn SignIn() -> Element {
@@ -32,9 +32,9 @@ pub fn SignIn() -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
 
-    use_effect(move || {
+    let _: Effect = use_effect(move || {
         if session.read().is_some() {
-            navigator.replace(Route::Streams {});
+            let _: Option<_> = navigator.replace(Route::Overview {});
         }
     });
 
@@ -61,7 +61,7 @@ pub fn SignIn() -> Element {
     rsx! {
         main { class: "auth",
             form { class: "auth-card", onsubmit: submit,
-                img { class: "auth-logo", src: LOGO, alt: "Apache Iggy" }
+                Logo { class: "auth-logo" }
                 label {
                     "Username"
                     input {

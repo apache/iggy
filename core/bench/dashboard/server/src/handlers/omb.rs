@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The endpoints of the OpenMessaging Benchmark (OMB) runs, and the embeds of their charts. They
+//! The endpoints of the `OpenMessaging` Benchmark (OMB) runs, and the embeds of their charts. They
 //! take OMB run ids only, so an iggy-bench run id gives 400 here.
 
 use super::{
-    AppState, EmbedPage, EmbedQuery, PngQuery, Result, embed_response, get_client_addr,
-    page_file_name, png_file_name, render_png,
+    AppState, EmbedPage, EmbedQuery, PngQuery, Result, cached_card, card_file_name, embed_response,
+    get_client_addr, page_file_name, png_file_name, render_png,
 };
 use crate::error::IggyBenchDashboardServerError;
 use crate::omb::embed::setup_line_hash;
@@ -29,6 +29,7 @@ use crate::render::EmbedChart;
 use actix_web::error::BlockingError;
 use actix_web::http::header::{ContentDisposition, ContentType};
 use actix_web::{HttpRequest, HttpResponse, get, mime, web};
+use bench_dashboard_shared::card::RunCard;
 use bench_dashboard_shared::embed::OmbChartType;
 use bench_dashboard_shared::omb::detail::OmbRunDetail;
 use bench_dashboard_shared::omb::id::OmbRunId;
@@ -84,7 +85,7 @@ pub async fn get_omb_run(
     let run = data.run(run_id(&id)?)?;
     let detail = web::block(move || read_detail(run))
         .await
-        .map_err(blocking_error)??;
+        .map_err(|e| blocking_error(&e))??;
     Ok(HttpResponse::Ok().json(detail))
 }
 
@@ -102,7 +103,7 @@ pub async fn download_omb_result(
     let file_name = files.result_file_name();
     let bytes = web::block(move || read_result(id, &files.result))
         .await
-        .map_err(blocking_error)??;
+        .map_err(|e| blocking_error(&e))??;
     Ok(HttpResponse::Ok()
         .content_type(ContentType::json())
         .insert_header(ContentDisposition::attachment(file_name))
@@ -127,7 +128,7 @@ pub async fn download_omb_setup(
     let path = files.setup.ok_or_else(|| no_setup(id))?;
     let bytes = web::block(move || read_setup(id, &path))
         .await
-        .map_err(blocking_error)??;
+        .map_err(|e| blocking_error(&e))??;
     Ok(HttpResponse::Ok()
         .content_type(TOML_CONTENT_TYPE)
         .insert_header(ContentDisposition::attachment(file_name))
@@ -221,9 +222,31 @@ pub async fn embed_omb_chart_png(
     let render_pool = Arc::clone(&app.render_pool);
     let build = async move {
         let chart = load_embed_chart(run, chart_type, variant.theme.dark).await?;
-        render_png(&render_pool, chart, variant).await
+        Box::pin(render_png(&render_pool, chart, variant)).await
     };
     let png = app.embed_cache.get_or_build(&name, build).await?;
+    Ok(embed_response(mime::IMAGE_PNG, png, OMB_EMBED_MAX_AGE_SECS))
+}
+
+/// The preview card of an OMB run, the link preview image of its page. It takes no query, as the
+/// iggy-bench card.
+#[get("/embed/omb/{id}/card.png")]
+pub async fn embed_omb_card_png(
+    app: web::Data<AppState>,
+    data: web::Data<OmbState>,
+    id: web::Path<String>,
+    req: HttpRequest,
+) -> Result<HttpResponse> {
+    let id = run_id(&id)?;
+    // The log names the parsed id, because a `%0A` in the path decodes to a line break.
+    info!(
+        "{}: Embed card request for OMB run '{id}'",
+        get_client_addr(&req)
+    );
+    let run = data.run(id)?;
+    let card = RunCard::omb_run(&run.summary);
+    let name = card_file_name(cache_file_prefix(&run.summary), &card);
+    let png = cached_card(&app, &name, card).await?;
     Ok(embed_response(mime::IMAGE_PNG, png, OMB_EMBED_MAX_AGE_SECS))
 }
 
@@ -309,7 +332,7 @@ async fn load_embed_chart(run: OmbRun, chart_type: OmbChartType, dark: bool) -> 
         EmbedChart::of_omb_run(&detail, chart_type, dark).ok_or_else(|| no_chart(id, chart_type))
     })
     .await
-    .map_err(blocking_error)?
+    .map_err(|e| blocking_error(&e))?
 }
 
 fn read_detail(run: OmbRun) -> Result<OmbRunDetail> {
@@ -382,11 +405,15 @@ fn no_chart(id: OmbRunId, chart_type: OmbChartType) -> IggyBenchDashboardServerE
     ))
 }
 
-fn blocking_error(error: BlockingError) -> IggyBenchDashboardServerError {
+fn blocking_error(error: &BlockingError) -> IggyBenchDashboardServerError {
     IggyBenchDashboardServerError::InternalError(format!("OMB file read task failed: {error}"))
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::embed_cache::EMBED_CACHE_DIR;
@@ -395,7 +422,7 @@ mod tests {
         app_state_with_cache_dir, cached_path, fixture_file_prefix, header, png_name,
         render_pool_without_renderer,
     };
-    use crate::handlers::{embed_chart, embed_chart_png, unknown_api_path};
+    use crate::handlers::{embed_card_png, embed_chart, embed_chart_png, unknown_api_path};
     use crate::omb::test_fixtures::{
         FIXTURE_OMB_RESULTS_DIR, FixtureRun, NEWEST_FIRST, NO_CONSUMERS, PUBLISH_ERRORS,
         RC1_DEFAULT, RC1_PERSISTED,
@@ -407,8 +434,12 @@ mod tests {
         CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_FRAME_OPTIONS,
     };
     use actix_web::{App, test};
+    use bench_dashboard_shared::card::CARD_SIZE;
     use bench_dashboard_shared::embed::PngSize;
+    use bench_dashboard_shared::head::PageHead;
+    use bench_dashboard_shared::omb::result::OmbQuantile;
     use bench_dashboard_shared::omb::setup::OMB_SETUP_FILE_NAME;
+    use resvg::tiny_skia::Pixmap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -470,12 +501,53 @@ mod tests {
                     )))
                     .app_data(web::Data::new($omb_state))
                     .service(embed_omb_chart_png)
+                    .service(embed_omb_card_png)
                     .service(embed_omb_chart)
                     .service(embed_chart_png)
+                    .service(embed_card_png)
                     .service(embed_chart),
             )
             .await
         };
+    }
+
+    #[actix_web::test]
+    async fn given_omb_runs_when_requesting_image_of_their_heads_should_answer_card_png() {
+        let cache_dir = tempfile::tempdir().expect("a temporary directory is created");
+        let state = omb_state(Some(Path::new(FIXTURE_OMB_RESULTS_DIR)));
+        let paths: Vec<String> = NEWEST_FIRST
+            .iter()
+            .map(|fixture| {
+                let run = state.run(fixture.id()).expect("every fixture run loads");
+                PageHead::omb_run(&run.summary)
+                    .image
+                    .expect("an OMB run page has an image")
+                    .path
+            })
+            .collect();
+        let app = embed_app!(cache_dir.path(), state);
+
+        for path in &paths {
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                header(&response, CONTENT_TYPE.as_str()),
+                Some(PNG_CONTENT_TYPE)
+            );
+            let body = test::read_body(response).await;
+            let card = Pixmap::decode_png(&body).expect("the card is a PNG");
+            assert_eq!(
+                (card.width(), card.height()),
+                (CARD_SIZE.width(), CARD_SIZE.height()),
+                "{path}"
+            );
+        }
+        let unknown = format!("/embed/omb/{UNKNOWN_ID}/card.png");
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri(&unknown).to_request()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     fn embed_uri(id: &str, query: &str) -> String {
@@ -620,7 +692,10 @@ mod tests {
                 .map(|latency| latency.p99),
             Some(2.0)
         );
-        assert!(!detail.quantiles.publish_latency_ms.is_empty());
+        assert_ne!(
+            detail.quantiles.publish_latency_ms,
+            Vec::<OmbQuantile>::new()
+        );
 
         let no_consumers: OmbRunDetail = test::call_and_read_body_json(
             &app,
@@ -1243,10 +1318,10 @@ mod tests {
             .load()
             .expect("the OMB results directory is readable");
 
-        let response =
+        let after_removal =
             test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(after_removal.status(), StatusCode::NOT_FOUND);
     }
 
     #[actix_web::test]

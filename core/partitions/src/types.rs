@@ -44,12 +44,16 @@ pub type ConsumerGroupOffsets = BTreeMap<ConsumerGroupId, ConsumerOffset>;
 /// healthy.
 #[derive(Debug, Clone)]
 pub struct FatalCommit {
+    /// The raw `IggyNamespace` of the fenced partition.
     pub namespace_raw: u64,
+    /// The op whose local commit failed.
     pub op: u64,
     /// None for a checkpoint failure covering multiple operation kinds.
     pub operation: Option<Operation>,
 }
 
+/// A byte range of one frozen buffer: the bytes of a message batch that a
+/// poll serves. It keeps the whole buffer alive, not only its range.
 #[derive(Debug, Clone)]
 pub struct Fragment<const ALIGN: usize = 4096> {
     source: Frozen<ALIGN>,
@@ -59,12 +63,13 @@ pub struct Fragment<const ALIGN: usize = 4096> {
 
 impl<const ALIGN: usize> Fragment<ALIGN> {
     #[must_use]
-    pub fn allocation_bytes(&self) -> usize {
+    pub(crate) const fn allocation_bytes(&self) -> usize {
         self.source.allocation_bytes()
     }
 
+    /// A fragment of every byte of `source`.
     #[must_use]
-    pub fn whole(source: Frozen<ALIGN>) -> Self {
+    pub const fn whole(source: Frozen<ALIGN>) -> Self {
         let end = source.len();
         Self {
             source,
@@ -83,6 +88,8 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
         Self { source, start, end }
     }
 
+    /// The bytes of the range as one buffer: `source` itself when the range
+    /// covers all of it, else a slice that shares its allocation.
     #[must_use]
     pub fn into_frozen(self) -> Frozen<ALIGN> {
         if self.start == 0 && self.end == self.source.len() {
@@ -92,16 +99,19 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
         }
     }
 
+    /// The bytes of the range.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         &self.source[self.start..self.end]
     }
 
+    /// Bytes in the range.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.end - self.start
     }
 
+    /// Whether the range holds no byte.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.start == self.end
@@ -125,16 +135,23 @@ impl<const ALIGN: usize> Fragment<ALIGN> {
 /// Arguments for polling messages from a partition.
 #[derive(Debug, Clone)]
 pub struct PollingArgs {
+    /// Where the poll starts: an offset, a timestamp, the first, the last or
+    /// the next message.
     pub kind: PollingKind,
+    /// The offset or the timestamp of `kind`. Unused by the other kinds.
     pub value: u64,
+    /// The most messages the poll returns.
     pub count: u32,
+    /// Whether the poll stores the consumer offset of what it returns.
     pub auto_commit: bool,
 }
 
+/// The fragments of one poll reply, in offset order.
 pub type PollFragments<const ALIGN: usize = 4096> = SmallVec<[Fragment<ALIGN>; 4]>;
 pub type PollQueryResult<const ALIGN: usize = 4096> = (PollFragments<ALIGN>, Option<u64>, u32);
 
 impl PollingArgs {
+    /// The arguments of a poll from `strategy` for up to `count` messages.
     #[must_use]
     pub const fn new(strategy: PollingStrategy, count: u32, auto_commit: bool) -> Self {
         Self {
@@ -144,12 +161,6 @@ impl PollingArgs {
             auto_commit,
         }
     }
-}
-
-/// Result of sending messages.
-#[derive(Debug)]
-pub struct SendMessagesResult {
-    pub messages_count: u32,
 }
 
 /// Consumer identification for offset operations.
@@ -176,19 +187,12 @@ pub struct AppendResult {
 
 impl AppendResult {
     #[must_use]
-    pub const fn new(start_offset: u64, end_offset: u64, messages_count: u32) -> Self {
+    pub(crate) const fn new(start_offset: u64, end_offset: u64, messages_count: u32) -> Self {
         Self {
             start_offset,
             end_offset,
             messages_count,
         }
-    }
-
-    /// Returns the number of offsets in the range.
-    #[inline]
-    #[must_use]
-    pub const fn offset_count(&self) -> u64 {
-        self.end_offset - self.start_offset + 1
     }
 }
 
@@ -223,7 +227,7 @@ pub struct PartitionOffsets {
 
 impl PartitionOffsets {
     #[must_use]
-    pub fn new(commit_offset: u64, write_offset: u64) -> Self {
+    pub(crate) fn new(commit_offset: u64, write_offset: u64) -> Self {
         debug_assert!(
             write_offset >= commit_offset,
             "write_offset ({write_offset}) must be >= commit_offset ({commit_offset})",
@@ -241,24 +245,6 @@ impl PartitionOffsets {
             commit_offset: 0,
             write_offset: 0,
         }
-    }
-
-    /// Returns true if there are uncommitted (prepared) messages.
-    #[must_use]
-    pub const fn has_uncommitted(&self) -> bool {
-        self.write_offset > self.commit_offset
-    }
-
-    /// Returns the number of uncommitted messages.
-    #[must_use]
-    pub const fn uncommitted_count(&self) -> u64 {
-        self.write_offset - self.commit_offset
-    }
-
-    /// Returns true if commit and write offsets are equal.
-    #[must_use]
-    pub const fn is_fully_committed(&self) -> bool {
-        self.write_offset == self.commit_offset
     }
 }
 
@@ -370,7 +356,13 @@ pub enum RepairConclusion {
     /// outgrew its byte budget also ends here, with `floor` at `commit_min`.
     /// The session was dropped here -- state transfer supersedes repair -- and
     /// the caller arms the transfer.
-    FloorRefused { floor: u64, to_op: u64 },
+    FloorRefused {
+        /// The op the window could not connect to: the session's floor, or
+        /// `commit_min` for a walk over its memory budget.
+        floor: u64,
+        /// The op the session was to commit up to.
+        to_op: u64,
+    },
 }
 
 /// How `IggyPartition::apply_repaired_prepare` disposed of a repaired prepare.
@@ -409,7 +401,6 @@ impl Default for PartitionPathLayout {
 /// Mirrors the relevant fields from the server's `PartitionConfig` and
 /// the server partition configuration and resolved topic options.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct PartitionsConfig {
     /// Flush journal to disk when it accumulates this many messages.
     pub messages_required_to_save: u32,
@@ -443,6 +434,7 @@ const CONSUMER_GROUP_OFFSETS_DIR: &str = "groups";
 const EXTERNAL_GROUP_OFFSETS_DIR: &str = "external_groups";
 
 impl PartitionsConfig {
+    /// Constructs the path of a partition's directory.
     #[must_use]
     pub fn get_partition_path(
         &self,

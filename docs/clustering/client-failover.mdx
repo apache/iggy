@@ -11,13 +11,17 @@ Metadata reads can use a replica's local state. A caller that needs a known meta
 
 Partition requests use the partition route. It identifies the primary, view, partition incarnation and metadata progress. An incarnation identifies one history of a partition. Recreating a partition changes that identity. Consumer group operations also carry an ownership generation, so a former member cannot store progress for a new owner.
 
+Moving a partition to another set of voters starts a new configuration epoch. The new voters can run lower views than the old ones, so the SDK orders routes by incarnation, then by configuration epoch, then by view. A client that does not report epoch routing gets `EpochRoutesRequired` for a moved partition. Partitions that never moved keep their routes.
+
 The SDK retains this context with a request. A route refresh does not replace the history of an already uncertain operation. `HistoryUnavailable` requires an application decision about the new history. Readers expose a seek operation to choose a new start.
 
 ## Reconnect and bind
 
 Binary login registers a logical session and a binding secret. Additional connections and reconnects bind that session. The client can therefore keep connections to several partition primaries without creating an unrelated identity for every link.
 
-A stale link does not always mean the logical session ended. The SDK closes that link and tries to bind again. A terminal session refusal requires new registration. Logout, session expiry and account deactivation end the session. A password or PAT change does not revoke a session already established with those credentials.
+A stale link does not always mean the logical session ended. The SDK closes that link and tries to bind again. A terminal session refusal requires new registration. Logout, session expiry and account deactivation end the session.
+
+With server 0.10.1-edge.2, a password change keeps only the submitting binary session of the account. A valid personal access token can open a new session after a password change. Deleting or expiring the token ends access for sessions opened with it.
 
 Advertised endpoints must be reachable from the client network. The SDK uses the endpoints returned by cluster metadata. See [Configuration](/docs/clustering/configuration) for network selectors and TLS names.
 
@@ -29,7 +33,7 @@ Resolution requires a matching final committed-result proof. A successful status
 
 `resolve_operation` and its language equivalents retry a retained mutation. `abandon_operation` frees local state without undoing or determining the server result. `OperationNotRetained` does not prove that nothing committed. Keep the same client for recovery and handle the error before retrying application work.
 
-Once the original session ends, the client cannot recover its receipt through a new login. Bounded client retention can also prevent recovery. The [SDK guides](/docs/sdk/introduction) describe each language's error types and limits. Swift does not expose retained mutation resolution.
+Once the original session ends, the client cannot recover its receipt through a new login. Bounded client retention can also prevent recovery. The [SDK guides](/docs/sdk/introduction) describe each language's error types and limits. Swift does not retain an uncertain offset store or delete.
 
 ## Consumer progress
 

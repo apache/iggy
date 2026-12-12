@@ -20,7 +20,7 @@
 use crate::components::clipboard::{CopyState, use_copy};
 use yew::prelude::*;
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct CommandBlockProps {
     pub command: AttrValue,
 }

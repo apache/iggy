@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes the list page golden vectors to `fixtures/list_pages.json` and to the
+//! copy of each SDK. The `list_pages_fixtures` test fails until it reruns after
+//! a change of the wire format.
+
 #[path = "list_pages_fixtures/schema.rs"]
 mod schema;
 

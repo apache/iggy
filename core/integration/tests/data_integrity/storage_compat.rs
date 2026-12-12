@@ -47,8 +47,9 @@
 //!
 //! Three failure modes reach exit code 0 with a server that boots and serves:
 //!
-//! - A partition whose durable state cannot be read is TOMBSTONED and boot
-//!   continues. Only the log says so.
+//! - A partition whose durable state cannot be read is REFUSED and boot
+//!   continues. Only the log says so, in a line that starts with
+//!   [`PARTITION_REFUSED_MARKER`].
 //! - A topic loses a single storage option, per key, with no log line at
 //!   all: `TopicCreateOptions::parse_committed` deliberately discards
 //!   per-entry parse errors so one unreadable key cannot drop the rest.
@@ -56,7 +57,7 @@
 //!   happens to poll still read back fine, because segment batch headers
 //!   carry no magic and no version.
 //!
-//! So the test asserts the tombstone marker is absent, re-reads every seeded
+//! So the test asserts that marker is absent, re-reads every seeded
 //! option value AND its provenance flag, compares every stored message field
 //! against a read taken from the baseline, and byte-compares the segment
 //! files across the swap. It stops producing MID-segment on purpose: boot
@@ -68,7 +69,7 @@
 //! The baseline uses its extracted config and a test-only launcher that maps
 //! current harness environment names to the baseline's system-prefixed names.
 //! The verify half copies supported values into the current schema and points
-//! IGGY_CONFIG_PATH at the result. Removed settings stay out of the
+//! `IGGY_CONFIG_PATH` at the result. Removed settings stay out of the
 //! replacement config. This isolates storage compatibility from the
 //! deliberately breaking public configuration rename.
 //!
@@ -78,7 +79,7 @@
 //! their independent replicated defaults. Production SDKs gain no fallback.
 //!
 //! `IGGY_TEST_VERBOSE` makes the harness inherit the server's stdout instead
-//! of capturing it, which would make the tombstone check vacuous. The
+//! of capturing it, which would make the marker check vacuous. The
 //! graceful-shutdown assertion below is taken on the same log and fails
 //! loudly in that case rather than passing on an empty file.
 
@@ -96,12 +97,14 @@ use iggy_common::wire_conversions::{
     identifier_to_wire, resource_options_from_wire, resource_options_to_wire,
 };
 use integration::harness::{
-    TestHarness, TestServerConfig, USER_PASSWORD, disk, resolve_config_paths,
+    TestHarness, TestServerConfig, USER_PASSWORD, cargo_bin_path, disk, resolve_config_paths,
     wait_for_consumer_group_assignment,
 };
 use serde::{Deserialize, Serialize};
 use serial_test::parallel;
+use server_common::diagnostics::PARTITION_REFUSED_MARKER;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -146,16 +149,18 @@ const REFUSAL_DEADLINE: Duration = Duration::from_secs(60);
 const JOURNAL_SLOTS_KEY: &str = "metadata.journal_slots";
 
 /// `metadata.journal_slots` floor for `prepare_queue_depth = 32`
-/// (`4 * max(64, 32)`). With the 64-op checkpoint margin a checkpoint fires
-/// once the journal holds 192 committed ops.
+/// (`4 * max(64, 32)`). A checkpoint starts once half of it, 128 ops,
+/// committed past the last one.
 const JOURNAL_SLOTS: &str = "256";
 
-/// Committed metadata ops between forced checkpoints at [`JOURNAL_SLOTS`].
-const CHECKPOINT_EVERY: u32 = 192;
+/// Committed metadata ops between checkpoints at [`JOURNAL_SLOTS`].
+const CHECKPOINT_EVERY: u32 = 128;
 
 /// Stream creates that drive the metadata plane past its first checkpoint.
-/// Everything seeded before them lands in the snapshot.
-const SEED_STREAMS: u32 = 250;
+/// Everything seeded before them lands in the snapshot. The seed and the WAL
+/// tail end far from the second checkpoint, so no tail record lands in a
+/// snapshot.
+const SEED_STREAMS: u32 = 180;
 
 /// Stream creates issued after the checkpoint, so recovery must fold a
 /// snapshot AND replay a WAL suffix on top of it.
@@ -262,33 +267,6 @@ const READBACK_COUNT: u32 = 16;
 /// [`POLL_INTERVAL`] this is still ~50 probes per wait.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-/// Substring shared by all three tombstone log lines in
-/// `core/server/src/bootstrap.rs`. Matching the full sentence of any one of
-/// them would miss the others, and a segment layout change lands on the
-/// first arm, not the consensus-state one.
-///
-/// Being shorter than a whole word is what makes it match every arm, and also
-/// what makes it collide with [`TOMBSTONE_FIELD`]. Strip that before matching
-/// rather than lengthening this.
-const TOMBSTONE_MARKER: &str = "tombston";
-
-/// The one tracing FIELD in the server named for the tombstone state
-/// (`partition_reconciler.rs`, the parked-frame discard). Fields render as
-/// `key=value`, so a shard that is merely not the namespace's owner logs
-/// `tombstoned=false`, which contains [`TOMBSTONE_MARKER`] on a HEALTHY run.
-///
-/// Removed from the log before the absence check. Only this exact field form
-/// goes: every real arm reads `tombstoning it`, `tombstoned rather than` or
-/// `tombstoning the`, and none of them emits a `tombstoned` field, so their
-/// detection is untouched.
-///
-/// The collision is dormant at the default `info` level, but the line is
-/// `debug!`, and two independent variables reach the child: the harness
-/// forwards every `IGGY_*` name, and `RUST_LOG` is inherited by any process
-/// and OUTRANKS the configured level. Filtering the text keeps the check
-/// working under both instead of refusing to run.
-const TOMBSTONE_FIELD: &str = "tombstoned=";
 
 /// Logged by `iggy-server`'s `main` once shutdown ran to completion. A stop
 /// that escalated to `SIGKILL` leaves crash-recovery state behind, which
@@ -552,9 +530,7 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
     for kind in ["consumers", "groups"] {
         let dir = partition.join("offsets").join(kind);
         wait_until(&format!("the {kind} offset to reach disk"), async || {
-            let count = fs::read_dir(&dir)
-                .map(|entries| entries.flatten().count())
-                .unwrap_or(0);
+            let count = fs::read_dir(&dir).map_or(0, |entries| entries.flatten().count());
             if count > 0 {
                 Ok(())
             } else {
@@ -606,9 +582,9 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
     let pat = create_token(&client, COMPAT_PAT, PAT_EXPIRY_SECS).await;
 
     // 7. Drive the metadata plane past its first forced checkpoint. Everything
-    //    above is now encoded in `snapshot.bin`, which the second boot must
-    //    fold in as its recovery floor; everything below only exists as WAL
-    //    records replayed on top of it.
+    //    above is now in `snapshot.bin` and the segment files that it lists,
+    //    which the second boot must fold in as its recovery floor; everything
+    //    below only exists as WAL records replayed on top of them.
     for index in 0..SEED_STREAMS {
         client
             .create_stream(
@@ -723,9 +699,10 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
 
     let baseline_files = disk::collect_comparable_files(&data_path, false);
     assert!(
-        baseline_files
-            .keys()
-            .any(|rel| rel.starts_with("streams/") && rel.ends_with(".log")),
+        baseline_files.keys().any(|rel| rel.starts_with("streams/")
+            && Path::new(rel)
+                .extension()
+                .is_some_and(|extension| extension == "log")),
         "the baseline wrote no segment .log under {}, so the byte comparison would be vacuous \
          (found: {:?})",
         data_path.display(),
@@ -1005,14 +982,10 @@ async fn given_baseline_data_directory_when_booted_by_build_under_test_should_re
     // whole run to drain, and after a positive marker so an uncaptured log
     // fails loudly instead of passing the absence check vacuously.
     assert_graceful_shutdown(&harness, "the server under test");
-    // `stdout_plain` returns the same ANSI-stripped text `stdout_contains`
-    // matches against, so filtering it costs no matching power.
     let stdout = harness.server().stdout_plain();
     assert!(
-        !stdout
-            .replace(TOMBSTONE_FIELD, "")
-            .contains(TOMBSTONE_MARKER),
-        "the server under test tombstoned a partition rather than reading the baseline's \
+        !stdout.contains(PARTITION_REFUSED_MARKER),
+        "the server under test refused a partition rather than reading the baseline's \
          durable state; boot still exits 0, so only the log says so. Server stdout:\n{stdout}"
     );
 
@@ -1144,6 +1117,129 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
         every_file(&directory) == before,
         "the baseline changed the data directory it refused"
     );
+}
+
+#[test]
+#[parallel]
+#[ignore = "requires a checkpointed compatibility seed with a referenced stream segment"]
+fn given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation() {
+    assert_preflight_handles_damage(&baseline_data_directory());
+}
+
+#[tokio::test]
+#[parallel]
+async fn given_a_stopped_current_replica_when_preflighting_should_detect_damage_and_preserve_its_files()
+ {
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(1)
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(HashMap::from([(
+                    "IGGY_METADATA_JOURNAL_SLOTS".to_owned(),
+                    JOURNAL_SLOTS.to_owned(),
+                )]))
+                .build(),
+        )
+        .build()
+        .unwrap();
+    harness.start().await.unwrap();
+    let client = harness.tcp_root_client().await.unwrap();
+    let directory = harness.server().data_path();
+    for index in 0..SEED_STREAMS {
+        client
+            .create_stream(
+                &format!("preflight-{index}"),
+                &StreamCreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(client);
+    harness.stop().await.unwrap();
+    assert_preflight_handles_damage(&directory);
+}
+
+fn assert_preflight_handles_damage(source: &Path) {
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join("preflight.toml");
+    fs::write(&config, include_str!("../../../server/config.toml")).unwrap();
+    let server =
+        cargo_bin_path("iggy-server").expect("build the candidate server before preflight");
+    let metadata = source.join("metadata");
+    let segment = fs::read_dir(&metadata)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_string_lossy().starts_with("streams-"))
+        .expect("the seed contains a checkpoint stream segment");
+    let recognized_old_marker = b"IGGY-REVISION-CHECKSUMS-1\n";
+
+    for (case, expected_error) in [
+        ("intact", None),
+        ("old-marker", None),
+        ("missing-segment", Some("snapshot I/O error")),
+        ("corrupt-segment", Some("snapshot checksum mismatch")),
+        ("corrupt-snapshot", Some("snapshot checksum mismatch")),
+        ("torn-wal", Some("leftover bytes shorter than a header")),
+    ] {
+        let directory = fixture.path().join(case);
+        copy_directory(source, &directory);
+        let local = directory.join("metadata");
+        if matches!(case, "old-marker" | "corrupt-snapshot") {
+            fs::write(directory.join(STORAGE_FORMAT_FILE), recognized_old_marker).unwrap();
+        }
+        match case {
+            "missing-segment" => fs::remove_file(local.join(&segment)).unwrap(),
+            "corrupt-segment" => flip_first_byte(&local.join(&segment)),
+            "corrupt-snapshot" => flip_first_byte(&local.join("snapshot.bin")),
+            "torn-wal" => {
+                let path = local.join("journal.wal");
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.push(255);
+                fs::write(&path, bytes).unwrap();
+            }
+            _ => {}
+        }
+        let before = every_file(&directory);
+        let mut command = assert_cmd::Command::new(&server);
+        command
+            .arg("--storage-preflight")
+            .env(CONFIG_PATH_ENV, &config)
+            .env("IGGY_PATH", &directory)
+            .env("IGGY_METADATA_JOURNAL_SLOTS", JOURNAL_SLOTS)
+            .timeout(REFUSAL_DEADLINE);
+        let assertion = command.assert();
+        if let Some(expected_error) = expected_error {
+            let output = assertion.failure().get_output().stderr.clone();
+            let diagnostic = String::from_utf8_lossy(&output);
+            assert!(
+                diagnostic.contains(expected_error),
+                "{case}: expected {expected_error:?}, got {diagnostic}"
+            );
+            if matches!(case, "missing-segment" | "corrupt-segment") {
+                assert!(
+                    diagnostic.contains(&*segment.to_string_lossy()),
+                    "{case}: no referenced segment identity in {diagnostic}"
+                );
+            }
+        } else {
+            let output = assertion.success().get_output().stdout.clone();
+            assert!(
+                String::from_utf8_lossy(&output).contains("Local metadata preflight passed"),
+                "{case}: expected the preflight success report"
+            );
+        }
+        assert!(
+            every_file(&directory) == before,
+            "{case} changed source files"
+        );
+        println!("Local metadata preflight {case} preserved all regular files.");
+    }
+}
+
+fn flip_first_byte(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(path, bytes).unwrap();
 }
 
 /// Every file under `root`, by its path below `root`, with its bytes.
@@ -1357,17 +1453,14 @@ fn baseline_launcher(directory: &Path, binary: &str, baseline: &toml::Value) -> 
             let suffix = path.to_uppercase();
             let current = format!("IGGY{suffix}");
             let legacy = format!("IGGY_SYSTEM{suffix}");
-            output.push_str(&format!("if [ \"${{{current}+set}}\" = set ]; then export {legacy}=\"${{{current}}}\"; unset {current}; fi\n"));
+            writeln!(output, "if [ \"${{{current}+set}}\" = set ]; then export {legacy}=\"${{{current}}}\"; unset {current}; fi").unwrap();
         }
     }
     let mut script = String::from("#!/bin/sh\n");
     if let Some(system) = baseline.get("system") {
         mappings(system, "", &mut script);
     }
-    script.push_str(&format!(
-        "exec '{}' \"$@\"\n",
-        binary.replace('\'', "'\\''")
-    ));
+    writeln!(script, "exec '{}' \"$@\"", binary.replace('\'', "'\\''")).unwrap();
     let path = directory.join("baseline-server");
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1454,6 +1547,10 @@ fn message_id_for(offset: u64) -> u128 {
 
 /// One value of each of four kinds. Fixed width, so every message costs the
 /// same header bytes and the segment math in [`MESSAGES_PER_SEGMENT`] holds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the ratio header only needs one fixed value per offset, and the cast rounds the same way on every run"
+)]
 fn user_headers_for(offset: u64) -> BTreeMap<HeaderKey, HeaderValue> {
     BTreeMap::from([
         (
@@ -1549,7 +1646,7 @@ async fn create_token(client: &IggyClient, name: &str, expiry_secs: u64) -> Seed
 }
 
 /// Stream id to name, the identity the metadata plane must recover.
-async fn stream_catalog(client: &impl StreamClient) -> BTreeMap<u32, String> {
+async fn stream_catalog(client: &(impl StreamClient + Sync)) -> BTreeMap<u32, String> {
     client
         .get_streams()
         .await
@@ -1710,6 +1807,7 @@ async fn assert_topic_recovered(
         geo_mode: seed.geo_mode.and(recovered.geo_mode),
         // No default is derived for them, so they read back as sent.
         geo_durations: recovered.geo_durations,
+        read_cache: recovered.read_cache,
         raw: BTreeMap::new(),
     };
     assert_eq!(
@@ -1834,15 +1932,17 @@ fn partition_dir(data_path: &Path, stream_id: u32, topic_id: u32, partition_id: 
 /// Segment log file names in a partition directory, in offset order (they are
 /// zero-padded base offsets, so lexical order is offset order).
 fn segment_logs(partition: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(partition)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".log"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut names: Vec<String> = fs::read_dir(partition).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "log")
+            })
+            .collect()
+    });
     names.sort();
     names
 }
@@ -1862,7 +1962,7 @@ fn assert_graceful_shutdown(harness: &TestHarness, who: &str) {
         "{who} did not log {GRACEFUL_SHUTDOWN_MARKER:?}. Either the stop escalated to SIGKILL, \
          leaving crash-recovery state that confounds the compatibility verdict, or stdout was \
          not captured at all (IGGY_TEST_VERBOSE makes the harness inherit it, which would also \
-         make the tombstone check vacuous). Server stdout:\n{}",
+         make the marker check vacuous). Server stdout:\n{}",
         harness.server().stdout_plain()
     );
 }

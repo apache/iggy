@@ -49,6 +49,67 @@ const WS_DEFAULT_WRITE_BUFFER_SIZE: u64 = 128 * 1024;
 
 impl Validatable<ConfigurationError> for ServerConfig {
     fn validate(&self) -> Result<(), ConfigurationError> {
+        self.validate_sections()?;
+        self.validate_http()?;
+        self.validate_cluster_ports()?;
+
+        // Validate the bus knobs BEFORE any cross-section bound derived from
+        // them: `max_message_size` has a frozen ceiling in there, and an
+        // operator who raised it past the ceiling must meet that error first
+        // -- not the artifact-floor error below, which would send them off
+        // to raise `transfer_artifact_bytes_max` and only then learn the
+        // edit was impossible.
+        self.message_bus
+            .validate()
+            .error(|e: &ConfigurationError| {
+                format!("{COMPONENT} (error: {e}) - failed to validate message_bus config")
+            })?;
+
+        self.validate_transfer_bounds()?;
+        self.validate_bus_frame_floors()?;
+        self.validate_websocket_limits()?;
+        self.quic.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate quic config")
+        })?;
+        self.validate_session_timeouts()
+    }
+}
+
+/// `(resident_len, slots)`: the size a SEALED segment actually reaches, and how
+/// many of them the served-payload budget holds at once.
+///
+/// Reproduces what `IggyShard::partition_transfer_admission_cap` computes at the
+/// shipped defaults, which is what really decides how many rejoins one shard
+/// serves concurrently. The shard divides by the CONFIGURED segment size plus
+/// overshoot; this divides by the compile-time segment ceiling, and the two
+/// coincide only because bootstrap pins the deployed segment size to
+/// `DEFAULT_SEGMENT_SIZE`. Where they diverge this side is the conservative one,
+/// so the warning it drives can over-fire but never under-fire.
+///
+/// The divisor is the sealed size rather than the configured target because
+/// rotation checks the cap after appending. Segment size is per topic now, so
+/// the sealed bound is the LARGEST segment any topic may legally declare, not a
+/// configured value. The `max` floor is never zero, so the division always
+/// holds, and the quotient carries the shard's own one-slot clamp so the warning
+/// never claims a slot count the runtime would not admit.
+fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
+    let resident_len = config
+        .partition
+        .transfer_artifact_bytes_max
+        .as_bytes_u64()
+        .max(SEGMENT_MAX_SIZE_BYTES.saturating_add(SEGMENT_SIZE_OVERSHOOT_BYTES));
+    let slots = (config
+        .partition
+        .transfer_served_cache_bytes_max
+        .as_bytes_u64()
+        / resident_len)
+        .max(1);
+    (resident_len, slots)
+}
+
+impl ServerConfig {
+    /// Validate each section on its own, in boot order.
+    fn validate_sections(&self) -> Result<(), ConfigurationError> {
         self.memory_pool
             .validate()
             .error(|e: &ConfigurationError| {
@@ -106,7 +167,7 @@ impl Validatable<ConfigurationError> for ServerConfig {
             format!("{COMPONENT} (error: {e}) - failed to validate geo config")
         })?;
         // The tier services of the peers run on the tiered storage tuning.
-        if !self.geo.peers.is_empty() {
+        if self.geo.has_store_peers() {
             self.tiered_storage
                 .validate_tuning()
                 .error(|e: &ConfigurationError| {
@@ -116,10 +177,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
                     )
                 })?;
         }
+        Ok(())
+    }
 
-        if self.http.enabled
-            && let IggyExpiry::ServerDefault = self.http.jwt.access_token_expiry
-        {
+    /// Checks of the `[http]` section that need its JWT and TLS settings.
+    fn validate_http(&self) -> Result<(), ConfigurationError> {
+        if self.http.enabled && self.http.jwt.access_token_expiry == IggyExpiry::ServerDefault {
             eprintln!("http.jwt.access_token_expiry cannot be ServerDefault when HTTP is enabled");
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -151,7 +214,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// Every enabled transport needs a roster port on each cluster node.
+    fn validate_cluster_ports(&self) -> Result<(), ConfigurationError> {
         // Cluster mode has no port fallbacks: the roster is the single source
         // of listener ports, so every enabled transport needs an explicit
         // per-node port. Falling back to the port of a transport's top-level
@@ -178,19 +245,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate the bus knobs BEFORE any cross-section bound derived from
-        // them: `max_message_size` has a frozen ceiling in there, and an
-        // operator who raised it past the ceiling must meet that error first
-        // -- not the artifact-floor error below, which would send them off
-        // to raise `transfer_artifact_bytes_max` and only then learn the
-        // edit was impossible.
-        self.message_bus
-            .validate()
-            .error(|e: &ConfigurationError| {
-                format!("{COMPONENT} (error: {e}) - failed to validate message_bus config")
-            })?;
-
+    /// Bounds between the HTTP body cap, the state-transfer limits and the
+    /// message bus frame cap.
+    fn validate_transfer_bounds(&self) -> Result<(), ConfigurationError> {
         // The HTTP produce path builds its bus message in-process, so the
         // framing decoder's `max_message_size` cap never runs on it: the
         // request body is the only bound on the widest batch record that
@@ -262,7 +322,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
                 resident_len.saturating_mul(CONCURRENT_SERVED_SEGMENTS)
             );
         }
+        Ok(())
+    }
 
+    /// The bus frame cap must carry a repair round, a state-transfer chunk,
+    /// a consumer-session heartbeat and a one-entry commit batch.
+    fn validate_bus_frame_floors(&self) -> Result<(), ConfigurationError> {
         // Repair frames ride the bounded per-peer message-bus queue. A repair
         // round of cluster.repair_chunk_max frames that meets or overruns
         // message_bus.peer_queue_capacity drops its own tail silently, wedging
@@ -300,7 +365,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        Ok(())
+    }
 
+    /// The `[websocket]` size limits, against each other and the bus frame cap.
+    fn validate_websocket_limits(&self) -> Result<(), ConfigurationError> {
         // WS frame chain: websocket.max_frame_size <= websocket.max_message_size
         // <= message_bus.max_message_size. The bus's WS / WSS install path takes
         // its frame tuning from [websocket], so a WS ceiling above the bus's own
@@ -384,11 +453,11 @@ impl Validatable<ConfigurationError> for ServerConfig {
                 return Err(ConfigurationError::InvalidConfigurationValue);
             }
         }
+        Ok(())
+    }
 
-        self.quic.validate().error(|e: &ConfigurationError| {
-            format!("{COMPONENT} (error: {e}) - failed to validate quic config")
-        })?;
-
+    /// The session timeout against the report cadence and the cluster heartbeat.
+    fn validate_session_timeouts(&self) -> Result<(), ConfigurationError> {
         // These knobs sit on shared section structs, so the rejects live
         // here rather than in those types' own `Validatable` impls. `0` /
         // `disabled` / `unlimited` all parse to the same zero duration.
@@ -433,53 +502,20 @@ impl Validatable<ConfigurationError> for ServerConfig {
         }
         Ok(())
     }
-}
-
-/// `(resident_len, slots)`: the size a SEALED segment actually reaches, and how
-/// many of them the served-payload budget holds at once.
-///
-/// Reproduces what `IggyShard::partition_transfer_admission_cap` computes at the
-/// shipped defaults, which is what really decides how many rejoins one shard
-/// serves concurrently. The shard divides by the CONFIGURED segment size plus
-/// overshoot; this divides by the compile-time segment ceiling, and the two
-/// coincide only because bootstrap pins the deployed segment size to
-/// `DEFAULT_SEGMENT_SIZE`. Where they diverge this side is the conservative one,
-/// so the warning it drives can over-fire but never under-fire.
-///
-/// The divisor is the sealed size rather than the configured target because
-/// rotation checks the cap after appending. Segment size is per topic now, so
-/// the sealed bound is the LARGEST segment any topic may legally declare, not a
-/// configured value. The `max` floor is never zero, so the division always
-/// holds, and the quotient carries the shard's own one-slot clamp so the warning
-/// never claims a slot count the runtime would not admit.
-fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
-    let resident_len = config
-        .partition
-        .transfer_artifact_bytes_max
-        .as_bytes_u64()
-        .max(SEGMENT_MAX_SIZE_BYTES.saturating_add(SEGMENT_SIZE_OVERSHOOT_BYTES));
-    let slots = (config
-        .partition
-        .transfer_served_cache_bytes_max
-        .as_bytes_u64()
-        / resident_len)
-        .max(1);
-    (resident_len, slots)
-}
-
-impl ServerConfig {
     fn validate_tcp_bind_address(&self) -> Result<(), ConfigurationError> {
-        parse_bind_address("tcp.address", &self.tcp.address)?;
+        let _: SocketAddr = parse_bind_address("tcp.address", &self.tcp.address)?;
         Ok(())
     }
 
     /// The listener the client-facing address is derived from must not bind a
-    /// wildcard unless that address is declared outright.
+    /// wildcard unless that address is declared outright. Cluster mode derives
+    /// no address, each roster entry carries its own, so a wildcard passes.
     ///
     /// When running inside a container, any client listener binding loopback
-    /// is unreachable from outside that network namespace, which is warned.
+    /// is unreachable from outside that network namespace, which is warned
+    /// with or without a cluster.
     fn validate_client_facing_address(&self) -> Result<(), ConfigurationError> {
-        self.validate_client_facing_address_in_env(is_container())?;
+        let _: Vec<String> = self.validate_client_facing_address_in_env(is_container())?;
         Ok(())
     }
 
@@ -487,11 +523,9 @@ impl ServerConfig {
         &self,
         is_container: bool,
     ) -> Result<Vec<String>, ConfigurationError> {
-        if self.cluster.enabled {
-            return Ok(Vec::new());
-        }
-
-        if let Some(listener) = self.derived_address_listener() {
+        if !self.cluster.enabled
+            && let Some(listener) = self.derived_address_listener()
+        {
             let bind = parse_bind_address(listener.key, listener.address)?;
             if bind.ip().to_canonical().is_unspecified() && self.node.advertised_address.is_none() {
                 eprintln!(
@@ -514,10 +548,22 @@ impl ServerConfig {
             let ip = bind.ip().to_canonical();
 
             if ip.is_loopback() && is_container {
-                let env_var = ServerConfig::find_by_config_path(listener.key)
-                    .map_or(listener.key, |m| m.env_name);
+                let env_var =
+                    Self::find_by_config_path(listener.key).map_or(listener.key, |m| m.env_name);
                 let port = bind.port();
-                let hint = if self.node.advertised_address.is_none() {
+                // The roster replaces the port in cluster mode, so only the ip
+                // of this address is what the listener binds there.
+                let bound = if self.cluster.enabled {
+                    bind.ip().to_string()
+                } else {
+                    bind.to_string()
+                };
+                let hint = if self.cluster.enabled {
+                    format!(
+                        " Set {env_var}=0.0.0.0:{port}, or bind the ip of this node's \
+                         cluster.nodes entry. The port comes from that entry."
+                    )
+                } else if self.node.advertised_address.is_none() {
                     format!(
                         " Set {env_var}=0.0.0.0:{port} together with IGGY_NODE_ADVERTISED_ADDRESS, or bind a concrete address."
                     )
@@ -525,7 +571,7 @@ impl ServerConfig {
                     format!(" Set {env_var} or bind a concrete address.")
                 };
                 let msg = format!(
-                    "{COMPONENT} - {} binds the loopback address {bind} inside a container; the \
+                    "{COMPONENT} - {} binds the loopback address {bound} inside a container; the \
                      server will not be reachable from outside this network namespace.{hint}",
                     listener.key
                 );
@@ -590,7 +636,7 @@ fn is_container_indicators(
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = cgroup_path;
+    let _: &str = cgroup_path;
 
     false
 }
@@ -611,6 +657,11 @@ fn parse_bind_address(context: &str, address: &str) -> Result<SocketAddr, Config
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::super::cluster::{ClusterNodeConfig, TransportPorts};
     use super::*;
@@ -718,15 +769,59 @@ mod tests {
 
     #[test]
     fn given_loopback_bind_outside_container_when_validating_should_pass_without_warning() {
+        for cluster_enabled in [false, true] {
+            let config = config_with_override(&format!(
+                "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = {cluster_enabled}\n"
+            ));
+            let warnings = config
+                .validate_client_facing_address_in_env(false)
+                .expect("validation should pass");
+            assert!(
+                warnings.is_empty(),
+                "loopback outside container must not produce a warning, cluster.enabled = {cluster_enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_loopback_bind_in_container_with_cluster_enabled_when_validating_should_warn_and_pass()
+    {
+        // Cluster mode ignores node.advertised_address, so the hint must not
+        // name it whether it is set or not.
+        for node_section in [
+            "",
+            "[node]\nadvertised_address = \"broker-1.example.com\"\n",
+        ] {
+            let config = config_with_override(&format!(
+                "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = true\n{node_section}"
+            ));
+            let warnings = config
+                .validate_client_facing_address_in_env(true)
+                .expect("validation should pass");
+            assert_eq!(warnings.len(), 4);
+            for warning in &warnings {
+                assert!(warning.contains("outside this network namespace"));
+                assert!(warning.contains("the ip of this node's cluster.nodes entry"));
+                // The roster port replaces the configured one, so the line
+                // must not name a port as bound.
+                assert!(warning.contains("the loopback address 127.0.0.1 inside a container"));
+                assert!(!warning.contains("IGGY_NODE_ADVERTISED_ADDRESS"));
+            }
+            assert!(warnings[0].contains("Set IGGY_TCP_ADDRESS=0.0.0.0:8090, or bind"));
+            assert!(warnings[1].contains("Set IGGY_WEBSOCKET_ADDRESS=0.0.0.0:8092, or bind"));
+            assert!(warnings[2].contains("Set IGGY_QUIC_ADDRESS=0.0.0.0:8080, or bind"));
+            assert!(warnings[3].contains("Set IGGY_HTTP_ADDRESS=0.0.0.0:3000, or bind"));
+        }
+    }
+
+    #[test]
+    fn given_named_bind_address_on_a_clustered_listener_when_validating_should_reject() {
         let config = config_with_override(
-            "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = false\n",
+            "[http]\naddress = \"localhost:3000\"\n[cluster]\nenabled = true\n",
         );
-        let warnings = config
-            .validate_client_facing_address_in_env(false)
-            .expect("validation should pass");
         assert!(
-            warnings.is_empty(),
-            "loopback outside container must not produce a warning"
+            config.validate_client_facing_address_in_env(false).is_err(),
+            "a hostname is no bind address, with or without a cluster"
         );
     }
 

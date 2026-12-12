@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Pins the exact bytes of the `ApiVersions` v1 and v3 and the `Metadata` v0 responses, so a
+//! wrong varint, tagged-fields byte or field order fails here.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
+
 #[path = "common/codec.rs"]
 mod codec;
 #[path = "common/wire.rs"]
@@ -41,11 +51,11 @@ async fn golden_apiversions_v3_flexible_response_fixture() {
         .await
         .expect_response("test request has acks != 0 and expects a response");
 
-    // error_code=0, api_count=24 (compact array: N+1=25)
+    // error_code=0, api_count=25 (compact array: N+1=26)
     // each entry followed by an empty tagged-fields byte; throttle_ms=0; top-level tagged fields
-    let expected: [u8; 176] = [
+    let expected: [u8; 183] = [
         0x00, 0x00, // error_code
-        0x19, // compact array count (24+1)
+        0x1a, // compact array count (25+1)
         0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, // key 0:  Produce         0-9 (advertised)
         0x00, 0x01, 0x00, 0x04, 0x00, 0x0C, 0x00, // key 1:  Fetch           4-12
         0x00, 0x02, 0x00, 0x01, 0x00, 0x07, 0x00, // key 2:  ListOffsets     1-7
@@ -65,6 +75,7 @@ async fn golden_apiversions_v3_flexible_response_fixture() {
         0x00, 0x16, 0x00, 0x00, 0x00, 0x05, 0x00, // key 22: InitProducerId  0-5
         0x00, 0x20, 0x00, 0x01, 0x00, 0x04, 0x00, // key 32: DescribeConfigs 1-4
         0x00, 0x21, 0x00, 0x00, 0x00, 0x02, 0x00, // key 33: AlterConfigs    0-2
+        0x00, 0x23, 0x00, 0x01, 0x00, 0x05, 0x00, // key 35: DescribeLogDirs 1-5
         0x00, 0x25, 0x00, 0x00, 0x00, 0x03, 0x00, // key 37: CreatePartitions 0-3
         0x00, 0x2A, 0x00, 0x00, 0x00, 0x02, 0x00, // key 42: DeleteGroups    0-2
         0x00, 0x2C, 0x00, 0x00, 0x00, 0x01, 0x00, // key 44: IncrementalAlterConfigs 0-1
@@ -83,10 +94,10 @@ async fn golden_apiversions_v1_response_fixture() {
         .await
         .expect_response("test request has acks != 0 and expects a response");
 
-    // error_code=0, api_count=24; Produce advertises min=0 per KAFKA-18659; throttle_ms=0
-    let expected: [u8; 154] = [
+    // error_code=0, api_count=25; Produce advertises min=0 per KAFKA-18659; throttle_ms=0
+    let expected: [u8; 160] = [
         0x00, 0x00, // error_code
-        0x00, 0x00, 0x00, 0x18, // api count = 24
+        0x00, 0x00, 0x00, 0x19, // api count = 25
         0x00, 0x00, 0x00, 0x00, 0x00, 0x09, // key 0:  Produce         0-9 (advertised)
         0x00, 0x01, 0x00, 0x04, 0x00, 0x0C, // key 1:  Fetch           4-12
         0x00, 0x02, 0x00, 0x01, 0x00, 0x07, // key 2:  ListOffsets     1-7
@@ -106,6 +117,7 @@ async fn golden_apiversions_v1_response_fixture() {
         0x00, 0x16, 0x00, 0x00, 0x00, 0x05, // key 22: InitProducerId  0-5
         0x00, 0x20, 0x00, 0x01, 0x00, 0x04, // key 32: DescribeConfigs 1-4
         0x00, 0x21, 0x00, 0x00, 0x00, 0x02, // key 33: AlterConfigs    0-2
+        0x00, 0x23, 0x00, 0x01, 0x00, 0x05, // key 35: DescribeLogDirs 1-5
         0x00, 0x25, 0x00, 0x00, 0x00, 0x03, // key 37: CreatePartitions 0-3
         0x00, 0x2A, 0x00, 0x00, 0x00, 0x02, // key 42: DeleteGroups    0-2
         0x00, 0x2C, 0x00, 0x00, 0x00, 0x01, // key 44: IncrementalAlterConfigs 0-1

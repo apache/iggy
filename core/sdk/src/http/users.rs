@@ -97,7 +97,7 @@ impl UserClient for HttpClient {
     }
 
     async fn delete_user(&self, user_id: &Identifier) -> Result<(), IggyError> {
-        self.delete(&user_path(user_id)?).await?;
+        let _: reqwest::Response = self.delete(&user_path(user_id)?).await?;
         Ok(())
     }
 
@@ -106,7 +106,8 @@ impl UserClient for HttpClient {
         user_id: &Identifier,
         options: &UserUpdateOptions,
     ) -> Result<(), IggyError> {
-        self.put(&user_path(user_id)?, &options.to_update_body()?)
+        let _: reqwest::Response = self
+            .put(&user_path(user_id)?, &options.to_update_body()?)
             .await?;
         Ok(())
     }
@@ -116,14 +117,15 @@ impl UserClient for HttpClient {
         user_id: &Identifier,
         permissions: Option<Permissions>,
     ) -> Result<(), IggyError> {
-        self.put(
-            &format!("{}/permissions", user_path(user_id)?),
-            &UpdatePermissions {
-                user_id: user_id.clone(),
-                permissions,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &format!("{}/permissions", user_path(user_id)?),
+                &UpdatePermissions {
+                    user_id: user_id.clone(),
+                    permissions,
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -133,15 +135,16 @@ impl UserClient for HttpClient {
         current_password: &str,
         new_password: &str,
     ) -> Result<(), IggyError> {
-        self.put(
-            &format!("{}/password", user_path(user_id)?),
-            &ChangePassword {
-                user_id: user_id.clone(),
-                current_password: SecretString::from(current_password),
-                new_password: SecretString::from(new_password),
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &format!("{}/password", user_path(user_id)?),
+                &ChangePassword {
+                    user_id: user_id.clone(),
+                    current_password: SecretString::from(current_password),
+                    new_password: SecretString::from(new_password),
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -153,7 +156,7 @@ impl UserClient for HttpClient {
                     username: username.to_string(),
                     password: SecretString::from(password),
                     version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    context: Some("".to_string()),
+                    context: Some(String::new()),
                 },
             )
             .await?;
@@ -165,8 +168,17 @@ impl UserClient for HttpClient {
         Ok(identity_info)
     }
 
+    /// A token the server refuses as unauthenticated has no session left to
+    /// end, as after a password change, so the logout holds and the token is
+    /// dropped too. Any other refusal keeps the token.
     async fn logout_user(&self) -> Result<(), IggyError> {
-        self.delete(&format!("{PATH}/logout")).await?;
+        if !self.is_authenticated().await {
+            return Err(IggyError::Unauthenticated);
+        }
+        match self.delete_session(&format!("{PATH}/logout")).await {
+            Ok(_) | Err(IggyError::Unauthenticated) => {}
+            Err(error) => return Err(error),
+        }
         self.set_access_token(None).await;
         Ok(())
     }
@@ -189,6 +201,10 @@ fn user_path(user_id: &Identifier) -> Result<String, IggyError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Reply, ScriptedServer};
@@ -235,6 +251,69 @@ mod tests {
                 Err(IggyError::InvalidUsername)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn given_refused_token_when_logging_out_should_succeed_and_drop_it() {
+        let server =
+            ScriptedServer::start(vec![Reply::error(401, &IggyError::Unauthenticated)]).await;
+        let client = server.client();
+
+        client.logout_user().await.unwrap();
+
+        assert_eq!(server.requests().len(), 1);
+        assert!(matches!(
+            client.delete_user(&Identifier::numeric(1).unwrap()).await,
+            Err(IggyError::Unauthenticated)
+        ));
+        assert!(server.requests().is_empty(), "no token is left to send");
+    }
+
+    #[tokio::test]
+    async fn given_a_refusal_that_is_not_unauthenticated_when_logging_out_should_keep_the_token() {
+        for refusal in [
+            Reply::error(401, &IggyError::InvalidPersonalAccessToken),
+            Reply::text(401, "<html>proxy sign-in required</html>"),
+        ] {
+            let server = ScriptedServer::start(vec![refusal, Reply::empty(204)]).await;
+            let client = server.client();
+
+            assert!(matches!(
+                client.logout_user().await,
+                Err(IggyError::HttpResponseError(401, _))
+            ));
+            client.logout_user().await.unwrap();
+
+            assert_eq!(server.requests().len(), 2, "the token stays for a retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn given_no_token_when_logging_out_should_refuse_before_sending() {
+        let server = ScriptedServer::start(vec![Reply::empty(204)]).await;
+        let client = server.client();
+        client.set_access_token(None).await;
+
+        assert!(matches!(
+            client.logout_user().await,
+            Err(IggyError::Unauthenticated)
+        ));
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_server_failure_when_logging_out_should_keep_the_token() {
+        let server = ScriptedServer::start(vec![
+            Reply::error(500, &IggyError::Error),
+            Reply::empty(204),
+        ])
+        .await;
+        let client = server.client();
+
+        assert!(client.logout_user().await.is_err());
+        client.logout_user().await.unwrap();
+
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[tokio::test]

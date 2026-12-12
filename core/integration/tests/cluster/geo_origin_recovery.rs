@@ -34,8 +34,8 @@ use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch, Placement};
 use iggy_object_store::{
     FreshBatch, FreshIndex, FreshObjectHeader, FreshObjectId, FreshPartition, FreshProofRow,
-    FsStore, KeyLayout, ObjectStore, PutBody, PutOptions, RecoveryRecord, SealedFreshObject,
-    StoreIdentity,
+    FsStore, KeyLayout, ObjectStore, PartitionManifest, PutBody, PutOptions, RecoveryRecord,
+    SealedFreshObject, StoreIdentity,
 };
 use server_common::send_messages::{
     IggyMessage as StoredMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
@@ -48,6 +48,7 @@ use super::geo_mode_faults::{
     LEADER_RESTART_PAUSE, NODES, await_store_claim, cluster_with_fs_store, metadata_leader,
     store_on_disk,
 };
+use super::metadata_changes::node_reader;
 use crate::server::scenarios::geo_mode_faults_scenario::{
     Answer, Bucket, Ledger, MESSAGE_BYTES, PARTITION_ID, POLL_INTERVAL, STORE_PREFIX, Topics,
     geo_manifest, message, read_indexes,
@@ -77,15 +78,7 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
         .await
         .expect("connect a root client");
     let topics = Topics::create(&client, "geo-recovery").await;
-    let mut ledger = Ledger::default();
-    for _ in 0..PUBLISHED_SENDS {
-        assert_eq!(
-            ledger
-                .send(&client, &topics.stream, &topics.geo, MESSAGE_BYTES)
-                .await,
-            Answer::Acked
-        );
-    }
+    publish_sends(&client, &topics).await;
     let (stream_id, topic_id) = topics.geo_prefix_ids(&client).await;
     bucket
         .await_rewritten(stream_id, topic_id, PUBLISHED_SENDS - 1)
@@ -102,6 +95,10 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
     let manifest = geo_manifest(&objects, stream_id, topic_id).expect("the manifest");
     let floor = manifest.floor.expect("the manifest lists segments");
     assert_eq!(floor, PUBLISHED_SENDS - 1, "every send is published");
+    assert!(
+        !manifest.may_hold_unpublished_whole_batches,
+        "a geo topic that never ran geo_tiered holds no whole batch"
+    );
     let origin = Origin {
         namespace: IggyNamespace::new(
             usize::try_from(stream_id).unwrap(),
@@ -143,23 +140,9 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
         "the timestamps each batch committed at"
     );
 
-    let next = written.cutover_through + 1;
-    let mut sent = vec![message(next, MESSAGE_BYTES)];
-    client
-        .send_messages(
-            &topics.stream,
-            &topics.geo,
-            &Partitioning::partition_id(PARTITION_ID),
-            &mut sent,
-        )
-        .await
-        .expect("the recovered partition takes messages");
-    let read = await_read(&client, &topics, expected.len() + 1).await;
-    assert_eq!(
-        read.last(),
-        Some(&next),
-        "the next send goes after the cutover"
-    );
+    await_partition_installed(&harness, &topics, written.cutover_through).await;
+
+    let read = send_after_cutover(&client, &topics, written.cutover_through, expected.len()).await;
 
     // Without replica 0, the two nodes that were not told to recover serve
     // the partition alone, from what they installed.
@@ -179,6 +162,89 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
         "and at the same timestamps"
     );
 
+    assert_recovery_record(
+        &bucket, &layout, retired, successor, &manifest, floor, &written,
+    )
+    .await;
+}
+
+/// Sends every published message, each acknowledged.
+async fn publish_sends(client: &IggyClient, topics: &Topics) {
+    let mut ledger = Ledger::default();
+    for _ in 0..PUBLISHED_SENDS {
+        assert_eq!(
+            ledger
+                .send(client, &topics.stream, &topics.geo, MESSAGE_BYTES)
+                .await,
+            Answer::Acked
+        );
+    }
+}
+
+/// Sends one message after the cutover and returns the log once it holds it last.
+async fn send_after_cutover(
+    client: &IggyClient,
+    topics: &Topics,
+    cutover_through: u64,
+    recovered: usize,
+) -> Vec<u64> {
+    let next = cutover_through + 1;
+    let mut sent = vec![message(next, MESSAGE_BYTES)];
+    client
+        .send_messages(
+            &topics.stream,
+            &topics.geo,
+            &Partitioning::partition_id(PARTITION_ID),
+            &mut sent,
+        )
+        .await
+        .expect("the recovered partition takes messages");
+    let read = await_read(client, topics, recovered + 1).await;
+    assert_eq!(
+        read.last(),
+        Some(&next),
+        "the next send goes after the cutover"
+    );
+    read
+}
+
+/// Waits until every node installed the recovered partition through `cutover_through`.
+async fn await_partition_installed(
+    harness: &integration::harness::TestHarness,
+    topics: &Topics,
+    cutover_through: u64,
+) {
+    let deadline = Instant::now() + RECOVERY_DEADLINE;
+    for node in 0..NODES {
+        let local = node_reader(harness, node).await;
+        loop {
+            if let Ok(Some(topic)) = local.get_topic(&topics.stream, &topics.geo).await
+                && topic.partitions.iter().any(|partition| {
+                    partition.id == PARTITION_ID && partition.current_offset == cutover_through
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {node} never installed the recovered partition through offset {cutover_through}"
+            );
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+}
+
+/// The record and the report of the recovery name the successor, the cutover and the dropped
+/// batches.
+async fn assert_recovery_record(
+    bucket: &Bucket,
+    layout: &KeyLayout,
+    retired: u128,
+    successor: u128,
+    manifest: &PartitionManifest,
+    floor: u64,
+    written: &Written,
+) {
     let objects = bucket.objects().await;
     let record = RecoveryRecord::decode(&objects[&layout.recovery_key(retired)])
         .expect("the recovery record decodes");
@@ -202,6 +268,10 @@ async fn given_a_bucket_of_an_origin_that_lost_every_disk_when_a_cluster_with_em
     assert_eq!(partition["floor"], floor);
     assert_eq!(partition["proven_through"], written.proven_through);
     assert_eq!(partition["cutover_through"], written.cutover_through);
+    assert_eq!(
+        partition["unuploaded_tail_lost"], false,
+        "the manifest says the disks held no whole batch"
+    );
     let mut reasons: Vec<&str> = partition["dropped"]
         .as_array()
         .expect("dropped batches")
@@ -535,7 +605,7 @@ impl Origin {
         }
     }
 
-    fn id(sequence: u64) -> FreshObjectId {
+    const fn id(sequence: u64) -> FreshObjectId {
         FreshObjectId::new(0, 1, STARTED_AT, sequence).expect("a fresh object id")
     }
 
@@ -630,6 +700,7 @@ impl Origin {
                 batch_checksum: 0,
                 message_count: batch_row.message_count,
                 producer: None,
+                linked: None,
             },
             Placement {
                 object_id: object_id.get(),

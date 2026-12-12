@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes the metadata change log golden vectors to
+//! `fixtures/metadata_changes.json` and to the copy of each SDK. The
+//! `metadata_changes_fixtures` test fails until it reruns after a change of the
+//! wire format.
+
 #[path = "metadata_changes_fixtures/schema.rs"]
 mod schema;
 

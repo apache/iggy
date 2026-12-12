@@ -37,11 +37,7 @@ use PHPUnit\Framework\TestCase;
 
 final class IggySdkTest extends TestCase
 {
-    private const CREATE_USER_CODE = 33;
-    private const DELETE_USER_CODE = 34;
     private const GET_ME_CODE = 20;
-    private const ACTIVE_USER_STATUS = 1;
-    private const STRING_IDENTIFIER_KIND = 2;
     private const CONSUMER_ID = 1;
     private const INVALID_COMMAND_CODE = 3;
     private const HISTORY_UNAVAILABLE_CODE = 87;
@@ -97,11 +93,7 @@ final class IggySdkTest extends TestCase
         $admin = new_client();
         $username = unique_name('php-example-user');
         $password = 'example % @:+= password';
-        $request = chr(strlen($username)) . $username
-            . chr(strlen($password)) . $password
-            . chr(self::ACTIVE_USER_STATUS) . chr(0);
-        $created = $admin->sendBinaryRequest(self::CREATE_USER_CODE, $request);
-        $userId = unpack('VuserId', $created)['userId'];
+        $userId = $admin->createUser($username, $password)->id;
         $keys = ['IGGY_CONNECTION_STRING', 'IGGY_HOST', 'IGGY_PORT', 'IGGY_USERNAME', 'IGGY_PASSWORD'];
         $previous = array_combine($keys, array_map('getenv', $keys));
 
@@ -125,10 +117,7 @@ final class IggySdkTest extends TestCase
             foreach ($previous as $key => $value) {
                 putenv($value === false ? $key : $key . '=' . $value);
             }
-            $admin->sendBinaryRequest(
-                self::DELETE_USER_CODE,
-                chr(self::STRING_IDENTIFIER_KIND) . chr(strlen($username)) . $username,
-            );
+            $admin->deleteUser($userId);
         }
     }
 
@@ -152,12 +141,16 @@ final class IggySdkTest extends TestCase
         $streamName = unique_name('test-stream');
 
         try {
-            $client->createStream($streamName);
+            $created = $client->createStream($streamName);
             $stream = $client->getStream($streamName);
 
             assert_not_null($stream);
             assert_same($streamName, $stream->name);
             assert_true($stream->id >= 0, 'expected non-negative stream id');
+            self::assertEquals($stream, $created);
+
+            $client->deleteStream($streamName);
+            assert_null($client->getStream($streamName));
         } finally {
             cleanup_stream($client, $streamName);
         }
@@ -191,7 +184,7 @@ final class IggySdkTest extends TestCase
 
         try {
             $client->createStream($streamName);
-            $client->createTopic($streamName, $topicName, 2, null, null, null, null);
+            $created = $client->createTopic($streamName, $topicName, 2, null, null, null, null);
             $topic = $client->getTopic($streamName, $topicName);
 
             assert_not_null($topic);
@@ -199,9 +192,20 @@ final class IggySdkTest extends TestCase
             assert_true($topic->id >= 0, 'expected non-negative topic id');
             assert_same(2, $topic->partitions_count);
             assert_same([0, 1], array_map(static fn (Partition $partition): int => $partition->id, $topic->partitions));
+            self::assertGreaterThan(0, $topic->created_at);
             foreach ($topic->partitions as $partition) {
                 assert_same(0, $partition->messages_count, "partition {$partition->id}");
+                assert_same($topic->created_at, $partition->created_at, "partition {$partition->id}");
             }
+            assert_same(
+                [$topic->id, $topic->name, $topic->created_at, $topic->partitions_count, $topic->options, $topic->derived_options],
+                [$created->id, $created->name, $created->created_at, $created->partitions_count, $created->options, $created->derived_options],
+            );
+            [$listed] = $client->getStream($streamName)->topics;
+            assert_same(
+                [$topic->id, $topic->name, $topic->created_at, $topic->partitions_count, $topic->options, $topic->derived_options],
+                [$listed->id, $listed->name, $listed->created_at, $listed->partitions_count, $listed->options, $listed->derived_options],
+            );
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
         }
@@ -697,6 +701,43 @@ final class IggySdkTest extends TestCase
             assert_same(0, $consumer->partitionId());
             assert_null($consumer->getLastConsumedOffset($partitionId));
             assert_null($consumer->getLastStoredOffset($partitionId));
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    #[TestDox('Consumers read a stream and a topic by numeric id and by a name of digits only')]
+    public function testConsumersTakeNumericIdsAndDigitOnlyNames(): void
+    {
+        $client = new_client();
+        $streamName = (string) random_int(2_000_000_000, 4_294_967_295);
+        $topicName = (string) random_int(2_000_000_000, 4_294_967_295);
+        $partitionId = 0;
+
+        try {
+            $stream = $client->createStream($streamName);
+            $topic = $client->createTopic($streamName, $topicName, 1);
+            $client->sendMessages($streamName, $topicName, $partitionId, [new SendMessage('by identifier')]);
+
+            foreach ([[$stream->id, $topic->id], [$streamName, $topicName]] as [$streamId, $topicId]) {
+                foreach ([
+                    $client->consumer(unique_name('consumer'), $streamId, $topicId, [$partitionId], PollingStrategy::first()),
+                    $client->consumerGroup(unique_name('group'), $streamId, $topicId, PollingStrategy::first()),
+                ] as $consumer) {
+                    $payloads = [];
+                    $consumer->consumeMessages(
+                        static function (ReceiveMessage $message) use (&$payloads): void {
+                            $payloads[] = $message->payload();
+                        },
+                        1,
+                        micros(self::DEADLINE_SECONDS),
+                    );
+                    $consumer->shutdown();
+
+                    assert_same(['by identifier'], $payloads);
+                    assert_same([(string) $streamId, (string) $topicId], [$consumer->stream(), $consumer->topic()]);
+                }
+            }
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
         }
@@ -1500,8 +1541,7 @@ final class IggySdkTest extends TestCase
             $missing = assert_throws(static fn () => $client->groupReader($streamName, $topicName, $groupName));
             assert_instance_of(NotFoundException::class, $missing);
 
-            // The client has no call that only creates a group: a consumer creates it and leaves.
-            $client->consumerGroup($groupName, $streamName, $topicName)->shutdown();
+            $client->createConsumerGroup($streamName, $topicName, $groupName);
 
             $reader = $client->groupReader($streamName, $topicName, $groupName, PollingStrategy::first());
             try {

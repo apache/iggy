@@ -269,7 +269,9 @@ async fn consume_messages_validated(
 ) -> Vec<String> {
     let mut payloads = Vec::with_capacity(expected as usize);
     let deadline = tokio::time::Instant::now() + max_wait;
-    while (payloads.len() as u32) < expected && tokio::time::Instant::now() < deadline {
+    while u32::try_from(payloads.len()).unwrap() < expected
+        && tokio::time::Instant::now() < deadline
+    {
         let poll_result: Option<Result<ReceivedMessage, ReadError>> =
             tokio::time::timeout(Duration::from_millis(500), consumer.next())
                 .await
@@ -287,8 +289,8 @@ async fn consume_messages_validated(
 /// reassign offset 0 to the next message after server restart.
 ///
 /// Root cause: `should_increment_offset = current_offset > 0` is false when
-/// current_offset == 0, but a segment with 1 message at offset 0 has
-/// end_offset = 0. The next append after restart reuses offset 0.
+/// `current_offset` == 0, but a segment with 1 message at offset 0 has
+/// `end_offset` = 0. The next append after restart reuses offset 0.
 pub async fn run_single_message_offset_zero_restart(harness: &mut TestHarness) {
     const STREAM: &str = "offset-zero-restart-stream";
     const TOPIC: &str = "offset-zero-restart-topic";
@@ -410,7 +412,7 @@ pub async fn run_single_message_offset_zero_restart(harness: &mut TestHarness) {
 /// Regression test: consumer offset persisted ahead of partition data (crash
 /// simulation). After restart the consumer must not be permanently stuck.
 ///
-/// Simulates: OOM/kill-9 where consumer auto_commit wrote offset to disk but
+/// Simulates: OOM/kill-9 where consumer `auto_commit` wrote offset to disk but
 /// journal data was not flushed. On restart, consumer offset file says 999 but
 /// partition only has 10 messages (offsets 0-9).
 pub async fn run_consumer_offset_ahead_after_crash(harness: &mut TestHarness) {
@@ -440,18 +442,7 @@ pub async fn run_consumer_offset_ahead_after_crash(harness: &mut TestHarness) {
     let topic_id = topic.id;
 
     // Send 10 messages (offsets 0-9)
-    for i in 0..10u32 {
-        let mut msg = [IggyMessage::from_str(&format!("crash-msg-{i}")).unwrap()];
-        client
-            .send_messages(
-                &Identifier::named(STREAM).unwrap(),
-                &Identifier::named(TOPIC).unwrap(),
-                &Partitioning::partition_id(0),
-                &mut msg,
-            )
-            .await
-            .unwrap();
-    }
+    send_numbered(&client, STREAM, TOPIC, "crash-msg", 10).await;
 
     // Consumer reads all 10 with auto_commit (stored offset = 9)
     let consumer = Consumer::new(Identifier::numeric(CONSUMER_ID).unwrap());
@@ -480,23 +471,7 @@ pub async fn run_consumer_offset_ahead_after_crash(harness: &mut TestHarness) {
     harness.server_mut().stop().expect("Failed to stop server");
     sleep(Duration::from_secs(1)).await;
 
-    // Tamper with consumer offset file to simulate crash scenario:
-    // consumer offset persisted ahead of actual data
-    let data_path = harness.server().data_path();
-    let offset_file = data_path.join(format!(
-        "streams/{stream_id}/topics/{topic_id}/partitions/0/offsets/consumers/{CONSUMER_ID}"
-    ));
-    assert!(
-        offset_file.exists(),
-        "Consumer offset file should exist at {}",
-        offset_file.display()
-    );
-    std::fs::write(&offset_file, 999_u64.to_le_bytes()).expect("Failed to write offset file");
-
-    // Verify the tampered value
-    let bytes = std::fs::read(&offset_file).unwrap();
-    let stored = u64::from_le_bytes(bytes.try_into().unwrap());
-    assert_eq!(stored, 999, "Offset file should contain 999");
+    tamper_consumer_offset(harness, stream_id, topic_id, CONSUMER_ID);
 
     // Restart server
     harness
@@ -510,18 +485,7 @@ pub async fn run_consumer_offset_ahead_after_crash(harness: &mut TestHarness) {
         .expect("Failed to create post-restart client");
 
     // Send 5 more messages (should get offsets 10-14)
-    for i in 0..5u32 {
-        let mut msg = [IggyMessage::from_str(&format!("post-crash-{i}")).unwrap()];
-        client
-            .send_messages(
-                &Identifier::named(STREAM).unwrap(),
-                &Identifier::named(TOPIC).unwrap(),
-                &Partitioning::partition_id(0),
-                &mut msg,
-            )
-            .await
-            .unwrap();
-    }
+    send_numbered(&client, STREAM, TOPIC, "post-crash", 5).await;
 
     // Consumer polls with Next - must NOT be stuck at offset 1000 (999+1)
     let consumer = Consumer::new(Identifier::numeric(CONSUMER_ID).unwrap());
@@ -553,6 +517,43 @@ pub async fn run_consumer_offset_ahead_after_crash(harness: &mut TestHarness) {
         first_offset <= 14,
         "BUG: consumer skipped to offset {first_offset}, expected messages in range 10-14"
     );
+}
+
+/// Sends `count` messages one at a time, with the payloads `{prefix}-0` on.
+async fn send_numbered(client: &IggyClient, stream: &str, topic: &str, prefix: &str, count: u32) {
+    for i in 0..count {
+        let mut msg = [IggyMessage::from_str(&format!("{prefix}-{i}")).unwrap()];
+        client
+            .send_messages(
+                &Identifier::named(stream).unwrap(),
+                &Identifier::named(topic).unwrap(),
+                &Partitioning::partition_id(0),
+                &mut msg,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Writes a stored offset of 999 for `consumer_id`, past the 10 messages on disk.
+fn tamper_consumer_offset(harness: &TestHarness, stream_id: u32, topic_id: u32, consumer_id: u32) {
+    // Tamper with consumer offset file to simulate crash scenario:
+    // consumer offset persisted ahead of actual data
+    let data_path = harness.server().data_path();
+    let offset_file = data_path.join(format!(
+        "streams/{stream_id}/topics/{topic_id}/partitions/0/offsets/consumers/{consumer_id}"
+    ));
+    assert!(
+        offset_file.exists(),
+        "Consumer offset file should exist at {}",
+        offset_file.display()
+    );
+    std::fs::write(&offset_file, 999_u64.to_le_bytes()).expect("Failed to write offset file");
+
+    // Verify the tampered value
+    let bytes = std::fs::read(&offset_file).unwrap();
+    let stored = u64::from_le_bytes(bytes.try_into().unwrap());
+    assert_eq!(stored, 999, "Offset file should contain 999");
 }
 
 /// Full-cluster restart: every node stops before any comes back, so no
@@ -650,7 +651,7 @@ async fn poll_from_zero_until(
                 .collect();
         }
         if started.elapsed() > deadline {
-            let got = polled.map(|p| p.messages.len()).unwrap_or(0);
+            let got = polled.map_or(0, |p| p.messages.len());
             panic!("expected {expected} messages after full-cluster restart, got {got}");
         }
         sleep(Duration::from_millis(250)).await;

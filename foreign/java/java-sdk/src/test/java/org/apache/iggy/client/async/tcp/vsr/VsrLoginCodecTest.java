@@ -43,9 +43,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class VsrLoginCodecTest {
 
     @Test
-    void protocolVersionMatchesRustWireVersion() throws IOException {
+    void protocolVersionMatchesRustPlacementStatusVersion() throws IOException {
         Matcher version = Pattern.compile(
-                        "pub const IGGY_PROTOCOL_VERSION:\\s*u32\\s*=\\s*pack_protocol_version\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)")
+                        "pub const PLACEMENT_STATUS_PROTOCOL:\\s*u32\\s*=\\s*pack_protocol_version\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)")
                 .matcher(RustSources.read("core/binary_protocol/src/version.rs"));
         assertThat(version.find()).as("Rust wire protocol version declaration").isTrue();
         int major = Integer.parseInt(version.group(1));

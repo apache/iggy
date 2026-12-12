@@ -24,6 +24,7 @@ import io.netty.buffer.Unpooled;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.iggy.cluster.ClusterNodeRole;
 import org.apache.iggy.cluster.ClusterNodeStatus;
+import org.apache.iggy.cluster.ClusterUid;
 import org.apache.iggy.cluster.TransportEndpoints;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyServerException;
@@ -41,15 +42,19 @@ import org.apache.iggy.topic.TopicType;
 import org.apache.iggy.user.UserStatus;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
 import static org.apache.iggy.serde.BytesDeserializer.readClientInfo;
 import static org.apache.iggy.serde.BytesDeserializer.readClientInfoDetails;
+import static org.apache.iggy.serde.BytesDeserializer.readClusterIdentity;
 import static org.apache.iggy.serde.BytesDeserializer.readClusterMetadata;
 import static org.apache.iggy.serde.BytesDeserializer.readConsumerGroup;
 import static org.apache.iggy.serde.BytesDeserializer.readConsumerGroupAssignment;
@@ -327,6 +332,31 @@ class BytesDeserializerTest {
         }
 
         @Test
+        void shouldReadAGeoLinkTopicWithTheOptionsItsModeFixes() {
+            ByteBuf buffer = Unpooled.buffer();
+            writeTopicData(
+                    buffer,
+                    1,
+                    Map.of(
+                            HeaderKey.fromString("topic_type"), HeaderValue.fromString("geo"),
+                            HeaderKey.fromString("geo_mode"), HeaderValue.fromString("geo_link")),
+                    Map.of(
+                            HeaderKey.fromString("tiered_storage"), HeaderValue.fromBool(true),
+                            HeaderKey.fromString("durability"), HeaderValue.fromString("persisted")));
+            writePartitionData(buffer);
+            ByteBuf topicOnly = buffer.copy();
+
+            var topic = readTopic(topicOnly);
+            var topicDetails = readTopicDetails(buffer);
+
+            assertThat(topic.topicType()).contains(TopicType.GEO);
+            assertThat(topic.geoMode()).contains(GeoMode.GEO_LINK);
+            assertThat(topic.tieredStorage()).contains(true);
+            assertThat(topicDetails.geoMode()).contains(GeoMode.GEO_LINK);
+            assertThat(topicDetails.tieredStorage()).contains(true);
+        }
+
+        @Test
         void shouldReadNoGeoModeOnANormalTopic() {
             ByteBuf buffer = Unpooled.buffer();
             writeTopicData(
@@ -370,6 +400,36 @@ class BytesDeserializerTest {
             assertThat(topicDetails.positionsPublishInterval()).isEmpty();
             assertThat(topicDetails.positionsResumeTimeout()).isEmpty();
             assertThat(topicDetails.longTermRewriteMaxInterval()).isEmpty();
+        }
+
+        @Test
+        void shouldReadTheReadCacheSizesATopicSetsAndNoneItLeavesUnset() {
+            ByteBuf buffer = Unpooled.buffer();
+            writeTopicData(
+                    buffer,
+                    1,
+                    Map.of(
+                            HeaderKey.fromString("read_cache_size"),
+                            HeaderValue.fromUint64(BigInteger.ZERO),
+                            HeaderKey.fromString("read_ahead"),
+                            HeaderValue.fromUint64(BigInteger.valueOf(2_097_152L))),
+                    Map.of(HeaderKey.fromString("topic_type"), HeaderValue.fromString("normal")));
+            writePartitionData(buffer);
+            ByteBuf topicOnly = buffer.copy();
+            ByteBuf unset = Unpooled.buffer();
+            writeTopicData(
+                    unset, 1, Map.of(), Map.of(HeaderKey.fromString("topic_type"), HeaderValue.fromString("normal")));
+
+            var topic = readTopic(topicOnly);
+            var topicDetails = readTopicDetails(buffer);
+            var topicWithoutSizes = readTopic(unset);
+
+            assertThat(topic.readCacheSize()).contains(BigInteger.ZERO);
+            assertThat(topic.readAhead()).contains(BigInteger.valueOf(2_097_152L));
+            assertThat(topicDetails.readCacheSize()).contains(BigInteger.ZERO);
+            assertThat(topicDetails.readAhead()).contains(BigInteger.valueOf(2_097_152L));
+            assertThat(topicWithoutSizes.readCacheSize()).isEmpty();
+            assertThat(topicWithoutSizes.readAhead()).isEmpty();
         }
 
         @Test
@@ -1087,6 +1147,25 @@ class BytesDeserializerTest {
             assertThat(clientInfo.transport()).isEqualTo("Tcp");
         }
 
+        @ParameterizedTest
+        @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "3, Unknown", "255, Unknown"})
+        void shouldMapTransportCode(int code, String expected) {
+            // given
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeIntLE(100); // client ID
+            buffer.writeIntLE(5); // user ID
+            buffer.writeByte(code); // transport
+            buffer.writeIntLE(9); // address length
+            buffer.writeBytes("127.0.0.1".getBytes());
+            buffer.writeIntLE(0); // consumer groups count
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.transport()).isEqualTo(expected);
+        }
+
         @Test
         void shouldDeserializeClientInfoDetails() {
             var buffer = Unpooled.buffer();
@@ -1558,6 +1637,118 @@ class BytesDeserializerTest {
             assertThatThrownBy(() -> readClusterMetadata(buffer))
                     .isInstanceOf(IggyMalformedResponseException.class)
                     .hasMessageContaining("status");
+        }
+    }
+
+    @Nested
+    class ClusterIdentityDeserialization {
+
+        // The reply of {name: "c", geo_origin: "dc", cluster_uid: 0x0102}, as the Rust encoder writes it.
+        private static final String GOLDEN_IDENTITY =
+                "01000000" + "63" + "02000000" + "6463" + "01" + "0201" + "00".repeat(14);
+
+        private ByteBuf identity(String name, String geoOrigin, int hasClusterUid, byte[] clusterUid) {
+            ByteBuf buffer = Unpooled.buffer();
+            for (String text : List.of(name, geoOrigin)) {
+                byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                buffer.writeIntLE(bytes.length);
+                buffer.writeBytes(bytes);
+            }
+            buffer.writeByte(hasClusterUid);
+            buffer.writeBytes(clusterUid);
+            return buffer;
+        }
+
+        @Test
+        void shouldDeserializeTheRustGoldenVector() {
+            // given
+            byte[] golden = HexFormat.of().parseHex(GOLDEN_IDENTITY);
+            ByteBuf buffer = Unpooled.wrappedBuffer(golden);
+
+            // when
+            var identity = readClusterIdentity(buffer);
+
+            // then
+            assertThat(golden).hasSize(28);
+            assertThat(identity.name()).isEqualTo("c");
+            assertThat(identity.geoOrigin()).contains("dc");
+            assertThat(identity.clusterUid()).contains(new ClusterUid(BigInteger.valueOf(0x0102)));
+            assertThat(identity.clusterUid().orElseThrow()).hasToString("00000000000000000000000000000102");
+            assertThat(buffer.isReadable()).isFalse();
+        }
+
+        @Test
+        void shouldDeserializeAUidThatFillsAll128Bits() {
+            // given: u128::MAX - 2, little-endian
+            byte[] clusterUid = new byte[16];
+            Arrays.fill(clusterUid, (byte) 0xFF);
+            clusterUid[0] = (byte) 0xFD;
+
+            // when
+            var identity = readClusterIdentity(identity("iggy-cluster", "dc-a", 1, clusterUid));
+
+            // then
+            assertThat(identity.name()).isEqualTo("iggy-cluster");
+            assertThat(identity.geoOrigin()).contains("dc-a");
+            assertThat(identity.clusterUid().orElseThrow()).hasToString("fffffffffffffffffffffffffffffffd");
+        }
+
+        @Test
+        void shouldDeserializeAZeroMarkerAsNoClusterUid() {
+            // when
+            var identity = readClusterIdentity(identity("iggy-cluster", "dc-a", 0, new byte[16]));
+
+            // then
+            assertThat(identity.geoOrigin()).contains("dc-a");
+            assertThat(identity.clusterUid()).isEmpty();
+        }
+
+        @Test
+        void shouldDeserializeAnEmptyGeoOriginAsNone() {
+            // given
+            byte[] clusterUid = new byte[16];
+            clusterUid[0] = 7;
+
+            // when
+            var identity = readClusterIdentity(identity("single-node", "", 1, clusterUid));
+
+            // then
+            assertThat(identity.name()).isEqualTo("single-node");
+            assertThat(identity.geoOrigin()).isEmpty();
+            assertThat(identity.clusterUid()).contains(new ClusterUid(BigInteger.valueOf(7)));
+        }
+
+        @Test
+        void shouldFailOnAMarkerOtherThanZeroOrOne() {
+            // when / then
+            assertThatThrownBy(() -> readClusterIdentity(identity("c", "dc", 2, new byte[16])))
+                    .isInstanceOf(IggyMalformedResponseException.class)
+                    .hasMessageContaining("marker");
+        }
+
+        @Test
+        void shouldFailOnTruncationAtEveryByte() {
+            // given
+            byte[] bytes = HexFormat.of().parseHex(GOLDEN_IDENTITY);
+
+            for (int length = 0; length < bytes.length; length++) {
+                ByteBuf truncated = Unpooled.wrappedBuffer(bytes, 0, length);
+
+                // when / then
+                assertThatThrownBy(() -> readClusterIdentity(truncated))
+                        .as("truncated at byte %d", length)
+                        .isInstanceOf(IggyMalformedResponseException.class);
+            }
+        }
+
+        @Test
+        void shouldFailOnBogusStringLength() {
+            // given
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeIntLE((int) 0xFFFFFFFFL); // u32::MAX name length
+
+            // when / then
+            assertThatThrownBy(() -> readClusterIdentity(buffer)).isInstanceOf(IggyMalformedResponseException.class);
         }
     }
 }

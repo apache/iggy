@@ -15,6 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use std::fmt::Debug;
 use std::future;
 use std::rc::Rc;
@@ -150,6 +158,39 @@ fn given_object_when_reading_its_file_should_find_header_then_body_on_block_boun
     assert_eq!(&file[4096..], b"body bytes");
 }
 
+/// Each put returns the etag that its object's header holds, whatever its
+/// mode, so the next `IfMatch` put needs no read.
+#[test]
+fn given_puts_of_each_mode_when_putting_should_return_the_etag_of_the_stored_object() {
+    let (_directory, store) = store();
+    let put = |mode: PutMode| {
+        let store = &store;
+        async move {
+            let options = PutOptions {
+                mode,
+                ..PutOptions::default()
+            };
+            let etag = store
+                .put("a/object", PutBody::from_bytes("body"), &options)
+                .await
+                .expect("put")
+                .etag
+                .expect("the put names its etag");
+            assert_eq!(store.head("a/object").await.expect("head").etag, etag);
+            etag
+        }
+    };
+
+    shard_runtime().block_on(async {
+        let created = put(PutMode::IfAbsent).await;
+        let replaced = put(PutMode::IfMatch(created.clone())).await;
+        let overwritten = put(PutMode::Overwrite).await;
+
+        assert_ne!(created, replaced);
+        assert_ne!(replaced, overwritten);
+    });
+}
+
 #[test]
 fn given_body_longer_than_the_sync_interval_when_putting_should_store_every_piece() {
     let (_directory, store) = store();
@@ -172,6 +213,46 @@ fn given_body_longer_than_the_sync_interval_when_putting_should_store_every_piec
         let read = store.get_range("a/large", 0..meta.size).await.unwrap();
         assert_eq!(read.bytes, whole);
     });
+}
+
+#[test]
+fn given_a_body_in_small_pieces_when_writing_should_join_them_into_writes_of_the_write_size() {
+    let small = 64 * 1024;
+    let pieces: Vec<io::Result<Bytes>> = (0..(2 * WRITE_LEN + small) / small)
+        .map(|index| Ok(Bytes::from(vec![u8::try_from(index % 251).unwrap(); small])))
+        .collect();
+    let large = Bytes::from(vec![9; WRITE_LEN + 1]);
+    let whole: Vec<u8> = pieces
+        .iter()
+        .flat_map(|piece| piece.as_ref().unwrap().to_vec())
+        .chain(large.iter().copied())
+        .collect();
+
+    let writes: Vec<Bytes> = shard_runtime().block_on(
+        coalesced(stream::iter(pieces).chain(stream::iter([Ok(large)])))
+            .map(Result::unwrap)
+            .collect(),
+    );
+
+    let lens: Vec<usize> = writes.iter().map(Bytes::len).collect();
+    assert_eq!(lens, [WRITE_LEN, WRITE_LEN, small + WRITE_LEN + 1]);
+    assert_eq!(writes.concat(), whole);
+}
+
+#[test]
+fn given_a_body_that_fails_when_joining_pieces_should_end_with_its_error() {
+    let pieces = stream::iter([
+        Ok(Bytes::from_static(b"first")),
+        Err(io::Error::other("read failed")),
+        Ok(Bytes::from_static(b"never")),
+    ]);
+
+    let joined: Vec<io::Result<Bytes>> = shard_runtime().block_on(coalesced(pieces).collect());
+
+    let [Err(error)] = joined.as_slice() else {
+        panic!("{joined:?}");
+    };
+    assert_eq!(error.to_string(), "read failed");
 }
 
 #[test]
@@ -283,6 +364,20 @@ fn given_runtime_dropped_with_put_in_flight_when_calling_again_should_remove_scr
     });
 
     assert!(names(&parent).is_empty(), "{:?}", names(&parent));
+}
+
+#[test]
+fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
+    let (directory, store) = store();
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"first").await;
+        put(&store, "a/object", b"second").await;
+        let deleted = store.delete(&keys(&["a/object", "a/missing"])).await;
+
+        assert!(deleted.is_ok(), "{deleted:?}");
+    });
+
+    assert_eq!(names(&directory.path().join("a")), Vec::<String>::new());
 }
 
 #[test]

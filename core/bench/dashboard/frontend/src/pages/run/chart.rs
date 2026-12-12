@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 use bench_dashboard_shared::BenchmarkReportLight;
 use bench_dashboard_shared::delta::Metric;
+use bench_dashboard_shared::labels::{metric_name, metric_value_text};
 use bench_dashboard_shared::series::{BenchmarkSeries, ChartSeries, SeriesMetric, SeriesScope};
 use bench_report::add_latency_distributions;
 use bench_report::group_metrics_kind::GroupMetricsKind;
@@ -32,7 +33,6 @@ use charming::series::{Line, Scatter};
 use uuid::Uuid;
 use yew::prelude::*;
 
-use super::change::{metric_name, metric_value_text};
 use super::facts::P9999_LABEL;
 use super::history::{CURRENT_LABEL, HistoryChart, VersionPoint};
 use crate::api::fetch_benchmark_series;
@@ -65,14 +65,14 @@ const CURRENT_SYMBOL_SIZE: f64 = 14.0;
 /// The series name, then the name of the point, which holds the version and the value.
 const ITEM_TOOLTIP: &str = "{a}<br/>{b}";
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct SeriesChartProps {
     pub uuid: Uuid,
     pub metric: SeriesMetric,
     pub scope: SeriesScope,
 }
 
-/// The first two colors of the ECharts theme in light and dark mode. The group charts draw each
+/// The first two colors of the `ECharts` theme in light and dark mode. The group charts draw each
 /// group in its theme color, so its actors and its average take that color too.
 const LIGHT_GROUP_COLORS: [&str; 2] = ["#5470c6", "#91cc75"];
 const DARK_GROUP_COLORS: [&str; 2] = ["#4992ff", "#7cffb2"];
@@ -99,14 +99,14 @@ pub fn series_chart(props: &SeriesChartProps) -> Html {
     {
         let load = load.clone();
         use_effect_with((props.uuid, props.metric, props.scope), move |_| {
-            load.emit(())
+            load.emit(());
         });
     }
     let chart = use_memo((*series).clone(), |series| match series {
         Loadable::Ready(series) if has_points(series) => {
             Some(SharedChart::new(series_options(series)))
         }
-        _ => None,
+        Loadable::Loading | Loadable::Ready(_) | Loadable::Failed(_) => None,
     });
 
     let status = chart_status(&series, chart.is_some(), &load);
@@ -119,7 +119,7 @@ pub fn series_chart(props: &SeriesChartProps) -> Html {
     }
 }
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct ActorLatencyChartProps {
     pub uuid: Uuid,
 }
@@ -154,7 +154,7 @@ pub fn actor_latency_chart(props: &ActorLatencyChartProps) -> Html {
             Loadable::Ready(lines) if has_points(&lines.groups) || has_points(&lines.actors) => {
                 Some(SharedChart::new(actor_latency_options(lines, *is_dark)))
             }
-            _ => None,
+            Loadable::Loading | Loadable::Ready(_) | Loadable::Failed(_) => None,
         },
     );
 
@@ -243,7 +243,9 @@ fn chart_status<T>(data: &Loadable<T>, drawn: bool, reload: &Callback<()>) -> Ht
     match data {
         Loadable::Ready(_) if drawn => Html::default(),
         Loadable::Ready(_) => html! { <p class="data-status">{ NO_POINTS_NOTE }</p> },
-        loading_or_failed => loadable(loading_or_failed, "the chart", reload, |_| Html::default()),
+        loading_or_failed @ (Loadable::Loading | Loadable::Failed(_)) => {
+            loadable(loading_or_failed, "the chart", reload, |_| Html::default())
+        }
     }
 }
 
@@ -380,6 +382,10 @@ fn version_options(chart: &HistoryChart) -> Chart {
         Metric::Throughput => "MB/s",
         Metric::P50 | Metric::P90 | Metric::P95 | Metric::P99 | Metric::P999 => "ms",
     };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the index of a version on one chart, far below 2^52"
+    )]
     let named = |point: &VersionPoint, what: &str| {
         let version = chart.versions.get(point.version).map_or("", String::as_str);
         (

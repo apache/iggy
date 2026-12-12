@@ -28,7 +28,7 @@
 
 use std::fmt;
 
-use iggy_binary_protocol::RoutedRequestHeader;
+use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -101,6 +101,7 @@ impl TryFrom<&[u8]> for AdvanceTieredFloor {
 /// A command payload that is not an [`AdvanceTieredFloor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdvanceDecodeError {
+    /// Bytes in the payload.
     pub length: usize,
 }
 
@@ -167,6 +168,10 @@ impl PartitionStateMachine for TieredFloor {
         Applied::Changed
     }
 
+    fn snapshot_size(&self) -> usize {
+        usize::from(self.tiered_up_to_offset.is_some()) * size_of::<u64>()
+    }
+
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         if let Some(floor) = self.tiered_up_to_offset {
             out.extend_from_slice(&floor.to_le_bytes());
@@ -205,6 +210,34 @@ where
     pub fn tiered_floor(&self) -> Option<u64> {
         self.state_machine::<TieredFloor>(TIERED_FLOOR_MACHINE)
             .and_then(TieredFloor::tiered_up_to_offset)
+    }
+
+    /// [`Self::tiered_floor`] with the advances applied that a recovered WAL
+    /// holds as committed past its checkpoint. The commit path applies those
+    /// only once the partition runs, and a replica may evict on an advance
+    /// that no checkpoint covers yet.
+    #[must_use]
+    pub fn recovered_tiered_floor(&self) -> Option<u64> {
+        let mut floor = *self.state_machine::<TieredFloor>(TIERED_FLOOR_MACHINE)?;
+        let journal = &self.log.journal().inner;
+        let consensus = self.consensus();
+        let committed = consensus.commit_min().saturating_add(1)..=consensus.commit_max();
+        for op in journal.command_ops_in(committed) {
+            let Some(prepare) = journal.repair_entry(op) else {
+                continue;
+            };
+            let Some(Ok(command)) = prepare
+                .as_slice()
+                .get(HEADER_SIZE..)
+                .map(MachineCommand::decode)
+            else {
+                continue;
+            };
+            if command.kind == ADVANCE_TIERED_FLOOR {
+                let _: Applied = floor.apply(op, command);
+            }
+        }
+        floor.tiered_up_to_offset()
     }
 
     /// A request committing `advance`, for the primary's `on_request`.

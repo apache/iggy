@@ -70,7 +70,7 @@ impl Default for GatewayMetrics {
 
 impl GatewayMetrics {
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut registry = Registry::with_prefix(PREFIX);
         let requests = Family::<RequestLabels, Counter>::default();
         let request_duration =
@@ -138,7 +138,8 @@ impl GatewayMetrics {
     /// Counts one answered request, and each error code its response carries.
     pub fn record_response(&self, api_key: i16, api_version: i16, outcome: &HandleOutcome) {
         let api = Api::of(api_key);
-        self.requests
+        let _: u64 = self
+            .requests
             .get_or_create(&RequestLabels {
                 api,
                 version: Version::of(api_key, api_version),
@@ -158,7 +159,8 @@ impl GatewayMetrics {
             None => counts.push((code, 1)),
         });
         for (code, count) in counts {
-            self.response_errors
+            let _: u64 = self
+                .response_errors
                 .get_or_create(&ErrorLabels {
                     api,
                     code,
@@ -178,7 +180,8 @@ impl GatewayMetrics {
     }
 
     pub(super) fn connection_accepted(&self, listener: SecurityProtocol) {
-        self.connections_accepted
+        let _: u64 = self
+            .connections_accepted
             .get_or_create(&ListenerLabels {
                 listener: Listener(listener),
             })
@@ -186,7 +189,8 @@ impl GatewayMetrics {
     }
 
     pub(super) fn connection_refused(&self, listener: SecurityProtocol) {
-        self.connections_refused
+        let _: u64 = self
+            .connections_refused
             .get_or_create(&ListenerLabels {
                 listener: Listener(listener),
             })
@@ -194,7 +198,8 @@ impl GatewayMetrics {
     }
 
     pub(super) fn connection_closed(&self, listener: SecurityProtocol, cause: CloseCause) {
-        self.connections_closed
+        let _: u64 = self
+            .connections_closed
             .get_or_create(&CloseLabels {
                 listener: Listener(listener),
                 cause,

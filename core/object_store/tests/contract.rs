@@ -18,14 +18,16 @@
 //! The provider contract, run against every provider in this crate, and
 //! against a provider that refuses `IfAbsent`.
 
-// Every future here runs on one thread, as on a shard.
-#![allow(clippy::future_not_send)]
+#![expect(
+    clippy::future_not_send,
+    reason = "every future here runs on one thread, as on a shard"
+)]
 
 use std::ops::Range;
 
 use iggy_object_store::{
     DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, PutBody, PutMode, PutOptions,
+    ObjectStoreError, PutBody, PutMode, PutOptions, PutOutcome,
 };
 
 /// A provider whose store cannot decide a conditional create atomically, so
@@ -39,13 +41,12 @@ impl ObjectStore for WithoutConditionalCreate {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         match options.mode {
             PutMode::Overwrite => self.0.put(key, body, options).await,
-            _ => Err(ObjectStoreError::Unsupported(format!(
-                "put mode {:?}",
-                options.mode
-            ))),
+            PutMode::IfAbsent | PutMode::IfMatch(_) | _ => Err(ObjectStoreError::Unsupported(
+                format!("put mode {:?}", options.mode),
+            )),
         }
     }
 
@@ -140,21 +141,29 @@ macro_rules! without_conditional_create {
 mod fs_store {
     iggy_object_store::contract_cases!(fs_store);
     iggy_object_store::if_absent_contract_cases!(fs_store);
+    fs_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(fs_store);
 }
 
 mod memory_store {
     iggy_object_store::contract_cases!(memory_store);
     iggy_object_store::if_absent_contract_cases!(memory_store);
+    memory_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(memory_store);
 }
 
 mod mock_s3_store {
     iggy_object_store::contract_cases!(mock_s3_store);
     iggy_object_store::if_absent_contract_cases!(mock_s3_store);
+    mock_s3_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(mock_s3_store);
 }
 
 mod slow_mock_s3_store {
     iggy_object_store::contract_cases!(slow_mock_s3_store);
     iggy_object_store::if_absent_contract_cases!(slow_mock_s3_store);
+    slow_mock_s3_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
+    iggy_object_store::if_match_contract_cases!(slow_mock_s3_store);
 }
 
 mod without_conditional_create {

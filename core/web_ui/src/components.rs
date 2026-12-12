@@ -15,26 +15,110 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
+use web_sys::HtmlElement;
+use web_sys::wasm_bindgen::JsCast;
 
-use crate::Route;
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::settings::UiSettings;
+use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
     use_context()
 }
 
-pub fn api_client(session: Signal<Option<Session>>) -> ApiClient {
-    ApiClient::new(session.read().as_ref())
+/// Bumped by the refresh timer and the Refresh button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshTick(pub Signal<u64>);
+
+/// Cancels a load of `page` that is still running when a dialog opens, and
+/// starts it again when the dialog closes. The refresh tick does not start a
+/// load under a dialog, but one can start just before it opens, and the first
+/// load of a page can still be running. Pages render their dialogs from the
+/// loaded data, so that load, if it failed or no longer listed the item, would
+/// unmount the dialog. A cancelled resource keeps its last value.
+pub fn use_hold_under_dialog<D: 'static, T: 'static>(
+    dialog: Signal<Option<D>>,
+    mut page: Resource<T>,
+) {
+    let mut held = use_signal(|| false);
+    let _: Effect = use_effect(move || {
+        let open = dialog.read().is_some();
+        if open && page.pending() {
+            page.cancel();
+            held.set(true);
+        } else if !open && *held.peek() {
+            held.set(false);
+            // A save that closed the dialog can already have restarted it.
+            if !page.pending() {
+                page.restart();
+            }
+        }
+    });
 }
 
+/// This browser's preferences, restored at start and saved by the settings
+/// page.
+pub fn use_settings() -> Signal<UiSettings> {
+    use_context()
+}
+
+pub fn use_api() -> Api {
+    Api {
+        session: use_session(),
+        refresh: use_context::<RefreshTick>().0,
+    }
+}
+
+/// Builds API clients for the signed-in session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Api {
+    session: Signal<Option<Session>>,
+    refresh: Signal<u64>,
+}
+
+impl Api {
+    pub const fn session(&self) -> Signal<Option<Session>> {
+        self.session
+    }
+
+    /// Calling this inside a resource also subscribes the resource to the
+    /// refresh tick, which is how every page reloads its data.
+    pub fn client(&self) -> ApiClient {
+        let _tick = (self.refresh)();
+        ApiClient::tracked(self.session.read().as_ref())
+    }
+}
+
+/// Both logo variants are rendered and the stylesheet shows the one that
+/// suits the theme, so following the system theme needs no script.
 #[component]
-pub fn PageHeader(title: String, children: Element) -> Element {
+pub fn Logo(class: String) -> Element {
+    rsx! {
+        img { class: "{class} logo-on-dark", src: LOGO_ON_DARK, alt: "Apache Iggy" }
+        img { class: "{class} logo-on-light", src: LOGO_ON_LIGHT, alt: "Apache Iggy" }
+    }
+}
+
+/// How many [`Modal`]s are mounted. The dashboard layout makes the sidebar
+/// inert while any is open.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenModals(pub Signal<u32>);
+
+/// Breadcrumbs go in `children`, buttons for the page in `actions`.
+#[component]
+pub fn PageHeader(title: String, children: Element, actions: Option<Element>) -> Element {
     rsx! {
         header { class: "page-header",
             nav { class: "breadcrumbs", {children} }
-            h1 { "{title}" }
+            div { class: "title-row",
+                h1 { "{title}" }
+                if let Some(actions) = actions {
+                    div { class: "actions", {actions} }
+                }
+            }
         }
     }
 }
@@ -64,26 +148,215 @@ pub fn Loading() -> Element {
     }
 }
 
-/// Renders a failed request. A 401 signs the user out, and the dashboard
-/// layout then redirects to sign-in. A 403 only shows the message.
+/// A dialog over the page. Clicking the backdrop or pressing Escape closes it,
+/// except while `busy`: closing drops the form's request, and the page would
+/// not reload to show what the server did with it. The page that renders it
+/// makes its own content inert, and the layout does the same for the sidebar.
+/// Closing returns focus to the element that had it when the dialog opened.
+/// A dialog without a field to focus sets `focus_on_open`, so Escape reaches
+/// it and Tab starts inside it.
+#[component]
+pub fn Modal(
+    title: String,
+    on_close: EventHandler<()>,
+    children: Element,
+    #[props(default)] busy: bool,
+    #[props(default)] wide: bool,
+    #[props(default)] focus_on_open: bool,
+) -> Element {
+    let OpenModals(mut open_modals) = use_context();
+    let opener = use_hook(focused_element);
+    // Counted after mount, because a write during render warns in Dioxus.
+    let _: Effect = use_effect(move || *open_modals.write() += 1);
+    use_drop(move || {
+        // The layout can drop the count first when it unmounts.
+        if let Ok(mut open) = open_modals.try_write() {
+            *open = open.saturating_sub(1);
+        }
+        // Deferred until the page has applied this render, because the
+        // opener is still inert while the dialog is being removed.
+        if let Some(opener) = opener {
+            let _: Task = spawn_forever(async move {
+                // Focus only saves the user a step, so a failure is ignored.
+                let _: Option<()> = opener.focus().ok();
+            });
+        }
+    });
+    let close = move || {
+        if !busy {
+            on_close.call(());
+        }
+    };
+
+    rsx! {
+        div {
+            class: "modal-backdrop",
+            onclick: move |_| close(),
+            onkeydown: move |event: KeyboardEvent| {
+                if event.key() == Key::Escape {
+                    close();
+                }
+            },
+            // Focusable, so a click inside keeps focus in the dialog and the
+            // backdrop still hears Escape.
+            div {
+                class: if wide { "modal wide" } else { "modal" },
+                role: "dialog",
+                aria_modal: "true",
+                tabindex: "-1",
+                onmounted: move |event| async move {
+                    if focus_on_open {
+                        focus_on_mount(event).await;
+                    }
+                },
+                onclick: move |event| event.stop_propagation(),
+                h2 { "{title}" }
+                {children}
+            }
+        }
+    }
+}
+
+/// Cancel and submit buttons plus the last error, shared by every form.
+#[component]
+pub fn FormActions(
+    submit_label: String,
+    busy: bool,
+    error: Option<String>,
+    on_cancel: EventHandler<()>,
+    #[props(default)] danger: bool,
+    #[props(default)] disabled: bool,
+) -> Element {
+    rsx! {
+        if let Some(message) = error {
+            p { class: "form-error", "{message}" }
+        }
+        div { class: "form-actions",
+            button {
+                class: "secondary",
+                r#type: "button",
+                disabled: busy,
+                onclick: move |_| on_cancel.call(()),
+                "Cancel"
+            }
+            button {
+                class: if danger { "danger" },
+                r#type: "submit",
+                disabled: busy || disabled,
+                "{submit_label}"
+            }
+        }
+    }
+}
+
+/// Asks the user to retype `confirm_text` before a destructive action runs.
+#[component]
+pub fn ConfirmDelete(
+    title: String,
+    confirm_text: String,
+    on_confirm: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+    busy: bool,
+    error: Option<String>,
+) -> Element {
+    let mut typed = use_signal(String::new);
+    let matches = *typed.read() == confirm_text;
+
+    rsx! {
+        form {
+            class: "form",
+            onsubmit: move |event: FormEvent| {
+                event.prevent_default();
+                if matches {
+                    on_confirm.call(());
+                }
+            },
+            p { class: "muted",
+                "This cannot be undone. Type "
+                code { "{confirm_text}" }
+                " to confirm."
+            }
+            input {
+                aria_label: "Confirmation",
+                autocomplete: "off",
+                onmounted: focus_on_mount,
+                value: typed,
+                oninput: move |event| typed.set(event.value()),
+            }
+            FormActions {
+                submit_label: title,
+                busy,
+                error,
+                on_cancel,
+                danger: true,
+                disabled: !matches,
+            }
+        }
+    }
+}
+
+/// A warning and the button that starts a destructive action.
+#[component]
+pub fn DangerZone(
+    warning: String,
+    label: String,
+    disabled: bool,
+    on_click: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "danger-zone",
+            span { "{warning}" }
+            button {
+                class: "danger",
+                disabled,
+                onclick: move |_| on_click.call(()),
+                "{label}"
+            }
+        }
+    }
+}
+
+/// Renders a failed request. A 401 signs the user out, and a 403 only shows
+/// the message.
 #[component]
 pub fn ErrorView(error: ApiError) -> Element {
-    let mut session = use_session();
+    let session = use_session();
     let unauthorized = error == ApiError::Unauthorized;
 
     // Reactive on the prop, because a mounted view can change from another
     // error to a 401 without remounting.
-    use_effect(use_reactive!(|unauthorized| {
-        if !unauthorized {
-            return;
-        }
-        let failed = session.write().take();
-        if let Some(failed) = failed {
-            failed.forget();
+    let _: Effect = use_effect(use_reactive!(|unauthorized| {
+        if unauthorized {
+            end_session(session);
         }
     }));
 
     rsx! {
         div { class: "error-box", "{error}" }
+    }
+}
+
+/// Focuses the element when it mounts. Browsers honor the `autofocus`
+/// attribute only once per page, so a dialog opened later needs this.
+pub async fn focus_on_mount(event: MountedEvent) {
+    // Focus only saves the user a click, so a failure to focus is ignored.
+    let _: Option<()> = event.set_focus(true).await.ok();
+}
+
+/// The element that has focus now, if it can take focus again later.
+fn focused_element() -> Option<HtmlElement> {
+    web_sys::window()?
+        .document()?
+        .active_element()?
+        .dyn_into::<HtmlElement>()
+        .ok()
+}
+
+/// Drops a session the server no longer accepts. The dashboard layout then
+/// redirects to sign-in.
+pub fn end_session(mut session: Signal<Option<Session>>) {
+    let failed = session.write().take();
+    if let Some(failed) = failed {
+        failed.forget();
     }
 }

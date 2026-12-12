@@ -24,6 +24,17 @@
 //! only: the binary starts, resolves its configuration from the
 //! environment, and reaches a serving state.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and drops the values that it does not check with `let _`"
+)]
+
 use assert_cmd::prelude::CommandCargoExt;
 use iggy::prelude::{Client, IggyClientBuilder, UserClient};
 use iggy_binary_protocol::{HEADER_SIZE, PrepareHeader};
@@ -172,7 +183,7 @@ fn given_a_cluster_waiting_for_root_when_terminated_should_exit_successfully() {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
         let output = read_process_output(server.workspace.path());
-        if output.contains("Waiting for root initialization without local credentials.") {
+        if output.contains("Waiting for the primary to initialize the root user.") {
             break;
         }
         assert!(

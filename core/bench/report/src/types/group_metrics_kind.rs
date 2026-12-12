@@ -19,30 +19,37 @@ use crate::actor_kind::ActorKind;
 use derive_more::derive::Display;
 use serde::{Deserialize, Serialize};
 
-/// The kind of group metrics to be displayed
+/// The actors that a group of metrics holds.
 #[derive(Debug, Copy, Clone, Eq, Hash, PartialEq, Serialize, Deserialize, Display)]
 pub enum GroupMetricsKind {
+    /// All producers of the run.
     #[display("Producers")]
     #[serde(rename = "producers")]
     Producers,
+    /// All consumers of the run.
     #[display("Consumers")]
     #[serde(rename = "consumers")]
     Consumers,
+    /// The producers and the consumers together, only in the kinds that run both. The charts
+    /// leave this aggregate out.
     #[display("Producers and Consumers")]
     #[serde(rename = "producers_and_consumers")]
     ProducersAndConsumers,
+    /// All producing consumers of the run.
     #[display("Producing Consumers")]
     #[serde(rename = "producing_consumers")]
     ProducingConsumers,
 }
 
 impl GroupMetricsKind {
-    pub fn actor(&self) -> &str {
+    /// Label of one actor of the group, for "per actor" texts.
+    #[must_use]
+    pub const fn actor(&self) -> &str {
         match self {
-            GroupMetricsKind::Producers => "Producer",
-            GroupMetricsKind::Consumers => "Consumer",
-            GroupMetricsKind::ProducersAndConsumers => "Actor",
-            GroupMetricsKind::ProducingConsumers => "Producing Consumer",
+            Self::Producers => "Producer",
+            Self::Consumers => "Consumer",
+            Self::ProducersAndConsumers => "Actor",
+            Self::ProducingConsumers => "Producing Consumer",
         }
     }
 }

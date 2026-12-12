@@ -132,7 +132,7 @@ async fn given_a_new_topic_when_producers_send_a_burst_should_preserve_order_on_
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     wait_until_payloads_installed(harness, &all_payloads).await;
     disk::wait_for_log_convergence(&data_paths).await;
@@ -211,7 +211,7 @@ async fn poll_payloads(
             &Consumer::default(),
             &PollingStrategy::offset(0),
             PollOptions {
-                count: TOTAL_MESSAGES as u32,
+                count: u32::try_from(TOTAL_MESSAGES).unwrap(),
                 ..PollOptions::default()
             },
         )

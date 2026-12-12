@@ -30,45 +30,72 @@ const END_TIMESTAMP: &str = "end-timestamp";
 const MAX_TIMESTAMP: &str = "max-timestamp";
 const SIZE: &str = "size";
 const BLAKE3: &str = "blake3";
+const AFTER_GAP: &str = "after-gap";
+const AFTER_GAP_SET: &str = "1";
 
 /// What the user metadata of a segment's `.log` object records, so a listing
 /// plus HEAD rebuilds the segment's metadata without a download.
 ///
 /// Every field is one entry: integers in decimal, the hash in lowercase hex,
 /// next to a `metadata-version` entry. A reader ignores names it does not
-/// know, so a writer can add entries without a new version.
+/// know, so a writer can add entries without a new version. The `after-gap`
+/// entry is one: it is written only for a segment that starts after a gap,
+/// and a segment without it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentMetadata {
+    /// The offset of the segment's first message.
     pub start_offset: u64,
     /// The offset of the segment's last message.
     pub end_offset: u64,
     /// Microseconds since the Unix epoch, as the segment records it, like the
     /// other two timestamps.
     pub start_timestamp: u64,
+    /// The timestamp of the segment's last message.
     pub end_timestamp: u64,
+    /// The highest timestamp of the segment's messages, which retention
+    /// compares with the expiry.
     pub max_timestamp: u64,
     /// The segment's committed size, which is the object's size.
     pub size: u64,
     /// BLAKE3 of the object's bytes: the hash that the chain file records
     /// for the segment, taken on the commit path or from disk.
     pub hash: [u8; SEGMENT_HASH_LEN],
+    /// The log holds no offset between the segment before this one and
+    /// `start_offset`: the segment's first batch says the log continues
+    /// there. A reader that finds no object for those offsets takes that as
+    /// a gap, and not as a lost object.
+    pub starts_after_gap: bool,
 }
 
+/// Why the user metadata of an object is not a [`SegmentMetadata`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SegmentMetadataError {
+    /// An entry that the version needs is missing. It holds the entry's
+    /// name.
     #[error("segment metadata has no {0:?} entry")]
     Missing(&'static str),
+    /// An entry that does not hold a value of its form.
     #[error("segment metadata entry {name:?} holds {value:?}, not {expected}")]
     Invalid {
+        /// The name of the entry.
         name: &'static str,
+        /// What the entry holds.
         value: String,
         /// The form that the entry takes.
         expected: &'static str,
     },
+    /// The `metadata-version` entry names a version that this build does not
+    /// read. It holds the entry's value.
     #[error("segment metadata version {0:?} is not supported")]
     UnsupportedVersion(String),
+    /// The last offset is below the first.
     #[error("segment metadata ends at offset {end_offset}, before it starts at {start_offset}")]
-    ReversedOffsets { start_offset: u64, end_offset: u64 },
+    ReversedOffsets {
+        /// The `start-offset` entry.
+        start_offset: u64,
+        /// The `end-offset` entry.
+        end_offset: u64,
+    },
 }
 
 impl From<&SegmentMetadata> for UserMetadata {
@@ -84,6 +111,11 @@ impl From<&SegmentMetadata> for UserMetadata {
             (BLAKE3, hex::encode(metadata.hash)),
         ]
         .into_iter()
+        .chain(
+            metadata
+                .starts_after_gap
+                .then(|| (AFTER_GAP, AFTER_GAP_SET.to_owned())),
+        )
         .map(|(name, value)| (name.to_owned(), value))
         .collect()
     }
@@ -105,6 +137,11 @@ impl TryFrom<&UserMetadata> for SegmentMetadata {
             max_timestamp: integer(metadata, MAX_TIMESTAMP)?,
             size: integer(metadata, SIZE)?,
             hash: hash(metadata, BLAKE3)?,
+            starts_after_gap: match metadata.get(AFTER_GAP).map(String::as_str) {
+                None => false,
+                Some(AFTER_GAP_SET) => true,
+                Some(value) => return Err(invalid(AFTER_GAP, value, "1 when present")),
+            },
         };
         if decoded.end_offset < decoded.start_offset {
             return Err(SegmentMetadataError::ReversedOffsets {
@@ -157,6 +194,10 @@ fn invalid(name: &'static str, value: &str, expected: &'static str) -> SegmentMe
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::store::validate_metadata;
@@ -169,6 +210,7 @@ mod tests {
         max_timestamp: 1_762_000_360_000_001,
         size: 1_073_741_824,
         hash: [0xab; SEGMENT_HASH_LEN],
+        starts_after_gap: false,
     };
 
     #[test]
@@ -200,6 +242,7 @@ mod tests {
             max_timestamp: u64::MAX,
             size: u64::MAX,
             hash: [0xff; SEGMENT_HASH_LEN],
+            starts_after_gap: false,
         };
         let encoded = UserMetadata::from(&extreme);
 
@@ -278,6 +321,40 @@ mod tests {
             decode("blake3", "ab"),
             r#"segment metadata entry "blake3" holds "ab", not 64 hex digits"#
         );
+    }
+
+    #[test]
+    fn given_a_segment_that_starts_after_a_gap_when_encoding_should_add_one_entry_and_round_trip() {
+        let after_gap = SegmentMetadata {
+            starts_after_gap: true,
+            ..SEGMENT
+        };
+        let encoded = UserMetadata::from(&after_gap);
+
+        assert!(validate_metadata(&encoded).is_ok());
+        assert_eq!(encoded["after-gap"], "1");
+        assert_eq!(SegmentMetadata::try_from(&encoded), Ok(after_gap));
+        // The entries an earlier build wrote: it knew no gap.
+        assert!(!UserMetadata::from(&SEGMENT).contains_key("after-gap"));
+    }
+
+    #[test]
+    fn given_an_after_gap_entry_of_another_value_when_decoding_should_refuse() {
+        for value in ["", "0", "true"] {
+            let mut encoded = UserMetadata::from(&SEGMENT);
+            encoded.insert("after-gap".to_owned(), value.to_owned());
+
+            assert!(
+                matches!(
+                    SegmentMetadata::try_from(&encoded),
+                    Err(SegmentMetadataError::Invalid {
+                        name: "after-gap",
+                        ..
+                    })
+                ),
+                "after-gap = {value:?}"
+            );
+        }
     }
 
     #[test]

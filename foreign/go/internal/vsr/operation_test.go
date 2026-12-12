@@ -53,6 +53,7 @@ func TestOperationForCode_ResolvesTheReplicatedTable(t *testing.T) {
 		{code: command.LeaveGroupCode, want: OperationLeaveConsumerGroup},
 		{code: command.UpdateResourceCode, want: OperationUpdateResource},
 		{code: command.RetireGeoOriginCode, want: OperationRetireGeoOrigin},
+		{code: command.ManageClusterCode, want: OperationManageCluster},
 	}
 	require.Len(t, tests, len(replicatedOperation), "every replicated entry is covered")
 	for _, test := range tests {
@@ -78,6 +79,7 @@ func TestOperationForCode_FallsBackToNonReplicated(t *testing.T) {
 		command.GetSnapshotFileCode,
 		command.GetClusterMetadataCode,
 		command.GetMetadataChangesCode,
+		command.GetClusterIdentityCode,
 		command.PollMessagesCode,
 		command.GetOffsetCode,
 		command.GetStreamCode,
@@ -113,7 +115,7 @@ func TestIsKnownOperation_RejectsUndeclaredDiscriminants(t *testing.T) {
 		assert.True(t, IsKnownOperation(operation), "operation %d", operation)
 	}
 
-	undeclared := []Operation{4, 63, 69, 77, 127, 129, 131, 133, 135, 142, 152, 159, 163, 164, 165, 255}
+	undeclared := []Operation{4, 63, 69, 80, 127, 129, 131, 133, 135, 142, 153, 159, 163, 164, 165, 255}
 	for _, operation := range undeclared {
 		assert.False(t, IsKnownOperation(operation), "operation %d", operation)
 	}
@@ -125,6 +127,9 @@ func TestIsInternal_CoversTheInternalBandOnly(t *testing.T) {
 	assert.True(t, IsInternal(OperationUpdateTopicResolved))
 	assert.True(t, IsInternal(OperationRewrapStreamKeys))
 	assert.True(t, IsInternal(OperationShadowTopic))
+	assert.True(t, IsInternal(OperationManageClusterResolved))
+	assert.True(t, IsInternal(OperationBindClusterNode))
+	assert.False(t, IsInternal(OperationManageCluster))
 	assert.False(t, IsInternal(OperationUpdateResource))
 	assert.False(t, IsInternal(OperationLogout))
 	assert.False(t, IsInternal(OperationCreateStream))
@@ -144,6 +149,7 @@ func TestIsMetadata_ExcludesDeleteSegments(t *testing.T) {
 		OperationLeaveConsumerGroup,
 		OperationUpdateResource,
 		OperationRetireGeoOrigin,
+		OperationManageCluster,
 		OperationUpdateStreamResolved,
 		OperationUpdateUserResolved,
 	}

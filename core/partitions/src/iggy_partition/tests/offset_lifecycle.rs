@@ -465,6 +465,8 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
         producers: Vec::new(),
@@ -561,10 +563,12 @@ async fn given_in_flight_sealed_poll_when_state_is_installed_should_wipe_its_rea
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
         cut: false,
         deadline: None,
         bytes_per_message: None,
         widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
             start_offset: 0,
@@ -688,6 +692,8 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let offered_state = crate::state_transfer::ConsumerOffsetsWire {
         producers: Vec::new(),

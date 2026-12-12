@@ -140,6 +140,12 @@ spec:
 {{- if .Values.kafka.autoCreateTopics.enabled }}
             - name: IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED
               value: "true"
+{{- end }}
+{{- /* Never both names: the gateway does not start when they hold different counts. */}}
+{{- if .Values.kafka.topicPartitions }}
+            - name: IGGY_KAFKA_TOPIC_PARTITIONS
+              value: {{ .Values.kafka.topicPartitions | quote }}
+{{- else if .Values.kafka.autoCreateTopics.enabled }}
             - name: IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS
               value: {{ .Values.kafka.autoCreateTopics.partitions | quote }}
 {{- end }}

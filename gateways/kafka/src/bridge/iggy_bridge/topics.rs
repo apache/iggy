@@ -21,22 +21,27 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use iggy::prelude::{
-    Identifier, IggyClient, IggyError, PartitionClient, StreamClient, StreamCreateOptions, Topic,
-    TopicClient, TopicDetails,
+    Identifier, IggyClient, IggyError, PartitionClient, ResourceOptions, StreamClient,
+    StreamCreateOptions, StreamDetails, Topic, TopicClient, TopicCreateOptions, TopicDetails,
+    TopicType,
 };
 use kafka_protocol::protocol::StrBytes;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
 
+use super::shadows::list_shadows;
 use super::{IggyBridge, REQUEST_TIMEOUT, metadata_write_on, with_request_timeout};
 use crate::bridge::error::BridgeError;
-use crate::bridge::topic_map::validate_kafka_topic_name;
+use crate::bridge::topic_map::{
+    CONSUMER_OFFSETS_TOPIC, IggyNames, SHADOW_STREAM_PREFIX, ShadowCandidate, Shadows,
+    validate_geo_kafka_topic_name, validate_kafka_topic_name,
+};
 use crate::bridge::topic_settings::{
     KafkaTopicSettings, TopicConfigSnapshot, TopicConfigUpdate, replication_factor_of,
 };
 
-/// Partitions of a topic whose creator leaves the count to the broker: Kafka's own
-/// `num.partitions` default.
+/// Kafka's own `num.partitions` default: the partitions of a topic whose creator leaves the count
+/// to the broker, while no operator set `IGGY_KAFKA_TOPIC_PARTITIONS`.
 pub const DEFAULT_TOPIC_PARTITIONS: u32 = 1;
 
 /// Iggy's own server-side cap on the partitions one create or one add names
@@ -62,8 +67,10 @@ const AUTO_CREATE_LIMIT: std::time::Duration = REQUEST_TIMEOUT.saturating_mul(4)
 pub enum TopicCreationOutcome {
     /// Created, with the replication factor Iggy stored, the server default included.
     Created {
+        /// `None` when Iggy stored no replication factor.
         replication_factor: Option<u32>,
     },
+    /// The topic existed before the call, whatever its settings.
     AlreadyExists,
 }
 
@@ -76,10 +83,22 @@ pub enum TopicCreationOutcome {
 /// name for each entry, which `TopicDetails` alone (just the raw Iggy-side name) cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KafkaTopicMetadata {
+    /// The Kafka name of the topic.
     pub kafka_topic: String,
+    /// The partitions of the topic in Iggy.
     pub partitions_count: u32,
     /// The replication factor Iggy stored, or `None` for a topic created before Iggy stored one.
     pub replication_factor: Option<u32>,
+    /// A geo topic or a shadow. Another datacenter can move the offsets of its groups.
+    pub geo: bool,
+}
+
+/// What [`IggyBridge::names_from_iggy`] found.
+struct FreshNames {
+    names: IggyNames,
+    /// The datacenter of the shadow stream that the name's `<origin>.` points at, when Iggy holds
+    /// that stream but not this topic in it. A create of the name is refused.
+    reserved_by: Option<String>,
 }
 
 /// [`IggyBridge::list_kafka_topics`], with the override topics that it leaves out because the
@@ -112,8 +131,9 @@ impl IggyBridge {
     ///
     /// `partition_count` is `u32`, so it cannot carry Kafka's own `CreateTopics` sentinel
     /// (`num_partitions == -1`, KIP-464 "use the broker default" - `protocol/responses.rs`
-    /// already accepts that sentinel at the wire-validation layer). The broker default is for
-    /// the first caller with a real Kafka request (`Metadata` or `CreateTopics`) to decide.
+    /// already accepts that sentinel at the wire-validation layer). The caller with a real Kafka
+    /// request (`Metadata` or `CreateTopics`) passes the broker default,
+    /// [`TopicDefaults::partition_count`](crate::bridge::TopicDefaults::partition_count).
     ///
     /// No caching: every call pays a stream-create attempt (`ensure_stream`) and a
     /// `get_topic` (two round trips once both already exist), even for a topic this same bridge
@@ -145,9 +165,13 @@ impl IggyBridge {
                 kafka_topic: kafka_topic.to_string(),
             });
         }
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
-        let stream_id = ensure_stream(&self.client, stream_name).await?;
-        self.ensure_topic(&stream_id, topic_name, kafka_topic, partition_count)
+        self.refuse_internal(kafka_topic)?;
+        let fresh = self.names_from_iggy(&self.client, kafka_topic).await?;
+        if let Some(origin) = fresh.names.origin.or(fresh.reserved_by) {
+            return Err(shadow_topic(kafka_topic, &origin));
+        }
+        let stream_id = ensure_stream(&self.client, &fresh.names.stream).await?;
+        self.ensure_topic(&stream_id, &fresh.names.topic, kafka_topic, partition_count)
             .await?;
         Ok(())
     }
@@ -266,9 +290,11 @@ impl IggyBridge {
     /// connectivity/auth failures.
     pub async fn delete_kafka_topic(&self, kafka_topic: &str) -> Result<(), BridgeError> {
         validate_kafka_topic_name("kafka_topic", kafka_topic)?;
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
-        let stream_id = Identifier::named(stream_name).map_err(BridgeError::Iggy)?;
-        let topic_id = Identifier::named(topic_name).map_err(BridgeError::Iggy)?;
+        // Iggy lets a client delete a shadow once its origin retires. Kafka still lists it
+        // read-only, so the gateway refuses it itself.
+        let names = self.writable_names(kafka_topic).await?;
+        let stream_id = Identifier::named(&names.stream).map_err(BridgeError::Iggy)?;
+        let topic_id = Identifier::named(&names.topic).map_err(BridgeError::Iggy)?;
         self.metadata_write(|| self.client.delete_topic(&stream_id, &topic_id))
             .await
     }
@@ -304,15 +330,18 @@ impl IggyBridge {
                 kafka_topic: kafka_topic.to_string(),
             });
         }
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
-        let stream_id = Identifier::named(stream_name).map_err(BridgeError::Iggy)?;
-        let topic_id = Identifier::named(topic_name).map_err(BridgeError::Iggy)?;
+        let names = self.writable_names(kafka_topic).await?;
+        let stream_id = Identifier::named(&names.stream).map_err(BridgeError::Iggy)?;
+        let topic_id = Identifier::named(&names.topic).map_err(BridgeError::Iggy)?;
         self.metadata_write(|| {
             self.client
                 .create_partitions(&stream_id, &topic_id, partitions_count)
         })
         .await?;
-        info!("added {partitions_count} partitions to Iggy topic '{topic_name}'");
+        info!(
+            "added {partitions_count} partitions to Iggy topic '{}'",
+            names.topic
+        );
         Ok(())
     }
 
@@ -341,14 +370,65 @@ impl IggyBridge {
         client: &IggyClient,
         kafka_topic: &str,
     ) -> Result<Option<TopicDetails>, BridgeError> {
+        Ok(self.read_kafka_topic_on(client, kafka_topic).await?.1)
+    }
+
+    /// [`Self::get_kafka_topic`], with the names it read. A shadow's carry its origin.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get_kafka_topic`].
+    pub async fn read_kafka_topic(
+        &self,
+        kafka_topic: &str,
+    ) -> Result<(IggyNames, Option<TopicDetails>), BridgeError> {
+        self.read_kafka_topic_on(&self.client, kafka_topic).await
+    }
+
+    async fn read_kafka_topic_on(
+        &self,
+        client: &IggyClient,
+        kafka_topic: &str,
+    ) -> Result<(IggyNames, Option<TopicDetails>), BridgeError> {
         validate_kafka_topic_name("kafka_topic", kafka_topic)?;
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
-        let stream_id = Identifier::named(stream_name).map_err(BridgeError::Iggy)?;
-        let topic_id = Identifier::named(topic_name).map_err(BridgeError::Iggy)?;
-        // No separate get_stream probe: get_topic already answers Ok(None) when the stream
-        // itself is missing (see high_watermarks' own doc on this same fact), so a probe first
-        // would just pay a second round trip to learn something this one call already tells us.
-        with_request_timeout(client.get_topic(&stream_id, &topic_id)).await
+        let names = self.names_from_iggy(client, kafka_topic).await?.names;
+        let topic = named_topic(client, &names).await?;
+        Ok((names, topic))
+    }
+
+    /// Runs the checks of a create of `kafka_topic` with `settings` that need Iggy, and creates
+    /// nothing. `true` when the topic exists, a shadow among them.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::ShadowTopic`] for the name of a shadow that Iggy does not hold.
+    /// [`BridgeError::InvalidKafkaTopicName`] for a geo topic name too long for its shadows.
+    /// `FeatureUnavailable` for a geo topic in an encrypted stream, as Iggy refuses it. Else as
+    /// [`Self::get_kafka_topic`].
+    pub async fn check_kafka_topic_create(
+        &self,
+        kafka_topic: &str,
+        settings: &KafkaTopicSettings,
+    ) -> Result<bool, BridgeError> {
+        validate_kafka_topic_name("kafka_topic", kafka_topic)?;
+        let geo = settings.topic_type == Some(TopicType::Geo);
+        if geo {
+            validate_geo_kafka_topic_name(kafka_topic)?;
+        }
+        let fresh = self.names_from_iggy(&self.client, kafka_topic).await?;
+        if named_topic(&self.client, &fresh.names).await?.is_some() {
+            return Ok(true);
+        }
+        if let Some(origin) = fresh.names.origin.or(fresh.reserved_by) {
+            return Err(shadow_topic(kafka_topic, &origin));
+        }
+        if geo {
+            let stream = named_stream(&self.client, &fresh.names.stream).await?;
+            if stream.is_some_and(|stream| stream.encryption_key_fingerprint().is_some()) {
+                return Err(BridgeError::Iggy(IggyError::FeatureUnavailable));
+            }
+        }
+        Ok(false)
     }
 
     /// Writes `update` to the Iggy topic backing `kafka_topic`: the expiry, the size cap, or both,
@@ -371,9 +451,9 @@ impl IggyBridge {
         if update.is_empty() {
             return Ok(());
         }
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
-        let stream_id = Identifier::named(stream_name).map_err(BridgeError::Iggy)?;
-        let topic_id = Identifier::named(topic_name).map_err(BridgeError::Iggy)?;
+        let names = self.writable_names(kafka_topic).await?;
+        let stream_id = Identifier::named(&names.stream).map_err(BridgeError::Iggy)?;
+        let topic_id = Identifier::named(&names.topic).map_err(BridgeError::Iggy)?;
         let options = update.options();
         self.metadata_write(|| self.client.update_topic(&stream_id, &topic_id, &options))
             .await
@@ -405,53 +485,52 @@ impl IggyBridge {
         &self,
         kafka_topics: &[StrBytes],
     ) -> Result<Vec<(StrBytes, Option<KafkaTopicMetadata>)>, BridgeError> {
-        let resolved: Vec<(StrBytes, String, String)> = kafka_topics
+        let mut resolved: Vec<(StrBytes, IggyNames)> = Vec::with_capacity(kafka_topics.len());
+        for kafka_topic in kafka_topics {
+            let names = match self.iggy_names(kafka_topic.as_str()) {
+                Ok(names) => names,
+                Err(BridgeError::ShadowsLoading { .. }) => {
+                    self.names_from_iggy(&self.client, kafka_topic.as_str())
+                        .await?
+                        .names
+                }
+                Err(error) => return Err(error),
+            };
+            resolved.push((kafka_topic.clone(), names));
+        }
+
+        let distinct_streams: HashSet<&str> = resolved
             .iter()
-            .map(|kafka_topic| {
-                let (stream_name, topic_name) =
-                    self.config.topic_mapping.resolve(kafka_topic.as_str());
-                (
-                    kafka_topic.clone(),
-                    stream_name.to_string(),
-                    topic_name.to_string(),
-                )
-            })
+            .map(|(_, names)| names.stream.as_str())
             .collect();
 
-        let distinct_streams: HashSet<String> = resolved
-            .iter()
-            .map(|(_, stream_name, _)| stream_name.clone())
-            .collect();
-
-        let mut topics_by_stream: HashMap<String, HashMap<String, (u32, Option<u32>)>> =
+        let mut topics_by_stream: HashMap<&str, HashMap<String, KafkaTopicMetadata>> =
             HashMap::with_capacity(distinct_streams.len());
         for stream_name in distinct_streams {
-            let stream_id = Identifier::named(&stream_name).map_err(BridgeError::Iggy)?;
+            let stream_id = Identifier::named(stream_name).map_err(BridgeError::Iggy)?;
             let topics = with_request_timeout(self.client.get_topics(&stream_id)).await?;
             let by_name = topics
                 .into_iter()
                 .map(|topic| {
-                    let replication_factor = replication_factor_of(&topic.options);
-                    (topic.name, (topic.partitions_count, replication_factor))
+                    let metadata = listed_topic(String::new(), &topic);
+                    (topic.name, metadata)
                 })
                 .collect();
-            topics_by_stream.insert(stream_name, by_name);
+            let _: Option<HashMap<String, KafkaTopicMetadata>> =
+                topics_by_stream.insert(stream_name, by_name);
         }
 
         Ok(resolved
-            .into_iter()
-            .map(|(kafka_topic, stream_name, topic_name)| {
+            .iter()
+            .map(|(kafka_topic, names)| {
                 let metadata = topics_by_stream
-                    .get(&stream_name)
-                    .and_then(|topics| topics.get(&topic_name))
-                    .map(
-                        |&(partitions_count, replication_factor)| KafkaTopicMetadata {
-                            kafka_topic: kafka_topic.as_str().to_string(),
-                            partitions_count,
-                            replication_factor,
-                        },
-                    );
-                (kafka_topic, metadata)
+                    .get(names.stream.as_str())
+                    .and_then(|topics| topics.get(&names.topic))
+                    .map(|found| KafkaTopicMetadata {
+                        kafka_topic: kafka_topic.as_str().to_string(),
+                        ..found.clone()
+                    });
+                (kafka_topic.clone(), metadata)
             })
             .collect())
     }
@@ -500,10 +579,10 @@ impl IggyBridge {
 
     /// [`Self::create_kafka_topic`] on a client of its own, for `Metadata`'s auto topic creation.
     ///
-    /// Not the admin client: the SDK runs one request at a time per client, so creations queued
-    /// behind a slow Iggy would hold every Metadata lookup and `CreateTopics` behind them. A call
-    /// that times out drops this client, so the next creation dials a new one instead of queueing
-    /// behind the exchange that is still pending.
+    /// Not the admin client: a creation is a metadata write, and the SDK runs one metadata write
+    /// at a time per client, so creations queued behind a slow Iggy would hold every
+    /// `CreateTopics` behind them. A call that times out drops this client, so the next creation
+    /// dials a new one instead of waiting behind the write that is still pending.
     ///
     /// # Errors
     ///
@@ -545,7 +624,30 @@ impl IggyBridge {
                 kafka_topic: kafka_topic.to_string(),
             });
         }
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
+        if settings.topic_type == Some(TopicType::Geo) {
+            validate_geo_kafka_topic_name(kafka_topic)?;
+        }
+        let fresh = self.names_from_iggy(client, kafka_topic).await?;
+        if self.is_consumer_offsets(kafka_topic) {
+            // The gateway alone creates it, at startup. Kafka answers a create of it that exists.
+            return match named_topic(client, &fresh.names).await? {
+                Some(_) => Ok(TopicCreationOutcome::AlreadyExists),
+                None => Err(BridgeError::InternalTopic {
+                    kafka_topic: kafka_topic.to_string(),
+                }),
+            };
+        }
+        if let Some(origin) = &fresh.names.origin {
+            // Tools that make sure a topic exists take this answer for a shadow that Iggy holds.
+            return match named_topic(client, &fresh.names).await? {
+                Some(_) => Ok(TopicCreationOutcome::AlreadyExists),
+                None => Err(shadow_topic(kafka_topic, origin)),
+            };
+        }
+        if let Some(origin) = &fresh.reserved_by {
+            return Err(shadow_topic(kafka_topic, origin));
+        }
+        let (stream_name, topic_name) = (fresh.names.stream.as_str(), fresh.names.topic.as_str());
         let stream_id = Identifier::named(stream_name).map_err(BridgeError::Iggy)?;
 
         let options = settings.create_options(partition_count, &self.config.topic_defaults);
@@ -558,7 +660,7 @@ impl IggyBridge {
             Err(BridgeError::Iggy(
                 IggyError::StreamIdNotFound(_) | IggyError::StreamNameNotFound(_),
             )) => {
-                ensure_stream(client, stream_name).await?;
+                let _: Identifier = ensure_stream(client, stream_name).await?;
                 create_topic().await
             }
             created => created,
@@ -627,23 +729,30 @@ impl IggyBridge {
         &self,
         client: &IggyClient,
     ) -> Result<KafkaTopicListing, BridgeError> {
-        let default_stream = self.config.topic_mapping.default_stream();
+        let mapping = &self.config.topic_mapping;
+        let shadows = self.shadows_on(client).await?;
+        let default_stream = mapping.default_stream();
         let mut default_stream_override_targets: HashSet<&str> = HashSet::new();
         let mut override_keys: HashSet<&str> = HashSet::new();
+        let mut listed: HashSet<String> = HashSet::new();
         let mut results = Vec::new();
         let mut unreadable = Vec::new();
 
-        for (kafka_topic, over) in self.config.topic_mapping.overrides() {
-            override_keys.insert(kafka_topic);
+        for (kafka_topic, over) in mapping.overrides() {
+            let _: bool = override_keys.insert(kafka_topic);
             if over.stream == default_stream {
-                default_stream_override_targets.insert(over.topic.as_str());
+                let _: bool = default_stream_override_targets.insert(over.topic.as_str());
             }
-            match self.get_kafka_topic_on(client, kafka_topic).await {
-                Ok(Some(details)) => results.push(KafkaTopicMetadata {
-                    kafka_topic: kafka_topic.to_string(),
-                    partitions_count: details.partitions_count,
-                    replication_factor: replication_factor_of(&details.options),
-                }),
+            let names = mapping.resolve_name(kafka_topic, &shadows);
+            if (names.stream.as_str(), names.topic.as_str()) != (&over.stream, &over.topic) {
+                debug!("skipping override '{kafka_topic}' in Metadata: a shadow takes its name");
+                continue;
+            }
+            match named_topic(client, &names).await {
+                Ok(Some(details)) => {
+                    let _: bool = listed.insert(kafka_topic.to_string());
+                    results.push(listed_topic(kafka_topic.to_string(), &details));
+                }
                 Ok(None) => {}
                 // One override naming a topic this caller (the bridge user) can't read must not
                 // abort every other topic's listing - real Kafka's own DescribeTopics skips a
@@ -671,8 +780,10 @@ impl IggyBridge {
         // should still see its topics listed.
         let topics = with_request_timeout(client.get_topics(&default_stream_id)).await?;
         for topic in topics {
+            // The gateway's own `__consumer_offsets` takes the name, as an override does.
             if default_stream_override_targets.contains(topic.name.as_str())
                 || override_keys.contains(topic.name.as_str())
+                || mapping.is_consumer_offsets(&topic.name)
             {
                 continue;
             }
@@ -687,12 +798,34 @@ impl IggyBridge {
                 );
                 continue;
             }
-            let replication_factor = replication_factor_of(&topic.options);
-            results.push(KafkaTopicMetadata {
-                kafka_topic: topic.name,
-                partitions_count: topic.partitions_count,
-                replication_factor,
-            });
+            if mapping.resolve_name(&topic.name, &shadows).origin.is_some() {
+                debug!(
+                    "skipping Iggy topic '{}' in Metadata: a shadow takes its name",
+                    topic.name
+                );
+                continue;
+            }
+            let _: bool = listed.insert(topic.name.clone());
+            results.push(listed_topic(topic.name.clone(), &topic));
+        }
+        self.list_shadow_topics(client, &shadows, &listed, &mut results)
+            .await?;
+        if mapping.serves_consumer_offsets() {
+            let names = mapping.resolve_name(CONSUMER_OFFSETS_TOPIC, &shadows);
+            match named_topic(client, &names).await {
+                Ok(Some(details)) => {
+                    results.push(listed_topic(CONSUMER_OFFSETS_TOPIC.to_string(), &details));
+                }
+                Ok(None) => {}
+                // As an override the bridge user may not read.
+                Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
+                    debug!(
+                        "skipping {CONSUMER_OFFSETS_TOPIC} in Metadata: unauthorized to read it"
+                    );
+                    unreadable.push(CONSUMER_OFFSETS_TOPIC.to_string());
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         Ok(KafkaTopicListing {
@@ -700,6 +833,250 @@ impl IggyBridge {
             unreadable,
         })
     }
+
+    /// Adds to `results` each topic of a shadow stream that a Kafka name lists and `listed` does
+    /// not hold yet: the copies of the geo topics that other datacenters write.
+    async fn list_shadow_topics(
+        &self,
+        client: &IggyClient,
+        shadows: &Shadows,
+        listed: &HashSet<String>,
+        results: &mut Vec<KafkaTopicMetadata>,
+    ) -> Result<(), BridgeError> {
+        let mapping = &self.config.topic_mapping;
+        let mut streams: Vec<(&str, &str)> = shadows
+            .streams()
+            .filter(|(stream, origin)| mapping.lists_shadow_stream(stream, origin))
+            .collect();
+        streams.sort_unstable();
+        for (stream, origin) in streams {
+            let stream_id = Identifier::named(stream).map_err(BridgeError::Iggy)?;
+            let topics = match with_request_timeout(client.get_topics(&stream_id)).await {
+                Ok(topics) => topics,
+                Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
+                    debug!(
+                        "skipping shadow stream '{stream}' in Metadata: caller is unauthorized to read it"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for topic in topics {
+                let Some(kafka_topic) = mapping.shadow_kafka_topic(stream, origin, &topic.name)
+                else {
+                    debug!(
+                        "skipping shadow '{stream}/{}' in Metadata: no valid Kafka name lists it",
+                        topic.name
+                    );
+                    continue;
+                };
+                if !listed.contains(&kafka_topic) {
+                    results.push(listed_topic(kafka_topic, &topic));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The Iggy names of `kafka_topic`, by the shadows that the bridge last saw.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::ShadowsLoading`] for a name that can name a shadow, before the bridge read
+    /// the shadows.
+    pub(crate) fn iggy_names(&self, kafka_topic: &str) -> Result<IggyNames, BridgeError> {
+        let mapping = &self.config.topic_mapping;
+        if !mapping.needs_shadows(kafka_topic) {
+            return Ok(mapping.resolve_name(kafka_topic, &Shadows::default()));
+        }
+        let shadows = self
+            .shadows
+            .get()
+            .ok_or_else(|| BridgeError::ShadowsLoading {
+                kafka_topic: kafka_topic.to_string(),
+            })?;
+        Ok(mapping.resolve_name(kafka_topic, &shadows))
+    }
+
+    /// The Iggy names of `kafka_topic` by what Iggy holds now, read on `client`. A write resolves
+    /// with this, so it never acts on shadows that the bridge saw a while ago. Costs a call only
+    /// for a name that can name a shadow.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::Iggy`] or [`BridgeError::Timeout`] when a read fails. The write then fails
+    /// too.
+    async fn names_from_iggy(
+        &self,
+        client: &IggyClient,
+        kafka_topic: &str,
+    ) -> Result<FreshNames, BridgeError> {
+        let mapping = &self.config.topic_mapping;
+        if !mapping.needs_shadows(kafka_topic) {
+            return Ok(FreshNames {
+                names: mapping.resolve_name(kafka_topic, &Shadows::default()),
+                reserved_by: None,
+            });
+        }
+        let reserved_by = match mapping.shadow_candidate(kafka_topic) {
+            Some(candidate) => match candidate_stream(client, &candidate).await? {
+                Some(stream)
+                    if stream
+                        .topics
+                        .iter()
+                        .any(|topic| topic.name == candidate.topic) =>
+                {
+                    return Ok(FreshNames {
+                        names: candidate.names(),
+                        reserved_by: None,
+                    });
+                }
+                Some(_) => Some(candidate.origin.to_string()),
+                None => None,
+            },
+            None => None,
+        };
+        let (stream, topic) = mapping.resolve(kafka_topic);
+        let origin = if stream.starts_with(SHADOW_STREAM_PREFIX) {
+            named_stream(client, stream)
+                .await?
+                .and_then(|details| details.shadow_origin())
+        } else {
+            None
+        };
+        Ok(FreshNames {
+            names: IggyNames {
+                stream: stream.to_string(),
+                topic: topic.to_string(),
+                origin,
+            },
+            reserved_by,
+        })
+    }
+
+    /// The Iggy names of `kafka_topic` for a write. Refuses a shadow.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::ShadowTopic`] for a shadow, else as [`Self::names_from_iggy`].
+    async fn writable_names(&self, kafka_topic: &str) -> Result<IggyNames, BridgeError> {
+        self.refuse_internal(kafka_topic)?;
+        let names = self.names_from_iggy(&self.client, kafka_topic).await?.names;
+        match &names.origin {
+            Some(origin) => Err(shadow_topic(kafka_topic, origin)),
+            None => Ok(names),
+        }
+    }
+
+    /// Refuses a write to `__consumer_offsets` while the gateway serves it: deleting it,
+    /// growing it, changing its settings or appending to it from a Kafka client.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::InternalTopic`] for that topic.
+    pub fn refuse_internal(&self, kafka_topic: &str) -> Result<(), BridgeError> {
+        if self.is_consumer_offsets(kafka_topic) {
+            return Err(BridgeError::InternalTopic {
+                kafka_topic: kafka_topic.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Self::names_from_iggy`] on the admin client, by `deadline`.
+    pub(crate) async fn names_by(
+        &self,
+        kafka_topic: &str,
+        deadline: Instant,
+    ) -> Result<IggyNames, BridgeError> {
+        timeout_at(deadline, self.names_from_iggy(&self.client, kafka_topic))
+            .await
+            .map_err(|_elapsed| BridgeError::Timeout)?
+            .map(|fresh| fresh.names)
+    }
+
+    /// The shadows that the bridge last saw, or a listing on `client` before it saw any. The
+    /// listing stays out of name resolution: the bridge user may not see every shadow.
+    async fn shadows_on(&self, client: &IggyClient) -> Result<Arc<Shadows>, BridgeError> {
+        match self.shadows.get() {
+            Some(shadows) => Ok(shadows),
+            None => list_shadows(client).await.map(Arc::new),
+        }
+    }
+}
+
+/// The refusal of a write to a shadow, or of a create of a name that a shadow would take.
+fn shadow_topic(kafka_topic: &str, origin: &str) -> BridgeError {
+    BridgeError::ShadowTopic {
+        kafka_topic: kafka_topic.to_string(),
+        origin: origin.to_string(),
+    }
+}
+
+/// `topic` as a listing names it, under `kafka_topic`.
+fn listed_topic(kafka_topic: String, topic: &impl ListedTopic) -> KafkaTopicMetadata {
+    KafkaTopicMetadata {
+        kafka_topic,
+        partitions_count: topic.partitions_count(),
+        replication_factor: replication_factor_of(topic.options()),
+        geo: TopicCreateOptions::from_resource_options(topic.options()).is_geo(),
+    }
+}
+
+/// What a listing reads of a topic, from a list or from a lookup.
+trait ListedTopic {
+    fn partitions_count(&self) -> u32;
+    fn options(&self) -> &ResourceOptions;
+}
+
+impl ListedTopic for Topic {
+    fn partitions_count(&self) -> u32 {
+        self.partitions_count
+    }
+
+    fn options(&self) -> &ResourceOptions {
+        &self.options
+    }
+}
+
+impl ListedTopic for TopicDetails {
+    fn partitions_count(&self) -> u32 {
+        self.partitions_count
+    }
+
+    fn options(&self) -> &ResourceOptions {
+        &self.options
+    }
+}
+
+/// Topic `names` on `client`. `None` when the topic or its stream is missing.
+async fn named_topic(
+    client: &IggyClient,
+    names: &IggyNames,
+) -> Result<Option<TopicDetails>, BridgeError> {
+    let stream_id = Identifier::named(&names.stream).map_err(BridgeError::Iggy)?;
+    let topic_id = Identifier::named(&names.topic).map_err(BridgeError::Iggy)?;
+    // get_topic already answers Ok(None) when the stream itself is missing.
+    with_request_timeout(client.get_topic(&stream_id, &topic_id)).await
+}
+
+/// The shadow stream that `candidate` names, with its topics. `None` when Iggy holds no shadow
+/// of that origin under the name.
+async fn candidate_stream(
+    client: &IggyClient,
+    candidate: &ShadowCandidate<'_>,
+) -> Result<Option<StreamDetails>, BridgeError> {
+    let stream = named_stream(client, &candidate.stream).await?;
+    Ok(stream.filter(|stream| stream.shadow_origin().as_deref() == Some(candidate.origin)))
+}
+
+/// The stream named `name` on `client`, with its topics. `None` when it is missing.
+async fn named_stream(
+    client: &IggyClient,
+    name: &str,
+) -> Result<Option<StreamDetails>, BridgeError> {
+    let stream_id = Identifier::named(name).map_err(BridgeError::Iggy)?;
+    with_request_timeout(client.get_stream(&stream_id)).await
 }
 
 /// Ensures the stream named `stream_name` exists, creating it if missing.
@@ -760,6 +1137,8 @@ fn stream_ensured<T>(
 #[derive(Debug, Default)]
 pub struct StreamTopicCache {
     streams: HashMap<String, StreamLoad>,
+    /// The Kafka names whose Iggy topic the bridge could not resolve, with why.
+    unresolved: HashMap<String, BridgeError>,
 }
 
 #[derive(Debug)]
@@ -773,10 +1152,15 @@ enum StreamLoad {
 /// What [`StreamTopicCache::lookup`] found for one Kafka topic name.
 #[derive(Debug)]
 pub enum TopicLoad<'a> {
+    /// The settings of the topic, as the load of its stream read them.
     Found(&'a TopicConfigSnapshot),
+    /// The stream loaded, and it holds no such topic.
     Missing,
+    /// The name did not resolve, or the load of its stream failed.
     Failed(&'a BridgeError),
+    /// The deadline passed before the load of its stream started, so the lookup did not call Iggy.
     NotStarted,
+    /// The load of its stream ran past the deadline.
     TimedOut,
 }
 
@@ -786,7 +1170,8 @@ impl StreamTopicCache {
     /// Later names that resolve to a stream already loaded, failed, or skipped reuse that
     /// result. One `get_topics` call per distinct stream, including a stream that is missing.
     /// A stream whose first name arrives at or after `deadline` is [`TopicLoad::NotStarted`]
-    /// and does not call Iggy. `api_name` is the handler in the deadline log line.
+    /// and does not call Iggy. `api_name` is the handler in the deadline log line. A name that
+    /// can name a shadow resolves by what Iggy holds now, before the deadline.
     ///
     /// # Panics
     ///
@@ -799,14 +1184,33 @@ impl StreamTopicCache {
         deadline: Instant,
         api_name: &str,
     ) -> TopicLoad<'a> {
-        let (stream, iggy_topic) = bridge.topic_identity(kafka_topic);
+        let resolved = if Instant::now() < deadline {
+            bridge.names_by(kafka_topic, deadline).await
+        } else {
+            bridge.iggy_names(kafka_topic)
+        };
+        let (stream, iggy_topic) = match resolved {
+            Ok(names) => (names.stream, names.topic),
+            Err(error) => {
+                let error = self
+                    .unresolved
+                    .entry(kafka_topic.to_string())
+                    .or_insert(error);
+                return TopicLoad::Failed(error);
+            }
+        };
         if !self.streams.contains_key(&stream) {
             let load = load_stream(bridge, kafka_topic, &stream, deadline, api_name).await;
-            self.streams.insert(stream.clone(), load);
+            let _: Option<StreamLoad> = self.streams.insert(stream.clone(), load);
         }
         // The branch above guarantees `stream` is now a key, whether it was already cached or
         // just inserted - `None` is not a real outcome here, unlike the `StreamLoad` variants
         // below, so it is not given one of its own.
+        #[expect(
+            clippy::expect_used,
+            reason = "the `if` above inserts `stream` whenever it is not a key, and nothing \
+                      removes a key of `self.streams`"
+        )]
         match self
             .streams
             .get(&stream)
@@ -876,5 +1280,59 @@ mod tests {
             stream_ensured::<()>("kafka", Err(BridgeError::Timeout)),
             Err(BridgeError::Timeout)
         ));
+    }
+
+    /// `orders` of `dc-a`, in its shadow of the default stream.
+    fn shadow_of_orders() -> Shadows {
+        let mut shadows = Shadows::default();
+        shadows.insert(
+            "__shadow_dc-a_kafka".to_string(),
+            "dc-a".to_string(),
+            ["orders".to_string()],
+        );
+        shadows
+    }
+
+    fn target(stream: &str, topic: &str) -> super::super::TopicTarget {
+        super::super::TopicTarget {
+            stream_id: Identifier::named(stream).expect("a stream name"),
+            topic_id: Identifier::named(topic).expect("a topic name"),
+        }
+    }
+
+    #[test]
+    fn given_a_cold_gateway_should_refuse_a_name_that_can_name_a_shadow_as_retriable() {
+        let bridge = IggyBridge::offline();
+
+        let error = bridge
+            .topic_target("dc-a.orders")
+            .expect_err("the shadows are not read yet");
+        assert!(matches!(error, BridgeError::ShadowsLoading { .. }));
+        assert!(error.is_retriable());
+        assert_eq!(
+            bridge.topic_target("orders").expect("no shadow takes it"),
+            target("kafka", "orders")
+        );
+    }
+
+    #[test]
+    fn given_the_shadows_of_the_change_log_should_resolve_a_shadow_and_keep_other_local_names() {
+        let bridge = IggyBridge::offline();
+        bridge.shadows.show_change_log(shadow_of_orders());
+        bridge.shadows.show_listing(Shadows::default());
+
+        assert_eq!(
+            bridge.topic_target("dc-a.orders").expect("a shadow"),
+            target("__shadow_dc-a_kafka", "orders"),
+            "a listing that the bridge user may not see all of erases nothing"
+        );
+        assert!(bridge.is_shadow("dc-a.orders"));
+        assert_eq!(
+            bridge
+                .topic_target("dc-a.invoices")
+                .expect("no shadow takes it"),
+            target("kafka", "dc-a.invoices")
+        );
+        assert!(!bridge.is_shadow("dc-a.invoices"));
     }
 }

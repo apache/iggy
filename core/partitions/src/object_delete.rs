@@ -31,26 +31,33 @@
 //! A partition that a committed delete removed has no primary left, so
 //! [`DeletedIncarnations`] holds its incarnation for the node that saw the
 //! delete commit, and [`delete_incarnation`] removes everything the
-//! incarnation stored.
+//! incarnation stored. The same queue takes the orphans that the sweep of
+//! [`crate::orphan_sweep`] found, and deletes each in turns of
+//! [`crate::orphan_sweep_job::delete_orphan`], each of which checks the store
+//! first.
 //!
 //! A partition that places its batches deletes the objects of long-term
 //! segments instead, by the rules of [`crate::long_term_delete`], through
 //! the same jobs.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     KeyLayout, ListRequest, LongTermKey, MAX_KEYS_PER_REQUEST, ObjectPrefix, ObjectStore,
-    ObjectStoreError, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor, TierJobCancelled,
-    TierJobClass, TierJobRequest, TierScope, TierScopeToken,
+    ObjectStoreError, SegmentKey, SegmentMetadata, SegmentObject, SweptUploads, TierExecutor,
+    TierJobCancelled, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use tracing::warn;
 
 use crate::long_term_delete::{LongTermNames, SweptLongTerm};
+use crate::orphan_sweep::{
+    ClaimStamp, OrphanDelete, OrphanGuard, OrphanProgress, OrphanRefusal, RootPages,
+};
+use crate::orphan_sweep_job::{delete_orphan, list_root, read_claim};
 
 /// How long the objects of a removed segment stay in the store after the
 /// primary learned the segment is gone.
@@ -64,6 +71,11 @@ pub const INCARNATION_DELETE_RETRY: Duration = Duration::from_mins(1);
 /// only, so a delete of more partitions than this leaves the objects of the
 /// rest in the store.
 pub const MAX_QUEUED_INCARNATIONS: usize = 65_536;
+
+/// The most orphans of the sweep that wait at once, so the rest of
+/// [`MAX_QUEUED_INCARNATIONS`] stays free for the incarnations of committed
+/// deletes.
+pub const MAX_QUEUED_ORPHANS: usize = MAX_QUEUED_INCARNATIONS / 4;
 
 /// The most segments whose objects of one kind fit one delete call to the
 /// store.
@@ -83,16 +95,29 @@ pub enum ObjectDeleteWork {
     },
     /// Delete the `.index` and then the `.log` of the segments that start
     /// at these offsets.
-    Delete { start_offsets: Vec<u64> },
+    Delete {
+        /// The first offset of each segment to delete.
+        start_offsets: Vec<u64>,
+    },
     /// Delete every segment object and the manifest of the incarnation,
     /// which a committed delete removed.
     DeleteIncarnation,
     /// List the objects of the incarnation's long-term segments, and sort
     /// them by what the long-term `log` names.
-    SweepLongTerm { log: LongTermNames },
+    SweepLongTerm {
+        /// What the long-term log names, by the offsets of each object.
+        log: LongTermNames,
+    },
     /// Delete the `.index` and then the `.log` of the long-term segments
     /// with these first and last offsets.
-    DeleteLongTerm { segments: Vec<(u64, u64)> },
+    DeleteLongTerm {
+        /// The first and the last offset of each segment to delete.
+        segments: Vec<(u64, u64)>,
+    },
+    /// Run one turn of the delete of an incarnation that the orphan sweep
+    /// found, from where the turns before it stopped, once the store still
+    /// holds what the guard records.
+    DeleteOrphan(OrphanGuard, OrphanProgress),
 }
 
 /// A job the partition's owner captured, to run under the scope it came with.
@@ -100,7 +125,9 @@ pub enum ObjectDeleteWork {
 pub struct ObjectDeleteJob {
     /// The partition's own number for the job, which its result carries back.
     pub id: u64,
+    /// The prefix of the partition incarnation's objects.
     pub prefix: ObjectPrefix,
+    /// What the job deletes or lists.
     pub work: ObjectDeleteWork,
 }
 
@@ -110,7 +137,10 @@ pub enum ObjectDeleteDone {
     /// What a sweep listed and read, or why it stopped.
     Swept(Result<SweptObjects, ObjectStoreError>),
     /// The first offsets of the segments that still have an object.
-    Deleted { failed: Vec<u64> },
+    Deleted {
+        /// The first offset of each segment that still has an object.
+        failed: Vec<u64>,
+    },
     /// How many objects of a deleted incarnation are still to delete, or why
     /// its listing stopped.
     IncarnationDeleted(Result<usize, ObjectStoreError>),
@@ -118,11 +148,29 @@ pub enum ObjectDeleteDone {
     LongTermSwept(Result<SweptLongTerm, ObjectStoreError>),
     /// The first and the last offset of the long-term segments that still
     /// have an object.
-    LongTermDeleted { failed: Vec<(u64, u64)> },
+    LongTermDeleted {
+        /// The first and the last offset of each segment that still has an
+        /// object.
+        failed: Vec<(u64, u64)>,
+    },
+    /// What a turn of the delete of an orphan did, or why it stopped.
+    OrphanDeleted(Result<OrphanDelete, ObjectStoreError>),
 }
 
 /// What a job ended as: its own result, or a cancellation before it finished.
 pub type ObjectDeleteOutcome = Result<ObjectDeleteDone, TierJobCancelled>;
+
+/// What a read of the claim of the root found, see
+/// `orphan_sweep_job::read_claim`.
+pub type ClaimReadOutcome = Result<Result<Option<ClaimStamp>, ObjectStoreError>, TierJobCancelled>;
+
+/// What one listing job of the root read, see
+/// `orphan_sweep_job::list_root`.
+pub type RootListOutcome = Result<Result<RootPages, ObjectStoreError>, TierJobCancelled>;
+
+/// What one page of a sweep of abandoned uploads in parts did, or that its
+/// scope was cancelled first.
+pub type UploadSweepOutcome = Result<Result<SweptUploads, ObjectStoreError>, TierJobCancelled>;
 
 /// A job to run, with the token of the scope its owner keeps.
 pub type ObjectDeleteStart = (ObjectDeleteJob, TierScopeToken);
@@ -137,6 +185,33 @@ pub trait ObjectDeleter {
         job: ObjectDeleteJob,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ObjectDeleteOutcome>;
+
+    /// Read the claim of the root for a sweep of orphans, under `scope`.
+    fn read_claim(&self, scope: TierScopeToken) -> LocalBoxFuture<'static, ClaimReadOutcome>;
+
+    /// List the next pages of the root for a sweep of orphans, after `after`
+    /// or from the first key, under `scope`, for a claim of the root the
+    /// store committed at `claimed_at`.
+    fn list_root(
+        &self,
+        after: Option<String>,
+        claimed_at: SystemTime,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, RootListOutcome>;
+
+    /// Remove one page, after `after`, of the uploads in parts under the
+    /// root that began more than `older_than` ago, under `scope`, see
+    /// [`ObjectStore::sweep_uploads`]. A deleter without a store of uploads
+    /// in parts removes nothing.
+    fn sweep_uploads(
+        &self,
+        older_than: Duration,
+        after: Option<String>,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, UploadSweepOutcome> {
+        let _: (Duration, Option<String>, TierScopeToken) = (older_than, after, scope);
+        Box::pin(std::future::ready(Ok(Ok(SweptUploads::default()))))
+    }
 }
 
 /// Deletes through a tier executor. Deletes go in its delete class and a
@@ -144,13 +219,16 @@ pub trait ObjectDeleter {
 /// a read.
 ///
 /// The delete of an incarnation is one job of the delete class, its listing
-/// included.
+/// included, and so is each turn of the delete of an orphan. The read of the
+/// claim of the root and each listing job of an orphan sweep are
+/// housekeeping.
 pub struct ExecutorDeleter<E> {
     executor: E,
     layout: KeyLayout,
 }
 
 impl<E> ExecutorDeleter<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -232,7 +310,65 @@ impl<E: TierExecutor> ObjectDeleter for ExecutorDeleter<E> {
                     },
                 )
                 .boxed_local(),
+            ObjectDeleteWork::DeleteOrphan(guard, progress) => self
+                .executor
+                .submit(
+                    TierJobRequest::new(TierJobClass::Delete, scope),
+                    move |store| async move {
+                        ObjectDeleteDone::OrphanDeleted(
+                            delete_orphan(&*store, &layout, &prefix, &guard, progress).await,
+                        )
+                    },
+                )
+                .boxed_local(),
         }
+    }
+
+    fn read_claim(&self, scope: TierScopeToken) -> LocalBoxFuture<'static, ClaimReadOutcome> {
+        let layout = self.layout.clone();
+        self.executor
+            .submit(
+                TierJobRequest::new(TierJobClass::Housekeeping, scope),
+                move |store| async move { read_claim(&*store, &layout).await },
+            )
+            .boxed_local()
+    }
+
+    fn list_root(
+        &self,
+        after: Option<String>,
+        claimed_at: SystemTime,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, RootListOutcome> {
+        let layout = self.layout.clone();
+        self.executor
+            .submit(
+                TierJobRequest::new(TierJobClass::Housekeeping, scope),
+                move |store| async move { list_root(&*store, &layout, after, claimed_at).await },
+            )
+            .boxed_local()
+    }
+
+    /// One page in one job of the housekeeping class.
+    fn sweep_uploads(
+        &self,
+        older_than: Duration,
+        after: Option<String>,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, UploadSweepOutcome> {
+        let layout = self.layout.clone();
+        self.executor
+            .submit(
+                TierJobRequest::new(TierJobClass::Housekeeping, scope),
+                // The tier store bounds each request of the page by its own
+                // request timeout.
+                move |store| async move {
+                    store
+                        .sweep_uploads(&layout, older_than, after.as_deref(), Duration::MAX)
+                        .await
+                },
+            )
+            .boxed_local()
     }
 }
 
@@ -327,7 +463,9 @@ pub async fn list_segment_starts<S: ObjectStore>(
 ) -> Result<BTreeSet<u64>, ObjectStoreError> {
     Ok(list_incarnation(store, layout, prefix)
         .await?
-        .segment_starts)
+        .segments
+        .into_keys()
+        .collect())
 }
 
 /// List the segment objects of `prefix`, and read where each segment ends
@@ -365,7 +503,7 @@ pub async fn sweep_segments<S: ObjectStore>(
         };
         match SegmentMetadata::try_from(&held.metadata) {
             Ok(metadata) if metadata.start_offset == start_offset => {
-                end_offsets.insert(start_offset, metadata.end_offset);
+                let _: Option<u64> = end_offsets.insert(start_offset, metadata.end_offset);
             }
             Ok(metadata) => warn!(
                 key,
@@ -424,16 +562,16 @@ pub async fn delete_incarnation<S: ObjectStore>(
     prefix: &ObjectPrefix,
 ) -> Result<usize, ObjectStoreError> {
     let listed = list_incarnation(store, layout, prefix).await?;
-    let start_offsets: Vec<u64> = listed.segment_starts.into_iter().collect();
-    let mut calls = start_offsets.chunks(SEGMENTS_PER_DELETE_CALL);
+    let start_offsets: Vec<u64> = listed.segments.into_keys().collect();
+    let mut segment_calls = start_offsets.chunks(SEGMENTS_PER_DELETE_CALL);
     let mut segments_left = 0;
-    for call in calls.by_ref() {
+    for call in segment_calls.by_ref() {
         segments_left = delete_segments(store, layout, prefix, call).await.len();
         if segments_left > 0 {
             break;
         }
     }
-    segments_left += calls.map(<[u64]>::len).sum::<usize>();
+    segments_left += segment_calls.map(<[u64]>::len).sum::<usize>();
     let long_term: Vec<(u64, u64)> = listed.long_term.into_iter().collect();
     let mut calls = long_term.chunks(SEGMENTS_PER_DELETE_CALL);
     if segments_left == 0 {
@@ -458,16 +596,24 @@ pub async fn delete_incarnation<S: ObjectStore>(
 
 /// What the store lists for one incarnation.
 #[derive(Default)]
-struct IncarnationObjects {
-    /// The first offset of every object of a segment keyed by its start.
-    segment_starts: BTreeSet<u64>,
+pub struct IncarnationObjects {
+    /// The objects of every segment keyed by its start, by that start.
+    pub segments: BTreeMap<u64, ListedSegment>,
     /// The first and the last offset of every object of a long-term segment.
     long_term: BTreeSet<(u64, u64)>,
 }
 
+/// The sizes of the objects the store lists for one segment keyed by its
+/// start. `None` for an object it does not list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListedSegment {
+    pub(crate) log_size: Option<u64>,
+    pub(crate) index_size: Option<u64>,
+}
+
 /// The segment objects the store lists for `prefix`, of both kinds of key.
 /// A key the layout did not build for this incarnation is left out.
-async fn list_incarnation<S: ObjectStore>(
+pub async fn list_incarnation<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
@@ -484,12 +630,16 @@ async fn list_incarnation<S: ObjectStore>(
         for object in &page.objects {
             if let Some(key) = layout.parse_segment_key(&object.key) {
                 if key.prefix == *prefix {
-                    listed.segment_starts.insert(key.start_offset);
+                    let segment = listed.segments.entry(key.start_offset).or_default();
+                    match key.object {
+                        SegmentObject::Log => segment.log_size = Some(object.size),
+                        SegmentObject::Index => segment.index_size = Some(object.size),
+                    }
                 }
             } else if let Some(key) = layout.parse_long_term_key(&object.key)
                 && key.prefix == *prefix
             {
-                listed.long_term.insert((key.start_offset, key.end_offset));
+                let _: bool = listed.long_term.insert((key.start_offset, key.end_offset));
             }
         }
         continuation = page.next;
@@ -646,7 +796,7 @@ impl RetiredSegments {
 
     /// Queue a segment a sweep found, unless it waits already.
     pub fn retire_swept(&mut self, start_offset: u64, end_offset: u64, retired_at: IggyTimestamp) {
-        self.by_start.entry(start_offset).or_insert(RetiredSegment {
+        let _: &mut RetiredSegment = self.by_start.entry(start_offset).or_insert(RetiredSegment {
             end_offset,
             retired_at: retired_at.as_micros(),
         });
@@ -680,7 +830,7 @@ impl RetiredSegments {
         let failed: HashSet<u64> = failed.iter().copied().collect();
         for (start_offset, retired) in sent {
             if !failed.contains(start_offset) && self.by_start.get(start_offset) == Some(retired) {
-                self.by_start.remove(start_offset);
+                let _: Option<RetiredSegment> = self.by_start.remove(start_offset);
             }
         }
     }
@@ -700,7 +850,8 @@ impl RetiredSegments {
 }
 
 /// The incarnations a committed delete removed, whose objects wait for their
-/// delete on the node that saw the delete commit.
+/// delete on the node that saw the delete commit, and the orphans that the
+/// sweep of the store found.
 ///
 /// Kept in memory only. What is queued here and lost, on a restart or when
 /// the node stops being the one that deletes, stays in the store.
@@ -711,9 +862,32 @@ pub struct DeletedIncarnations {
     /// The same entries by that moment, so a pass finds the next one without
     /// walking the queue.
     by_due: BTreeSet<(u64, ObjectPrefix)>,
+    /// The entries the orphan sweep queued, with what their delete checks
+    /// the store against first and where it stands.
+    orphans: BTreeMap<ObjectPrefix, (OrphanGuard, OrphanProgress)>,
     /// The job in flight. Dropping its scope cancels it.
     running: Option<(u64, ObjectPrefix, TierScope)>,
     jobs: u64,
+}
+
+/// What the result of a delete job did to the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncarnationSettled {
+    /// Every object of the incarnation is gone, and it left the queue.
+    /// `orphan` when the orphan sweep had queued it.
+    Deleted {
+        /// Whether the orphan sweep had queued it.
+        orphan: bool,
+    },
+    /// The delete did not finish, and runs again after
+    /// [`INCARNATION_DELETE_RETRY`].
+    Retried,
+    /// A turn of the delete of an orphan did its share, and the next turn
+    /// waits behind every entry that was due.
+    Continues,
+    /// A turn of the delete of an orphan deleted nothing, and the orphan
+    /// left the queue for the next sweeps to judge again.
+    Refused(OrphanRefusal),
 }
 
 impl DeletedIncarnations {
@@ -729,8 +903,35 @@ impl DeletedIncarnations {
             return false;
         }
         let due_at = now.as_micros().saturating_add(micros(RETIRED_OBJECT_GRACE));
-        self.due_at.insert(prefix, due_at);
-        self.by_due.insert((due_at, prefix));
+        let _: Option<u64> = self.due_at.insert(prefix, due_at);
+        let _: bool = self.by_due.insert((due_at, prefix));
+        true
+    }
+
+    /// Queue an orphan that the sweep of the store found, due at `now`: the
+    /// sweep waited out its own grace period already. Its delete checks the
+    /// store against `guard` first. An incarnation that waits already keeps
+    /// its entry. `false` when the queue is full, or holds
+    /// [`MAX_QUEUED_ORPHANS`] orphans already, and the orphan was left out.
+    pub fn queue_orphan(
+        &mut self,
+        prefix: ObjectPrefix,
+        guard: OrphanGuard,
+        now: IggyTimestamp,
+    ) -> bool {
+        if self.due_at.contains_key(&prefix) {
+            return true;
+        }
+        if self.due_at.len() >= MAX_QUEUED_INCARNATIONS || self.orphans.len() >= MAX_QUEUED_ORPHANS
+        {
+            return false;
+        }
+        let due_at = now.as_micros();
+        let _: Option<u64> = self.due_at.insert(prefix, due_at);
+        let _: bool = self.by_due.insert((due_at, prefix));
+        let _: Option<(OrphanGuard, OrphanProgress)> = self
+            .orphans
+            .insert(prefix, (guard, OrphanProgress::default()));
         true
     }
 
@@ -739,10 +940,14 @@ impl DeletedIncarnations {
     ///
     /// `is_live` says whether committed metadata holds a partition of exactly
     /// that incarnation. Such an incarnation is dropped from the queue and
-    /// never deleted: its queueing was wrong, whatever caused it.
+    /// never deleted: its queueing was wrong, whatever caused it. An orphan
+    /// whose sweeps ran in a view other than `view`, the metadata view of
+    /// this node now, is dropped as well: a node that became the primary
+    /// again in a later view sweeps again first.
     pub fn begin(
         &mut self,
         now: IggyTimestamp,
+        view: Option<u32>,
         mut is_live: impl FnMut(&ObjectPrefix) -> bool,
     ) -> Option<ObjectDeleteStart> {
         if self.running.is_some() {
@@ -761,50 +966,97 @@ impl DeletedIncarnations {
                 self.forget(&prefix);
                 continue;
             }
+            if self
+                .orphans
+                .get(&prefix)
+                .is_some_and(|(guard, _)| Some(guard.view) != view)
+            {
+                warn!(
+                    ?prefix,
+                    ?view,
+                    "an orphan incarnation that the sweeps of another view found is dropped from the queue"
+                );
+                self.forget(&prefix);
+                continue;
+            }
+            let work = self
+                .orphans
+                .get(&prefix)
+                .map_or(ObjectDeleteWork::DeleteIncarnation, |(guard, progress)| {
+                    ObjectDeleteWork::DeleteOrphan(guard.clone(), progress.clone())
+                });
             let scope = TierScope::new();
             let token = scope.token();
             self.jobs += 1;
             let id = self.jobs;
             self.running = Some((id, prefix, scope));
-            return Some((
-                ObjectDeleteJob {
-                    id,
-                    prefix,
-                    work: ObjectDeleteWork::DeleteIncarnation,
-                },
-                token,
-            ));
+            return Some((ObjectDeleteJob { id, prefix, work }, token));
         }
     }
 
     /// Settle the job `id`. An incarnation with nothing left to delete
-    /// leaves the queue. Any other end keeps it, to be tried again
-    /// [`INCARNATION_DELETE_RETRY`] after `now`. A result of a job that is
-    /// not the one in flight settles nothing.
-    pub fn finish(&mut self, id: u64, outcome: ObjectDeleteOutcome, now: IggyTimestamp) {
+    /// leaves the queue, and so does an orphan whose delete found the store
+    /// other than its sweep judged it. An orphan whose turn goes on waits
+    /// just past `now` for its next turn. Any other end keeps the entry, to
+    /// be tried again from the start [`INCARNATION_DELETE_RETRY`] after
+    /// `now`. A result of a job that is not the one in flight settles
+    /// nothing and gives `None`.
+    pub fn finish(
+        &mut self,
+        id: u64,
+        outcome: ObjectDeleteOutcome,
+        now: IggyTimestamp,
+    ) -> Option<IncarnationSettled> {
         if self
             .running
             .as_ref()
             .is_none_or(|(running, ..)| *running != id)
         {
-            return;
+            return None;
         }
-        let Some((_, prefix, _scope)) = self.running.take() else {
-            return;
-        };
+        let (_, prefix, _scope) = self.running.take()?;
+        let orphan = self.orphans.contains_key(&prefix);
         match outcome {
-            Ok(ObjectDeleteDone::IncarnationDeleted(Ok(0))) => {
+            Ok(
+                ObjectDeleteDone::IncarnationDeleted(Ok(0))
+                | ObjectDeleteDone::OrphanDeleted(Ok(OrphanDelete::Deleted)),
+            ) => {
                 self.forget(&prefix);
-                return;
+                return Some(IncarnationSettled::Deleted { orphan });
+            }
+            Ok(ObjectDeleteDone::OrphanDeleted(Ok(OrphanDelete::Refused(refusal)))) => {
+                warn!(
+                    ?prefix,
+                    ?refusal,
+                    "the store no longer holds an orphan incarnation as its sweep found it, so \
+                     its delete stopped before the turn deleted anything"
+                );
+                self.forget(&prefix);
+                return Some(IncarnationSettled::Refused(refusal));
+            }
+            Ok(ObjectDeleteDone::OrphanDeleted(Ok(OrphanDelete::Continues(progress)))) => {
+                // Strictly after `now`: every entry due by then takes the
+                // slot before the next turn of this one.
+                self.requeue(prefix, now.as_micros().saturating_add(1), progress);
+                return Some(IncarnationSettled::Continues);
             }
             Ok(ObjectDeleteDone::IncarnationDeleted(Ok(left))) => warn!(
                 ?prefix,
                 left, "some objects of a deleted incarnation were not deleted and are tried again"
             ),
-            Ok(ObjectDeleteDone::IncarnationDeleted(Err(error))) => warn!(
+            Ok(ObjectDeleteDone::OrphanDeleted(Ok(OrphanDelete::Unfinished))) => warn!(
+                ?prefix,
+                "the store kept an object of an orphan incarnation that its delete asked it to \
+                 delete; the delete starts over later"
+            ),
+            Ok(
+                ObjectDeleteDone::IncarnationDeleted(Err(error))
+                | ObjectDeleteDone::OrphanDeleted(Err(error)),
+            ) => warn!(
                 ?prefix,
                 %error,
-                "listing the objects of a deleted incarnation failed and is tried again"
+                orphan,
+                "reading the objects of a deleted incarnation failed and is tried again"
             ),
             // A cancelled job, or a result of another kind of work, proves
             // nothing about what the store still holds.
@@ -816,12 +1068,11 @@ impl DeletedIncarnations {
             )
             | Err(_) => {}
         }
-        self.forget(&prefix);
         let due_at = now
             .as_micros()
             .saturating_add(micros(INCARNATION_DELETE_RETRY));
-        self.due_at.insert(prefix, due_at);
-        self.by_due.insert((due_at, prefix));
+        self.requeue(prefix, due_at, OrphanProgress::default());
+        Some(IncarnationSettled::Retried)
     }
 
     /// Forget every incarnation and cancel the job in flight.
@@ -832,11 +1083,19 @@ impl DeletedIncarnations {
         };
     }
 
+    /// Whether the orphan sweep queued the incarnation.
+    #[must_use]
+    pub fn is_orphan(&self, prefix: &ObjectPrefix) -> bool {
+        self.orphans.contains_key(prefix)
+    }
+
+    /// Incarnations that wait for their delete, orphans included.
     #[must_use]
     pub fn len(&self) -> usize {
         self.due_at.len()
     }
 
+    /// Whether no incarnation waits for its delete.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.due_at.is_empty()
@@ -850,7 +1109,22 @@ impl DeletedIncarnations {
 
     fn forget(&mut self, prefix: &ObjectPrefix) {
         if let Some(due_at) = self.due_at.remove(prefix) {
-            self.by_due.remove(&(due_at, *prefix));
+            let _: bool = self.by_due.remove(&(due_at, *prefix));
+        }
+        let _: Option<(OrphanGuard, OrphanProgress)> = self.orphans.remove(prefix);
+    }
+
+    /// Move the entry of `prefix` to `due_at`. An orphan keeps its guard and
+    /// goes on from `progress`. An entry no longer queued stays out.
+    fn requeue(&mut self, prefix: ObjectPrefix, due_at: u64, progress: OrphanProgress) {
+        let Some(queued_at) = self.due_at.get_mut(&prefix) else {
+            return;
+        };
+        let _: bool = self.by_due.remove(&(*queued_at, prefix));
+        *queued_at = due_at;
+        let _: bool = self.by_due.insert((due_at, prefix));
+        if let Some((_, held)) = self.orphans.get_mut(&prefix) {
+            *held = progress;
         }
     }
 }

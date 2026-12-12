@@ -20,17 +20,22 @@
 //! same parameters can take its place.
 
 mod advanced;
-pub(crate) mod change;
-pub(crate) mod chart;
-pub(crate) mod facts;
-pub(crate) mod history;
+pub mod change;
+pub mod chart;
+pub mod facts;
+pub mod history;
 mod related;
 
 use bench_dashboard_shared::BenchmarkReportLight;
 use bench_dashboard_shared::config::DashboardConfig;
 use bench_dashboard_shared::delta::Metric;
 use bench_dashboard_shared::embed::ChartType;
+use bench_dashboard_shared::history::HistoryLine;
 use bench_dashboard_shared::identity::KindFamily;
+use bench_dashboard_shared::labels::{
+    conditions, messages_text, metric_name, metric_value_text, milliseconds, short_id,
+    version_detail, version_tag,
+};
 use bench_dashboard_shared::metrics::GroupMetrics;
 use bench_dashboard_shared::series::{SeriesMetric, SeriesScope};
 use bench_dashboard_shared::summary::BenchmarkSummary;
@@ -40,17 +45,14 @@ use yew::prelude::*;
 use yew_router::prelude::Link;
 
 use self::advanced::Advanced;
-use self::change::{
-    Change, Headline, HistoryLine, change, headlines, metric_name, metric_value_text,
-    regression_text,
-};
+use self::change::{Change, Headline, change, headlines, regression_text};
 use self::chart::{LATENCY_CHART_NOTE, SERIES_COLOR_VARS, SeriesChart};
 use self::facts::{
-    Command, Fact, FactGroup, NO_OPTIONS_NOTE, bench_host, conditions, environment, ladder,
-    ladder_side, option_groups, parameters, topic_note,
+    Command, Fact, FactGroup, NO_OPTIONS_NOTE, bench_host, environment, ladder, ladder_side,
+    option_groups, parameters, topic_note,
 };
 use self::history::{History, history_view};
-use self::related::{RelatedGroup, related_runs, related_view};
+use self::related::{RelatedGroup, related_field, related_runs, related_view};
 use crate::api::{artifacts_url, fetch_benchmark_by_uuid, report_url};
 use crate::components::chart::series_color;
 use crate::components::command_block::CommandBlock;
@@ -62,16 +64,16 @@ use crate::components::page::{
     Crumb, breadcrumbs, data_status, loadable, page_head, page_shell, section_head,
 };
 use crate::components::run_labels::{
-    DayLabel, END_TO_END_THROUGHPUT_NOTE, NO_RATE_LIMIT_NOTE, messages_text, milliseconds,
-    short_id, version_detail, version_tag, version_tag_view,
+    DayLabel, END_TO_END_THROUGHPUT_NOTE, NO_RATE_LIMIT_NOTE, version_tag_view,
 };
 use crate::components::section_nav::{NavSection, SectionNav};
 use crate::components::share_button::ShareButton;
 use crate::pages::explore::family_query;
 use crate::router::AppRoute;
-use crate::state::data::{DashboardData, Loadable, fetch_into, use_dashboard_data};
+use crate::state::data::{DashboardData, Loadable, fetch_into, use_run_data};
 
 const RUN_CRUMB: &str = "Run";
+const REPORT_WHAT: &str = "the report of the run";
 const REBUILT_LABEL: &str = "rebuilt";
 const REBUILT_NOTE: &str = "The report predates the recorded command line, so this is the command \
                             the bench rebuilt from the parameters. It may differ from the command \
@@ -151,7 +153,7 @@ const LADDER_METRICS: [Metric; 5] = [
     Metric::P999,
 ];
 
-#[derive(Properties, PartialEq)]
+#[derive(Properties, PartialEq, Eq)]
 pub struct RunPageProps {
     /// As written in the URL.
     pub uuid: AttrValue,
@@ -159,9 +161,9 @@ pub struct RunPageProps {
 
 #[function_component(RunPage)]
 pub fn run_page(props: &RunPageProps) -> Html {
-    let data = use_dashboard_data();
-    let scroll_ref = use_node_ref();
     let id = Uuid::parse_str(&props.uuid).ok();
+    let data = use_run_data(id);
+    let scroll_ref = use_node_ref();
     let report = use_state_eq(|| Loadable::Loading);
     let load_report = {
         let report = report.clone();
@@ -188,6 +190,12 @@ pub fn run_page(props: &RunPageProps) -> Html {
         Lookup::Found(view) => found_view(view, &report, &load_report, &scroll_ref),
     };
     page_shell(&scroll_ref, content)
+}
+
+/// Whether the page of `run` reads `other`: a run of its history, or a related run. The server sends
+/// only these runs with the page, so this covers every run that [`RunView::new`] reads.
+pub fn reads(run: &BenchmarkSummary, other: &BenchmarkSummary) -> bool {
+    other.history_key() == run.history_key() || related_field(run, other).is_some()
 }
 
 /// The URL's run in the loaded list.
@@ -230,10 +238,10 @@ impl Lookup {
         let (Loadable::Ready(summaries), Loadable::Ready(config)) = (summaries, config) else {
             return Self::Pending;
         };
-        match id.and_then(|id| summaries.iter().find(|summary| summary.uuid == id)) {
-            Some(run) => Self::Found(Box::new(RunView::new(run, summaries, config))),
-            None => Self::Missing,
-        }
+        id.and_then(|id| summaries.iter().find(|summary| summary.uuid == id))
+            .map_or(Self::Missing, |run| {
+                Self::Found(Box::new(RunView::new(run, summaries, config)))
+            })
     }
 }
 
@@ -247,17 +255,14 @@ impl RunView {
         let line = HistoryLine::of(run, summaries);
         let step = line.step(run);
         let headlines = headlines(run, step.as_ref(), thresholds);
-        let ladder_changes = step
-            .as_ref()
-            .map(|step| {
-                LADDER_METRICS
-                    .iter()
-                    .filter_map(|&metric| {
-                        change(metric, run, step, thresholds).map(|change| (metric, change))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ladder_changes = step.as_ref().map_or_default(|step| {
+            LADDER_METRICS
+                .iter()
+                .filter_map(|&metric| {
+                    change(metric, run, step, thresholds).map(|change| (metric, change))
+                })
+                .collect()
+        });
         Self {
             official: config.is_official(run.suite.as_deref()),
             conditions: conditions(run),
@@ -270,7 +275,7 @@ impl RunView {
         }
     }
 
-    fn rate_limited(&self) -> bool {
+    const fn rate_limited(&self) -> bool {
         self.run.workload_key.rate_limit.is_some()
     }
 }
@@ -319,9 +324,6 @@ fn found_view(
     } else {
         &UNCAPPED_SECTIONS
     };
-    let with_report = |ready: &dyn Fn(&BenchmarkReportLight) -> Html| {
-        loadable(report, "the report of the run", reload, ready)
-    };
     html! {
         <EmbedProvider run={EmbedRun::IggyBench(run.uuid)} charts={embed_charts(view, report)}>
             { head(view) }
@@ -329,29 +331,7 @@ fn found_view(
             <SectionNav {sections} scroll_ref={scroll_ref.clone()} />
 
             if view.rate_limited() {
-                <section id={LATENCY.id} class="page-section page-container">
-                    { section_head(LATENCY.label, "Every window", LATENCY_NOTE) }
-                    <article class="card run-chart-card">
-                        <h3>{"Average latency"}</h3>
-                        <EmbedButton chart={EmbedChart::IggyBench(ChartType::Latency)} />
-                        <SeriesChart
-                            uuid={run.uuid}
-                            metric={SeriesMetric::Latency}
-                            scope={SeriesScope::Group}
-                        />
-                        <p class="card-note">{ LATENCY_CHART_NOTE }</p>
-                    </article>
-                </section>
-
-                <section id={PERCENTILES.id} class="page-section page-container">
-                    { section_head(
-                        PERCENTILES.label,
-                        "Every percentile",
-                        "On a log scale, so the median and the tail fit in one view. A group's \
-                         value is the mean of its actors' percentiles.",
-                    ) }
-                    { with_report(&|report| latency_card(view, report)) }
-                </section>
+                { latency_sections(view, report, reload) }
             }
 
             <section id={THROUGHPUT.id} class="page-section page-container">
@@ -396,28 +376,10 @@ fn found_view(
                     "Reproduce this run",
                     "The command, parameters and options as the report recorded them.",
                 ) }
-                { with_report(&|report| configuration(run, report)) }
+                { loadable(report, REPORT_WHAT, reload, |loaded| configuration(run, loaded)) }
             </section>
 
-            <section id={ENVIRONMENT.id} class="page-section page-container">
-                { section_head(
-                    ENVIRONMENT.label,
-                    "Hardware and software",
-                    "As the bench recorded them when the run started.",
-                ) }
-                { with_report(&|report| html! {
-                    <div class="card-grid">
-                        <article class="card">
-                            <h3>{"Run"}</h3>
-                            { fact_list(&environment(run, report)) }
-                        </article>
-                        <article class="card">
-                            <h3>{"Bench host"}</h3>
-                            { fact_list(&bench_host(&report.hardware)) }
-                        </article>
-                    </div>
-                }) }
-            </section>
+            { environment_section(run, report, reload) }
 
             <section id={ARTIFACTS.id} class="page-section page-container">
                 { section_head(
@@ -443,6 +405,69 @@ fn found_view(
                 />
             </section>
         </EmbedProvider>
+    }
+}
+
+/// The latency over time and the percentiles, which only a run with a rate limit has.
+fn latency_sections(
+    view: &RunView,
+    report: &Loadable<BenchmarkReportLight>,
+    reload: &Callback<()>,
+) -> Html {
+    html! {
+        <>
+            <section id={LATENCY.id} class="page-section page-container">
+                { section_head(LATENCY.label, "Every window", LATENCY_NOTE) }
+                <article class="card run-chart-card">
+                    <h3>{"Average latency"}</h3>
+                    <EmbedButton chart={EmbedChart::IggyBench(ChartType::Latency)} />
+                    <SeriesChart
+                        uuid={view.run.uuid}
+                        metric={SeriesMetric::Latency}
+                        scope={SeriesScope::Group}
+                    />
+                    <p class="card-note">{ LATENCY_CHART_NOTE }</p>
+                </article>
+            </section>
+
+            <section id={PERCENTILES.id} class="page-section page-container">
+                { section_head(
+                    PERCENTILES.label,
+                    "Every percentile",
+                    "On a log scale, so the median and the tail fit in one view. A group's \
+                     value is the mean of its actors' percentiles.",
+                ) }
+                { loadable(report, REPORT_WHAT, reload, |loaded| latency_card(view, loaded)) }
+            </section>
+        </>
+    }
+}
+
+fn environment_section(
+    run: &BenchmarkSummary,
+    report: &Loadable<BenchmarkReportLight>,
+    reload: &Callback<()>,
+) -> Html {
+    html! {
+        <section id={ENVIRONMENT.id} class="page-section page-container">
+            { section_head(
+                ENVIRONMENT.label,
+                "Hardware and software",
+                "As the bench recorded them when the run started.",
+            ) }
+            { loadable(report, REPORT_WHAT, reload, |loaded| html! {
+                <div class="card-grid">
+                    <article class="card">
+                        <h3>{"Run"}</h3>
+                        { fact_list(&environment(run, loaded)) }
+                    </article>
+                    <article class="card">
+                        <h3>{"Bench host"}</h3>
+                        { fact_list(&bench_host(&loaded.hardware)) }
+                    </article>
+                </div>
+            }) }
+        </section>
     }
 }
 
@@ -566,7 +591,7 @@ fn latency_card(view: &RunView, report: &BenchmarkReportLight) -> Html {
             value: milliseconds(row.value_ms),
             bar_pct: row.bar_pct,
             key: row.metric == Some(Metric::P99),
-            change: change_of(row.metric).map(change_chip).unwrap_or_default(),
+            change: change_of(row.metric).map_or_default(change_chip),
         })
         .collect();
     html! {
@@ -667,15 +692,15 @@ fn configuration(run: &BenchmarkSummary, report: &BenchmarkReportLight) -> Html 
         },
         None => html! { <p class="section-text">{ NO_COMMAND_NOTE }</p> },
     };
-    let note = match &params.options {
-        Some(options) => topic_note(run, options),
-        None => Some(NO_OPTIONS_NOTE),
-    };
+    let remark = params
+        .options
+        .as_ref()
+        .map_or(Some(NO_OPTIONS_NOTE), |options| topic_note(run, options));
     html! {
         <>
             { command }
-            if let Some(note) = note {
-                <p class="section-text">{ note }</p>
+            if let Some(remark) = remark {
+                <p class="section-text">{ remark }</p>
             }
             <div class="card-columns">
                 <article class="card">

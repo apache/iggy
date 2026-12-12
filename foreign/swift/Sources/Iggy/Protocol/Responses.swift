@@ -351,6 +351,21 @@ enum Responses {
         }
     }
 
+    static func clusterIdentity(_ body: ArraySlice<UInt8>) throws -> ClusterIdentity {
+        try decode(body) { reader in
+            let name = try reader.readLongString()
+            let geoOrigin = try reader.readLongString()
+            let hasClusterUID = try reader.readUInt8()
+            guard hasClusterUID <= 1 else {
+                throw IggyError(.invalidCommand, context: "has_cluster_uid must be 0 or 1, got \(hasClusterUID)")
+            }
+            // The uid is on the wire in both cases, zero without the marker.
+            let clusterUID = try reader.readUInt128()
+            return ClusterIdentity(
+                name: name, geoOrigin: geoOrigin.isEmpty ? nil : geoOrigin, clusterUID: hasClusterUID == 1 ? ClusterUID(clusterUID) : nil)
+        }
+    }
+
     static func clusterNode(from reader: inout ByteReader) throws -> ClusterNode {
         let replicaID = try reader.readUInt8()
         let name = try reader.readLongString()

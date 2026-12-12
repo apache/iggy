@@ -26,13 +26,18 @@ use iggy_common::Identifier;
 use iggy_common::IggyExpiry;
 use iggy_common::OptionKey;
 use iggy_common::TopicDetails;
+use iggy_common::TopicReadCache;
 use tracing::{Level, event};
 
+/// How `iggy topic get` prints the topic.
 pub enum GetTopicOutput {
+    /// A table with a header row.
     Table,
+    /// Pretty JSON on stdout, for scripts.
     Json,
 }
 
+/// Prints one topic, its partitions and its options.
 pub struct GetTopicCmd {
     stream_id: Identifier,
     topic_id: Identifier,
@@ -40,7 +45,10 @@ pub struct GetTopicCmd {
 }
 
 impl GetTopicCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, output: GetTopicOutput) -> Self {
+    /// Creates the command for topic `topic_id` of stream `stream_id`, which
+    /// prints in the `output` format.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, topic_id: Identifier, output: GetTopicOutput) -> Self {
         Self {
             stream_id,
             topic_id,
@@ -109,63 +117,69 @@ impl CliCommand for GetTopicCmd {
 fn topic_table(topic: &TopicDetails, origin: Option<&str>) -> Table {
     let mut table = Table::new();
 
-    table.set_header(vec!["Property", "Value"]);
+    let _: &mut Table = table.set_header(vec!["Property", "Value"]);
     let resolved = topic.resolved_options();
-    table.add_row(vec!["Topic id", format!("{}", topic.id).as_str()]);
-    table.add_row(vec![
-        "Created",
-        topic.created_at.to_utc_string("%Y-%m-%d %H:%M:%S").as_str(),
-    ]);
-    table.add_row(vec!["Topic name", topic.name.as_str()]);
-    table.add_row(vec!["Topic type", resolved.topic_type.as_ref()]);
+    let _: &mut Table = table
+        .add_row(vec!["Topic id", format!("{}", topic.id).as_str()])
+        .add_row(vec![
+            "Created",
+            topic.created_at.to_utc_string("%Y-%m-%d %H:%M:%S").as_str(),
+        ])
+        .add_row(vec!["Topic name", topic.name.as_str()])
+        .add_row(vec!["Topic type", resolved.topic_type.as_ref()]);
     if let Some(geo_mode) = resolved.geo_mode {
-        table.add_row(vec!["Geo mode", geo_mode.as_ref()]);
+        let _: &mut Table = table.add_row(vec!["Geo mode", geo_mode.as_ref()]);
     }
     if let Some(origin) = origin {
-        table.add_row(vec!["Origin", origin]);
+        let _: &mut Table = table.add_row(vec!["Origin", origin]);
     }
     for (label, duration) in geo_duration_rows(&resolved.geo_durations) {
-        table.add_row(vec![label, duration.as_str()]);
+        let _: &mut Table = table.add_row(vec![label, duration.as_str()]);
     }
-    table.add_row(vec!["Topic size", format!("{}", topic.size).as_str()]);
-    table.add_row(vec![
-        "Compression",
-        resolved.compression_algorithm.to_string().as_str(),
-    ]);
-    table.add_row(vec![
-        "Message expiry",
-        match resolved.message_expiry {
-            IggyExpiry::NeverExpire => String::from("unlimited"),
-            IggyExpiry::ServerDefault => String::from("server_default"),
-            IggyExpiry::ExpireDuration(value) => format!("{value}"),
-        }
-        .as_str(),
-    ]);
-    table.add_row(vec![
-        "Max topic size",
-        format!("{}", resolved.max_topic_size).as_str(),
-    ]);
-    table.add_row(vec![
-        "Topic message count",
-        format!("{}", topic.messages_count).as_str(),
-    ]);
-    table.add_row(vec![
-        "Partitions count",
-        format!("{}", topic.partitions_count).as_str(),
-    ]);
+    for (label, bytes) in read_cache_rows(&resolved.read_cache) {
+        let _: &mut Table = table.add_row(vec![label, bytes.as_str()]);
+    }
+    let _: &mut Table = table
+        .add_row(vec!["Topic size", format!("{}", topic.size).as_str()])
+        .add_row(vec![
+            "Compression",
+            resolved.compression_algorithm.to_string().as_str(),
+        ])
+        .add_row(vec![
+            "Message expiry",
+            match resolved.message_expiry {
+                IggyExpiry::NeverExpire => String::from("unlimited"),
+                IggyExpiry::ServerDefault => String::from("server_default"),
+                IggyExpiry::ExpireDuration(value) => format!("{value}"),
+            }
+            .as_str(),
+        ])
+        .add_row(vec![
+            "Max topic size",
+            format!("{}", resolved.max_topic_size).as_str(),
+        ])
+        .add_row(vec![
+            "Topic message count",
+            format!("{}", topic.messages_count).as_str(),
+        ])
+        .add_row(vec![
+            "Partitions count",
+            format!("{}", topic.partitions_count).as_str(),
+        ]);
 
     if !topic.partitions.is_empty() {
         let mut partitions = partitions_table(&topic.partitions);
-        partitions.load_style(ASCII_NO_BORDERS);
-        table.add_row(vec!["Partitions", partitions.to_string().as_str()]);
+        let _: &mut Table = partitions.load_style(ASCII_NO_BORDERS);
+        let _: &mut Table = table.add_row(vec!["Partitions", partitions.to_string().as_str()]);
     }
 
     if !topic.options.is_empty() {
         let mut options_table = Table::new();
-        options_table.load_style(ASCII_NO_BORDERS);
-        options_table.set_header(vec!["Option", "Value", "Source"]);
+        let _: &mut Table = options_table
+            .load_style(ASCII_NO_BORDERS)
+            .set_header(vec!["Option", "Value", "Source"]);
         for (key, option) in &topic.options {
-            options_table.add_row(vec![
+            let _: &mut Table = options_table.add_row(vec![
                 String::from_utf8_lossy(key.as_bytes()).into_owned(),
                 option.value.to_string_value(),
                 if option.explicit {
@@ -176,7 +190,7 @@ fn topic_table(topic: &TopicDetails, origin: Option<&str>) -> Table {
                 .to_owned(),
             ]);
         }
-        table.add_row(vec!["Options", options_table.to_string().as_str()]);
+        let _: &mut Table = table.add_row(vec!["Options", options_table.to_string().as_str()]);
     }
 
     table
@@ -184,6 +198,10 @@ fn topic_table(topic: &TopicDetails, origin: Option<&str>) -> Table {
 
 /// The durations that a geo topic sets for itself, each with its label. The
 /// node's settings apply to the ones it does not set, so they have no row.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the keys come from GeoTopicDurations::KEYS, and the wildcard takes the last of them"
+)]
 fn geo_duration_rows(durations: &GeoTopicDurations) -> Vec<(&'static str, String)> {
     GeoTopicDurations::KEYS
         .into_iter()
@@ -207,7 +225,36 @@ fn geo_duration_rows(durations: &GeoTopicDurations) -> Vec<(&'static str, String
         .collect()
 }
 
+/// The read cache settings that a topic sets for itself, each with its
+/// label. As with the durations, the node's settings have no row.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the keys come from TopicReadCache::KEYS, and the wildcard takes the second of them"
+)]
+fn read_cache_rows(read_cache: &TopicReadCache) -> Vec<(&'static str, String)> {
+    TopicReadCache::KEYS
+        .into_iter()
+        .filter_map(|key| {
+            let bytes = read_cache.get(key)?;
+            let label = match key {
+                OptionKey::ReadCacheSize => "Read cache size",
+                _ => "Read ahead",
+            };
+            let shown = if bytes.as_bytes_u64() == 0 {
+                "disabled".to_owned()
+            } else {
+                bytes.to_string()
+            };
+            Some((label, shown))
+        })
+        .collect()
+}
+
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "each step of a test rebinds the table that it checks"
+)]
 mod tests {
     use super::topic_table;
     use iggy_common::{
@@ -397,6 +444,38 @@ mod tests {
         ] {
             assert_eq!(row(unset), None, "{unset} in {table}");
         }
+    }
+
+    #[test]
+    fn given_a_topic_with_its_own_read_cache_should_show_the_settings_it_sets() {
+        let table_with = |options: &[(&str, u64)]| {
+            let mut fixture = topic();
+            fixture.options = options
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        HeaderKey::try_from(*key).unwrap(),
+                        OptionValue::explicit(HeaderValue::from(*value)),
+                    )
+                })
+                .collect();
+            topic_table(&fixture, None).to_string()
+        };
+        let row = |table: &str, label: &str| {
+            table
+                .lines()
+                .find(|line| line.contains(label))
+                .map(|line| line.split('|').nth(2).unwrap_or_default().trim().to_owned())
+        };
+
+        let table = table_with(&[("read_cache_size", 0), ("read_ahead", 2_000_000)]);
+        assert_eq!(row(&table, "Read cache size").as_deref(), Some("disabled"));
+        assert_eq!(row(&table, "Read ahead").as_deref(), Some("2.00 MB"));
+        let table = table_with(&[("read_cache_size", 16_000_000)]);
+        assert_eq!(row(&table, "Read cache size").as_deref(), Some("16.00 MB"));
+        assert_eq!(row(&table, "Read ahead"), None, "{table}");
+        let table = table_with(&[]);
+        assert_eq!(row(&table, "Read cache size"), None, "{table}");
     }
 
     #[test]

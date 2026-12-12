@@ -23,7 +23,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use bench_dashboard_shared::config::DashboardConfig;
+use bench_dashboard_shared::format::format_throughput_mb_s;
 use bench_dashboard_shared::identity::{KindFamily, VersionOrder};
+use bench_dashboard_shared::labels::{
+    CONDITION_SEPARATOR, CpuName, MachineName, batch_size_text, data_volume_text, durability_text,
+    logical_cpus_text, memory_text, message_size_text, messages_text, milliseconds, nodes_text,
+    numeric_text, rate_limit_text, topic_durability, version_tag,
+};
 use bench_dashboard_shared::metrics::{Badge, GroupMetrics};
 use bench_dashboard_shared::summary::BenchmarkSummary;
 use bench_report::hardware::BenchmarkHardware;
@@ -32,12 +38,7 @@ use uuid::Uuid;
 
 use super::query::{ExploreQuery, Facet, Sort};
 use crate::api::api_name;
-use crate::components::run_labels::{
-    CONDITION_SEPARATOR, CpuName, DayLabel, MachineName, batch_size_text, data_volume_text,
-    durability_text, logical_cpus_text, memory_text, message_size_text, messages_text,
-    milliseconds, nodes_text, numeric_text, rate_limit_text, topic_durability, version_tag,
-};
-use crate::format::format_throughput_mb_s;
+use crate::components::run_labels::DayLabel;
 
 pub struct Catalog {
     rows: Vec<Rc<RunRow>>,
@@ -580,9 +581,9 @@ mod tests {
         consumer.consumer_groups = 1;
         consumer.rate_limit = Some("62.50 MB".to_owned());
         consumer.data_volume = Some(BenchmarkDataVolume::MessageBatchesPerActor(1));
-        let mut options = BenchmarkOptions::legacy(BenchmarkKind::BalancedConsumerGroup);
-        options.topic.durability = BenchmarkDurability::Persisted;
-        consumer.options = Some(options);
+        let mut consumer_options = BenchmarkOptions::legacy(BenchmarkKind::BalancedConsumerGroup);
+        consumer_options.topic.durability = BenchmarkDurability::Persisted;
+        consumer.options = Some(consumer_options);
 
         let mut mixed = params(BenchmarkKind::PinnedProducerAndConsumer, 8, 8);
         mixed.message_size = BenchmarkNumericParameter::Range {
@@ -868,7 +869,7 @@ mod tests {
         let mut with_tie = runs.clone();
         with_tie.push(same_start);
         let sorted =
-            |runs: &[BenchmarkSummary], sort: &str| ids(&view(runs, &link(&[("sort", sort)])));
+            |listed: &[BenchmarkSummary], sort: &str| ids(&view(listed, &link(&[("sort", sort)])));
 
         assert_eq!(sorted(&runs, "recent"), [id(5), id(4), id(3), id(2), id(1)]);
         assert_eq!(

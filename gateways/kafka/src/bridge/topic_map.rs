@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! How a Kafka topic name maps to an Iggy stream and topic, the shadows of geo topics included.
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -141,13 +143,152 @@ fn kafka_topic_name_violation(value: &str) -> Option<KafkaTopicNameViolation> {
         .map(KafkaTopicNameViolation::IllegalByte)
 }
 
+/// The prefix of a shadow stream's name. Iggy names the stream that shadows stream `<stream>` of
+/// datacenter `<origin>` `__shadow_<origin>_<stream>` (`core/metadata/src/stm/shadow.rs`).
+pub(crate) const SHADOW_STREAM_PREFIX: &str = "__shadow_";
+
+/// The longest datacenter name that Iggy takes as `[geo] origin`.
+const MAX_ORIGIN_LEN: usize = 32;
+
+/// The longest Kafka name of a geo topic, so `<origin>.<name>`, the name of each of its shadows,
+/// fits Kafka's limit.
+pub const MAX_GEO_KAFKA_TOPIC_NAME_LEN: usize = MAX_KAFKA_TOPIC_NAME_LEN - MAX_ORIGIN_LEN - 1;
+
+/// Refuses a geo topic name too long for the names of its shadows.
+///
+/// # Errors
+///
+/// [`BridgeError::InvalidKafkaTopicName`] past [`MAX_GEO_KAFKA_TOPIC_NAME_LEN`] bytes.
+pub fn validate_geo_kafka_topic_name(kafka_topic: &str) -> Result<(), BridgeError> {
+    if kafka_topic.len() <= MAX_GEO_KAFKA_TOPIC_NAME_LEN {
+        return Ok(());
+    }
+    Err(BridgeError::InvalidKafkaTopicName {
+        kafka_topic: kafka_topic.to_string(),
+        reason: format!(
+            "a geo topic name is at most {MAX_GEO_KAFKA_TOPIC_NAME_LEN} bytes, so each \
+             datacenter can name its shadow <origin>.<name>"
+        ),
+    })
+}
+
+/// Whether `origin` is a datacenter name that Iggy takes as `[geo] origin`: a lowercase letter,
+/// then lowercase letters, digits and `-`, at most 32 bytes, not ending with `-`. Such a name holds
+/// no `.` and no `_`, so a shadow's Kafka name and its stream's name both split at the first one.
+fn is_origin_name(origin: &str) -> bool {
+    origin.len() <= MAX_ORIGIN_LEN
+        && origin.starts_with(|c: char| c.is_ascii_lowercase())
+        && !origin.ends_with('-')
+        && origin
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// The name of the stream that shadows stream `stream` of datacenter `origin`.
+#[must_use]
+pub fn shadow_stream_name(origin: &str, stream: &str) -> String {
+    format!("{SHADOW_STREAM_PREFIX}{origin}_{stream}")
+}
+
+/// The stream that shadow stream `stream` of datacenter `origin` copies, when Iggy named it so.
+fn shadow_base_stream<'a>(stream: &'a str, origin: &str) -> Option<&'a str> {
+    let base = stream
+        .strip_prefix(SHADOW_STREAM_PREFIX)?
+        .strip_prefix(origin)?
+        .strip_prefix('_')?;
+    (!base.is_empty()).then_some(base)
+}
+
+/// The datacenter and the Kafka name in `<origin>.<kafka topic>`, or `None` for a name of
+/// another form.
+fn split_shadow_kafka_topic(kafka_topic: &str) -> Option<(&str, &str)> {
+    let (origin, topic) = kafka_topic.split_once('.')?;
+    (is_origin_name(origin) && is_valid_kafka_topic_name(topic)).then_some((origin, topic))
+}
+
+/// The shadow streams that Iggy holds, with their topics. A stream is a shadow when Iggy reports
+/// its `shadow_origin`, whatever its name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shadows {
+    streams: HashMap<String, ShadowStream>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShadowStream {
+    origin: String,
+    topics: HashSet<String>,
+}
+
+impl Shadows {
+    /// Adds shadow stream `stream` of datacenter `origin`, with its topics.
+    pub fn insert(
+        &mut self,
+        stream: String,
+        origin: String,
+        topics: impl IntoIterator<Item = String>,
+    ) {
+        let topics = topics.into_iter().collect();
+        let _: Option<ShadowStream> = self.streams.insert(stream, ShadowStream { origin, topics });
+    }
+
+    /// The datacenter of shadow stream `stream`, `None` for a stream of this datacenter.
+    #[must_use]
+    pub fn origin(&self, stream: &str) -> Option<&str> {
+        self.streams.get(stream).map(|found| found.origin.as_str())
+    }
+
+    /// Each shadow stream, with its datacenter.
+    pub fn streams(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.streams
+            .iter()
+            .map(|(stream, found)| (stream.as_str(), found.origin.as_str()))
+    }
+
+    /// Whether shadow stream `stream` of `origin` holds topic `topic`.
+    fn holds(&self, stream: &str, origin: &str, topic: &str) -> bool {
+        self.streams
+            .get(stream)
+            .is_some_and(|found| found.origin == origin && found.topics.contains(topic))
+    }
+}
+
+/// The Iggy stream and topic of one Kafka topic name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IggyNames {
+    pub(crate) stream: String,
+    pub(crate) topic: String,
+    /// The datacenter whose geo topic this topic copies, `None` for a topic of this datacenter.
+    pub origin: Option<String>,
+}
+
+/// The shadow that a name `<origin>.<kafka topic>` would name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowCandidate<'a> {
+    pub(crate) origin: &'a str,
+    pub(crate) stream: String,
+    pub(crate) topic: &'a str,
+}
+
+impl ShadowCandidate<'_> {
+    #[must_use]
+    pub(crate) fn names(&self) -> IggyNames {
+        IggyNames {
+            stream: self.stream.clone(),
+            topic: self.topic.to_owned(),
+            origin: Some(self.origin.to_owned()),
+        }
+    }
+}
+
 /// Explicit Kafka-topic → Iggy stream/topic override. Absent entries fall back to
 /// [`TopicMapping::default_stream`] plus the Kafka topic name unchanged - see
 /// [`TopicMapping::resolve`].
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TopicOverride {
+    /// The Iggy stream of the Kafka topic.
     pub stream: String,
+    /// The Iggy topic of the Kafka topic.
     pub topic: String,
 }
 
@@ -169,7 +310,18 @@ pub struct TopicOverride {
 pub struct TopicMapping {
     default_stream: String,
     topics: HashMap<String, TopicOverride>,
+    /// The stream of the cluster id: `default_stream` with `.meta` appended.
+    meta_stream: String,
+    /// Whether [`CONSUMER_OFFSETS_TOPIC`] resolves to [`CONSUMER_OFFSETS_IGGY_TOPIC`] in
+    /// `meta_stream`. See [`Self::with_consumer_offsets`].
+    consumer_offsets: bool,
 }
+
+/// Kafka's internal topic of group offset commits. See `IggyBridge::append_consumer_offsets`.
+pub const CONSUMER_OFFSETS_TOPIC: &str = "__consumer_offsets";
+
+/// The Iggy topic, in the stream of the cluster id, that serves [`CONSUMER_OFFSETS_TOPIC`].
+pub const CONSUMER_OFFSETS_IGGY_TOPIC: &str = "consumer_offsets";
 
 /// Unchecked shadow of [`TopicMapping`], `Deserialize`'s only target - never constructed by hand,
 /// never exposed. `TopicMapping::from_toml_str` is the sole path from TOML to a validated
@@ -273,7 +425,47 @@ impl TopicMapping {
         Ok(Self {
             default_stream,
             topics,
+            meta_stream,
+            consumer_offsets: false,
         })
+    }
+
+    /// This mapping, with [`CONSUMER_OFFSETS_TOPIC`] resolving to [`CONSUMER_OFFSETS_IGGY_TOPIC`]
+    /// in the stream of the cluster id, where no override can point.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::InvalidConfig`] when an override maps [`CONSUMER_OFFSETS_TOPIC`], which the
+    /// gateway then serves itself.
+    pub fn with_consumer_offsets(mut self) -> Result<Self, BridgeError> {
+        if self.topics.contains_key(CONSUMER_OFFSETS_TOPIC) {
+            return Err(BridgeError::InvalidConfig(format!(
+                "topic mapping overrides '{CONSUMER_OFFSETS_TOPIC}', which the gateway serves \
+                 itself with IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true; remove the override or \
+                 turn the topic off"
+            )));
+        }
+        self.consumer_offsets = true;
+        Ok(self)
+    }
+
+    /// Whether the gateway serves [`CONSUMER_OFFSETS_TOPIC`].
+    #[must_use]
+    pub const fn serves_consumer_offsets(&self) -> bool {
+        self.consumer_offsets
+    }
+
+    /// Whether `kafka_topic` is [`CONSUMER_OFFSETS_TOPIC`] and the gateway serves it. Kafka
+    /// clients only read it: a write to it is refused.
+    #[must_use]
+    pub fn is_consumer_offsets(&self, kafka_topic: &str) -> bool {
+        self.consumer_offsets && kafka_topic == CONSUMER_OFFSETS_TOPIC
+    }
+
+    /// The stream of the cluster id, which holds the gateway's own topics.
+    #[must_use]
+    pub fn meta_stream(&self) -> &str {
+        &self.meta_stream
     }
 
     /// The Iggy stream a Kafka topic with no explicit override resolves to.
@@ -297,6 +489,9 @@ impl TopicMapping {
     /// against one that never gets an override entry can't be ruled out ahead of time.
     #[must_use]
     pub fn resolve<'a>(&'a self, kafka_topic: &'a str) -> (&'a str, &'a str) {
+        if self.is_consumer_offsets(kafka_topic) {
+            return (self.meta_stream.as_str(), CONSUMER_OFFSETS_IGGY_TOPIC);
+        }
         self.topics.get(kafka_topic).map_or_else(
             || (self.default_stream.as_str(), kafka_topic),
             |over| (over.stream.as_str(), over.topic.as_str()),
@@ -309,17 +504,29 @@ impl TopicMapping {
     /// topic that no Kafka name lists.
     #[must_use]
     pub fn kafka_topic_of<'a>(&'a self, stream: &str, topic: &'a str) -> Option<&'a str> {
-        if let Some((kafka_topic, _)) = self
-            .topics
-            .iter()
-            .find(|(_, over)| over.stream == stream && over.topic == topic)
+        if self.consumer_offsets
+            && stream == self.meta_stream
+            && topic == CONSUMER_OFFSETS_IGGY_TOPIC
         {
+            return Some(CONSUMER_OFFSETS_TOPIC);
+        }
+        if let Some(kafka_topic) = self.override_of(stream, topic) {
             return Some(kafka_topic);
         }
+        // A raw Iggy topic named `__consumer_offsets` loses the name to the gateway's own.
         (stream == self.default_stream
             && !self.topics.contains_key(topic)
+            && !self.is_consumer_offsets(topic)
             && is_valid_kafka_topic_name(topic))
         .then_some(topic)
+    }
+
+    /// The key of the override that targets topic `topic` of stream `stream`.
+    fn override_of(&self, stream: &str, topic: &str) -> Option<&str> {
+        self.topics
+            .iter()
+            .find(|(_, over)| over.stream == stream && over.topic == topic)
+            .map(|(kafka_topic, _)| kafka_topic.as_str())
     }
 
     /// Whether `kafka_topic` is no override's key yet resolves to the Iggy stream and topic an
@@ -333,6 +540,70 @@ impl TopicMapping {
         self.topics
             .values()
             .any(|over| (over.stream.as_str(), over.topic.as_str()) == target)
+    }
+
+    /// The shadow that `kafka_topic` names when it has the form `<origin>.<kafka topic>`: the
+    /// topic that `<kafka topic>` resolves to, in the shadow of its stream. `MirrorMaker 2` names
+    /// remote topics the same way.
+    #[must_use]
+    pub fn shadow_candidate<'a>(&'a self, kafka_topic: &'a str) -> Option<ShadowCandidate<'a>> {
+        let (origin, origin_topic) = split_shadow_kafka_topic(kafka_topic)?;
+        let (stream, topic) = self.resolve(origin_topic);
+        Some(ShadowCandidate {
+            origin,
+            stream: shadow_stream_name(origin, stream),
+            topic,
+        })
+    }
+
+    /// Whether `kafka_topic` can name a shadow, so resolving it reads the shadows.
+    #[must_use]
+    pub fn needs_shadows(&self, kafka_topic: &str) -> bool {
+        split_shadow_kafka_topic(kafka_topic).is_some()
+            || self
+                .resolve(kafka_topic)
+                .0
+                .starts_with(SHADOW_STREAM_PREFIX)
+    }
+
+    /// Resolves `kafka_topic` as [`Self::resolve`] does, except that a shadow in `shadows` takes
+    /// its name `<origin>.<kafka topic>` from an override or a local topic.
+    #[must_use]
+    pub fn resolve_name(&self, kafka_topic: &str, shadows: &Shadows) -> IggyNames {
+        if let Some(candidate) = self.shadow_candidate(kafka_topic)
+            && shadows.holds(&candidate.stream, candidate.origin, candidate.topic)
+        {
+            return candidate.names();
+        }
+        let (stream, topic) = self.resolve(kafka_topic);
+        IggyNames {
+            stream: stream.to_owned(),
+            topic: topic.to_owned(),
+            origin: shadows.origin(stream).map(str::to_owned),
+        }
+    }
+
+    /// Whether a Kafka name can list a topic of shadow stream `stream` of datacenter `origin`: an
+    /// override targets the stream, or the stream it copies is the default stream or an override's.
+    #[must_use]
+    pub fn lists_shadow_stream(&self, stream: &str, origin: &str) -> bool {
+        let targeted = |name: &str| self.topics.values().any(|over| over.stream == name);
+        targeted(stream)
+            || shadow_base_stream(stream, origin)
+                .is_some_and(|base| base == self.default_stream || targeted(base))
+    }
+
+    /// The Kafka name of topic `topic` of shadow stream `stream` of datacenter `origin`: the key
+    /// of an override that targets it, else `<origin>.<Kafka name of the geo topic>`. `None` when
+    /// no valid Kafka name lists it.
+    #[must_use]
+    pub fn shadow_kafka_topic(&self, stream: &str, origin: &str, topic: &str) -> Option<String> {
+        if let Some(kafka_topic) = self.override_of(stream, topic) {
+            return Some(kafka_topic.to_owned());
+        }
+        let kafka_topic = self.kafka_topic_of(shadow_base_stream(stream, origin)?, topic)?;
+        let name = format!("{origin}.{kafka_topic}");
+        is_valid_kafka_topic_name(&name).then_some(name)
     }
 
     /// Parses a `TopicMapping` from a TOML document.
@@ -369,6 +640,12 @@ impl TopicMapping {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code discards the results that it does not assert on and reuses names from one \
+              step to the next"
+)]
 mod tests {
     use super::*;
 
@@ -725,9 +1002,71 @@ mod tests {
         let mapping = TopicMapping {
             default_stream: "kafka".to_string(),
             topics,
+            meta_stream: "kafka.meta".to_string(),
+            consumer_offsets: false,
         };
         assert!(mapping.aliases_an_override("orders_v2"));
+
         assert!(!mapping.aliases_an_override("orders"));
+    }
+
+    #[test]
+    fn given_consumer_offsets_when_served_should_resolve_it_in_the_meta_stream() {
+        let mapping = TopicMapping::new("kafka".to_string(), HashMap::new()).expect("valid");
+        assert!(!mapping.serves_consumer_offsets());
+        assert!(!mapping.is_consumer_offsets(CONSUMER_OFFSETS_TOPIC));
+        assert_eq!(
+            mapping.resolve(CONSUMER_OFFSETS_TOPIC),
+            ("kafka", CONSUMER_OFFSETS_TOPIC),
+            "off, the name resolves as any other"
+        );
+        assert_eq!(
+            mapping.kafka_topic_of("kafka.meta", CONSUMER_OFFSETS_IGGY_TOPIC),
+            None
+        );
+
+        let mapping = mapping
+            .with_consumer_offsets()
+            .expect("no override takes the name");
+        assert!(mapping.serves_consumer_offsets());
+        assert!(mapping.is_consumer_offsets(CONSUMER_OFFSETS_TOPIC));
+        assert!(!mapping.is_consumer_offsets("orders"));
+        assert_eq!(
+            mapping.resolve(CONSUMER_OFFSETS_TOPIC),
+            ("kafka.meta", CONSUMER_OFFSETS_IGGY_TOPIC)
+        );
+        assert_eq!(mapping.resolve("orders"), ("kafka", "orders"));
+        assert_eq!(
+            mapping.kafka_topic_of("kafka.meta", CONSUMER_OFFSETS_IGGY_TOPIC),
+            Some(CONSUMER_OFFSETS_TOPIC)
+        );
+        assert_eq!(
+            mapping.kafka_topic_of("kafka", CONSUMER_OFFSETS_IGGY_TOPIC),
+            Some("consumer_offsets")
+        );
+        assert_eq!(
+            mapping.kafka_topic_of("kafka", CONSUMER_OFFSETS_TOPIC),
+            None,
+            "a raw Iggy topic of that name does not list under it"
+        );
+    }
+
+    #[test]
+    fn given_an_override_of_consumer_offsets_when_serving_it_should_refuse_the_mapping() {
+        let mut topics = HashMap::new();
+        topics.insert(
+            CONSUMER_OFFSETS_TOPIC.to_string(),
+            TopicOverride {
+                stream: "billing".to_string(),
+                topic: "offsets".to_string(),
+            },
+        );
+        let mapping = TopicMapping::new("kafka".to_string(), topics).expect("valid");
+        let refused = mapping.with_consumer_offsets();
+        assert!(
+            matches!(refused, Err(BridgeError::InvalidConfig(ref reason)) if reason.contains(CONSUMER_OFFSETS_TOPIC)),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -776,5 +1115,224 @@ mod tests {
         );
         assert_eq!(mapping.kafka_topic_of("billing", "payments"), None);
         assert_eq!(mapping.kafka_topic_of("kafka", "not kafka"), None);
+    }
+
+    /// `orders` of the default stream `kafka`, and `payments` mapped to `billing/payments_v2`.
+    fn geo_mapping() -> TopicMapping {
+        let mut topics = HashMap::new();
+        topics.insert(
+            "payments".to_string(),
+            TopicOverride {
+                stream: "billing".to_string(),
+                topic: "payments_v2".to_string(),
+            },
+        );
+        mapping_with("kafka", topics)
+    }
+
+    /// The shadows of `orders` and `payments_v2` of `dc-a`.
+    fn geo_shadows() -> Shadows {
+        let mut shadows = Shadows::default();
+        shadows.insert(
+            "__shadow_dc-a_kafka".to_string(),
+            "dc-a".to_string(),
+            ["orders".to_string()],
+        );
+        shadows.insert(
+            "__shadow_dc-a_billing".to_string(),
+            "dc-a".to_string(),
+            ["payments_v2".to_string()],
+        );
+        shadows
+    }
+
+    fn names(stream: &str, topic: &str, origin: Option<&str>) -> IggyNames {
+        IggyNames {
+            stream: stream.to_string(),
+            topic: topic.to_string(),
+            origin: origin.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn given_the_name_of_a_shadow_that_iggy_holds_should_resolve_to_the_shadow() {
+        let mapping = geo_mapping();
+        let shadows = geo_shadows();
+
+        assert_eq!(
+            mapping.resolve_name("dc-a.orders", &shadows),
+            names("__shadow_dc-a_kafka", "orders", Some("dc-a"))
+        );
+        assert_eq!(
+            mapping.resolve_name("dc-a.payments", &shadows),
+            names("__shadow_dc-a_billing", "payments_v2", Some("dc-a")),
+            "the shadow of an override's topic resolves through the override"
+        );
+        assert_eq!(
+            mapping.resolve_name("orders", &shadows),
+            names("kafka", "orders", None)
+        );
+    }
+
+    #[test]
+    fn given_a_local_topic_with_the_form_of_a_shadow_name_when_no_shadow_has_its_name_should_keep_it()
+     {
+        let mapping = geo_mapping();
+        let shadows = geo_shadows();
+
+        assert_eq!(
+            mapping.resolve_name("dc-a.invoices", &shadows),
+            names("kafka", "dc-a.invoices", None),
+            "dc-a has shadows, but none of `invoices`"
+        );
+        assert_eq!(
+            mapping.resolve_name("dc-b.orders", &shadows),
+            names("kafka", "dc-b.orders", None)
+        );
+        assert!(mapping.needs_shadows("dc-b.orders"));
+        assert!(!mapping.needs_shadows("orders"));
+        assert!(
+            !mapping.needs_shadows("Dc.orders"),
+            "no datacenter has an upper case name"
+        );
+    }
+
+    #[test]
+    fn given_a_stream_named_as_a_shadow_without_a_shadow_origin_should_resolve_to_a_local_topic() {
+        let mapping = geo_mapping();
+        let mut shadows = Shadows::default();
+        shadows.insert(
+            "__shadow_dc-a_kafka".to_string(),
+            "dc-b".to_string(),
+            ["orders".to_string()],
+        );
+
+        assert_eq!(
+            mapping.resolve_name("dc-a.orders", &shadows),
+            names("kafka", "dc-a.orders", None),
+            "Iggy reports another origin for that stream"
+        );
+        assert_eq!(
+            mapping.resolve_name("dc-a.orders", &Shadows::default()),
+            names("kafka", "dc-a.orders", None)
+        );
+    }
+
+    #[test]
+    fn given_an_override_whose_key_is_the_name_of_a_shadow_should_give_the_shadow_that_name() {
+        let mut topics = HashMap::new();
+        topics.insert(
+            "dc-a.orders".to_string(),
+            TopicOverride {
+                stream: "imports".to_string(),
+                topic: "orders".to_string(),
+            },
+        );
+        let mapping = mapping_with("kafka", topics);
+
+        assert_eq!(
+            mapping.resolve_name("dc-a.orders", &geo_shadows()),
+            names("__shadow_dc-a_kafka", "orders", Some("dc-a"))
+        );
+        assert_eq!(
+            mapping.resolve_name("dc-a.orders", &Shadows::default()),
+            names("imports", "orders", None),
+            "the override holds the name while no shadow takes it"
+        );
+        assert!(mapping.needs_shadows("dc-a.orders"));
+    }
+
+    #[test]
+    fn given_an_override_that_targets_a_shadow_should_resolve_and_list_the_shadow_under_its_key() {
+        let mut topics = HashMap::new();
+        topics.insert(
+            "orders-of-a".to_string(),
+            TopicOverride {
+                stream: "__shadow_dc-a_kafka".to_string(),
+                topic: "orders".to_string(),
+            },
+        );
+        let mapping = mapping_with("kafka", topics);
+
+        assert!(mapping.needs_shadows("orders-of-a"));
+        assert_eq!(
+            mapping.resolve_name("orders-of-a", &geo_shadows()),
+            names("__shadow_dc-a_kafka", "orders", Some("dc-a"))
+        );
+        assert_eq!(
+            mapping
+                .shadow_kafka_topic("__shadow_dc-a_kafka", "dc-a", "orders")
+                .as_deref(),
+            Some("orders-of-a")
+        );
+    }
+
+    #[test]
+    fn given_a_shadow_topic_should_list_it_as_its_origin_and_the_kafka_name_of_its_geo_topic() {
+        let mapping = geo_mapping();
+
+        assert_eq!(
+            mapping
+                .shadow_kafka_topic("__shadow_dc-a_kafka", "dc-a", "orders")
+                .as_deref(),
+            Some("dc-a.orders")
+        );
+        assert_eq!(
+            mapping
+                .shadow_kafka_topic("__shadow_dc-a_billing", "dc-a", "payments_v2")
+                .as_deref(),
+            Some("dc-a.payments")
+        );
+        assert_eq!(
+            mapping.shadow_kafka_topic("__shadow_dc-a_other", "dc-a", "orders"),
+            None,
+            "no Kafka name lists `other/orders`"
+        );
+        assert_eq!(
+            mapping.shadow_kafka_topic("imports", "dc-a", "orders"),
+            None,
+            "Iggy named the stream otherwise"
+        );
+        let long = "t".repeat(MAX_KAFKA_TOPIC_NAME_LEN);
+        assert_eq!(
+            mapping.shadow_kafka_topic("__shadow_dc-a_kafka", "dc-a", &long),
+            None,
+            "a name past Kafka's limit"
+        );
+    }
+
+    #[test]
+    fn given_a_listed_shadow_name_should_resolve_back_to_its_stream_and_topic() {
+        let mapping = geo_mapping();
+        for (stream, origin, topic) in [
+            ("__shadow_dc-a_kafka", "dc-a", "orders"),
+            ("__shadow_dc-a_kafka", "dc-a", "dc-b.orders"),
+            ("__shadow_eu-1_billing", "eu-1", "payments_v2"),
+        ] {
+            let kafka_topic = mapping
+                .shadow_kafka_topic(stream, origin, topic)
+                .expect("a listed shadow");
+            let mut shadows = Shadows::default();
+            shadows.insert(stream.to_string(), origin.to_string(), [topic.to_string()]);
+
+            assert_eq!(
+                mapping.resolve_name(&kafka_topic, &shadows),
+                names(stream, topic, Some(origin))
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_geo_topic_name_should_leave_room_for_the_origin_of_each_shadow() {
+        let longest = "t".repeat(MAX_GEO_KAFKA_TOPIC_NAME_LEN);
+        assert!(validate_geo_kafka_topic_name(&longest).is_ok());
+        let longest_shadow = format!("{}.{longest}", "o".repeat(MAX_ORIGIN_LEN));
+        assert!(is_valid_kafka_topic_name(&longest_shadow));
+
+        let too_long = format!("{longest}t");
+        assert!(matches!(
+            validate_geo_kafka_topic_name(&too_long),
+            Err(BridgeError::InvalidKafkaTopicName { .. })
+        ));
     }
 }

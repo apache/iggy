@@ -17,7 +17,16 @@
 
 use crate::{BinaryTransport, ClientState, IggyError};
 
-pub async fn fail_if_not_authenticated<T: BinaryTransport>(transport: &T) -> Result<(), IggyError> {
+/// Refuses a command that needs a signed-in session before it is sent.
+///
+/// # Errors
+///
+/// [`IggyError::ClientShutdown`] after shutdown, [`IggyError::Disconnected`]
+/// without a connection, and [`IggyError::Unauthenticated`] when connected but
+/// not signed in.
+pub async fn fail_if_not_authenticated<T: BinaryTransport + Sync>(
+    transport: &T,
+) -> Result<(), IggyError> {
     match transport.get_state().await {
         ClientState::Shutdown => Err(IggyError::ClientShutdown),
         ClientState::Disconnected | ClientState::Connecting | ClientState::Authenticating => {

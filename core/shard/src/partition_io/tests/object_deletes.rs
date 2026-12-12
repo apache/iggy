@@ -17,6 +17,8 @@
 
 //! Delete passes on a shard that hosts a tiered primary on disk.
 
+use std::time::SystemTime;
+
 use super::segment_uploads::{
     SEALED_SEGMENTS, floor, namespace, pumped, staged_revision, tiered_owner, until,
 };
@@ -28,8 +30,9 @@ use iggy_object_store::{
     TierJobHandle, TierJobRequest, TierScopeToken,
 };
 use partitions::{
-    ExecutorDeleter, ExecutorUploader, ObjectDeleteDone, ObjectDeleteJob, ObjectDeleteOutcome,
-    ObjectDeleteWork, ObjectDeleter, RETIRED_OBJECT_GRACE, SweptObjects,
+    ClaimReadOutcome, ExecutorDeleter, ExecutorUploader, ObjectDeleteDone, ObjectDeleteJob,
+    ObjectDeleteOutcome, ObjectDeleteWork, ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome,
+    SweptObjects,
 };
 
 /// The last offset the fixture's truncation removes. Every segment holds one
@@ -96,11 +99,23 @@ impl ObjectDeleter for RecordingDeleter {
             self.deleter.run(job, scope)
         }
     }
+
+    fn read_claim(&self, scope: TierScopeToken) -> LocalBoxFuture<'static, ClaimReadOutcome> {
+        self.deleter.read_claim(scope)
+    }
+
+    fn list_root(
+        &self,
+        after: Option<String>,
+        claimed_at: SystemTime,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, RootListOutcome> {
+        self.deleter.list_root(after, claimed_at, scope)
+    }
 }
 
 /// A tiered primary whose three segments are uploaded, and whose first two a
 /// committed truncation removed. The pump is stopped and the inbox is empty.
-#[allow(clippy::future_not_send)]
 pub(super) async fn truncated_owner(
     directory: &Path,
 ) -> (IoTestShard, Shared, Rc<RecordingDeleter>) {
@@ -152,7 +167,6 @@ fn keys_of(owner: &IoTestShard, start_offset: u64) -> Vec<String> {
 
 /// The result frame of the job a pass started, taken off the inbox the way
 /// the pump would.
-#[allow(clippy::future_not_send)]
 async fn finished_delete(owner: &IoTestShard) -> FinishedObjectDelete {
     until(owner, |owner| owner.inbox_len() > 0).await;
     match owner.inbox.try_recv() {
@@ -162,7 +176,6 @@ async fn finished_delete(owner: &IoTestShard) -> FinishedObjectDelete {
 }
 
 /// Run one pass at `now` and settle the job it started.
-#[allow(clippy::future_not_send)]
 async fn settled_pass(owner: &IoTestShard, now: IggyTimestamp) {
     owner.on_delete_objects(namespace(), staged_revision(owner), now, TRUNCATED_UP_TO);
     let finished = finished_delete(owner).await;
@@ -176,7 +189,6 @@ fn after(moment: IggyTimestamp, grace_periods: u32) -> IggyTimestamp {
 
 /// Give a task that a pass spawned the time to reach the deleter, and check
 /// that the deleter was asked for `jobs` jobs so far.
-#[allow(clippy::future_not_send)]
 pub(super) async fn assert_started(owner: &IoTestShard, deleter: &RecordingDeleter, jobs: usize) {
     compio::time::sleep(TASK_POLL_INTERVAL * 10).await;
     assert_eq!(deleter.started().len(), jobs);

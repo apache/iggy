@@ -742,6 +742,16 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     }
 
     /// <inheritdoc />
+    public async Task<ClusterIdentity> GetClusterIdentityAsync(CancellationToken token = default)
+    {
+        var message = Array.Empty<byte>();
+        using IMemoryOwner<byte> responseBuffer
+            = await SendWithResponseAsync(CommandCodes.GET_CLUSTER_IDENTITY_CODE, message, token: token);
+
+        return BinaryMapper.MapClusterIdentity(responseBuffer.Memory.Span);
+    }
+
+    /// <inheritdoc />
     public async Task RetireGeoOriginAsync(string origin, CancellationToken token = default)
     {
         var message = TcpContracts.RetireGeoOrigin(origin);
@@ -824,12 +834,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         return ConnectAsync(true, token);
     }
 
-    /// <summary>
-    ///     Closes the links of the client without a sign-out, as a lost network does, so the server keeps the session
-    ///     until it expires. <see cref="ConnectAsync(CancellationToken)" /> and a sign-in open the client again. A
-    ///     committing read in flight ends with an unknown outcome and keeps its partition blocked.
-    /// </summary>
-    internal Task DisconnectAsync()
+    /// <inheritdoc />
+    public Task DisconnectAsync()
     {
         CancelSessionRecovery();
         return ResetConsensusSessionAsync(stops: true, interrupt: true).AsTask();

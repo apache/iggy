@@ -139,7 +139,8 @@ describe('CreateTopic', () => {
     it('serialize topicType and geoMode as string options, omitting them when unset', () => {
       for (const [topicType, geoMode, topicTypeName, geoModeName] of [
         [TopicType.Normal, GeoMode.Geo, 'normal', 'geo'],
-        [TopicType.Geo, GeoMode.GeoTiered, 'geo', 'geo_tiered']
+        [TopicType.Geo, GeoMode.GeoTiered, 'geo', 'geo_tiered'],
+        [TopicType.Geo, GeoMode.GeoLink, 'geo', 'geo_link']
       ] as const) {
         const t = { ...t1, topicType, geoMode };
         const options = deserializeOptions(CREATE_TOPIC.serialize(t), fixedSize + t.name.length);
@@ -149,6 +150,19 @@ describe('CreateTopic', () => {
       const unset = deserializeOptions(CREATE_TOPIC.serialize(t1), fixedSize + t1.name.length);
       assert.equal('topic_type' in unset, false);
       assert.equal('geo_mode' in unset, false);
+    });
+
+    it('serialize a geo_link topic with the tiered storage the caller sets, leaving the verdict to the server', () => {
+      const t = { ...t1, topicType: TopicType.Geo, geoMode: GeoMode.GeoLink };
+      for (const tieredStorage of [true, false]) {
+        const options = deserializeOptions(
+          CREATE_TOPIC.serialize({ ...t, tieredStorage }), fixedSize + t.name.length
+        );
+        assert.equal(options.geo_mode, 'geo_link');
+        assert.equal(options.tiered_storage, tieredStorage);
+      }
+      const unset = deserializeOptions(CREATE_TOPIC.serialize(t), fixedSize + t.name.length);
+      assert.equal('tiered_storage' in unset, false);
     });
 
     it('serialize the geo topic durations as uint64 options, sending 0n and omitting unset ones', () => {
@@ -166,6 +180,19 @@ describe('CreateTopic', () => {
         'long_term_rewrite_max_interval'
       ])
         assert.equal(key in options, false, key);
+    });
+
+    it('serialize the read cache settings as uint64 options, sending 0n and omitting an unset one', () => {
+      const t = { ...t1, readAhead: 0n };
+      const options = deserializeOptions(CREATE_TOPIC.serialize(t), fixedSize + t.name.length);
+      assert.equal(options.read_ahead, 0n);
+      assert.equal('read_cache_size' in options, false);
+      assert.equal(
+        deserializeOptions(
+          CREATE_TOPIC.serialize({ ...t1, readCacheSize: 16_777_216n }), fixedSize + t1.name.length
+        ).read_cache_size,
+        16_777_216n
+      );
     });
 
     it('throw on an unknown topicType or geoMode', () => {

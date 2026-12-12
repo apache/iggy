@@ -26,7 +26,7 @@ use std::pin::Pin;
 use test_case::test_matrix;
 
 type CleanupScenarioFn =
-    for<'a> fn(&'a IggyClient, &'a Path) -> Pin<Box<dyn Future<Output = ()> + 'a>>;
+    for<'a> fn(&'a IggyClient, &'a Path) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 fn expiry_after_rotation() -> CleanupScenarioFn {
     |client, path| {

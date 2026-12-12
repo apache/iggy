@@ -98,7 +98,7 @@ impl PollRequest {
     }
 }
 
-fn opt_partition(partition_id: u32) -> Option<u32> {
+const fn opt_partition(partition_id: u32) -> Option<u32> {
     if partition_id == ANY_PARTITION_ID {
         None
     } else {
@@ -113,16 +113,20 @@ struct HttpErrorBody {
 }
 
 impl ffi::ErrorInfo {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these SDK errors carry the data exposed by this binding"
+    )]
     pub(crate) fn record(&mut self, error: &IggyError) {
         self.code = error.as_code();
-        self.kind = error.as_string().to_owned();
+        error.as_string().clone_into(&mut self.kind);
         // HTTP reports an option refusal only in its body, binary transports by the error itself.
         if let IggyError::HttpResponseError(_, body) = error
             && let Ok(body) = serde_json::from_str::<HttpErrorBody>(body)
             && is_option_error(&IggyError::from_code(body.id))
         {
             self.code = body.id;
-            self.kind = IggyError::from_code_as_string(body.id).to_owned();
+            IggyError::from_code_as_string(body.id).clone_into(&mut self.kind);
         }
         let operation = error.operation_id();
         self.has_operation_id = operation.is_some();
@@ -232,6 +236,10 @@ pub fn new_connection(config: ffi::IggyClientConfig) -> Result<*mut Client, Stri
     })))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the C++ bridge transfers ownership of these arguments"
+)]
 pub fn from_connection_string(connection_string: String) -> Result<*mut Client, String> {
     // QUIC creates its endpoint before a blocking API call enters the runtime.
     let _guard = RUNTIME.enter();
@@ -243,6 +251,10 @@ pub fn from_connection_string(connection_string: String) -> Result<*mut Client, 
     })))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the C++ bridge transfers ownership of these arguments"
+)]
 impl Client {
     pub fn resolve_operation(
         &self,
@@ -302,42 +314,50 @@ impl Client {
         })
     }
 
-    pub fn connect(&self) -> Result<(), String> {
+    pub fn connect(&self, error_info: &mut ffi::ErrorInfo) -> Result<(), String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             self.inner
                 .connect()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not connect: {error}"))?;
             Ok(())
         })
     }
 
-    pub fn disconnect(&self) -> Result<(), String> {
+    pub fn disconnect(&self, error_info: &mut ffi::ErrorInfo) -> Result<(), String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             self.inner
                 .disconnect()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not disconnect: {error}"))?;
             Ok(())
         })
     }
 
-    pub fn shutdown(&self) -> Result<(), String> {
+    pub fn shutdown(&self, error_info: &mut ffi::ErrorInfo) -> Result<(), String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             self.inner
                 .shutdown()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not shutdown client: {error}"))?;
             Ok(())
         })
     }
 
-    pub fn get_streams(&self) -> Result<Vec<ffi::Stream>, String> {
+    pub fn get_streams(&self, error_info: &mut ffi::ErrorInfo) -> Result<Vec<ffi::Stream>, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let streams = self
                 .inner
                 .get_streams()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get streams: {error}"))?;
             Ok(streams.into_iter().map(ffi::Stream::from).collect())
         })
@@ -406,7 +426,12 @@ impl Client {
         })
     }
 
-    pub fn get_stream(&self, stream_id: ffi::Identifier) -> Result<ffi::StreamDetails, String> {
+    pub fn get_stream(
+        &self,
+        stream_id: ffi::Identifier,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::StreamDetails>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get stream: {error}"))?;
 
@@ -415,10 +440,12 @@ impl Client {
                 .inner
                 .get_stream(&rust_stream_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get stream '{rust_stream_id}': {error}"))?;
-            let stream_details =
-                stream_details.ok_or_else(|| format!("Stream '{rust_stream_id}' was not found"))?;
-            Ok(ffi::StreamDetails::from(stream_details))
+            Ok(stream_details
+                .map(ffi::StreamDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 
@@ -441,7 +468,6 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn send_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -511,7 +537,10 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn poll_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -530,7 +559,7 @@ impl Client {
             stream_id,
             topic_id,
             partition_id,
-            consumer_kind,
+            &consumer_kind,
             consumer_id,
             &strategy,
             options,
@@ -538,7 +567,10 @@ impl Client {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn poll_messages_from(
         &self,
         stream_id: ffi::Identifier,
@@ -555,7 +587,7 @@ impl Client {
             stream_id,
             topic_id,
             partition_id,
-            consumer_kind,
+            &consumer_kind,
             consumer_id,
             &continuation.0,
             options,
@@ -563,19 +595,22 @@ impl Client {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     fn poll(
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
+        consumer_kind: &str,
         consumer_id: ffi::Identifier,
         strategy: &PollingStrategy,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::PolledMessages, String> {
-        let request = PollRequest::new(stream_id, topic_id, &consumer_kind, consumer_id, options)?;
+        let request = PollRequest::new(stream_id, topic_id, consumer_kind, consumer_id, options)?;
         RUNTIME.block_on(async {
             let polled = self
                 .inner
@@ -594,7 +629,10 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn start_poll_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -649,6 +687,9 @@ impl Client {
             .topic(rust_topic_id);
         if !group {
             builder = builder.partitions(options.partitions);
+        }
+        if options.do_not_create_group {
+            builder = builder.do_not_create_consumer_group_if_not_exists();
         }
         if options.has_start {
             builder =
@@ -760,7 +801,9 @@ impl Client {
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
-    ) -> Result<ffi::TopicDetails, String> {
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::TopicDetails>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get topic: invalid stream identifier: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
@@ -771,21 +814,25 @@ impl Client {
                 .inner
                 .get_topic(&rust_stream_id, &rust_topic_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| {
                     format!(
                         "Could not get topic '{rust_topic_id}' on stream '{rust_stream_id}': {error}"
                     )
                 })?;
-            let topic_details = topic_details.ok_or_else(|| {
-                format!(
-                    "Topic '{rust_topic_id}' was not found on stream '{rust_stream_id}'"
-                )
-            })?;
-            Ok(ffi::TopicDetails::from(topic_details))
+            Ok(topic_details
+                .map(ffi::TopicDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 
-    pub fn get_topics(&self, stream_id: ffi::Identifier) -> Result<Vec<ffi::Topic>, String> {
+    pub fn get_topics(
+        &self,
+        stream_id: ffi::Identifier,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::Topic>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get topics: invalid stream identifier: {error}"))?;
 
@@ -794,6 +841,7 @@ impl Client {
                 .inner
                 .get_topics(&rust_stream_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| {
                     format!("Could not get topics on stream '{rust_stream_id}': {error}")
                 })?;
@@ -811,9 +859,9 @@ impl Client {
         let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(|error| {
             format!("Could not get topics page: invalid stream identifier: {error}")
         })?;
-        let stream_id = &rust_stream_id;
+        let stream = &rust_stream_id;
         read_page(query, |query| async move {
-            self.inner.get_topics_page(stream_id, &query).await
+            self.inner.get_topics_page(stream, &query).await
         })
         .inspect_err(|error| error_info.record(error))
         .map_err(|error| format!("Could not get topics page on stream '{rust_stream_id}': {error}"))
@@ -953,10 +1001,10 @@ impl Client {
         let rust_topic_id = RustIdentifier::try_from(topic_id).map_err(|error| {
             format!("Could not get partitions page: invalid topic identifier: {error}")
         })?;
-        let (stream_id, topic_id) = (&rust_stream_id, &rust_topic_id);
+        let (stream, topic) = (&rust_stream_id, &rust_topic_id);
         read_page(query, |query| async move {
             self.inner
-                .get_partitions_page(stream_id, topic_id, &query)
+                .get_partitions_page(stream, topic, &query)
                 .await
         })
         .inspect_err(|error| error_info.record(error))
@@ -1032,7 +1080,9 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         group_id: ffi::Identifier,
-    ) -> Result<ffi::ConsumerGroupDetails, String> {
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::ConsumerGroupDetails>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(|error| {
             format!("Could not get consumer group: invalid stream identifier: {error}")
         })?;
@@ -1048,17 +1098,16 @@ impl Client {
                 .inner
                 .get_consumer_group(&rust_stream_id, &rust_topic_id, &rust_group_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| {
                     format!(
                         "Could not get consumer group '{rust_group_id}' for topic '{rust_topic_id}' on stream '{rust_stream_id}': {error}"
                     )
                 })?;
-            let group = group.ok_or_else(|| {
-                format!(
-                    "Consumer group '{rust_group_id}' was not found for topic '{rust_topic_id}' on stream '{rust_stream_id}'"
-                )
-            })?;
-            Ok(ffi::ConsumerGroupDetails::from(group))
+            Ok(group
+                .map(ffi::ConsumerGroupDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 
@@ -1066,7 +1115,9 @@ impl Client {
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
+        error_info: &mut ffi::ErrorInfo,
     ) -> Result<Vec<ffi::ConsumerGroup>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(|error| {
             format!("Could not get consumer groups: invalid stream identifier: {error}")
         })?;
@@ -1079,6 +1130,7 @@ impl Client {
                 .inner
                 .get_consumer_groups(&rust_stream_id, &rust_topic_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| {
                     format!(
                         "Could not get consumer groups for topic '{rust_topic_id}' on stream '{rust_stream_id}': {error}"
@@ -1102,10 +1154,10 @@ impl Client {
         let rust_topic_id = RustIdentifier::try_from(topic_id).map_err(|error| {
             format!("Could not get consumer groups page: invalid topic identifier: {error}")
         })?;
-        let (stream_id, topic_id) = (&rust_stream_id, &rust_topic_id);
+        let (stream, topic) = (&rust_stream_id, &rust_topic_id);
         read_page(query, |query| async move {
             self.inner
-                .get_consumer_groups_page(stream_id, topic_id, &query)
+                .get_consumer_groups_page(stream, topic, &query)
                 .await
         })
         .inspect_err(|error| error_info.record(error))
@@ -1180,7 +1232,10 @@ impl Client {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn store_consumer_offset(
         &self,
         stream_id: ffi::Identifier,
@@ -1292,7 +1347,9 @@ impl Client {
         partition_id: u32,
         consumer_kind: String,
         consumer_id: ffi::Identifier,
+        error_info: &mut ffi::ErrorInfo,
     ) -> Result<ffi::ConsumerOffsetInfo, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get consumer offset: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
@@ -1312,6 +1369,7 @@ impl Client {
                     opt_partition(partition_id),
                 )
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| {
                     format!(
                         "Could not get consumer offset for stream '{rust_stream_id}', topic '{rust_topic_id}': {error}"
@@ -1363,46 +1421,64 @@ impl Client {
         })
     }
 
-    pub fn get_stats(&self) -> Result<ffi::Stats, String> {
+    pub fn get_stats(&self, error_info: &mut ffi::ErrorInfo) -> Result<ffi::Stats, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let stats = self
                 .inner
                 .get_stats()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get stats: {error}"))?;
             Ok(ffi::Stats::from(stats))
         })
     }
 
-    pub fn get_me(&self) -> Result<ffi::ClientInfoDetails, String> {
+    pub fn get_me(
+        &self,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClientInfoDetails, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let client = self
                 .inner
                 .get_me()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get current client info: {error}"))?;
             Ok(ffi::ClientInfoDetails::from(client))
         })
     }
 
-    pub fn get_client(&self, client_id: u32) -> Result<ffi::ClientInfoDetails, String> {
+    pub fn get_client(
+        &self,
+        client_id: u32,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClientInfoDetails, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let client = self
                 .inner
                 .get_client(client_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get client '{client_id}': {error}"))?;
             ffi::ClientInfoDetails::try_from(client)
                 .map_err(|error| format!("Could not get client '{client_id}': {error}"))
         })
     }
 
-    pub fn get_clients(&self) -> Result<Vec<ffi::ClientInfo>, String> {
+    pub fn get_clients(
+        &self,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::ClientInfo>, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let clients = self
                 .inner
                 .get_clients()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get clients: {error}"))?;
             Ok(clients.into_iter().map(ffi::ClientInfo::from).collect())
         })
@@ -1417,7 +1493,12 @@ impl Client {
     ///
     /// A scope whose catalog is still empty answers with an empty vector, so an
     /// empty result means the scope takes no keys yet, not that the call failed.
-    pub fn describe_options(&self, scope: String) -> Result<Vec<ffi::OptionSpec>, String> {
+    pub fn describe_options(
+        &self,
+        scope: String,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::OptionSpec>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_scope = RustOptionsScope::from_str(&scope).map_err(|_| {
             format!(
                 "Could not describe options: invalid scope '{scope}'. Expected 'topic', 'stream' or 'user'."
@@ -1429,6 +1510,7 @@ impl Client {
                 .inner
                 .describe_options(rust_scope)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| {
                     format!("Could not describe options for scope '{rust_scope}': {error}")
                 })?;
@@ -1461,11 +1543,13 @@ impl Client {
         })
     }
 
-    pub fn ping(&self) -> Result<(), String> {
+    pub fn ping(&self, error_info: &mut ffi::ErrorInfo) -> Result<(), String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             self.inner
                 .ping()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not ping server: {error}"))?;
             Ok(())
         })
@@ -1503,6 +1587,10 @@ impl Client {
         })
     }
 
+    pub fn get_connection_info(&self) -> ffi::ConnectionInfo {
+        ffi::ConnectionInfo::from(RUNTIME.block_on(self.inner.get_connection_info()))
+    }
+
     pub fn heartbeat_interval(&self) -> u64 {
         // The upstream client exposes this config-derived value via an async API,
         // so the synchronous C++ wrapper reads it by blocking on the runtime.
@@ -1513,7 +1601,9 @@ impl Client {
         &self,
         snapshot_compression: String,
         snapshot_types: Vec<String>,
+        error_info: &mut ffi::ErrorInfo,
     ) -> Result<Vec<u8>, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_compression = match snapshot_compression.trim() {
             "" => {
                 return Err(
@@ -1547,20 +1637,42 @@ impl Client {
                 .inner
                 .snapshot(rust_compression, rust_snapshot_types)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not capture snapshot: {error}"))?;
             let iggy_common::Snapshot(bytes) = snapshot;
             Ok(bytes)
         })
     }
 
-    pub fn get_cluster_metadata(&self) -> Result<ffi::ClusterMetadata, String> {
+    pub fn get_cluster_metadata(
+        &self,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterMetadata, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let metadata = self
                 .inner
                 .get_cluster_metadata()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get cluster metadata: {error}"))?;
             Ok(ffi::ClusterMetadata::from(metadata))
+        })
+    }
+
+    pub fn get_cluster_identity(
+        &self,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::ClusterIdentity, String> {
+        *error_info = ffi::ErrorInfo::default();
+        RUNTIME.block_on(async {
+            let identity = self
+                .inner
+                .get_cluster_identity()
+                .await
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not get cluster identity: {error}"))?;
+            Ok(ffi::ClusterIdentity::from(identity))
         })
     }
 
@@ -1584,24 +1696,32 @@ impl Client {
         name: String,
         expiry_kind: String,
         expiry_value: u64,
+        error_info: &mut ffi::ErrorInfo,
     ) -> Result<String, String> {
+        *error_info = ffi::ErrorInfo::default();
         let expiry = parse_message_expiry(&expiry_kind, expiry_value)?;
         RUNTIME.block_on(async {
             let token = self
                 .inner
                 .create_personal_access_token(&name, expiry)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not create personal access token: {error}"))?;
             Ok(token.token)
         })
     }
 
-    pub fn get_personal_access_tokens(&self) -> Result<Vec<ffi::PersonalAccessTokenInfo>, String> {
+    pub fn get_personal_access_tokens(
+        &self,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<Vec<ffi::PersonalAccessTokenInfo>, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let tokens = self
                 .inner
                 .get_personal_access_tokens()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get personal access tokens: {error}"))?;
             Ok(tokens
                 .into_iter()
@@ -1627,7 +1747,12 @@ impl Client {
         })
     }
 
-    pub fn get_user(&self, user_id: ffi::Identifier) -> Result<ffi::UserInfoDetails, String> {
+    pub fn get_user(
+        &self,
+        user_id: ffi::Identifier,
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::UserInfoDetails, String> {
+        *error_info = ffi::ErrorInfo::default();
         let rust_user_id = RustIdentifier::try_from(user_id)
             .map_err(|error| format!("Could not get user: invalid user identifier: {error}"))?;
 
@@ -1636,18 +1761,21 @@ impl Client {
                 .inner
                 .get_user(&rust_user_id)
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get user '{rust_user_id}': {error}"))?;
             ffi::UserInfoDetails::try_from(user)
                 .map_err(|error| format!("Could not get user '{rust_user_id}': {error}"))
         })
     }
 
-    pub fn get_users(&self) -> Result<Vec<ffi::UserInfo>, String> {
+    pub fn get_users(&self, error_info: &mut ffi::ErrorInfo) -> Result<Vec<ffi::UserInfo>, String> {
+        *error_info = ffi::ErrorInfo::default();
         RUNTIME.block_on(async {
             let users = self
                 .inner
                 .get_users()
                 .await
+                .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get users: {error}"))?;
             Ok(users.into_iter().map(ffi::UserInfo::from).collect())
         })
@@ -1666,7 +1794,10 @@ impl Client {
         .map_err(|error| format!("Could not get users page: {error}"))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the C++ bridge exposes these arguments separately"
+    )]
     pub fn create_user(
         &self,
         username: String,
@@ -1971,7 +2102,7 @@ where
     RUNTIME.block_on(read(query)).map(P::from)
 }
 
-fn is_option_error(error: &IggyError) -> bool {
+const fn is_option_error(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::UnsupportedOptionKey(_)
@@ -1987,6 +2118,10 @@ fn is_option_error(error: &IggyError) -> bool {
     )
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the caller transfers the pointer returned by Box::into_raw exactly once"
+)]
 pub unsafe fn delete_connection(client: *mut Client) {
     if !client.is_null() {
         unsafe {
@@ -1996,6 +2131,10 @@ pub unsafe fn delete_connection(client: *mut Client) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::messages::default_poll_options;

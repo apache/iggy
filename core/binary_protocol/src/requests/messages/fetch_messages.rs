@@ -31,14 +31,17 @@ use std::collections::HashSet;
 /// request timeout, `min_count`, `count`, `max_bytes`, `auto_commit` and the
 /// count of targets.
 const MAX_BYTES_OFFSET: usize = 2 * size_of::<u64>() + 2 * size_of::<u32>();
-const TARGETS_COUNT_OFFSET: usize = MAX_BYTES_OFFSET + size_of::<u32>() + size_of::<u8>();
+const AUTO_COMMIT_OFFSET: usize = MAX_BYTES_OFFSET + size_of::<u32>();
+const TARGETS_COUNT_OFFSET: usize = AUTO_COMMIT_OFFSET + size_of::<u8>();
 const LIMITS_SIZE: usize = TARGETS_COUNT_OFFSET + size_of::<u32>();
 const TARGET_SIZE: usize = 2 * size_of::<u32>() + STRATEGY_SIZE + 2 * size_of::<u64>();
 /// A split `count` would loop or misread the other start points, so the client
 /// resolves them with a deferred poll first.
-const FETCH_STRATEGY_KINDS: [u8; 2] = [
+const FETCH_STRATEGY_KINDS: [u8; 4] = [
     WirePollingStrategy::offset(0).kind,
     WirePollingStrategy::next().kind,
+    WirePollingStrategy::chain_from(0).kind,
+    WirePollingStrategy::chain_after(0).kind,
 ];
 
 /// Waits until the targets hold `min_count` messages, then reads them and
@@ -55,10 +58,17 @@ const FETCH_STRATEGY_KINDS: [u8; 2] = [
 /// Partition ids are unique, and there are 1 to `MAX_PARTITIONS_PER_REQUEST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchMessagesRequest {
+    /// Consumer or group, see [`WireConsumer`].
     pub consumer: WireConsumer,
+    /// Stream, by numeric id or by name.
     pub stream_id: WireIdentifier,
+    /// Topic within the stream, by numeric id or by name.
     pub topic_id: WireIdentifier,
+    /// Longest wait for `min_count` messages in microseconds, at most
+    /// [`MAX_DEFERRED_POLL_WAIT_US`].
     pub wait_us: u64,
+    /// Request deadline in microseconds, at most [`MAX_DEFERRED_POLL_TIMEOUT_US`] and at least
+    /// [`MIN_DEFERRED_POLL_REPLY_MARGIN_US`] after the wait, also for a zero wait.
     pub request_timeout_us: u64,
     /// The wait ends once the targets hold this many messages, 1 to `count`.
     pub min_count: u32,
@@ -66,21 +76,28 @@ pub struct FetchMessagesRequest {
     pub count: u32,
     /// Caps the records of all sections together.
     pub max_bytes: u32,
+    /// Store the offset of the last message that each section returns. Wire byte 0 for false, any
+    /// other for true.
     pub auto_commit: bool,
+    /// The partitions to read, 1 to [`MAX_PARTITIONS_PER_REQUEST`], each partition once.
     pub targets: Vec<FetchMessagesTarget>,
 }
 
 /// One partition to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchMessagesTarget {
+    /// Partition id within the topic.
     pub partition_id: u32,
-    /// An offset, or the next one after the stored offset.
+    /// An offset, the next one after the stored offset, or a link of a
+    /// chain of the session's reads of the partition (see
+    /// [`WirePollingStrategy::chain_after`]).
     pub strategy: WirePollingStrategy,
     /// Caps the records of this section, at most the request `max_bytes`.
     pub max_bytes: u32,
     /// With `owner_generation`, the partition fence that a deferred poll
     /// carries in its request header.
     pub incarnation: u64,
+    /// Consumer group owner generation of the partition fence, zero without a group.
     pub owner_generation: u64,
 }
 
@@ -93,7 +110,11 @@ impl WireEncode for FetchMessagesRequest {
             + self.targets.len() * TARGET_SIZE
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "senders call `validate` before encoding, which keeps at most \
+                  `MAX_PARTITIONS_PER_REQUEST` (1000) targets"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         self.consumer.encode(buf);
         self.stream_id.encode(buf);
@@ -118,10 +139,10 @@ impl WireEncode for FetchMessagesRequest {
 impl WireDecode for FetchMessagesRequest {
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let (consumer, mut pos) = WireConsumer::decode(buf)?;
-        let (stream_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
-        let (topic_id, n) = WireIdentifier::decode(&buf[pos..])?;
-        pos += n;
+        let (stream_id, stream_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += stream_id_size;
+        let (topic_id, topic_id_size) = WireIdentifier::decode(&buf[pos..])?;
+        pos += topic_id_size;
         let wait_us = read_u64_le(buf, pos)?;
         pos += size_of::<u64>();
         let request_timeout_us = read_u64_le(buf, pos)?;
@@ -146,9 +167,9 @@ impl WireDecode for FetchMessagesRequest {
         for _ in 0..targets_count {
             let partition_id = read_u32_le(buf, pos)?;
             pos += size_of::<u32>();
-            let (strategy, n) = WirePollingStrategy::decode(&buf[pos..])?;
-            pos += n;
-            let max_bytes = read_u32_le(buf, pos)?;
+            let (strategy, strategy_size) = WirePollingStrategy::decode(&buf[pos..])?;
+            pos += strategy_size;
+            let target_max_bytes = read_u32_le(buf, pos)?;
             pos += size_of::<u32>();
             let incarnation = read_u64_le(buf, pos)?;
             pos += size_of::<u64>();
@@ -157,7 +178,7 @@ impl WireDecode for FetchMessagesRequest {
             targets.push(FetchMessagesTarget {
                 partition_id,
                 strategy,
-                max_bytes,
+                max_bytes: target_max_bytes,
                 incarnation,
                 owner_generation,
             });
@@ -188,8 +209,8 @@ impl FetchMessagesRequest {
     /// after the wait (also for a zero wait), a `min_count` outside 1 to
     /// `count`, a byte limit below `MIN_DEFERRED_POLL_MAX_BYTES` or a target
     /// limit above the request limit, no targets, too many targets, a
-    /// duplicate partition, or a start point other than an offset or the next
-    /// one.
+    /// duplicate partition, or a start point other than an offset, the next
+    /// one or a link of a chain.
     pub fn validate(&self) -> Result<(), WireError> {
         if !timers_are_valid(self.wait_us, self.request_timeout_us)
             || self.min_count == 0
@@ -225,6 +246,28 @@ impl FetchMessagesRequest {
     #[must_use]
     pub const fn reply_limit(&self) -> usize {
         reply_limit_of(self.targets.len(), self.max_bytes)
+    }
+
+    /// Checks for auto-commit or a `Next` target without allocating. The handler
+    /// still decodes and validates the full request before serving it.
+    #[must_use]
+    pub fn peek_progress(body: &[u8]) -> Option<bool> {
+        let pos = limits_position(body)?;
+        let count = read_u32_le(body, pos + TARGETS_COUNT_OFFSET).ok()?;
+        let (targets, remainder) = body.get(pos + LIMITS_SIZE..)?.as_chunks::<TARGET_SIZE>();
+        if !(1..=MAX_PARTITIONS_PER_REQUEST).contains(&count)
+            || targets.len() != count as usize
+            || !remainder.is_empty()
+        {
+            return None;
+        }
+        let auto_commit = body[pos + AUTO_COMMIT_OFFSET] != 0;
+        Some(
+            auto_commit
+                || targets
+                    .iter()
+                    .any(|target| target[size_of::<u32>()] == WirePollingStrategy::next().kind),
+        )
     }
 
     /// `request_timeout_us` read from the fields before the targets, without
@@ -287,7 +330,10 @@ const fn timers_are_valid(wait_us: u64, request_timeout_us: u64) -> bool {
 mod tests {
     use super::*;
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`MIN_DEFERRED_POLL_MAX_BYTES` is the sum of three header sizes, 344 bytes"
+    )]
     const MIN_BYTES: u32 = MIN_DEFERRED_POLL_MAX_BYTES as u32;
     const MAX_BYTES: u32 = 4 * MIN_BYTES;
 
@@ -396,10 +442,12 @@ mod tests {
     }
 
     #[test]
-    fn only_offset_and_next_targets_are_fetched() {
+    fn only_offset_next_and_chained_targets_are_fetched() {
         for (strategy, valid) in [
             (WirePollingStrategy::offset(0), true),
             (WirePollingStrategy::next(), true),
+            (WirePollingStrategy::chain_from(3), true),
+            (WirePollingStrategy::chain_after(3), true),
             (WirePollingStrategy::timestamp(1), false),
             (WirePollingStrategy::first(), false),
             (WirePollingStrategy::last(), false),
@@ -516,6 +564,32 @@ mod tests {
     }
 
     #[test]
+    fn peek_progress_checks_every_target_and_the_commit_flag() {
+        let mut fetch = request(vec![target(1), target(2), target(3)]);
+        fetch.auto_commit = false;
+        for (strategy, progress) in [
+            (WirePollingStrategy::offset(5), false),
+            (WirePollingStrategy::chain_from(7), false),
+            (WirePollingStrategy::chain_after(9), false),
+            (WirePollingStrategy::next(), true),
+        ] {
+            fetch.targets[2].strategy = strategy;
+            let bytes = fetch.to_bytes();
+            assert_eq!(FetchMessagesRequest::peek_progress(&bytes), Some(progress));
+            for end in 0..bytes.len() {
+                assert_eq!(FetchMessagesRequest::peek_progress(&bytes[..end]), None);
+            }
+        }
+        fetch.targets[2] = target(3);
+        let mut bytes = fetch.to_bytes().to_vec();
+        let pos = limits_position(&bytes).unwrap();
+        bytes[pos + AUTO_COMMIT_OFFSET] = 2;
+        assert_eq!(FetchMessagesRequest::peek_progress(&bytes), Some(true));
+        bytes.push(0);
+        assert_eq!(FetchMessagesRequest::peek_progress(&bytes), None);
+    }
+
+    #[test]
     fn peek_reads_the_request_timeout_from_the_prefix() {
         let request = golden();
         let bytes = request.to_bytes();
@@ -549,6 +623,19 @@ mod tests {
                 "peek of the first {end} bytes"
             );
         }
+    }
+
+    #[test]
+    fn given_the_least_byte_limit_when_peeking_should_return_its_reply_limit() {
+        let request = FetchMessagesRequest {
+            max_bytes: MIN_BYTES,
+            ..request(vec![target(1)])
+        };
+        // The 4-byte count and one 56-byte table row, then the 344 record bytes.
+        assert_eq!(
+            FetchMessagesRequest::peek_reply_limit(&request.to_bytes()),
+            Some(4 + 56 + 344)
+        );
     }
 
     #[test]

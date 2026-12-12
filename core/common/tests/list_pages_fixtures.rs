@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Checks the list page golden vectors: the live codecs rebuild the canonical
+//! file byte for byte, every SDK copy matches it, and each vector decodes or
+//! fails as it says.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code stops at the first broken assumption"
+)]
+
 #[path = "../examples/list_pages_fixtures/schema.rs"]
 mod schema;
 
@@ -150,7 +160,10 @@ fn given_request_vectors_when_decoding_should_reach_a_query_that_a_server_serves
             .map(|(key, value)| (key.as_str(), value.as_str()));
         let parsed = match vector.command {
             ListCommand::Partitions => PageQuery::from_http_query(pairs).map(NamedPageQuery::from),
-            _ => NamedPageQuery::from_http_query(pairs),
+            ListCommand::Users
+            | ListCommand::Streams
+            | ListCommand::Topics
+            | ListCommand::ConsumerGroups => NamedPageQuery::from_http_query(pairs),
         };
         assert_eq!(parsed.expect(&vector.case), query, "{}", vector.case);
     }

@@ -36,7 +36,7 @@ pub fn github_stars_provider(props: &GithubStarsProviderProps) -> Html {
     let stars = use_state_eq(GithubStars::default);
     {
         let stars = stars.clone();
-        use_effect_with((), move |_| {
+        use_effect_with((), move |()| {
             spawn_local(async move {
                 match api::fetch_github_stars().await {
                     Ok(fetched) => stars.set(fetched),

@@ -59,7 +59,10 @@ impl Clock for SimClock {
     type Realtime = IggyTimestamp;
 
     fn realtime(&self) -> IggyTimestamp {
-        IggyTimestamp::from(SIM_EPOCH_MICROS + self.timer.now().as_nanos() / 1_000)
+        IggyTimestamp::from(
+            SIM_EPOCH_MICROS.saturating_add_signed(self.timer.realtime_skew_micros())
+                + self.timer.now().as_nanos() / 1_000,
+        )
     }
 }
 
@@ -69,7 +72,10 @@ pub struct MemStorage {
     data: RefCell<Vec<u8>>,
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the storage is a byte vector in memory, so a read or a write finishes at once"
+)]
 impl Storage for MemStorage {
     type Buffer = Vec<u8>;
 
@@ -156,7 +162,12 @@ impl<S: Storage + Default> Default for SimJournal<S> {
     }
 }
 
-#[allow(clippy::missing_fields_in_debug)]
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the view prints the write offset and placeholders for the storage and the \
+              `UnsafeCell` maps, which `fmt` cannot read without an unsafe access, and leaves out \
+              the op watermarks and the test hooks"
+)]
 impl<S: Storage> std::fmt::Debug for SimJournal<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimJournal")
@@ -196,7 +207,14 @@ impl Drop for JournalAccessGuard<'_> {
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    unsafe_code,
+    reason = "the maps are `UnsafeCell`s, so the journal is not `Sync` and only the thread that \
+              drives it reaches it; each method here ends its references into the maps before it \
+              returns and holds none across an `.await`, and its `&mut` aliases no reference \
+              from `header` or `previous_header`, as every caller is done with one before it \
+              changes the journal"
+)]
 impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     type Header = PrepareHeader;
     type Entry = Message<PrepareHeader>;
@@ -207,6 +225,10 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
 
     fn last_op(&self) -> Option<u64> {
         self.last_op.get()
+    }
+
+    fn slot_count(&self) -> Option<usize> {
+        self.slot_count.get()
     }
 
     /// Slots left before a checkpoint is forced, mirroring
@@ -229,6 +251,10 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     /// Drop the suffix, so a simulated backup whose entries disagree with a started
     /// view reconciles the way a real one does. Mirrors
     /// `PrepareJournal::truncate_from`, whose watermark stays put; here it never moves.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal drops the entries from its in-memory maps at once"
+    )]
     async fn remove_range(&self, ops: std::ops::RangeInclusive<u64>) -> std::io::Result<usize> {
         #[cfg(test)]
         if self.fail_next_truncate.replace(false) {
@@ -314,6 +340,12 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         Some(message)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the returned reference points into `headers`, so it is sound only while the \
+                  caller changes no header before its last use; a search of the workspace finds \
+                  that every caller is done with the header before it changes the journal"
+    )]
     fn previous_header(&self, header: &Self::Header) -> Option<Self::HeaderRef<'_>> {
         if header.op == 0 {
             return None;
@@ -354,6 +386,12 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         Ok(())
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the returned reference points into `headers`, so it is sound only while the \
+                  caller changes no header before its last use; a search of the workspace finds \
+                  that every caller is done with the header before it changes the journal"
+    )]
     fn header(&self, idx: usize) -> Option<Self::HeaderRef<'_>> {
         let headers = unsafe { &*self.headers.get() };
         headers.get(&(idx as u64))
@@ -368,63 +406,24 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     ///
     /// The watermark moves last, as in `PrepareJournal::drain`: advancing it before
     /// the entries are gone would make live entries look evictable.
-    async fn drain(&self, ops: RangeInclusive<u64>) -> std::io::Result<Vec<Self::Entry>> {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal drops the entries from its in-memory maps at once"
+    )]
+    async fn drain(&self, ops: RangeInclusive<u64>) -> std::io::Result<usize> {
         #[cfg(debug_assertions)]
         let _guard = JournalAccessGuard::new(&self.accessing);
         let end_op = *ops.end();
-        let doomed: Vec<u64> = {
-            let headers = unsafe { &*self.headers.get() };
-            let mut doomed: Vec<u64> = headers
-                .keys()
-                .copied()
-                .filter(|op| ops.contains(op))
-                .collect();
-            // Sorted: the trait promises op order, and hash order would make a
-            // replay of this drain diverge.
-            doomed.sort_unstable();
-            doomed
-        };
-
-        let mut drained = Vec::with_capacity(doomed.len());
-        for op in doomed {
-            // Read before removing, through `Storage` rather than the
-            // `MemStorage`-only sync path, so this stays generic. The borrow does
-            // NOT span the read, unlike `entry`'s: the block ends it and yields only
-            // `Copy` data, so the `.await` holds no reference into the `UnsafeCell`.
-            // Deliberate, since `drain` invalidates every outstanding
-            // `header`/`previous_header` reference too.
-            let located = {
-                let headers = unsafe { &*self.headers.get() };
-                let offsets = unsafe { &*self.offsets.get() };
-                headers
-                    .get(&op)
-                    .and_then(|header| offsets.get(&op).map(|offset| (header.size, *offset)))
-            };
-            // Propagated, not swallowed. Dropping the entry loses a WAL record while
-            // reporting a successful drain; `PrepareJournal` returns the error and
-            // poisons itself, and a harness surviving what production refuses to
-            // cannot find the bug this path exists to catch.
-            if let Some((size, offset)) = located {
-                let buffer = self.storage.read_at(offset, vec![0; size as usize]).await?;
-                let message =
-                    Message::try_from(Owned::<4096>::copy_from_slice(&buffer)).map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("drain: op {op} does not decode as a prepare"),
-                        )
-                    })?;
-                drained.push(message);
-            }
-            let headers = unsafe { &mut *self.headers.get() };
-            let offsets = unsafe { &mut *self.offsets.get() };
-            headers.remove(&op);
-            offsets.remove(&op);
-        }
+        let headers = unsafe { &mut *self.headers.get() };
+        let offsets = unsafe { &mut *self.offsets.get() };
+        let held = headers.len();
+        headers.retain(|op, _| !ops.contains(op));
+        offsets.retain(|op, _| !ops.contains(op));
 
         if end_op > self.snapshot_op.get() {
             self.snapshot_op.set(end_op);
         }
-        Ok(drained)
+        Ok(held - headers.len())
     }
 }
 
@@ -436,6 +435,14 @@ impl JournalHandle for SimJournal<MemStorage> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the maps are `UnsafeCell`s, so the journal is not `Sync` and only the thread that \
+              drives it reaches it; each method here is synchronous and ends its references into \
+              the maps before it returns, and no task holds a reference from `header` or \
+              `previous_header` across an `.await`, so the `&mut` of `forget_op` and \
+              `forget_body` aliases none"
+)]
 impl SimJournal<MemStorage> {
     /// Highest op appended, `None` when empty. Survives a restart because the
     /// harness retains the whole journal behind an `Rc`.
@@ -460,6 +467,7 @@ impl SimJournal<MemStorage> {
     ///
     /// `last_op` is deliberately left alone: a hole below the head must not look like
     /// a shorter log, since that is the state a view change has to survive.
+    #[cfg(test)]
     pub fn forget_op(&self, op: u64) -> bool {
         #[cfg(debug_assertions)]
         let _guard = JournalAccessGuard::new(&self.accessing);
@@ -476,6 +484,7 @@ impl SimJournal<MemStorage> {
     /// Tests only, and the sibling of [`Self::forget_op`]: no drop pattern on
     /// a link produces this, because the header and the body land in the same
     /// append.
+    #[cfg(test)]
     pub fn forget_body(&self, op: u64) -> bool {
         #[cfg(debug_assertions)]
         let _guard = JournalAccessGuard::new(&self.accessing);
@@ -506,11 +515,13 @@ impl SimJournal<MemStorage> {
     }
 
     /// The committed frontier proved by the contiguous chain above the local checkpoint.
+    #[cfg(test)]
     #[must_use]
     pub fn recovery_commit_watermark(&self, solo: bool, checkpoint_op: u64) -> u64 {
         self.recovery_frontier(solo, checkpoint_op).0
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn recovery_chain_break(&self, solo: bool, checkpoint_op: u64) -> Option<u64> {
         self.recovery_frontier(solo, checkpoint_op).1
@@ -612,24 +623,26 @@ impl SimSuperblock {
 
     /// Make every subsequent write fail, a persistent write fault, so the durability
     /// gate withholds view-scoped sends. See `Self::fail_writes`.
+    #[cfg(test)]
     pub fn set_fail_writes(&self) {
         self.fail_writes.set(true);
     }
 
     /// Make every subsequent write suspend once before completing, so tasks that
     /// are ready at persist time interleave with it. See `Self::yield_writes`.
+    #[cfg(test)]
     pub fn set_yield_writes(&self) {
         self.yield_writes.set(true);
     }
 
     /// Make every subsequent write take `delay` on the clock of `timer`. See
     /// `Self::write_delay`.
+    #[cfg(test)]
     pub fn set_write_delay(&self, timer: TimerHandle, delay: Duration) {
         *self.write_delay.borrow_mut() = Some((timer, delay));
     }
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for SimSuperblock {
     async fn write(&self, payload: &[u8]) -> std::io::Result<()> {
         if self.fail_writes.get() {
@@ -646,6 +659,10 @@ impl SuperblockStore for SimSuperblock {
         Ok(())
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the superblock reads its latest record from memory at once"
+    )]
     async fn read_latest(&self) -> std::io::Result<SuperblockContents> {
         // RAM has no torn writes and the sim never injects an unreadable record, so
         // the payload is either present or was never written.

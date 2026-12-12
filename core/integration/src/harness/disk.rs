@@ -15,10 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! On-disk oracles over a node's data directory: segment walkers, cross-replica
-//! byte comparison, consumer-offset and superblock readers, and cluster-role
-//! lookups. Several older test files still hold local copies of these helpers;
-//! consolidating them onto this module is a follow-up.
+//! On-disk oracles over a node's data directory.
+//!
+//! The module holds segment walkers, cross-replica byte comparison,
+//! consumer-offset and superblock readers, and cluster-role lookups. Several
+//! older test files still hold local copies of these helpers; consolidating
+//! them onto this module is a follow-up.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -37,6 +39,37 @@ use journal::superblock::{SLOT_FILE_NAMES, SuperblockContents, decode_slots};
 use tokio::time::sleep;
 
 use super::TestHarness;
+
+/// The server log line that tells partition 0 of topic 0 in stream 0 is out of
+/// storage recovery.
+pub const PARTITION_RECOVERED_MARKER: &str =
+    "Partition 0 of topic 0 in stream 0 left storage recovery";
+
+/// Waits until the captured stdout of node `node` holds
+/// [`PARTITION_RECOVERED_MARKER`], and checks it every `poll`.
+///
+/// # Panics
+///
+/// When `node` is not a node of `harness`, or the marker does not appear
+/// within `timeout`.
+pub async fn wait_for_partition_recovery(
+    harness: &TestHarness,
+    node: usize,
+    timeout: Duration,
+    poll: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !harness
+        .node(node)
+        .stdout_contains(PARTITION_RECOVERED_MARKER)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node {node} did not leave partition storage recovery within {timeout:?}"
+        );
+        sleep(poll).await;
+    }
+}
 
 /// The unit of `st_blocks`, whatever the filesystem's block size.
 const FILE_BLOCK_BYTES: u64 = 512;
@@ -57,6 +90,11 @@ const GROUP_OFFSETS_DIR: &str = "groups";
 const PREPARES_DIR_PREFIX: &str = "prepares-";
 
 /// Numeric regular offset files in one partition's selected kind directory.
+///
+/// # Errors
+///
+/// When the kind directory, one of its entries or an entry's file type cannot
+/// be read, for example because the directory does not exist.
 pub fn consumer_offset_file_ids(
     data_path: &Path,
     stream_id: u32,
@@ -131,10 +169,12 @@ pub fn walk(root: &Path, matches: &mut dyn FnMut(&Path) -> bool) -> Option<PathB
     None
 }
 
-/// Bytes the filesystem has allocated for `root` and everything under it, the
-/// way `du` counts them: from `st_blocks`, each inode once. File lengths would
-/// count a WAL hard link to a segment body twice and miss the preallocated
-/// tail of a segment.
+/// Bytes the filesystem has allocated for `root` and everything under it.
+///
+/// It counts the way `du` counts: from `st_blocks`, each inode once. File
+/// lengths would count a WAL hard link to a segment body twice and miss the
+/// preallocated tail of a segment.
+#[must_use]
 pub fn allocated_bytes(root: &Path) -> u64 {
     let mut seen = HashSet::new();
     let mut total = 0;
@@ -157,11 +197,21 @@ pub fn allocated_bytes(root: &Path) -> u64 {
 }
 
 /// Flushes the filesystem holding `path` with `syncfs`, so `statvfs` shows
-/// what was written to or deleted from it. ext4 and XFS move their free count
-/// at once, but btrfs moves it only after writeback and a commit, and OpenZFS
-/// after a transaction group sync. Off Linux it flushes every filesystem.
+/// what was written to or deleted from it.
+///
+/// ext4 and XFS move their free count at once, but btrfs moves it only after
+/// writeback and a commit, and `OpenZFS` after a transaction group sync. Off
+/// Linux it flushes every filesystem.
+///
+/// # Panics
+///
+/// On Linux, when `path` cannot be opened or `syncfs` fails.
 pub fn sync_volume(path: &Path) {
     #[cfg(target_os = "linux")]
+    #[expect(
+        unsafe_code,
+        reason = "`file` owns the descriptor and outlives the `syncfs` call"
+    )]
     {
         let file = fs::File::open(path).expect("open a path on the volume to sync");
         // SAFETY: `file` owns the descriptor and outlives the call.
@@ -174,6 +224,7 @@ pub fn sync_volume(path: &Path) {
         );
     }
     #[cfg(not(target_os = "linux"))]
+    #[expect(unsafe_code, reason = "`sync` takes no arguments and cannot fail")]
     {
         let _ = path;
         // SAFETY: `sync` takes no arguments and cannot fail.
@@ -183,6 +234,11 @@ pub fn sync_volume(path: &Path) {
 
 /// Bytes used on the volume holding `path`, counted as `df` and the server's
 /// disk usage sampler count them: total minus free.
+///
+/// # Panics
+///
+/// When `statvfs` fails on `path`.
+#[must_use]
 pub fn volume_used_bytes(path: &Path) -> u64 {
     let stats = fs2::statvfs(path).expect("statvfs on the data volume");
     stats.total_space().saturating_sub(stats.free_space())
@@ -190,6 +246,11 @@ pub fn volume_used_bytes(path: &Path) -> u64 {
 
 /// `Ok(())` when every payload in `expected` appears in node-local segment
 /// bytes at a non-decreasing position, otherwise the first discrepancy.
+///
+/// # Errors
+///
+/// A message when a segment file cannot be read, or when a payload is absent
+/// from the segment bytes after the position of the payload before it.
 pub fn installed_payloads_complete(data_path: &Path, expected: &[String]) -> Result<(), String> {
     let mut chain = Vec::new();
     let mut paths = Vec::new();
@@ -263,6 +324,11 @@ fn is_comparable(rel: &str, include_wal: bool) -> bool {
 }
 
 /// Every comparable file under `root`, keyed by its `/`-separated relative path.
+///
+/// # Panics
+///
+/// When a comparable file cannot be read.
+#[must_use]
 pub fn collect_comparable_files(root: &Path, include_wal: bool) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -295,12 +361,21 @@ pub fn collect_comparable_files(root: &Path, include_wal: bool) -> BTreeMap<Stri
 /// Comparable file sizes in node order and every detected cross-replica mismatch.
 #[derive(Debug)]
 pub struct ReplicaDataComparison {
+    /// Per node, in node order: the size in bytes of each comparable file,
+    /// keyed by its relative path.
     pub files: Vec<BTreeMap<String, usize>>,
+    /// One message per missing or differing file, empty when the replicas
+    /// match.
     pub problems: Vec<String>,
 }
 
 /// Byte-compare every comparable file across the given node data dirs,
 /// panicking with a per-file diff on any divergence.
+///
+/// # Panics
+///
+/// When [`compare_replica_data`] reports a problem, or a comparable file
+/// cannot be read.
 pub fn assert_replica_data_identical(data_paths: &[PathBuf], include_wal: bool) {
     let comparison = compare_replica_data(data_paths, include_wal);
     for (idx, node) in comparison.files.iter().enumerate() {
@@ -323,6 +398,7 @@ pub fn assert_replica_data_identical(data_paths: &[PathBuf], include_wal: bool) 
 
 /// Byte-compare replica files without printing or asserting on mismatches.
 /// Node 0 must hold a segment; an empty comparison is reported as a problem.
+#[must_use]
 pub fn compare_replica_data(data_paths: &[PathBuf], include_wal: bool) -> ReplicaDataComparison {
     let per_node: Vec<BTreeMap<String, Vec<u8>>> = data_paths
         .iter()
@@ -331,9 +407,12 @@ pub fn compare_replica_data(data_paths: &[PathBuf], include_wal: bool) -> Replic
     let mut problems = Vec::new();
     match per_node.first() {
         Some(node0)
-            if !node0
-                .keys()
-                .any(|key| key.starts_with("streams/") && key.ends_with(".log")) =>
+            if !node0.keys().any(|key| {
+                key.starts_with("streams/")
+                    && Path::new(key)
+                        .extension()
+                        .is_some_and(|extension| extension == "log")
+            }) =>
         {
             problems.push(format!(
                 "node 0 holds no segment .log under streams/ - no partition data was persisted, \
@@ -385,6 +464,7 @@ pub fn compare_replica_data(data_paths: &[PathBuf], include_wal: bool) -> Replic
 }
 
 /// Human-readable first-difference report for one relative path across two nodes.
+#[must_use]
 pub fn describe_mismatch(key: &str, a_idx: usize, a: &[u8], b_idx: usize, b: &[u8]) -> String {
     let window = |buf: &[u8], at: usize| {
         let start = at.saturating_sub(8);
@@ -395,27 +475,33 @@ pub fn describe_mismatch(key: &str, a_idx: usize, a: &[u8], b_idx: usize, b: &[u
             .collect::<Vec<_>>()
             .join(" ")
     };
-    match a.iter().zip(b.iter()).position(|(x, y)| x != y) {
-        Some(at) => format!(
-            "`{key}`: bytes differ between node {a_idx} ({} B) and node {b_idx} ({} B) at offset {at}. \
-             node{a_idx}=[{}] node{b_idx}=[{}]",
-            a.len(),
-            b.len(),
-            window(a, at),
-            window(b, at),
-        ),
-        None => format!(
-            "`{key}`: length differs between node {a_idx} ({} B) and node {b_idx} ({} B)",
-            a.len(),
-            b.len(),
-        ),
-    }
+    a.iter().zip(b.iter()).position(|(x, y)| x != y).map_or_else(
+        || {
+            format!(
+                "`{key}`: length differs between node {a_idx} ({} B) and node {b_idx} ({} B)",
+                a.len(),
+                b.len(),
+            )
+        },
+        |at| {
+            format!(
+                "`{key}`: bytes differ between node {a_idx} ({} B) and node {b_idx} ({} B) at offset {at}. \
+                 node{a_idx}=[{}] node{b_idx}=[{}]",
+                a.len(),
+                b.len(),
+                window(a, at),
+                window(b, at),
+            )
+        },
+    )
 }
 
 /// Poll each node's total segment `.log` bytes until all nodes agree and the
-/// figure holds steady for a few consecutive polls, or the deadline (20s)
-/// elapses. On timeout, return anyway: the byte-for-byte compare that follows
-/// then fails with a precise diff instead of this masking a real lag.
+/// figure holds steady for a few consecutive polls.
+///
+/// It also returns when the deadline (20s) elapses: the byte-for-byte compare
+/// that follows then fails with a precise diff instead of this masking a real
+/// lag.
 pub async fn wait_for_log_convergence(data_paths: &[PathBuf]) {
     let deadline = tokio::time::Instant::now() + CONVERGENCE_DEADLINE;
     let mut previous: Option<Vec<u64>> = None;
@@ -463,7 +549,7 @@ fn total_log_bytes(root: &Path) -> u64 {
             {
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 if is_comparable(&rel, false) {
-                    total += fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    total += fs::metadata(&path).map_or(0, |meta| meta.len());
                 }
             }
         }
@@ -472,8 +558,10 @@ fn total_log_bytes(root: &Path) -> u64 {
 }
 
 /// The u64 offset persisted under any `offsets/consumers/<id>` file in a node's
-/// data dir, or `None` when no such file has been written yet. Walks the tree
-/// so it is robust to the stream/topic/partition id layout.
+/// data dir, or `None` when no such file has been written yet.
+///
+/// Walks the tree so it is robust to the stream/topic/partition id layout.
+#[must_use]
 pub fn read_replicated_consumer_offset(data_dir: &Path) -> Option<u64> {
     let mut stack: Vec<PathBuf> = vec![data_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -507,14 +595,20 @@ pub struct ReplicaOffsetComparison {
     /// Relative path of each offset file, then the offset per node in node
     /// order: `None` when the node has no such file or a torn one.
     pub offsets: BTreeMap<String, Vec<Option<u64>>>,
+    /// One message per offset file whose value differs between nodes, or one
+    /// message when no node holds an offset file. Empty when the replicas
+    /// match.
     pub problems: Vec<String>,
 }
 
 /// Compares the stored offsets of consumers and consumer groups across the
-/// given node data dirs. The decoded offset is compared, not the bytes, so a
-/// record written before the checksum existed still matches its successor.
-/// Finding no offset file at all is a problem, because the comparison would
-/// then pass without checking anything.
+/// given node data dirs.
+///
+/// The decoded offset is compared, not the bytes, so a record written before
+/// the checksum existed still matches its successor. Finding no offset file at
+/// all is a problem, because the comparison would then pass without checking
+/// anything.
+#[must_use]
 pub fn compare_replica_offsets(data_paths: &[PathBuf]) -> ReplicaOffsetComparison {
     let per_node: Vec<BTreeMap<String, Option<u64>>> = data_paths
         .iter()
@@ -543,9 +637,11 @@ pub fn compare_replica_offsets(data_paths: &[PathBuf]) -> ReplicaOffsetCompariso
             let per_node_values: Vec<String> = values
                 .iter()
                 .enumerate()
-                .map(|(node, value)| match value {
-                    Some(offset) => format!("node {node}={offset}"),
-                    None => format!("node {node}=none"),
+                .map(|(node, value)| {
+                    value.map_or_else(
+                        || format!("node {node}=none"),
+                        |offset| format!("node {node}={offset}"),
+                    )
                 })
                 .collect();
             problems.push(format!(
@@ -618,15 +714,18 @@ fn read_offset_file(path: &Path) -> Option<u64> {
 }
 
 /// Decode a node's durable metadata `VsrState` from its on-disk superblock,
-/// `None` if no record exists yet. Reads the two slot files with blocking I/O
-/// (callers are tokio tests off any compio runtime) and decodes them through
-/// the journal's own newest-verifying-wins selection, so the caller sees
-/// exactly what `PingPongSuperblock::read_latest` would.
+/// `None` if no record exists yet.
+///
+/// Reads the two slot files with blocking I/O (callers are tokio tests off any
+/// compio runtime) and decodes them through the journal's own
+/// newest-verifying-wins selection, so the caller sees exactly what
+/// `PingPongSuperblock::read_latest` would.
 ///
 /// # Panics
 /// If a slot holds bytes that do not verify. For callers that do not corrupt
 /// slots that is a real durability bug; returning `None` would let pollers
 /// read it as "not written yet" and time out on a misleading message.
+#[must_use]
 pub fn read_metadata_superblock_state(data_path: &Path) -> Option<VsrState> {
     // `<data_dir>/metadata/` is where shard 0 opens its `PingPongSuperblock`.
     let dir = data_path.join("metadata");
@@ -634,23 +733,29 @@ pub fn read_metadata_superblock_state(data_path: &Path) -> Option<VsrState> {
 }
 
 /// The single partition directory's superblock record on a node, `None` while
-/// no record exists yet (a partition group that never left view 0 has an empty
-/// superblock, and its slot files may not exist at all). Intended for layouts
-/// with exactly one partition group.
+/// no record exists yet.
+///
+/// A partition group that never left view 0 has an empty superblock, and its
+/// slot files may not exist at all. Intended for layouts with exactly one
+/// partition group.
 ///
 /// # Panics
 /// Same contract as [`read_metadata_superblock_state`].
+#[must_use]
 pub fn read_partition_superblock_state(data_path: &Path) -> Option<VsrState> {
     let dir = find_partition_superblock_dir(data_path)?;
     read_superblock_state_in(&dir, "partition")
 }
 
 /// The message offset the single partition's published WAL frontier ends at on
-/// a node: a barrier covers the segment messages below it, and a restart keeps
-/// the ones past it only while their records still verify.
-/// `None` while no frontier owning segment bodies exists. Read it while the
-/// node is down, since a live node keeps publishing. Intended for layouts with
-/// exactly one partition.
+/// a node.
+///
+/// A barrier covers the segment messages below it, and a restart keeps the
+/// ones past it only while their records still verify. `None` while no
+/// frontier owning segment bodies exists. Read it while the node is down,
+/// since a live node keeps publishing. Intended for layouts with exactly one
+/// partition.
+#[must_use]
 pub fn read_partition_wal_frontier(data_path: &Path) -> Option<u64> {
     let frontier = fs::read(find_partition_wal(data_path)?.join(FRONTIER_FILE_NAME)).ok()?;
     PartitionPrepareJournal::published_segment_tail(&frontier).map(|tail| tail.next_offset)
@@ -669,8 +774,23 @@ pub fn drop_unpublished_partition_wal_tail(data_path: &Path) -> io::Result<()> {
     let directory = find_partition_wal(data_path).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no partition WAL with a frontier")
     })?;
+    drop_unpublished_tail(&directory)
+}
+
+/// Truncate the stopped partition's command WAL to its published frontier.
+///
+/// # Errors
+/// Returns an error if the WAL cannot be located or truncated, or its frontier is invalid.
+pub fn drop_unpublished_partition_command_wal_tail(data_path: &Path) -> io::Result<()> {
+    let directory = find_partition_wal(data_path).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no partition WAL with a frontier")
+    })?;
+    drop_unpublished_tail(&directory.join("state-machines"))
+}
+
+fn drop_unpublished_tail(directory: &Path) -> io::Result<()> {
     let frontier = fs::read(directory.join(FRONTIER_FILE_NAME))?;
-    let (wal, published) = PartitionPrepareJournal::published_data_file(&directory, &frontier)
+    let (wal, published) = PartitionPrepareJournal::published_data_file(directory, &frontier)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no frontier slot verifies"))?;
     let file = fs::OpenOptions::new().write(true).open(wal)?;
     // Never extend a shorter file: an open must refuse it.
@@ -712,6 +832,7 @@ fn read_superblock_state_in(dir: &Path, plane: &str) -> Option<VsrState> {
 /// First directory under `root` (metadata plane excluded) holding a superblock
 /// slot file; walked so callers do not hard-code the
 /// `streams/<s>/topics/<t>/partitions/<p>` layout.
+#[must_use]
 pub fn find_partition_superblock_dir(root: &Path) -> Option<PathBuf> {
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {

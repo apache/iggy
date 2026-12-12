@@ -18,13 +18,16 @@
 use iggy_common::{EncryptorKind, IggyError, ServerKeyContext, StreamEncryption};
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 /// One stream incarnation. A stream id reused after a delete gets a new
 /// `created_op`, so its key is never mistaken for the previous stream's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamKeyIdentity {
+    /// Id of the stream, which a later stream can reuse after a delete.
     pub stream_id: usize,
+    /// The metadata op that created this incarnation of the stream.
     pub created_op: u64,
 }
 
@@ -37,17 +40,11 @@ pub struct StreamKeyring {
 
 impl StreamKeyring {
     #[must_use]
-    pub const fn new(context: Arc<ServerKeyContext>) -> Self {
+    pub(crate) const fn new(context: Arc<ServerKeyContext>) -> Self {
         Self {
             context,
             encryptors: BTreeMap::new(),
         }
-    }
-
-    /// This node's key-encryption keys, for wrapping new stream keys.
-    #[must_use]
-    pub const fn key_context(&self) -> &Arc<ServerKeyContext> {
-        &self.context
     }
 
     /// The encryptor of one stream incarnation, `None` only for a plaintext
@@ -72,18 +69,38 @@ impl StreamKeyring {
             return Ok(Some(Arc::clone(encryptor)));
         }
         let encryptor = self.context.open(set)?.encryptor()?;
-        self.encryptors.insert(identity, Arc::clone(&encryptor));
+        let _: Option<Arc<EncryptorKind>> =
+            self.encryptors.insert(identity, Arc::clone(&encryptor));
         Ok(Some(encryptor))
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.encryptors.is_empty()
     }
 
-    /// Drop the encryptors of the stream incarnations `is_live` rejects.
-    pub fn retain(&mut self, mut is_live: impl FnMut(StreamKeyIdentity) -> bool) {
-        self.encryptors.retain(|identity, _| is_live(*identity));
+    /// Drop the encryptors of the stream incarnations `is_live` rejects, among
+    /// the streams with an id in `streams`. A sweep in parts reads the keys of
+    /// one run of stream ids at a time.
+    pub fn retain(
+        &mut self,
+        streams: RangeInclusive<usize>,
+        mut is_live: impl FnMut(StreamKeyIdentity) -> bool,
+    ) {
+        if streams.is_empty() {
+            return;
+        }
+        let first = StreamKeyIdentity {
+            stream_id: *streams.start(),
+            created_op: u64::MIN,
+        };
+        let last = StreamKeyIdentity {
+            stream_id: *streams.end(),
+            created_op: u64::MAX,
+        };
+        self.encryptors
+            .extract_if(first..=last, |identity, _| !is_live(*identity))
+            .for_each(drop);
     }
 }
 
@@ -98,6 +115,11 @@ impl Debug for StreamKeyring {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy_common::{StreamEncryptionKey, StreamKeyOrigin, WrapSet};
@@ -128,13 +150,52 @@ mod tests {
 
         let ciphertext = old_encryptor.encrypt(b"payload").expect("encrypts");
         assert!(new_encryptor.decrypt(&ciphertext).is_err());
-        keyring.retain(|identity| identity == recreated);
+        keyring.retain(0..=usize::MAX, |identity| identity == recreated);
         assert_eq!(keyring.encryptors.len(), 1);
         let again = keyring
             .resolve(recreated, &wrapped(&context, 2))
             .expect("opens")
             .expect("encrypted");
         assert!(Arc::ptr_eq(&again, &new_encryptor));
+    }
+
+    #[test]
+    fn given_a_run_of_stream_ids_when_retaining_should_leave_the_keys_of_other_streams() {
+        let context = context(CONFIG_KEY);
+        let mut keyring = StreamKeyring::new(Arc::clone(&context));
+        let identities: Vec<_> = [(0, 1), (1, 2), (1, 7), (2, 3), (4, 4)]
+            .into_iter()
+            .map(|(stream_id, created_op)| StreamKeyIdentity {
+                stream_id,
+                created_op,
+            })
+            .collect();
+        for identity in &identities {
+            keyring
+                .resolve(*identity, &wrapped(&context, 1))
+                .expect("opens");
+        }
+        let kept = |keyring: &StreamKeyring| keyring.encryptors.keys().copied().collect::<Vec<_>>();
+
+        let mut asked = Vec::new();
+        keyring.retain(1..=2, |identity| {
+            asked.push(identity);
+            identity.created_op == 7
+        });
+
+        assert_eq!(asked, identities[1..4]);
+        assert_eq!(
+            kept(&keyring),
+            [identities[0], identities[2], identities[4]]
+        );
+        #[expect(
+            clippy::reversed_empty_ranges,
+            reason = "the test passes a reversed range on purpose: it must remove nothing"
+        )]
+        keyring.retain(3..=2, |_| false);
+        assert_eq!(kept(&keyring).len(), 3);
+        keyring.retain(4..=usize::MAX, |_| false);
+        assert_eq!(kept(&keyring), [identities[0], identities[2]]);
     }
 
     #[test]

@@ -47,14 +47,18 @@ pub const PRODUCER_IDLE_EXPIRY_MICROS: u64 = 24 * 60 * 60 * 1_000_000;
 /// One batch of a producer, as the partition wrote it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProducerBatch {
+    /// Sequence number of the batch's first message.
     pub first_sequence: u32,
+    /// Sequence number of the batch's last message.
     pub last_sequence: u32,
+    /// Offset the partition gave the batch's first message.
     pub base_offset: u64,
 }
 
 /// The state of one producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProducerEntry {
+    /// The newest epoch of the producer that the partition saw.
     pub epoch: u16,
     /// Oldest first. Slots from `len` on stay default, so equality holds.
     batches: [ProducerBatch; PRODUCER_BATCHES_RETAINED],
@@ -69,7 +73,10 @@ pub enum ProducerAdmission {
     /// Write the batch.
     Append,
     /// The partition already holds the batch at `base_offset`.
-    Duplicate { base_offset: u64 },
+    Duplicate {
+        /// Offset of the first message of the earlier write.
+        base_offset: u64,
+    },
     /// An uncommitted prepare holds the batch. The sender retries, and gets
     /// [`Self::Duplicate`] once it commits.
     DuplicateInFlight,
@@ -84,7 +91,7 @@ pub enum ProducerAdmission {
 
 /// A stamped batch of an uncommitted prepare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StampedBatch {
+pub(crate) struct StampedBatch {
     pub producer: BatchProducer,
     pub message_count: u32,
     pub base_offset: u64,
@@ -190,7 +197,7 @@ impl ProducerEntry {
 
 /// The committed producer state of a partition, keyed by producer id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProducerTable {
+pub(crate) struct ProducerTable {
     entries: BTreeMap<u64, ProducerEntry>,
     /// `(last_timestamp, producer_id)` of every entry, the longest idle first.
     by_idle: BTreeSet<(u64, u64)>,
@@ -220,13 +227,13 @@ impl ProducerTable {
     pub fn record(&mut self, batch: &StampedBatch) {
         let producer_id = batch.producer.producer_id();
         if let Some(entry) = self.entries.get_mut(&producer_id) {
-            self.by_idle.remove(&(entry.last_timestamp, producer_id));
+            let _: bool = self.by_idle.remove(&(entry.last_timestamp, producer_id));
             entry.record(batch);
-            self.by_idle.insert((entry.last_timestamp, producer_id));
+            let _: bool = self.by_idle.insert((entry.last_timestamp, producer_id));
         } else {
             let entry = ProducerEntry::new(batch);
-            self.by_idle.insert((entry.last_timestamp, producer_id));
-            self.entries.insert(producer_id, entry);
+            let _: bool = self.by_idle.insert((entry.last_timestamp, producer_id));
+            let _: Option<ProducerEntry> = self.entries.insert(producer_id, entry);
         }
         self.expire(batch.timestamp);
     }
@@ -237,8 +244,8 @@ impl ProducerTable {
             if !idle && self.entries.len() <= PRODUCERS_MAX {
                 break;
             }
-            self.by_idle.pop_first();
-            self.entries.remove(&producer_id);
+            let _: Option<(u64, u64)> = self.by_idle.pop_first();
+            let _: Option<ProducerEntry> = self.entries.remove(&producer_id);
         }
     }
 
@@ -275,7 +282,12 @@ impl ProducerTable {
             {
                 ProducerAdmission::DuplicateInFlight
             }
-            admission => admission,
+            admission @ (ProducerAdmission::Append
+            | ProducerAdmission::Duplicate { .. }
+            | ProducerAdmission::DuplicateInFlight
+            | ProducerAdmission::OutOfOrder
+            | ProducerAdmission::Unknown
+            | ProducerAdmission::StaleEpoch) => admission,
         }
     }
 

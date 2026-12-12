@@ -15,11 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Timings and sizes are printed as floating point means and percentiles.
-#![allow(
+//! Measures the change log of one metadata replica: the record sizes, apply
+//! and append time while a catalog grows, current state paging over that
+//! catalog, a snapshot round trip of a full activity ring, and append latency
+//! under concurrent readers. Prints CSV. The first argument sets the number of
+//! streams in the catalog.
+
+#![expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    reason = "timings print as floating point means and percentiles: the counts and \
+              nanoseconds stay far below 2^52, and a percentile index lies between 0 and the \
+              last index"
 )]
 
 use consensus::{CLIENTS_TABLE_MAX, ClientTable};
@@ -32,7 +40,8 @@ use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
 use iggy_binary_protocol::requests::users::CreateUserRequest;
-use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
+use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
+use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, WireEncode, WireIdentifier, WireName, WireOptions,
 };
@@ -41,12 +50,12 @@ use iggy_common::{
     UserStatus, variadic,
 };
 use metadata::change_log::{
-    AppliedChange, ChangeLogCapacities, ChangeLogSnapshot, CurrentState, MetadataChangeLog,
-    change_page, current_page,
+    AppliedChange, ChangeLog, ChangeLogCapacities, ChangeLogSnapshot, CurrentState,
+    MetadataChangeLog, change_page, current_page,
 };
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
-use metadata::stm::user::{ROOT_USER_CREATED_AT_MICROS, Users};
+use metadata::stm::user::{ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users};
 use metadata::{MuxStateMachine, apply_committed_prepare};
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -89,6 +98,14 @@ impl Replica {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`CLIENTS_TABLE_MAX` (8192) and a prepare of one small request fit `u32`, each \
+                  prepare is a zeroed buffer of its own size with the `Prepare` command and a \
+                  valid operation, which `Message::try_from` accepts, and the replica holds the \
+                  write side of its log and gives each commit the next op, so the append \
+                  succeeds"
+    )]
     fn commit(
         &mut self,
         client: u128,
@@ -145,13 +162,20 @@ fn main() {
     publication_under_readers(&mut replica);
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`events` and `operator` hold 1 to 255 bytes, which `WireName::new` admits"
+)]
 fn record_sizes(replica: &mut Replica) {
     println!("measurement, kind, value, unit");
     let register = replica.commit(
         ROOT_CLIENT,
         Operation::Register,
         &RegisterRequest {
-            user_created_at: ROOT_USER_CREATED_AT_MICROS,
+            credential: CredentialProof::account(
+                ROOT_USER_CREATED_AT_MICROS,
+                ROOT_USER_ACCESS_REVISION,
+            ),
             bind_verifier: [0x5a; 32],
         },
     );
@@ -200,7 +224,8 @@ fn record_sizes(replica: &mut Replica) {
 fn build_catalog(replica: &mut Replica, streams: usize) {
     let start = Instant::now();
     for index in 1..streams {
-        black_box(replica.commit(ROOT_CLIENT, Operation::CreateStream, &create_stream(index)));
+        let _: Vec<AppliedChange> =
+            black_box(replica.commit(ROOT_CLIENT, Operation::CreateStream, &create_stream(index)));
     }
     let elapsed = start.elapsed();
     println!("catalog, streams, {streams}, count");
@@ -210,6 +235,12 @@ fn build_catalog(replica: &mut Replica, streams: usize) {
     );
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the replica holds the write side of its log, and `current_page` refuses only a \
+              resume key that does not decode, while each token carries the key that the page \
+              before it wrote"
+)]
 fn current_paging(replica: &Replica, streams: usize) {
     let groups = MetadataChangeGroups::requested(&[MetadataChangeGroup::Streams]);
     let head_op = replica.op;
@@ -266,6 +297,11 @@ fn current_paging(replica: &Replica, streams: usize) {
 }
 
 /// Session records until the activity ring holds as many as it keeps.
+#[expect(
+    clippy::expect_used,
+    reason = "`DEFAULT_ACTIVITY_CAPACITY` (16384) fits `u64`, and the replica holds the write \
+              side of its log and gives each record the next op, so the append succeeds"
+)]
 fn fill_activity_ring(replica: &mut Replica) {
     let capacity = ChangeLogCapacities::default().activity;
     for session in 0..u64::try_from(capacity).expect("capacity") {
@@ -294,6 +330,12 @@ fn fill_activity_ring(replica: &mut Replica) {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`rmp_serde` encodes the snapshot types and decodes its own output, and the \
+              snapshot holds a log with op 1 that the bench appended in op order up to \
+              `replica.op`, with known record kinds only, which validation and restore accept"
+)]
 fn snapshot_round_trip(replica: &Replica) {
     let mut capture = Duration::ZERO;
     let mut encode = Duration::ZERO;
@@ -301,27 +343,27 @@ fn snapshot_round_trip(replica: &Replica) {
     let mut restore = Duration::ZERO;
     let mut bytes = 0;
     for _ in 0..SNAPSHOT_ROUNDS {
-        let start = Instant::now();
+        let capture_start = Instant::now();
         let snapshot = replica.change_log.snapshot();
-        capture += start.elapsed();
+        capture += capture_start.elapsed();
 
-        let start = Instant::now();
+        let encode_start = Instant::now();
         let encoded = rmp_serde::to_vec(&snapshot).expect("encodes");
-        encode += start.elapsed();
+        encode += encode_start.elapsed();
         bytes = encoded.len();
 
-        let start = Instant::now();
+        let decode_start = Instant::now();
         let decoded: ChangeLogSnapshot = rmp_serde::from_slice(&encoded).expect("decodes");
-        decode += start.elapsed();
+        decode += decode_start.elapsed();
 
-        let start = Instant::now();
+        let restore_start = Instant::now();
         decoded.validate(replica.op).expect("valid snapshot");
-        black_box(
+        let _: ChangeLog = black_box(
             decoded
                 .restore(ChangeLogCapacities::default())
                 .expect("restores"),
         );
-        restore += start.elapsed();
+        restore += restore_start.elapsed();
     }
     let mean = |total: Duration| total.as_secs_f64() * 1e3 / f64::from(SNAPSHOT_ROUNDS);
     let capacities = ChangeLogCapacities::default();
@@ -339,6 +381,13 @@ fn snapshot_round_trip(replica: &Replica) {
     );
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`APPENDS_UNDER_READERS` (20000) fits `usize`, `change_page` refuses only a current \
+              state start while the readers ask for the earliest records, a reader thread \
+              panics only at that refusal, and the replica holds the write side of its log and \
+              gives each record the next op, so the append succeeds"
+)]
 fn publication_under_readers(replica: &mut Replica) {
     let stop = Arc::new(AtomicBool::new(false));
     let readers: Vec<_> = (0..READER_THREADS)
@@ -355,7 +404,7 @@ fn publication_under_readers(replica: &mut Replica) {
                 let groups = MetadataChangeGroups::requested(&[]);
                 let mut pages = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    black_box(log.read(|log| {
+                    let _: Option<GetMetadataChangesResponse> = black_box(log.read(|log| {
                         change_page(log, log.last_record_op(), &query, groups).expect("change page")
                     }));
                     pages += 1;
@@ -408,6 +457,10 @@ fn publication_under_readers(replica: &mut Replica) {
     println!("publication, append_max, {:.1}, us", percentile(1.0));
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "`stream-` and a decimal `usize` hold at most 27 bytes, which `WireName::new` admits"
+)]
 fn create_stream(index: usize) -> CreateStreamRequest {
     CreateStreamRequest {
         name: WireName::new(format!("stream-{index}")).expect("name"),

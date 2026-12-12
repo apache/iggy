@@ -22,12 +22,12 @@ use std::collections::BTreeMap;
 /// Creates every stream and topic that `permissions` grants on, because the
 /// server refuses a grant on a missing id. Ids are handed out lowest free, so
 /// creating fills the gaps below an id until the id exists.
-pub(crate) async fn create_grant_targets(client: &dyn Client, permissions: Option<&Permissions>) {
+pub async fn create_grant_targets(client: &dyn Client, permissions: Option<&Permissions>) {
     let Some(streams) = permissions.and_then(|permissions| permissions.streams.as_ref()) else {
         return;
     };
     for (&stream_id, stream_permissions) in streams {
-        let stream = Identifier::numeric(stream_id as u32).unwrap();
+        let stream = Identifier::numeric(u32::try_from(stream_id).unwrap()).unwrap();
         let mut created = 0;
         while client.get_stream(&stream).await.unwrap().is_none() {
             client
@@ -40,7 +40,7 @@ pub(crate) async fn create_grant_targets(client: &dyn Client, permissions: Optio
             created += 1;
         }
         for &topic_id in stream_permissions.topics.iter().flat_map(BTreeMap::keys) {
-            let topic = Identifier::numeric(topic_id as u32).unwrap();
+            let topic = Identifier::numeric(u32::try_from(topic_id).unwrap()).unwrap();
             let mut created = 0;
             while client.get_topic(&stream, &topic).await.unwrap().is_none() {
                 client
@@ -58,14 +58,18 @@ pub(crate) async fn create_grant_targets(client: &dyn Client, permissions: Optio
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PermissionsTestArgs {
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields name the CLI flags `--global-permissions` and `--stream-permissions` and the permissions that they must grant"
+)]
+pub struct PermissionsTestArgs {
     pub(crate) global_permissions: Option<String>,
     pub(crate) stream_permissions: Vec<String>,
     pub(crate) expected_permissions: Option<Permissions>,
 }
 
 impl PermissionsTestArgs {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         global_permissions: Option<String>,
         stream_permissions: Vec<String>,
         expected_permissions: Option<Permissions>,

@@ -122,6 +122,13 @@ pub async fn run(harness: &TestHarness) {
         .delete_consumer_group(&stream, &topic, &Identifier::named(GROUP).unwrap())
         .await
         .unwrap();
+    wait_for_external_offsets_removed(harness, stream_id, topic_id).await;
+    cleanup(&client, false).await;
+    assert_clean_system(&client).await;
+}
+
+/// Waits until no external group offset file of the partition is left.
+async fn wait_for_external_offsets_removed(harness: &TestHarness, stream_id: u32, topic_id: u32) {
     let data_path = harness.server().data_path();
     let deadline = Instant::now() + CLEANUP_WAIT;
     loop {
@@ -142,7 +149,4 @@ pub async fn run(harness: &TestHarness) {
         );
         sleep(Duration::from_millis(50)).await;
     }
-
-    cleanup(&client, false).await;
-    assert_clean_system(&client).await;
 }

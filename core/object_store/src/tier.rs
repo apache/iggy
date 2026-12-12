@@ -61,6 +61,7 @@ pub enum TierJobClass {
 }
 
 impl TierJobClass {
+    /// Every class, in the order of their declaration.
     pub const ALL: [Self; 6] = [
         Self::DemandFetch,
         Self::Upload,
@@ -84,15 +85,19 @@ pub struct TierScope {
 }
 
 impl TierScope {
+    /// A scope that is not cancelled yet.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Cancels every job under the scope, those submitted later too, and
+    /// wakes each task that waits for the cancellation. It cannot be undone.
     pub fn cancel(&self) {
         self.state.cancel();
     }
 
+    /// Whether [`Self::cancel`] ran or the scope was dropped.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.get()
@@ -121,6 +126,7 @@ pub struct TierScopeToken {
 }
 
 impl TierScopeToken {
+    /// Whether the scope was cancelled or dropped.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.get()
@@ -197,7 +203,7 @@ impl Future for ScopeCancelled {
             state.next_waiter.set(waiter + 1);
             waiter
         });
-        state
+        let _: &mut Waker = state
             .waiters
             .borrow_mut()
             .entry(waiter)
@@ -210,7 +216,7 @@ impl Future for ScopeCancelled {
 impl ScopeCancelled {
     fn forget_waker(&mut self) {
         if let Some(waiter) = self.waiter.take() {
-            self.state.waiters.borrow_mut().remove(&waiter);
+            let _: Option<Waker> = self.state.waiters.borrow_mut().remove(&waiter);
         }
     }
 }
@@ -230,6 +236,7 @@ pub struct TierJobRequest {
 }
 
 impl TierJobRequest {
+    /// A job of `class` under `scope`, with 0 bytes.
     #[must_use]
     pub const fn new(class: TierJobClass, scope: TierScopeToken) -> Self {
         Self {
@@ -261,16 +268,19 @@ impl TierJobRequest {
         self
     }
 
+    /// The class whose quota the job takes.
     #[must_use]
     pub const fn class(&self) -> TierJobClass {
         self.class
     }
 
+    /// The scope whose cancellation cancels the job.
     #[must_use]
     pub const fn scope(&self) -> &TierScopeToken {
         &self.scope
     }
 
+    /// The bytes that the job moves, see [`Self::with_bytes`].
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
@@ -345,11 +355,16 @@ impl<T> fmt::Debug for TierJobHandle<T> {
     }
 }
 
+/// The output of a tier job whose scope was cancelled before the job finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the scope of the tier job was cancelled before the job finished")]
 pub struct TierJobCancelled;
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

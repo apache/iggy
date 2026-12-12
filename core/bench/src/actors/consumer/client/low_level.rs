@@ -60,6 +60,14 @@ impl LowLevelConsumerClient {
 }
 
 impl ConsumerClient for LowLevelConsumerClient {
+    #[expect(
+        clippy::expect_used,
+        reason = "`setup` sets the client and the consumer before the first poll"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a poll returns at most `messages_per_batch` messages, which is a `u32`"
+    )]
     async fn consume_batch(&mut self) -> Result<Option<BatchMetrics>, IggyError> {
         let before_poll = Instant::now();
         let polled = if let Some(reader) = self.reader.as_mut() {
@@ -153,13 +161,17 @@ impl ConsumerClient for LowLevelConsumerClient {
 }
 
 impl BenchmarkInit for LowLevelConsumerClient {
+    #[expect(
+        clippy::panic,
+        reason = "the benchmarks build consumers that poll by `Offset` or `Next` only"
+    )]
     async fn setup(&mut self) -> Result<(), IggyError> {
         let topic_id_str = "topic-1";
 
         let client = self.client_factory.create_authenticated_client().await?;
 
-        let stream_id: Identifier = self.config.stream_id.as_str().try_into().unwrap();
-        let topic_id = topic_id_str.try_into().unwrap();
+        let stream_id: Identifier = self.config.stream_id.as_str().try_into()?;
+        let topic_id = topic_id_str.try_into()?;
 
         let consumer = create_consumer(
             &client,
@@ -168,11 +180,13 @@ impl BenchmarkInit for LowLevelConsumerClient {
             &topic_id,
             self.config.consumer_id,
         )
-        .await;
+        .await?;
         let (polling_strategy, commit) = match self.config.polling_kind {
             PollingKind::Offset => (PollingStrategy::offset(0), CommitPolicy::Manual),
             PollingKind::Next => (PollingStrategy::next(), CommitPolicy::OnRead),
-            _ => panic!("Unsupported polling kind: {:?}", self.config.polling_kind),
+            PollingKind::Timestamp | PollingKind::First | PollingKind::Last => {
+                panic!("Unsupported polling kind: {:?}", self.config.polling_kind)
+            }
         };
         if self.config.consumer_group_id.is_some() {
             // A reader asks for one count, so a range of batch sizes reads up to the largest.

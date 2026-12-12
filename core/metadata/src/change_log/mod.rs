@@ -23,6 +23,7 @@ mod store;
 pub use current::{CurrentState, current_page};
 pub use query::{MAX_PAGE_BYTES, MAX_SCANNED_ENTRIES, change_page};
 
+pub(crate) use snapshot::ChangeLogEncoder;
 pub use snapshot::{ChangeEntrySnapshot, ChangeLogSnapshot, RingSnapshot};
 pub use store::{
     ChangeEntry, ChangeLog, ChangeLogCapacities, ChangeLogCommand, ChangeLogError,
@@ -35,10 +36,10 @@ use crate::stm::user::User;
 use bytes::Bytes;
 use consensus::EXPIRED_SESSION_REQUEST_ID;
 use iggy_binary_protocol::primitives::metadata_changes::{
-    WireChangeOptions, WireMemberLeftBody, WireMetadataChange, WireMetadataChangeGroup,
-    WireMetadataChangeKind, WirePartitionHandedOverBody, WirePartitionsChangedBody,
-    WireSessionBody, WireSessionClosedBody, WireSessionClosedReason, WireStreamBody, WireStreamKey,
-    WireTopicBody, WireTopicKey, WireUserBody, WireUserKey,
+    WireChangeOptions, WireMemberLeftBody, WireMetadataChange, WireMetadataChangeKind,
+    WirePartitionHandedOverBody, WirePartitionsChangedBody, WireSessionBody, WireSessionClosedBody,
+    WireSessionClosedReason, WireStreamBody, WireStreamKey, WireTopicBody, WireTopicKey,
+    WireUserBody, WireUserKey,
 };
 use iggy_binary_protocol::{PrepareHeader, WireName};
 use iggy_common::wire_conversions::{permissions_to_wire, resource_options_to_wire_split};
@@ -52,13 +53,16 @@ use iggy_common::{
 /// never holds more than a reader may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedChange {
+    /// The record kind, which fixes its group and retention class.
     pub kind: WireMetadataChangeKind,
     /// The requesting user, absent for a server action.
     pub actor_user_id: Option<u32>,
+    /// The body in the layout of `kind`.
     pub body: Bytes,
 }
 
 impl AppliedChange {
+    /// The record of `change` by `actor_user_id`, its body encoded once.
     #[must_use]
     pub fn new(change: &WireMetadataChange, actor_user_id: Option<u32>) -> Self {
         Self {
@@ -68,14 +72,21 @@ impl AppliedChange {
         }
     }
 
+    /// The group of this change, which also names its retention class.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
-    pub const fn group(&self) -> WireMetadataChangeGroup {
+    pub const fn group(
+        &self,
+    ) -> iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeGroup {
         self.kind.group()
     }
 }
 
 impl From<&Stream> for WireStreamKey {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stream ids stay below `MAX_STREAMS`, which fits `u32`"
+    )]
     fn from(stream: &Stream) -> Self {
         Self {
             stream_id: stream.id as u32,
@@ -95,7 +106,10 @@ impl From<&User> for WireUserKey {
 
 impl Stream {
     /// The identity a record gives `topic`, one of this stream's topics.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "topic ids stay below `MAX_TOPICS`, which fits `u32`"
+    )]
     pub(crate) fn topic_key(&self, topic: &Topic) -> WireTopicKey {
         WireTopicKey {
             stream: WireStreamKey::from(self),
@@ -281,7 +295,12 @@ pub(crate) fn user_body(user: &User) -> Option<WireUserBody> {
 /// The handovers a member's session change makes: its installed partitions
 /// no longer match it, so each one it lost has no installed member owner, and
 /// each one it gained has it. Ascending by partition id.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "both callers pass the partitions of one member, which are partition ids of its \
+              topic, and create refuses a partition id at or above `MAX_PARTITIONS`, which fits \
+              `u32`"
+)]
 pub(crate) fn installed_partition_changes(
     topic: WireTopicKey,
     group_id: u32,
@@ -332,4 +351,10 @@ pub(crate) fn sort_member_records(records: &mut [WireMemberLeftBody]) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests;

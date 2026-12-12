@@ -20,9 +20,10 @@
 //! on every page.
 
 use bench_dashboard_shared::delta::{DeltaVerdict, Metric};
+use bench_dashboard_shared::labels::metric_value_text;
 use yew::prelude::*;
 
-use crate::pages::run::change::{Change, Headline, metric_value_text};
+use crate::pages::run::change::{Change, Headline};
 use crate::pages::run::history::NO_VALUE;
 
 const NOISE_NOTE: &str = "within run-to-run noise";
@@ -52,11 +53,7 @@ pub fn headline_card(
         || NO_VALUE.to_owned(),
         |value| metric_value_text(headline.metric, value),
     );
-    let change = headline
-        .change
-        .as_ref()
-        .map(change_chip)
-        .unwrap_or_default();
+    let change = headline.change.as_ref().map_or_default(change_chip);
     kpi_card(
         label,
         Some(metric_hint(headline.metric)),

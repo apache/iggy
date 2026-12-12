@@ -19,12 +19,20 @@
 
 use std::fmt::Display;
 
+/// Why a config could not be loaded or did not pass validation. The detail
+/// goes to stderr or the log where the error is raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigurationError {
+    /// The merged sources did not deserialize into the config type.
     CannotLoadConfiguration,
+    /// The default config could not be serialized.
     DefaultSerializationFailed,
+    /// The default config could not be parsed.
     DefaultParsingFailed,
+    /// The environment variables could not be parsed.
     EnvironmentVariableParsingFailed,
+    /// A config value or env var is not valid, for example a value that
+    /// breaks a validation rule or a key that no longer exists.
     InvalidConfigurationValue,
 }
 

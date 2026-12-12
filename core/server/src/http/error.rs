@@ -57,6 +57,10 @@ pub(in crate::http) struct ErrorResponse {
 }
 
 impl IntoResponse for CustomError {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the `IggyError` variants named here take their own status, and every other one renders as 400 Bad Request"
+    )]
     fn into_response(self) -> Response {
         match self {
             Self::Error(error) => {
@@ -71,13 +75,43 @@ impl IntoResponse for CustomError {
                     | IggyError::ConsumerGroupNameNotFound(_, _)
                     | IggyError::ConsumerGroupMemberNotFound(_, _, _)
                     | IggyError::ConsumerOffsetNotFound(_)
-                    | IggyError::ResourceNotFound(_) => StatusCode::NOT_FOUND,
+                    | IggyError::ResourceNotFound(_)
+                    | IggyError::ClusterOperationNotFound
+                    | IggyError::ClusterNodeUnknown => StatusCode::NOT_FOUND,
                     IggyError::Unauthenticated
                     | IggyError::AccessTokenMissing
                     | IggyError::InvalidAccessToken
                     | IggyError::InvalidPersonalAccessToken => StatusCode::UNAUTHORIZED,
                     IggyError::Unauthorized => StatusCode::FORBIDDEN,
-                    IggyError::PartitionHistoryChanged => StatusCode::CONFLICT,
+                    IggyError::PartitionHistoryChanged
+                    | IggyError::ClusterRevisionChanged
+                    | IggyError::ClusterRequestMismatch
+                    | IggyError::ClusterOperationActive
+                    | IggyError::ClusterNodeConflict
+                    | IggyError::ClusterHistoryFull
+                    | IggyError::ClusterAdmissionRefused
+                    | IggyError::ClusterMoveTargetUnchanged
+                    | IggyError::ClusterNodeStorageUnknown
+                    | IggyError::ClusterConfigurationEpochExhausted
+                    | IggyError::ClusterStaticDiskConflict
+                    | IggyError::ClusterTransitionMismatch
+                    | IggyError::ClusterTransitionOutOfOrder
+                    | IggyError::ClusterPlacementStale
+                    | IggyError::ClusterPlacementRefused
+                    | IggyError::ClusterSpareInUse
+                    | IggyError::ClusterOperationFinished
+                    | IggyError::ClusterNotMetadataVoter
+                    | IggyError::ClusterNotBoundLearner
+                    | IggyError::ClusterMetadataGroupTooSmall
+                    | IggyError::ClusterMoveTargetNotMetadataVoter
+                    | IggyError::ClusterNodeHoldsCopies
+                    | IggyError::ClusterStoreClaimHeld
+                    | IggyError::ClusterStoreObjectsHeld
+                    | IggyError::ClusterActivationRequiresAuth
+                    | IggyError::ClusterActivationLevelMismatch
+                    | IggyError::ClusterActivationCancellationClosed
+                    | IggyError::ClusterStoreAuthorityUnknown
+                    | IggyError::ClusterVoterCertificateUnpinned => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     // The write path ran out of replays of a request id whose
@@ -126,6 +160,10 @@ impl IntoResponse for CustomError {
 }
 
 impl ErrorResponse {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the `IggyError` variants named here name a request field, and every other one names none"
+    )]
     pub fn from_error(error: &IggyError) -> Self {
         Self {
             id: error.as_code(),
@@ -167,8 +205,9 @@ impl ErrorResponse {
 pub(in crate::http) enum AuthError {
     Unauthenticated(IggyError),
     /// The Register provably never entered the consensus pipeline (not
-    /// primary, not caught up, or the prepare queue was full), so the request
-    /// is safe to re-issue anywhere. Rendered with the `TransientNotAccepted`
+    /// primary, not caught up, or the prepare queue was full), or this node
+    /// has not applied the account revision the bearer was issued at, so the
+    /// request is safe to re-issue anywhere. Rendered with the `TransientNotAccepted`
     /// body so a forwarding follower recognizes it as retryable against a
     /// re-resolved primary; a plain client sees the same retryable 503 either
     /// way.
@@ -346,6 +385,10 @@ impl IntoResponse for PartitionWriteError {
 /// write kind so a caller can tell a produce timeout from an offset-write
 /// timeout. Shaped like every other HTTP error (`ErrorResponse`) so clients
 /// parse one error schema.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only `SendMessages` is a produce, and a timeout of any other `Operation` gets the consumer offset write code"
+)]
 fn partition_write_timeout_response(operation: Operation) -> Response {
     let (code, reason) = match operation {
         Operation::SendMessages => (
@@ -368,7 +411,7 @@ const RETRY_AFTER_SECONDS: u64 = 1;
 
 /// Attach the advisory [`RETRY_AFTER_SECONDS`] hint to a retryable 429/503.
 pub(in crate::http) fn with_retry_after(mut response: Response) -> Response {
-    response
+    let _: Option<HeaderValue> = response
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECONDS));
     response
@@ -643,7 +686,7 @@ fn primary_redirect_response(location: &str) -> Response {
         |_| not_primary_response(),
         |value| {
             let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
-            response.headers_mut().insert(LOCATION, value);
+            let _: Option<HeaderValue> = response.headers_mut().insert(LOCATION, value);
             response
         },
     )
@@ -739,6 +782,7 @@ mod tests {
         ClusterRoster {
             enabled: true,
             name: "test-cluster".to_owned(),
+            geo_origin: String::new(),
             nodes: nodes
                 .into_iter()
                 .map(|node| ResolvedClusterNode::try_from(node).expect("valid roster node"))
@@ -746,8 +790,8 @@ mod tests {
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts::default(),
             bound_ports: std::sync::Arc::default(),
-            metadata_view: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-                crate::cluster_meta::METADATA_VIEW_UNKNOWN,
+            metadata_primary: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::cluster_meta::METADATA_PRIMARY_UNKNOWN,
             )),
         }
     }
@@ -1022,6 +1066,83 @@ mod tests {
                 "field": null,
             })
         );
+    }
+
+    #[test]
+    fn given_cluster_membership_refusals_when_rendering_should_map_not_found_and_conflicts() {
+        for (error, status) in [
+            (IggyError::ClusterOperationNotFound, StatusCode::NOT_FOUND),
+            (IggyError::ClusterRevisionChanged, StatusCode::CONFLICT),
+            (IggyError::ClusterRequestMismatch, StatusCode::CONFLICT),
+            (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
+            (IggyError::ClusterNodeConflict, StatusCode::CONFLICT),
+            (IggyError::ClusterHistoryFull, StatusCode::CONFLICT),
+            (IggyError::ClusterJoinRequiresAuth, StatusCode::BAD_REQUEST),
+            (
+                IggyError::ClusterInvalidAdmissionExpiry,
+                StatusCode::BAD_REQUEST,
+            ),
+            (IggyError::ClusterAdmissionRefused, StatusCode::CONFLICT),
+            (IggyError::ClusterMoveTargetUnchanged, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMovePrimaryNotInTarget,
+                StatusCode::BAD_REQUEST,
+            ),
+            (IggyError::ClusterNodeStorageUnknown, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterConfigurationEpochExhausted,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterStaticDiskConflict, StatusCode::CONFLICT),
+            (IggyError::ClusterTransitionMismatch, StatusCode::CONFLICT),
+            (IggyError::ClusterTransitionOutOfOrder, StatusCode::CONFLICT),
+            (IggyError::ClusterPlacementStale, StatusCode::CONFLICT),
+            (IggyError::ClusterNodeUnknown, StatusCode::NOT_FOUND),
+            (IggyError::ClusterPlacementRefused, StatusCode::CONFLICT),
+            (IggyError::ClusterSpareInUse, StatusCode::CONFLICT),
+            (IggyError::ClusterOperationFinished, StatusCode::CONFLICT),
+            (IggyError::ClusterNotMetadataVoter, StatusCode::CONFLICT),
+            (IggyError::ClusterNotBoundLearner, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterMetadataGroupTooSmall,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterMetadataPrimaryNotInTarget,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                IggyError::ClusterMoveTargetNotMetadataVoter,
+                StatusCode::CONFLICT,
+            ),
+            (IggyError::ClusterNodeHoldsCopies, StatusCode::CONFLICT),
+            (IggyError::ClusterStoreClaimHeld, StatusCode::CONFLICT),
+            (IggyError::ClusterStoreObjectsHeld, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterActivationRequiresAuth,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterActivationLevelMismatch,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterActivationCancellationClosed,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterStoreAuthorityUnknown,
+                StatusCode::CONFLICT,
+            ),
+            (
+                IggyError::ClusterVoterCertificateUnpinned,
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let response = WriteError::Rejected(error.clone()).into_response();
+            assert_eq!(response.status(), status, "{error:?}");
+            assert!(!response.headers().contains_key(RETRY_AFTER));
+        }
     }
 
     // The ownership refusal is permanent and deterministic. Rendering it as

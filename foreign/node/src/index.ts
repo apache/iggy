@@ -44,6 +44,7 @@ export {
   TopicType,
   GeoMode,
   type GeoTopicDurations,
+  type TopicReadCache,
   EncryptionKeySource,
   OptionsScope,
   StreamOptionKey,
@@ -120,6 +121,7 @@ export {
 
 export * from "./client/index.js";
 export * from "./stream/index.js";
+export { formatClusterUid, type ClusterIdentity } from './wire/cluster/index.js';
 export {
   DeserializeError,
   ResponseError

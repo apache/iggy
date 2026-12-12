@@ -47,28 +47,28 @@ impl StreamDetails {
     }
 
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
     #[getter]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     /// Current stored stream size in bytes.
     #[getter]
-    pub fn size(&self) -> u64 {
+    pub const fn size(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     #[getter]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     #[getter]
-    pub fn topics_count(&self) -> u32 {
+    pub const fn topics_count(&self) -> u32 {
         self.inner.topics_count
     }
 
@@ -151,7 +151,7 @@ impl From<RustStream> for Stream {
 impl Stream {
     /// Numeric stream identifier.
     #[getter]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -164,24 +164,24 @@ impl Stream {
     /// Unique stream name.
     #[getter]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     /// Current stored stream size in bytes.
     #[getter]
-    pub fn size(&self) -> u64 {
+    pub const fn size(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     /// Total messages across all topics in the stream.
     #[getter]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     /// Number of topics in the stream.
     #[getter]
-    pub fn topics_count(&self) -> u32 {
+    pub const fn topics_count(&self) -> u32 {
         self.inner.topics_count
     }
 

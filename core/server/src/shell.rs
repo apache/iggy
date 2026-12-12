@@ -87,6 +87,8 @@ pub type ShellShardHandle<B, MJ, S, SB = PingPongSuperblock> =
 pub trait ShellBus: MessageBus + ConnectionInstaller + Clone + 'static {}
 impl<B: MessageBus + ConnectionInstaller + Clone + 'static> ShellBus for B {}
 
+/// The shard of a running server: [`ShellShard`] over the production message
+/// bus, the on-disk prepare journal and snapshot, and the default superblock.
 pub type ServerShard = ShellShard<Rc<IggyMessageBus>, PrepareJournal, IggySnapshot>;
 
 /// Convert a consensus-timer interval to whole ticks, floored at one tick so a

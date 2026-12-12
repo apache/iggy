@@ -21,15 +21,18 @@ import { HeaderValue } from '../message/header.utils.js';
 import { wrapCommand } from '../command.utils.js';
 import { OptionsScope } from '../system/describe-options.command.js';
 import { UPDATE_RESOURCE, columnOption } from '../system/update-resource.command.js';
-import { geoDurationOptions, type GeoTopicDurations } from './topic.utils.js';
+import {
+  GeoMode, geoDurationOptions, readCacheOptions, type GeoTopicDurations, type TopicReadCache
+} from './topic.utils.js';
 
 
 /**
  * Parameters for the update topic command. Keys left out keep their values.
  * Settings fixed at create, compression among them, have no field here. The
- * durations of a geo topic can be set, `0n` included, but not reset.
+ * durations of a geo topic and the read cache settings can be set, `0n`
+ * included, but not reset.
  */
-export type UpdateTopic = GeoTopicDurations & {
+export type UpdateTopic = GeoTopicDurations & TopicReadCache & {
   /** Stream identifier (ID or name) */
   streamId: Id,
   /** Topic identifier (ID or name) */
@@ -66,6 +69,13 @@ export type UpdateTopic = GeoTopicDurations & {
    * key to return to the server default.
    */
   localRetentionSize?: bigint,
+  /**
+   * The mode to switch a geo topic to. The server switches only between `geo`
+   * and `geo_tiered`, and the topic stays `persisted`. It refuses any other
+   * change, and a mode on a normal topic, with error 4042, invalid option
+   * value. The mode cannot be reset.
+   */
+  geoMode?: GeoMode,
   /**
    * Keys to reset to their defaults: `message_expiry`, `max_topic_size`,
    * `local_retention_age` or `local_retention_size`
@@ -107,6 +117,9 @@ export const UPDATE_TOPIC = {
     tombstoneGrace,
     positionsResumeTimeout,
     longTermRewriteMaxInterval,
+    geoMode,
+    readCacheSize,
+    readAhead,
     reset,
     rawReset,
     options: rawOptions
@@ -143,6 +156,12 @@ export const UPDATE_TOPIC = {
       freshUploadInterval, consumerOffsetUploadInterval, positionsPublishInterval,
       tombstoneGrace, positionsResumeTimeout, longTermRewriteMaxInterval
     }));
+    if (geoMode !== undefined) {
+      if (!Object.values<string>(GeoMode).includes(geoMode))
+        throw new Error(`Invalid geo_mode: ${geoMode}`);
+      options.push({ key: 'geo_mode', value: HeaderValue.String(geoMode) });
+    }
+    options.push(...readCacheOptions({ readCacheSize, readAhead }));
 
     return UPDATE_RESOURCE.serialize({
       target: { scope: OptionsScope.Topic, streamId, topicId }, options, reset, rawOptions, rawReset

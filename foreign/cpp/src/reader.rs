@@ -37,7 +37,7 @@ const CLOSED: &str = "the reader is closed";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs a commit or a seek of a reader or a consumer, under a deadline of [`WRITE_TIMEOUT`].
-pub(crate) fn block_on_write<T>(write: impl Future<Output = T>) -> T {
+pub fn block_on_write<T>(write: impl Future<Output = T>) -> T {
     RUNTIME.block_on(with_binary_deadline(Instant::now() + WRITE_TIMEOUT, write))
 }
 
@@ -51,7 +51,7 @@ pub struct PartitionReader {
 }
 
 impl PartitionReader {
-    pub(crate) fn new(reader: RustPartitionReader) -> Self {
+    pub(crate) const fn new(reader: RustPartitionReader) -> Self {
         Self {
             inner: Mutex::new(Some(reader)),
         }
@@ -193,6 +193,10 @@ impl ffi::ReadErrorInfo {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "tests inspect the final state and stop at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use iggy::prelude::{Checkpoint as RustCheckpoint, IggyError, PartitionContext, PollingKind};
@@ -309,7 +313,7 @@ mod tests {
     fn should_record_the_skip_of_a_read_error_as_one_continuation() {
         let skip = continuation_at(5);
         let mut info = ffi::ReadErrorInfo::default();
-        let mut undecoded = ReadError::new(Some(PARTITION), IggyError::InvalidMessagePayloadLength);
+        let mut undecoded = ReadError::new(Some(PARTITION), IggyError::CannotReadMessagePayload);
         undecoded.skip = Some(skip);
 
         info.record(&undecoded);

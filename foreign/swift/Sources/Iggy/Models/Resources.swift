@@ -619,6 +619,74 @@ public struct ClusterMetadata: Sendable, Hashable {
     }
 }
 
+/// The id of a cluster: the id of its metadata change log, which every node
+/// holds with the same value and which survives restarts. It is the
+/// ``MetadataChangeCursor/logID`` of the cluster's change log.
+///
+/// Its text form is exactly 32 lowercase hex characters, as the Rust crate
+/// and the HTTP API render it.
+public struct ClusterUID: Sendable, Hashable, LosslessStringConvertible {
+    private static let hexDigitsPerHalf = 16
+
+    /// The id as the 128-bit integer the wire carries.
+    public var value: UInt128Value
+
+    public init(_ value: UInt128Value) {
+        self.value = value
+    }
+
+    /// Parses exactly 32 hex characters of either case, without a sign or a
+    /// prefix. Anything else is nil.
+    public init?(_ description: String) {
+        let digits = description.utf8
+        guard digits.count == 2 * Self.hexDigitsPerHalf, digits.allSatisfy(Self.isHexDigit),
+            let high = UInt64(description.prefix(Self.hexDigitsPerHalf), radix: 16),
+            let low = UInt64(description.suffix(Self.hexDigitsPerHalf), radix: 16)
+        else {
+            return nil
+        }
+        self.init(UInt128Value(low: low, high: high))
+    }
+
+    public var description: String {
+        Self.paddedHex(value.high) + Self.paddedHex(value.low)
+    }
+
+    // The integer parser also takes a sign, which the text form never has.
+    private static func isHexDigit(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains(byte)
+            || (UInt8(ascii: "A")...UInt8(ascii: "F")).contains(byte)
+    }
+
+    private static func paddedHex(_ half: UInt64) -> String {
+        let digits = String(half, radix: 16)
+        return String(repeating: "0", count: hexDigitsPerHalf - digits.count) + digits
+    }
+}
+
+/// What tells one cluster apart from every other one, as any of its nodes
+/// reports it.
+///
+/// A caller that was given an address and a name checks them against this
+/// answer before it trusts the cluster behind the address: ``geoOrigin`` is
+/// the name an operator gave the cluster, and ``clusterUID`` is the one value
+/// that two clusters with the same names cannot share.
+public struct ClusterIdentity: Sendable, Hashable {
+    /// `cluster.name` of the answering node.
+    public var name: String
+    /// `geo.origin` of the answering node, nil when it sets none.
+    public var geoOrigin: String?
+    /// Nil until the first metadata operation of the cluster committed,
+    /// which a cluster that serves requests has long passed.
+    public var clusterUID: ClusterUID?
+
+    public init(name: String, geoOrigin: String?, clusterUID: ClusterUID?) {
+        self.name = name
+        self.geoOrigin = geoOrigin
+        self.clusterUID = clusterUID
+    }
+}
+
 /// What a snapshot captures.
 public enum SystemSnapshotType: UInt8, Sendable, Hashable {
     case filesystemOverview = 1

@@ -67,6 +67,64 @@ struct EndpointTests {
         #expect(await isSameAddress("LOCALHOST:8090", "127.0.0.1:8090") { _ in nil })
     }
 
+    /// The address a connection reached compares as a socket address, so the
+    /// two loopback addresses stay apart: replicas can share a port on them.
+    @Test func aPeerIsTheSocketAddressAnEndpointNames() async {
+        let resolver: @Sendable (String) async -> Set<String>? = { host in
+            ["localhost": ["127.0.0.1", "::1"], "iggy-0": ["10.0.0.5"]][host]
+        }
+        #expect(isSameSocket("[::1]:8090", "[0:0:0:0:0:0:0:1]:8090"))
+        #expect(!isSameSocket("[::1]:8090", "127.0.0.1:8090"))
+        #expect(!isSameSocket("127.0.0.1:8090", "127.0.0.1:8091"))
+        #expect(!isSameSocket("localhost:8090", "127.0.0.1:8090"))
+        // A literal is never resolved.
+        #expect(await isPeer("127.0.0.1:8090", of: "127.0.0.1:8090") { _ in nil })
+        #expect(await isPeer("[0:0:0:0:0:0:0:1]:8090", of: "[::1]:8090") { _ in nil })
+        #expect(await !isPeer("[::1]:8090", of: "127.0.0.1:8090") { _ in ["::1"] })
+        // A name matches each address it resolves to, and only on its port.
+        #expect(await isPeer("[::1]:8090", of: "localhost:8090", resolve: resolver))
+        #expect(await isPeer("127.0.0.1:8090", of: "localhost:8090", resolve: resolver))
+        #expect(await isPeer("10.0.0.5:8090", of: "iggy-0:8090", resolve: resolver))
+        #expect(await !isPeer("10.0.0.5:8091", of: "iggy-0:8090", resolve: resolver))
+        #expect(await !isPeer("10.0.0.5:8090", of: "unknown:8090", resolve: resolver))
+    }
+
+    /// A literal roster entry is the node of a connection by the exact address
+    /// it reached, a name by the spelling the connection was dialed at.
+    @Test func aConnectionStandsAtTheRosterEntryOfItsNode() {
+        #expect(stands(at: "127.0.0.1:8090", dialed: "localhost:8090", reached: "127.0.0.1:8090"))
+        #expect(!stands(at: "[::1]:8090", dialed: "localhost:8090", reached: "127.0.0.1:8090"))
+        #expect(stands(at: "10.0.0.5:8090", dialed: "cluster:8090", reached: "10.0.0.5:8090"))
+        #expect(stands(at: "iggy-0:8090", dialed: "iggy-0:8090", reached: "10.0.0.5:8090"))
+        #expect(!stands(at: "iggy-0:8090", dialed: "cluster:8090", reached: "10.0.0.5:8090"))
+        // Before the reached address is known, a literal dialed spelling
+        // compares exactly, and a dialed name by its spelling.
+        #expect(stands(at: "127.0.0.1:8090", dialed: "127.0.0.1:8090", reached: nil))
+        #expect(!stands(at: "[::1]:8090", dialed: "127.0.0.1:8090", reached: nil))
+        #expect(stands(at: "127.0.0.1:8090", dialed: "localhost:8090", reached: nil))
+    }
+
+    /// A walk away from refusing nodes skips each node it stood on, and only
+    /// those, also with two replicas on one port of the two loopbacks.
+    @Test func aRosterWalkSkipsOnlyTheNodesItStoodOn() {
+        let roster = ["127.0.0.1:8090", "[::1]:8090", "127.0.0.1:8091"]
+        var walk = ClientCore.RosterWalk()
+        walk.visit(dialed: "127.0.0.1:8091", reached: "127.0.0.1:8091")
+        #expect(walk.next(in: roster) == "127.0.0.1:8090")
+        walk.visit(dialed: "127.0.0.1:8090", reached: nil)
+        #expect(walk.next(in: roster) == "[::1]:8090")
+        walk.visit(dialed: "[::1]:8090", reached: nil)
+        #expect(walk.next(in: roster) == nil)
+
+        var dialedByName = ClientCore.RosterWalk()
+        dialedByName.visit(dialed: "localhost:8090", reached: "127.0.0.1:8090")
+        #expect(dialedByName.next(in: roster) == "[::1]:8090")
+
+        var listedByName = ClientCore.RosterWalk()
+        listedByName.visit(dialed: "iggy-0:8090", reached: "10.0.0.5:8090")
+        #expect(listedByName.next(in: ["iggy-0:8090", "10.0.0.6:8090"]) == "10.0.0.6:8090")
+    }
+
     @Test func literalAddressesResolveToThemselves() async {
         #expect(await resolveAddresses(of: "127.0.0.1") == ["127.0.0.1"])
         #expect(await resolveAddresses(of: "::1") == ["::1"])

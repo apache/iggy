@@ -27,7 +27,9 @@ import {
   compressionAlgorithmName,
   deserializeTopic,
   geoDurationOptions,
+  readCacheOptions,
   type GeoTopicDurations,
+  type TopicReadCache,
   type Topic,
   type CompressionAlgorithm as CompressionAlgorithmT
 } from './topic.utils.js';
@@ -35,10 +37,10 @@ import {
 
 /**
  * Settings a topic takes at create. Only the message expiry, the size cap,
- * the local retention, turning tiered storage on and the durations of a geo
- * topic can change later, through `updateTopic`.
+ * the local retention, turning tiered storage on, the read cache settings and
+ * the durations of a geo topic can change later, through `updateTopic`.
  */
-export type TopicOptions = GeoTopicDurations & {
+export type TopicOptions = GeoTopicDurations & TopicReadCache & {
   /** Compression algorithm label (None or Gzip), stored and reported only */
   compressionAlgorithm?: CompressionAlgorithmT,
   /**
@@ -109,13 +111,19 @@ export type TopicOptions = GeoTopicDurations & {
    * Whether the topic is normal or geo. The server default is normal. A geo
    * topic needs an object store on every node of the cluster: while one is
    * not ready, the server refuses `geo` with error 5, feature unavailable. A
-   * geo topic refuses tiered storage and an encrypted stream, and keeps its
-   * name, options and partition count.
+   * geo topic refuses an encrypted stream, keeps its name and options, and can
+   * add partitions but never delete one. Its mode fixes `tieredStorage`:
+   * `true` in the `geo_link` mode and `false` in the others. The server
+   * refuses any other value with error 4042, invalid option value.
    */
   topicType?: TopicType,
   /**
    * How a geo topic writes its messages. A geo topic created without one uses
-   * `geo`. The server refuses `geo_tiered` with error 5 for now. Only a geo
+   * `geo`. A topic update switches a geo topic between `geo` and
+   * `geo_tiered`. Every mode fixes both durabilities to `persisted`, so the
+   * server ignores `durability` and `consumerOffsetDurability` on a geo topic.
+   * `geo_link` needs a cluster that sets a `[geo] origin`, and fixes
+   * `tieredStorage` to `true`. Only a geo
    * topic takes a mode: the server refuses one on a normal topic with error
    * 4042, invalid option value.
    */
@@ -177,6 +185,8 @@ export const CREATE_TOPIC = {
     tombstoneGrace,
     positionsResumeTimeout,
     longTermRewriteMaxInterval,
+    readCacheSize,
+    readAhead,
     options: extraOptions = []
   }: CreateTopic
   ) => {
@@ -194,7 +204,8 @@ export const CREATE_TOPIC = {
     // Server-default sentinels (expiry, segment age and local retention 0,
     // size 0, compression none) and unset optionals are omitted so the server resolves them from
     // its own config and reports them back as derived options. A geo topic's
-    // durations have no sentinel, so their `0n` is sent.
+    // durations and the read cache settings have no sentinel, so their `0n` is
+    // sent.
     // Caller keys first so a typed field below overwrites one of them.
     const options: OptionEntry[] = [...extraOptions];
     if (compressionAlgorithm !== CompressionAlgorithm.None)
@@ -288,6 +299,7 @@ export const CREATE_TOPIC = {
       freshUploadInterval, consumerOffsetUploadInterval, positionsPublishInterval,
       tombstoneGrace, positionsResumeTimeout, longTermRewriteMaxInterval
     }));
+    options.push(...readCacheOptions({ readCacheSize, readAhead }));
     const b = Buffer.allocUnsafe(4 + 1);
     b.writeUInt32LE(partitionCount, 0);
     b.writeUInt8(bName.length, 4);

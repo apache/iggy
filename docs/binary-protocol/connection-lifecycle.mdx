@@ -3,21 +3,26 @@ title: Connection lifecycle
 description: "How the protocol version is packed and checked, and the login-register handshake that authenticates a connection."
 ---
 
-Server 0.10.0 uses binary protocol 0.12.0. Clients must use a compatible release.
+Server 0.10.0 accepts client protocol 0.12.2. Server 0.10.1-edge.2 accepts client protocol 0.12.3.
 
 ## Protocol version
+
+This checkout uses client protocol 0.12.5 for release activation status. The server also accepts 0.12.4 for placement status and 0.12.3 for static routes. Clients must declare epoch-aware routing to use a moved partition.
 
 The protocol version is a semver packed into one u32, 10 bits per component (each must be below 1024):
 
 ```text
-bits 31..30  reserved (zero)
+bit  31      reserved (zero)
+bit  30      ROUTES_BY_EPOCH, sent by a client
 bits 29..20  major
 bits 19..10  minor
 bits  9..0   patch
 value = major << 20 | minor << 10 | patch
 ```
 
-Integer order equals semver order. The value tracks the `iggy_binary_protocol` crate release. Under 0.x the compatibility gate is minor-scoped: the server accepts a client whose packed version is at least the server's minimum and whose `major.minor` is at most the server's. Patch releases never change the wire, so the upper bound ignores patch. The implemented minimum is the current version with its patch component zeroed. Compatibility across minor versions after 1.0.0 requires a future change to that calculation.
+The server clears the capability bit before checking the packed version against its inclusive minimum and maximum. The SDK package has its own version number.
+
+On first contact, the Rust SDK signs in with protocol 0.12.3. When the login reply advertises 0.12.4 or 0.12.5, the SDK binds that session on the same connection using the advertised version with bit 30 set before serving requests. Against a 0.12.3 server it uses the original partition route command (105).
 
 ## Login-register
 
@@ -31,7 +36,7 @@ Both request bodies begin with the `ClientVersionInfo` prefix, so the server can
 [sdk_version_len: u8][sdk_version: UTF-8, 1-255 bytes]
 ```
 
-`protocol_version` is the packed version of the protocol the client was built against. `sdk_name` identifies the SDK (for example `rust-sdk`, `go-sdk`). `sdk_version` is the SDK's own build version.
+`protocol_version` is the packed version of the protocol the client was built against. Bit 30 is the `ROUTES_BY_EPOCH` capability, which the version check ignores. A client sets it when it routes partition requests with GetPartitionEpochRoute (110). See [Partition routes](/docs/binary-protocol/commands#partition-routes). `sdk_name` identifies the SDK (for example `rust-sdk`, `go-sdk`). `sdk_version` is the SDK's own build version.
 
 After the prefix:
 
@@ -82,4 +87,6 @@ BindSession, code 15, authenticates another connection for the same logical sess
 
 The client creates and protects the random binding secret for its session. The server stores a verifier. Session zero can resolve a lost registration reply using this retained secret. Binding supports connections to different partition primaries while preserving one session identity.
 
-Transport loss alone does not end a retained session. Logout, session expiry and account deactivation do. A password or PAT change does not revoke an already established session. Once the original session ends, unresolved operations cannot recover their old receipts through a new login.
+Transport loss alone does not end a retained session. Logout, session expiry and account deactivation do. On server 0.10.0, a password or PAT change leaves established sessions active. Once the original session ends, unresolved operations cannot recover their old receipts through a new login.
+
+With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.

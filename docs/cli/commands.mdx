@@ -5,7 +5,7 @@ description: Every iggy CLI command with its arguments, flags, and a runnable ex
 
 This page lists every top-level `iggy` command. Examples assume you're already authenticated, for example via `iggy login`. See [installation and authentication](/docs/cli/start). Run `iggy <command> --help` for the full flag list of any command.
 
-{/* Keep this block in sync with the Command enum in core/cli/src/args/mod.rs. */}
+{/*Keep this block in sync with the Command enum in core/cli/src/args/mod.rs.*/}
 
 ```text
 Usage: iggy [OPTIONS] [COMMAND]
@@ -40,7 +40,7 @@ Conventions used throughout:
 - Commands that address an existing stream, topic, user, or consumer group accept its numeric ID or name (for example, `iggy topic get dev events`). Numeric IDs identify the same resources only when those are the IDs assigned by the server. The numeric stream/topic IDs inside permission specifications are an exception: names are not accepted there.
 - Subcommands have single-letter aliases too: `c` (create), `d` (delete), `g` (get), `l` (list), `u` (update). So `iggy s l` is `iggy stream list`.
 - Every `list` command accepts `-l, --list-mode <table|list>` (default: `table`).
-- `-q, --quiet` suppresses ordinary status output. `stats` still prints its result, and `pat create` still prints an unstored token. Interactive password changes also print their confirmation. `-d, --debug <file>` writes verbose logs to a file.
+- `-q, --quiet` suppresses ordinary status output. `stats` still prints its result, `pat create` still prints an unstored token, `cluster admit` still prints the join secret and the request id, and `cluster cancel` still prints its request id. Interactive password changes also print their confirmation. `-d, --debug <file>` writes verbose logs to a file.
 
 ## stream
 
@@ -75,7 +75,7 @@ Compression is a **required positional**: `none` or `gzip`. It is stored as topi
 For updates, supply expiry and `--max-topic-size` explicitly. Omitted values are sent as `server_default` (zero): the server retains the previous expiry/size fields but reports zero in their option entries. See [Topic options](/docs/server/topic-options) for this inconsistency.
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `-t, --topic-id <ID>` | Accepted at creation but ignored. The server assigns the ID |
 | `-m, --max-topic-size <SIZE>` | Retention size, e.g. `15GB`, `unlimited` (default: `server_default`. Unlimited at creation) |
 | `--durability <POLICY>` | Message completion policy: `replicated` (default) or `persisted` (create only) |
@@ -130,7 +130,7 @@ iggy message send [OPTIONS] <STREAM_ID> <TOPIC_ID> [MESSAGES]...
 ```
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `-p, --partition-id <ID>` | Send to a specific partition |
 | `-m, --message-key <KEY>` | Route by a 1-255 byte message key. Binary transports hash it client-side. HTTP resolves it server-side. Mutually exclusive with `--partition-id` |
 | `-H, --headers <KEY:KIND:VALUE>` | Message headers, comma separated. Kinds: `raw`, `string`, `bool`, `int8`-`int128`, `uint8`-`uint128`, `float32`, `float64` |
@@ -148,28 +148,40 @@ iggy message send -p 1 -H "trace-id:string:abc123,retries:uint32:0" dev events "
 
 # No messages given: read stdin, one message per line
 cat data.txt | iggy message send -p 1 dev events
+
+# An empty message has an empty payload, from "" or from an empty stdin line
+iggy message send -p 1 dev events ""
 ```
 
 ### message poll
 
 ```text
-iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> <PARTITION_ID>
+iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 ```
+
+Pass a partition ID unless you use `--consumer-group`. In a consumer group, the server assigns partitions to each member.
 
 **Exactly one** polling strategy is required:
 
 | Strategy | Description |
-|----------|-------------|
+| ---------- | ------------- |
 | `-o, --offset <OFFSET>` | Start from the given offset |
 | `-f, --first` | Start from the first message in the partition |
 | `-l, --last` | Start from the last message |
 | `-n, --next` | Continue after the stored consumer offset |
+| `--timestamp <TIME>` | Start at the first batch with a broker timestamp at or after `TIME` |
+| `--since <DURATION>` | Look back by a positive duration with a unit, such as `1h` |
+
+`TIME` accepts an RFC 3339 timestamp, microseconds since the Unix epoch, or a positive duration such as `15min`.
+Relative durations use the CLI host's clock.
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `-m, --message-count <N>` | Number of messages to poll (default: 1) |
 | `-a, --auto-commit` | Submit the current batch's last offset asynchronously before delivering the poll reply. Not an acknowledged offset store |
 | `-c, --consumer <ID>` | Consumer name or ID to poll as (default: `0`) |
+| `-g, --consumer-group <NAME>` | Join an existing group by name and poll the partitions assigned to this member |
+| `--follow` | Keep polling with `--consumer-group` until Ctrl-C. Conflicts with `--message-count` |
 | `-s, --show-headers` | Include message headers in the output |
 | `--output-file <FILE>` | Append polled messages to a binary file instead of printing |
 
@@ -179,6 +191,9 @@ iggy message poll --offset 0 --message-count 10 dev events 1
 
 # Consume incrementally as consumer "reporting"
 iggy message poll --next --auto-commit --consumer reporting dev events 1
+
+# Read up to 10 messages from the past hour
+iggy message poll --since 1h --message-count 10 dev events 1
 ```
 
 Polled messages can be replayed later, for example into another topic:
@@ -217,7 +232,7 @@ iggy user delete analytics-reader
 `user create` and `user permissions` accept the same permission flags:
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `-g, --global-permissions <PERMS>` | Comma-separated global permissions |
 | `-s, --stream-permissions <SPEC>` | Per-stream (and per-topic) permissions, repeatable |
 | `-u, --user-status <active\|inactive>` | Initial status (create only, default: `active`) |
@@ -269,15 +284,67 @@ iggy client get 42
 
 ## cluster
 
-Cluster operations. The only subcommand is `metadata` (alias `m`).
+Every subcommand but `metadata` needs the `manage_servers` permission.
 
 ```bash
 iggy cluster metadata
+
+# The nodes, what each is meant to be, what the metadata group committed,
+# and what the answering node observed of it
+iggy cluster members
+iggy cluster members --limit 10
+
+# The operation in progress, one by id, or the one a request started
+iggy cluster operation
+iggy cluster operation --operation-id 42 --limit 50
+iggy cluster operation --request-id 0123456789abcdef0123456789abcdef
+
+# Admit a node absent from the static roster as a nonvoting learner:
+# name, replica plane IP and replica port
+iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090 --ttl 1h
+
+iggy cluster move 0 0 1 0,1,3 --primary 3
+iggy cluster evacuate 2
+iggy cluster redistribute 3 4
+iggy cluster replace 2 5
+iggy cluster maintain 1
+iggy cluster promote-voters 3 4 --primary 0
+iggy cluster remove-voter 2 --primary 0
+
+# Use the revision reported by cluster members
+iggy cluster activate-release 1 2 --expected-revision 41
+
+# Cancel an admission, stop starting placement moves, or close maintenance
+iggy cluster cancel 42
 ```
+
+`members` and `operation` take the page flags of the other lists: `--limit N` prints at most N rows and ends with a `next: <CURSOR>` line when more follow, `--after <CURSOR>` prints the rows after that cursor, and without `--limit` the command reads every row. `members` also takes `--desc`. `operation` refuses it, because the partition groups of an operation follow in ascending namespace order only.
+
+`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings.
+
+The IP given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that IP to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.
+
+`--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
+
+To repeat a request whose reply was lost, repeat the original arguments with the printed `--request-id` and `--expires-at`, and the printed join secret in `--secret` or `IGGY_CLUSTER_JOIN_SECRET`. A fresh `admit` ignores `IGGY_CLUSTER_JOIN_SECRET` and mints a new secret, so a value still exported from an earlier admission does not match it. `--secret` wins over the variable. The retry returns the original operation and does not print the secret again. `--secret` and `--expires-at` require `--request-id`.
+
+Placement and voter changes print their request ID before sending, including with `--quiet`. If the reply is lost, repeat the same arguments with the printed `--request-id`. Use `cluster operation --request-id` to look up the result. Cancelling a placement lets moves already in progress finish.
+
+`cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeated `cancel` that the cluster applied before ends with `cancelled before`. A repeated `admit` ends with `before, now <state>`, the state of the operation read after the reply, such as `pending`, `bound`, `cancelled` or `expired`. `iggy cluster operation --request-id` finds the operation that a request started.
+
+To inspect release activation, run `iggy cluster operation --operation-id 42` with the returned operation ID. Before dispatch is authorized, `iggy cluster cancel 42 --expected-revision 42` cancels the intent if the current cluster revision is 42. To repeat a lost activation or cancellation, use the original arguments, including the printed request ID and expected revision.
 
 ## consumer-group
 
 Manage consumer groups of a topic. Subcommands: `create`, `delete`, `get`, `list`.
+
+`consumer-group get` lists each partition, its assigned member, current and stored offsets, and lag.
+Lag is the current offset minus the last consumed offset, with a minimum of zero.
+If the group has no stored offset, the stored offset column shows `-` and lag is the partition's reported message count.
+An unassigned partition shows `-` in the member column.
+
+The CLI reads assignments, partition statistics and offsets separately. Statistics can trail recent writes.
+If an offset read fails or times out, the CLI prints `error` in that row's offset and lag columns, prints the other rows and exits with a nonzero status.
 
 ```bash
 # Server assigns the group ID
@@ -351,7 +418,7 @@ iggy stats --output json
 Collect server troubleshooting data into an archive. This requires `manage_servers` because the archive can include logs and host diagnostics.
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `-c, --compression <TYPE>` | `stored`, `deflated`, `bzip2`, `zstd`, `lzma`, `xz` |
 | `-s, --snapshot-types <TYPES>` | Space-separated subset of `filesystem_overview`, `process_list`, `resource_usage`, `test`, `server_logs`, `server_config`, `all` |
 | `-o, --out-dir <DIR>` | Existing output directory for the snapshot file |

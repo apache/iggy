@@ -60,6 +60,7 @@ pub const RECOVERY_PARTITIONS_MAX: usize = 1 << 20;
 /// What the successor took of one partition from the retired cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveredCutover {
+    /// The partition incarnation that the successor took.
     pub prefix: ObjectPrefix,
     /// One past the last offset of the retired cluster's manifest.
     pub published_end: u64,
@@ -74,6 +75,8 @@ pub struct RecoveredCutover {
 /// The retirement of a cluster that lost every disk, see the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryRecord {
+    /// The cluster that lost every disk and owns the root no more. Its uid
+    /// names the record's key.
     pub retired_cluster_uid: u128,
     /// The cluster that owns the root from the record on.
     pub successor_cluster_uid: u128,
@@ -86,28 +89,51 @@ pub struct RecoveryRecord {
     pub partitions: Vec<RecoveredCutover>,
 }
 
+/// Why the bytes of a recovery record are not a [`RecoveryRecord`] that this
+/// build reads, or why a [`RecoveryRecord`] cannot be written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RecoveryRecordError {
+    /// The record ends before its fields do, or is empty. It holds the
+    /// record's length.
     #[error("the recovery record is {0} bytes, too short for its fields")]
     Truncated(usize),
+    /// The magic names a version that this build does not read, or the record
+    /// retires another cluster than its key names. It holds the magic.
     #[error("the recovery record starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The record's length is not the length that its partitions take.
     #[error("the recovery record is {len} bytes, and its {partitions} partitions take {expected}")]
     WrongLength {
+        /// The bytes of the record.
         len: usize,
+        /// The partitions that the record says it lists.
         partitions: u32,
+        /// The bytes that a record of that many partitions takes.
         expected: usize,
     },
+    /// The record's bytes do not hash to the checksum at its end.
     #[error(
         "the recovery record's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}"
     )]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The checksum that the record carries.
+        stored: u32,
+        /// The CRC32C of the bytes before it.
+        computed: u32,
+    },
+    /// The record sets a flag that this build does not know. It holds all
+    /// the flags.
     #[error("the recovery record sets flags {0:#x}, of which this build does not know some")]
     UnknownFlags(u32),
+    /// More than [`RECOVERY_PARTITIONS_MAX`] partitions. It holds their
+    /// number.
     #[error("the recovery record lists {0} partitions, more than a record holds")]
     TooManyPartitions(usize),
+    /// Partitions that do not ascend strictly by prefix.
     #[error("the recovery record's partitions are out of order or repeat one")]
     PartitionOrder,
+    /// A partition whose published end is above its proven end, or whose
+    /// proven end is above its cutover. It holds the partition's prefix.
     #[error("the recovery record's ends of {0:?} do not ascend")]
     Ends(ObjectPrefix),
 }
@@ -115,8 +141,12 @@ pub enum RecoveryRecordError {
 /// What a read of a recovery record found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryRead {
+    /// No record retired the cluster.
     Missing,
+    /// The record that retired the cluster.
     Found(RecoveryRecord),
+    /// Bytes under the key that this build cannot read as the record of the
+    /// cluster.
     Invalid(RecoveryRecordError),
 }
 
@@ -252,6 +282,7 @@ impl RecoveryRecord {
             mode: PutMode::IfAbsent,
             metadata: UserMetadata::default(),
             crc32c: Some(crc32c::crc32c(&body)),
+            ..PutOptions::default()
         };
         match store
             .put(
@@ -261,7 +292,7 @@ impl RecoveryRecord {
             )
             .await
         {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(ObjectStoreError::PreconditionFailed { .. }) => Ok(false),
             Err(error) => Err(error),
         }
@@ -490,7 +521,7 @@ mod tests {
     #[test]
     fn given_bytes_no_record_wrote_when_reading_should_return_invalid() {
         let store = MemoryStore::new();
-        block_on(store.put(
+        let _: crate::PutOutcome = block_on(store.put(
             &layout().recovery_key(RETIRED),
             PutBody::from_bytes(Bytes::from_static(b"not a record")),
             &PutOptions::default(),

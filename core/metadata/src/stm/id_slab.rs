@@ -33,6 +33,7 @@
 use crate::stm::walk::Directed;
 use std::collections::BTreeSet;
 use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
 /// Arena addressed by stable `usize` keys, allocating the lowest free key.
 #[derive(Debug, Clone)]
@@ -48,7 +49,7 @@ pub struct IdSlab<T> {
 
 impl<T> IdSlab<T> {
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: Vec::new(),
             len: 0,
@@ -56,11 +57,13 @@ impl<T> IdSlab<T> {
         }
     }
 
+    /// How many keys are occupied.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether no key is occupied.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
@@ -98,23 +101,26 @@ impl<T> IdSlab<T> {
             self.free.extend(self.entries.len()..key);
             self.entries.resize_with(key + 1, || None);
         } else {
-            self.free.remove(&key);
+            let _: bool = self.free.remove(&key);
         }
         self.entries[key] = Some(value);
         self.len += 1;
         true
     }
 
+    /// Whether `key` is occupied.
     #[must_use]
     pub fn contains(&self, key: usize) -> bool {
         self.get(key).is_some()
     }
 
+    /// The value at `key`, `None` when `key` is unoccupied.
     #[must_use]
     pub fn get(&self, key: usize) -> Option<&T> {
         self.entries.get(key)?.as_ref()
     }
 
+    /// The value at `key` for writing, `None` when `key` is unoccupied.
     pub fn get_mut(&mut self, key: usize) -> Option<&mut T> {
         self.entries.get_mut(key)?.as_mut()
     }
@@ -127,12 +133,18 @@ impl<T> IdSlab<T> {
     pub fn try_remove(&mut self, key: usize) -> Option<T> {
         let value = self.entries.get_mut(key)?.take()?;
         self.len -= 1;
-        self.free.insert(key);
+        let _: bool = self.free.insert(key);
         Some(value)
     }
 
     /// # Panics
     /// If `key` is unoccupied. Mirrors `Slab::remove`.
+    #[expect(
+        clippy::panic,
+        reason = "a caller that removes a key it did not check is a bug, and like `Slab::remove` \
+                  this stops the replica before its catalog loses track of a key, while \
+                  `try_remove` serves a key that may be free"
+    )]
     pub fn remove(&mut self, key: usize) -> T {
         self.try_remove(key)
             .unwrap_or_else(|| panic!("no entry at key {key}"))
@@ -151,9 +163,20 @@ impl<T> IdSlab<T> {
     pub fn iter_from(&self, key: usize) -> Iter<'_, T> {
         let mut inner = self.entries.iter().enumerate();
         if let Some(skipped) = key.checked_sub(1) {
-            inner.nth(skipped);
+            let _: Option<(usize, &Option<T>)> = inner.nth(skipped);
         }
         Iter { inner }
+    }
+
+    /// Every slot from `key` on, ascending by key, `None` for an unoccupied
+    /// one. A walk that must bound the slots it reads uses this:
+    /// [`Self::iter_from`] passes any run of unoccupied slots in one step.
+    pub fn slots_from(&self, key: usize) -> impl Iterator<Item = (usize, Option<&T>)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(key)
+            .map(|(key, slot)| (key, slot.as_ref()))
     }
 
     /// Occupied keys below `key`, ascending; `.rev()` walks them descending.
@@ -182,6 +205,15 @@ impl<T> IdSlab<T> {
         IterMut {
             inner: self.entries.iter_mut().enumerate(),
         }
+    }
+}
+
+impl<T: Clone> IdSlab<Arc<T>> {
+    /// The value at `key` for writing, copied first when another holder, such
+    /// as a checkpoint capture, shares it. Call it only once the write is
+    /// certain: a write that changes nothing still pays the copy.
+    pub fn make_mut(&mut self, key: usize) -> Option<&mut T> {
+        self.get_mut(key).map(Arc::make_mut)
     }
 }
 
@@ -215,6 +247,8 @@ impl<T> DoubleEndedIterator for Iter<'_, T> {
     }
 }
 
+/// Occupied entries for writing, ascending by key. Named for the same reason
+/// as [`Iter`].
 pub struct IterMut<'a, T> {
     inner: std::iter::Enumerate<std::slice::IterMut<'a, Option<T>>>,
 }
@@ -232,6 +266,8 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     }
 }
 
+/// Owned occupied entries, ascending by key. Named for the same reason as
+/// [`Iter`].
 pub struct IntoIter<T> {
     inner: std::iter::Enumerate<std::vec::IntoIter<Option<T>>>,
 }
@@ -258,6 +294,11 @@ impl<T> Default for IdSlab<T> {
 impl<T> Index<usize> for IdSlab<T> {
     type Output = T;
 
+    #[expect(
+        clippy::panic,
+        reason = "`Index` cannot report a miss, so like `Vec` and `Slab` it panics on a key \
+                  the caller did not check, while `get` serves a key that may be free"
+    )]
     fn index(&self, key: usize) -> &Self::Output {
         self.get(key)
             .unwrap_or_else(|| panic!("no entry at key {key}"))
@@ -265,6 +306,11 @@ impl<T> Index<usize> for IdSlab<T> {
 }
 
 impl<T> IndexMut<usize> for IdSlab<T> {
+    #[expect(
+        clippy::panic,
+        reason = "`IndexMut` cannot report a miss, so like `Vec` and `Slab` it panics on a key \
+                  the caller did not check, while `get_mut` serves a key that may be free"
+    )]
     fn index_mut(&mut self, key: usize) -> &mut Self::Output {
         self.get_mut(key)
             .unwrap_or_else(|| panic!("no entry at key {key}"))
@@ -324,6 +370,10 @@ impl<T> IntoIterator for IdSlab<T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::IdSlab;
 
@@ -342,6 +392,30 @@ mod tests {
         assert_eq!(keys(3), [3]);
         assert_eq!(keys(4), [] as [usize; 0]);
         assert_eq!(keys(usize::MAX), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn given_gaps_when_reading_slots_from_a_key_should_yield_unoccupied_slots_too() {
+        let mut slab: IdSlab<char> = IdSlab::new();
+        for value in ['a', 'b', 'c', 'd'] {
+            slab.insert(value);
+        }
+        slab.remove(1);
+        slab.remove(3);
+
+        let slots = |from| {
+            slab.slots_from(from)
+                .map(|(key, slot)| (key, slot.copied()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            slots(0),
+            [(0, Some('a')), (1, None), (2, Some('c')), (3, None)]
+        );
+        assert_eq!(slots(3), [(3, None)]);
+        assert_eq!(slots(4), []);
+        assert_eq!(slots(usize::MAX), []);
     }
 
     #[test]
@@ -478,5 +552,10 @@ mod tests {
 
         let seen: Vec<(usize, char)> = slab.iter().map(|(key, value)| (key, *value)).collect();
         assert_eq!(seen, vec![(1, 'b'), (3, 'd')]);
+        assert_eq!(
+            slab.into_iter().collect::<Vec<_>>(),
+            [(1, 'b'), (3, 'd')],
+            "an owned walk must yield the same entries"
+        );
     }
 }
