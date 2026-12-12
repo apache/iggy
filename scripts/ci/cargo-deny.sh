@@ -21,10 +21,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "${BASH_SOURCE[0]}")/lib/init.sh"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-
-cd "$REPO_ROOT"
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 mode=${1:-policy}
 if [[ $# -gt 0 ]]; then
