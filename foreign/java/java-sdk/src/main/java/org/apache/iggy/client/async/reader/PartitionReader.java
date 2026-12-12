@@ -58,6 +58,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -65,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -80,6 +82,7 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.installedContext
 import static org.apache.iggy.client.async.reader.ReaderSupport.invalid;
 import static org.apache.iggy.client.async.reader.ReaderSupport.leaveGroup;
 import static org.apache.iggy.client.async.reader.ReaderSupport.needsCheck;
+import static org.apache.iggy.client.async.reader.ReaderSupport.needsProbe;
 import static org.apache.iggy.client.async.reader.ReaderSupport.nextAfter;
 import static org.apache.iggy.client.async.reader.ReaderSupport.noClosePoint;
 import static org.apache.iggy.client.async.reader.ReaderSupport.notOwned;
@@ -91,6 +94,8 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.remember;
 import static org.apache.iggy.client.async.reader.ReaderSupport.settle;
 import static org.apache.iggy.client.async.reader.ReaderSupport.skipPast;
 import static org.apache.iggy.client.async.reader.ReaderSupport.storeDue;
+import static org.apache.iggy.client.async.reader.ReaderSupport.takeLookup;
+import static org.apache.iggy.client.async.reader.ReaderSupport.targetsOf;
 import static org.apache.iggy.client.async.reader.ReaderSupport.transientRefusal;
 import static org.apache.iggy.client.async.reader.ReaderSupport.undecoded;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -170,6 +175,9 @@ public final class PartitionReader implements AutoCloseable {
     // Ends with the close. Every close call waits for it, so the cancel of one call ends no other.
     private final CompletableFuture<Void> closeEnded = new CompletableFuture<>();
 
+    // The generation of each assigned partition. The loop writes it, and an IggyConsumer reads it from any thread.
+    private final Map<Long, Long> assignedGenerations = new ConcurrentHashMap<>();
+
     // Everything below is read and written on the loop only, except the volatile fields.
     private final NavigableMap<Long, Partition> partitions = new TreeMap<>();
     // The partitions that left the assignment under Manual or Auto with a delivery that no store covers yet. The server
@@ -248,29 +256,31 @@ public final class PartitionReader implements AutoCloseable {
      * fails at once.
      */
     public CompletableFuture<PolledMessages> next() {
-        return waitForBatch(true);
+        return waitForBatch(Entry::batch, true);
     }
 
     /**
-     * The next batch, without recording it as delivered: an {@link IggyConsumer} hands its messages over one by one
-     * and records each with {@link #deliverMessage}.
+     * The next batch with its generation, without recording it as delivered: an {@link IggyConsumer} hands its messages
+     * over one by one and records each with {@link #deliverMessage}.
      */
-    CompletableFuture<PolledMessages> nextBatch() {
-        return waitForBatch(false);
+    CompletableFuture<Entry> nextBatch() {
+        return waitForBatch(Function.identity(), false);
     }
 
-    /** Records one message that an {@link IggyConsumer} handed over, unless an earlier assignment read it. */
-    CompletableFuture<Void> deliverMessage(Checkpoint checkpoint) {
+    /** Records a message that {@code generation} read and a consumer handed over, unless an earlier assignment read it. */
+    CompletableFuture<Void> deliverMessage(Checkpoint checkpoint, long generation) {
         return call(() -> {
             Partition partition = assignedOrLeft(checkpoint.partitionId());
             if (partition != null && partition.owners.named(checkpoint.context())) {
-                if (partition.firstDelivered == null) {
-                    partition.firstDelivered = checkpoint.offset();
-                }
-                partition.delivered = checkpoint;
+                partition.deliver(checkpoint.offset(), checkpoint, generation);
             }
             return null;
         });
+    }
+
+    /** The generation of {@code partitionId}, or -1 outside the assignment. A seek and a return start a new one. */
+    long partitionGeneration(long partitionId) {
+        return assignedGenerations.getOrDefault(partitionId, -1L);
     }
 
     /**
@@ -497,15 +507,15 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     /** A close fails the waiting calls, and a later call fails through {@link #call}, also once the loop stopped. */
-    private CompletableFuture<PolledMessages> waitForBatch(boolean delivers) {
-        CompletableFuture<PolledMessages> result = new CompletableFuture<>();
+    private <T> CompletableFuture<T> waitForBatch(Function<Entry, T> view, boolean delivers) {
+        CompletableFuture<T> result = new CompletableFuture<>();
         this.<Void>call(() -> {
                     if (delivers) {
                         countUncounted();
                     }
                     // Only demanded() prunes the cancelled calls otherwise, and a reader without groups never asks it.
                     waiters.removeIf(waiter -> waiter.future.isDone());
-                    waiters.addLast(new Waiter(result, delivers));
+                    waiters.addLast(new Waiter(result, entry -> result.complete(view.apply(entry)), delivers));
                     handOver();
                     pump();
                     return null;
@@ -779,6 +789,7 @@ public final class PartitionReader implements AutoCloseable {
         seekGenerations.put(partition.id, ++lastGeneration);
         queue.removeIf(entry -> entry.partition == partition.id);
         partition.generation = ++lastGeneration;
+        assignedGenerations.put(partition.id, partition.generation);
         partition.stopped = null;
         partition.retryAt = 0;
         partition.lastingRefusals = 0;
@@ -822,6 +833,7 @@ public final class PartitionReader implements AutoCloseable {
         partition.generation = ++lastGeneration;
         takeStart(partition);
         partitions.put(id, partition);
+        assignedGenerations.put(id, partition.generation);
     }
 
     private void takeStart(Partition partition) {
@@ -857,6 +869,7 @@ public final class PartitionReader implements AutoCloseable {
             for (Partition partition : turn.values()) {
                 if (partition.inFlight
                         || partition.misrouted
+                        || partition.ungranted
                         || !partition.seeks.isEmpty()
                         || partition.stopped != null
                         || !due(now, partition.retryAt)) {
@@ -923,10 +936,6 @@ public final class PartitionReader implements AutoCloseable {
         }
     }
 
-    private static boolean needsProbe(Partition partition, PollingStrategy strategy) {
-        return strategy.kind() == PollingKind.Next && partition.received == null && partition.baseline == null;
-    }
-
     /** Under {@code OnRead} the reader reads only for a waiting {@link #next()}, so it stores only what it hands over. */
     private boolean demanded() {
         waiters.removeIf(waiter -> waiter.future.isDone());
@@ -945,6 +954,7 @@ public final class PartitionReader implements AutoCloseable {
             if (partition != null
                     && !partition.inFlight
                     && !partition.misrouted
+                    && !partition.ungranted
                     && partition.seeks.isEmpty()
                     && partition.stopped == null
                     && partition.gapFrom == null
@@ -956,12 +966,6 @@ public final class PartitionReader implements AutoCloseable {
         }
         ready.sort(Comparator.comparingLong(partition -> partition.servedAt));
         return ready;
-    }
-
-    private static Map<Long, PollingStrategy> targetsOf(List<Partition> ready) {
-        Map<Long, PollingStrategy> targets = new LinkedHashMap<>();
-        ready.forEach(partition -> targets.put(partition.id, partition.position));
-        return targets;
     }
 
     private CompletableFuture<List<FetchedMessages>> read(
@@ -1062,18 +1066,6 @@ public final class PartitionReader implements AutoCloseable {
                 .thenCompose(resumes -> resumes
                         ? probeStart(partition.id, generation, partition.position)
                         : CompletableFuture.completedFuture(null));
-    }
-
-    private static void takeLookup(Partition partition, Optional<ConsumerOffsetInfo> stored) {
-        partition.startUnresolved = false;
-        partition.startFoundNoOffset = stored.isEmpty();
-        if (stored.isPresent()) {
-            partition.position = PollingStrategy.next();
-            partition.fromRead = false;
-        } else if (partition.position.kind() == PollingKind.Offset) {
-            // The first read stores from the start offset on, so the close moves back before it.
-            partition.baseline = partition.position.value();
-        }
     }
 
     /**
@@ -1626,7 +1618,8 @@ public final class PartitionReader implements AutoCloseable {
 
     /**
      * After a lost membership, as after a lost session, its owners are gone, and no partition that left can store. The
-     * refusals came from the lost membership, so each partition counts them again and reads at once.
+     * refusals came from the lost membership, so each partition counts them again and reads at once. Under
+     * {@code Manual} and {@code Auto} another member can own it until the next sync grants it again.
      */
     private void loseMembership() {
         joinedSinceSync = true;
@@ -1636,6 +1629,12 @@ public final class PartitionReader implements AutoCloseable {
             partition.deliveredAtLoss = partition.delivered == null ? null : partition.delivered.offset();
             partition.lastingRefusals = 0;
             partition.retryAt = 0;
+            if (!onRead) {
+                queue.removeIf(entry -> entry.partition == partition.id);
+                partition.generation = ++lastGeneration;
+                assignedGenerations.remove(partition.id);
+                partition.awaitGrant();
+            }
         });
     }
 
@@ -1653,6 +1652,7 @@ public final class PartitionReader implements AutoCloseable {
         for (Long id : List.copyOf(partitions.keySet())) {
             if (!next.contains(id)) {
                 Partition revoked = partitions.remove(id);
+                assignedGenerations.remove(id);
                 failSeeks(revoked, invalid("Partition " + id + " left the assignment of this reader"));
                 if (!onRead) {
                     queue.removeIf(entry -> entry.partition == id);
@@ -1668,9 +1668,13 @@ public final class PartitionReader implements AutoCloseable {
             }
         }
         for (Long id : assigned) {
-            if (!partitions.containsKey(id)) {
+            Partition partition = partitions.get(id);
+            if (partition == null) {
                 addPartition(id);
                 changed = true;
+            } else if (partition.ungranted) {
+                partition.ungranted = false;
+                assignedGenerations.put(id, partition.generation);
             }
         }
         if (changed) {
@@ -1688,7 +1692,7 @@ public final class PartitionReader implements AutoCloseable {
     private void handOver() {
         while (!waiters.isEmpty() && !queue.isEmpty()) {
             Waiter waiting = waiters.pollFirst();
-            CompletableFuture<PolledMessages> waiter = waiting.future;
+            CompletableFuture<?> waiter = waiting.future;
             if (waiter.isDone()) {
                 continue;
             }
@@ -1703,7 +1707,7 @@ public final class PartitionReader implements AutoCloseable {
                 }
                 continue;
             }
-            if (!waiter.complete(entry.batch)) {
+            if (!waiting.taken.test(entry)) {
                 queue.addFirst(entry);
                 continue;
             }
@@ -1736,10 +1740,7 @@ public final class PartitionReader implements AutoCloseable {
 
     private void delivered(Partition partition, PolledMessages batch) {
         Checkpoint last = batch.checkpoint().orElseThrow();
-        if (partition.firstDelivered == null) {
-            partition.firstDelivered = batch.messages().get(0).header().offset();
-        }
-        partition.delivered = last;
+        partition.deliver(batch.messages().get(0).header().offset(), last, partition.generation);
         CommitAfter after = autoCommit.map(AutoCommit::after).orElse(CommitAfter.MARKED);
         if (after == CommitAfter.DELIVERY) {
             count(partition, last, batch.messages().size(), true);
@@ -1981,13 +1982,13 @@ public final class PartitionReader implements AutoCloseable {
         return result;
     }
 
-    private record Entry(long partition, long generation, PolledMessages batch, ReadException error) {}
+    record Entry(long partition, long generation, PolledMessages batch, ReadException error) {}
 
     /** A seek under {@code OnRead}, which runs {@code applied} and completes {@code sought} once it moved or failed. */
     record Seek(PollingStrategy position, Consumer<Boolean> applied, CompletableFuture<Void> sought) {}
 
     /** A waiting call, which records the batch that it takes as delivered unless an {@link IggyConsumer} does. */
-    private record Waiter(CompletableFuture<PolledMessages> future, boolean delivers) {}
+    private record Waiter(CompletableFuture<?> future, Predicate<Entry> taken, boolean delivers) {}
 
     private record Uncounted(long partition, long generation, Checkpoint checkpoint, long messages) {}
 
