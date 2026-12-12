@@ -82,7 +82,7 @@
 //!   from the local consensus view or from a refusing hop target's newer view,
 //!   never from a response `Location`, and the client follows no redirects.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 #[cfg(test)]
 use std::net::SocketAddr;
@@ -524,6 +524,7 @@ pub(in crate::http) fn build_forward_state(
         relay_key: key_material.map(RelayKey::derive),
         client,
         peers,
+        owners: RefCell::default(),
         scheme,
         body_limit,
         in_flight: Rc::new(Cell::new(0)),

@@ -31,6 +31,7 @@ use std::task::{Poll, Waker};
 
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::Response;
+use configs::cluster::MAX_CLUSTER_REPLICAS;
 use configs::server::ServerConfig;
 use consensus::{Consensus, MetadataHandle, VsrConsensus};
 use futures::channel::oneshot;
@@ -40,6 +41,7 @@ use message_bus::InstanceToken;
 use message_bus::MessageBus;
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::cluster::ClusterState;
 use send_wrapper::SendWrapper;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -197,6 +199,7 @@ pub(in crate::http) struct ForwardState {
     pub(in crate::http) relay_key: Option<RelayKey>,
     pub(in crate::http) client: cyper::Client,
     pub(in crate::http) peers: PeerResolver,
+    pub(in crate::http) owners: RefCell<HttpOwners>,
     /// Also read by the 307 redirect builder: the primary is assumed to serve
     /// the same scheme as this node (uniform cluster HTTP config).
     pub(in crate::http) scheme: &'static str,
@@ -337,9 +340,36 @@ pub(in crate::http) struct HttpInner {
     pub(in crate::http) metadata_watermarks: Rc<MetadataWatermarks>,
 }
 
+#[derive(Clone)]
 enum HttpOwner {
     Roster,
     Admitted(ReplicaEndpoint),
+}
+
+#[derive(Default)]
+pub(in crate::http) struct HttpOwners {
+    revision: Option<u64>,
+    slots: [Option<HttpOwner>; MAX_CLUSTER_REPLICAS],
+}
+
+impl HttpOwners {
+    fn get(&mut self, cluster: &ClusterState, node: u8) -> Option<HttpOwner> {
+        if self.revision != Some(cluster.revision) {
+            let released = cluster.released_slots();
+            self.slots = std::array::from_fn(|slot| {
+                (released & (1 << slot) == 0).then_some(HttpOwner::Roster)
+            });
+            for peer in cluster.bound_nodes() {
+                // A replacement with HTTP disabled must never fall back to the old occupant.
+                self.slots[usize::from(peer.slot.get())] =
+                    ReplicaEndpoint::new(&peer.endpoint.ip, peer.endpoint.http)
+                        .ok()
+                        .map(HttpOwner::Admitted);
+            }
+            self.revision = Some(cluster.revision);
+        }
+        self.slots.get(usize::from(node)).cloned().flatten()
+    }
 }
 
 impl HttpInner {
@@ -386,23 +416,13 @@ impl HttpInner {
         }
     }
 
-    // A replacement with HTTP disabled must never fall back to the old occupant.
     fn http_owner(&self, node: u8) -> Option<HttpOwner> {
         self.shard
             .plane
             .metadata()
             .mux_stm
             .streams()
-            .read(|streams| {
-                let cluster = &streams.cluster;
-                if let Some(peer) = cluster.bound_nodes().find(|peer| peer.slot.get() == node) {
-                    let endpoint = &peer.endpoint;
-                    return ReplicaEndpoint::new(&endpoint.ip, endpoint.http)
-                        .ok()
-                        .map(HttpOwner::Admitted);
-                }
-                (cluster.released_slots() & (1 << node) == 0).then_some(HttpOwner::Roster)
-            })
+            .read(|streams| self.forward.owners.borrow_mut().get(&streams.cluster, node))
     }
 
     pub(in crate::http) fn not_primary_read_error(
@@ -917,15 +937,86 @@ pub(in crate::http) fn ensure_active_user(
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
-    use super::{MetadataWatermarks, register_submit_auth_error, validate_provisioned_account};
+    use super::{
+        HttpOwner, HttpOwners, MetadataWatermarks, register_submit_auth_error,
+        validate_provisioned_account,
+    };
     use crate::external_auth::AccountRejection;
     use crate::http::error::AuthError;
     use iggy_binary_protocol::requests::users::login_register::CredentialProof;
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
+    use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, StorageIncarnation};
     use iggy_common::{HeaderKey, HeaderValue, OptionKey, OptionValue};
     use iggy_common::{IggyTimestamp, UserStatus};
     use metadata::MetadataSubmitError;
+    use metadata::stm::cluster::{AdmissionRecord, AdmissionState, ClusterState};
+    use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
     use metadata::stm::user::User;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn given_cached_http_owners_when_a_slot_is_reused_should_route_only_to_the_replacement() {
+        let mut owners = HttpOwners::default();
+        let mut cluster = ClusterState::default();
+        assert!(matches!(owners.get(&cluster, 1), Some(HttpOwner::Roster)));
+
+        cluster.revision = 2;
+        cluster.placements.insert(
+            1,
+            PlacementRecord {
+                operation_id: 1,
+                request_id: 1,
+                static_roster: 0b11,
+                kind: PlacementKind::Evacuate {
+                    node: 1,
+                    incarnation: StorageIncarnation::from(1),
+                },
+                phase: PlacementPhase::Completed,
+                revision: cluster.revision,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+                created_at_us: 0,
+            },
+        );
+        assert!(owners.get(&cluster, 1).is_none());
+        assert!(matches!(owners.get(&cluster, 0), Some(HttpOwner::Roster)));
+
+        cluster.revision = 4;
+        cluster.admissions.insert(
+            3,
+            AdmissionRecord {
+                operation_id: 3,
+                request_id: 3,
+                slot: ClusterNodeId::try_from(1).unwrap(),
+                endpoint: ClusterNodeEndpoint {
+                    name: "replacement".to_string(),
+                    ip: "replacement.example".to_string(),
+                    tcp: 8090,
+                    quic: 0,
+                    http: 4343,
+                    websocket: 0,
+                    replica: 9090,
+                },
+                rack: None,
+                verifier: None,
+                bound_incarnation: StorageIncarnation::from(2),
+                created_at_us: 0,
+                expires_at_op_timestamp: 10,
+                updated_op: cluster.revision,
+                state: AdmissionState::Bound,
+                certificate: None,
+            },
+        );
+        assert!(matches!(
+            owners.get(&cluster, 1),
+            Some(HttpOwner::Admitted(endpoint)) if endpoint.to_string() == "replacement.example:4343"
+        ));
+        cluster.revision += 1;
+        cluster.admissions.get_mut(&3).unwrap().endpoint.http = 0;
+        assert!(owners.get(&cluster, 1).is_none());
+    }
 
     /// The floor is what the read gate waits for, so nothing may lower it: two
     /// concurrent requests by one user can have their committed replies land
