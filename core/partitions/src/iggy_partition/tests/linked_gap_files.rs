@@ -187,6 +187,7 @@ pub(super) async fn reboot_with(
             config,
             namespace,
             segment_checkpoint.is_some(),
+            segment_checkpoint.map(|checkpoint| checkpoint.next_offset),
         )
         .await
         .unwrap();

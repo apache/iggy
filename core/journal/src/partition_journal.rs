@@ -283,6 +283,17 @@ impl PartitionPrepareJournal {
             .map(|segments| segments.tail.position)
     }
 
+    /// The segment checkpoint in whichever slot of `frontier`, the bytes of a
+    /// [`FRONTIER_FILE_NAME`] file, recovery would select. `None` when no slot
+    /// verifies or the WAL does not own segment bodies.
+    #[must_use]
+    pub fn published_segment_checkpoint(frontier: &[u8]) -> Option<SegmentPosition> {
+        let (state, _, _) = newest_frontier_slot(frontier);
+        state?
+            .segment_storage
+            .map(|segments| segments.checkpoint.position)
+    }
+
     /// The data file under `directory` that the same slot names, and the
     /// length it publishes. The bytes of that file past the length are the
     /// unpublished tail. `None` when no slot verifies.
@@ -775,8 +786,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map_or(self.state.length, |(_, entry)| entry.position);
         self.file.read_ahead(0..kept);
         let dropped_segments = self
-            .written_segment_references(from_op)
-            .map(|(_, reference)| reference.start_offset)
+            .entries
+            .range(from_op..)
+            .filter_map(|(_, entry)| {
+                entry
+                    .reference
+                    .map(|reference| reference.start_offset)
+                    .or(entry.next_offset)
+            })
             .collect();
         self.rewrite(
             self.state.checkpoint,

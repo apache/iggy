@@ -47,6 +47,7 @@ mod owned_segments;
 mod placed_segments;
 mod references;
 mod reopen;
+mod roll_segment_rewinds;
 mod segment_durability;
 
 async fn write_segment(
@@ -468,4 +469,91 @@ fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader>
     header.checksum_body = u128::from(checksum_body);
     header.checksum = header.identity_checksum();
     Message::try_from(buffer).unwrap()
+}
+
+/// Disk storage whose unlinks survive a power loss only once their
+/// directory has been synced.
+#[derive(Clone, Default)]
+struct UnlinkLosingStorage {
+    volatile_unlinks: Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
+    fail_directory_sync: Rc<RefCell<Option<PathBuf>>>,
+}
+
+impl UnlinkLosingStorage {
+    fn lose_power(&self) {
+        for (path, bytes) in std::mem::take(&mut *self.volatile_unlinks.borrow_mut()) {
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    fn fail_next_directory_sync(&self, path: &Path) {
+        *self.fail_directory_sync.borrow_mut() = Some(path.to_path_buf());
+    }
+}
+
+impl DurableStorage for UnlinkLosingStorage {
+    type File = <DiskStorage as DurableStorage>::File;
+
+    fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        DiskStorage.writer_identity(path)
+    }
+
+    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
+        DiskStorage.open(path, mode).await
+    }
+
+    async fn create_directories(&self, path: &Path) -> io::Result<()> {
+        DiskStorage.create_directories(path).await
+    }
+
+    async fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        let fail = {
+            let mut target = self.fail_directory_sync.borrow_mut();
+            if target.as_deref() == Some(path) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if fail {
+            return Err(io::Error::other("simulated crash before directory sync"));
+        }
+        DiskStorage.sync_directory(path).await?;
+        self.volatile_unlinks
+            .borrow_mut()
+            .retain(|unlinked, _| unlinked.parent() != Some(path));
+        Ok(())
+    }
+
+    async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
+        DiskStorage.rename(source, target).await
+    }
+
+    async fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let bytes = std::fs::read(path);
+        DiskStorage.remove_file(path).await?;
+        if let Ok(bytes) = bytes {
+            self.volatile_unlinks
+                .borrow_mut()
+                .insert(path.to_path_buf(), bytes);
+        }
+        Ok(())
+    }
+
+    async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
+        DiskStorage.hard_link(source, target).await
+    }
+
+    async fn exists(&self, path: &Path) -> io::Result<bool> {
+        DiskStorage.exists(path).await
+    }
+
+    async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
+        DiskStorage.entries(path).await
+    }
+
+    async fn remove_tree(&self, path: &Path) -> io::Result<()> {
+        DiskStorage.remove_tree(path).await
+    }
 }

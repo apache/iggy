@@ -738,6 +738,171 @@ async fn owned_segments_preserve_overlapping_names_for_chain_validation() {
 }
 
 #[compio::test]
+async fn owned_segments_remove_unowned_empty_files_inside_wal_tail() {
+    const BODY_BYTES: usize = 8192;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let expected = append_segment_prepares_and_checkpoint_at_two(&mut journal, 6, BODY_BYTES).await;
+    drop(journal);
+
+    let stray_first_log = partition.path().join("00000000000000000003.log");
+    let stray_first_index = partition.path().join("00000000000000000003.index");
+    let stray_second_log = partition.path().join("00000000000000000005.log");
+    let stray_second_index = partition.path().join("00000000000000000005.index");
+    let unpublished = partition.path().join("00000000000000000006.log");
+    for path in [
+        &stray_first_log,
+        &stray_first_index,
+        &stray_second_log,
+        &stray_second_index,
+    ] {
+        std::fs::write(path, []).unwrap();
+    }
+    std::fs::write(&unpublished, b"unpublished suffix").unwrap();
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    for path in [
+        &stray_first_log,
+        &stray_first_index,
+        &stray_second_log,
+        &stray_second_index,
+        &unpublished,
+    ] {
+        assert!(!path.exists(), "{} should be removed", path.display());
+    }
+    for owned in [0_u64, 2, 4] {
+        assert!(
+            partition.path().join(format!("{owned:020}.log")).exists(),
+            "owned segment {owned} must remain"
+        );
+    }
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), expected.len());
+    for (actual, expected) in recovered.iter().zip(expected.iter()) {
+        assert_eq!(actual.as_slice(), expected.as_slice());
+    }
+}
+
+#[compio::test]
+async fn owned_segments_remove_unowned_non_empty_files_inside_wal_tail() {
+    const BODY_BYTES: usize = 8192;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let expected = append_segment_prepares_and_checkpoint_at_two(&mut journal, 4, BODY_BYTES).await;
+    drop(journal);
+
+    let stray_log = partition.path().join("00000000000000000003.log");
+    let stray_index = partition.path().join("00000000000000000003.index");
+    let unpublished = partition.path().join("00000000000000000004.log");
+    std::fs::write(&stray_log, b"stray log").unwrap();
+    std::fs::write(&stray_index, b"stray index").unwrap();
+    std::fs::write(&unpublished, b"unpublished suffix").unwrap();
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    for path in [&stray_log, &stray_index, &unpublished] {
+        assert!(!path.exists(), "{} should be removed", path.display());
+    }
+    for owned in [0_u64, 2] {
+        assert!(
+            partition.path().join(format!("{owned:020}.log")).exists(),
+            "owned segment {owned} must remain"
+        );
+    }
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), expected.len());
+    for (actual, expected) in recovered.iter().zip(expected.iter()) {
+        assert_eq!(actual.as_slice(), expected.as_slice());
+    }
+}
+
+#[compio::test]
+async fn owned_segments_retry_unowned_tail_cleanup_after_crash_before_directory_sync() {
+    const BODY_BYTES: usize = 8192;
+    for non_empty in [false, true] {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let storage = UnlinkLosingStorage::default();
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+        let expected =
+            append_segment_prepares_and_checkpoint_at_two(&mut journal, 4, BODY_BYTES).await;
+        drop(journal);
+
+        let stray_log = partition.path().join("00000000000000000003.log");
+        let stray_index = partition.path().join("00000000000000000003.index");
+        if non_empty {
+            std::fs::write(&stray_log, b"stray log").unwrap();
+            std::fs::write(&stray_index, b"stray index").unwrap();
+        } else {
+            std::fs::write(&stray_log, []).unwrap();
+            std::fs::write(&stray_index, []).unwrap();
+        }
+
+        storage.fail_next_directory_sync(partition.path());
+        let err = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .err()
+            .expect("simulated crash before directory sync must fail open");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string()
+                .contains("simulated crash before directory sync"),
+            "unexpected error: {err}"
+        );
+        assert!(!stray_log.exists());
+        assert!(!stray_index.exists());
+
+        storage.lose_power();
+        assert!(stray_log.exists());
+        assert!(stray_index.exists());
+
+        let journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        assert!(!stray_log.exists());
+        assert!(!stray_index.exists());
+        for owned in [0_u64, 2] {
+            assert!(partition.path().join(format!("{owned:020}.log")).exists());
+        }
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), expected.len());
+        for (actual, expected) in recovered.iter().zip(expected.iter()) {
+            assert_eq!(actual.as_slice(), expected.as_slice());
+        }
+
+        drop(journal);
+        storage.lose_power();
+        assert!(!stray_log.exists());
+        assert!(!stray_index.exists());
+    }
+}
+
+#[compio::test]
 async fn owned_segments_migrate_only_unmaterialized_legacy_prepares() {
     const EXISTING_GENERATION: u64 = 41;
     const BODY_BYTES: usize = 8192;
@@ -844,4 +1009,25 @@ async fn owned_segments_leave_legacy_inline_batches_below_the_checkpoint_tail() 
     );
     let recovered = journal.prepares().await.unwrap();
     assert_eq!(recovered[1].as_slice(), second.as_slice());
+}
+
+async fn append_segment_prepares_and_checkpoint_at_two<S: DurableStorage>(
+    journal: &mut PartitionPrepareJournal<S>,
+    last_op: u64,
+    body_bytes: usize,
+) -> Vec<Message<PrepareHeader>> {
+    let mut parent = 0;
+    let mut expected = Vec::new();
+    for op in 1..=last_op {
+        let prepare = segment_prepare(op, parent, op - 1, body_bytes);
+        parent = prepare.header().checksum;
+        if op >= 2 {
+            expected.push(prepare.clone());
+        }
+        journal.append(prepare.into_frozen()).await.unwrap();
+        if op == 2 {
+            journal.checkpoint(2).await.unwrap();
+        }
+    }
+    expected
 }

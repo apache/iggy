@@ -41,6 +41,7 @@ use std::process::Stdio;
 
 mod frontier_rebuilds;
 mod placement;
+mod retention_recovery;
 mod superblocks;
 
 const CLUSTER: u128 = 7;
@@ -2168,34 +2169,7 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
     for prepare in prepares {
         journal.append(prepare.into_frozen()).await.unwrap();
     }
-    let mut protection = OFFSETS_MAGIC.to_vec();
-    protection.push(OFFSETS_VERSION);
-    // next_offset, emptied_at, required_metadata_frontier
-    for value in [1_u64, 0, 0] {
-        protection.extend_from_slice(&value.to_le_bytes());
-    }
-    protection.extend_from_slice(
-        &u32::try_from(config.partition.dedup_clients_max)
-            .unwrap()
-            .to_le_bytes(),
-    );
-    protection.extend_from_slice(&[0; (ConsumerKind::COUNT + 1) * size_of::<u32>()]);
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.push(0);
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.push(0);
-    protection.extend_from_slice(&0_u128.to_le_bytes());
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.extend_from_slice(&0_u64.to_le_bytes());
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.extend_from_slice(&consensus::state_artifact_checksum(&protection).to_le_bytes());
-    let mut checkpoint = RETRY_CHECKPOINT_MAGIC.to_vec();
-    checkpoint.extend_from_slice(&namespace.inner().to_le_bytes());
-    checkpoint.extend_from_slice(&0_u64.to_le_bytes());
-    checkpoint.extend_from_slice(&1_u64.to_le_bytes());
-    checkpoint.extend_from_slice(&protection);
-    checkpoint.extend_from_slice(&consensus::state_artifact_checksum(&checkpoint).to_le_bytes());
-    std::fs::write(wal.join("receipts-1.checkpoint"), checkpoint).unwrap();
+    write_receipt_checkpoint(&wal, &config, namespace, 1, 1);
     journal.checkpoint(1).await.unwrap();
     drop(journal);
     let partitions_config = solo_partitions_config(&config);
@@ -2600,6 +2574,43 @@ async fn given_a_recorded_reservation_when_building_fresh_should_plant_at_the_ap
         "a rebuild resumes ON its recorded reservation, so re-claiming here would \
          burn a lease block and two fsyncs per rebuild"
     );
+}
+
+fn write_receipt_checkpoint(
+    wal: &Path,
+    config: &ServerConfig,
+    namespace: IggyNamespace,
+    op: u64,
+    next_offset: u64,
+) {
+    let mut protection = OFFSETS_MAGIC.to_vec();
+    protection.push(OFFSETS_VERSION);
+    // next_offset, emptied_at, required_metadata_frontier
+    for value in [next_offset, 0, 0] {
+        protection.extend_from_slice(&value.to_le_bytes());
+    }
+    protection.extend_from_slice(
+        &u32::try_from(config.partition.dedup_clients_max)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    protection.extend_from_slice(&[0; (ConsumerKind::COUNT + 1) * size_of::<u32>()]);
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.push(0);
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.push(0);
+    protection.extend_from_slice(&0_u128.to_le_bytes());
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.extend_from_slice(&0_u64.to_le_bytes());
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.extend_from_slice(&consensus::state_artifact_checksum(&protection).to_le_bytes());
+    let mut checkpoint = RETRY_CHECKPOINT_MAGIC.to_vec();
+    checkpoint.extend_from_slice(&namespace.inner().to_le_bytes());
+    checkpoint.extend_from_slice(&0_u64.to_le_bytes());
+    checkpoint.extend_from_slice(&op.to_le_bytes());
+    checkpoint.extend_from_slice(&protection);
+    checkpoint.extend_from_slice(&consensus::state_artifact_checksum(&checkpoint).to_le_bytes());
+    std::fs::write(wal.join(format!("receipts-{op}.checkpoint")), checkpoint).unwrap();
 }
 
 /// One-message `SendMessages` prepare of partition 1/1/0 stamped at
