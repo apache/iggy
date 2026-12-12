@@ -57,7 +57,8 @@ use crate::boot::listeners::{
 };
 use crate::boot::memory::PartitionMemory;
 use crate::boot::recovery::{
-    RecoveredOwnerState, ShardBuild, ShardParts, build_shard_for_thread, restore_metadata_consensus,
+    RecoveredOwnerState, ShardBuild, ShardParts, build_shard_for_thread, resolve_metadata_group,
+    restore_metadata_consensus,
 };
 use crate::boot::threads::{
     PeerExitCountdown, PeerExitWait, PrimaryHandoffGate, ShutdownDeadline, StopSignals,
@@ -78,6 +79,7 @@ use crate::join::{JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
+    storage_revision,
 };
 use crate::partition_reconciler::ReconcilerCtx;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
@@ -202,7 +204,22 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 .map_or(StorageIncarnation::UNBOUND, |identity| {
                     identity.storage_incarnation
                 });
-            config.cluster.nodes = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+            let formation = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+            for stored in &formation {
+                if let Some(configured) = config
+                    .cluster
+                    .nodes
+                    .iter()
+                    .find(|peer| peer.replica_id == stored.replica_id)
+                    && let (Ok(configured_host), Ok(stored_host)) =
+                        (configured.replica_host(), stored.replica_host())
+                    && stored_host != configured_host
+                {
+                    warn!(replica_id = stored.replica_id, %configured_host, %stored_host,
+                        "The stored formation overrides the configured replica host.");
+                }
+            }
+            config.cluster.nodes = formation;
             if config.cluster.join.enabled
                 && let Some(admission) =
                     crate::join::inspect_join_record(&config, Some(node)).await?
@@ -1290,21 +1307,16 @@ async fn recover_owner_metadata(
     // metadata recovery reads anything it holds.
     let stored_identity =
         storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
-    let multiple_voters =
-        recorded.map_or(topology.replica_count, |r| r.in_force().members().len()) > 1;
-    if multiple_voters && topology.admission.is_none() {
-        record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
+    let system_path = config.get_system_path();
+    let marked_pending = topology.admission.is_none()
+        && recorded.map_or(topology.replica_count, |r| r.in_force().members().len()) > 1;
+    if marked_pending {
+        record_storage_revision(&system_path, STORAGE_REVISION_PENDING).await?;
     }
-    let replica_identity = ReplicaIdentity {
-        cluster: topology.cluster_id,
-        replica_id: topology.self_replica_id,
-        replica_count: topology.replica_count,
-    };
     let recovery_identity = metadata_recovery_identity(
-        replica_identity,
+        topology,
         stored_identity.map_or(StorageIncarnation::UNBOUND, |id| id.storage_incarnation),
         recorded.cloned(),
-        topology.admission.as_ref(),
     )?;
     let recovered = recover::<ServerMuxStateMachine>(
         data_dir,
@@ -1319,28 +1331,38 @@ async fn recover_owner_metadata(
     )
     .await
     .map_err(ServerError::MetadataRecovery)?;
-    let learner = topology.starts_as_learner(&recovered.restore);
-    let verify_storage = multiple_voters && !learner;
-    if verify_storage && topology.admission.is_some() {
-        record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
-    }
-    // The disk marker and the shared read gate must agree before the other
-    // shards receive their metadata. Learners wait for the adopted view head.
-    if verify_storage || learner {
+    check_recovered_roster(&recovered.mux_stm, topology.replica_count)?;
+    let metadata_group = resolve_metadata_group(
+        topology,
+        &recovered.restore,
+        recorded.map(|record| &record.source),
+    )?;
+    let voting_group = match &metadata_group {
+        Some(group) if group.learner.is_some() => None,
+        Some(group) => Some(group.configuration.members().len()),
+        None => Some(topology.replica_count),
+    };
+    let snapshot_op = recovered
+        .snapshot
+        .as_ref()
+        .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number);
+    restore_storage_revision(
+        &system_path,
+        voting_group,
+        marked_pending,
+        recovered.last_applied_op.unwrap_or(snapshot_op),
+    )
+    .await?;
+    // Learners wait for the adopted view head, voters for the other disks.
+    if voting_group != Some(1) {
         env.frontier.begin_storage_verification();
     }
-    let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
-        recovered
-            .snapshot
-            .as_ref()
-            .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number)
-    }) == 0
+    let fresh_storage = recovered.last_journaled_op.unwrap_or(snapshot_op) == 0
         && recovered.recovered_state.is_none();
-    check_recovered_roster(&recovered.mux_stm, topology.replica_count)?;
     // A disk older than this release's storage records gets a birth
     // before its identity, so a crash between the two cannot date it later.
-    if verify_storage && stored_identity.is_none() && !fresh_storage {
-        date_storage_older_than_its_records(&config.get_system_path()).await?;
+    if voting_group.is_some_and(|count| count > 1) && stored_identity.is_none() && !fresh_storage {
+        date_storage_older_than_its_records(&system_path).await?;
     }
     let disk_identity = match stored_identity {
         Some(identity) => identity,
@@ -1370,22 +1392,46 @@ async fn recover_owner_metadata(
             recovered_state: recovered.recovered_state,
             snapshot_checkpoint: recovered.snapshot_checkpoint,
             history: recovered.history,
-            verify_storage,
             retirement_requests,
             storage_empty: fresh_storage,
-            metadata_role: recovered.restore,
-            metadata_source: recorded.map(|record| record.source),
+            metadata_group,
         }),
         root_credentials,
     ))
 }
 
+/// A learner has no voting group. A sole voter has no peer to answer a
+/// pending proof from an earlier group, so use the committed replay watermark.
+async fn restore_storage_revision(
+    system_path: &str,
+    voting_group: Option<u8>,
+    marked_pending: bool,
+    committed_op: u64,
+) -> Result<(), ServerError> {
+    match voting_group {
+        Some(1) => {
+            if storage_revision(system_path).await? == Some(STORAGE_REVISION_PENDING) {
+                record_storage_revision(system_path, committed_op).await?;
+            }
+        }
+        Some(_) if !marked_pending => {
+            record_storage_revision(system_path, STORAGE_REVISION_PENDING).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn metadata_recovery_identity(
-    identity: ReplicaIdentity,
+    topology: &TcpTopology,
     storage: StorageIncarnation,
     bootstrap: Option<MetadataBootstrap>,
-    admission: Option<&JoinRecord>,
 ) -> Result<MetadataRecoveryIdentity, ServerError> {
+    let identity = ReplicaIdentity {
+        cluster: topology.cluster_id,
+        replica_id: topology.self_replica_id,
+        replica_count: topology.replica_count,
+    };
     Ok(match bootstrap {
         Some(bootstrap) => {
             let replica_count = bootstrap.in_force().members().len();
@@ -1398,7 +1444,7 @@ fn metadata_recovery_identity(
                 bootstrap,
             }))
         }
-        None if let Some(admission) = admission => {
+        None if let Some(admission) = &topology.admission => {
             let group = admission.learner_configuration()?;
             let identity = ReplicaIdentity {
                 replica_count: group

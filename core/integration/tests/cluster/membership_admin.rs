@@ -365,9 +365,20 @@ async fn given_two_voters_when_shrinking_to_one_should_serve_persisted_messages_
     let (stream, topic) = persist_message(&client).await;
     drop(client);
     harness.stop_node(1).expect("stop removed voter");
-    harness.restart_node(0).expect("restart remaining voter");
+    harness.stop_node(0).expect("stop remaining voter");
+    // A crash between writing the cut and proving the previous group's
+    // storage can leave its pending marker on the only surviving disk.
+    let data_path = harness.node(0).data_path().clone();
+    let mut marker = super::STORAGE_REVISION_MAGIC.to_vec();
+    marker.extend_from_slice(&super::STORAGE_REVISION_PENDING.to_le_bytes());
+    marker.extend_from_slice(&iggy_common::calculate_checksum(&marker).to_le_bytes());
+    fs::write(data_path.join(super::STORAGE_REVISION_FILE), marker).expect("pending revision");
+    harness.start_node(0).expect("restart remaining voter");
     let client = logged_in(harness, 0).await;
     await_voters(&client, &[0]).await;
+    assert!(
+        super::storage_revision(&data_path).is_some_and(|op| op != super::STORAGE_REVISION_PENDING)
+    );
     expect_messages(&client, &stream, &topic, 0, 1).await;
 }
 
