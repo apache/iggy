@@ -120,6 +120,12 @@ impl JoinGrantVerifier {
     pub const fn as_bytes(&self) -> &[u8; JOIN_GRANT_VERIFIER_SIZE] {
         &self.0
     }
+
+    /// The lowercase hexadecimal verifier used in admission requests.
+    #[must_use]
+    pub fn expose_hex(&self) -> String {
+        hex(&self.0)
+    }
 }
 
 impl From<[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantVerifier {
@@ -144,7 +150,7 @@ impl Debug for JoinGrantVerifier {
 
 impl Serialize for JoinGrantVerifier {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex(&self.0))
+        serializer.serialize_str(&self.expose_hex())
     }
 }
 
@@ -210,6 +216,7 @@ mod tests {
     fn given_a_verifier_when_round_tripping_through_json_should_keep_it() {
         let verifier = JoinGrantSecret::generate().unwrap().verifier(1);
         let json = serde_json::to_string(&verifier).unwrap();
+        assert_eq!(json, format!("\"{}\"", verifier.expose_hex()));
         assert_eq!(json.len(), 2 + 64);
         assert_eq!(
             serde_json::from_str::<JoinGrantVerifier>(&json).unwrap(),

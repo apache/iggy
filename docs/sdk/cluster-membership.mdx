@@ -11,7 +11,7 @@ Sign in as root or as a user with the global `manage_servers` permission to read
 
 The page header names the observer, its metadata role, the view, the configuration epoch and when it answered. An admitted learner reports its role as `learner`. The primary can report fresh peer observations. A backup or learner reports only its own reachability. Missing or stale peer evidence reads as unknown.
 
-Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises the IP and client ports of its admission. That IP is the replica-plane address the admission names, and the node's `advertised_address` and `advertised_addresses` settings do not apply to it. It must be reachable by clients, including clients following HTTP redirects.
+Once metadata voter membership changes, code 12 lists the committed voters. A promoted node advertises the host and client ports of its admission. The `ip` field accepts a literal IP or DNS hostname, and the node's `advertised_address` and `advertised_addresses` settings do not apply to it. It must be reachable by clients, including clients following HTTP redirects.
 
 `get_cluster_operation` returns one operation with one page of the group progress the observer holds. Select the operation in progress, an operation by id, or the operation a request started. The reply names the first thing the operation waits for and never contains a grant, verifier or secret. A pending admission waits only for its joining node.
 
@@ -32,7 +32,7 @@ let admission = AdmitClusterNode {
     requested_slot: None,
     endpoint: ClusterNodeEndpoint {
         name: "joiner".to_owned(),
-        ip: "10.0.0.9".to_owned(),
+        ip: "joiner.example.org".to_owned(),
         tcp: 8090,
         quic: 0,
         http: 0,

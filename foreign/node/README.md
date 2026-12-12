@@ -22,7 +22,7 @@ note: previous works on node.js http client has been moved to [iggy-node-http-cl
 npm i --save apache-iggy@edge
 ```
 
-This SDK uses binary client protocol 0.12.4. Server 0.10.1-edge.4 accepts that protocol. Its current build uses storage marker `IGGY-METADATA-SEGMENTS-1` and takes over data directories marked `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2`. Any older marker requires fresh storage, see [Upgrading](../../core/server/README.md#upgrading). For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
+This SDK uses binary client protocol 0.12.5. Server 0.10.1-edge.4 accepts that protocol. Its current build uses storage marker `IGGY-METADATA-SEGMENTS-1` and takes over data directories marked `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2`. Any older marker requires fresh storage, see [Upgrading](../../core/server/README.md#upgrading). For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
 
 ## basic usage
 
@@ -82,18 +82,13 @@ captures the route context and can refresh history once after error 87. Other
 explicit contexts return that error. A new call can capture newer metadata
 progress.
 
-Route discovery uses command 105. Sends, polls and offset reads/writes use the
-partition primary. Other commands use the metadata primary. One logical client
-owns a shared session, a monotonic request counter and one multiplexed link per
-replica. Healthy links survive primary changes. Each link dials the address
-that its node advertises in the cluster roster. With a one-node roster, the
-link dials the configured endpoint instead. A single node behind a port
-mapping or a port-forward thus stays reachable. `client.getConnectionInfo()`
-returns the transport and the address of the metadata primary once the roster
-names it, and the configured endpoint before that. The legacy `poolSize` option
-accepts only one logical client. It does not limit replica links or concurrency.
-The public `Client._pool` property has been removed. Applications should use the
-client methods directly. The client owns its replica connections.
+The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+Sends, polls and offset reads/writes use the partition primary. Other commands use the metadata primary. One logical client owns a shared session, a monotonic request counter and one multiplexed link per replica. Healthy links survive primary changes.
+
+Each link dials the address that its node advertises in the cluster roster. With a one-node roster, the link dials the configured endpoint instead. A single node behind a port mapping or a port-forward thus stays reachable. `client.getConnectionInfo()` returns the transport and the address of the metadata primary once the roster names it, and the configured endpoint before that.
+
+The legacy `poolSize` option accepts only one logical client. It does not limit replica links or concurrency. The public `Client._pool` property has been removed. Applications should use the client methods directly. The client owns its replica connections.
 
 A backup replica can miss a stream, topic or partition that the metadata primary
 already created. When such a replica replies "not found" (error 1009, 1010,
@@ -849,12 +844,9 @@ A query that breaks the request rules, such as a limit outside 1 to 1000 or a ti
 
 ## use sources
 
-Cluster polling uses command 15 (`BindSession`), route discovery 105 and poll
-100. Deferred polls use 106, fetches 109 and their
-cancellation 108.
-Commands 14, 103, 104 and 123 are retired. Pause consumers for the coordinated
-server/SDK upgrade and restart them to rejoin their groups. There is no fallback
-to retired polling commands.
+Cluster polling uses `BindSession` (15) and discovers routes with command 110 for epoch routing or command 105 for protocol 0.12.3. Polls use command 100, deferred polls use 106, fetches use 109 and cancellations use 108.
+
+Commands 14, 103, 104 and 123 are retired. Pause consumers for the coordinated server and SDK upgrade and restart them to rejoin their groups. There is no fallback to retired polling commands.
 
 Stream, topic and user updates use the generic update command 16. The former update commands 35, 204 and 304 are retired.
 

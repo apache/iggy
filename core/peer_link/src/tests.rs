@@ -1566,6 +1566,50 @@ async fn given_a_moved_partition_to_newly_added_replica_with_lower_view_when_fet
 }
 
 #[compio::test]
+async fn given_a_slow_lookup_when_resolving_a_batch_should_give_the_next_partition_its_own_deadline()
+ {
+    let first = Cell::new(true);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_PARTITION_EPOCH_ROUTE_CODE if first.replace(false) => Some(Answer::Silent),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(route(1, 0)),
+        _ => None,
+    })
+    .await;
+    let routes = link_to(&peer)
+        .partition_routes([partition(0), partition(1)])
+        .await;
+    assert!(matches!(routes[0], Err(LinkError::Timeout)));
+    assert_eq!(routes[1].as_ref().unwrap().primary_replica, 0);
+    assert_eq!(peer.with_code(GET_CLUSTER_METADATA_CODE).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_cold_roster_when_a_batch_misses_should_confirm_the_leader_on_retry() {
+    let peer = FakePeer::start(|request| {
+        (request.code == GET_PARTITION_EPOCH_ROUTE_CODE).then(|| {
+            Answer::Status(IggyError::TopicIdNotFound(
+                Identifier::numeric(1).unwrap(),
+                Identifier::numeric(2).unwrap(),
+            ))
+        })
+    })
+    .await;
+    let link = link_to(&peer);
+    let first = link.partition_routes((0..2).map(partition)).await;
+    assert!(
+        first
+            .iter()
+            .all(|route| matches!(route, Err(LinkError::NotPrimary)))
+    );
+    let confirmed = link.partition_routes((0..2).map(partition)).await;
+    assert!(confirmed.iter().all(|route| matches!(
+        route,
+        Err(LinkError::Rejected(IggyError::TopicIdNotFound(..)))
+    )));
+    assert_eq!(peer.with_code(GET_CLUSTER_METADATA_CODE).len(), 2);
+}
+
+#[compio::test]
 async fn given_a_stale_leader_when_a_topic_is_missing_should_check_the_new_leader() {
     let addresses = Rc::new(RefCell::new(Vec::new()));
     let roster_addresses = Rc::clone(&addresses);
@@ -1593,11 +1637,14 @@ async fn given_a_stale_leader_when_a_topic_is_missing_should_check_the_new_leade
         .borrow_mut()
         .extend([first.address, second.address]);
     let link = link_to(&first);
-    let resolved = link.partition_route(&partition(0)).await.unwrap();
+    let routes = link.partition_routes([partition(0)]).await;
+    assert_eq!(routes[0].as_ref().unwrap().primary_replica, 1);
+    assert_eq!(first.with_code(GET_CLUSTER_METADATA_CODE).len(), 1);
+    let resolved = link.partition_route(&partition(1)).await.unwrap();
     assert_eq!(resolved.primary_replica, 1);
     assert_eq!(resolved.configuration_epoch, 2);
     assert_eq!(first.with_code(GET_CLUSTER_METADATA_CODE).len(), 2);
-    assert_eq!(second.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert_eq!(second.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 2);
 }
 
 #[compio::test]

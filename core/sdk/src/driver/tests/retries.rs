@@ -434,6 +434,38 @@ async fn given_a_partition_moved_to_a_new_voter_when_sending_should_refresh_the_
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_two_new_primaries_during_one_send_when_the_epoch_changes_should_refresh_again() {
+    let fixture = Fixture::new().await;
+    let reads = fixture.cluster.count(GET_CLUSTER_METADATA_CODE);
+    *fixture.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+        configuration_epoch: 1,
+        primary_replica: REPLICAS,
+        ..ROUTE
+    });
+    let next = REPLICAS + 1;
+    let (result, ()) = tokio::join!(fixture.send_messages(), async {
+        eventually("the first primary is missing from the roster", || {
+            fixture.cluster.count(GET_CLUSTER_METADATA_CODE) > reads
+        })
+        .await;
+        fixture
+            .cluster
+            .nodes
+            .lock()
+            .unwrap()
+            .push(node(next, &ip(next), PORT, false));
+        *fixture.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            configuration_epoch: 2,
+            primary_replica: next,
+            ..ROUTE
+        });
+    });
+    result.unwrap();
+    assert_eq!(fixture.cluster.count(GET_CLUSTER_METADATA_CODE), reads + 2);
+    assert_eq!(endpoints(&fixture.sends()), [endpoint(next)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_replica_the_roster_does_not_name_when_reading_should_fail_after_one_roster_read() {
     let f = Fixture::new().await;
     let rosters = f.cluster.count(GET_CLUSTER_METADATA_CODE);

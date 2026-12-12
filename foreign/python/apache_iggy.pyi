@@ -1086,7 +1086,7 @@ class ClusterNodeEndpoint:
     @property
     def ip(self) -> builtins.str:
         r"""
-        Replica plane address as a literal IP string.
+        Replica address as an IP literal or DNS name.
         """
     @property
     def tcp(self) -> builtins.int:

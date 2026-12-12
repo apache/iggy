@@ -129,10 +129,15 @@ fn run() -> Result<(), Box<ServerError>> {
     // per-shard runtimes - each shard thread builds its OWN
     // `compio::runtime::Runtime` via `create_shard_executor`, pinned to
     // its CPU.
+    let mut resolver = None;
     let bootstrap_result: Result<(ServerConfig, Option<JoinRecord>), ServerError> =
         bootstrap_runtime.block_on(async {
             let mut config = load_boot_config(args.replica_id, args.fresh).await?;
             prepare_runtime_dirs(&config, &mut logging, args.fresh).await?;
+            if config.cluster.enabled {
+                resolver =
+                    Some(message_bus::resolver::start().map_err(ServerError::ReplicaResolver)?);
+            }
             let admission = join_cluster(&config, args.replica_id).await?;
             if let Some(record) = &admission {
                 record.restore_formation(&mut config)?;
@@ -162,6 +167,7 @@ fn run() -> Result<(), Box<ServerError>> {
 
     info!("server running; waiting on shard threads");
     let joined = shards.join_all();
+    drop(resolver);
     #[cfg(feature = "systemd")]
     if let Err(error) = &joined {
         server::boot::systemd::notify_shutdown_failure(error);

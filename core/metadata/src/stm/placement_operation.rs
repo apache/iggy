@@ -369,6 +369,13 @@ impl ClusterState {
             return Err(ManageClusterResult::OperationActive);
         }
         let kind = self.placement_kind(action, static_roster, partitions)?;
+        if let Some(node) = kind.leaving_node()
+            && self
+                .metadata_transition()
+                .is_some_and(|transition| transition.promoted_nodes() & node_mask(&[node]) != 0)
+        {
+            return Err(ManageClusterResult::OperationActive);
+        }
         if self.placements.len() >= MAX_CLUSTER_OPERATIONS {
             let oldest = self
                 .oldest_prunable_placement()
@@ -767,6 +774,14 @@ impl StreamsInner {
     /// What a settle step would change on `record` now, `None` when nothing.
     #[must_use]
     pub fn placement_settlement(&self, record: &PlacementRecord) -> Option<PlacementSettlement> {
+        if let Some(node) = record.kind.leaving_node()
+            && self
+                .cluster
+                .metadata_transition()
+                .is_some_and(|transition| transition.target.members.contains(&node))
+        {
+            return None;
+        }
         let finished: Vec<(u64, bool)> = record
             .inflight
             .iter()
@@ -1033,7 +1048,7 @@ mod tests {
     use crate::stm::cluster::BootstrapPhase;
     use crate::stm::cluster::tests::{
         START_US, STATIC_ROSTER, apply_at, assert_refused, client, learner_fixture, movable,
-        partition, reply, report, resolved_request,
+        partition, promote, reply, report, resolved_request,
     };
     use crate::stm::result::ApplyReply;
     use crate::stm::store_duties::StoreClaim;
@@ -1144,6 +1159,32 @@ mod tests {
                 .moves_completed,
             1
         );
+    }
+
+    #[test]
+    fn given_a_bound_learner_when_promoting_and_evacuating_should_keep_its_disk() {
+        let mut promoting = learner_fixture();
+        reply(&promote(&mut promoting, 20, &[3], 0));
+        assert_refused(
+            &manage(&mut promoting, 21, 20, evacuate(3)),
+            ManageClusterResult::OperationActive,
+        );
+        let mut leaving = learner_fixture();
+        let revision = leaving.cluster.revision;
+        reply(&manage(&mut leaving, 20, revision, evacuate(3)));
+        assert_refused(
+            &promote(&mut leaving, 21, &[3], 0),
+            ManageClusterResult::OperationActive,
+        );
+        let mut transition = promoting.cluster.metadata_transitions.remove(&20).unwrap();
+        transition.operation_id = 21;
+        leaving.cluster.metadata_transitions.insert(21, transition);
+        assert_refused(
+            &advance(&mut leaving, 22, 20, 20, WirePlacementStep::Settle),
+            ReportClusterTransitionResult::PlacementRefused,
+        );
+        assert_eq!(leaving.cluster.released_slots(), 0);
+        assert_eq!(leaving.cluster.bound_nodes().count(), 1);
     }
 
     #[test]

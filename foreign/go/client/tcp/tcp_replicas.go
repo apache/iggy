@@ -50,6 +50,7 @@ type replicaSlot struct {
 	link             *tcpLink
 	cancel           context.CancelFunc
 	retriesExhausted bool
+	firstDialDone    bool
 }
 
 type replicaLinks struct {
@@ -327,6 +328,9 @@ func (r *replicaLinks) runSlot(ctx context.Context, id uint8, slot *replicaSlot,
 	initial := true
 	for {
 		r.mu.Lock()
+		if !initial {
+			slot.firstDialDone = true
+		}
 		link := slot.link
 		r.mu.Unlock()
 		if linkReady(link) {
@@ -504,6 +508,13 @@ func (r *replicaLinks) replicaID(link *tcpLink) (uint8, bool) {
 		}
 	}
 	return 0, false
+}
+
+func (r *replicaLinks) routeUnavailable(id uint8) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	slot := r.slots[id]
+	return slot == nil || (slot.link != nil || slot.firstDialDone) && !linkReady(slot.link)
 }
 
 func (r *replicaLinks) contains(id uint8) bool {

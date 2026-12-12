@@ -332,11 +332,9 @@ confirms replication, while `persisted` also waits for the required replicas
 to persist the message data. An empty confirmation list is a valid success
 but does not by itself prove that new messages were appended.
 
-In a cluster, sends, polls, and consumer offset operations use the authoritative
-partition route (`GetPartitionRoute`, command 105). Metadata and membership
-operations use the metadata primary. Every replica link binds the same session,
-so partition routing preserves consumer-group membership. Route aliases share
-view and refusal fences; route and topic caches have bounded capacity.
+This SDK uses binary client protocol 0.12.5. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+In a cluster, sends, polls, and consumer offset operations use the authoritative partition route. Metadata and membership operations use the metadata primary. Every replica link binds the same session, so partition routing preserves consumer-group membership. Route aliases share view and refusal fences. Route and topic caches have bounded capacity.
 
 Use SDKs and servers from the same protocol generation and fresh storage for
 this wire-contract cutover. The server refuses the previous storage format;

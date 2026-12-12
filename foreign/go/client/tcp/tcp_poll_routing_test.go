@@ -1606,6 +1606,56 @@ func TestPartitionRouteLookupReadsAMissingRosterAndCachesTheRoute(t *testing.T) 
 	assert.Equal(t, query, recorded[1].payload)
 }
 
+func TestPartitionRouteOfflineOnRefreshedRosterLooksUpNewPrimary(t *testing.T) {
+	var moved atomic.Bool
+	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
+		if read.code() != uint32(command.GetPartitionRouteCode) {
+			return nil, false
+		}
+		if !moved.Load() {
+			return routeReply(t, read, 2), true
+		}
+		reply := routeReply(t, read, 1)
+		binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+		return reply, true
+	})
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	query := newRouteCacheProbe(t, fixture.client).query(0)
+	cached, err := fixture.client.consumerRoute(ctx, query)
+	require.NoError(t, err)
+	require.Equal(t, uint8(2), cached.primary)
+	moved.Store(true)
+	require.NoError(t, fixture.primaries[1].listener.Close())
+	fixture.client.links.replica(2).close(ierror.ErrNotConnected)
+	_, err = pollPrimaryPartition(ctx, fixture.client, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, requestCount(fixture.primaries[0].recorded(), command.PollMessagesCode))
+}
+
+func TestPartitionRouteMissingFromRefreshedRosterLooksUpNewPrimary(t *testing.T) {
+	var routes atomic.Uint32
+	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
+		if read.code() != uint32(command.GetPartitionRouteCode) {
+			return nil, false
+		}
+		if routes.Add(1) == 1 {
+			return routeReply(t, read, 42), true
+		}
+		reply := routeReply(t, read, 1)
+		binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+		return reply, true
+	})
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := pollPrimaryPartition(ctx, fixture.client, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(2), routes.Load())
+	assert.Equal(t, 1, requestCount(fixture.primaries[0].recorded(), command.PollMessagesCode))
+}
+
 func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) {
 	var routes atomic.Uint32
 	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
@@ -1619,7 +1669,7 @@ func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) 
 	defer cancel()
 	_, err := pollPrimaryPartition(ctx, fixture.client, 0)
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
-	assert.Equal(t, uint32(1), routes.Load())
+	assert.Equal(t, uint32(2), routes.Load())
 	assert.Equal(t, 2, requestCount(fixture.coordinator.recorded(), command.GetClusterMetadataCode), "initial roster plus one refresh")
 	for _, primary := range fixture.primaries {
 		assert.LessOrEqual(t, primary.connections(), 1)

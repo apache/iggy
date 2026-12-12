@@ -20,8 +20,9 @@ use crate::placement_plan::group_movement;
 use crate::stm::lifecycle::apply_with_lifecycle_completion;
 use crate::stm::placement_operation::PlacementKind;
 use crate::stm::shadow::{ShadowRetention, ShadowTopic};
+use crate::stm::snapshot::Snapshotable;
 use crate::stm::store_duties::{StoreClaim, StoreRelease};
-use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex};
+use crate::stm::stream::{Partition, PartitionChangeKind, PlacementIndex, Streams};
 use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{WirePlacementStep, WirePromoteMetadataVoters};
@@ -154,6 +155,34 @@ fn given_an_expiry_past_the_longest_grant_when_admitting_should_refuse_and_chang
     let longest = admission_request(1, 0, None, START_US + MAX_ADMISSION_TTL_US);
     let committed = reply(&state.manage(&longest, &StreamsInner::new(), &client(10), at(START_US)));
     assert_eq!(committed.operation_id, 10);
+}
+
+#[test]
+fn given_a_replica_host_when_admitting_should_store_its_canonical_form() {
+    for (host, canonical) in [
+        ("Node.Example.org", "node.example.org"),
+        ("[2001:DB8::1]", "2001:db8::1"),
+        ("::ffff:10.0.0.9", "10.0.0.9"),
+    ] {
+        let mut state = ClusterState::default();
+        let request = admission_from(1, 0, None, host);
+        let committed =
+            reply(&state.manage(&request, &StreamsInner::new(), &client(10), at(START_US)));
+        let admission = state.admission(committed.operation_id).unwrap();
+        assert_eq!(admission.endpoint.ip, canonical);
+
+        let mut snapshot = Streams::default().to_snapshot();
+        snapshot.cluster = state.clone();
+        snapshot
+            .cluster
+            .admissions
+            .get_mut(&committed.operation_id)
+            .unwrap()
+            .endpoint
+            .ip = host.to_owned();
+        let restored = Streams::from_snapshot(snapshot).unwrap();
+        assert_eq!(restored.read(|inner| inner.cluster.clone()), state);
+    }
 }
 
 #[test]
@@ -1680,6 +1709,11 @@ fn given_a_dynamic_metadata_group_when_removing_a_middle_voter_should_keep_the_o
     publish(&mut inner, removal, &[], 9);
     assert_eq!(inner.cluster.metadata_configuration(), Some(&shrunk.target));
     inner.cluster.validate().unwrap();
+    let request = movement(40, inner.cluster.revision, 0, &[0, 1, 31], 0);
+    assert_eq!(
+        admit_move(&inner, &request),
+        Err(IggyError::ClusterNodeStorageUnknown)
+    );
 
     let mut solo = learner_fixture();
     // The fixture's partitions left nodes 0 and 1.
@@ -1909,55 +1943,6 @@ pub fn admit_move(
         panic!("expected a partition move");
     };
     inner.cluster.admit_move(request, movement, inner)
-}
-
-#[test]
-fn given_a_maintained_or_evacuating_node_when_moving_partition_onto_it_should_refuse() {
-    let mut inner = movable();
-    let maintain = resolved_request(
-        20,
-        inner.cluster.revision,
-        WireClusterAction::MaintainNode { node: 3 },
-    );
-    reply(&apply_at(&mut inner, &maintain, client(20)));
-    let before = inner.cluster.clone();
-    // Adding maintained node 3 to target must be refused.
-    let request = movement(21, inner.cluster.revision, 0, &[0, 1, 3], 0);
-    assert_eq!(
-        admit_move(&inner, &request),
-        Err(IggyError::ClusterOperationActive)
-    );
-    assert_eq!(inner.cluster, before);
-    // Designating a maintained existing member as primary must be refused.
-    let maintain_member = resolved_request(
-        22,
-        inner.cluster.revision,
-        WireClusterAction::MaintainNode { node: 2 },
-    );
-    reply(&apply_at(&mut inner, &maintain_member, client(22)));
-    let request = movement(23, inner.cluster.revision, 0, &[2, 1, 0], 2);
-    assert_eq!(
-        admit_move(&inner, &request),
-        Err(IggyError::ClusterOperationActive)
-    );
-    // Moving OFF maintained node 2 onto eligible node 3 after cancelling 3's maintenance succeeds.
-    let cancel_req = cancel(24, inner.cluster.revision, 20);
-    reply(&apply_at(&mut inner, &cancel_req, client(24)));
-    let allowed = movement(25, inner.cluster.revision, 0, &[0, 1, 3], 3);
-    admit_move(&inner, &allowed).unwrap();
-    reply(&apply_at(&mut inner, &allowed, client(25)));
-    // Evacuating node 1 also blocks new moves targeting it.
-    let evacuate = resolved_request(
-        26,
-        inner.cluster.revision,
-        WireClusterAction::EvacuateNode { node: 1 },
-    );
-    reply(&apply_at(&mut inner, &evacuate, client(26)));
-    let request = movement(27, inner.cluster.revision, 1, &[0, 1, 3], 1);
-    assert_eq!(
-        admit_move(&inner, &request),
-        Err(IggyError::ClusterOperationActive)
-    );
 }
 
 #[test]

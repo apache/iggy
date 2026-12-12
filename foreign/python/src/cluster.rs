@@ -63,6 +63,7 @@ use serde::de::value::{Error, StrDeserializer};
 
 use crate::client::to_runtime_error;
 
+#[cfg(test)]
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Client transport ports of a cluster node. A port of 0 is not served.
@@ -548,7 +549,7 @@ pub struct ClusterNodeEndpoint {
     /// Node name, 1 to 255 bytes.
     #[pyo3(get)]
     pub name: String,
-    /// Replica plane address as a literal IP string.
+    /// Replica address as an IP literal or DNS name.
     #[pyo3(get)]
     pub ip: String,
     /// TCP client port.
@@ -1975,7 +1976,7 @@ impl JoinGrantSecret {
     pub fn verifier(&self, cluster_id: &str) -> PyResult<String> {
         let cluster_id = parse_cluster_id(cluster_id)?;
         let verifier = self.inner.verifier(cluster_id);
-        Ok(encode_hex(verifier.as_bytes()))
+        Ok(verifier.expose_hex())
     }
 
     /// Return the 64-character lowercase hex secret to hand once to the joining node.
@@ -2016,7 +2017,7 @@ pub fn derive_join_grant_verifier(cluster_id: &str, secret_hex: &str) -> PyResul
     let cluster_id = parse_cluster_id(cluster_id)?;
     let secret = RustJoinGrantSecret::from_str(secret_hex)
         .map_err(|_| PyValueError::new_err("a join grant secret is 64 hex characters"))?;
-    Ok(encode_hex(secret.verifier(cluster_id).as_bytes()))
+    Ok(secret.verifier(cluster_id).expose_hex())
 }
 
 /// Generate a fresh nonzero 128-bit cluster request id as 32 lowercase hex characters.
@@ -2264,11 +2265,7 @@ fn parse_node_id(node_id: u8) -> PyResult<ClusterNodeId> {
 }
 
 fn parse_node_ids(node_ids: Vec<u8>) -> PyResult<Vec<ClusterNodeId>> {
-    let mut parsed = Vec::with_capacity(node_ids.len());
-    for node_id in node_ids {
-        parsed.push(parse_node_id(node_id)?);
-    }
-    Ok(parsed)
+    node_ids.into_iter().map(parse_node_id).collect()
 }
 
 fn parse_hex_u128(text: &str) -> Option<u128> {
@@ -2278,6 +2275,7 @@ fn parse_hex_u128(text: &str) -> Option<u128> {
     u128::from_str_radix(text, 16).ok()
 }
 
+#[cfg(test)]
 fn encode_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {

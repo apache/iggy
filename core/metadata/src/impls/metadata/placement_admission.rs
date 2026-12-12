@@ -19,7 +19,7 @@ use super::{
     IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
     resolve_acting_user_id, validate_partitions_limit,
 };
-use crate::impls::placement::PlacementCounts;
+use crate::impls::placement::{PlacementCounts, draining_nodes};
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
@@ -385,9 +385,10 @@ where
         }
         let racks = streams.read(|inner| {
             self.placement.borrow().racks_with(
-                inner.cluster.bound_nodes().filter_map(|admission| {
-                    Some((admission.slot.get(), admission.rack.as_deref()?))
-                }),
+                inner
+                    .cluster
+                    .bound_nodes()
+                    .map(|admission| (admission.slot.get(), admission.rack.as_deref())),
             )
         });
         Some(PlacementContext {
@@ -458,9 +459,10 @@ where
             let stream = inner.resolve_stream_id(stream_id)?;
             let topic = inner.resolve_topic_id(stream, topic_id)?;
             let topic = inner.items.get(stream)?.topics.get(topic)?;
-            Some(topic.effective_replication_factor(inner.cluster.static_roster_size()))
+            let factor = topic.effective_replication_factor(inner.cluster.static_roster_size());
+            Some((factor, draining_nodes(inner)))
         });
-        let Some(factor) = committed else {
+        let Some((factor, draining)) = committed else {
             let creating_topic = self
                 .pending_placement_headers()?
                 .iter()
@@ -471,6 +473,16 @@ where
                 Ok(None)
             };
         };
+        if factor.is_none() && draining != 0 {
+            let nodes = self
+                .static_roster
+                .get()
+                .or_else(|| self.consensus.as_ref().map(VsrConsensus::replica_count))
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if draining.trailing_zeros() < u32::from(nodes) {
+                return Err(IggyError::TransientNotAccepted);
+            }
+        }
         factor
             .map(|factor| u8::try_from(factor).map_err(|_| IggyError::InvalidReplicationFactor))
             .transpose()

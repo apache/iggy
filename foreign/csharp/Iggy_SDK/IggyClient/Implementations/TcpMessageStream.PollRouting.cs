@@ -1003,10 +1003,19 @@ public sealed partial class TcpMessageStream
             throw;
         }
 
-        RemoveFetchRoutes(streamId, topicId, fetched.Sections
-            .Where(section => section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
+        List<uint>? failed = null;
+        foreach (var section in fetched.Sections)
+        {
+            if (section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
                 or (uint)VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
-            .Select(section => section.PartitionId));
+            {
+                (failed ??= []).Add(section.PartitionId);
+            }
+        }
+        if (failed is not null)
+        {
+            RemoveFetchRoutes(streamId, topicId, failed);
+        }
 
         return fetched;
     }

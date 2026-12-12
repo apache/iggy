@@ -79,8 +79,12 @@ export const GET_CLUSTER_MEMBERS = {
 
 export const GET_CLUSTER_OPERATION = {
   code: COMMAND_CODE.GetClusterOperation,
-  serialize: ({ selector = 'active', ...query }: GetClusterOperation = {}) =>
-    Buffer.concat([selectorBytes(selector), serializePageQuery(COMMAND_CODE.GetClusterOperation, query)]),
+  serialize: (options: GetClusterOperation = {}) => {
+    if ('request' in options || 'operation' in options)
+      throw responseError(COMMAND_CODE.GetClusterOperation, INVALID_COMMAND, 'put request or operation inside selector');
+    const { selector = 'active', ...query } = options;
+    return Buffer.concat([selectorBytes(selector), serializePageQuery(COMMAND_CODE.GetClusterOperation, query)]);
+  },
   deserialize: (response: CommandResponse): ClusterOperation =>
     deserializeClusterOperation(response.data, response.protocolVersion)
 };

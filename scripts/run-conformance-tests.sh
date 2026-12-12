@@ -341,12 +341,25 @@ else
   esac
 fi
 
+no_quorum_client="$NO_QUORUM_ADDRESS"
+previous=""
+for argument in "$@"; do
+  if [[ "$previous" == "--transport" || "$argument" == --transport=* ]]; then
+    case "${argument#--transport=}" in
+      http) no_quorum_client="$HOST:13003" ;;
+      quic) no_quorum_client="$HOST:18083" ;;
+      websocket) no_quorum_client="$HOST:18073" ;;
+    esac
+  fi
+  previous="$argument"
+done
+
 mkdir -p "$REPORTS_DIR"
 status=0
 "$CONFORMANCE" run \
   --tests conformance/tests \
   --server "$SINGLE_ADDRESS" \
-  --no-quorum "$NO_QUORUM_ADDRESS" \
+  --no-quorum "$no_quorum_client" \
   --leader "$LEADER_ADDRESS" \
   --follower "$FOLLOWER_ADDRESS" \
   --cluster-proxy-host "$PROXY_HOST" \

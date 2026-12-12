@@ -204,7 +204,7 @@ where
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
             (self.pinned_slots.get(), &request.action)
             && self.mux_stm.streams().read(|inner| {
-                !inner.cluster.requests.contains_key(&request.request_id)
+                !inner.cluster.has_request(request.request_id)
                     && promotion.nodes.iter().any(|node| {
                         inner
                             .cluster

@@ -1926,6 +1926,35 @@ describe('VSR client socket', () => {
     }
   });
 
+  it('redials the advertised endpoint of the original node after the roster grows', async () => {
+    const original = await startVsrServer((frame, socket) => singleNodeHandler(original.port)(frame, socket));
+    const follower = await startVsrServer((frame, socket) => singleNodeHandler(follower.port)(frame, socket));
+    let clustered = false;
+    const seed = await startVsrServer((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata) {
+        const nodes = [{ port: original.port, replicaId: 0, role: 0 }];
+        if (clustered) nodes.push({ port: follower.port, replicaId: 1, role: 1 });
+        socket.write(replyFrame(frame, Operation.NonReplicated, metadataBody(nodes)));
+        return;
+      }
+      singleNodeHandler(seed.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(seed.port), heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 1, maxRetries: 3 } });
+    try {
+      await client.authenticate(vsrConfig(seed.port).credentials);
+      assert.equal(client.connectionInfo().serverAddress, `127.0.0.1:${seed.port}`);
+      clustered = true;
+      await client['refreshRoster'](Date.now() + 2000, new AbortController().signal);
+      assert.equal(client.connectionInfo().serverAddress, `127.0.0.1:${original.port}`);
+      for (const socket of seed.sockets) socket.destroy();
+      await waitUntil(() => countCommand(original, COMMAND_CODE.BindSession) === 1);
+    } finally {
+      client.destroy();
+      await Promise.all([original.close(), follower.close(), seed.close()]);
+    }
+  });
+
   it('keeps a login alive when the session dies mid-poll', async () => {
     let rosterReads = 0;
     const server = await startVsrServer((frame, socket) => {

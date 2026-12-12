@@ -1003,7 +1003,7 @@ impl ClusterState {
         let mut bound_endpoints = BTreeSet::new();
         let mut certificates = BTreeSet::new();
         for admission in self.admissions.values() {
-            let Some(endpoint) = admission.endpoint.replica_endpoint() else {
+            let Some(endpoint) = admission.endpoint.replica_target() else {
                 return Err(SnapshotError::InvalidState(
                     "invalid admission replica endpoint",
                 ));
@@ -1057,13 +1057,13 @@ impl ClusterState {
         if taken & (1 << slot.get()) != 0 {
             return Err(ManageClusterResult::NodeConflict);
         }
-        let endpoint = ClusterNodeEndpoint::from(admission.endpoint.clone());
+        let mut endpoint = ClusterNodeEndpoint::from(admission.endpoint.clone());
         let address = endpoint
-            .replica_endpoint()
+            .replica_target()
             .ok_or(ManageClusterResult::InvalidCommand)?;
         if self
             .admitted_nodes(now_us)
-            .any(|admitted| admitted.endpoint.replica_endpoint() == Some(address))
+            .any(|admitted| admitted.endpoint.replica_target().as_ref() == Some(&address))
         {
             return Err(ManageClusterResult::NodeConflict);
         }
@@ -1078,6 +1078,7 @@ impl ClusterState {
             self.requests
                 .retain(|_, record| record.operation_id != oldest);
         }
+        endpoint.ip = address.host().to_string();
         let record = AdmissionRecord {
             operation_id: metadata_op,
             request_id,
@@ -1118,6 +1119,11 @@ impl ClusterState {
         Ok(operation_id)
     }
 
+    pub(crate) fn has_request(&self, request_id: u128) -> bool {
+        self.requests.contains_key(&request_id)
+            || self.activation.operation_of_request(request_id).is_some()
+    }
+
     pub(crate) fn admit_replacement(
         &self,
         resolved: &ManageClusterResolvedRequest,
@@ -1125,7 +1131,7 @@ impl ClusterState {
         partitions: &StreamsInner,
     ) -> Result<(), IggyError> {
         if resolved.request.expected_revision == self.revision
-            && !self.requests.contains_key(&resolved.request.request_id)
+            && !self.has_request(resolved.request.request_id)
             && self.stores_copies(spare, resolved.static_roster, partitions)
         {
             return Err(IggyError::ClusterSpareInUse);
@@ -1140,9 +1146,7 @@ impl ClusterState {
         partitions: &StreamsInner,
     ) -> Result<(), IggyError> {
         let request = &resolved.request;
-        if self.requests.contains_key(&request.request_id)
-            || request.expected_revision != self.revision
-        {
+        if self.has_request(request.request_id) || request.expected_revision != self.revision {
             return Ok(());
         }
         let Ok(subject) = partitions.move_subject(movement, resolved.static_roster) else {
@@ -1156,11 +1160,14 @@ impl ClusterState {
         }
         if target & self.retired_static_slots() != 0
             || movement.target_nodes.iter().any(|&node| {
-                incoming & resolved.static_roster & node_mask(&[node]) != 0
-                    && !self.is_metadata_voter(node)
-                    && !self
-                        .bound_nodes()
-                        .any(|admission| admission.slot.get() == node)
+                let bit = node_mask(&[node]);
+                incoming & bit != 0
+                    && (self.removed_metadata_voter(node).is_some()
+                        || (resolved.static_roster & bit != 0
+                            && !self.is_metadata_voter(node)
+                            && !self
+                                .bound_nodes()
+                                .any(|admission| admission.slot.get() == node)))
             })
         {
             return Err(IggyError::ClusterNodeStorageUnknown);
@@ -1278,6 +1285,9 @@ impl ClusterState {
             || node_mask(&promotion.nodes).count_ones() as usize != promotion.nodes.len()
         {
             return Err(ManageClusterResult::InvalidCommand);
+        }
+        if node_mask(&promotion.nodes) & self.leaving_nodes() != 0 {
+            return Err(ManageClusterResult::OperationActive);
         }
         for node in &promotion.nodes {
             if source.members.contains(node) {

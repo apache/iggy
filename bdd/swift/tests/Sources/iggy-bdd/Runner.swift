@@ -69,10 +69,7 @@ final class World: @unchecked Sendable {
     var maintenance: ClusterMutation?
     var serverAddress: String?
     var client: IggyClient?
-    /// The outcome of the last call a step made to see it fail.
-    var lastError: (any Error)?
 
-    var lastRawResponse: [UInt8]?
     var lastStreamID: UInt32?
     var lastTopicID: UInt32?
 

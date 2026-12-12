@@ -55,6 +55,23 @@ const RETRY_PAUSE_MAX: Duration = Duration::from_millis(500);
 /// is still missing this long after it is lost.
 const FETCH_REPLY_SLACK: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RosterRefresh {
+    Available,
+    Used,
+    Confirmed(SocketAddr),
+}
+
+impl RosterRefresh {
+    const fn for_batch(nodes_known: bool) -> Self {
+        if nodes_known {
+            Self::Available
+        } else {
+            Self::Used
+        }
+    }
+}
+
 /// A client of one peer cluster, for one shard.
 ///
 /// The link is not `Send`: the thread that creates it makes every call, and
@@ -366,14 +383,14 @@ impl PeerLink {
     ) -> Vec<Result<PartitionRoute, LinkError>> {
         let keys = keys.into_iter();
         let mut routes = Vec::with_capacity(keys.size_hint().0);
-        let deadline = self.deadline();
-        let mut refreshed = !self.inner.nodes_known.get();
+        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
         let mut roster = None;
         for key in keys {
             if let Some(route) = self.cached_route(&key) {
                 routes.push(Ok(route));
                 continue;
             }
+            let deadline = self.deadline();
             if roster.is_none() {
                 roster = Some(self.ensure_nodes(deadline).await);
             }
@@ -411,7 +428,7 @@ impl PeerLink {
             )));
         }
         let deadline = self.deadline();
-        let mut refreshed = !self.inner.nodes_known.get();
+        let mut refreshed = RosterRefresh::for_batch(self.inner.nodes_known.get());
         self.ensure_nodes(deadline).await?;
         let mut partitions = Vec::with_capacity(request.targets.len());
         let mut groups: Vec<FetchGroup> = Vec::new();
@@ -429,8 +446,10 @@ impl PeerLink {
                 }
             };
             partitions.push(None);
-            if !refreshed && self.replica_node(route.primary_replica).is_none() {
-                refreshed = true;
+            if refreshed == RosterRefresh::Available
+                && self.replica_node(route.primary_replica).is_none()
+            {
+                refreshed = RosterRefresh::Used;
                 self.try_refresh_nodes(deadline).await;
             }
             let wire = target.to_wire(target.incarnation.unwrap_or(route.incarnation));
@@ -717,7 +736,7 @@ impl PeerLink {
             return Ok(route);
         }
         self.ensure_nodes(deadline).await?;
-        let mut refreshed = false;
+        let mut refreshed = RosterRefresh::Available;
         self.lookup_route(key, deadline, &mut refreshed).await
     }
 
@@ -725,7 +744,7 @@ impl PeerLink {
         &self,
         key: &PartitionKey,
         deadline: Instant,
-        refreshed: &mut bool,
+        refreshed: &mut RosterRefresh,
     ) -> Result<PartitionRoute, LinkError> {
         if let Some(route) = self.cached_route(key) {
             return Ok(route);
@@ -744,6 +763,7 @@ impl PeerLink {
         let leader = self.inner.leader.get();
         // No node named a primary that the link can use: the route settles.
         let mut last = LinkError::NotPrimary;
+        let mut unconfirmed_miss = false;
         for node in candidates {
             let connection = match self.connection(&node).await {
                 Ok(connection) => connection,
@@ -801,17 +821,16 @@ impl PeerLink {
                 Err(LinkError::Rejected(IggyError::EpochRoutesRequired)) if legacy => {
                     last = LinkError::NotPrimary;
                 }
-                Err(LinkError::Rejected(error)) if leader == Some(node.address) => {
-                    if is_namespace_miss(&error) {
-                        if !*refreshed {
-                            *refreshed = true;
-                            self.try_refresh_nodes(deadline).await;
+                Err(LinkError::Rejected(error)) if is_namespace_miss(&error) => {
+                    if self.inner.leader.get() == Some(node.address) {
+                        if self.confirm_leader(node.address, deadline, refreshed).await {
+                            return Err(LinkError::Rejected(error));
                         }
-                        if self.inner.leader.get() != Some(node.address) {
-                            last = LinkError::NotPrimary;
-                            continue;
-                        }
+                        unconfirmed_miss = true;
                     }
+                    last = LinkError::NotPrimary;
+                }
+                Err(LinkError::Rejected(error)) if leader == Some(node.address) => {
                     return Err(LinkError::Rejected(error));
                 }
                 Err(error @ (LinkError::Permission(_) | LinkError::Protocol(_))) => {
@@ -820,13 +839,32 @@ impl PeerLink {
                 Err(error) => last = error,
             }
         }
-        if matches!(
-            last,
-            LinkError::Unreachable | LinkError::ConnectionLost | LinkError::NotPrimary
-        ) {
+        if !unconfirmed_miss
+            && matches!(
+                last,
+                LinkError::Unreachable | LinkError::ConnectionLost | LinkError::NotPrimary
+            )
+        {
             self.inner.nodes_known.set(false);
         }
         Err(last)
+    }
+
+    async fn confirm_leader(
+        &self,
+        address: SocketAddr,
+        deadline: Instant,
+        refreshed: &mut RosterRefresh,
+    ) -> bool {
+        if *refreshed == RosterRefresh::Available {
+            *refreshed = RosterRefresh::Used;
+            if self.refresh_nodes_until(deadline).await.is_ok()
+                && let Some(primary) = self.inner.leader.get()
+            {
+                *refreshed = RosterRefresh::Confirmed(primary);
+            }
+        }
+        *refreshed == RosterRefresh::Confirmed(address) && self.inner.leader.get() == Some(address)
     }
 
     fn route_candidates(&self, key: &PartitionKey, fence: u64) -> Vec<Rc<Node>> {

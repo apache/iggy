@@ -3827,6 +3827,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
             | IggyError::ClusterNodeStorageUnknown
             | IggyError::ClusterSpareInUse
             | IggyError::ClusterVoterCertificateUnpinned
+            | IggyError::InvalidReplicationFactor
             | IggyError::FeatureUnavailable
             | IggyError::InvalidConfiguration
             | IggyError::PartitionsLimitReached

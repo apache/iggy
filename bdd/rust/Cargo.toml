@@ -27,7 +27,6 @@ publish = false
 bdd = []
 
 [dev-dependencies]
-bytes = { workspace = true }
 cucumber = { workspace = true }
 futures = { workspace = true }
 iggy = { workspace = true }
@@ -38,11 +37,6 @@ tokio = { workspace = true }
 # Besides that, those tests are executed in the CI pipeline.
 [[test]]
 name = "cluster_scaling"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "raw_command"
 harness = false
 required-features = ["bdd"]
 

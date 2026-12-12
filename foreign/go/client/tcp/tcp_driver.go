@@ -256,6 +256,7 @@ func (c *IggyTcpClient) driveRetained(ctx context.Context, ticket *laneTicket) (
 func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOperation, ticket *laneTicket, uncertain, mutation bool) (response []byte, err error) {
 	retain := false
 	rosterRefreshed := false
+	routeInvalidated := false
 	notPrimarySeen := false
 	lookupDelay := replayInterval
 	progress := isProgressPoll(operation.code, operation.frame.data[vsr.HeaderSize:])
@@ -338,6 +339,10 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 				if link == nil && !rosterRefreshed {
 					rosterRefreshed = c.refreshRoster(ctx, c.links.any()) == nil
 					link = c.links.replica(route.primary)
+				}
+				if link == nil && rosterRefreshed && !routeInvalidated && c.links.routeUnavailable(route.primary) {
+					c.polls.invalidate(route, false)
+					routeInvalidated = true
 				}
 			}
 		} else if operation.replica != nil {

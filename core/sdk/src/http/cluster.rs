@@ -250,7 +250,8 @@ mod tests {
             expected_revision: 12,
             operation_id: 12,
         };
-        client
+        let cluster: &dyn ClusterClient = &client;
+        cluster
             .cancel_cluster_operation(&cancellation)
             .await
             .expect("cancelled");

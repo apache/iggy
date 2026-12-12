@@ -42,17 +42,6 @@ func TestFeatures(t *testing.T) {
 			},
 		})
 	}
-	if feature == "all" || feature == "raw_command" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initRawCommandScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/raw_command.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
 
 	if feature == "all" || feature == "deferred_polling" {
 		suites = append(suites, godog.TestSuite{

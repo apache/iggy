@@ -86,11 +86,12 @@ pub trait ClusterClient {
         deprecated,
         reason = "forward to existing ClusterClient implementations"
     )]
-    async fn cancel_cluster_operation(
-        &self,
-        cancellation: &CancelClusterOperation,
-    ) -> Result<ClusterMutation, IggyError> {
-        self.cancel_cluster_admission(cancellation).await
+    fn cancel_cluster_operation<'a>(
+        &'a self,
+        cancellation: &'a CancelClusterOperation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ClusterMutation, IggyError>> + Send + 'a>>
+    {
+        self.cancel_cluster_admission(cancellation)
     }
     /// Alias for [`Self::cancel_cluster_operation`].
     #[deprecated(note = "use cancel_cluster_operation")]

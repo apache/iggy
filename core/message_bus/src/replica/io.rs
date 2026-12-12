@@ -195,7 +195,7 @@ pub async fn start_on_shard_zero(
     wss_listen_addr: Option<SocketAddr>,
     wss_credentials: Option<TlsServerCredentials>,
     self_id: u8,
-    peers: Vec<(u8, SocketAddr)>,
+    peers: Vec<(u8, iggy_common::ReplicaEndpoint)>,
     on_accepted_replica: AcceptedReplicaFn,
     on_dialed_replica: DialedReplicaFn,
     on_accepted_client: AcceptedClientFn,

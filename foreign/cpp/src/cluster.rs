@@ -18,7 +18,6 @@
 use crate::{RUNTIME, client::Client, ffi};
 use iggy::prelude::*;
 use iggy_common::Page;
-use std::fmt::Write;
 use std::future::Future;
 use std::str::FromStr;
 
@@ -57,12 +56,7 @@ pub fn derive_join_grant_verifier_from_secret(
         return Err(IggyError::InvalidFormat.to_string());
     }
     let id = u128::from_str_radix(cluster_id, 16).map_err(|error| error.to_string())?;
-    let verifier = secret.0.verifier(id);
-    let mut encoded = String::with_capacity(verifier.as_bytes().len() * 2);
-    for byte in verifier.as_bytes() {
-        write!(encoded, "{byte:02x}").map_err(|error| error.to_string())?;
-    }
-    Ok(encoded)
+    Ok(secret.0.verifier(id).expose_hex())
 }
 
 fn optional<T>(mut values: Vec<T>) -> Result<Option<T>, IggyError> {

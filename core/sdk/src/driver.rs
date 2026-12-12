@@ -1102,9 +1102,12 @@ impl OperationDriver {
             (Some(partition), Some(route)) => {
                 self.routes()
                     .failed(&route, partition.key.partition_id, route.primary_replica);
-                if !call.roster_read {
+                let destination = (route.primary_replica, route.configuration_epoch);
+                if call.refreshed_route != Some(destination) {
                     if let Ok(link) = self.links.link(Target::MetadataPrimary) {
-                        call.roster_read = self.read_roster(&link, call.deadline).await;
+                        if self.read_roster(&link, call.deadline).await {
+                            call.refreshed_route = Some(destination);
+                        }
                     } else {
                         self.find_metadata_primary(call.deadline).await;
                     }
@@ -1592,6 +1595,7 @@ struct Call {
     replica: Option<u8>,
     /// A call to a replica the roster did not name read the roster once.
     roster_read: bool,
+    refreshed_route: Option<(u8, u64)>,
     started: Instant,
     deadline: Instant,
     ticket: Option<LaneTicket>,
@@ -1810,6 +1814,7 @@ impl Call {
             partition,
             replica,
             roster_read: false,
+            refreshed_route: None,
             started: Instant::now(),
             deadline,
             ticket: None,

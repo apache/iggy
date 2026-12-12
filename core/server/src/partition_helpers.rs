@@ -262,39 +262,40 @@ impl GroupPlacement {
         } else {
             partition.configuration(nodes)?
         };
-        let singleton_cut = transition.and_then(|record| {
-            if let MovePhase::CutCommitted {
-                cut_op,
-                cut_checksum,
-                ..
-            } = record.phase
-                && record.target.members.len() == 1
-            {
-                Some(SingletonCut {
+        let (singleton_cut, transition) = match transition.map(|record| (record, record.phase)) {
+            Some((record, MovePhase::Staging)) => (
+                None,
+                Some((
+                    AuthorizedTransition {
+                        target: GroupConfiguration::try_from(&record.target)?,
+                        cut_committed: false,
+                    },
+                    None,
+                )),
+            ),
+            Some((
+                record,
+                MovePhase::CutCommitted {
+                    target_view,
+                    cut_op,
+                    cut_checksum,
+                    ..
+                },
+            )) => (
+                (record.target.members.len() == 1).then_some(SingletonCut {
                     operation: record.operation_id,
                     op: cut_op,
                     checksum: cut_checksum,
-                })
-            } else {
-                None
-            }
-        });
-        let transition = match transition.map(|record| (record, record.phase)) {
-            Some((record, MovePhase::Staging)) => Some((
-                AuthorizedTransition {
-                    target: GroupConfiguration::try_from(&record.target)?,
-                    cut_committed: false,
-                },
-                None,
-            )),
-            Some((record, MovePhase::CutCommitted { target_view, .. })) => Some((
-                AuthorizedTransition {
-                    target: GroupConfiguration::try_from(&record.target)?,
-                    cut_committed: true,
-                },
-                Some(target_view),
-            )),
-            _ => None,
+                }),
+                Some((
+                    AuthorizedTransition {
+                        target: GroupConfiguration::try_from(&record.target)?,
+                        cut_committed: true,
+                    },
+                    Some(target_view),
+                )),
+            ),
+            _ => (None, None),
         };
         Ok(Self {
             committed,
@@ -382,6 +383,25 @@ impl GroupPlacement {
                 })
             }
             RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
+        }
+    }
+
+    /// Resolve a singleton move after the local WAL reopens.
+    #[must_use]
+    pub fn recover_group(
+        &self,
+        resolved: ResolvedGroup,
+        persistence: &PartitionPersistence,
+    ) -> ResolvedGroup {
+        if let Some(cut) = self.singleton_cut
+            && let Some((transition, view)) = self.transition
+            && resolved.learners.is_some()
+            && (persistence.checksum(cut.op) == Some(cut.checksum)
+                || persistence.checkpoint_op() > cut.op)
+        {
+            ResolvedGroup::voter(&transition.target, view)
+        } else {
+            resolved
         }
     }
 
@@ -1501,7 +1521,9 @@ async fn load_partition(
     // regress persisted `base_timestamp`.
 
     let segment_checkpoint = recovered_persistence.0.segment_checkpoint();
-    let history_published = !first_initialization && recovered_persistence.0.recovered_frontier();
+    let history_published = !first_initialization
+        && recovered_persistence.0.recovered_frontier()
+        && (!unbuilt_learner || recovered_persistence.0.head() != 0);
     // A retry of a failed first build finds that build's frontier and waits for
     // every other member like a restart, so one absent member stalls the group.
     // Accepted: the case is rare, and no in-process record says who wrote it.
@@ -1537,6 +1559,9 @@ async fn load_partition(
     .await?;
 
     open_partition_persistence(&mut partition, config, Some(recovered_persistence)).await?;
+    if unbuilt_learner {
+        partition.consensus().set_recovery_election_allowed(false);
+    }
     if let Some(lost) = lost_chain {
         settle_lost_chain(&partition, &partition_dir, &lost, store_view).await?;
     }
@@ -1596,14 +1621,24 @@ async fn check_loaded_history(
     first_initialization: bool,
 ) -> Result<bool, ServerError> {
     let namespace = load.namespace;
-    let staging_learner = placement.stages(load.self_replica_id);
-    let unbuilt_learner = staging_learner
-        && !journal::PartitionPrepareJournal::has_published_frontier(wal_directory)
+    let unbuilt_learner = if placement.stages(load.self_replica_id) {
+        let head = journal::PartitionPrepareJournal::published_head(wal_directory)
             .await
             .map_err(|source| ServerError::PartitionPrepareWalIo {
                 dir: wal_directory.to_path_buf(),
                 source,
             })?;
+        head.is_none_or(|op| op == 0)
+            && mark_history_pending(
+                load.config,
+                namespace,
+                load.partition_metadata.created_revision,
+                head.is_none(),
+            )
+            .await?
+    } else {
+        false
+    };
     // Before the prepare WAL opens and recreates the `.log` its frontier ends
     // in: the refusal holds only while no `.log` stands in the directory, and
     // the store may extend a local log backwards but never stands in for one.
@@ -1684,16 +1719,7 @@ async fn load_consensus(
         wal_directory,
     )
     .await?;
-    let resolved = if let Some(cut) = placement.singleton_cut
-        && let Some((transition, view)) = placement.transition
-        && resolved.learners.is_some()
-        && (recovered.0.checksum(cut.op) == Some(cut.checksum)
-            || recovered.0.checkpoint_op() > cut.op)
-    {
-        ResolvedGroup::voter(&transition.target, view)
-    } else {
-        resolved
-    };
+    let resolved = placement.recover_group(resolved, &recovered.0);
     let staging_learner = resolved.learners.is_some();
     let view_floor = resolved.view_floor;
 
@@ -1729,13 +1755,9 @@ async fn load_consensus(
     )?;
     consensus.set_recovery_election_allowed(first_initialization && !staging_learner);
     let pending = (replica_count > 1 || staging_learner)
-        && mark_history_pending(
-            config,
-            namespace,
-            partition_metadata.created_revision,
-            unbuilt_learner,
-        )
-        .await?;
+        && (unbuilt_learner
+            || history_record_pending(config, namespace, partition_metadata.created_revision)
+                .await?);
     consensus.set_copy_history(consensus::CopyHistory::from_storage(
         !pending,
         !staging_learner

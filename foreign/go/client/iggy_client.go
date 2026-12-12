@@ -18,6 +18,8 @@
 package client
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -63,7 +65,6 @@ func WithLogger(logger *slog.Logger) Option {
 
 type IggyClient struct {
 	iggcon.Client
-	iggcon.ClusterClient
 }
 
 // Unwrap is the client of the protocol, which a reader.PartitionReader reads through.
@@ -86,5 +87,69 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	default:
 		return nil, fmt.Errorf("unknown protocol type: %v", opts.protocol)
 	}
-	return &IggyClient{Client: cli, ClusterClient: cli}, nil
+	return &IggyClient{Client: cli}, nil
+}
+
+func (c *IggyClient) GetClusterMembersPage(ctx context.Context, query iggcon.PageQuery) (*iggcon.ClusterMembers, error) {
+	cluster, ok := c.Client.(iggcon.ClusterClient)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return cluster.GetClusterMembersPage(ctx, query)
+}
+
+func (c *IggyClient) GetClusterOperation(ctx context.Context, selector iggcon.ClusterOperationSelector, query iggcon.PageQuery) (*iggcon.ClusterOperation, error) {
+	cluster, ok := c.Client.(iggcon.ClusterClient)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return cluster.GetClusterOperation(ctx, selector, query)
+}
+
+func clusterMutation[T any](ctx context.Context, transport iggcon.Client, request T, call func(iggcon.ClusterClient, context.Context, T) (*iggcon.ClusterMutation, error)) (*iggcon.ClusterMutation, error) {
+	cluster, ok := transport.(iggcon.ClusterClient)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return call(cluster, ctx, request)
+}
+
+func (c *IggyClient) AdmitClusterNode(ctx context.Context, request iggcon.AdmitClusterNode) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.AdmitClusterNode)
+}
+
+func (c *IggyClient) CancelClusterOperation(ctx context.Context, request iggcon.CancelClusterOperation) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.CancelClusterOperation)
+}
+
+func (c *IggyClient) MoveClusterPartition(ctx context.Context, request iggcon.MoveClusterPartition) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.MoveClusterPartition)
+}
+
+func (c *IggyClient) EvacuateClusterNode(ctx context.Context, request iggcon.EvacuateClusterNode) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.EvacuateClusterNode)
+}
+
+func (c *IggyClient) RedistributeClusterNodes(ctx context.Context, request iggcon.RedistributeClusterNodes) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.RedistributeClusterNodes)
+}
+
+func (c *IggyClient) ReplaceClusterNode(ctx context.Context, request iggcon.ReplaceClusterNode) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.ReplaceClusterNode)
+}
+
+func (c *IggyClient) MaintainClusterNode(ctx context.Context, request iggcon.MaintainClusterNode) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.MaintainClusterNode)
+}
+
+func (c *IggyClient) PromoteMetadataVoters(ctx context.Context, request iggcon.PromoteMetadataVoters) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.PromoteMetadataVoters)
+}
+
+func (c *IggyClient) RemoveMetadataVoter(ctx context.Context, request iggcon.RemoveMetadataVoter) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.RemoveMetadataVoter)
+}
+
+func (c *IggyClient) ActivateRelease(ctx context.Context, request iggcon.ActivateRelease) (*iggcon.ClusterMutation, error) {
+	return clusterMutation(ctx, c.Client, request, iggcon.ClusterClient.ActivateRelease)
 }

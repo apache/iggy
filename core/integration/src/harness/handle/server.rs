@@ -1043,12 +1043,20 @@ impl ServerHandle {
         Ok(joiner)
     }
 
-    /// The replica address of a node built by [`Self::joiner`].
+    /// The logical join destination, including names with no local DNS record.
+    #[must_use]
+    pub fn join_target(&self) -> Option<iggy_common::ReplicaEndpoint> {
+        const KEY: &str = "IGGY_CLUSTER_JOIN_ENDPOINT";
+        self.env(KEY)
+            .or_else(|| self.envs.get(KEY).map(String::as_str))?
+            .parse()
+            .ok()
+    }
+
+    /// Literal address reserved for a joiner before a DNS override.
     #[must_use]
     pub fn join_endpoint(&self) -> Option<SocketAddr> {
-        self.envs
-            .get("IGGY_CLUSTER_JOIN_ENDPOINT")
-            .and_then(|address| address.parse().ok())
+        self.join_target()?.socket()
     }
 
     /// Set a pre-reserved port reserver (used by cluster builder).

@@ -148,24 +148,14 @@ where
     let streams = metadata.mux_stm.streams();
     let (now_us, now) = (shard.bus.realtime_micros(), shard.bus.monotonic_now());
     // Only the metadata primary holds fresh evidence to plan and assess with.
-    let context = (evidence.observer_role == WireObserverRole::Primary)
-        .then(|| {
-            let available = evidence
-                .nodes
-                .iter()
-                .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
-                .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
-                .fold(0, |mask, bit| mask | bit);
-            metadata.placement_context(available)
-        })
-        .flatten();
+    let context = evidence.placement.as_deref();
     streams.read(|inner| {
         operation_response(
             inner,
             evidence,
             inner.stats_registry.directory(),
             request,
-            context.as_ref(),
+            context,
             (now_us, now),
         )
     })
@@ -239,6 +229,7 @@ where
             configuration_epoch: 0,
             nodes: Vec::new(),
             activation_readiness_blocker: None,
+            placement: None,
         });
     };
     let metadata_role = if consensus.is_learner() {
@@ -266,6 +257,20 @@ where
     );
     if metadata_role == WireObserverRole::Primary {
         evidence.activation_readiness_blocker = shard.release_activation_readiness_blocker();
+        let metadata = shard.plane.metadata();
+        if metadata
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.active_placements().next().is_some())
+        {
+            let available = evidence
+                .nodes
+                .iter()
+                .filter(|node| node.ready && node.reachability == WireReachability::Reachable)
+                .filter_map(|node| 1_u32.checked_shl(u32::from(node.node)))
+                .fold(0, |mask, bit| mask | bit);
+            evidence.placement = metadata.placement_context(available).map(Box::new);
+        }
     }
     Ok(evidence)
 }
@@ -302,6 +307,7 @@ fn observed_evidence(
         configuration_epoch,
         nodes,
         activation_readiness_blocker: None,
+        placement: None,
     }
 }
 
@@ -385,7 +391,9 @@ fn members_response(
         let node = admission.slot.get();
         let (intent, role) = if voters.is_some() && is_voter(node) {
             (WireMemberIntent::Voter, WireCommittedRole::Voter)
-        } else if admission.state == AdmissionState::Bound {
+        } else if admission.state == AdmissionState::Bound
+            && cluster.removed_metadata_voter(node).is_none()
+        {
             (WireMemberIntent::Learner, WireCommittedRole::Learner)
         } else {
             (WireMemberIntent::Learner, WireCommittedRole::None)
@@ -1181,7 +1189,8 @@ mod tests {
         let node = |replica_id: u8| {
             ResolvedClusterNode::try_from(ClusterNodeConfig {
                 name: format!("node-{replica_id}"),
-                ip: format!("10.0.0.{}", replica_id + 1),
+                ip: Some(format!("10.0.0.{}", replica_id + 1)),
+                hostname: None,
                 advertised_address: None,
                 advertised_addresses: Vec::new(),
                 replica_id,
@@ -1371,6 +1380,71 @@ mod tests {
             (9, WireMemberIntent::Learner, WireCommittedRole::None)
         );
         assert_eq!(rest.members.next, None);
+    }
+
+    #[test]
+    fn given_a_removed_voter_with_an_old_binding_when_listing_members_should_show_no_role() {
+        let mut cluster = admitted_cluster();
+        let admission = cluster.admissions.get_mut(&30).unwrap();
+        admission.state = AdmissionState::Bound;
+        admission.bound_incarnation = StorageIncarnation::from(77);
+        let evidence = observed_evidence(
+            1,
+            0,
+            VIEW,
+            0,
+            WireObserverRole::Primary,
+            &[],
+            Instant::now(),
+        );
+        let role = |cluster: &ClusterState| {
+            members_response(
+                &roster(),
+                cluster,
+                &evidence,
+                &GetClusterMembersRequest {
+                    page: WirePageQuery::default(),
+                },
+                NOW_US,
+            )
+            .unwrap()
+            .members
+            .items
+            .into_iter()
+            .find(|member| member.node_id == 9)
+            .unwrap()
+            .committed_role
+        };
+        assert_eq!(role(&cluster), WireCommittedRole::Learner);
+        let target = StoredConfiguration {
+            epoch: 2,
+            members: vec![0, 1, 2],
+            incarnations: [1, 2, 3].map(StorageIncarnation::from).to_vec(),
+        };
+        cluster.metadata_configuration = Some(target.clone());
+        cluster.metadata_transitions.insert(
+            40,
+            MetadataTransitionRecord {
+                operation_id: 40,
+                request_id: 6,
+                source: StoredConfiguration {
+                    epoch: 1,
+                    members: vec![0, 1, 2, 9],
+                    incarnations: [1, 2, 3, 77].map(StorageIncarnation::from).to_vec(),
+                },
+                target,
+                primary_node: 0,
+                staged_nodes: 0,
+                phase: BootstrapPhase::Confirmed {
+                    cut_op: 41,
+                    target_view: 3,
+                    confirm_op: 42,
+                },
+                created_at_us: NOW_US,
+                updated_op: 42,
+            },
+        );
+        assert_eq!(role(&cluster), WireCommittedRole::None);
     }
 
     #[test]

@@ -47,7 +47,7 @@ server:
   service:
     # -- Service type for the server
     type: ClusterIP
-    # -- Service port for the server
+    # -- Legacy value. Configure the HTTP Service port with server.ports.http.
     port: 3000
 
   serviceMonitor:
@@ -154,22 +154,34 @@ server:
       decodingSecretKey: jwtDecodingSecret
 
   cluster:
-    # -- Enable cluster (VSR consensus) mode. One Helm release per node: every
-    # release shares the same `nodes` roster and overrides only `selfReplicaId`.
+    # -- Enable cluster (VSR consensus) mode with one release per node. Initial
+    # voters share the same `nodes` roster and override only `selfReplicaId`.
     # See the Cluster Mode section of the chart README.
     enabled: false
     # -- Cluster name, byte-identical on every node. Hashed into the on-disk
     # cluster id on first boot, so changing it later means starting from an
     # empty data directory.
     name: iggy-cluster
-    # -- Which `nodes` entry this release runs, matched against `replicaId`.
+    # -- ID in the shared roster or the reserved ID of a joining replica.
     selfReplicaId: 0
-    # -- Refuse to render a cluster node without `server.hostNetwork`. The
-    # replica listener binds the roster `ip` verbatim, which no pod owns on the
-    # cluster network, so the pod would die at boot with `CannotBindToSocket`.
-    # Set this to false only when the roster `ip` is an address the pod itself
-    # holds.
+    # -- Require host networking for a local IP literal. Disable only when
+    # the Pod owns that IP. DNS members use the Pod network by default.
     requireHostNetwork: true
+    join:
+      # -- Run an already admitted replica outside the discovery roster. Set nodes
+      # to [] when rejoining a released slot through reconfigured voters.
+      enabled: false
+      # -- Replica endpoints of the seeds in connection order.
+      seeds: []
+      # -- Admitted host:port or [IPv6]:port.
+      endpoint: ""
+      # -- Admission operation ID as a quoted decimal string.
+      operationId: ""
+      existingSecret:
+        # -- Secret for first binding. Omit only after the joiner is Ready on a retained PVC.
+        name: ""
+        # -- Key holding the admission secret.
+        key: secret
     # -- Replica-to-replica authentication on the consensus port. When enabled
     # every peer must complete an authenticated handshake or be rejected, and a
     # shared secret becomes mandatory. Enabling it on a running cluster is a
@@ -191,12 +203,8 @@ server:
         # -- Key inside that Secret holding the retiring shared secret
         previousSharedSecretKey: clusterPreviousSharedSecret
 
-    # -- Cluster roster, mirroring the server's `[[cluster.nodes]]` config.
-    # Every node runs the identical list. `ip` is the replica-plane address:
-    # this node's consensus listener binds it verbatim and every peer dials it
-    # verbatim, so it must be a literal IP that the pod itself owns. With
-    # `server.hostNetwork` that is the node IP. `ports.tcpReplica` is required
-    # on every entry; the remaining ports default to `server.ports`.
+    # -- Shared cluster roster. Each entry sets either a literal ip or a DNS
+    # hostname. tcpReplica is required. Other ports default to server.ports.
     nodes: []
     # nodes:
     #   - name: iggy-node-0
@@ -211,11 +219,10 @@ server:
     #       websocket: 8092
     #       tcpReplica: 9090
 
-  # -- Run the server pod in the host network namespace. Required for cluster
-  # mode, where the replica listener binds the roster IP verbatim.
+  # -- Share the host network for a roster that binds node IPs directly.
   hostNetwork: false
 
-  # -- Deployment update strategy. Empty lets the chart choose: `Recreate` when
+  # -- Deployment update strategy. Cluster members default to Recreate. Otherwise the chart chooses `Recreate` when
   # `hostNetwork` is set, because a rolling update would wait forever for a
   # replacement pod that cannot bind host ports the outgoing pod still holds;
   # `Recreate` when persistence is enabled, because a rolling update starts the
@@ -235,18 +242,10 @@ server:
   # `cluster.enabled` is set.
   extraArgs: []
 
-  # -- Environment variables for the server container
+  # -- Extra environment variables. Listener addresses default to a wildcard on the effective port.
   env:
     - name: RUST_LOG
       value: info
-    - name: IGGY_HTTP_ADDRESS
-      value: "0.0.0.0:3000"
-    - name: IGGY_TCP_ADDRESS
-      value: "0.0.0.0:8090"
-    - name: IGGY_QUIC_ADDRESS
-      value: "0.0.0.0:8080"
-    - name: IGGY_WEBSOCKET_ADDRESS
-      value: "0.0.0.0:8092"
 
   # -- Extra volumes for the server pod, as Kubernetes `Volume` objects, for
   # example a ConfigMap or Secret that holds a CA bundle. To trust a private
@@ -296,7 +295,7 @@ ui:
     # -- HTTP port for web UI
     http: 3050
   server:
-    # -- Iggy server endpoint (blank uses service URL)
+    # -- Browser-accessible API URL. Blank uses the internal Service URL.
     endpoint: ""
 
   service:

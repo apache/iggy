@@ -73,7 +73,10 @@ async fn lower_id_dials_higher_id_accepts() {
     bus1.track_background(l1_handle);
 
     // Both buses start their connector with the full peer list.
-    let peers = vec![(0u8, addr0), (1u8, addr1)];
+    let peers = vec![
+        (0u8, addr0.try_into().unwrap()),
+        (1u8, addr1.try_into().unwrap()),
+    ];
 
     let dial_0 = install_dialed_replicas_locally(bus0.clone(), on_message.clone());
     start_connector(

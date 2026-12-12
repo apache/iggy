@@ -56,7 +56,6 @@ cd /workspace/bdd/cpp || exit 1
 
 tags=()
 case "${BDD_FEATURE:-all}" in
-    raw_command) tags=(--tags @raw-command) ;;
     cluster_scaling) tags=(--tags @cluster-scaling) ;;
     deferred_polling) tags=(--tags @deferred-polling) ;;
 esac

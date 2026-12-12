@@ -222,7 +222,9 @@ fn given_a_moved_partition_when_its_sealed_source_reports_a_view_above_the_targe
     let moved = Streams::from(inner);
     let namespace = IggyNamespace::new(0, 0, 0);
     let (created_revision, floor) = moved.read(|inner| {
-        let partition = committed_partition(inner, namespace).expect("moved partition");
+        let partition = inner
+            .committed_partition(namespace)
+            .expect("moved partition");
         (partition.created_revision, partition.view_floor())
     });
     let mut placement = PlacementState::default();
@@ -895,6 +897,19 @@ fn given_replication_factor_when_placing_many_partitions_should_spread_primaries
 }
 
 #[test]
+fn given_a_reused_slot_when_reading_racks_should_forget_the_previous_disk() {
+    let mut placement = PlacementState::default();
+    placement.set_racks(
+        vec![Some(0), Some(1), Some(2)],
+        vec!["a".into(), "b".into(), "c".into()],
+    );
+    assert_eq!(
+        placement.racks_with([(2, None), (3, Some("a"))].into_iter()),
+        vec![Some(0), Some(1), None, Some(0)]
+    );
+}
+
+#[test]
 fn given_factor_outside_the_cluster_when_placing_should_refuse() {
     let placement = PlacementState::default();
     for factor in [0, 4] {
@@ -1413,7 +1428,8 @@ fn observe_views(
     for &((topic, partition), view) in views {
         let namespace = IggyNamespace::new(0, topic, partition);
         let configuration_epoch = streams.read(|inner| {
-            committed_partition(inner, namespace)
+            inner
+                .committed_partition(namespace)
                 .map_or(0, |partition| partition.configuration_epoch)
         });
         placement.observe(

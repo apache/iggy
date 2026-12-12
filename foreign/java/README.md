@@ -79,11 +79,9 @@ dependencies {
 
 ### Source checkout
 
-The source checkout uses client protocol 0.12.4. Build it with a matching server.
-`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use
-`CommandCode.System.BIND_SESSION` (code 15), which requires the registered
-session's private bind secret. Auxiliary poll connections reuse that session
-instead of logging in independently.
+The source checkout uses client protocol 0.12.5. Build it with a matching server. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use `CommandCode.System.BIND_SESSION` (code 15), which requires the registered session's private bind secret. Auxiliary poll connections reuse that session instead of logging in independently.
 
 Transport loss retains the logical identity and reconnect uses `BindSession`.
 A definitive stale or unauthenticated bind reply permits a fresh Register, and

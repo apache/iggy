@@ -85,11 +85,11 @@ public enum ClusterOperationKind : byte
 /// <summary>Where a cluster operation stands.</summary>
 public enum ClusterOperationState : byte
 {
-    /// <summary>Admitted, waiting for the joining node to bind its disk.</summary>
+    /// <summary>An admission awaits a disk binding or a release awaits activation.</summary>
     Pending = 1,
     /// <summary>The joining node bound its disk, which ends the admission.</summary>
     Bound = 2,
-    /// <summary>A CancelAdmission action ended the operation before the node bound its disk.</summary>
+    /// <summary>The cluster cancelled an admission, placement operation or release activation.</summary>
     Cancelled = 3,
     /// <summary>The grant expired before the joining node bound its disk.</summary>
     Expired = 4,

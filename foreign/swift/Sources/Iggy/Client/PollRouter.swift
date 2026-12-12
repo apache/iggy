@@ -16,6 +16,7 @@
 // under the License.
 
 import NIOConcurrencyHelpers
+import NIOCore
 
 /// Routes polls and consumer-offset requests to the primary of their
 /// partition, as `OperationDriver` in `core/sdk/src/driver.rs` routes its
@@ -259,6 +260,7 @@ final class PollRouter: Sendable {
         /// next lookup reads the roster again.
         var metadataPrimary: UInt8?
         var routes: [RouteKey: Route] = [:]
+        var routeOrder = CircularBuffer<(key: RouteKey, sequence: UInt64)>()
         var aliases: [ProgressKey: Set<RouteKey>] = [:]
         var sequence: UInt64 = 0
         var slots: [String: Slot] = [:]
@@ -276,6 +278,25 @@ final class PollRouter: Sendable {
             let history = ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)
             aliases[history]?.remove(key)
             if aliases[history]?.isEmpty == true { aliases.removeValue(forKey: history) }
+        }
+
+        mutating func cache(_ route: Route, for key: RouteKey, history: ProgressKey) {
+            remove(key)
+            while routes.count >= PollRouter.maxCachedRoutes, let oldest = routeOrder.popFirst() {
+                if routes[oldest.key]?.sequence == oldest.sequence { remove(oldest.key) }
+            }
+            if routeOrder.count >= 2 * PollRouter.maxCachedRoutes {
+                for _ in 0..<routeOrder.count {
+                    let entry = routeOrder.removeFirst()
+                    if routes[entry.key]?.sequence == entry.sequence { routeOrder.append(entry) }
+                }
+            }
+            aliases[history, default: []].insert(key)
+            sequence &+= 1
+            var stored = route
+            stored.sequence = sequence
+            routes[key] = stored
+            routeOrder.append((key, sequence))
         }
     }
 
@@ -315,6 +336,7 @@ final class PollRouter: Sendable {
         state.withLockedValue { state in
             state.fence = fence
             state.routes.removeAll()
+            state.routeOrder.removeAll()
             state.aliases.removeAll()
             state.slots.removeAll()
             state.nextHeartbeat = nil
@@ -1205,7 +1227,7 @@ final class PollRouter: Sendable {
                 throw IggyError(.transientNotAccepted, context: "no session is bound to route partition \(key.partitionID)")
             }
             let version = (epoch: response.configurationEpoch, view: response.view)
-            var route = Route(
+            let route = Route(
                 fence: fence, primaryReplica: response.primaryReplica, consumerSession: session, context: response.context, version: version, floor: response)
             try await validate(route, coordinator: coordinator)
             let confirmation = try state.withLockedValue { state -> Route? in
@@ -1238,15 +1260,7 @@ final class PollRouter: Sendable {
                         state.routes[alias] = known
                     }
                 }
-                if state.routes[key] != nil {
-                    state.remove(key)
-                } else if state.routes.count >= Self.maxCachedRoutes, let oldest = state.routes.min(by: { $0.value.sequence < $1.value.sequence }) {
-                    state.remove(oldest.key)
-                }
-                state.aliases[history, default: []].insert(key)
-                state.sequence &+= 1
-                route.sequence = state.sequence
-                state.routes[key] = route
+                state.cache(route, for: key, history: history)
                 return nil
             }
             guard let confirmation else { return route }

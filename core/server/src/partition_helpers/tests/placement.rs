@@ -88,7 +88,14 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
         created_op: 7,
         ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
     };
-    for (initialized, tiered_storage) in [(false, false), (true, false), (true, true)] {
+    for (initialized, tiered_storage, reopened) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, true, Some((true, false))),
+        (true, true, Some((false, false))),
+        (true, true, Some((true, true))),
+    ] {
         for cut_committed in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let config = solo_config(&root);
@@ -102,6 +109,25 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
                 record_partition_initialization(&config, namespace, metadata.created_revision)
                     .await
                     .unwrap();
+            }
+            if let Some((pending, nonempty)) = reopened {
+                mark_history_pending(&config, namespace, metadata.created_revision, pending)
+                    .await
+                    .unwrap();
+                let wal = Path::new(&directory).join("prepares-7");
+                let mut journal = journal::PartitionPrepareJournal::open(
+                    &wal,
+                    namespace.inner(),
+                    metadata.created_revision,
+                )
+                .await
+                .unwrap();
+                if nonempty {
+                    journal
+                        .append(send_prepare(&config, 1, 0, 0).into_frozen())
+                        .await
+                        .unwrap();
+                }
             }
             let (loaded, _) = load_partition_or_fence(
                 PartitionLoad {
@@ -129,6 +155,11 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
             )
             .await
             .unwrap();
+            if reopened.is_some_and(|(pending, nonempty)| !pending || nonempty) {
+                assert!(partitions.is_tombstoned(&namespace));
+                assert!(loaded.is_none());
+                continue;
+            }
             assert!(!partitions.is_tombstoned(&namespace));
             let learner = loaded.expect("staging learner");
             assert!(learner.consensus().is_learner());
@@ -184,6 +215,36 @@ async fn given_a_singleton_target_after_cut_when_rebuilding_without_history_shou
         let learner = result.expect("incoming singleton");
         assert!(learner.consensus().is_learner());
         assert!(!learner.consensus().recovery_election_allowed());
+    }
+}
+
+#[compio::test]
+async fn given_a_singleton_cut_when_the_wal_matches_should_restore_the_target_as_a_voter() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let wal = root.path().join("prepares-7");
+    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 7)
+        .await
+        .unwrap();
+    let prepare = send_prepare(&config, 1, 0, 0);
+    let checksum = prepare.header().checksum;
+    journal.append(prepare.into_frozen()).await.unwrap();
+    drop(journal);
+    let (persistence, _) = PartitionPersistence::open(&wal, namespace.inner(), 7)
+        .await
+        .unwrap();
+    for (recorded, learner) in [(checksum, false), (checksum ^ 1, true)] {
+        let mut placement = singleton_move(true);
+        placement.singleton_cut = Some(SingletonCut {
+            operation: 8,
+            op: 1,
+            checksum: recorded,
+        });
+        let resolved = resolve(&placement, REPLICA, incarnation(REPLICA)).unwrap();
+        let restored = placement.recover_group(resolved, &persistence);
+        assert_eq!(restored.learners.is_some(), learner);
+        assert_eq!(restored.view_floor, (!learner).then_some(TARGET_VIEW));
     }
 }
 

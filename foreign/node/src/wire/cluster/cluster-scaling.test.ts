@@ -152,6 +152,10 @@ describe('cluster scaling', () => {
     await assert.rejects(api.maintainClusterNode({ ...common, requestId: 0n, nodeId: 0 }), ResponseError);
     await assert.rejects(api.evacuateClusterNode({ ...common, nodeId: 32 }), ResponseError);
     const invalid = (error: unknown) => error instanceof ResponseError && error.errorCode === 3;
+    for (const misplaced of [{ request: requestId }, { operation: expectedRevision }]) {
+      await assert.rejects(api.getClusterOperation({ ...misplaced, limit: 1 }), invalid);
+      assert.throws(() => GET_CLUSTER_OPERATION.serialize({ ...misplaced, selector: 'active' }), invalid);
+    }
     for (const value of [-1n, 1n << 64n]) {
       await assert.rejects(api.evacuateClusterNode({ ...common, expectedRevision: value, nodeId: 0 }), invalid);
       await assert.rejects(api.cancelClusterOperation({ ...common, operationId: value }), invalid);

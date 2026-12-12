@@ -37,6 +37,8 @@ The [membership guide](/docs/sdk/cluster-membership#sdk-methods) lists the clien
 | Replace | `replaceClusterNode` | `ReplaceClusterNode` | `ReplaceClusterNodeAsync` |
 | Maintain | `maintainClusterNode` | `MaintainClusterNode` | `MaintainClusterNodeAsync` |
 
+For redistribution, pass at least one node ID in strictly ascending order. For example, use `[1, 3]`. Duplicate or unsorted IDs return `InvalidCommand`.
+
 For a move, pass numeric stream, topic and partition IDs, the target voters in the intended order and a primary from that list. Keep the existing replication factor. Node IDs are slots from 0 to 31 and can have gaps. Preserve the request's voter order on retry, even if a progress report lists the same nodes in slot order.
 
 For example, to open a maintenance window on node 1, use the observed membership revision and retain the returned operation ID. The following calls assume an authenticated client, a fresh request ID and the revision you just read.

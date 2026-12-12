@@ -28,7 +28,7 @@ use iggy::prelude::*;
 use iggy_binary_protocol::namespace::METADATA_GROUP;
 #[cfg(target_os = "linux")]
 use integration::harness::TestServerConfig;
-use integration::harness::{ServerHandle, TestBinaryError, TestHarness};
+use integration::harness::{ServerHandle, TestBinaryError, TestHarness, cargo_bin_path};
 use integration::iggy_harness;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use ring::digest::{SHA256, digest};
@@ -67,6 +67,62 @@ const RECOVERY_BOUND: &str = "Every other voter answered the recovery probe of t
 
 #[iggy_harness(
     cluster_nodes = 3,
+    manual_start,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "metadata-membership-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_dns_only_certificates_when_a_replica_joins_should_promote_and_recover_by_name(
+    harness: &mut TestHarness,
+) {
+    let directory = harness.test_dir().to_owned();
+    use_dns_roster(harness);
+    configure_pinned_voters(harness, &directory, &["localhost"]);
+    harness.start().await.expect("start DNS voters");
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let client = logged_in(harness, usize::from(primary)).await;
+    bind_with(harness, &client, 3, |joiner| {
+        set_replica_key(joiner, &directory, 3);
+        use_dns_endpoint(joiner);
+    })
+    .await;
+    promote(&client, &[3], primary).await;
+    let voters = [0, 1, 2, 3];
+    await_voters(&client, &voters).await;
+    create_stream(&client, "before-dns-restart").await;
+    drop(client);
+    harness.stop_node(3).expect("stop the promoted voter");
+    let server = cargo_bin_path("iggy-server").unwrap();
+    let preflight = harness.node(3).storage_preflight(&server, 3).unwrap();
+    assert!(preflight.status.success(), "{preflight:?}");
+    harness.start_node(3).expect("restore the DNS voter");
+    harness
+        .restart_cluster()
+        .await
+        .expect("recover the promoted node without its grant");
+    let recovered = logged_in(harness, 3).await;
+    await_voters(&recovered, &voters).await;
+    let roster = recovered
+        .get_cluster_metadata()
+        .await
+        .expect("read voter metadata");
+    assert_eq!(roster.nodes.len(), voters.len());
+    assert!(
+        roster.nodes.iter().all(|node| node.ip == "localhost"),
+        "{roster:?}"
+    );
+    let leader = metadata_primary(harness, &voters).await;
+    create_stream(
+        &logged_in(harness, usize::from(leader)).await,
+        "after-dns-restart",
+    )
+    .await;
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
     server(
         sharding.cpu_allocation = "0..1",
         cluster.auth.enabled = true,
@@ -85,7 +141,7 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
         ..TopicCreateOptions::default()
     };
     let (stream_id, topic_id) = create_topic(client, STREAM_NAME, TOPIC_NAME, &options).await;
-    bind_learner(harness, client, 3).await;
+    bind_with(harness, client, 3, use_dns_endpoint).await;
     bind_learner(harness, client, 4).await;
 
     let moved = move_partition(client, stream_id, topic_id, &[0, 1, 3]).await;
@@ -177,11 +233,7 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
         BTreeSet::from(STATIC_NODES)
     );
     for index in STATIC_NODES.len()..GROWN_NODES.len() {
-        for key in ROSTER_KEYS {
-            harness
-                .node_mut(2)
-                .remove_env(format!("IGGY_CLUSTER_NODES_{index}_{key}"));
-        }
+        remove_roster_entry(harness.node_mut(2), index);
     }
     drop(survivor);
     for node in [1, 2] {
@@ -262,9 +314,7 @@ async fn given_three_voters_when_promoting_two_learners_should_vote_through_stal
     let server = harness.node_mut(0);
     server.add_env("IGGY_CONFIG_PATH", empty.to_string_lossy());
     for index in 0..STATIC_NODES.len() {
-        for key in ROSTER_KEYS {
-            server.remove_env(format!("IGGY_CLUSTER_NODES_{index}_{key}"));
-        }
+        remove_roster_entry(server, index);
     }
     for node in STATIC_NODES {
         harness
@@ -373,8 +423,14 @@ async fn given_an_entered_voter_when_restarting_from_each_disk_shape_should_vote
     harness: &mut TestHarness,
 ) {
     let directory = harness.test_dir().to_owned();
-    configure_pinned_voters(harness, &directory);
+    for slot in STATIC_NODES {
+        let node = harness.node_mut(usize::from(slot));
+        node.remove_env("IGGY_CLUSTER_NODES_0_IP");
+        node.add_env("IGGY_CLUSTER_NODES_0_HOSTNAME", "localhost");
+    }
+    configure_pinned_voters(harness, &directory, &["127.0.0.1", "localhost"]);
     harness.start().await.expect("start the pinned voters");
+    let original = endpoints(harness, &[0]).await[0].replica_target().unwrap();
     let clients = static_clients(harness).await;
     for slot in [3, 4] {
         bind_with(harness, &clients[0], slot, |joiner| {
@@ -531,11 +587,10 @@ async fn given_an_entered_voter_when_restarting_from_each_disk_shape_should_vote
     fs::write(&empty, "[cluster]\nnodes = []\n").expect("empty discovery roster");
     bind_with(harness, &remaining, 0, |joiner| {
         set_replica_key(joiner, &directory, 5);
+        joiner.add_env("IGGY_CLUSTER_JOIN_ENDPOINT", original.to_string());
         joiner.add_env("IGGY_CONFIG_PATH", empty.to_string_lossy());
         for slot in STATIC_NODES {
-            for key in ROSTER_KEYS {
-                joiner.remove_env(format!("IGGY_CLUSTER_NODES_{slot}_{key}"));
-            }
+            remove_roster_entry(joiner, usize::from(slot));
         }
     })
     .await;
@@ -688,7 +743,7 @@ async fn given_a_voter_offline_across_promotion_when_the_cut_leaves_the_wal_shou
     create_stream(&writer, "with-the-returned-voter").await;
 }
 
-fn configure_pinned_voters(harness: &mut TestHarness, directory: &Path) {
+fn configure_pinned_voters(harness: &mut TestHarness, directory: &Path, sans: &[&str]) {
     let mut authority = CertificateParams::default();
     authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     authority
@@ -702,7 +757,9 @@ fn configure_pinned_voters(harness: &mut TestHarness, directory: &Path) {
     let mut pins = Vec::new();
     for slot in GROWN_NODES.into_iter().chain([5]) {
         let key = KeyPair::generate().expect("replica key");
-        let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).expect("replica IP");
+        let mut params =
+            CertificateParams::new(sans.iter().map(|san| (*san).to_owned()).collect::<Vec<_>>())
+                .expect("replica SAN");
         params
             .distinguished_name
             .push(DnType::CommonName, format!("replica {slot}"));
@@ -756,6 +813,22 @@ async fn static_clients(harness: &TestHarness) -> Vec<TcpClient> {
     clients
 }
 
+pub(super) fn use_dns_roster(harness: &mut TestHarness) {
+    let size = harness.cluster_size();
+    for slot in 0..size {
+        let node = harness.node_mut(slot);
+        for index in 0..size {
+            node.remove_env(format!("IGGY_CLUSTER_NODES_{index}_IP"));
+            node.add_env(format!("IGGY_CLUSTER_NODES_{index}_HOSTNAME"), "localhost");
+        }
+    }
+}
+
+fn use_dns_endpoint(joiner: &mut ServerHandle) {
+    let port = joiner.join_endpoint().expect("reserved endpoint").port();
+    joiner.add_env("IGGY_CLUSTER_JOIN_ENDPOINT", format!("localhost:{port}"));
+}
+
 pub(super) async fn bind_learner(harness: &mut TestHarness, client: &TcpClient, slot: u8) {
     bind_with(harness, client, slot, |_| {}).await;
 }
@@ -772,10 +845,10 @@ pub(super) async fn bind_with(
         .expect("read the members");
     let mut joiner = harness.node(0).joiner(slot).expect("reserve joiner ports");
     configure(&mut joiner);
-    let replica = joiner.join_endpoint().expect("replica endpoint");
+    let replica = joiner.join_target().expect("replica endpoint");
     let port = |address: Option<SocketAddr>| address.map_or(0, |address| address.port());
     let secret = JoinGrantSecret::generate().expect("join grant");
-    let mut request = admission(initial.revision, &replica.ip().to_string());
+    let mut request = admission(initial.revision, &replica.host().to_string());
     request.requested_slot = Some(node_id(slot));
     request.endpoint.name = format!("node-{slot}");
     request.endpoint.replica = replica.port();
@@ -796,7 +869,7 @@ pub(super) async fn bind_with(
         .map(|member| {
             member
                 .endpoint
-                .replica_endpoint()
+                .replica_target()
                 .expect("static replica address")
                 .to_string()
         })
@@ -846,7 +919,7 @@ pub(super) async fn promote(client: &TcpClient, nodes: &[u8], primary_node: u8) 
     .await;
 }
 
-async fn remove_voter(client: &TcpClient, node: u8, primary_node: u8) {
+pub(super) async fn remove_voter(client: &TcpClient, node: u8, primary_node: u8) {
     let request_id = ClusterRequestId::generate().expect("request id");
     admitted(client, BUDGET, |revision| {
         let removal = RemoveMetadataVoter {
@@ -956,7 +1029,7 @@ async fn read_operation(client: &TcpClient, operation_id: u64) -> ClusterOperati
         .expect("read the operation")
 }
 
-async fn create_stream(client: &TcpClient, name: &str) {
+pub(super) async fn create_stream(client: &TcpClient, name: &str) {
     let deadline = Instant::now() + BUDGET;
     loop {
         match client
@@ -1077,6 +1150,12 @@ async fn endpoints(harness: &TestHarness, nodes: &[u8]) -> Vec<ClusterNodeEndpoi
         .collect()
 }
 
+fn remove_roster_entry(server: &mut ServerHandle, index: usize) {
+    for key in ROSTER_KEYS.into_iter().chain(["HOSTNAME"]) {
+        server.remove_env(format!("IGGY_CLUSTER_NODES_{index}_{key}"));
+    }
+}
+
 fn roster_entry(endpoint: &ClusterNodeEndpoint) -> Vec<(&'static str, String)> {
     let node = endpoint
         .name
@@ -1093,8 +1172,11 @@ fn roster_entry(endpoint: &ClusterNodeEndpoint) -> Vec<(&'static str, String)> {
         endpoint.quic.to_string(),
         endpoint.websocket.to_string(),
     ];
-    ROSTER_KEYS
-        .into_iter()
+    let mut keys = ROSTER_KEYS;
+    if endpoint.replica_endpoint().is_none() {
+        keys[1] = "HOSTNAME";
+    }
+    keys.into_iter()
         .zip(values)
         .filter(|(key, value)| !(key.starts_with("PORTS_") && value == "0"))
         .collect()

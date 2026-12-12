@@ -300,8 +300,8 @@ iggy cluster operation --operation-id 42 --limit 50
 iggy cluster operation --request-id 0123456789abcdef0123456789abcdef
 
 # Admit a node absent from the static roster as a nonvoting learner:
-# name, replica plane IP and replica port
-iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090 --ttl 1h
+# name, replica IP or DNS hostname and replica port
+iggy cluster admit joiner joiner.example.org 8091 --tcp-port 8090 --ttl 1h
 
 iggy cluster move 0 0 1 0,1,3 --primary 3
 iggy cluster evacuate 2
@@ -322,7 +322,7 @@ iggy cluster cancel 42
 
 `admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings.
 
-The IP given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that IP to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.
+The host given to `admit` is the node's replica-plane address. Once the node is promoted to a metadata voter, cluster metadata and HTTP redirects hand that host to clients, and the node's `advertised_address` and `advertised_addresses` settings do not apply, so it must be reachable by clients too.
 
 `--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days. The CLI refuses zero or a longer value before it mints the secret. A value within a minute of the cap expires a minute early, so a client clock up to a minute ahead of the primary's still passes. The cluster refuses an expiry more than 7 days after it commits the request with `ClusterInvalidAdmissionExpiry`.
 

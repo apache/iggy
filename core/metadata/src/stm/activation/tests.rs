@@ -20,7 +20,7 @@ use crate::impls::metadata::IggySnapshot;
 use crate::stm::ApplyContext;
 use crate::stm::cluster::tests::{
     STATIC_ROSTER, apply_at, cancel, client, learner_fixture, movable, move_partition, promote,
-    publish, remove_voter, reply, report,
+    publish, remove_voter, reply, report, resolved_request,
 };
 use crate::stm::result::{ManageClusterResult, ReportClusterTransitionResult};
 use crate::stm::snapshot::{
@@ -213,6 +213,16 @@ fn given_activation_intent_when_retrying_should_preserve_the_original_revision_a
     let repeated = reply(&apply_at(&mut inner, &request, client(21)));
     assert_eq!(repeated.operation_id, first.operation_id);
     assert!(repeated.existing);
+    let reused = resolved_request(
+        91,
+        inner.cluster.revision,
+        WireClusterAction::ReplaceNode { node: 0, spare: 1 },
+    );
+    inner.cluster.admit_replacement(&reused, 1, &inner).unwrap();
+    assert_eq!(
+        apply_at(&mut inner, &reused, client(22)).code,
+        u32::from(ManageClusterResult::RequestMismatch),
+    );
     request.request.expected_revision = 20;
     assert_eq!(
         apply_at(&mut inner, &request, client(22)).code,

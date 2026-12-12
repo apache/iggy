@@ -40,8 +40,6 @@ class GlobalContext:
     last_topic_id: int | None = None
     last_topic_name: str | None = None
     last_topic_partitions: int | None = None
-    last_raw_response: bytes | None = None
-    last_raw_error: RuntimeError | None = None
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -52,7 +50,6 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     for marker in (
         "cluster-scaling: shared cluster scaling scenarios",
-        "raw-command: shared raw command scenarios",
         "deferred-polling: shared deferred polling scenarios",
     ):
         config.addinivalue_line("markers", marker)

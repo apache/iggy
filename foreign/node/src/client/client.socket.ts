@@ -141,7 +141,7 @@ type ReplicaSlot = {
   readonly replica: number,
   /** The advertised endpoint, which later rosters compare against. */
   readonly endpoint: Endpoint,
-  readonly dialEndpoint: Endpoint,
+  dialEndpoint: Endpoint,
   readonly generation: number,
   readonly lifetime: AbortController,
   connection?: IggyConnection,
@@ -1210,6 +1210,8 @@ export class CommandResponseStream extends EventEmitter {
         slot.lifetime.abort();
         slot.connection?._destroy();
         this.replicas.delete(replica);
+      } else if (this.clustered) {
+        slot.dialEndpoint = slot.endpoint;
       }
     }
     // A single node can advertise an address the client cannot reach, such as

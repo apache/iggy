@@ -23,7 +23,6 @@ import Foundation
 // defaults to the repository's bdd/scenarios.
 let features: [(name: String, register: (inout StepRegistry) -> Void)] = [
     ("cluster_scaling", ClusterScalingSteps.register),
-    ("raw_command", RawCommandSteps.register),
     ("deferred_polling", DeferredPollingSteps.register),
 ]
 

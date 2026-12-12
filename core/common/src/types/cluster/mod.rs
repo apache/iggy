@@ -20,6 +20,7 @@
 /// later `expires_at`.
 pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
 
+mod address;
 mod identity;
 mod join_grant;
 mod members;
@@ -32,6 +33,10 @@ mod status;
 mod storage_incarnation;
 mod transport_endpoints;
 
+pub use address::{
+    AdvertisedAddress, AdvertisedAddressError, MAX_HOSTNAME_LEN, ReplicaEndpoint,
+    ReplicaEndpointError,
+};
 pub use identity::{ClusterIdentity, ClusterUid};
 pub use join_grant::{JoinGrantSecret, JoinGrantVerifier};
 pub use members::{

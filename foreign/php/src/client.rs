@@ -17,7 +17,6 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Write,
     num::NonZeroUsize,
     str::FromStr,
     sync::Arc,
@@ -274,12 +273,7 @@ impl IggyClient {
                 .map_err(to_php_exception)?
                 .verifier(id)
         };
-        let mut encoded = String::with_capacity(verifier.as_bytes().len() * 2);
-        for byte in verifier.as_bytes() {
-            write!(encoded, "{byte:02x}")
-                .map_err(|_| to_php_exception(IggyError::InvalidFormat))?;
-        }
-        Ok(encoded)
+        Ok(verifier.expose_hex())
     }
 
     #[php(defaults(descending = false))]

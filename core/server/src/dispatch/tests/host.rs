@@ -240,7 +240,8 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
         ClusterNodeConfig {
             rack: None,
             name: name.to_owned(),
-            ip: "127.0.0.1".to_owned(),
+            ip: Some("127.0.0.1".to_owned()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id: 0,
