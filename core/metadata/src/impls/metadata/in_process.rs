@@ -53,7 +53,7 @@ use iggy_common::{
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use server_common::iobuf::Owned;
 
@@ -94,10 +94,17 @@ where
         user_id: u32,
         registration: RegisterRequest,
     ) -> Result<BoundSession, MetadataSubmitError> {
-        assert!(client_id != 0, "client_id 0 is reserved for internal use");
-        if message_bus::is_server_internal_client(client_id) {
-            return Err(MetadataSubmitError::Unauthenticated);
+        assert!(
+            client_id != RESERVED_CLIENT_ID,
+            "client_id 0 is reserved for internal use"
+        );
+        match ClientKind::of(client_id) {
+            ClientKind::External => {}
+            ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => {
+                return Err(MetadataSubmitError::Unauthenticated);
+            }
         }
+
         let consensus = self
             .consensus
             .as_ref()
