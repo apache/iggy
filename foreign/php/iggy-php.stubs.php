@@ -209,7 +209,7 @@ namespace Iggy {
         public function createStream(string $name, ?string $encryption_key = null, ?array $raw = null): \Iggy\StreamDetails {}
 
         /**
-         * Creates a topic and returns its details. The reply matches an immediate `getTopic()`.
+         * Creates a topic and returns its details.
          * Every partition reports one empty segment, with its offset, size and message count at 0.
          *
          * Every option left null resolves against the server default at admission. The 64-bit

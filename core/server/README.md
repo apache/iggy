@@ -91,12 +91,7 @@ Replica wire revision 6 replicates the read cache options of topics and shadow t
 
 Replica wire revision 7 adds the replicated `RollSegment` operation. To move from revision 4, 5 or 6 to 7 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
-Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of
-nodes joining a running cluster, revision 9, which lets a geo topic grow its partition
-count, and revision 10, whose metadata snapshot, format 23, lists segment files.
-Server 0.10.1-edge.4 builds use revisions 12 through 17. No build uses revision 11.
-To move from revision 4, 5, 6, 7, 8, 9 or 10 to a later revision, stop every node,
-keep its data directory and restart all nodes on the new build.
+Server 0.10.1-edge.3 builds use replica wire revisions 8, 9 and 10. Revision 8 replicates the admission of nodes joining a running cluster and writes metadata snapshot format 22. To move from revision 4, 5, 6 or 7 to 8 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
 Replica wire revision 9 lets a geo topic add partitions: a shadow topic adds them through a new shadow operation, and the partitions added to a geo or shadow topic take the topic's created revision.
 
@@ -106,7 +101,7 @@ Replica wire revision 10 raises the metadata snapshot to format 23, whose stream
 
 The first start replaces the marker, and an older build then refuses the directory. If you may need to roll back, take the backup in [Upgrade recovery](#upgrade-recovery) before that start.
 
-Replica wire revision 12 binds replica frames to a configuration epoch and raises the metadata snapshot to format 24, which records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`.
+Server 0.10.1-edge.4 builds use replica wire revisions 12 through 17. No build uses revision 11. Revision 12 binds replica frames to a configuration epoch and raises the metadata snapshot to format 24, which records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`.
 
 To move to revision 12 from revision 4, 5, 6, 7, 8, 9 or 10 on `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1`, stop every node, keep its data directory and restart all nodes on the new build.
 
@@ -116,7 +111,7 @@ Replica wire revision 13 adds the `geo_link` mode of geo topics: the adoption of
 
 To move from revision 8, 9, 10 or 12 to 13, stop every node, keep its data directory and restart all nodes on the new build.
 
-Revision 17 records the initial segment count in the replicated create-topic body. It keeps the revision 16 storage marker and snapshot formats. A revision 16 build can open the directory but cannot replay a new create-topic entry. Shadow adopt and restore entries embed the same body. Stop all replicas and take the backup in [Upgrade recovery](#upgrade-recovery) before the first start on revision 17. Use that backup for rollback.
+Revision 17 records the initial segment count in the replicated create-topic body. It keeps the revision 16 storage marker and snapshot formats. A revision 16 build can open the directory but cannot replay a new create-topic entry. Shadow adopt and restore entries embed the same body. Before the first start on revision 17, stop all replicas. [Back up all replica directories and object-store roots together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1636,13 +1631,15 @@ This checkout accepts client protocols 0.12.3 through 0.12.5 at login. Servers c
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Revision 17 reads metadata snapshot formats 21 through 26. It writes format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
+Revisions 14 through 17 read metadata snapshot formats 21 through 26. They write format 25 before the metadata activation barrier and format 26 afterward. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23, and format 25 adds the clusters an origin recovery took over.
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
 A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15 or 16 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 17. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, and a revision 13 build refuses format 26.
 
-A revision 16 build cannot replay a revision 17 create-topic entry or a shadow adopt or restore entry that embeds it. Keep a backup from before the restart for rollback. See [Upgrading](#upgrading).
+Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
+
+A revision 16 build cannot replay a revision 17 create-topic entry or a shadow adopt or restore entry that embeds it. For rollback, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before you start revision 16.
 
 A node that reopens a format 21 through 24 snapshot keeps it until the next checkpoint advances past its operation. State transfer can ship the older snapshot in the meantime. Once a release activation request commits, its WAL record can prevent rollback even before the metadata checkpoint reaches format 26.
 
