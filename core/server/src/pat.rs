@@ -86,7 +86,7 @@ pub fn rewrite_pat_request_for_user(
             // Primary mints the raw token + hash here and ships the hash
             // through consensus. Replicas decode the hash directly. Doing
             // this inside `CreatePersonalAccessTokenRequest::apply` would
-            // call `aws_lc_rs::rand` per-replica and diverge state. The raw token
+            // give each replica a different token. The raw token
             // is returned to this client only (see `handle_client_request`).
             let (raw, token_hash) = mint_pat_raw_and_hash();
             raw_token = Some(raw);
@@ -116,8 +116,8 @@ pub fn rewrite_pat_request_for_user(
     Ok((rewrite_request_body(&request, &rewritten)?, raw_token))
 }
 
-/// Mints a fresh PAT and returns the raw token plus its hex-encoded SHA-256
-/// hash (64 bytes ASCII). Only the hash is replicated; the raw token is
+/// Mints a fresh PAT and returns the raw token plus its hex-encoded BLAKE3
+/// hash (64 bytes ASCII). Only the hash is replicated. The raw token is
 /// returned to the minting client by the home shard (it cannot be reproduced
 /// by the deterministic `apply` running on every replica).
 fn mint_pat_raw_and_hash() -> (String, [u8; 64]) {
@@ -160,14 +160,15 @@ mod tests {
             rewrite_pat_request_for_user(USER_ID, create_pat_request("fresh"))
                 .expect("a well-formed create rewrites");
 
-        assert!(
-            raw_token.is_some(),
-            "create must hand back the one-time raw token"
-        );
+        let raw_token = raw_token.expect("create must hand back the one-time raw token");
         let replicated =
             ReplicatedCreatePersonalAccessTokenRequest::decode_from(request_body(&rewritten))
                 .expect("replicated body round-trips");
         assert_eq!(replicated.user_id, USER_ID);
+        assert_eq!(
+            replicated.token_hash.as_slice(),
+            blake3::hash(raw_token.as_bytes()).to_hex().as_bytes()
+        );
     }
 
     #[test]

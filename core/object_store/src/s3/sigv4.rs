@@ -157,9 +157,9 @@ pub fn authorization(
             format!("AWS4{}", credentials.secret_access_key).as_bytes(),
             date.as_bytes(),
         ),
-        |key, part| hmac_sha256(&key, part.as_bytes()),
+        |key, part| hmac_sha256(key.as_ref(), part.as_bytes()),
     );
-    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let signature = hex::encode(hmac_sha256(signing_key.as_ref(), string_to_sign.as_bytes()));
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, \
          Signature={signature}",
@@ -167,10 +167,8 @@ pub fn authorization(
     )
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
-        .as_ref()
-        .to_vec()
 }
 
 /// A header value with its runs of whitespace folded into one space, as the

@@ -282,13 +282,10 @@ pub fn install_default_crypto_provider() {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::let_underscore_untyped,
-    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
-)]
 mod tests {
     use super::*;
     use rustls::RootCertStore;
+    use rustls::crypto::CryptoProvider;
     use std::io::Write;
     use std::sync::Arc;
 
@@ -346,15 +343,11 @@ mod tests {
 
     #[test]
     fn crypto_provider_install_is_idempotent() {
-        // Multiple calls must not panic. First call may install, all
-        // subsequent calls are no-ops.
         install_default_crypto_provider();
+        let first = CryptoProvider::get_default().expect("the installer sets the default provider");
         install_default_crypto_provider();
-        install_default_crypto_provider();
-
-        // Sanity: a builder call after install must succeed (proves
-        // the provider is actually present).
-        let _ = rustls::ServerConfig::builder().with_no_client_auth();
+        let second = CryptoProvider::get_default().expect("the default provider stays installed");
+        assert!(Arc::ptr_eq(first, second));
     }
 
     #[test]

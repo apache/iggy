@@ -158,17 +158,30 @@ runs:
       run: cargo check --all --all-features
       shell: bash
 
-    - name: Check that the Rust SDK and server build without ring
+    - name: Check the Rust SDK and server dependencies for ring
       if: inputs.task == 'check'
       shell: bash
       run: |
-        for package in iggy server; do
-          dependencies=$(cargo tree --locked -p "$package" --all-features -e normal,build --prefix none)
+        check_no_ring() {
+          local tree=(cargo tree --locked --all-features "$@")
+          local dependencies
+          dependencies=$("${tree[@]}" --prefix none)
           if grep -q '^ring v' <<< "$dependencies"; then
-            echo "::error::$package depends on ring"
-            cargo tree --locked -p "$package" --all-features -e normal,build -i ring
+            echo "::error::Found ring in ${tree[*]}"
+            "${tree[@]}" -i ring
             exit 1
           fi
+        }
+
+        for package in iggy server; do
+          check_no_ring -p "$package" -e normal,build
+        done
+
+        for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+          check_no_ring -p iggy --target "$target" -e normal,build
+          check_no_ring -p server --target "$target" -e normal
+          # On musl, hwlocality-sys uses ureq with ring to download hwloc at build time.
+          check_no_ring -p server --target "$target" -e normal,build --prune hwlocality-sys
         done
 
     # MSRV gate: compile-check the published crates against the declared

@@ -41,6 +41,7 @@ compio-ws = { workspace = true }
 configs = { workspace = true }
 futures = { workspace = true }
 futures-rustls = { workspace = true }
+getrandom = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 libc = { workspace = true }

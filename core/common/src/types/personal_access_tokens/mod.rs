@@ -76,7 +76,7 @@ impl PersonalAccessToken {
     /// `maybe_rewrite_pat_request` so the hash is replicated in the prepare
     /// body; replicas decode and store it directly via
     /// [`Self::raw`]. Calling [`Self::new`] inside the state-machine apply
-    /// would re-roll `aws_lc_rs::rand` per replica and diverge state.
+    /// would generate a different token on each replica.
     ///
     /// # Panics
     ///
@@ -88,8 +88,7 @@ impl PersonalAccessToken {
     )]
     pub fn mint_raw_and_hash() -> (String, String) {
         let mut buffer: [u8; SIZE] = [0; SIZE];
-        aws_lc_rs::rand::fill(&mut buffer)
-            .expect("a personal access token requires secure randomness");
+        getrandom::fill(&mut buffer).expect("a personal access token requires secure randomness");
         let token = as_base64(&buffer);
         let hash = Self::hash_token(&token);
         (token, hash)

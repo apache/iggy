@@ -49,15 +49,11 @@ use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::quic::{bind, run};
 use message_bus::framing;
 use message_bus::transports::quic::server_config_with_cert;
+use message_bus::transports::tls::install_default_crypto_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-
-fn install_crypto_provider() {
-    // Idempotent across same-process retries.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
 
 fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
@@ -77,7 +73,7 @@ async fn client_endpoint(server_cert: CertificateDer<'static>) -> Endpoint {
 
 #[compio::test]
 async fn request_reply_round_trip() {
-    install_crypto_provider();
+    install_default_crypto_provider();
 
     let bus = Rc::new(IggyMessageBus::new(7));
 
@@ -148,7 +144,7 @@ async fn request_reply_round_trip() {
 /// a fast peer's request from being processed.
 #[compio::test]
 async fn slow_handshake_does_not_block_subsequent_accept() {
-    install_crypto_provider();
+    install_default_crypto_provider();
 
     let bus = Rc::new(IggyMessageBus::new(7));
 

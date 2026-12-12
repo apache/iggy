@@ -785,6 +785,7 @@ pub fn server_config_with_cert(
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
+    use crate::transports::tls::install_default_crypto_provider;
     use async_channel::bounded;
     use compio::io::AsyncWrite;
     use compio::net::UdpSocket;
@@ -830,12 +831,6 @@ mod tests {
     const FETCH_REQUEST_TIMEOUT_US: u64 = 5_000_000;
     /// No consumer kind has this value.
     const UNKNOWN_CONSUMER_KIND: u8 = u8::MAX;
-
-    fn install_crypto_provider() {
-        // Idempotent. Tests in the same process race on
-        // `install_default`, so swallow the second-installer error.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
 
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
         #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
@@ -930,7 +925,7 @@ mod tests {
         Connection,
         (QuicTransportListener, Endpoint),
     ) {
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, tuning).await;
         let server_addr = server.local_addr().unwrap();
@@ -1071,7 +1066,7 @@ mod tests {
     /// client sent.
     #[compio::test]
     async fn loopback_round_trip_three_frames() {
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, &tuning(ONE_STREAM)).await;
         let server_addr = server.local_addr().unwrap();
@@ -1133,7 +1128,7 @@ mod tests {
     /// shutdown.
     #[compio::test]
     async fn read_message_reports_oversize_via_run() {
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, &QuicTuning::default()).await;
         let server_addr = server.local_addr().unwrap();
@@ -1697,7 +1692,7 @@ mod tests {
     #[compio::test]
     async fn given_reply_fin_before_shutdown_when_ack_arrives_late_should_drain_before_closing() {
         const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, &tuning(ONE_STREAM)).await;
         let server_addr = server.local_addr().unwrap();

@@ -129,7 +129,7 @@ pub fn cluster_domain_id(name: &str) -> u128 {
 /// retries it, the acceptor fails the inbound and the peer sees EOF.
 pub fn random_nonce() -> Result<[u8; NONCE_LEN], IggyError> {
     let mut nonce = [0u8; NONCE_LEN];
-    aws_lc_rs::rand::fill(&mut nonce)
+    getrandom::fill(&mut nonce)
         .map_err(|_| IggyError::IoError("replica-auth CSPRNG failure".to_owned()))?;
     Ok(nonce)
 }

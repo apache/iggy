@@ -42,7 +42,7 @@ impl JoinGrantSecret {
     /// `InvalidConfiguration` when the system random source fails.
     pub fn generate() -> Result<Self, IggyError> {
         let mut secret = Self(SecretBox::default());
-        aws_lc_rs::rand::fill(secret.0.expose_secret_mut())
+        getrandom::fill(secret.0.expose_secret_mut())
             .map_err(|_| IggyError::InvalidConfiguration)?;
         Ok(secret)
     }

@@ -136,7 +136,7 @@ impl StreamEncryptionKey {
     /// `CannotEncryptData` when the generator fails.
     pub fn generate() -> Result<Self, IggyError> {
         let mut key = SecretBox::new(Box::new([0u8; STREAM_KEY_LENGTH]));
-        aws_lc_rs::rand::fill(key.expose_secret_mut()).map_err(|_| IggyError::CannotEncryptData)?;
+        getrandom::fill(key.expose_secret_mut()).map_err(|_| IggyError::CannotEncryptData)?;
         Ok(Self(key))
     }
 

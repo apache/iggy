@@ -3737,8 +3737,8 @@ fn log_commit_reply_outcome(outcome: CommitReply, client_id: u128, op: u64) {
 /// replay verbatim.
 ///
 /// Only `CreatePersonalAccessToken` qualifies today. Its raw secret is
-/// deliberately never replicated (minting inside the apply would re-roll
-/// `aws_lc_rs::rand` per replica and diverge the token index; see
+/// deliberately never replicated (minting inside the apply would give
+/// each replica a different token index, see
 /// `CreatePersonalAccessTokenRequest::apply`), so the committed reply is
 /// `ApplyReply::ok(Bytes::new())` and the cache holds no token. The secret
 /// existed only on the wire of the original reply, spliced in by

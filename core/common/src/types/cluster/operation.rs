@@ -38,7 +38,7 @@ impl ClusterRequestId {
     pub fn generate() -> Result<Self, IggyError> {
         loop {
             let mut bytes = [0u8; 16];
-            aws_lc_rs::rand::fill(&mut bytes).map_err(|_| IggyError::InvalidConfiguration)?;
+            getrandom::fill(&mut bytes).map_err(|_| IggyError::InvalidConfiguration)?;
             let identifier = u128::from_le_bytes(bytes);
             if identifier != 0 {
                 return Ok(Self(identifier));
