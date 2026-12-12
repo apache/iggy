@@ -87,12 +87,13 @@ Default stream: `qw` | Default topic: `records`
 
 Environment variables:
 
+- `IGGY_ADDRESS` - server address (default: `127.0.0.1:8090`)
 - `IGGY_STREAM` - stream name (default: `qw`)
 - `IGGY_TOPIC` - topic name (default: `records`)
 - `IGGY_USERNAME` - authentication username (default: `iggy`)
 - `IGGY_PASSWORD` - authentication password (default: `iggy`)
 
-The server address comes from `--tcp-server-address` (default: `127.0.0.1:8090`), like the other Go examples.
+Like the other Go examples, the producer also takes `--tcp-server-address`. The flag takes precedence over `IGGY_ADDRESS`.
 
 The producer creates the stream and topic if they are missing and keeps them after it exits, so running it again against the same server succeeds. It addresses the stream and topic by name. On a fresh server, the first stream created takes ID `0`, which the getting-started examples expect, so run this producer after them or on a separate fresh server.
 

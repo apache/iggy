@@ -66,7 +66,7 @@ func main() {
 
 func run() error {
 	ctx := context.Background()
-	address, tcpOptions := common.ServerOptions()
+	address, tcpOptions := common.ServerOptions(envOrDefault("IGGY_ADDRESS", common.DefaultServerAddress))
 	username := envOrDefault("IGGY_USERNAME", common.DefaultRootUsername)
 	password := envOrDefault("IGGY_PASSWORD", common.DefaultRootPassword)
 	stream := envOrDefault("IGGY_STREAM", defaultStream)
@@ -210,7 +210,7 @@ func randomAlphanumeric(length int) string {
 // envOrDefault treats an empty value like an unset one, so IGGY_STREAM="" falls
 // back to the default instead of producing an invalid empty identifier.
 func envOrDefault(key, fallback string) string {
-	if value, ok := os.LookupEnv(key); ok && value != "" {
+	if value := os.Getenv(key); value != "" {
 		return value
 	}
 	return fallback
