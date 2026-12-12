@@ -26,6 +26,7 @@ import org.apache.iggy.cluster.ClusterMutation;
 import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
@@ -133,27 +134,65 @@ public interface SystemClient {
      */
     CompletableFuture<String> ping();
 
-    CompletableFuture<ClusterMembers> getClusterMembersPage(PageQuery query);
+    default CompletableFuture<ClusterMembers> getClusterMembersPage(PageQuery query) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "getClusterMembersPage", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterOperation> getClusterOperation(ClusterOperationSelector selector, PageQuery query);
+    default CompletableFuture<ClusterOperation> getClusterOperation(
+            ClusterOperationSelector selector, PageQuery query) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "getClusterOperation", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> admitClusterNode(ClusterRequest.AdmitClusterNode request);
+    default CompletableFuture<ClusterMutation> admitClusterNode(ClusterRequest.AdmitClusterNode request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "admitClusterNode", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> cancelClusterOperation(ClusterRequest.CancelClusterOperation request);
+    default CompletableFuture<ClusterMutation> cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "cancelClusterOperation", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> moveClusterPartition(ClusterRequest.MoveClusterPartition request);
+    default CompletableFuture<ClusterMutation> moveClusterPartition(ClusterRequest.MoveClusterPartition request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "moveClusterPartition", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> evacuateClusterNode(ClusterRequest.EvacuateClusterNode request);
+    default CompletableFuture<ClusterMutation> evacuateClusterNode(ClusterRequest.EvacuateClusterNode request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "evacuateClusterNode", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request);
+    default CompletableFuture<ClusterMutation> redistributeClusterNodes(
+            ClusterRequest.RedistributeClusterNodes request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "redistributeClusterNodes", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> replaceClusterNode(ClusterRequest.ReplaceClusterNode request);
+    default CompletableFuture<ClusterMutation> replaceClusterNode(ClusterRequest.ReplaceClusterNode request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "replaceClusterNode", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> maintainClusterNode(ClusterRequest.MaintainClusterNode request);
+    default CompletableFuture<ClusterMutation> maintainClusterNode(ClusterRequest.MaintainClusterNode request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "maintainClusterNode", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request);
+    default CompletableFuture<ClusterMutation> promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "promoteMetadataVoters", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request);
+    default CompletableFuture<ClusterMutation> removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "removeMetadataVoter", getClass().getSimpleName()));
+    }
 
-    CompletableFuture<ClusterMutation> activateRelease(ClusterRequest.ActivateRelease request);
+    default CompletableFuture<ClusterMutation> activateRelease(ClusterRequest.ActivateRelease request) {
+        return CompletableFuture.failedFuture(new IggyOperationNotSupportedException(
+                "activateRelease", getClass().getSimpleName()));
+    }
 }

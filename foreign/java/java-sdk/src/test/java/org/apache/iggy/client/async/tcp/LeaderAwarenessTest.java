@@ -66,6 +66,16 @@ class LeaderAwarenessTest {
                 node("follower-node", "iggy-follower", 8092, ClusterNodeRole.Follower, ClusterNodeStatus.Healthy));
     }
 
+    @Test
+    void shouldUseAdvertisedAddressesOnceTheSeedLeaves() {
+        var single = cluster(node("survivor", "iggy-0", 8090, ClusterNodeRole.Leader, ClusterNodeStatus.Healthy));
+        assertThat(LeaderAwareness.requiresReplicaAddresses(single, Set.of())).isFalse();
+        assertThat(LeaderAwareness.requiresReplicaAddresses(single, Set.of(0))).isFalse();
+        assertThat(LeaderAwareness.requiresReplicaAddresses(single, Set.of(1))).isTrue();
+        assertThat(LeaderAwareness.requiresReplicaAddresses(clusterWithLeaderElsewhere(), Set.of()))
+                .isTrue();
+    }
+
     @Nested
     class ReachedNode {
 

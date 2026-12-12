@@ -123,7 +123,7 @@ impl<B: BinaryClient> ClusterClient for B {
         manage_cluster(self, &request).await
     }
 
-    async fn cancel_cluster_operation(
+    async fn cancel_cluster_admission(
         &self,
         cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError> {

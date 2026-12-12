@@ -1962,9 +1962,14 @@ struct ClientTransportTests {
             }
             return isFirst ? .close : .ok([])
         }
-        let client = makeClient(server, requestTimeout: .milliseconds(500))
+        let client = makeClient(server)
         try await client.connect()
-        let first = Task { try await reportedError { try await client.deleteStream(1) } }
+        let first = Task {
+            try await reportedError {
+                _ = try await client.core.exchange(
+                    code: CommandCode.deleteStream.rawValue, payload: Requests.identifierOnly(1), deadline: .now + shortTimeout)
+            }
+        }
         #expect(await eventually { await operations(server).contains(.deleteStream) })
 
         let blocked = try await reportedError { try await client.deleteStream(2) }

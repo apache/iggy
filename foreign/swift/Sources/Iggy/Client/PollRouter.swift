@@ -253,11 +253,13 @@ final class PollRouter: Sendable {
         var fence: UInt128Value
         /// The roster by replica id; empty until a roster read succeeded.
         var nodes: [UInt8: ClusterNode] = [:]
+        var clustered = false
         /// The replica the roster names as the healthy leader. Nil until a
         /// roster names one, and after the replica failed a lookup, so the
         /// next lookup reads the roster again.
         var metadataPrimary: UInt8?
         var routes: [RouteKey: Route] = [:]
+        var aliases: [ProgressKey: Set<RouteKey>] = [:]
         var sequence: UInt64 = 0
         var slots: [String: Slot] = [:]
         // A session reset must not release progress still held by an older call.
@@ -268,6 +270,13 @@ final class PollRouter: Sendable {
         var fetches: [UInt128Value: FetchRetention] = [:]
         var blockedProgress: [ProgressKey: UInt128Value] = [:]
         var nextHeartbeat: ContinuousClock.Instant?
+
+        mutating func remove(_ key: RouteKey) {
+            guard let route = routes.removeValue(forKey: key) else { return }
+            let history = ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)
+            aliases[history]?.remove(key)
+            if aliases[history]?.isEmpty == true { aliases.removeValue(forKey: history) }
+        }
     }
 
     private let state: NIOLockedValueBox<State>
@@ -290,6 +299,9 @@ final class PollRouter: Sendable {
         let nodes = Dictionary(metadata.nodes.map { ($0.replicaID, $0) }, uniquingKeysWith: { first, _ in first })
         let metadataPrimary = metadata.nodes.first { $0.role == .leader && $0.status == .healthy }?.replicaID
         state.withLockedValue { state in
+            if nodes.count > 1 || (!state.nodes.isEmpty && state.nodes.keys.first != nodes.keys.first) {
+                state.clustered = true
+            }
             state.nodes = nodes
             state.metadataPrimary = metadataPrimary
         }
@@ -303,6 +315,7 @@ final class PollRouter: Sendable {
         state.withLockedValue { state in
             state.fence = fence
             state.routes.removeAll()
+            state.aliases.removeAll()
             state.slots.removeAll()
             state.nextHeartbeat = nil
         }
@@ -540,7 +553,7 @@ final class PollRouter: Sendable {
                 throw replay.outcome.observe(ended)
             }
             do {
-                if clustered {
+                if state.withLockedValue({ $0.clustered }) {
                     return try await sendOnPrimary(request, context: context, replay: &replay, coordinator: coordinator)
                 }
                 return try await sendOnCoordinator(request, context: context, replay: &replay, coordinator: coordinator)
@@ -629,7 +642,7 @@ final class PollRouter: Sendable {
         if state.withLockedValue({ $0.nodes[replica] }) == nil {
             try await readRoster(coordinator, lineage: lineage, deadline: deadline)
         }
-        let (listed, clustered) = state.withLockedValue { ($0.nodes[replica] != nil, $0.nodes.count > 1) }
+        let (listed, clustered) = state.withLockedValue { ($0.nodes[replica] != nil, $0.clustered) }
         guard listed else {
             throw IggyError(.invalidIdentifier, context: "the cluster roster does not list replica \(replica)")
         }
@@ -720,7 +733,7 @@ final class PollRouter: Sendable {
         if state.withLockedValue({ $0.nodes.isEmpty }) {
             try await readRoster(coordinator, lineage: lineage, deadline: deadline)
         }
-        return state.withLockedValue { $0.nodes.count } > 1
+        return state.withLockedValue { $0.clustered }
     }
 
     private func readRoster(_ coordinator: ClientCore, lineage: UInt64, deadline: ContinuousClock.Instant) async throws {
@@ -788,6 +801,16 @@ final class PollRouter: Sendable {
         _ request: Request, context: PartitionContext, replay: inout Replay, coordinator: ClientCore
     ) async throws -> [UInt8] {
         let route = try await route(request.key, clustered: false, lineage: request.lineage, coordinator: coordinator, deadline: request.deadline)
+        if state.withLockedValue({ $0.nodes[route.primaryReplica] == nil }) {
+            try await readRoster(coordinator, lineage: request.lineage, deadline: request.deadline)
+            guard state.withLockedValue({ $0.nodes[route.primaryReplica] != nil }) else {
+                removeRoute(request.key)
+                throw IggyError(.transientNotAccepted, context: "the partition primary is absent from the roster")
+            }
+        }
+        if state.withLockedValue({ $0.clustered }) {
+            return try await sendOnPrimary(request, context: context, replay: &replay, coordinator: coordinator)
+        }
         do {
             if request.body.isDeferred {
                 return try await exchangeOnCoordinator(request, context: context, identity: route.consumerSession, replay: &replay, coordinator: coordinator)
@@ -962,6 +985,7 @@ final class PollRouter: Sendable {
             do {
                 dialed = try await coordinator.dial(endpoint, deadline: dialDeadline)
             } catch let error as IggyError where error.isReconnectable {
+                try? await readRoster(coordinator, lineage: lineage, deadline: deadline)
                 throw IggyError(.transientNotAccepted, context: "cannot reach \(endpoint): \(error)")
             }
             guard let dialed else {
@@ -1193,7 +1217,8 @@ final class PollRouter: Sendable {
                 {
                     throw IggyError(.transientNotAccepted, context: "the partition route predates the cached history")
                 }
-                let aliases = Self.aliases(of: route, partitionID: key.partitionID, in: state)
+                let history = ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)
+                let aliases = state.aliases[history] ?? []
                 for alias in aliases {
                     guard let known = state.routes[alias] else { continue }
                     if !known.accepts(response, from: source, started: started) {
@@ -1213,11 +1238,12 @@ final class PollRouter: Sendable {
                         state.routes[alias] = known
                     }
                 }
-                if state.routes.count >= Self.maxCachedRoutes, state.routes[key] == nil,
-                    let oldest = state.routes.min(by: { $0.value.sequence < $1.value.sequence })
-                {
-                    state.routes.removeValue(forKey: oldest.key)
+                if state.routes[key] != nil {
+                    state.remove(key)
+                } else if state.routes.count >= Self.maxCachedRoutes, let oldest = state.routes.min(by: { $0.value.sequence < $1.value.sequence }) {
+                    state.remove(oldest.key)
                 }
+                state.aliases[history, default: []].insert(key)
                 state.sequence &+= 1
                 route.sequence = state.sequence
                 state.routes[key] = route
@@ -1499,22 +1525,19 @@ final class PollRouter: Sendable {
                 guard let route = state.routes[key] else { continue }
                 primaries[ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)] = route.primaryReplica
             }
-            guard !primaries.isEmpty else { return }
-            let aliases = state.routes.compactMap { key, route -> (RouteKey, UInt8)? in
-                let history = ProgressKey(partitionID: key.partitionID, incarnation: route.context.incarnation)
-                return primaries[history].map { (key, $0) }
-            }
-            for (key, primary) in aliases {
-                guard var route = state.routes[key] else { continue }
-                update(&route, primary)
-                state.routes[key] = route
+            for (history, primary) in primaries {
+                for key in state.aliases[history] ?? [] {
+                    guard var route = state.routes[key] else { continue }
+                    update(&route, primary)
+                    state.routes[key] = route
+                }
             }
         }
     }
 
     /// Every spelling of the partition history that `route` belongs to.
-    private static func aliases(of route: Route, partitionID: UInt32, in state: State) -> [RouteKey] {
-        state.routes.keys.filter { $0.partitionID == partitionID && state.routes[$0]?.context.incarnation == route.context.incarnation }
+    private static func aliases(of route: Route, partitionID: UInt32, in state: State) -> Set<RouteKey> {
+        state.aliases[ProgressKey(partitionID: partitionID, incarnation: route.context.incarnation)] ?? []
     }
 
     /// `partitions` grouped by the replica that is their primary, in replica

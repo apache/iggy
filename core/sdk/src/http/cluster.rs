@@ -107,7 +107,7 @@ impl ClusterClient for HttpClient {
         self.post_mutation("/cluster/members", admission).await
     }
 
-    async fn cancel_cluster_operation(
+    async fn cancel_cluster_admission(
         &self,
         cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError> {

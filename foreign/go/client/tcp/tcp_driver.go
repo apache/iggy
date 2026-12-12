@@ -335,15 +335,14 @@ func (c *IggyTcpClient) driveOperation(ctx context.Context, operation *pendingOp
 			route, err = c.consumerRoute(ctx, operation.query)
 			if err == nil {
 				link = c.links.replica(route.primary)
-				if link == nil && !rosterRefreshed && !c.links.contains(route.primary) {
-					rosterRefreshed = true
-					_ = c.refreshRoster(ctx, c.links.any())
+				if link == nil && !rosterRefreshed {
+					rosterRefreshed = c.refreshRoster(ctx, c.links.any()) == nil
 					link = c.links.replica(route.primary)
 				}
 			}
 		} else if operation.replica != nil {
 			link = c.links.replica(*operation.replica)
-			if link == nil && !c.links.contains(*operation.replica) {
+			if link == nil {
 				if !rosterRefreshed {
 					rosterRefreshed = c.refreshRoster(ctx, nil) == nil
 				}

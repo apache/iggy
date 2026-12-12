@@ -1102,15 +1102,15 @@ impl OperationDriver {
             (Some(partition), Some(route)) => {
                 self.routes()
                     .failed(&route, partition.key.partition_id, route.primary_replica);
-                if !self.links.has_replica(route.primary_replica) {
+                if !call.roster_read {
                     if let Ok(link) = self.links.link(Target::MetadataPrimary) {
-                        let _: bool = self.read_roster(&link, call.deadline).await;
+                        call.roster_read = self.read_roster(&link, call.deadline).await;
                     } else {
                         self.find_metadata_primary(call.deadline).await;
                     }
-                    if !self.links.has_replica(route.primary_replica) {
-                        return Err(Next::Pause);
-                    }
+                }
+                if !self.links.has_replica(route.primary_replica) {
+                    return Err(Next::Pause);
                 }
             }
             _ => self.find_metadata_primary(call.deadline).await,
@@ -1127,11 +1127,12 @@ impl OperationDriver {
             Err(ready_links) => ready_links,
         };
         call.refusal = IggyError::TransientNotAccepted;
-        if self.links.has_replica(replica) {
-            return Err(Next::AwaitLink(ready_links));
-        }
         if call.roster_read {
-            return Err(Next::Fail(IggyError::InvalidIdentifier));
+            return Err(if self.links.has_replica(replica) {
+                Next::AwaitLink(ready_links)
+            } else {
+                Next::Fail(IggyError::InvalidIdentifier)
+            });
         }
         call.roster_read = match self.links.link(Target::MetadataPrimary) {
             Ok(link) => self.read_roster(&link, call.deadline).await,
@@ -1435,10 +1436,7 @@ impl OperationDriver {
         deadline: Instant,
     ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let body = GetPartitionRouteRequest::try_from(key)?.to_bytes();
-        let (hinted, refusal) = {
-            let routes = self.routes();
-            (routes.ask_first(key, fence), routes.refusal(key, fence))
-        };
+        let (hinted, refusal) = self.routes().lookup_hint(key, fence);
         let metadata_primary = self.links.metadata_primary();
         let first = hinted.or(metadata_primary);
         let mut replicas = self.links.ready_replicas();

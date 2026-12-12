@@ -800,6 +800,17 @@ fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_
         .unwrap();
 
     assert_eq!(prepare.header().operation, Operation::ManageClusterResolved);
+    metadata
+        .consensus
+        .as_ref()
+        .unwrap()
+        .pipeline_message(PlaneKind::Metadata, &prepare);
+    assert_eq!(
+        metadata
+            .prepare_request(placement_request(2, "topic", 1))
+            .err(),
+        Some(IggyError::TransientNotAccepted)
+    );
     assert_eq!(
         ManageClusterResolvedRequest::decode_from(prepare.body()).unwrap(),
         ManageClusterResolvedRequest {

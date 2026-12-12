@@ -57,6 +57,7 @@ use metadata::stm::partition_directory::{PartitionDirectory, ReportProgress};
 use metadata::stm::placement_operation::{PlacementKind, PlacementPhase, PlacementRecord};
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
+use server_common::sharding::IggyNamespace;
 use shard::{MetadataSubmit, PROBE_TIMEOUT, PeerObservation, PeerReachability};
 use std::pin::pin;
 use std::rc::Rc;
@@ -719,52 +720,18 @@ fn operation_groups(
     now: Instant,
 ) -> (Vec<WireOperationGroup>, Option<u64>) {
     let cluster = &inner.cluster;
-    let partition_progress = |namespace: u64, incarnation: Option<u64>, movement| {
-        let report = directory
-            .progress_after(namespace.checked_sub(1), 1)
-            .0
-            .into_iter()
-            .find(|progress| progress.report.namespace == namespace)
-            .filter(|progress| {
-                incarnation.is_none_or(|revision| progress.report.created_revision == revision)
-            });
-        let mut progress = group_progress(namespace, report, movement, now);
-        if let Some(revision) = incarnation {
-            progress.created_revision = revision;
-        }
-        progress
-    };
-    let moving = |namespace: u64| {
-        cluster
-            .moves
-            .values()
-            .find(|movement| movement.namespace == namespace && movement.is_active())
-            .map_or(WireGroupMovement::NONE, group_movement)
+    let partition_progress = |namespace, incarnation, movement| {
+        partition_progress_at(directory, namespace, incarnation, movement, now)
     };
     match selected {
-        SelectedOperation::Admission(_) => {
-            let (reports, next) = directory.progress_after(after, limit);
-            let groups = reports
-                .into_iter()
-                .map(|report| {
-                    let namespace = report.report.namespace;
-                    WireOperationGroup::Partition(group_progress(
-                        namespace,
-                        Some(report),
-                        moving(namespace),
-                        now,
-                    ))
-                })
-                .collect();
-            (groups, next)
-        }
+        SelectedOperation::Admission(_) => admission_groups(inner, directory, after, limit, now),
         SelectedOperation::Move(movement) => {
             let groups = after
                 .is_none_or(|after| movement.namespace > after)
                 .then(|| {
                     WireOperationGroup::Partition(partition_progress(
                         movement.namespace,
-                        Some(movement.partition_incarnation),
+                        movement.partition_incarnation,
                         group_movement(movement),
                     ))
                 })
@@ -777,15 +744,20 @@ fn operation_groups(
             let (page, next) = placement_groups_page(inner, record, after, limit);
             let groups = page
                 .into_iter()
-                .map(|(namespace, movement)| {
+                .filter_map(|(namespace, movement)| {
                     let incarnation = cluster
                         .move_record(movement.operation_id)
-                        .map(|movement_record| movement_record.partition_incarnation);
-                    WireOperationGroup::Partition(partition_progress(
+                        .map(|movement_record| movement_record.partition_incarnation)
+                        .or_else(|| {
+                            inner
+                                .committed_partition(IggyNamespace::from_raw(namespace))
+                                .map(|partition| partition.created_revision)
+                        })?;
+                    Some(WireOperationGroup::Partition(partition_progress(
                         namespace,
                         incarnation,
                         movement,
-                    ))
+                    )))
                 })
                 .collect();
             (groups, next)
@@ -805,7 +777,7 @@ fn operation_groups(
                     WireOperationGroup::Activation {
                         progress: partition_progress(
                             key.namespace,
-                            Some(key.incarnation),
+                            key.incarnation,
                             WireGroupMovement::NONE,
                         ),
                         barrier_op: group.barrier.map_or(0, |barrier| barrier.op),
@@ -894,6 +866,69 @@ fn select_operation(
                     .get(&request_id)
                     .and_then(|record| by_id(record.operation_id))
             }),
+    }
+}
+
+fn admission_groups(
+    inner: &StreamsInner,
+    directory: &PartitionDirectory,
+    after: Option<u64>,
+    limit: usize,
+    now: Instant,
+) -> (Vec<WireOperationGroup>, Option<u64>) {
+    let cluster = &inner.cluster;
+    let moving = |namespace: u64, incarnation| {
+        cluster
+            .moves
+            .values()
+            .find(|movement| {
+                movement.namespace == namespace
+                    && movement.partition_incarnation == incarnation
+                    && movement.is_active()
+            })
+            .map_or(WireGroupMovement::NONE, group_movement)
+    };
+    let (reports, next) = directory.progress_after(after, limit);
+    let groups = reports
+        .into_iter()
+        .filter(|report| {
+            inner
+                .committed_partition(IggyNamespace::from_raw(report.report.namespace))
+                .is_some_and(|partition| {
+                    partition.created_revision == report.report.created_revision
+                })
+        })
+        .map(|report| {
+            let namespace = report.report.namespace;
+            WireOperationGroup::Partition(group_progress(
+                namespace,
+                Some(report),
+                moving(namespace, report.report.created_revision),
+                now,
+            ))
+        })
+        .collect();
+    (groups, next)
+}
+
+fn partition_progress_at(
+    directory: &PartitionDirectory,
+    namespace: u64,
+    incarnation: u64,
+    movement: WireGroupMovement,
+    now: Instant,
+) -> ClusterGroupProgressResponse {
+    let report = directory
+        .progress_after(namespace.checked_sub(1), 1)
+        .0
+        .into_iter()
+        .find(|progress| {
+            progress.report.namespace == namespace
+                && incarnation == progress.report.created_revision
+        });
+    ClusterGroupProgressResponse {
+        created_revision: incarnation,
+        ..group_progress(namespace, report, movement, now)
     }
 }
 
@@ -1017,7 +1052,6 @@ mod tests {
     use metadata::stm::ApplyContext;
     use metadata::stm::cluster::{BootstrapPhase, RequestRecord, StoredConfiguration};
     use metadata::stm::stream::Streams;
-    use server_common::sharding::IggyNamespace;
     use std::sync::atomic::AtomicU8;
 
     const VIEW: u32 = 4;
@@ -1071,6 +1105,8 @@ mod tests {
                 in_sync_nodes: 1,
             };
             assert_eq!(directory.record([report], now), [report]);
+            let (groups, _) = admission_groups(&inner, &directory, None, 1, now);
+            assert_eq!(groups.len(), usize::from(created_revision == revision));
             if created_revision == revision {
                 assert_eq!(read(), (VIEW, 42, 0, false));
             } else {

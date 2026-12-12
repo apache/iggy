@@ -1843,8 +1843,8 @@ func (p routeCacheProbe) query(partition uint32) []byte {
 
 func (p routeCacheProbe) accept(partition uint32, incarnation uint64) error {
 	query := p.query(partition)
-	_, err := p.client.acceptRoute(p.client.sessionFence, string(query), query,
-		iggcon.PartitionRoute{Incarnation: incarnation, PartitionsCount: 1})
+	_, err := p.client.acceptLookup(p.client.sessionFence, string(query), query,
+		iggcon.PartitionRoute{Incarnation: incarnation, PartitionsCount: 1}, 0)
 	return err
 }
 
@@ -1984,7 +1984,7 @@ func BenchmarkAcceptRouteFullCache(b *testing.B) {
 	accept := func(history int) {
 		slot := history % len(queries)
 		route := iggcon.PartitionRoute{Incarnation: uint64(history), PartitionsCount: 1}
-		if _, err := client.acceptRoute(client.sessionFence, keys[slot], queries[slot], route); err != nil {
+		if _, err := client.acceptLookup(client.sessionFence, keys[slot], queries[slot], route, 0); err != nil {
 			b.Fatal(err)
 		}
 	}

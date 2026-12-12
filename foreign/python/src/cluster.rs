@@ -2248,8 +2248,9 @@ fn parse_cluster_id(text: &str) -> PyResult<u128> {
 }
 
 fn parse_request_id(text: &str) -> PyResult<ClusterRequestId> {
-    ClusterRequestId::from_str(text)
-        .map_err(|_| PyValueError::new_err("a request id is 32 nonzero hex characters"))
+    ClusterRequestId::from_str(text).map_err(|_| {
+        PyValueError::new_err("a request ID must contain 32 hex digits and cannot be all zero")
+    })
 }
 
 fn parse_grant_verifier(text: &str) -> PyResult<JoinGrantVerifier> {

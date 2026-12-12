@@ -644,6 +644,24 @@ async fn given_an_eviction_when_called_should_sign_in_again_and_retry() {
 }
 
 #[compio::test]
+async fn given_an_evicted_session_when_looking_up_a_moved_partition_should_negotiate_first() {
+    let peer = FakePeer::start(|request| match request.code {
+        GET_STREAMS_CODE => Some(Answer::Evict(EvictionReason::NoSession)),
+        GET_PARTITION_EPOCH_ROUTE_CODE => Some(epoch_route(1, 0, 0)),
+        GET_PARTITION_ROUTE_CODE => Some(Answer::Status(IggyError::EpochRoutesRequired)),
+        _ => None,
+    })
+    .await;
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+    assert!(link.send(GET_STREAMS_CODE, &text("evict")).await.is_err());
+    assert!(link.session().is_none());
+    let resolved = link.partition_route(&partition(0)).await.unwrap();
+    assert_eq!(resolved.configuration_epoch, 1);
+    assert!(peer.with_code(GET_PARTITION_ROUTE_CODE).is_empty());
+}
+
+#[compio::test]
 async fn given_a_peer_that_is_down_when_it_comes_back_should_connect_after_the_backoff() {
     let address = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -672,8 +690,16 @@ async fn given_unresolved_targets_when_fetching_should_refresh_the_roster_once_p
     })
     .await;
     let link = link_to(&peer);
+    let routes = link.partition_routes((0..3).map(partition)).await;
+    assert_eq!(routes.len(), 3);
+    assert!(
+        routes
+            .iter()
+            .all(|route| matches!(route, Err(LinkError::NotPrimary)))
+    );
+    assert_eq!(peer.with_code(GET_CLUSTER_METADATA_CODE).len(), 1);
     let request = fetch_of(&[(0, 0), (1, 0), (2, 0)]);
-    for expected in 1..=2 {
+    for expected in 2..=3 {
         let sections = link.fetch(&request).await.unwrap();
         assert_eq!(sections.len(), request.targets.len());
         assert!(

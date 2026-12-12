@@ -854,7 +854,9 @@ fn node_slots(inner: &StreamsInner, static_nodes: u8) -> u8 {
 }
 
 fn draining_nodes(inner: &StreamsInner) -> u32 {
-    inner.cluster.leaving_nodes() | inner.cluster.maintained_nodes()
+    inner.cluster.leaving_nodes()
+        | inner.cluster.maintained_nodes()
+        | inner.cluster.departing_voters()
 }
 
 fn committed_partition(inner: &StreamsInner, namespace: IggyNamespace) -> Option<&Partition> {

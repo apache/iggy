@@ -54,11 +54,17 @@ const requestBytes = (requestId: bigint, code: number) => {
   return u128ToBuf(requestId);
 };
 
+const u64 = (value: bigint, code: number = COMMAND_CODE.ManageCluster): Buffer => {
+  if (typeof value !== 'bigint' || value < 0n || value >= (1n << 64n))
+    throw responseError(code, INVALID_COMMAND, 'expected an unsigned 64-bit integer');
+  return uint64ToBuf(value);
+};
+
 const selectorBytes = (selector: ClusterOperationSelector): Buffer => {
   if (selector === 'active') return uint8ToBuf(0);
   if (selector && typeof selector === 'object') {
     if ('operation' in selector && !('request' in selector))
-      return Buffer.concat([uint8ToBuf(1), uint64ToBuf(selector.operation)]);
+      return Buffer.concat([uint8ToBuf(1), u64(selector.operation, COMMAND_CODE.GetClusterOperation)]);
     if ('request' in selector && !('operation' in selector))
       return Buffer.concat([uint8ToBuf(2), requestBytes(selector.request, COMMAND_CODE.GetClusterOperation)]);
   }
@@ -108,7 +114,7 @@ const admission = ({ requestedSlot, endpoint, rack, grantVerifier, expiresAt }: 
   return [
     uint8ToBuf(requestedSlot === undefined ? ANY_NODE_SLOT : node(requestedSlot)),
     name(endpoint.name), name(endpoint.ip), ...ports.map(port => uint16ToBuf(integer(port, 0xffff))),
-    rack === undefined ? uint8ToBuf(0) : name(rack), Buffer.from(grantVerifier), uint64ToBuf(expiresAt)
+    rack === undefined ? uint8ToBuf(0) : name(rack), Buffer.from(grantVerifier), u64(expiresAt)
   ];
 };
 
@@ -116,7 +122,7 @@ function mutation<T extends ClusterRequest>(kind: number, action: (request: T) =
   return wrapCommand<T, ClusterMutation>({
     code: COMMAND_CODE.ManageCluster,
     serialize: request => Buffer.concat([
-      requestBytes(request.requestId, COMMAND_CODE.ManageCluster), uint64ToBuf(request.expectedRevision),
+      requestBytes(request.requestId, COMMAND_CODE.ManageCluster), u64(request.expectedRevision),
       uint8ToBuf(kind), ...action(request)
     ]),
     deserialize: response => deserializeClusterMutation(response.data)
@@ -127,7 +133,7 @@ export const clusterScaling = (client: ClientProvider) => ({
   getClusterMembersPage: (query: PageQuery = {}) => wrapCommand(GET_CLUSTER_MEMBERS)(client)(query),
   getClusterOperation: (query: GetClusterOperation = {}) => wrapCommand(GET_CLUSTER_OPERATION)(client)(query),
   admitClusterNode: mutation(1, admission)(client),
-  cancelClusterOperation: mutation<CancelClusterOperation>(2, request => [uint64ToBuf(request.operationId)])(client),
+  cancelClusterOperation: mutation<CancelClusterOperation>(2, request => [u64(request.operationId)])(client),
   moveClusterPartition: mutation<MoveClusterPartition>(3, request => [
     u32(request.streamId), u32(request.topicId), u32(request.partitionId), nodes(request.targetNodes),
     slot(request.primaryNode)

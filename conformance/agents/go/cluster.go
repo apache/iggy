@@ -61,6 +61,10 @@ type clusterMutationArgs struct {
 }
 
 func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json.RawMessage) reply {
+	managed, ok := cli.(iggcon.ClusterClient)
+	if !ok && method != "get_cluster_identity" {
+		return sdkError(fmt.Errorf("client does not support cluster management"))
+	}
 	switch method {
 	case "get_cluster_identity":
 		if err := decode(raw, &noArgs{}); err != nil {
@@ -85,7 +89,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		members, err := cli.GetClusterMembersPage(ctx, query)
+		members, err := managed.GetClusterMembersPage(ctx, query)
 		if err != nil {
 			return sdkError(err)
 		}
@@ -123,7 +127,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 			}
 			selector.OperationID = (*uint64)(selection.Operation)
 		}
-		operation, err := cli.GetClusterOperation(ctx, selector, query)
+		operation, err := managed.GetClusterOperation(ctx, selector, query)
 		if err != nil {
 			return sdkError(err)
 		}
@@ -148,7 +152,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{
+		return clusterMutationView(managed.AdmitClusterNode(ctx, iggcon.AdmitClusterNode{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			RequestedSlot: args.RequestedSlot, Endpoint: args.Endpoint, Rack: args.Rack, GrantVerifier: verifier, ExpiresAtUS: uint64(args.ExpiresAtUS),
 		}))
@@ -164,7 +168,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.CancelClusterOperation(ctx, iggcon.CancelClusterOperation{
+		return clusterMutationView(managed.CancelClusterOperation(ctx, iggcon.CancelClusterOperation{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			OperationID: uint64(args.OperationID),
 		}))
@@ -184,7 +188,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.MoveClusterPartition(ctx, iggcon.MoveClusterPartition{
+		return clusterMutationView(managed.MoveClusterPartition(ctx, iggcon.MoveClusterPartition{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			StreamID: args.StreamID, TopicID: args.TopicID, PartitionID: args.PartitionID, TargetNodes: args.TargetNodes, PrimaryNode: args.PrimaryNode,
 		}))
@@ -200,7 +204,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.EvacuateClusterNode(ctx, iggcon.EvacuateClusterNode{
+		return clusterMutationView(managed.EvacuateClusterNode(ctx, iggcon.EvacuateClusterNode{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			NodeID: args.NodeID,
 		}))
@@ -216,7 +220,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.RedistributeClusterNodes(ctx, iggcon.RedistributeClusterNodes{
+		return clusterMutationView(managed.RedistributeClusterNodes(ctx, iggcon.RedistributeClusterNodes{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			NodeIDs: args.NodeIDs,
 		}))
@@ -233,7 +237,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.ReplaceClusterNode(ctx, iggcon.ReplaceClusterNode{
+		return clusterMutationView(managed.ReplaceClusterNode(ctx, iggcon.ReplaceClusterNode{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			NodeID: args.NodeID, SpareNodeID: args.SpareNodeID,
 		}))
@@ -249,7 +253,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{
+		return clusterMutationView(managed.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			NodeID: args.NodeID,
 		}))
@@ -266,7 +270,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.PromoteMetadataVoters(ctx, iggcon.PromoteMetadataVoters{
+		return clusterMutationView(managed.PromoteMetadataVoters(ctx, iggcon.PromoteMetadataVoters{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			Nodes: args.Nodes, PrimaryNode: args.PrimaryNode,
 		}))
@@ -283,7 +287,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.RemoveMetadataVoter(ctx, iggcon.RemoveMetadataVoter{
+		return clusterMutationView(managed.RemoveMetadataVoter(ctx, iggcon.RemoveMetadataVoter{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			Node: args.Node, PrimaryNode: args.PrimaryNode,
 		}))
@@ -300,7 +304,7 @@ func clusterCall(ctx context.Context, cli iggcon.Client, method string, raw json
 		if err != nil {
 			return sdkError(err)
 		}
-		return clusterMutationView(cli.ActivateRelease(ctx, iggcon.ActivateRelease{
+		return clusterMutationView(managed.ActivateRelease(ctx, iggcon.ActivateRelease{
 			RequestID: id, ExpectedRevision: uint64(args.ExpectedRevision),
 			SourceLevel: args.SourceLevel, TargetLevel: args.TargetLevel,
 		}))

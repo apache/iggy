@@ -299,14 +299,8 @@ ClusterPlacementStatus ClusterPlacementStatus::FromFfi(ffi::ClusterPlacementStat
                       {"cancelled", ClusterPlacementPhase::Cancelled},
                       {"maintaining", ClusterPlacementPhase::Maintaining}});
     result.operation_revision = value.operation_revision;
-    result.subject_nodes.reserve(value.subject_nodes.size());
-    for (auto &item : value.subject_nodes) {
-        result.subject_nodes.push_back(item);
-    }
-    result.awaiting_voters.reserve(value.awaiting_voters.size());
-    for (auto &item : value.awaiting_voters) {
-        result.awaiting_voters.push_back(item);
-    }
+    result.subject_nodes.assign(value.subject_nodes.begin(), value.subject_nodes.end());
+    result.awaiting_voters.assign(value.awaiting_voters.begin(), value.awaiting_voters.end());
     result.groups_remaining = value.groups_remaining;
     result.moves_in_flight  = value.moves_in_flight;
     result.moves_started    = value.moves_started;
@@ -338,19 +332,10 @@ ClusterMetadataTransition ClusterMetadataTransition::FromFfi(ffi::ClusterMetadat
     ClusterMetadataTransition result{};
     result.phase        = GroupMovePhase(value.phase);
     result.target_epoch = value.target_epoch;
-    result.source_voters.reserve(value.source_voters.size());
-    for (auto &item : value.source_voters) {
-        result.source_voters.push_back(item);
-    }
-    result.target_voters.reserve(value.target_voters.size());
-    for (auto &item : value.target_voters) {
-        result.target_voters.push_back(item);
-    }
+    result.source_voters.assign(value.source_voters.begin(), value.source_voters.end());
+    result.target_voters.assign(value.target_voters.begin(), value.target_voters.end());
     result.primary_node = value.primary_node;
-    result.staged_nodes.reserve(value.staged_nodes.size());
-    for (auto &item : value.staged_nodes) {
-        result.staged_nodes.push_back(item);
-    }
+    result.staged_nodes.assign(value.staged_nodes.begin(), value.staged_nodes.end());
     result.cut_op     = value.cut_op;
     result.confirm_op = value.confirm_op;
     return result;
@@ -373,28 +358,16 @@ ClusterGroupMovement ClusterGroupMovement::FromFfi(ffi::ClusterGroupMovement val
     result.phase        = GroupMovePhase(value.phase);
     result.operation_id = value.operation_id;
     result.target_epoch = value.target_epoch;
-    result.target_nodes.reserve(value.target_nodes.size());
-    for (auto &item : value.target_nodes) {
-        result.target_nodes.push_back(item);
-    }
+    result.target_nodes.assign(value.target_nodes.begin(), value.target_nodes.end());
     if (!value.primary_node.empty()) {
         result.primary_node = value.primary_node[0];
     }
     result.cut_op           = value.cut_op;
     result.confirm_op       = value.confirm_op;
     result.witnesses_needed = value.witnesses_needed;
-    result.witnesses_present.reserve(value.witnesses_present.size());
-    for (auto &item : value.witnesses_present) {
-        result.witnesses_present.push_back(item);
-    }
-    result.missing_nodes.reserve(value.missing_nodes.size());
-    for (auto &item : value.missing_nodes) {
-        result.missing_nodes.push_back(item);
-    }
-    result.released_nodes.reserve(value.released_nodes.size());
-    for (auto &item : value.released_nodes) {
-        result.released_nodes.push_back(item);
-    }
+    result.witnesses_present.assign(value.witnesses_present.begin(), value.witnesses_present.end());
+    result.missing_nodes.assign(value.missing_nodes.begin(), value.missing_nodes.end());
+    result.released_nodes.assign(value.released_nodes.begin(), value.released_nodes.end());
     if (!value.store_blocker.empty()) {
         result.store_blocker = ClusterStoreBlocker::FromFfi(std::move(value.store_blocker[0]));
     }

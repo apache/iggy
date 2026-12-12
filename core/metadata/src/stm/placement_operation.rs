@@ -286,6 +286,12 @@ impl ClusterState {
             })
     }
 
+    pub(crate) fn departing_voters(&self) -> u32 {
+        self.metadata_transition().map_or(0, |transition| {
+            node_mask(&transition.source.members) & !node_mask(&transition.target.members)
+        })
+    }
+
     /// Bit `n` for each node slot that a completed evacuation or replacement
     /// released. The static roster mask still sets such a slot, so a reader of
     /// the live roster clears these bits, as `taken_slots` does.
@@ -477,7 +483,11 @@ impl ClusterState {
                 }
                 let incarnation = recorded_disk(*node)?;
                 let _: StorageIncarnation = recorded_disk(*spare)?;
-                if partitions.stores_node(*spare, static_roster) {
+                if partitions
+                    .copies_per_node(static_roster)
+                    .get(usize::from(*spare))
+                    .is_some_and(|count| *count != 0)
+                {
                     return Err(ManageClusterResult::SpareInUse);
                 }
                 Ok(PlacementKind::Replace {
@@ -690,15 +700,7 @@ impl StreamsInner {
     /// Whether a committed group or a move in progress still names `node`.
     #[must_use]
     pub fn stores_node(&self, node: u8, static_roster: u32) -> bool {
-        let bit = node_mask(&[node]);
-        self.copies_per_node(static_roster)
-            .get(usize::from(node))
-            .is_some_and(|copies| *copies > 0)
-            || self.cluster.moves.values().any(|record| {
-                record.is_active()
-                    && (node_mask(&record.source.members) | node_mask(&record.target.members)) & bit
-                        != 0
-            })
+        self.cluster.stores_copies(node, static_roster, self)
     }
 
     /// Copies each node stores, by node id, read from the placement index so

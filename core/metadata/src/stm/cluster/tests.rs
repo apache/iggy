@@ -1901,6 +1901,16 @@ fn given_a_cut_view_when_picking_the_target_view_should_take_the_first_view_the_
     assert_eq!(target_view_after(u32::MAX - 1, &[0, 1, 3], 3), None);
 }
 
+pub fn admit_move(
+    inner: &StreamsInner,
+    request: &ManageClusterResolvedRequest,
+) -> Result<(), IggyError> {
+    let WireClusterAction::MovePartition(movement) = &request.request.action else {
+        panic!("expected a partition move");
+    };
+    inner.cluster.admit_move(request, movement, inner)
+}
+
 #[test]
 fn given_a_maintained_or_evacuating_node_when_moving_partition_onto_it_should_refuse() {
     let mut inner = movable();
@@ -1914,7 +1924,7 @@ fn given_a_maintained_or_evacuating_node_when_moving_partition_onto_it_should_re
     // Adding maintained node 3 to target must be refused.
     let request = movement(21, inner.cluster.revision, 0, &[0, 1, 3], 0);
     assert_eq!(
-        inner.cluster.admit_move(&request, &inner),
+        admit_move(&inner, &request),
         Err(IggyError::ClusterOperationActive)
     );
     assert_eq!(inner.cluster, before);
@@ -1927,14 +1937,14 @@ fn given_a_maintained_or_evacuating_node_when_moving_partition_onto_it_should_re
     reply(&apply_at(&mut inner, &maintain_member, client(22)));
     let request = movement(23, inner.cluster.revision, 0, &[2, 1, 0], 2);
     assert_eq!(
-        inner.cluster.admit_move(&request, &inner),
+        admit_move(&inner, &request),
         Err(IggyError::ClusterOperationActive)
     );
     // Moving OFF maintained node 2 onto eligible node 3 after cancelling 3's maintenance succeeds.
     let cancel_req = cancel(24, inner.cluster.revision, 20);
     reply(&apply_at(&mut inner, &cancel_req, client(24)));
     let allowed = movement(25, inner.cluster.revision, 0, &[0, 1, 3], 3);
-    inner.cluster.admit_move(&allowed, &inner).unwrap();
+    admit_move(&inner, &allowed).unwrap();
     reply(&apply_at(&mut inner, &allowed, client(25)));
     // Evacuating node 1 also blocks new moves targeting it.
     let evacuate = resolved_request(
@@ -1945,32 +1955,9 @@ fn given_a_maintained_or_evacuating_node_when_moving_partition_onto_it_should_re
     reply(&apply_at(&mut inner, &evacuate, client(26)));
     let request = movement(27, inner.cluster.revision, 1, &[0, 1, 3], 1);
     assert_eq!(
-        inner.cluster.admit_move(&request, &inner),
+        admit_move(&inner, &request),
         Err(IggyError::ClusterOperationActive)
     );
-}
-
-#[test]
-fn given_a_committed_move_onto_a_maintained_node_when_replaying_should_keep_the_original_result() {
-    let mut inner = movable();
-    let maintain = resolved_request(
-        20,
-        inner.cluster.revision,
-        WireClusterAction::MaintainNode { node: 3 },
-    );
-    reply(&apply_at(&mut inner, &maintain, client(20)));
-    let request = movement(21, inner.cluster.revision, 0, &[0, 1, 3], 0);
-    assert_eq!(
-        inner.cluster.admit_move(&request, &inner),
-        Err(IggyError::ClusterOperationActive)
-    );
-    assert_eq!(
-        reply(&apply_at(&mut inner, &request, client(21))).operation_id,
-        21
-    );
-    assert_eq!(partition(&inner, 0).transition, Some(21));
-    inner.cluster.admit_move(&request, &inner).unwrap();
-    assert!(reply(&apply_at(&mut inner, &request, client(22))).existing);
 }
 
 #[test]

@@ -147,6 +147,7 @@ type ReplicaSlot = {
   connection?: IggyConnection,
   attached: boolean,
   initial: boolean,
+  dialFailed?: boolean,
   heartbeat: boolean,
   restartable: boolean,
   failure?: unknown
@@ -210,6 +211,7 @@ export class CommandResponseStream extends EventEmitter {
   private sessionAction: Promise<unknown> = Promise.resolve();
   private recoveryPromise?: Promise<void>;
   private rosterPromise?: Promise<void>;
+  private clustered = false;
   /**
    * Whom the client signs in as by itself: the caller's last sign-in, else the
    * configured credentials while the caller never signed in. A logout, a
@@ -819,10 +821,14 @@ export class CommandResponseStream extends EventEmitter {
 
   /** Marks the routes of the partitions that lead `targets` stale. */
   private staleRoutes(topic: Buffer, targets: Buffer[]): void {
+    if (!targets.length) return;
+    const groups = new Set<string>();
     for (const target of targets) {
       const route = this.partitionRoutes.get(readinessTarget(topic, target).key);
-      if (route) this.invalidateRoute(route, false);
+      if (route?.generation === this.routingGeneration) groups.add(route.group);
     }
+    for (const route of this.partitionRoutes.values())
+      if (route.generation === this.routingGeneration && groups.has(route.group)) route.stale = true;
   }
 
   /** `targets` grouped by the primary of their partition, in replica id order, each group in the order of `targets`. */
@@ -955,7 +961,10 @@ export class CommandResponseStream extends EventEmitter {
     const visited = new Set<IggyConnection>();
     for (;;) {
       this.ensureGeneration(generation, COMMAND_CODE.GetPartitionRoute);
-      const link = await this.readyLink(deadline, signal, previous);
+      const preferred = !previous && cached?.generation === generation && cached.refusedAt !== undefined &&
+        cached.minimum.configurationEpoch !== 0n ? this.replicas.get(cached.minimum.primaryReplica) : undefined;
+      const link = preferred?.attached && preferred.connection?.connected
+        ? preferred.connection : await this.readyLink(deadline, signal, previous);
       if (visited.has(link)) {
         visited.clear();
         // Each pass starts at the metadata primary, which a roster read after
@@ -982,7 +991,8 @@ export class CommandResponseStream extends EventEmitter {
         if (attempt.error) throw attempt.error;
         const entry = this.rememberRoute(target, attempt.response!, command, generation, link, lookupFence);
         if (entry) {
-          if (!this.replicas.has(entry.route.primaryReplica) && !refreshedRoster) {
+          const slot = this.replicas.get(entry.route.primaryReplica);
+          if ((!slot || slot.dialFailed) && !refreshedRoster) {
             refreshedRoster = true;
             await this.refreshRoster(deadline, signal);
           }
@@ -1098,12 +1108,19 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal): Promise<IggyConnection> {
+    let refreshed = false;
     for (;;) {
       const slot = this.replicas.get(route.route.primaryReplica);
       if (slot?.attached && slot.connection?.connected) return slot.connection;
       if (slot?.failure instanceof ResponseError) throw slot.failure;
       if (slot?.failure instanceof TypeError) throw slot.failure;
       if (!slot || !slot.initial) {
+        if (!refreshed && (!slot || slot.dialFailed)) {
+          refreshed = true;
+          await this.refreshRoster(deadline, signal);
+          this.ensureGeneration(route.generation, COMMAND_CODE.GetPartitionRoute);
+          continue;
+        }
         route.stale = true;
         const error = responseError(COMMAND_CODE.GetPartitionRoute, TRANSIENT_NOT_ACCEPTED);
         error.fromServer = true;
@@ -1127,7 +1144,7 @@ export class CommandResponseStream extends EventEmitter {
       if (slot?.attached && slot.connection?.connected) return slot.connection;
       if (slot?.failure instanceof ResponseError) throw slot.failure;
       if (slot?.failure instanceof TypeError) throw slot.failure;
-      if (!slot) {
+      if (!slot || (slot.dialFailed && !rosterRead)) {
         if (rosterRead) throw responseError(command, INVALID_IDENTIFIER);
         rosterRead = true;
         await this.refreshRoster(deadline, signal);
@@ -1182,6 +1199,7 @@ export class CommandResponseStream extends EventEmitter {
     const metadata = GET_CLUSTER_METADATA.deserialize(response);
     if (metadata.nodes.length === 0 || metadata.nodes.length > MAX_REPLICAS || new Set(metadata.nodes.map((node) => node.replicaId)).size !== metadata.nodes.length)
       throw responseError(GET_CLUSTER_METADATA.code, INVALID_COMMAND, 'invalid replica roster');
+    this.clustered ||= metadata.nodes.length > 1 || (this.replicas.size > 0 && !this.replicas.has(metadata.nodes[0].replicaId));
     metadata.nodes = metadata.nodes.filter((node) => node.endpoints.tcp !== 0);
     this.metadataReplica = metadata.nodes.find((node) => node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
     this.knownEndpoints = metadata.nodes.map((node) => ({ host: node.ip, port: node.endpoints.tcp }));
@@ -1197,7 +1215,7 @@ export class CommandResponseStream extends EventEmitter {
     // A single node can advertise an address the client cannot reach, such as
     // one behind a port mapping or a port-forward, so its slot dials the
     // configured endpoint.
-    const single = metadata.nodes.length === 1;
+    const single = !this.clustered && metadata.nodes.length === 1;
     for (const node of metadata.nodes) {
       if (this.replicas.has(node.replicaId)) continue;
       const endpoint = { host: node.ip, port: node.endpoints.tcp };
@@ -1240,6 +1258,7 @@ export class CommandResponseStream extends EventEmitter {
             const connection = this.connectionFor(slot.dialEndpoint);
             slot.connection = connection;
             await connection.connect(signal);
+            slot.dialFailed = false;
             this.activeDials -= 1;
             permit = false;
             this.changed.pulse();
@@ -1248,6 +1267,7 @@ export class CommandResponseStream extends EventEmitter {
             failures = 0;
             this.changed.pulse();
           } catch (error) {
+            if (permit) slot.dialFailed = true;
             slot.connection?._destroy();
             if (isSessionFailure(error, true)) {
               this.recoverSession(slot.generation);

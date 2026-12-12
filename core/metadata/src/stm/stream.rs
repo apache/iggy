@@ -414,6 +414,7 @@ pub(crate) struct PlacementIndex {
     pub(crate) stored_replicas: BTreeMap<u8, u64>,
     member_masks: BTreeMap<u32, u64>,
     pub(crate) layout_revision: u64,
+    pub(crate) feasibility: crate::placement_plan::LayoutCache,
     /// Every committed partition.
     pub(crate) partitions: usize,
 }
@@ -2040,7 +2041,9 @@ impl StreamsInner {
         );
     }
 
-    fn committed_partition(&self, namespace: IggyNamespace) -> Option<&Partition> {
+    /// The current partition at this namespace, including its creation revision.
+    #[must_use]
+    pub fn committed_partition(&self, namespace: IggyNamespace) -> Option<&Partition> {
         let topic = self
             .items
             .get(namespace.stream_id())?

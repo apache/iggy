@@ -69,7 +69,12 @@ pub fn left_behind_copy(
     committed_voter_epoch: Option<u64>,
 ) -> bool {
     if learner {
-        return record.is_none_or(|record| record.phase != MovePhase::Staging);
+        return record.is_none_or(|record| {
+            record.phase != MovePhase::Staging
+                && !(matches!(record.phase, MovePhase::CutCommitted { .. })
+                    && record.target.members.len() == 1
+                    && epoch == record.source.epoch)
+        });
     }
     committed_voter_epoch.is_some_and(|committed| epoch < committed)
 }

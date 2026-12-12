@@ -204,19 +204,20 @@ where
         if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
             (self.pinned_slots.get(), &request.action)
             && self.mux_stm.streams().read(|inner| {
-                promotion.nodes.iter().any(|node| {
-                    inner
-                        .cluster
-                        .admissions
-                        .values()
-                        .find(|entry| {
-                            entry.slot.get() == *node && entry.state == AdmissionState::Bound
-                        })
-                        .map_or_else(
-                            || pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0) == 0,
-                            |entry| entry.certificate.is_none(),
-                        )
-                })
+                !inner.cluster.requests.contains_key(&request.request_id)
+                    && promotion.nodes.iter().any(|node| {
+                        inner
+                            .cluster
+                            .admissions
+                            .values()
+                            .find(|entry| {
+                                entry.slot.get() == *node && entry.state == AdmissionState::Bound
+                            })
+                            .map_or_else(
+                                || pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0) == 0,
+                                |entry| entry.certificate.is_none(),
+                            )
+                    })
             })
         {
             return Err(IggyError::ClusterVoterCertificateUnpinned);
@@ -226,11 +227,18 @@ where
             .get()
             .unwrap_or_else(|| consensus.replica_count());
         let resolved = resolve_manage_cluster(request, roster);
-        if matches!(resolved.request.action, WireClusterAction::MovePartition(_)) {
+        if let WireClusterAction::MovePartition(movement) = &resolved.request.action {
             self.check_pending_placement_changes()?;
             self.mux_stm
                 .streams()
-                .read(|inner| inner.cluster.admit_move(&resolved, inner))?;
+                .read(|inner| inner.cluster.admit_move(&resolved, movement, inner))?;
+        } else if let WireClusterAction::ReplaceNode { node, spare } = resolved.request.action
+            && node != spare
+        {
+            self.check_pending_placement_changes()?;
+            self.mux_stm
+                .streams()
+                .read(|inner| inner.cluster.admit_replacement(&resolved, spare, inner))?;
         }
         let body = resolved.to_bytes();
         Ok(build_prepare_message(

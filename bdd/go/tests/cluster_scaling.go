@@ -31,7 +31,10 @@ import (
 )
 
 type clusterScalingSteps struct {
-	client   iggcon.Client
+	client interface {
+		iggcon.Client
+		iggcon.ClusterClient
+	}
 	members  []iggcon.ClusterMember
 	revision uint64
 	request  iggcon.MaintainClusterNode
@@ -61,7 +64,14 @@ func (steps *clusterScalingSteps) login(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	steps.client = cli
+	managed, ok := cli.(interface {
+		iggcon.Client
+		iggcon.ClusterClient
+	})
+	if !ok {
+		return fmt.Errorf("client does not support cluster management")
+	}
+	steps.client = managed
 	if err := cli.Connect(ctx); err != nil {
 		return err
 	}

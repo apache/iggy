@@ -65,19 +65,17 @@ where
             .as_ref()
             .ok_or(IggyError::TransientNotAccepted)?;
         let changes = pending_headers(consensus, |header| {
-            matches!(
-                header.operation,
-                Operation::ManageClusterResolved
-                    | Operation::BindClusterNode
-                    | Operation::ReportClusterTransition
-                    | Operation::CreateTopicWithAssignments
-                    | Operation::CreatePartitionsWithAssignments
-                    | Operation::ShadowTopic
-                    | Operation::CompleteLifecycle
-                    | Operation::DeleteStream
-                    | Operation::DeleteTopic
-                    | Operation::DeletePartitions
-            )
+            changes_membership(header)
+                || matches!(
+                    header.operation,
+                    Operation::CreateTopicWithAssignments
+                        | Operation::CreatePartitionsWithAssignments
+                        | Operation::ShadowTopic
+                        | Operation::CompleteLifecycle
+                        | Operation::DeleteStream
+                        | Operation::DeleteTopic
+                        | Operation::DeletePartitions
+                )
         })?;
         if changes.is_empty() {
             Ok(())
@@ -499,15 +497,29 @@ where
         self.placement.borrow_mut().prune(|op, checksum| {
             op > consensus.commit_min() && consensus.pipeline_holds_entry(op, checksum)
         });
-        pending_headers(consensus, |header| {
-            matches!(
-                header.operation,
-                Operation::CreateTopicWithAssignments
-                    | Operation::CreatePartitionsWithAssignments
-                    | Operation::ShadowTopic
-            )
-        })
+        let headers = pending_headers(consensus, |header| {
+            changes_membership(header)
+                || matches!(
+                    header.operation,
+                    Operation::CreateTopicWithAssignments
+                        | Operation::CreatePartitionsWithAssignments
+                        | Operation::ShadowTopic
+                )
+        })?;
+        if headers.iter().any(changes_membership) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        Ok(headers)
     }
+}
+
+const fn changes_membership(header: &PrepareHeader) -> bool {
+    matches!(
+        header.operation,
+        Operation::ManageClusterResolved
+            | Operation::BindClusterNode
+            | Operation::ReportClusterTransition
+    )
 }
 
 /// Headers that `keep` selects among the ops prepared after `commit_min`,

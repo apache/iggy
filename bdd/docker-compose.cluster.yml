@@ -17,7 +17,7 @@
 
 # Iggy leader + follower cluster test setup: a real 2-node VSR cluster with
 # replica 0 as the initial leader.
-# Activated by: ./scripts/run-bdd-tests.sh <sdk> leader_redirection
+# Activated by: ./scripts/run-bdd-tests.sh <sdk> cluster_scaling
 #               ./scripts/run-bdd-tests.sh <sdk> all
 #
 # Server constraints that shape this file:

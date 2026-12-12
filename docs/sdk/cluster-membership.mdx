@@ -99,7 +99,9 @@ An inventory too large to fit returns `ClusterHistoryFull` before activation sta
 
 ## Retry a membership change
 
-Generate a nonzero 128-bit request ID once for each change. Save the ID, the observed membership revision and all arguments before sending. If the reply is lost, look up the operation by its original request ID or send the exact same request again, including after a reconnect or a new login. Keep the original revision on a retry. While the request identity is retained, a replay returns the same operation ID with `existing` set. Read the operation by that ID to see its current state.
+Generate a nonzero 128-bit request ID once for each change. Save the ID, the observed membership revision and all arguments before sending. If the reply is lost, look up the operation by its original request ID. If the SDK reports an uncertain write, the session can block further metadata writes. Resolve that write with its session-local operation ID or log in again before replaying the exact same request. Reconnecting can resume the blocked session. Keep the original revision on a retry. While the request identity is retained, a replay returns the same operation ID with `existing` set. Read the operation by that ID to see its current state.
+
+In Go, `OperationUncertain` means the session still holds the mutation. A direct retry in that session returns `LaneBlocked`. Call `ResolveOperation(ctx, err.OperationID)` with the session-local ID from the `OperationUncertain` error, then look up the cluster operation by request ID. Alternatively, log in again and replay the original request with the same revision and arguments.
 
 A cancellation is a separate change. Give it a new request ID, the current revision and the operation ID to cancel. Keep the cancellation request unchanged if its reply is lost. Cluster operation IDs and session-local IDs for uncertain data writes belong to separate APIs.
 

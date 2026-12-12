@@ -1118,15 +1118,28 @@ impl ClusterState {
         Ok(operation_id)
     }
 
+    pub(crate) fn admit_replacement(
+        &self,
+        resolved: &ManageClusterResolvedRequest,
+        spare: u8,
+        partitions: &StreamsInner,
+    ) -> Result<(), IggyError> {
+        if resolved.request.expected_revision == self.revision
+            && !self.requests.contains_key(&resolved.request.request_id)
+            && self.stores_copies(spare, resolved.static_roster, partitions)
+        {
+            return Err(IggyError::ClusterSpareInUse);
+        }
+        Ok(())
+    }
+
     pub(crate) fn admit_move(
         &self,
         resolved: &ManageClusterResolvedRequest,
+        movement: &WireMovePartition,
         partitions: &StreamsInner,
     ) -> Result<(), IggyError> {
         let request = &resolved.request;
-        let WireClusterAction::MovePartition(movement) = &request.action else {
-            return Ok(());
-        };
         if self.requests.contains_key(&request.request_id)
             || request.expected_revision != self.revision
         {
@@ -1137,11 +1150,19 @@ impl ClusterState {
         };
         let target = node_mask(&movement.target_nodes);
         let incoming = target & !node_mask(&subject.source.members);
-        let excluded = self.leaving_nodes() | self.maintained_nodes();
+        let excluded = self.leaving_nodes() | self.maintained_nodes() | self.departing_voters();
         if excluded & (incoming | node_mask(&[movement.primary_node])) != 0 {
             return Err(IggyError::ClusterOperationActive);
         }
-        if target & self.retired_static_slots() != 0 {
+        if target & self.retired_static_slots() != 0
+            || movement.target_nodes.iter().any(|&node| {
+                incoming & resolved.static_roster & node_mask(&[node]) != 0
+                    && !self.is_metadata_voter(node)
+                    && !self
+                        .bound_nodes()
+                        .any(|admission| admission.slot.get() == node)
+            })
+        {
             return Err(IggyError::ClusterNodeStorageUnknown);
         }
         Ok(())

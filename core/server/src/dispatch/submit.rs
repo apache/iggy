@@ -368,6 +368,9 @@ async fn report_cluster_transition<B, MJ, S, SB>(
         .submit_report_cluster_transition_in_process(report)
         .await
     {
+        if matches!(error, MetadataSubmitError::InProgress) {
+            shard.discard_placement_step(report);
+        }
         trace!(
             ?error,
             kind = ?report.kind(),

@@ -486,10 +486,6 @@ func (hint routeHint) atFloor(route pollRoute) bool {
 		route.configurationEpoch == hint.floorEpoch && route.view >= hint.floor
 }
 
-func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute) (pollRoute, error) {
-	return c.acceptLookup(fence, key, query, decoded, 0)
-}
-
 func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute, confirmation uint64) (pollRoute, error) {
 	route := pollRoute{
 		configurationEpoch: decoded.ConfigurationEpoch, context: decoded.Context(),

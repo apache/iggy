@@ -25,7 +25,6 @@ import { Operation, operationForCode } from './operation.js';
 import {
   deserializeLoginRegister,
   IGGY_PROTOCOL_VERSION_MIN,
-  ROUTES_BY_EPOCH,
   serializeBindSession,
   serializeLoginRegister,
   serializeLoginRegisterWithPat,
@@ -67,10 +66,6 @@ export class VsrSession {
 
   setProtocolVersion(version: number): void {
     this.protocol = version >>> 0;
-  }
-
-  get usesStaticRoutes(): boolean {
-    return (this.protocol & ROUTES_BY_EPOCH) === 0;
   }
 
   get hasActivity(): boolean {

@@ -59,6 +59,7 @@ type replicaLinks struct {
 	slots           map[uint8]*replicaSlot
 	primary         uint8
 	hasPrimary      bool
+	clustered       bool
 	hasRoster       atomic.Bool // changes under mu, read without it by routed calls
 	roster          []string
 	rosterOrder     []uint8
@@ -257,13 +258,15 @@ func (r *replicaLinks) install(metadata *iggcon.ClusterMetadata) error {
 	// A single node advertises its own view of its address, such as a bind
 	// address or a container name. Only the configured endpoint is known to
 	// reach it.
-	if len(order) == 1 {
-		endpoints[order[0]] = r.client.config.serverAddress
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.ctx == nil || r.ctx.Err() != nil {
 		return ierror.ErrNotConnected
+	}
+	r.clustered = r.clustered || len(metadata.Nodes) > 1 || (len(order) == 1 && len(r.rosterOrder) == 1 && order[0] != r.rosterOrder[0])
+	single := !r.clustered && len(order) == 1
+	if single {
+		endpoints[order[0]] = r.client.config.serverAddress
 	}
 	r.primary, r.hasPrimary = primary, hasPrimary
 	r.hasRoster.Store(true)
@@ -285,7 +288,7 @@ func (r *replicaLinks) install(metadata *iggcon.ClusterMetadata) error {
 			continue
 		}
 		slot := &replicaSlot{endpoint: endpoint}
-		if linkReady(r.bootstrap) && (len(endpoints) == 1 || r.bootstrap.endpoint == endpoint) {
+		if linkReady(r.bootstrap) && (single || r.bootstrap.endpoint == endpoint) {
 			slot.link = r.bootstrap
 			r.bootstrap = nil
 			r.wakeRequestsLocked()

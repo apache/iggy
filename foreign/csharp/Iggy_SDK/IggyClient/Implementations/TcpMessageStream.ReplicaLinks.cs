@@ -34,6 +34,7 @@ public sealed partial class TcpMessageStream
     private readonly Dictionary<byte, ReplicaSlot> _replicaLinks = [];
     private readonly SemaphoreSlim _replicaDials = new(MaxConcurrentReplicaDials, MaxConcurrentReplicaDials);
     private byte? _metadataReplica;
+    private bool _clustered;
     private TaskCompletionSource _replicaChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class ReplicaSlot(byte replicaId, string endpoint, ulong generation)
@@ -46,6 +47,7 @@ public sealed partial class TcpMessageStream
         internal Task? Heartbeat;
         internal Exception? Failure;
         internal bool Attached;
+        internal bool DialFailed;
         internal bool RetriesExhausted;
     }
 
@@ -59,7 +61,9 @@ public sealed partial class TcpMessageStream
             var nodes = metadata.Nodes.Where(node => node.Endpoints.Tcp is > 0).ToArray();
             // A single node advertises its own view of its address, such as a bind address or a container name,
             // which a port mapping or a port-forward hides. Only the configured endpoint is known to reach it.
-            var single = nodes.Length == 1;
+            _clustered |= metadata.Nodes.Count() > 1 || (nodes.Length == 1 && _replicaLinks.Count > 0
+                && !_replicaLinks.ContainsKey(nodes[0].ReplicaId));
+            var single = !_clustered && nodes.Length == 1;
             var endpoints = nodes.ToDictionary(node => node.ReplicaId, node => single
                 ? _baseAddress : ServerAddress.HostPort(node.Ip, node.Endpoints.Tcp));
             foreach (var slot in _replicaLinks.Values.ToArray())
@@ -166,6 +170,7 @@ public sealed partial class TcpMessageStream
                         }
                         slot.Connection = connection;
                         slot.Attached = true;
+                        slot.DialFailed = false;
                         attempts = 0;
                         if (_metadataReplica == slot.ReplicaId && _connection is { } bootstrap
                             && !_replicaLinks.Values.Any(candidate => ReferenceEquals(candidate.Connection, bootstrap)))
@@ -184,6 +189,11 @@ public sealed partial class TcpMessageStream
                     or IggyInvalidStatusCodeException { FromServer: false, StatusCode: VsrError.INVALID_FORMAT }))
                 {
                     connection?.Dispose();
+                    lock (_pollRoutingGate)
+                    {
+                        slot.DialFailed = connection is null;
+                        NotifyReplicaChange();
+                    }
                 }
                 catch (Exception error)
                 {
@@ -295,7 +305,7 @@ public sealed partial class TcpMessageStream
                     }
                     throw failure;
                 }
-                if (slot.Attached)
+                if (slot.Attached || slot.DialFailed)
                 {
                     return null;
                 }

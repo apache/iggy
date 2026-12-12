@@ -4777,6 +4777,25 @@ describe('native replica resources and route floors', () => {
     });
   }
 
+  it('refreshes a known slot after a failed dial and follows its replacement', async () => {
+    const retired = await startVsrServer(() => {});
+    const replacement = await startVsrServer((frame, socket) => singleNodeHandler(replacement.port)(frame, socket));
+    await retired.close();
+    let reads = 0;
+    const cluster = await startPollCluster(undefined, (frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      const port = ++reads === 1 ? retired.port : replacement.port;
+      socket.write(replyFrame(frame, Operation.NonReplicated, twoNodeMetadataBody(port, cluster.coordinator.port)));
+      return true;
+    }, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 2 } });
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.ok(reads >= 2);
+      assert.equal(framesOf(replacement, Operation.SendMessages).length, 1);
+      assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);
+    } finally { await cluster.close(); await replacement.close(); }
+  });
+
   it('replaces one replica endpoint, preserves its session, and closes every link on destroy', async () => {
     let endpoint = 0;
     const replacement = await startVsrServer((frame, socket) => singleNodeHandler(replacement.port)(frame, socket));
@@ -8180,7 +8199,7 @@ describe('moved primary reconfirmation', () => {
     const cluster = await startPollCluster(handler(7), handler(0));
     try {
       await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
-      assert.deepEqual(lookups, [0, 0, 7]);
+      assert.deepEqual(lookups, [0, 7]);
       assert.equal(sends.length, 2);
       assert.deepEqual(sends[0], sends[1]);
       assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);

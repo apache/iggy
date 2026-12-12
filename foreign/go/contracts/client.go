@@ -55,19 +55,6 @@ type Client interface {
 	// Authentication is required, and no permission.
 	GetClusterIdentity(ctx context.Context) (*ClusterIdentity, error)
 
-	GetClusterMembersPage(ctx context.Context, query PageQuery) (*ClusterMembers, error)
-	GetClusterOperation(ctx context.Context, selector ClusterOperationSelector, query PageQuery) (*ClusterOperation, error)
-	AdmitClusterNode(ctx context.Context, request AdmitClusterNode) (*ClusterMutation, error)
-	CancelClusterOperation(ctx context.Context, request CancelClusterOperation) (*ClusterMutation, error)
-	MoveClusterPartition(ctx context.Context, request MoveClusterPartition) (*ClusterMutation, error)
-	EvacuateClusterNode(ctx context.Context, request EvacuateClusterNode) (*ClusterMutation, error)
-	RedistributeClusterNodes(ctx context.Context, request RedistributeClusterNodes) (*ClusterMutation, error)
-	ReplaceClusterNode(ctx context.Context, request ReplaceClusterNode) (*ClusterMutation, error)
-	MaintainClusterNode(ctx context.Context, request MaintainClusterNode) (*ClusterMutation, error)
-	PromoteMetadataVoters(ctx context.Context, request PromoteMetadataVoters) (*ClusterMutation, error)
-	RemoveMetadataVoter(ctx context.Context, request RemoveMetadataVoter) (*ClusterMutation, error)
-	ActivateRelease(ctx context.Context, request ActivateRelease) (*ClusterMutation, error)
-
 	// RetireGeoOrigin retires the geo peer origin, a datacenter that never
 	// returns. The cluster then follows nothing of it again: its shadow topics
 	// serve what they hold until their retention removes it, and a client may
@@ -524,4 +511,19 @@ type Client interface {
 	// The replica's own refusal, such as ierror.ErrNotPrimary, is returned and never
 	// retried on another replica.
 	SendBinaryRequestToReplica(ctx context.Context, code uint32, payload []byte, replicaID uint8) ([]byte, error)
+}
+
+type ClusterClient interface {
+	GetClusterMembersPage(ctx context.Context, query PageQuery) (*ClusterMembers, error)
+	GetClusterOperation(ctx context.Context, selector ClusterOperationSelector, query PageQuery) (*ClusterOperation, error)
+	AdmitClusterNode(ctx context.Context, request AdmitClusterNode) (*ClusterMutation, error)
+	CancelClusterOperation(ctx context.Context, request CancelClusterOperation) (*ClusterMutation, error)
+	MoveClusterPartition(ctx context.Context, request MoveClusterPartition) (*ClusterMutation, error)
+	EvacuateClusterNode(ctx context.Context, request EvacuateClusterNode) (*ClusterMutation, error)
+	RedistributeClusterNodes(ctx context.Context, request RedistributeClusterNodes) (*ClusterMutation, error)
+	ReplaceClusterNode(ctx context.Context, request ReplaceClusterNode) (*ClusterMutation, error)
+	MaintainClusterNode(ctx context.Context, request MaintainClusterNode) (*ClusterMutation, error)
+	PromoteMetadataVoters(ctx context.Context, request PromoteMetadataVoters) (*ClusterMutation, error)
+	RemoveMetadataVoter(ctx context.Context, request RemoveMetadataVoter) (*ClusterMutation, error)
+	ActivateRelease(ctx context.Context, request ActivateRelease) (*ClusterMutation, error)
 }

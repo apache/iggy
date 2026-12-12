@@ -116,7 +116,7 @@ def test_given_invalid_scaling_arguments_when_calling_should_refuse_before_io():
     request_id = "f" * 32
     endpoint = ClusterNodeEndpoint("spare", "::1", replica=8091)
     assert endpoint.replica_endpoint() == "[::1]:8091"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="32 hex digits and cannot be all zero"):
         client.maintain_cluster_node("0" * 32, U64_MAX, 31)
     with pytest.raises(ValueError):
         client.admit_cluster_node(request_id, 0, endpoint, "z" * 64, U64_MAX)

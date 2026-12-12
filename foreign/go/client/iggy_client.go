@@ -61,7 +61,10 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-type IggyClient struct{ iggcon.Client }
+type IggyClient struct {
+	iggcon.Client
+	iggcon.ClusterClient
+}
 
 // Unwrap is the client of the protocol, which a reader.PartitionReader reads through.
 func (c *IggyClient) Unwrap() iggcon.Client { return c.Client }
@@ -76,12 +79,12 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 		opt(&opts)
 	}
 
-	var cli iggcon.Client
+	var cli *tcp.IggyTcpClient
 	switch opts.protocol {
 	case iggcon.Tcp:
 		cli = tcp.NewIggyTcpClient(opts.logger, opts.tcpOptions...)
 	default:
 		return nil, fmt.Errorf("unknown protocol type: %v", opts.protocol)
 	}
-	return &IggyClient{Client: cli}, nil
+	return &IggyClient{Client: cli, ClusterClient: cli}, nil
 }

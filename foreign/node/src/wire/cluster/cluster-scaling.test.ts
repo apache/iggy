@@ -151,6 +151,12 @@ describe('cluster scaling', () => {
     await api.activateRelease({ ...common, sourceLevel: 1, targetLevel: 2 });
     await assert.rejects(api.maintainClusterNode({ ...common, requestId: 0n, nodeId: 0 }), ResponseError);
     await assert.rejects(api.evacuateClusterNode({ ...common, nodeId: 32 }), ResponseError);
+    const invalid = (error: unknown) => error instanceof ResponseError && error.errorCode === 3;
+    for (const value of [-1n, 1n << 64n]) {
+      await assert.rejects(api.evacuateClusterNode({ ...common, expectedRevision: value, nodeId: 0 }), invalid);
+      await assert.rejects(api.cancelClusterOperation({ ...common, operationId: value }), invalid);
+      assert.throws(() => GET_CLUSTER_OPERATION.serialize({ selector: { operation: value } }), invalid);
+    }
     assert.deepEqual(requests, [
       mutations.admit_hex, mutations.cancel_hex, mutations.move_partition_hex, mutations.evacuate_hex,
       mutations.redistribute_hex, mutations.replace_hex, mutations.maintain_hex, mutations.promote_voters_hex,

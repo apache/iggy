@@ -175,6 +175,7 @@ struct Table {
     /// The endpoints of the last roster. A sweep dials them after the
     /// configured endpoint.
     roster: Vec<String>,
+    clustered: bool,
 }
 
 #[derive(Debug)]
@@ -257,6 +258,7 @@ impl ReplicaLinks {
             bootstrap: None,
             metadata_primary: None,
             roster: Vec::new(),
+            clustered: false,
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -1136,7 +1138,15 @@ impl LinksShared {
         // A single node advertises its own view of its address, such as a
         // bind address or a container name. Only the configured endpoint is
         // known to reach it.
-        if wanted.len() == 1
+        let clustered = {
+            let table = self.table();
+            table.clustered
+                || roster.nodes.len() > 1
+                || (!table.slots.is_empty()
+                    && wanted.keys().any(|id| !table.slots.contains_key(id)))
+        };
+        if !clustered
+            && wanted.len() == 1
             && let Some(endpoint) = wanted.values_mut().next()
         {
             endpoint.clone_from(&self.configured_endpoint);
@@ -1147,7 +1157,7 @@ impl LinksShared {
             .find(|node| node.role == ClusterNodeRole::Leader)
             .map(|node| node.replica_id)
             .filter(|id| wanted.contains_key(id));
-        let adopt = self.bootstrap_replica(&wanted).await;
+        let adopt = self.bootstrap_replica(&wanted, clustered).await;
 
         let mut retired = Vec::new();
         let mut table = self.table();
@@ -1189,6 +1199,7 @@ impl LinksShared {
             );
         }
         table.metadata_primary = primary;
+        table.clustered |= clustered;
         table.roster = wanted.into_values().collect();
         if primary.is_some_and(|id| table.slots.get(&id).is_some_and(|slot| slot.link.is_some())) {
             retired.extend(table.retire_bootstrap());
@@ -1201,9 +1212,13 @@ impl LinksShared {
     /// The replica that the bootstrap link reaches, told by the address of
     /// its socket. With one replica in the roster, that replica, because no
     /// other one serves this transport.
-    async fn bootstrap_replica(&self, wanted: &BTreeMap<u8, String>) -> Option<(Arc<Link>, u8)> {
+    async fn bootstrap_replica(
+        &self,
+        wanted: &BTreeMap<u8, String>,
+        clustered: bool,
+    ) -> Option<(Arc<Link>, u8)> {
         let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
-        if wanted.len() == 1 {
+        if !clustered && wanted.len() == 1 {
             return wanted.keys().next().map(|id| (link, *id));
         }
         let peer = link.peer();
@@ -2653,6 +2668,24 @@ mod tests {
 
         assert_eq!(links.connection_address(), endpoint(1));
         assert_eq!(links.metadata_primary(), Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_cluster_that_shrinks_when_only_a_non_seed_voter_remains_should_keep_its_link()
+    {
+        let cluster = FakeCluster::new(2);
+        let links = connected(&cluster, 2).await;
+        let survivor = links.link(Target::Replica(1)).unwrap();
+        *cluster.nodes.lock().unwrap() = vec![node(1, &ip(1), PORT, true)];
+        for _ in 0..2 {
+            links.refresh_roster(&survivor).await.unwrap();
+            assert_eq!(links.connection_address(), endpoint(1));
+            assert_eq!(links.ready_replicas(), [1]);
+            assert!(Arc::ptr_eq(
+                &survivor,
+                &links.link(Target::Replica(1)).unwrap()
+            ));
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -41,12 +41,14 @@ For a move, pass numeric stream, topic and partition IDs, the target voters in t
 
 For example, to open a maintenance window on node 1, use the observed membership revision and retain the returned operation ID. The following calls assume an authenticated client, a fresh request ID and the revision you just read.
 
+In Go, use `cluster, ok := client.(iggcon.ClusterClient)` on the result of `NewIggyClient`. If `ok` is false, the client does not support cluster management.
+
 | SDK | Open maintenance |
 | --- | --- |
 | Rust | `client.maintain_cluster_node(&MaintainClusterNode { request_id, expected_revision: revision, node_id: ClusterNodeId::try_from(1)? }).await?` |
 | Python | `await client.maintain_cluster_node(request_id, revision, 1)` |
 | Node.js | `await client.cluster.maintainClusterNode({ requestId, expectedRevision: revision, nodeId: 1 })` |
-| Go | `client.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{RequestID: requestID, ExpectedRevision: revision, NodeID: 1})` |
+| Go | `cluster.MaintainClusterNode(ctx, iggcon.MaintainClusterNode{RequestID: requestID, ExpectedRevision: revision, NodeID: 1})` |
 | Java | `client.system().maintainClusterNode(new ClusterRequest.MaintainClusterNode(requestId, revision, 1))` |
 | C# | `await client.MaintainClusterNodeAsync(new MaintainClusterNode(requestId, revision, 1))` |
 | C++ | `client.MaintainClusterNode(iggy::MaintainClusterNode{request_id, revision, 1})` |

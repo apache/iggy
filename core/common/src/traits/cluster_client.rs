@@ -82,18 +82,22 @@ pub trait ClusterClient {
     ) -> Result<ClusterMutation, IggyError>;
     /// Cancel a pending admission and revoke its grant, or stop a placement
     /// operation from starting more moves. Moves already started run to completion.
+    #[expect(
+        deprecated,
+        reason = "forward to existing ClusterClient implementations"
+    )]
     async fn cancel_cluster_operation(
         &self,
         cancellation: &CancelClusterOperation,
-    ) -> Result<ClusterMutation, IggyError>;
+    ) -> Result<ClusterMutation, IggyError> {
+        self.cancel_cluster_admission(cancellation).await
+    }
     /// Alias for [`Self::cancel_cluster_operation`].
     #[deprecated(note = "use cancel_cluster_operation")]
     async fn cancel_cluster_admission(
         &self,
         cancellation: &CancelClusterOperation,
-    ) -> Result<ClusterMutation, IggyError> {
-        self.cancel_cluster_operation(cancellation).await
-    }
+    ) -> Result<ClusterMutation, IggyError>;
     /// Start moving one partition to another ordered set of as many nodes.
     /// The mutation names the primary node of the target. A partition takes
     /// one move at a time, and each target node must have its disk recorded.

@@ -62,7 +62,7 @@ impl ClusterClient for IggyClient {
         super::with_client!(self, client => client.admit_cluster_node(admission).await)
     }
 
-    async fn cancel_cluster_operation(
+    async fn cancel_cluster_admission(
         &self,
         cancellation: &CancelClusterOperation,
     ) -> Result<ClusterMutation, IggyError> {

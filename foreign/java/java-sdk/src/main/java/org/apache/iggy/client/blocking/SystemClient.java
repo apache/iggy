@@ -26,6 +26,7 @@ import org.apache.iggy.cluster.ClusterMutation;
 import org.apache.iggy.cluster.ClusterOperation;
 import org.apache.iggy.cluster.ClusterOperationSelector;
 import org.apache.iggy.cluster.ClusterRequest;
+import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.system.ClientInfo;
 import org.apache.iggy.system.ClientInfoDetails;
 import org.apache.iggy.system.MetadataChanges;
@@ -94,27 +95,63 @@ public interface SystemClient {
 
     String ping();
 
-    ClusterMembers getClusterMembersPage(PageQuery query);
+    default ClusterMembers getClusterMembersPage(PageQuery query) {
+        throw new IggyOperationNotSupportedException(
+                "getClusterMembersPage", getClass().getSimpleName());
+    }
 
-    ClusterOperation getClusterOperation(ClusterOperationSelector selector, PageQuery query);
+    default ClusterOperation getClusterOperation(ClusterOperationSelector selector, PageQuery query) {
+        throw new IggyOperationNotSupportedException(
+                "getClusterOperation", getClass().getSimpleName());
+    }
 
-    ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request);
+    default ClusterMutation admitClusterNode(ClusterRequest.AdmitClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "admitClusterNode", getClass().getSimpleName());
+    }
 
-    ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request);
+    default ClusterMutation cancelClusterOperation(ClusterRequest.CancelClusterOperation request) {
+        throw new IggyOperationNotSupportedException(
+                "cancelClusterOperation", getClass().getSimpleName());
+    }
 
-    ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request);
+    default ClusterMutation moveClusterPartition(ClusterRequest.MoveClusterPartition request) {
+        throw new IggyOperationNotSupportedException(
+                "moveClusterPartition", getClass().getSimpleName());
+    }
 
-    ClusterMutation evacuateClusterNode(ClusterRequest.EvacuateClusterNode request);
+    default ClusterMutation evacuateClusterNode(ClusterRequest.EvacuateClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "evacuateClusterNode", getClass().getSimpleName());
+    }
 
-    ClusterMutation redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request);
+    default ClusterMutation redistributeClusterNodes(ClusterRequest.RedistributeClusterNodes request) {
+        throw new IggyOperationNotSupportedException(
+                "redistributeClusterNodes", getClass().getSimpleName());
+    }
 
-    ClusterMutation replaceClusterNode(ClusterRequest.ReplaceClusterNode request);
+    default ClusterMutation replaceClusterNode(ClusterRequest.ReplaceClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "replaceClusterNode", getClass().getSimpleName());
+    }
 
-    ClusterMutation maintainClusterNode(ClusterRequest.MaintainClusterNode request);
+    default ClusterMutation maintainClusterNode(ClusterRequest.MaintainClusterNode request) {
+        throw new IggyOperationNotSupportedException(
+                "maintainClusterNode", getClass().getSimpleName());
+    }
 
-    ClusterMutation promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request);
+    default ClusterMutation promoteMetadataVoters(ClusterRequest.PromoteMetadataVoters request) {
+        throw new IggyOperationNotSupportedException(
+                "promoteMetadataVoters", getClass().getSimpleName());
+    }
 
-    ClusterMutation removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request);
+    default ClusterMutation removeMetadataVoter(ClusterRequest.RemoveMetadataVoter request) {
+        throw new IggyOperationNotSupportedException(
+                "removeMetadataVoter", getClass().getSimpleName());
+    }
 
-    ClusterMutation activateRelease(ClusterRequest.ActivateRelease request);
+    default ClusterMutation activateRelease(ClusterRequest.ActivateRelease request) {
+        throw new IggyOperationNotSupportedException(
+                "activateRelease", getClass().getSimpleName());
+    }
 }

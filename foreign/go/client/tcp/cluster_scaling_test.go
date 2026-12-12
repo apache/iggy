@@ -117,7 +117,7 @@ func TestScalingEpochOrderingAndSessionFence(t *testing.T) {
 	fence := client.sessionFence
 	current := iggcon.PartitionRoute{Incarnation: 7, ConfigurationEpoch: 1, MetadataOp: 9, View: 42, PartitionsCount: 1, PrimaryReplica: 2}
 	accept := func(route iggcon.PartitionRoute) (pollRoute, error) {
-		return client.acceptRoute(fence, string(query), query, route)
+		return client.acceptLookup(fence, string(query), query, route, 0)
 	}
 	cached, err := accept(current)
 	require.NoError(t, err)
@@ -171,8 +171,8 @@ func TestScalingReusedNamesRequireNewerMetadata(t *testing.T) {
 		require.NoError(t, err)
 		query := routeQuery(topic, 0)
 		accept := func(incarnation, metadata uint64) error {
-			_, err := client.acceptRoute(client.sessionFence, string(query), query,
-				iggcon.PartitionRoute{Incarnation: incarnation, MetadataOp: metadata, PartitionsCount: 1})
+			_, err := client.acceptLookup(client.sessionFence, string(query), query,
+				iggcon.PartitionRoute{Incarnation: incarnation, MetadataOp: metadata, PartitionsCount: 1}, 0)
 			return err
 		}
 		require.NoError(t, accept(7, 9))
@@ -203,7 +203,7 @@ func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	})
 	query := newRouteCacheProbe(t, client).query(0)
 	candidate := iggcon.PartitionRoute{Incarnation: 7, ConfigurationEpoch: 1, MetadataOp: 21, View: 2, PartitionsCount: 1, PrimaryReplica: 0}
-	route, err := client.acceptRoute(fence, string(query), query, candidate)
+	route, err := client.acceptLookup(fence, string(query), query, candidate, 0)
 	require.NoError(t, err)
 	client.polls.invalidate(route, true)
 	first := client.polls.hints[route.key].refusal
@@ -213,7 +213,7 @@ func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	require.NotEqual(t, first, latest)
 	_, err = client.acceptLookup(fence, string(query), query, candidate, first)
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
-	_, err = client.acceptRoute(fence, string(query), query, candidate)
+	_, err = client.acceptLookup(fence, string(query), query, candidate, 0)
 	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
 	for _, change := range []func(*iggcon.PartitionRoute){
 		func(route *iggcon.PartitionRoute) { route.MetadataOp = 20 },
@@ -256,7 +256,7 @@ func TestScalingReconfirmMovedPrimaryAfterRefusal(t *testing.T) {
 	candidate.View = 3
 	candidate.PrimaryReplica = 2
 	candidate.MetadataOp = 24
-	_, err = client.acceptRoute(fence, string(query), query, candidate)
+	_, err = client.acceptLookup(fence, string(query), query, candidate, 0)
 	require.NoError(t, err)
 	candidate.View = 2
 	candidate.PrimaryReplica = 0

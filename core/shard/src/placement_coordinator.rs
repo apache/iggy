@@ -54,6 +54,14 @@ pub struct PlacementCoordinator {
     handoff: Option<(u32, Instant)>,
 }
 
+impl PlacementCoordinator {
+    fn discard(&mut self, operation_id: u64) {
+        if let Some(discarded) = self.proposed.remove(&operation_id) {
+            let _: Option<PlacementWalk> = self.walks.insert(operation_id, discarded.previous_walk);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ProposedStep {
     revision: u64,
@@ -61,6 +69,7 @@ struct ProposedStep {
     cluster_revision: u64,
     namespace_revision: u64,
     step: WirePlacementStep,
+    previous_walk: PlacementWalk,
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -132,6 +141,7 @@ where
                         return None;
                     }
                     let walk = walks.entry(operation_id).or_default();
+                    let previous_walk = *walk;
                     match plan_slice(inner, record, &context, walk, PLACEMENT_PLAN_CHUNK) {
                         PlacementPlan::Step(step) => {
                             let _: Option<ProposedStep> = proposed.insert(
@@ -142,6 +152,7 @@ where
                                     cluster_revision: inner.cluster.revision,
                                     namespace_revision: inner.namespace_revision,
                                     step,
+                                    previous_walk,
                                 },
                             );
                             Some(ReportClusterTransitionRequest::AdvancePlacement {
@@ -174,16 +185,42 @@ where
         else {
             return true;
         };
-        let coordinator = self.placement_coordinator.borrow();
+        let mut coordinator = self.placement_coordinator.borrow_mut();
         let Some(proposal) = coordinator.proposed.get(operation_id) else {
             return false;
         };
-        proposal.step == *step
-            && proposal.revision == *expected_revision
-            && self.plane.metadata().mux_stm.streams().read(|inner| {
-                proposal.cluster_revision == inner.cluster.revision
-                    && proposal.namespace_revision == inner.namespace_revision
-            })
+        if proposal.step != *step || proposal.revision != *expected_revision {
+            return false;
+        }
+        let current = self.plane.metadata().mux_stm.streams().read(|inner| {
+            proposal.cluster_revision == inner.cluster.revision
+                && proposal.namespace_revision == inner.namespace_revision
+        });
+        if !current {
+            coordinator.discard(*operation_id);
+        }
+        current
+    }
+
+    /// Revisit a move that the metadata pipeline refused before admission.
+    pub fn discard_placement_step(&self, report: &ReportClusterTransitionRequest) {
+        if let ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id,
+            expected_revision,
+            step,
+        } = report
+        {
+            let mut coordinator = self.placement_coordinator.borrow_mut();
+            if coordinator
+                .proposed
+                .get(operation_id)
+                .is_some_and(|proposal| {
+                    proposal.revision == *expected_revision && proposal.step == *step
+                })
+            {
+                coordinator.discard(*operation_id);
+            }
+        }
     }
 
     /// Hand the metadata primaryship of a maintained or leaving node to the

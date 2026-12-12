@@ -61,6 +61,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -113,6 +114,7 @@ final class PollRouter {
     private final Set<Poll> deferredWaiting = new LinkedHashSet<>();
     private int activeDeferredPolls;
     private volatile int rosterSize;
+    private boolean clustered;
     private final NavigableMap<Integer, ConnectionInfo> replicas = new TreeMap<>();
     // Read without the monitor: a slot opens its link under the slot monitor, and the client reads this there to size
     // the dial timeout.
@@ -650,31 +652,26 @@ final class PollRouter {
     /** Returns the slots whose endpoints left the roster. */
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private synchronized List<Slot> applyTopology(ClusterMetadata metadata) {
-        replicas.clear();
-        ConnectionInfo leader = null;
         rosterSize = metadata.nodes().size();
+        clustered |= LeaderAwareness.requiresReplicaAddresses(metadata, replicas.keySet());
+        replicas.clear();
+        metadataPrimary = null;
         for (var node : metadata.nodes()) {
             if (node.endpoints().tcp() != 0) {
-                ConnectionInfo endpoint = LeaderAwareness.nodeTarget(metadata, node, configuredEndpoint);
+                var endpoint = LeaderAwareness.nodeTarget(metadata, node, clustered ? null : configuredEndpoint);
                 replicas.put(node.replicaId(), endpoint);
                 if (node.role() == ClusterNodeRole.Leader) {
-                    leader = endpoint;
+                    metadataPrimary = endpoint;
                 }
             }
         }
-        metadataPrimary = leader;
         if (connectData == null || !coordinator.get().isAuthenticated()) {
             return List.of();
         }
         List<Slot> obsolete = new ArrayList<>();
-        var entries = connections.entrySet().iterator();
-        while (entries.hasNext()) {
-            var entry = entries.next();
-            if (!replicas.containsValue(entry.getKey())) {
-                entries.remove();
-                obsolete.add(entry.getValue());
-            }
-        }
+        connections
+                .entrySet()
+                .removeIf(entry -> !replicas.containsValue(entry.getKey()) && obsolete.add(entry.getValue()));
         for (ConnectionInfo endpoint : replicas.values()) {
             Slot slot = connections.get(endpoint);
             if (slot == null && connections.size() < MAX_CONNECTIONS) {
@@ -1095,6 +1092,7 @@ final class PollRouter {
             return;
         }
         boolean lostLink = connectionFailed(error);
+        poll.refreshAfterLoss = lostLink && connectData != null;
         invalidateRoute(poll, error, notPrimary);
         if (!poll.advancesProgress()
                 && (lostLink
@@ -1203,12 +1201,12 @@ final class PollRouter {
         Route cached;
         synchronized (this) {
             cached = routes.get(poll.key);
-            if (cached != null && routeIsCurrent(cached)) {
+            if (!poll.refreshAfterLoss && cached != null && routeIsCurrent(cached)) {
                 return CompletableFuture.completedFuture(cached);
             }
         }
         long generation = parent.sessionOwner().generation();
-        CompletableFuture<Void> roster = rosterSize == 0
+        CompletableFuture<Void> roster = rosterSize == 0 || poll.refreshAfterLoss
                 ? refreshRoster(parent, poll.deadline).exceptionallyCompose(error -> {
                     poll.terminalRoutingRefusal = true;
                     return CompletableFuture.failedFuture(error);
@@ -1217,12 +1215,10 @@ final class PollRouter {
         return roster.thenCompose(ignored -> lookupConnection(poll, cached))
                 .thenCompose(source -> lookupRoute(source, poll))
                 .thenCompose(decoded -> {
-                    CompletableFuture<Void> known;
-                    synchronized (this) {
-                        known = replicas.containsKey(decoded.primaryReplica()) || connectData == null
-                                ? CompletableFuture.completedFuture(null)
-                                : refreshRoster(parent, poll.deadline);
-                    }
+                    poll.refreshAfterLoss = false;
+                    var known = connectData == null || replicaEndpoint(decoded.primaryReplica()) != null
+                            ? CompletableFuture.completedFuture(null)
+                            : refreshRoster(parent, poll.deadline);
                     return known.thenApply(ignored -> cacheRoute(parent, poll, decoded, generation));
                 });
     }
@@ -1431,7 +1427,7 @@ final class PollRouter {
                 secret,
                 decoded.context(),
                 decoded.partitionsCount(),
-                rosterSize <= 1 || connectData == null,
+                !clustered || connectData == null,
                 decoded.primaryReplica(),
                 decoded.configurationEpoch(),
                 decoded.view(),
@@ -1444,8 +1440,8 @@ final class PollRouter {
             throw notAccepted();
         }
         Slot slot = connections.get(endpoint);
-        boolean direct = (slot != null && slot.connection == poll.lookupSource)
-                || (rosterSize == 1 && endpoint != null && poll.lookupSource == coordinator.get());
+        boolean direct =
+                route.local ? poll.lookupSource == parent : slot != null && slot.connection == poll.lookupSource;
         routes.put(poll.key, route, partitionCounts, poll.lookupFence, direct);
         poll.lookupVisited.clear();
         partitionCounts.put(poll.key.topic(), decoded.partitionsCount());
@@ -1455,6 +1451,10 @@ final class PollRouter {
     private synchronized boolean routeIsCurrent(Route route) {
         AsyncTcpConnection parent = coordinator.get();
         return !route.stale
+                && (connectData == null
+                        || route.primaryReplica < 0
+                        || (clustered != route.local
+                                && Objects.equals(route.endpoint, replicas.get(route.primaryReplica))))
                 && route.parent.sessionOwner() == parent.sessionOwner()
                 && route.generation == parent.sessionOwner().generation()
                 && Long.compareUnsigned(route.attachment.watermark, parent.metadataWatermark()) >= 0;
@@ -1732,6 +1732,7 @@ final class PollRouter {
         private boolean notPrimarySeen;
         private long notPrimaryRetryMillis = RETRY_INTERVAL_MILLIS;
         private boolean terminalRoutingRefusal;
+        private boolean refreshAfterLoss;
         private boolean dataSent;
         // The lookups until a route is used start at the metadata primary, which a backup that missed the namespace
         // lags behind.

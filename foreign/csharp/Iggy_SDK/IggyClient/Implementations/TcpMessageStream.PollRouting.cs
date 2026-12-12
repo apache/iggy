@@ -433,6 +433,11 @@ public sealed partial class TcpMessageStream
                             {
                                 RemovePartitionRoute(waiting.Key);
                             }
+                            if (!rosterRead && NeedsRosterRefresh(route.Route.PrimaryReplica))
+                            {
+                                rosterRead = true;
+                                await RefreshPartitionRosterAsync(deadline, cancellation.Token);
+                            }
                             await Task.Delay(PollRoutingRetryDelay(routingRetries++, Random.Shared.NextDouble()), cancellation.Token);
                             continue;
                         }
@@ -452,7 +457,7 @@ public sealed partial class TcpMessageStream
                                 throw VsrError.Exception(VsrError.INVALID_IDENTIFIER,
                                     $"Cluster metadata names no replica {chosen}.");
                             }
-                            if (!known)
+                            if (!rosterRead)
                             {
                                 rosterRead = true;
                                 await RefreshPartitionRosterAsync(deadline, cancellation.Token);
@@ -982,10 +987,7 @@ public sealed partial class TcpMessageStream
                                                                or VsrError.HISTORY_UNAVAILABLE
                                                                or VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
         {
-            foreach (var (partitionId, _) in targets)
-            {
-                RemovePartitionRoute(new PartitionRouteKey(streamId, topicId, partitionId));
-            }
+            RemoveFetchRoutes(streamId, topicId, targets.Select(target => target.PartitionId));
 
             throw;
         }
@@ -1001,14 +1003,10 @@ public sealed partial class TcpMessageStream
             throw;
         }
 
-        foreach (var section in fetched.Sections)
-        {
-            if (section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
+        RemoveFetchRoutes(streamId, topicId, fetched.Sections
+            .Where(section => section.Status is (uint)VsrError.NOT_PRIMARY or (uint)VsrError.HISTORY_UNAVAILABLE
                 or (uint)VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
-            {
-                RemovePartitionRoute(new PartitionRouteKey(streamId, topicId, section.PartitionId));
-            }
-        }
+            .Select(section => section.PartitionId));
 
         return fetched;
     }
@@ -1301,6 +1299,42 @@ public sealed partial class TcpMessageStream
         lock (_pollRoutingGate)
         {
             _partitionRoutes.Clear();
+        }
+    }
+
+    private bool NeedsRosterRefresh(byte replica)
+    {
+        lock (_pollRoutingGate)
+        {
+            return !_replicaLinks.TryGetValue(replica, out var slot) || slot.DialFailed || slot.Attached;
+        }
+    }
+
+    private void RemoveFetchRoutes(Identifier streamId, Identifier topicId, IEnumerable<uint> partitions)
+    {
+        lock (_pollRoutingGate)
+        {
+            HashSet<(uint, ulong)>? histories = null;
+            foreach (var id in partitions)
+            {
+                if (_partitionRoutes.TryGetValue(new PartitionRouteKey(streamId, topicId, id), out var route)
+                    && route.Generation == _consensusSession.Generation)
+                {
+                    (histories ??= []).Add((id, route.Route.Incarnation));
+                }
+            }
+            if (histories is null)
+            {
+                return;
+            }
+            foreach (var (key, route) in _partitionRoutes)
+            {
+                if (route.Generation == _consensusSession.Generation
+                    && histories.Contains((key.PartitionId, route.Route.Incarnation)))
+                {
+                    _partitionRoutes[key] = route with { Stale = true };
+                }
+            }
         }
     }
 

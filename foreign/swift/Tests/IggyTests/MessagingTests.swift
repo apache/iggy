@@ -1442,7 +1442,8 @@ struct MessagingTests {
 
     /// A route can name a replica that the roster the client holds does not
     /// list. The roster is read again before the route is refused.
-    @Test func aPrimaryMissingFromTheRosterReadsTheRosterAgain() async throws {
+    @Test(arguments: [false, true])
+    func aPrimaryMissingFromTheRosterReadsTheRosterAgain(singleVoter: Bool) async throws {
         let primary = try await FakeVSRServer.started()
         let other = try await FakeVSRServer.started()
         let coordinator = try await FakeVSRServer.started()
@@ -1457,11 +1458,12 @@ struct MessagingTests {
         await coordinator.respond { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .getClusterMetadata:
-                let addresses = [coordinator.address, other.address] + (routed.withLock { $0 } ? [primary.address] : [])
+                let known = singleVoter ? [coordinator.address] : [coordinator.address, other.address]
+                let addresses = known + (routed.withLock { $0 } ? [primary.address] : [])
                 return .ok(FakeVSRServer.rosterBody(addresses))
             case .getPartitionRoute:
                 routed.withLock { $0 = true }
-                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 2))
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: singleVoter ? 1 : 2))
             default:
                 return FakeVSRServer.defaultReply(request, address: coordinator.address)
             }
@@ -1474,6 +1476,69 @@ struct MessagingTests {
         #expect(await requests(coordinator, .getPartitionRoute).count == 1)
         #expect(await requests(primary, .pollMessages).count == 1)
         #expect(try !connector.hasDialed(other))
+        await client.shutdown()
+    }
+
+    @Test func aSoleNewVoterReceivesThePollAfterTheSeedLeaves() async throws {
+        let survivor = try await FakeVSRServer.started()
+        let seed = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await seed.stop()
+                await survivor.stop()
+            }
+        }
+        let moved = Locked(false)
+        await seed.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata where moved.withLock({ $0 }):
+                var writer = ByteWriter()
+                try! writer.writeLongString("fake-cluster")
+                writer.write(UInt32(1))
+                FakeVSRServer.writeNode(survivor.address, replicaID: 1, leader: true, status: .healthy, into: &writer)
+                return .ok(writer.bytes)
+            case .getPartitionRoute:
+                moved.withLock { $0 = true }
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1))
+            default:
+                return FakeVSRServer.defaultReply(request, address: seed.address)
+            }
+        }
+        let client = try await connectedClient(seed)
+        _ = try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 0, strategy: .first, count: 1, autoCommit: false)
+        #expect(await requests(survivor, .pollMessages).count == 1)
+        #expect(await requests(seed, .pollMessages).isEmpty)
+        await client.shutdown()
+    }
+
+    @Test func aFailedDialRefreshesTheAddressOfAKnownPrimary() async throws {
+        let retired = try await FakeVSRServer.started()
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let routed = Locked(false)
+        await coordinator.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata:
+                let target = routed.withLock { $0 } ? primary.address : retired.address
+                return .ok(FakeVSRServer.rosterBody([coordinator.address, target]))
+            case .getPartitionRoute:
+                routed.withLock { $0 = true }
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1))
+            default:
+                return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        let client = try await connectedClient(coordinator)
+        await retired.stop()
+        _ = try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 0, strategy: .first, count: 1, autoCommit: false)
+        #expect(await requests(primary, .pollMessages).count == 1)
+        #expect(await requests(coordinator, .pollMessages).isEmpty)
         await client.shutdown()
     }
 
