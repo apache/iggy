@@ -87,21 +87,11 @@ pub async fn collect(
     let collector = thread::Builder::new()
         .name("iggy-snapshot".to_string())
         .spawn(move || {
-            // Held for the whole collection: the guard releases the single-flight
-            // flag when this thread exits (any exit, including panic). Moving it
-            // in (rather than holding it in the awaiting future) keeps the flag
-            // set even if the requester disconnects and drops the receiver, so a
-            // detached-but-still-running collector still blocks a second one.
-            let _in_progress = in_progress;
-            // A dropped receiver means the requester disconnected while
-            // collecting; there is nobody left to deliver to.
-            let _: Option<()> = result_sender
-                .send(collect_blocking(
-                    &server_config,
-                    compression,
-                    &snapshot_types,
-                ))
-                .ok();
+            // A client disconnect cannot cancel the collector. Release its guard
+            // before the reply wakes a caller that can start the next snapshot.
+            let result = collect_blocking(&server_config, compression, &snapshot_types);
+            drop(in_progress);
+            let _: Option<()> = result_sender.send(result).ok();
         })
         // On spawn failure the closure is dropped, dropping `in_progress` and
         // releasing the flag, so a failed spawn cannot wedge it set.
@@ -124,6 +114,7 @@ struct SnapshotInProgressGuard;
 impl SnapshotInProgressGuard {
     /// Acquire the flag, or `None` if a collection is already in progress.
     fn acquire() -> Option<Self> {
+        // An eager guard would drop on refusal and clear the active collector's flag.
         SNAPSHOT_IN_PROGRESS
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -288,23 +279,27 @@ mod tests {
 
     #[test]
     fn given_a_collection_in_progress_when_collecting_then_it_busy_rejects() {
-        let held = SnapshotInProgressGuard::acquire().expect("flag starts free");
-        // A refusal must not release the active collector's guard.
-        for attempt in 1..=2 {
-            let result = futures::executor::block_on(collect(
+        let collect_once = || {
+            futures::executor::block_on(collect(
                 Arc::new(ServerConfig::default()),
                 SnapshotCompression::Stored,
                 vec![SystemSnapshotType::Test],
-            ));
+            ))
+        };
+        let held = SnapshotInProgressGuard::acquire().expect("flag starts free");
+        // A refusal must not release the active collector's guard.
+        for attempt in 1..=2 {
+            let result = collect_once();
             assert!(
                 matches!(result, Err(IggyError::SnapshotFileCompletionFailed)),
                 "expected busy rejection on attempt {attempt}, got {result:?}"
             );
         }
         drop(held);
+        let _archive = collect_once().expect("collection must succeed after the guard drops");
         assert!(
             SnapshotInProgressGuard::acquire().is_some(),
-            "flag must be free after the guard drops"
+            "the collector must release the flag before the caller gets the result"
         );
     }
 
