@@ -37,7 +37,6 @@ fn give_publisher(owner: &IoTestShard, executor: &Shared) {
 }
 
 /// Run one manifest pass and settle the publish it started.
-#[allow(clippy::future_not_send)]
 async fn settled_pass(owner: &IoTestShard) {
     owner.on_publish_manifest(namespace(), staged_revision(owner), IggyTimestamp::now());
     until(owner, |owner| owner.inbox_len() > 0).await;
@@ -49,7 +48,6 @@ async fn settled_pass(owner: &IoTestShard) {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn stored_manifest(owner: &IoTestShard, executor: &Shared) -> Option<PartitionManifest> {
     let prefix = owner
         .plane

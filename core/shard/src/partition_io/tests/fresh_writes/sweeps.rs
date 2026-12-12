@@ -129,7 +129,6 @@ async fn given_committed_sends_when_nothing_stages_a_pass_should_store_and_publi
 /// Make the partition beside [`namespace`] place its batches and keep them
 /// in a segment file under `directory`, as [`placing_owner`] does for its
 /// own.
-#[allow(clippy::future_not_send)]
 async fn place_other_partition_on_disk(owner: &IoTestShard, directory: &Path) -> IggyNamespace {
     let other = IggyNamespace::new(0, 0, 1);
     let placing = owner.plane.partitions().get_mut_by_ns(&other).unwrap();
@@ -146,7 +145,6 @@ async fn place_other_partition_on_disk(owner: &IoTestShard, directory: &Path) ->
 /// Take `partition` off the shard the way a delete of it does: the
 /// reconciler fences the namespace, and the pump drops the partition once
 /// its files are gone.
-#[allow(clippy::future_not_send)]
 async fn delete_partition(owner: &IoTestShard, partition: IggyNamespace) {
     owner.plane.partitions().tombstone(partition);
     owner.enqueue_reconcile_op(ReconcileOp::ConfirmRemove {

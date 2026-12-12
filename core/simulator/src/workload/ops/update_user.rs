@@ -33,18 +33,18 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::UpdateUserResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub user: String,
-    pub new_username: Option<String>,
-    pub status: Option<UserStatus>,
+pub(crate) struct Input {
+    pub(crate) user: String,
+    pub(crate) new_username: Option<String>,
+    pub(crate) status: Option<UserStatus>,
     /// Current password from shadow; carried via `Effect::RenameUser` so the
     /// shadow re-keys `passwords` under `new_username`.
     pub current_password: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::UserNotFound];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Ok, Outcome::UserNotFound];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -91,7 +91,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.update_user(&input.user, input.new_username.as_deref(), input.status)
 }
 
@@ -105,7 +105,7 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => input
             .new_username
@@ -128,7 +128,6 @@ pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workload::ids::IdPermutation;
     use rand_xoshiro::rand_core::SeedableRng;
     use server_common::sharding::IggyNamespace;
 
@@ -138,7 +137,7 @@ mod tests {
     fn given_live_users_when_sampling_updates_should_draw_both_statuses() {
         let namespaces = vec![IggyNamespace::new(1, 1, 0)];
         let options = WorkloadOptions::new(SEED, 3, namespaces.clone());
-        let mut shadow = Shadow::new(namespaces, IdPermutation::Identity);
+        let mut shadow = Shadow::new(namespaces);
         let mut prng = Xoshiro256PlusPlus::seed_from_u64(SEED);
         let mut statuses = Vec::new();
         for _ in 0..32 {

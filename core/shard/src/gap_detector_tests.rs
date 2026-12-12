@@ -25,6 +25,11 @@
 //! `partition_gap_probe`'s and `metadata_gap_probe`'s business, and the
 //! simulator's driver suites cover those end to end.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::{
     GapArm, GapProbe, REPAIR_GAP_DEBOUNCE_TICKS_MIN, drive_group_gap_debounce,
     group_is_gap_stopped, group_is_walk_stalled,

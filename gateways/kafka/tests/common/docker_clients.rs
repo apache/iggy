@@ -21,7 +21,11 @@
 //! The containers use the host network, so a client reaches the gateways on the host's loopback.
 //! Only Linux does that. They also run with `--pull never`, so a registry download never eats into
 //! a test's budget: CI pulls the images before the tests start.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};

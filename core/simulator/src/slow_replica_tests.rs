@@ -39,15 +39,17 @@
 
 use bytes::Bytes;
 use consensus::{PartitionsHandle, Status, TimeoutManager};
-use iggy_binary_protocol::{Command, Operation, PrepareHeader, RequestPreparesHeader};
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, ReplyHeader, RequestPreparesHeader};
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::{CONSENSUS_TICK_INTERVAL, DEFAULT_PARTITION_IO_CAPACITY};
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::Simulator;
 use crate::client::SimClient;
 use crate::packet::{Packet, ProcessId};
-use crate::partition_repair_driver_tests::cluster;
+use crate::partition_repair_driver_tests::{cluster, hook_link, step_until_committed};
 use crate::tests::submit_and_wait_for_reply;
 use crate::workload::{
     self, Workload,
@@ -137,7 +139,6 @@ const VIEW_CHANGES_MAX: u32 = 5;
 const LAGGING_PEER_VIEW_CHANGES_MAX: u32 = 9;
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_missed_committed_prepare_when_pull_repair_is_unavailable_should_rejoin_live_delivery_under_load()
  {
     const WRITES: usize = 24;
@@ -178,72 +179,34 @@ fn given_a_missed_committed_prepare_when_pull_repair_is_unavailable_should_rejoi
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.init_partition(namespace);
     sim.register_client_with_primary(&client);
-    let warmup = client
-        .send_messages(namespace, &[Bytes::from_static(b"warmup")])
-        .into_generic();
-    let reply = sim.await_setup_reply(
-        &client,
-        LEADER,
-        &warmup,
-        Operation::SendMessages,
-        "warmup prefix",
-    );
+    let reply = send_and_await(&mut sim, &client, namespace, "warmup", "warmup prefix");
     assert_eq!(reply.header().status, 0);
-    assert!((0..500).any(|_| {
-        sim.step();
-        sim.partition_consensus_state(usize::from(SLOW), namespace)
-            .is_some_and(|state| state.commit_min >= 1)
-    }));
+    assert!(step_until_committed(&mut sim, SLOW, namespace, 1, 500));
     GROUP.store(namespace.inner(), Ordering::Relaxed);
     MISSING.store(2, Ordering::Relaxed);
     WITHHOLD.store(true, Ordering::Relaxed);
     DROPPED.store(0, Ordering::Relaxed);
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(LEADER), ProcessId::Replica(SLOW)) =
-        Some(withhold_prepare);
+    hook_link(&mut sim, LEADER, SLOW, withhold_prepare);
     for peer in [0, 1] {
-        *sim.network
-            .link_drop_packet_fn(ProcessId::Replica(SLOW), ProcessId::Replica(peer)) =
-            Some(block_pull_repair);
+        hook_link(&mut sim, SLOW, peer, block_pull_repair);
     }
     let repair_prepares = sim.network.command_counts()[Command::RepairPrepare as usize];
-    let request = client
-        .send_messages(namespace, &[Bytes::from_static(b"missed")])
-        .into_generic();
-    let reply = sim.await_setup_reply(
+    let reply = send_and_await(
+        &mut sim,
         &client,
-        LEADER,
-        &request,
-        Operation::SendMessages,
+        namespace,
+        "missed",
         "missed prepare setup",
     );
     assert_eq!(reply.header().status, 0);
     assert!(DROPPED.load(Ordering::Relaxed) > 0);
-    assert!(
-        sim.replicas[usize::from(SLOW)]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .unwrap()
-            .consensus()
-            .commit_min()
-            < 2
-    );
+    assert!(partition_commit_min(&sim, SLOW, namespace).unwrap() < 2);
     WITHHOLD.store(false, Ordering::Relaxed);
 
     let mut caught_under_load = false;
     for index in 0..WRITES {
-        let request = client
-            .send_messages(namespace, &[Bytes::from(format!("live-{index}"))])
-            .into_generic();
-        let reply = sim.await_setup_reply(
-            &client,
-            LEADER,
-            &request,
-            Operation::SendMessages,
-            "continued load",
-        );
+        let payload = format!("live-{index}");
+        let reply = send_and_await(&mut sim, &client, namespace, payload, "continued load");
         assert_eq!(reply.header().status, 0);
         for _ in 0..TICKS_PER_WRITE {
             sim.step();
@@ -259,17 +222,7 @@ fn given_a_missed_committed_prepare_when_pull_repair_is_unavailable_should_rejoi
         "the replica must catch up before writes stop: source {:?}, backup {:?}, progress {:?}",
         sim.partition_consensus_state(usize::from(LEADER), namespace),
         sim.partition_consensus_state(usize::from(SLOW), namespace),
-        sim.replicas[usize::from(SLOW)]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .map(|partition| (
-                partition.held_through(),
-                partition.replication_progress(),
-                partition.view_fenced(),
-                partition.repair().copied()
-            )),
+        repair_progress(&sim, SLOW, namespace),
     );
     assert!(sim.network.delivered_any(Command::PrepareProgress));
     assert_eq!(
@@ -277,6 +230,48 @@ fn given_a_missed_committed_prepare_when_pull_repair_is_unavailable_should_rejoi
         repair_prepares,
         "the committed hole must heal through ordered live replay while pull repair is blocked"
     );
+}
+
+/// Send one message of `payload` to [`LEADER`] and wait for its reply.
+fn send_and_await(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    payload: impl Into<Bytes>,
+    label: &str,
+) -> Message<ReplyHeader> {
+    let request = client
+        .send_messages(namespace, &[payload.into()])
+        .into_generic();
+    sim.await_setup_reply(client, LEADER, &request, Operation::SendMessages, label)
+}
+
+/// The commit point of `replica` in `namespace`, if it hosts the group.
+fn partition_commit_min(sim: &Simulator, replica: u8, namespace: IggyNamespace) -> Option<u64> {
+    sim.replicas[usize::from(replica)]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .map(|partition| partition.consensus().commit_min())
+}
+
+/// How far `replica` got with `namespace`: held through, replication
+/// progress, view fenced and repair session, if it hosts the group.
+fn repair_progress(sim: &Simulator, replica: u8, namespace: IggyNamespace) -> impl Debug {
+    sim.replicas[usize::from(replica)]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .map(|partition| {
+            (
+                partition.held_through(),
+                partition.replication_progress(),
+                partition.view_fenced(),
+                partition.repair().copied(),
+            )
+        })
 }
 
 #[test]

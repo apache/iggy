@@ -17,7 +17,10 @@
 
 use iggy::prelude::IggyProducer as RustIggyProducer;
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the opaque C++ handle owns the producer until its destructor runs"
+)]
 pub struct Producer {
     pub inner: RustIggyProducer,
 }

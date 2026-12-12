@@ -538,6 +538,10 @@ pub(in crate::http) fn gauge_value(count: u64) -> i64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use prometheus_client::encoding::text::encode;

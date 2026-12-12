@@ -39,6 +39,8 @@ pub enum PartitionReleaseActivation {
     Crossed(DurableReleaseActivationBarrier),
 }
 
+/// Apply the published release floor for this partition's current incarnation.
+/// Partitions created after publication inherit the target level without a barrier.
 pub fn enforce_published_partition_release<B: MessageBus, SB: SuperblockStore>(
     activation: &ActivationState,
     partition: &mut IggyPartition<B, SB>,

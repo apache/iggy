@@ -261,10 +261,12 @@ async fn given_group_offset_ahead_of_local_metadata_when_group_is_unknown_should
             dispatch_partition_request(
                 &shard,
                 request,
-                CLIENT,
-                SESSION,
-                ClientOrigin::capture(&shard.bus, TRANSPORT),
-                Some(DEFAULT_ROOT_USER_ID),
+                PartitionRequester {
+                    vsr_client_id: CLIENT,
+                    bound_session: SESSION,
+                    origin: ClientOrigin::capture(&shard.bus, TRANSPORT),
+                    acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+                },
                 Some((CLIENT, attachment.clone())),
                 None,
                 None,

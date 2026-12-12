@@ -77,7 +77,7 @@ use crate::protocol::handlers::{
     respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_OFFSET_DELETE,
     min_version: 0,
     max_version: 0,
@@ -86,7 +86,7 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// Partition index and error code of one echoed partition.
 const PER_PARTITION_BYTES: usize = 6;
 
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     principal: Option<&AuthenticatedPrincipal>,
@@ -302,7 +302,7 @@ async fn requested_topics<'a>(
                 code => Err(code),
             },
         };
-        found.insert(name, topic);
+        let _: Option<core::result::Result<(TopicTarget, u32), i16>> = found.insert(name, topic);
     }
     Ok(found)
 }
@@ -428,6 +428,10 @@ pub fn encode_error_response(version: i16, error_code: i16) -> Result<Bytes> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use std::time::Duration;
 

@@ -33,9 +33,11 @@ async fn given_read_above_the_frontier_when_dispatched_should_wait_for_its_metad
     let drain = Rc::new(ClientDrain::new(&server_config));
     let read = handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &queues,
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &queues,
+        },
         &drain,
         ClientOrigin::capture(&shard.bus, ROOT_TRANSPORT),
         held_get_me(1, UNAPPLIED_OP),
@@ -244,9 +246,11 @@ async fn given_held_read_when_its_binding_expires_should_refuse_at_the_deadline(
         .borrow_mut()
         .bind_authenticated_connection(
             ROOT_TRANSPORT,
-            ROOT_CLIENT,
-            ROOT_SESSION,
-            DEFAULT_ROOT_USER_ID,
+            SessionBinding {
+                client_id: ROOT_CLIENT,
+                session: ROOT_SESSION,
+                user_id: DEFAULT_ROOT_USER_ID,
+            },
             attachment.expiring_at(11),
             ROOT_SESSION,
             std::time::Instant::now(),
@@ -328,7 +332,6 @@ async fn given_a_partition_read_waiting_on_a_shard_when_the_topic_is_recreated_s
 /// declare `ROUTES_BY_EPOCH`. `GetPartitionEpochRoute` names the epoch of
 /// the view it reports. A partition that never moved serves every client.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_moved_partition_when_a_connection_reads_it_should_serve_only_epoch_routes() {
     const TARGET_VIEW: u32 = 3;
     let bus = SpyBus::default();
@@ -369,9 +372,11 @@ async fn given_a_moved_partition_when_a_connection_reads_it_should_serve_only_ep
         header.partition_incarnation = incarnation;
         handle_client_request(
             &shard,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &drain,
             ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
             message.into_generic(),
@@ -682,9 +687,11 @@ async fn given_expired_metadata_when_partition_reads_name_revoked_or_missing_top
             header.reserved[..4].copy_from_slice(&code.to_le_bytes());
             handle_client_request(
                 &shard,
-                &sessions,
-                &config,
-                &ClientRequestQueues::default(),
+                ClientDispatch {
+                    sessions: &sessions,
+                    server_config: &config,
+                    queues: &ClientRequestQueues::default(),
+                },
                 &Rc::new(ClientDrain::new(&config)),
                 ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
                 read.into_generic(),
@@ -714,7 +721,6 @@ enum ReadRevocation {
     Connection,
 }
 
-#[allow(clippy::too_many_lines)]
 async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: ReadRevocation) {
     let bus = SpyBus::default();
     let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
@@ -726,33 +732,18 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
         .shards_table()
         .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
     let sessions = bind_reader_session(&shard).await;
-    let mut read = wire_request(
-        Operation::NonReplicated,
-        READER_CLIENT,
-        READER_SESSION,
-        1,
-        body,
-    );
-    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
-        &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
-    );
-    header.reserved[..4].copy_from_slice(&code.to_le_bytes());
-    header.partition_incarnation = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .created_revision_for_namespace(namespace)
-        .unwrap();
+    let read = shard_read_request(&shard, code, body, namespace);
     let server_config = Arc::new(ServerConfig::default());
 
     let queues = ClientRequestQueues::default();
     let drain = Rc::new(ClientDrain::new(&server_config));
     let mut dispatched = Box::pin(handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &queues,
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &queues,
+        },
         &drain,
         ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
         read.into_generic(),
@@ -781,45 +772,14 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
         }
         ReadRevocation::Grants(rename) => {
             if let Some(operation) = rename {
-                let stream_id = WireIdentifier::numeric(namespace.stream_id().try_into().unwrap());
-                let name = WireName::new("renamed").unwrap();
-                let body = match operation {
-                    Operation::UpdateStreamResolved => UpdateStreamResolvedRequest {
-                        stream_id,
-                        name: Some(name),
-                        explicit_options: WireOptions::empty(),
-                        derived_options: WireOptions::empty(),
-                    }
-                    .to_bytes(),
-                    Operation::UpdateTopicResolved => UpdateTopicResolvedRequest {
-                        stream_id,
-                        topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
-                        name: Some(name),
-                        explicit_options: WireOptions::empty(),
-                        derived_options: WireOptions::empty(),
-                    }
-                    .to_bytes(),
-                    _ => panic!("{operation:?} renames neither a stream nor a topic"),
-                };
+                let body = rename_body(operation, namespace);
                 let renamed = metadata
                     .mux_stm
                     .update(prepare_message(operation, 0, 4, &body))
                     .unwrap();
                 assert_eq!(renamed.code, 0);
             }
-            let revoke = UpdatePermissionsRequest {
-                user_id: WireIdentifier::numeric(READER),
-                permissions: None,
-            };
-            let revoked = metadata
-                .mux_stm
-                .update(prepare_message(
-                    Operation::UpdatePermissions,
-                    0,
-                    4,
-                    &revoke.to_bytes(),
-                ))
-                .unwrap();
+            let revoked = metadata.mux_stm.update(revoke_reader_grants()).unwrap();
             assert_eq!(revoked.code, 0);
             Some(IggyError::Unauthorized)
         }
@@ -828,19 +788,10 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
             Some(IggyError::TransientNotAccepted)
         }
         ReadRevocation::TopicDeleting => {
-            let delete = DeleteTopicRequest {
-                stream_id: WireIdentifier::numeric(namespace.stream_id().try_into().unwrap()),
-                topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
-            };
             assert_eq!(
                 metadata
                     .mux_stm
-                    .update(prepare_message(
-                        Operation::DeleteTopic,
-                        0,
-                        4,
-                        &delete.to_bytes(),
-                    ))
+                    .update(delete_topic(namespace))
                     .unwrap()
                     .code,
                 0
@@ -869,6 +820,76 @@ async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: Re
         size_of::<ReplyHeader>(),
         "{case} must refuse without a body"
     );
+}
+
+fn shard_read_request(
+    shard: &TestShard,
+    code: u32,
+    body: &[u8],
+    namespace: IggyNamespace,
+) -> Message<RequestHeader> {
+    let mut read = wire_request(
+        Operation::NonReplicated,
+        READER_CLIENT,
+        READER_SESSION,
+        1,
+        body,
+    );
+    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+        &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
+    );
+    header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+    header.partition_incarnation = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    read
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the callers rename only through the two `Operation`s named here, and any other operation fails the test"
+)]
+fn rename_body(operation: Operation, namespace: IggyNamespace) -> Bytes {
+    let stream_id = WireIdentifier::numeric(namespace.stream_id().try_into().unwrap());
+    let name = WireName::new("renamed").unwrap();
+    match operation {
+        Operation::UpdateStreamResolved => UpdateStreamResolvedRequest {
+            stream_id,
+            name: Some(name),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes(),
+        Operation::UpdateTopicResolved => UpdateTopicResolvedRequest {
+            stream_id,
+            topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
+            name: Some(name),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes(),
+        _ => panic!("{operation:?} renames neither a stream nor a topic"),
+    }
+}
+
+fn revoke_reader_grants() -> Message<iggy_binary_protocol::PrepareHeader> {
+    let revoke = UpdatePermissionsRequest {
+        user_id: WireIdentifier::numeric(READER),
+        permissions: None,
+    };
+    prepare_message(Operation::UpdatePermissions, 0, 4, &revoke.to_bytes())
+}
+
+fn delete_topic(namespace: IggyNamespace) -> Message<iggy_binary_protocol::PrepareHeader> {
+    let delete = DeleteTopicRequest {
+        stream_id: WireIdentifier::numeric(namespace.stream_id().try_into().unwrap()),
+        topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
+    };
+    prepare_message(Operation::DeleteTopic, 0, 4, &delete.to_bytes())
 }
 
 /// The user of [`create_reader_request`], the first one after root, and
@@ -933,6 +954,10 @@ async fn bind_reader_session(shard: &Rc<TestShard>) -> Rc<RefCell<SessionManager
 
 /// Answer `frame` of the read `code` the way a shard does when it has no
 /// clients, is the partition primary and holds a stored offset.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the reads of these tests send a shard only client lists and the partition reads named here, and any other frame fails the test"
+)]
 fn answer_shard_read(code: u32, frame: LifecycleFrame) {
     const STORED_OFFSET: u64 = 5;
     match frame {

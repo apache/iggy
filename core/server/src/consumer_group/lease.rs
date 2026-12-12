@@ -196,11 +196,12 @@ pub struct ConsumerGroupLiveness {
 }
 
 impl ConsumerGroupLiveness {
-    pub(crate) fn observe_local_session(&mut self, activity: &Rc<SessionActivity>) {
+    pub(crate) fn observe_local_session(&mut self, observed: &Rc<SessionActivity>) {
         self.local_sessions
             .retain(|_, activity| activity.strong_count() != 0);
-        self.local_sessions
-            .insert(activity.session.client_id, Rc::downgrade(activity));
+        let _: Option<Weak<SessionActivity>> = self
+            .local_sessions
+            .insert(observed.session.client_id, Rc::downgrade(observed));
     }
 
     pub(super) fn local_activity(
@@ -355,7 +356,8 @@ impl ConsumerGroupLiveness {
                 );
                 return;
             };
-            self.retirement_reports
+            let _: Option<RetirementReport> = self
+                .retirement_reports
                 .insert(header.replica, (header.retired_through, unprovable));
             return;
         }
@@ -473,6 +475,10 @@ fn decode_retirement_progress(body: &[u8]) -> Option<Unprovable> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::{ConsumerGroupLiveness, RetirementProgress, SessionActivity};
     use iggy_binary_protocol::ConsumerSession;

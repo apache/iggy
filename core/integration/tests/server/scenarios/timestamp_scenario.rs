@@ -80,8 +80,8 @@ async fn run_timestamp_test(
     pattern_name: &str,
     topic_options: &TopicCreateOptions,
 ) {
-    let stream_name = format!("test-stream-ts-{}-{}", message_size, pattern_name);
-    let topic_name = format!("test-topic-ts-{}-{}", message_size, pattern_name);
+    let stream_name = format!("test-stream-ts-{message_size}-{pattern_name}");
+    let topic_name = format!("test-topic-ts-{message_size}-{pattern_name}");
 
     init_system(client, &stream_name, &topic_name, topic_options).await;
 
@@ -206,7 +206,7 @@ fn create_single_message(id: u32, message_size: u64) -> IggyMessage {
     let beginning_of_payload = format!("message {id}");
     let mut payload = BytesMut::new();
     payload.extend_from_slice(beginning_of_payload.as_bytes());
-    payload.resize(message_size as usize, 0xD);
+    payload.resize(usize::try_from(message_size).unwrap(), 0xD);
     let payload = payload.freeze();
 
     let mut headers = BTreeMap::new();
@@ -215,10 +215,10 @@ fn create_single_message(id: u32, message_size: u64) -> IggyMessage {
         HeaderValue::try_from("Value 1").unwrap(),
     );
     headers.insert(HeaderKey::try_from("key 2").unwrap(), true.into());
-    headers.insert(HeaderKey::try_from("key-3").unwrap(), 123456u64.into());
+    headers.insert(HeaderKey::try_from("key-3").unwrap(), 123_456_u64.into());
 
     IggyMessage::builder()
-        .id(id as u128)
+        .id(u128::from(id))
         .payload(payload)
         .user_headers(headers)
         .build()
@@ -242,7 +242,7 @@ async fn verify_all_messages_from_start_timestamp(
     .await;
 
     assert_eq!(
-        messages.len() as u32,
+        u32::try_from(messages.len()).unwrap(),
         total_messages,
         "Expected {} messages from initial timestamp, got {}",
         total_messages,
@@ -273,7 +273,7 @@ async fn verify_messages_from_middle_timestamp(
         .await;
 
         assert_eq!(
-            messages.len() as u32,
+            u32::try_from(messages.len()).unwrap(),
             remaining_messages,
             "Expected {} messages from middle timestamp, got {}",
             remaining_messages,
@@ -337,7 +337,7 @@ async fn verify_small_subset_from_start_timestamp(
         .unwrap();
 
     assert_eq!(
-        polled.messages.len() as u32,
+        u32::try_from(polled.messages.len()).unwrap(),
         subset_size,
         "Expected {} messages in subset from initial timestamp, got {}",
         subset_size,
@@ -371,7 +371,7 @@ async fn verify_messages_spanning_batches_by_timestamp(
             .unwrap();
 
         assert_eq!(
-            polled.messages.len() as u32,
+            u32::try_from(polled.messages.len()).unwrap(),
             span_size,
             "Expected {} messages spanning multiple batches, got {}",
             span_size,
@@ -406,7 +406,7 @@ async fn verify_message_content_by_timestamp(
             .await
             .unwrap();
 
-        for msg in polled.messages.iter() {
+        for msg in &polled.messages {
             assert!(
                 msg.header.timestamp >= span_timestamp,
                 "Message timestamp {} should be >= span timestamp {}",
@@ -414,7 +414,7 @@ async fn verify_message_content_by_timestamp(
                 span_timestamp
             );
 
-            let message_id = (msg.header.offset + 1) as u32;
+            let message_id = u32::try_from(msg.header.offset + 1).unwrap();
             let expected_payload_prefix = format!("message {message_id}");
 
             let payload_str = String::from_utf8_lossy(&msg.payload);
@@ -428,13 +428,14 @@ async fn verify_message_content_by_timestamp(
 
             assert_eq!(
                 msg.payload.len(),
-                message_size as usize,
+                usize::try_from(message_size).unwrap(),
                 "Payload size mismatch at offset {}",
                 msg.header.offset
             );
 
             assert_eq!(
-                msg.header.id, message_id as u128,
+                msg.header.id,
+                u128::from(message_id),
                 "Message ID mismatch at offset {}",
                 msg.header.offset
             );

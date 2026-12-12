@@ -17,8 +17,9 @@
 
 use super::{
     IggyShard, MAX_GATED_METADATA_FRAME_BYTES, MetadataSubmit, ParkOutcome, ParkProvenance,
-    ParkedFrame, RedispatchedFrame, RestorableMetadataStm, claims_metadata_group,
-    control_suffix_body_verified, parked_footprint, prove_partition_view_log_again,
+    ParkedFrame, PendingSegmentDelete, RedispatchedFrame, RestorableMetadataStm,
+    claims_metadata_group, control_suffix_body_verified, parked_footprint,
+    prove_partition_view_log_again,
 };
 
 use crate::sender_binding;
@@ -27,7 +28,8 @@ use consensus::{Consensus, MetadataHandle};
 use iggy_binary_protocol::primitives::partition_status::decode_status_entries;
 use iggy_binary_protocol::{
     Command, ForwardLogoutHeader, ForwardLogoutResultHeader, ForwardRegisterHeader,
-    ForwardRegisterResultHeader, PrepareHeader, SegmentDeleteHeader, SegmentDeleteKind, WireDecode,
+    ForwardRegisterResultHeader, PrepareHeader, PrepareOkHeader, PrimaryRebalanceHeader,
+    RoutedRequestHeader, SegmentDeleteHeader, SegmentDeleteKind, WireDecode,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -51,7 +53,6 @@ where
     /// Takes the bag `IggyShard::dispatch` classified, so the frame is parsed
     /// once per hop rather than once for routing and again for dispatch. The
     /// frame passed no sender binding, so its member index is checked here.
-    #[allow(clippy::future_not_send)]
     pub async fn on_message(&self, message: MessageBag)
     where
         B: MessageBus + 'static,
@@ -158,6 +159,11 @@ where
     /// Whether `message` appends to the metadata journal, or must stay behind
     /// the frames that do: a live prepare, a repaired prepare, and the
     /// terminator of a repair stream, which walks what its prepares appended.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`MessageBag` has 25 variants, and only a prepare, a repaired prepare and a repair \
+                  range reply append to the journal or must stay behind the frames that do"
+    )]
     fn appends_to_metadata_journal(&self, message: &MessageBag) -> bool {
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return false;
@@ -197,7 +203,6 @@ where
     }
 
     /// Deliver one staged frame, through the admission path it arrived on.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn dispatch_redispatched_frame(&self, frame: RedispatchedFrame)
     where
         B: MessageBus + 'static,
@@ -248,7 +253,6 @@ where
     /// the router's ranked select arm, which also processes loopback after each
     /// one. This hook exists for the reconciler's defence-in-depth interleaving.
     #[cfg(feature = "simulator")]
-    #[allow(clippy::future_not_send)]
     pub async fn dispatch_one_redispatched_frame_for_test(&self) -> bool
     where
         B: MessageBus + 'static,
@@ -282,174 +286,47 @@ where
             "retiring re-dispatched partition frames the pump will not deliver"
         );
     }
+}
 
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    MJ: JournalHandle,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: RestorableMetadataStm,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
     /// [`Self::on_message`] carrying the park provenance of a frame the pump is
     /// re-delivering, so a second park keeps the stamp and age the first one
     /// derived instead of deriving them again against newer committed state.
     ///
     /// A frame that appends to the metadata journal waits here while a WAL
     /// trim is pending, see [`Self::defer_gated_metadata_frame`].
-    #[allow(clippy::future_not_send)]
     pub(super) async fn dispatch_message(
         &self,
         message: MessageBag,
         provenance: Option<ParkProvenance>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    ) {
         if let Some(message) = self.defer_gated_metadata_frame(message) {
             self.deliver_message(message, provenance).await;
         }
     }
 
     /// Hands a frame to the plane that it belongs to.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(crate) async fn deliver_message(
         &self,
         message: MessageBag,
         provenance: Option<ParkProvenance>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-        T: ShardsTable,
-    {
+    ) {
         self.fence_rebalance_authority(&message);
         match message {
             // Readiness requires the authenticated link captured at replica ingress.
             MessageBag::ActivationReadiness(_) => {}
-            MessageBag::PrimaryRebalance(message) => {
-                let Some(statuses) =
-                    control_suffix_body_verified(&message, message.header().checksum_body)
-                        .and_then(|body| decode_status_entries(body).ok())
-                else {
-                    return;
-                };
-                self.on_primary_rebalance(*message.header(), statuses).await;
-            }
-            MessageBag::Request(request) => {
-                // One header read for the pair; `header()` casts on every call.
-                let routing = {
-                    let header = request.header();
-                    (header.operation, header.group)
-                };
-                // Ahead of the park and the incarnation fence, which both read
-                // the frame as a partition request.
-                if !routing.0.is_plane_routable() {
-                    self.deny_unroutable_request(request.header()).await;
-                    return;
-                }
-                match self.park_if_unmaterialised(
-                    request, routing.0, routing.1, provenance, &mut None, &mut None,
-                ) {
-                    // The incarnation fence runs only here, on client traffic.
-                    // A backup denying what the primary admitted would diverge
-                    // the replicas, so replicated frames are never fenced.
-                    ParkOutcome::Deliver(request)
-                        if !self.serves_committed_incarnation(routing.0, routing.1) =>
-                    {
-                        self.deny_partition_request_transient(request.header())
-                            .await;
-                    }
-                    ParkOutcome::Deliver(request) => self.on_request(request).await,
-                    // Deny instead of forwarding into the partition plane's
-                    // tombstone guard: that guard drops the frame without a
-                    // reply, and the transports decode replies in lockstep,
-                    // so silence wedges the connection until the SDK's
-                    // response read-timeout.
-                    ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {
-                        self.deny_partition_request_transient(request.header())
-                            .await;
-                    }
-                    ParkOutcome::Parked => {}
-                }
-            }
-            MessageBag::Prepare(prepare) => {
-                let routing = {
-                    let header = prepare.header();
-                    (header.operation, header.group, header.op)
-                };
-                if !routing.0.is_plane_routable() {
-                    self.drop_unroutable_replicated(
-                        Command::Prepare,
-                        routing.0,
-                        routing.1,
-                        routing.2,
-                    );
-                    return;
-                }
-                // A tombstoned prepare still flows to the plane: replicated
-                // traffic has no client awaiting a reply on this node, and
-                // the plane's own tombstone guard drops it.
-                match self.park_if_unmaterialised(
-                    prepare, routing.0, routing.1, provenance, &mut None, &mut None,
-                ) {
-                    ParkOutcome::Deliver(prepare) | ParkOutcome::Tombstoned(prepare) => {
-                        self.on_replicate(prepare).await;
-                        // A follower learns the cluster commit point from the
-                        // commit_max piggybacked on each prepare; the Commit
-                        // heartbeat carries commit_min and stops advancing
-                        // commit_max once the piggyback has raced ahead, so
-                        // on_commit alone never drains a follower's journal. Drive
-                        // it here off the prepare, as the metadata plane does inside
-                        // its own on_replicate.
-                        if routing.0.is_partition() {
-                            let planes = self.plane.inner();
-                            let config = planes.1.0.config();
-                            let namespace = IggyNamespace::from_raw(routing.1);
-                            // Same transfer gate as the view-change walks: a
-                            // walk during a transfer can advance commit_min
-                            // past the incoming frontier and trip the
-                            // install's StaleTransfer refusal after the full
-                            // pull. This is the highest-frequency walk (one
-                            // per replicated prepare), so it needs the gate
-                            // most.
-                            if let Some(partition) = planes.1.0.get_mut_by_ns(&namespace)
-                                && partition.consensus().is_follower()
-                                && !partition.consensus().is_transferring()
-                            {
-                                // A retransmit can fill the op that the view-log
-                                // proof waits on. Nothing else runs that proof
-                                // again before journal repair reaches the
-                                // partition.
-                                if partition.consensus().view_log_repair_op() == Some(routing.2)
-                                    && partition.log.journal().inner.holds_op(routing.2)
-                                {
-                                    prove_partition_view_log_again(self.id, partition).await;
-                                }
-                                partition.commit_journal(config).await;
-                            }
-                        }
-                    }
-                    // Shed under a full park buffer, or parked. Either way there
-                    // is no client awaiting a reply on this node; the primary's
-                    // retransmit redelivers.
-                    ParkOutcome::Overflow(_) | ParkOutcome::Parked => {}
-                }
-            }
-            MessageBag::PrepareOk(prepare_ok) => {
-                let routing = {
-                    let header = prepare_ok.header();
-                    (header.operation, header.group, header.op)
-                };
-                if !routing.0.is_plane_routable() {
-                    self.drop_unroutable_replicated(
-                        Command::PrepareOk,
-                        routing.0,
-                        routing.1,
-                        routing.2,
-                    );
-                    return;
-                }
-                self.on_ack(prepare_ok).await;
-            }
+            MessageBag::PrimaryRebalance(message) => self.deliver_primary_rebalance(message).await,
+            MessageBag::Request(request) => self.deliver_request(request, provenance).await,
+            MessageBag::Prepare(prepare) => self.deliver_prepare(prepare, provenance).await,
+            MessageBag::PrepareOk(prepare_ok) => self.deliver_prepare_ok(prepare_ok).await,
             MessageBag::StartViewChange(msg) => self.on_start_view_change(msg).await,
             MessageBag::DoViewChange(msg) => self.on_do_view_change(msg).await,
             MessageBag::StartView(msg) => self.on_start_view(msg).await,
@@ -498,6 +375,138 @@ where
         }
     }
 
+    async fn deliver_primary_rebalance(&self, message: Message<PrimaryRebalanceHeader>) {
+        let Some(statuses) = control_suffix_body_verified(&message, message.header().checksum_body)
+            .and_then(|body| decode_status_entries(body).ok())
+        else {
+            return;
+        };
+        self.on_primary_rebalance(*message.header(), statuses).await;
+    }
+
+    async fn deliver_request(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        provenance: Option<ParkProvenance>,
+    ) {
+        // One header read for the pair; `header()` casts on every call.
+        let routing = {
+            let header = request.header();
+            (header.operation, header.group)
+        };
+        // Ahead of the park and the incarnation fence, which both read
+        // the frame as a partition request.
+        if !routing.0.is_plane_routable() {
+            self.deny_unroutable_request(request.header()).await;
+            return;
+        }
+        match self.park_if_unmaterialised(
+            request, routing.0, routing.1, provenance, &mut None, &mut None,
+        ) {
+            // The incarnation fence runs only here, on client traffic.
+            // A backup denying what the primary admitted would diverge
+            // the replicas, so replicated frames are never fenced.
+            ParkOutcome::Deliver(request)
+                if !self.serves_committed_incarnation(routing.0, routing.1) =>
+            {
+                self.deny_partition_request_transient(request.header())
+                    .await;
+            }
+            ParkOutcome::Deliver(request) => self.on_request(request).await,
+            // Deny instead of forwarding into the partition plane's
+            // tombstone guard: that guard drops the frame without a
+            // reply, and the transports decode replies in lockstep,
+            // so silence wedges the connection until the SDK's
+            // response read-timeout.
+            ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {
+                self.deny_partition_request_transient(request.header())
+                    .await;
+            }
+            ParkOutcome::Parked => {}
+        }
+    }
+
+    async fn deliver_prepare(
+        &self,
+        prepare: Message<PrepareHeader>,
+        provenance: Option<ParkProvenance>,
+    ) {
+        let routing = {
+            let header = prepare.header();
+            (header.operation, header.group, header.op)
+        };
+        if !routing.0.is_plane_routable() {
+            self.drop_unroutable_replicated(Command::Prepare, routing.0, routing.1, routing.2);
+            return;
+        }
+        // A tombstoned prepare still flows to the plane: replicated
+        // traffic has no client awaiting a reply on this node, and
+        // the plane's own tombstone guard drops it.
+        match self.park_if_unmaterialised(
+            prepare, routing.0, routing.1, provenance, &mut None, &mut None,
+        ) {
+            ParkOutcome::Deliver(prepare) | ParkOutcome::Tombstoned(prepare) => {
+                self.on_replicate(prepare).await;
+                // A follower learns the cluster commit point from the
+                // commit_max piggybacked on each prepare; the Commit
+                // heartbeat carries commit_min and stops advancing
+                // commit_max once the piggyback has raced ahead, so
+                // on_commit alone never drains a follower's journal. Drive
+                // it here off the prepare, as the metadata plane does inside
+                // its own on_replicate.
+                if routing.0.is_partition() {
+                    let planes = self.plane.inner();
+                    let config = planes.1.0.config();
+                    let namespace = IggyNamespace::from_raw(routing.1);
+                    // Same transfer gate as the view-change walks: a
+                    // walk during a transfer can advance commit_min
+                    // past the incoming frontier and trip the
+                    // install's StaleTransfer refusal after the full
+                    // pull. This is the highest-frequency walk (one
+                    // per replicated prepare), so it needs the gate
+                    // most.
+                    if let Some(partition) = planes.1.0.get_mut_by_ns(&namespace)
+                        && partition.consensus().is_follower()
+                        && !partition.consensus().is_transferring()
+                    {
+                        // A retransmit can fill the op that the view-log
+                        // proof waits on. Nothing else runs that proof
+                        // again before journal repair reaches the
+                        // partition.
+                        if partition.consensus().view_log_repair_op() == Some(routing.2)
+                            && partition.log.journal().inner.holds_op(routing.2)
+                        {
+                            prove_partition_view_log_again(self.id, partition).await;
+                        }
+                        partition.commit_journal(config).await;
+                    }
+                }
+            }
+            // Shed under a full park buffer, or parked. Either way there
+            // is no client awaiting a reply on this node; the primary's
+            // retransmit redelivers.
+            ParkOutcome::Overflow(_) | ParkOutcome::Parked => {}
+        }
+    }
+
+    async fn deliver_prepare_ok(&self, prepare_ok: Message<PrepareOkHeader>) {
+        let routing = {
+            let header = prepare_ok.header();
+            (header.operation, header.group, header.op)
+        };
+        if !routing.0.is_plane_routable() {
+            self.drop_unroutable_replicated(Command::PrepareOk, routing.0, routing.1, routing.2);
+            return;
+        }
+        self.on_ack(prepare_ok).await;
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
     fn on_forward_register(&self, message: &Message<ForwardRegisterHeader>) {
         let header = message.header();
         let Some(body) = control_suffix_body_verified(message, header.checksum_body) else {
@@ -530,7 +539,9 @@ where
             .borrow_mut()
             .remove(&(header.nonce, header.client));
         if let Some(waiter) = waiter {
-            let _ = waiter.try_send(header);
+            // The only send on this channel of one slot: an error means that
+            // the login stopped waiting.
+            let _: Option<()> = waiter.try_send(header).ok();
         } else {
             tracing::debug!(
                 target: "shard",
@@ -568,8 +579,10 @@ where
         {
             return;
         }
-        let _ = entry.reply.try_send(header);
-        pending.remove(&header.nonce);
+        // The only send on this channel of one slot, since the entry goes with
+        // it: an error means that the request stopped waiting.
+        let _: Option<()> = entry.reply.try_send(header).ok();
+        let _: Option<PendingSegmentDelete> = pending.remove(&header.nonce);
     }
 
     fn on_forward_logout(&self, header: ForwardLogoutHeader) {
@@ -593,7 +606,9 @@ where
             .borrow_mut()
             .remove(&(header.nonce, header.client));
         if let Some(waiter) = waiter {
-            let _ = waiter.try_send(header);
+            // The only send on this channel of one slot: an error means that
+            // the logout stopped waiting.
+            let _: Option<()> = waiter.try_send(header).ok();
         } else {
             tracing::debug!(
                 target: "shard",

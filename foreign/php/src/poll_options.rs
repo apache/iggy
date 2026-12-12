@@ -37,7 +37,7 @@ pub struct CommitPolicy {
 #[php_impl]
 impl CommitPolicy {
     /// Nothing is stored. The application commits checkpoints. The default.
-    pub fn manual() -> Self {
+    pub const fn manual() -> Self {
         Self {
             inner: RustCommitPolicy::Manual,
         }
@@ -46,16 +46,16 @@ impl CommitPolicy {
     /// The server stores the offset of the last message of each read as part of the read, in one
     /// round trip. While the primary stays up a message is delivered at most once. A failover
     /// before the store replicates can deliver the last batch again.
-    pub fn on_read() -> Self {
+    pub const fn on_read() -> Self {
         Self {
             inner: RustCommitPolicy::OnRead,
         }
     }
 
     /// A reader or a consumer stores the latest counted position, at least once with
-    /// CommitAfter::Processing. pollMessages() refuses it with InvalidConfiguration (2).
+    /// `CommitAfter::Processing`. `pollMessages()` refuses it with `InvalidConfiguration` (2).
     #[php(name = "auto")]
-    pub fn automatic(auto: &AutoCommit) -> Self {
+    pub const fn automatic(auto: &AutoCommit) -> Self {
         Self {
             inner: RustCommitPolicy::Auto(auto.inner),
         }
@@ -63,7 +63,7 @@ impl CommitPolicy {
 
     /// `manual`, `on_read` or `auto`.
     #[php(getter)]
-    pub fn kind(&self) -> &'static str {
+    pub const fn kind(&self) -> &'static str {
         match self.inner {
             RustCommitPolicy::Manual => "manual",
             RustCommitPolicy::OnRead => "on_read",
@@ -72,7 +72,7 @@ impl CommitPolicy {
     }
 }
 
-/// When CommitPolicy::auto() stores. It also stores on close, on shutdown and before a
+/// When `CommitPolicy::auto()` stores. It also stores on close, on shutdown and before a
 /// rebalance takes a partition away. A store only moves forward.
 #[php_class]
 #[php(name = "Iggy\\AutoCommit")]
@@ -84,7 +84,7 @@ pub struct AutoCommit {
 #[php_impl]
 impl AutoCommit {
     /// Stores the latest counted position every `interval_micros`, when it moved, and also on
-    /// the event `every`. A message counts as `after` says, CommitAfter::Processing when null.
+    /// the event `every`. A message counts as `after` says, `CommitAfter::Processing` when null.
     /// Throws for a zero interval, and without an interval and an event, which would store
     /// only on close.
     #[php(constructor)]
@@ -120,7 +120,7 @@ impl AutoCommit {
     }
 }
 
-/// The event on which CommitPolicy::auto() also stores.
+/// The event on which `CommitPolicy::auto()` also stores.
 #[php_class]
 #[php(name = "Iggy\\CommitEvery")]
 #[derive(Clone, Copy)]
@@ -131,7 +131,7 @@ pub struct CommitEvery {
 #[php_impl]
 impl CommitEvery {
     /// Each counted message, or each counted batch of a reader.
-    pub fn message() -> Self {
+    pub const fn message() -> Self {
         Self {
             inner: RustCommitEvery::Message,
         }
@@ -148,14 +148,14 @@ impl CommitEvery {
     }
 
     /// The last message of each batch.
-    pub fn batch() -> Self {
+    pub const fn batch() -> Self {
         Self {
             inner: RustCommitEvery::Batch,
         }
     }
 }
 
-/// When a message counts for CommitPolicy::auto().
+/// When a message counts for `CommitPolicy::auto()`.
 #[php_enum]
 #[php(name = "Iggy\\CommitAfter")]
 #[derive(Clone, Copy)]
@@ -167,7 +167,7 @@ pub enum CommitAfter {
     /// When the message or the batch is handed over.
     #[php(value = "delivery")]
     Delivery,
-    /// Only when the application calls mark() with its checkpoint.
+    /// Only when the application calls `mark()` with its checkpoint.
     #[php(value = "marked")]
     Marked,
 }
@@ -196,7 +196,7 @@ pub struct PollOptions {
 #[php_impl]
 impl PollOptions {
     /// Every argument left null keeps its default: up to 1000 messages, no wait, at least 1
-    /// message, 1 MiB and CommitPolicy::manual().
+    /// message, 1 MiB and `CommitPolicy::manual()`.
     ///
     /// `max_wait_micros` is at most 600 seconds, and the server waits that long for
     /// `min_count` messages, which must be 1 to `count`. A reader or a consumer that waits 0
@@ -225,27 +225,27 @@ impl PollOptions {
     }
 
     #[php(getter)]
-    pub fn count(&self) -> u32 {
+    pub const fn count(&self) -> u32 {
         self.inner.count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn max_wait_micros(&self) -> u64 {
+    pub const fn max_wait_micros(&self) -> u64 {
         self.inner.max_wait.as_micros()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn min_count(&self) -> u32 {
+    pub const fn min_count(&self) -> u32 {
         self.inner.min_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn max_bytes(&self) -> u32 {
+    pub const fn max_bytes(&self) -> u32 {
         self.inner.max_bytes
     }
 
     #[php(getter)]
-    pub fn commit(&self) -> CommitPolicy {
+    pub const fn commit(&self) -> CommitPolicy {
         CommitPolicy {
             inner: self.inner.commit,
         }

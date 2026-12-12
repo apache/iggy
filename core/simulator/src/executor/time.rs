@@ -38,12 +38,7 @@ pub struct SimInstant(u64);
 
 impl SimInstant {
     #[must_use]
-    pub const fn from_nanos(nanos: u64) -> Self {
-        Self(nanos)
-    }
-
-    #[must_use]
-    pub const fn as_nanos(&self) -> u64 {
+    pub(crate) const fn as_nanos(self) -> u64 {
         self.0
     }
 }

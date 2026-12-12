@@ -39,23 +39,17 @@ async fn given_deactivated_user_when_reactivated_should_reject_retained_session(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+const CLIENT: u128 = 10;
+const TRANSPORT: u128 = 20;
+const SESSION: u64 = 2;
+const USER: u32 = 1;
+const ROOT_CLIENT: u128 = CLIENT + 1;
+const SECRET: [u8; 32] = [0x5a; 32];
+
 async fn assert_revoked_user_cannot_resume(operation: Operation, primary: bool) {
-    const CLIENT: u128 = 10;
-    const TRANSPORT: u128 = 20;
-    const SESSION: u64 = 2;
-    const USER: u32 = 1;
-    const ROOT_CLIENT: u128 = CLIENT + 1;
-    const SECRET: [u8; 32] = [0x5a; 32];
     let bus = SpyBus::default();
     let directory = tempfile::tempdir().unwrap();
-    let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
-    shard.plane.metadata_mut().journal = Some(
-        PrepareJournal::open(&directory.path().join("journal.wal"), 0)
-            .await
-            .unwrap(),
-    );
-    let shard = Rc::new(shard);
+    let shard = Rc::new(journaled_shard(&bus, directory.path()).await);
     let metadata = shard.plane.metadata();
     metadata.mux_stm.users().ensure_root_user("iggy", "hash");
     let create = CreateUserRequest {
@@ -86,13 +80,7 @@ async fn assert_revoked_user_cannot_resume(operation: Operation, primary: bool) 
         )
         .unwrap();
     metadata.applied_frontier().advance(SESSION);
-    let sessions = Rc::new(RefCell::new(SessionManager::new()));
-    sessions.borrow_mut().ensure_connection(
-        TRANSPORT,
-        "127.0.0.1:34567".parse().unwrap(),
-        ClientTransportKind::Tcp,
-        std::time::Instant::now(),
-    );
+    let sessions = connected_sessions();
     let identity = SessionIdentity {
         client_id: CLIENT,
         session: SESSION,
@@ -107,103 +95,20 @@ async fn assert_revoked_user_cannot_resume(operation: Operation, primary: bool) 
     )
     .await
     .unwrap();
-    let body = if operation == Operation::DeleteUser {
-        DeleteUserRequest {
-            user_id: WireIdentifier::numeric(USER),
-        }
-        .to_bytes()
-    } else {
-        UpdateUserResolvedRequest {
-            user_id: WireIdentifier::numeric(USER),
-            username: None,
-            status: Some(UserStatus::Inactive.as_code()),
-            explicit_options: WireOptions::empty(),
-            derived_options: WireOptions::empty(),
-        }
-        .to_bytes()
-    };
+    let body = revocation_body(operation);
     metadata
         .client_table
         .borrow_mut()
         .commit_register(ROOT_CLIENT, 0, SECRET, register_reply(ROOT_CLIENT, 1))
         .unwrap();
     if primary {
-        let consensus = metadata.consensus.as_ref().unwrap();
-        consensus.restore_commit_state(SESSION, SESSION);
-        consensus.sequencer().set_sequence(SESSION);
-        // A client sends the generic patch, the primary resolves it.
-        let (operation, body) = if operation == Operation::UpdateUserResolved {
-            let patch = iggy_common::UserUpdateOptions {
-                status: Some(UserStatus::Inactive),
-                ..iggy_common::UserUpdateOptions::default()
-            }
-            .to_patch()
-            .unwrap();
-            (
-                Operation::UpdateResource,
-                UpdateResourceRequest {
-                    target: ResourceTarget::User {
-                        user_id: WireIdentifier::numeric(USER),
-                    },
-                    reset: patch.reset,
-                    options: patch.set,
-                }
-                .to_bytes(),
-            )
-        } else {
-            (operation, body)
-        };
-        let request = request_message(operation, ROOT_CLIENT, 1, 1, &body).transmute_header(
-            |old, header: &mut RoutedRequestHeader| {
-                *header = old;
-                header.metadata_watermark = SESSION;
-            },
-        );
-        metadata.submit_request_in_process(request).await.unwrap();
+        submit_revocation_as_primary(&shard, operation, body).await;
     } else {
-        let revocation = prepare_message(operation, ROOT_CLIENT, 3, &body).transmute_header(
-            |old, header: &mut iggy_binary_protocol::PrepareHeader| {
-                *header = old;
-                header.op = 3;
-            },
-        );
-        let reply = metadata::apply_committed_prepare(
-            &*metadata.mux_stm,
-            &metadata.client_table,
-            true,
-            |_| {},
-            consensus::seal_prepare_checksum(revocation),
-        )
-        .reply;
+        let reply = apply_revocation_as_backup(&shard, operation, &body);
         assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
     }
     let old_binding = sessions.borrow().get_session(TRANSPORT);
-    let restore = if operation == Operation::DeleteUser {
-        prepare_message(
-            Operation::CreateUser,
-            0,
-            4,
-            &CreateUserRequest {
-                username: WireName::new("replacement").unwrap(),
-                ..create
-            }
-            .to_bytes(),
-        )
-    } else {
-        prepare_message(
-            Operation::UpdateUserResolved,
-            0,
-            4,
-            &UpdateUserResolvedRequest {
-                user_id: WireIdentifier::numeric(USER),
-                username: None,
-                status: Some(UserStatus::Active.as_code()),
-                explicit_options: WireOptions::empty(),
-                derived_options: WireOptions::empty(),
-            }
-            .to_bytes(),
-        )
-    };
+    let restore = restore_message(operation, create);
     assert_eq!(metadata.mux_stm.update(restore).unwrap().code, 0);
     assert!(metadata.mux_stm.users().read(|users| {
         users
@@ -228,4 +133,133 @@ async fn assert_revoked_user_cannot_resume(operation: Operation, primary: bool) 
         "committed {operation:?} must invalidate an already authenticated connection"
     );
     assert_eq!(metadata.client_table.borrow().ended_sessions().count(), 1);
+}
+
+async fn journaled_shard(bus: &SpyBus, directory: &std::path::Path) -> TestShard {
+    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
+    shard.plane.metadata_mut().journal = Some(
+        PrepareJournal::open(&directory.join("journal.wal"), 0)
+            .await
+            .unwrap(),
+    );
+    shard
+}
+
+fn connected_sessions() -> Rc<RefCell<SessionManager>> {
+    let sessions = Rc::new(RefCell::new(SessionManager::new()));
+    sessions.borrow_mut().ensure_connection(
+        TRANSPORT,
+        "127.0.0.1:34567".parse().unwrap(),
+        ClientTransportKind::Tcp,
+        std::time::Instant::now(),
+    );
+    sessions
+}
+
+fn revocation_body(operation: Operation) -> Bytes {
+    if operation == Operation::DeleteUser {
+        DeleteUserRequest {
+            user_id: WireIdentifier::numeric(USER),
+        }
+        .to_bytes()
+    } else {
+        UpdateUserResolvedRequest {
+            user_id: WireIdentifier::numeric(USER),
+            username: None,
+            status: Some(UserStatus::Inactive.as_code()),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        }
+        .to_bytes()
+    }
+}
+
+async fn submit_revocation_as_primary(shard: &TestShard, operation: Operation, body: Bytes) {
+    let metadata = shard.plane.metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.restore_commit_state(SESSION, SESSION);
+    consensus.sequencer().set_sequence(SESSION);
+    // A client sends the generic patch, the primary resolves it.
+    let (operation, body) = if operation == Operation::UpdateUserResolved {
+        let patch = iggy_common::UserUpdateOptions {
+            status: Some(UserStatus::Inactive),
+            ..iggy_common::UserUpdateOptions::default()
+        }
+        .to_patch()
+        .unwrap();
+        (
+            Operation::UpdateResource,
+            UpdateResourceRequest {
+                target: ResourceTarget::User {
+                    user_id: WireIdentifier::numeric(USER),
+                },
+                reset: patch.reset,
+                options: patch.set,
+            }
+            .to_bytes(),
+        )
+    } else {
+        (operation, body)
+    };
+    let request = request_message(operation, ROOT_CLIENT, 1, 1, &body).transmute_header(
+        |old, header: &mut RoutedRequestHeader| {
+            *header = old;
+            header.metadata_watermark = SESSION;
+        },
+    );
+    metadata.submit_request_in_process(request).await.unwrap();
+}
+
+fn apply_revocation_as_backup(
+    shard: &TestShard,
+    operation: Operation,
+    body: &Bytes,
+) -> Message<ReplyHeader> {
+    let metadata = shard.plane.metadata();
+    let revocation = prepare_message(operation, ROOT_CLIENT, 3, body).transmute_header(
+        |old, header: &mut iggy_binary_protocol::PrepareHeader| {
+            *header = old;
+            header.op = 3;
+        },
+    );
+    metadata::apply_committed_prepare(
+        &*metadata.mux_stm,
+        &metadata.client_table,
+        true,
+        |_| {},
+        consensus::seal_prepare_checksum(revocation),
+    )
+    .reply
+}
+
+fn restore_message(
+    operation: Operation,
+    create: CreateUserRequest,
+) -> Message<iggy_binary_protocol::PrepareHeader> {
+    if operation == Operation::DeleteUser {
+        prepare_message(
+            Operation::CreateUser,
+            0,
+            4,
+            &CreateUserRequest {
+                username: WireName::new("replacement").unwrap(),
+                ..create
+            }
+            .to_bytes(),
+        )
+    } else {
+        prepare_message(
+            Operation::UpdateUserResolved,
+            0,
+            4,
+            &UpdateUserResolvedRequest {
+                user_id: WireIdentifier::numeric(USER),
+                username: None,
+                status: Some(UserStatus::Active.as_code()),
+                explicit_options: WireOptions::empty(),
+                derived_options: WireOptions::empty(),
+            }
+            .to_bytes(),
+        )
+    }
 }

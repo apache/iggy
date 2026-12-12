@@ -40,7 +40,6 @@ struct StoredObject {
 
 /// Every fresh object in `store`, in the order of their ids, each read
 /// whole and its index decoded under its key.
-#[allow(clippy::future_not_send)]
 async fn stored_objects(store: &MemoryStore) -> Vec<StoredObject> {
     let mut keys = store.keys();
     keys.sort();
@@ -109,7 +108,6 @@ fn rebuilt(
 
 /// Wait until the store holds a proof row of each of the first `batches`
 /// batches of every one of `partitions`.
-#[allow(clippy::future_not_send)]
 async fn until_proven(
     owner: &IoTestShard,
     store: &MemoryStore,

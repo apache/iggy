@@ -24,7 +24,9 @@ use super::{
 
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
-use consensus::{Consensus, PartitionsHandle, PlaneKind, StartViewRefusal, VsrAction};
+use consensus::{
+    Consensus, PartitionsHandle, PlaneKind, StartViewRefusal, VsrAction, VsrConsensus,
+};
 use iggy_binary_protocol::{
     Command, DoViewChangeHeader, PrepareHeader, StartViewChangeHeader, StartViewHeader,
 };
@@ -32,6 +34,8 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::{CommitWalkStop, IggyMetadata};
+use partitions::{IggyPartition, ViewWindowVerdict};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
 
@@ -43,7 +47,6 @@ where
     /// Handle an incoming VSR control frame. A metadata frame uses the metadata
     /// consensus; a partition frame addresses exactly one partition, resolved by
     /// [`Self::resolve_partition_target`].
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_start_view_change(&self, msg: Message<StartViewChangeHeader>)
     where
         B: MessageBus,
@@ -97,7 +100,6 @@ where
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire_actions).await;
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_do_view_change(&self, msg: Message<DoViewChangeHeader>)
     where
         B: MessageBus,
@@ -138,7 +140,7 @@ where
                 .any(|action| matches!(action, VsrAction::CommitJournal))
                 && !consensus.is_transferring()
             {
-                planes.0.commit_journal().await;
+                let _: CommitWalkStop = planes.0.commit_journal().await;
             }
             return;
         }
@@ -190,7 +192,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(super) async fn on_start_view(&self, msg: Message<StartViewHeader>)
     where
         B: MessageBus + 'static,
@@ -206,101 +207,7 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
-                tracing::warn!(
-                    target: "shard",
-                    shard = self.id,
-                    from_replica = header.replica,
-                    view = header.view,
-                    "dropping start_view whose body failed its checksum"
-                );
-                return;
-            };
-            let Some(actions) = consensus.handle_start_view_guarded(
-                PlaneKind::Metadata,
-                &header,
-                suffix_body,
-                |op| planes.0.applied_header(op),
-            ) else {
-                return;
-            };
-            let adopted = !actions.is_empty();
-            if !consensus.is_transferring() && consensus.view_log_unproven() {
-                // First chance to spot a local entry disagreeing with the view's log.
-                // Ahead of the local dispatch below: it truncates the journal that
-                // `RebuildPipeline` reads back, so a rebuild before it would seed the
-                // pipeline from the entries this is about to drop.
-                self.reconcile_metadata_view_divergence().await;
-                if consensus.view_log_unproven() {
-                    self.maybe_request_metadata_repair(consensus, header.replica)
-                        .await;
-                    return;
-                }
-            }
-            let (local_actions, wire_actions) = split_local_actions(actions);
-            dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &local_actions).await;
-            if planes.0.persist_superblock_if_needed(consensus).await {
-                dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &wire_actions).await;
-            }
-            // State transfer (rejoin behind the peers' retained floor): the
-            // adopted view names a live primary to fetch snapshot-shaped state
-            // from. The commit walk and journal repair are deferred until the
-            // install lands -- walking the pre-transfer STM would apply ops the
-            // snapshot already contains, and the transfer replaces the table
-            // anyway.
-            //
-            // Gated on `adopted`: a stale StartView leaves `header.replica`
-            // pointing at a replica that need not be primary, and re-arming on
-            // one would re-mint the nonce (dropping the descriptor already in
-            // flight through the nonce filter) and, before the budget moved off
-            // the session, reset the retry bound as well.
-            //
-            // Outside the superblock gate above: that gate fail-closes the VSR
-            // actions this replica would VOUCH with (notably `PrepareOk`) until
-            // the adopted view is durable. Requesting a transfer vouches for
-            // nothing -- it only pulls state -- and a transferring replica
-            // withholds `PrepareOk` on its own (`is_transferring`). Gating it
-            // would also wedge the one path that repairs a replica whose gap
-            // sits below every peer's floor.
-            if adopted
-                && consensus.state_transfer_stage() == consensus::StateTransferStage::AwaitingTarget
-            {
-                tracing::info!(
-                    target: "shard",
-                    shard = self.id,
-                    peer = header.replica,
-                    "adopted a live view while awaiting transfer; requesting metadata state transfer"
-                );
-                self.arm_metadata_transfer(consensus, header.replica).await;
-                return;
-            }
-            // Mid-transfer the pre-install STM must not walk: the snapshot
-            // being installed already contains those ops, and a walk that
-            // advances `commit_min` past the incoming `snapshot_seq` flips the
-            // install to table-only (no STM restore, no persist, no pairing)
-            // while still reporting success. Landing inside the install's
-            // superblock await instead trips `set_commit_floor`'s anti-rewind
-            // assert. The `AwaitingTarget` return above covers only that one
-            // stage; `Fetching` and `Installing` fall through to here.
-            if consensus.is_transferring() {
-                return;
-            }
-            // `dispatch_vsr_actions` deliberately no-ops `CommitJournal` (it
-            // needs the plane); without this the ops a StartView marks
-            // committed stay journaled-but-unapplied forever, because the
-            // follow-up heartbeats see commit_max already advanced and skip
-            // their own commit_journal.
-            if local_actions
-                .iter()
-                .any(|action| matches!(action, VsrAction::CommitJournal))
-            {
-                planes.0.commit_journal().await;
-            }
-            // Adoption can leave this replica knowing a frontier its WAL
-            // cannot reach (StartView carries numbers, not entries): the
-            // walk above gap-stops. Fill the hole through journal repair
-            // from the announcing primary.
-            self.maybe_request_metadata_repair(consensus, header.replica)
+            self.on_metadata_start_view(&planes.0, consensus, &msg, &header)
                 .await;
             return;
         }
@@ -315,6 +222,133 @@ where
         ) else {
             return;
         };
+        self.on_partition_start_view(partition, msg, &header).await;
+    }
+
+    async fn on_metadata_start_view(
+        &self,
+        metadata: &IggyMetadata<VsrConsensus<B>, MJ, S, M, SB>,
+        consensus: &VsrConsensus<B>,
+        msg: &Message<StartViewHeader>,
+        header: &StartViewHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let Some(suffix_body) = control_suffix_body_verified(msg, header.checksum_body) else {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                from_replica = header.replica,
+                view = header.view,
+                "dropping start_view whose body failed its checksum"
+            );
+            return;
+        };
+        let Some(actions) =
+            consensus.handle_start_view_guarded(PlaneKind::Metadata, header, suffix_body, |op| {
+                metadata.applied_header(op)
+            })
+        else {
+            return;
+        };
+        let adopted = !actions.is_empty();
+        if !consensus.is_transferring() && consensus.view_log_unproven() {
+            // First chance to spot a local entry disagreeing with the view's log.
+            // Ahead of the local dispatch below: it truncates the journal that
+            // `RebuildPipeline` reads back, so a rebuild before it would seed the
+            // pipeline from the entries this is about to drop.
+            self.reconcile_metadata_view_divergence().await;
+            if consensus.view_log_unproven() {
+                self.maybe_request_metadata_repair(consensus, header.replica)
+                    .await;
+                return;
+            }
+        }
+        let (local_actions, wire_actions) = split_local_actions(actions);
+        dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &local_actions).await;
+        if metadata.persist_superblock_if_needed(consensus).await {
+            dispatch_vsr_actions(consensus, metadata.journal.as_ref(), &wire_actions).await;
+        }
+        // State transfer (rejoin behind the peers' retained floor): the
+        // adopted view names a live primary to fetch snapshot-shaped state
+        // from. The commit walk and journal repair are deferred until the
+        // install lands -- walking the pre-transfer STM would apply ops the
+        // snapshot already contains, and the transfer replaces the table
+        // anyway.
+        //
+        // Gated on `adopted`: a stale StartView leaves `header.replica`
+        // pointing at a replica that need not be primary, and re-arming on
+        // one would re-mint the nonce (dropping the descriptor already in
+        // flight through the nonce filter) and, before the budget moved off
+        // the session, reset the retry bound as well.
+        //
+        // Outside the superblock gate above: that gate fail-closes the VSR
+        // actions this replica would VOUCH with (notably `PrepareOk`) until
+        // the adopted view is durable. Requesting a transfer vouches for
+        // nothing -- it only pulls state -- and a transferring replica
+        // withholds `PrepareOk` on its own (`is_transferring`). Gating it
+        // would also wedge the one path that repairs a replica whose gap
+        // sits below every peer's floor.
+        if adopted
+            && consensus.state_transfer_stage() == consensus::StateTransferStage::AwaitingTarget
+        {
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                peer = header.replica,
+                "adopted a live view while awaiting transfer; requesting metadata state transfer"
+            );
+            self.arm_metadata_transfer(consensus, header.replica).await;
+            return;
+        }
+        // Mid-transfer the pre-install STM must not walk: the snapshot
+        // being installed already contains those ops, and a walk that
+        // advances `commit_min` past the incoming `snapshot_seq` flips the
+        // install to table-only (no STM restore, no persist, no pairing)
+        // while still reporting success. Landing inside the install's
+        // superblock await instead trips `set_commit_floor`'s anti-rewind
+        // assert. The `AwaitingTarget` return above covers only that one
+        // stage; `Fetching` and `Installing` fall through to here.
+        if consensus.is_transferring() {
+            return;
+        }
+        // `dispatch_vsr_actions` deliberately no-ops `CommitJournal` (it
+        // needs the plane); without this the ops a StartView marks
+        // committed stay journaled-but-unapplied forever, because the
+        // follow-up heartbeats see commit_max already advanced and skip
+        // their own commit_journal.
+        if local_actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::CommitJournal))
+        {
+            let _: CommitWalkStop = metadata.commit_journal().await;
+        }
+        // Adoption can leave this replica knowing a frontier its WAL
+        // cannot reach (StartView carries numbers, not entries): the
+        // walk above gap-stops. Fill the hole through journal repair
+        // from the announcing primary.
+        self.maybe_request_metadata_repair(consensus, header.replica)
+            .await;
+    }
+
+    async fn on_partition_start_view(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        msg: Message<StartViewHeader>,
+        header: &StartViewHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
         if partition.history_is_busy() {
             partition.defer_view_transition(MessageBag::StartView(msg));
             return;
@@ -333,7 +367,7 @@ where
         let prior_log_view = partition.consensus().log_view();
         let actions = match partition.consensus().try_handle_start_view(
             PlaneKind::Partitions,
-            &header,
+            header,
             suffix_body,
             |op| partition.applied_header(op),
         ) {
@@ -386,7 +420,7 @@ where
             // before reconciling or arming the new view's canonical range.
             partition.set_repair(None);
             // Ahead of the local dispatch, which rebuilds the pipeline out of the
-            // journal this rewrites. Same position as the metadata arm's twin, and
+            // journal this rewrites. Same position as its twin in `on_metadata_start_view`, and
             // like it, pending-less adoptions (empty StartView suffix) still sweep
             // the relics above the adopted head.
             let pending = partition.consensus().pending_view_log();
@@ -402,7 +436,7 @@ where
             reconcile_partition_view_divergence(self.id, partition, pending.as_ref()).await;
             if fence_below {
                 let truncating = partition.view_truncation_pending();
-                partition.prove_view_window().await;
+                let _: Option<ViewWindowVerdict> = partition.prove_view_window().await;
                 // A Break queued a cut, and the pipeline rebuild must read the journal after it.
                 if !truncating && partition.view_truncation_pending() {
                     partition.defer_view_adoption(actions, header.replica);
@@ -410,12 +444,13 @@ where
                 }
             }
             if partition.consensus().view_log_unproven() {
-                self.maybe_request_partition_repair(partition, header.replica)
+                let _: bool = self
+                    .maybe_request_partition_repair(partition, header.replica)
                     .await;
                 return;
             }
         }
-        anchor_view_fence_from_start_view(self.id, partition, &header, suffix_body).await;
+        anchor_view_fence_from_start_view(self.id, partition, header, suffix_body).await;
         if partition.view_truncation_pending() {
             partition.defer_view_adoption(actions, header.replica);
             return;
@@ -428,7 +463,6 @@ where
         .await;
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn finish_partition_view_adoption(
         &self,
         namespace: IggyNamespace,
@@ -476,7 +510,7 @@ where
         {
             partition.commit_journal(partitions.config()).await;
         }
-        self.maybe_request_partition_repair(partition, peer).await;
+        let _: bool = self.maybe_request_partition_repair(partition, peer).await;
         partition.notify_io();
     }
 }

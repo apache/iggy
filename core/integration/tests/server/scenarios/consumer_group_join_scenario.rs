@@ -98,7 +98,10 @@ pub async fn run(harness: &TestHarness) {
         get_consumer_group_and_validate_members(&system_client, 1, consumer_group_id).await;
     let member = &consumer_group.members[0];
     assert_eq!(member.partitions_count, PARTITIONS_COUNT);
-    assert_eq!(member.partitions.len() as u32, PARTITIONS_COUNT);
+    assert_eq!(
+        u32::try_from(member.partitions.len()).unwrap(),
+        PARTITIONS_COUNT
+    );
 
     // 7. Join the consumer group by client 2
     join_consumer_group(&client2).await;
@@ -180,7 +183,10 @@ async fn get_consumer_group_and_validate_members(
     assert_eq!(consumer_group.name, CONSUMER_GROUP_NAME);
     assert_eq!(consumer_group.partitions_count, PARTITIONS_COUNT);
     assert_eq!(consumer_group.members_count, members_count);
-    assert_eq!(consumer_group.members.len() as u32, members_count);
+    assert_eq!(
+        u32::try_from(consumer_group.members.len()).unwrap(),
+        members_count
+    );
 
     consumer_group
 }

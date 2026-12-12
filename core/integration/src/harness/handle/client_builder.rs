@@ -76,7 +76,7 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
-    pub(crate) fn new(transport: TransportProtocol, connection: ServerConnection) -> Self {
+    pub(crate) const fn new(transport: TransportProtocol, connection: ServerConnection) -> Self {
         Self {
             transport,
             connection,
@@ -108,15 +108,15 @@ impl ClientBuilder {
         self
     }
 
-    /// Enable TCP_NODELAY (only affects TCP transport).
-    pub fn with_nodelay(mut self) -> Self {
+    /// Enable `TCP_NODELAY` (only affects TCP transport).
+    pub const fn with_nodelay(mut self) -> Self {
         self.tcp_nodelay = true;
         self
     }
 
     /// Override how long a binary transport prefers its previous endpoint
     /// before rotating through the cluster roster after a disconnect.
-    pub fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
+    pub const fn with_reestablish_after(mut self, reestablish_after: IggyDuration) -> Self {
         self.reestablish_after = Some(reestablish_after);
         self
     }
@@ -128,10 +128,17 @@ impl ClientBuilder {
     }
 
     /// Connect to the server and optionally perform auto-login.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when the server does not serve the
+    /// transport, [`TestBinaryError::ClientCreation`] when the SDK client
+    /// cannot be built, and [`TestBinaryError::ClientConnection`] when the
+    /// connect or the login fails.
     pub async fn connect(self) -> Result<IggyClient, TestBinaryError> {
         let client = match self.transport {
             TransportProtocol::Tcp => self.create_tcp_client().await?,
-            TransportProtocol::Http => self.create_http_client().await?,
+            TransportProtocol::Http => self.create_http_client()?,
             TransportProtocol::Quic => self.create_quic_client().await?,
             TransportProtocol::WebSocket => self.create_websocket_client().await?,
         };
@@ -203,7 +210,7 @@ impl ClientBuilder {
         ))
     }
 
-    async fn create_http_client(&self) -> Result<IggyClient, TestBinaryError> {
+    fn create_http_client(&self) -> Result<IggyClient, TestBinaryError> {
         let addr = self
             .connection
             .http_addr
@@ -212,7 +219,7 @@ impl ClientBuilder {
             })?;
 
         let config = HttpClientConfig {
-            api_url: format!("http://{}", addr),
+            api_url: format!("http://{addr}"),
             ..HttpClientConfig::default()
         };
 
@@ -341,26 +348,13 @@ impl ClientBuilder {
 
     fn get_address_string(&self) -> String {
         match self.transport {
-            TransportProtocol::Tcp => self
-                .connection
-                .tcp_addr
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-            TransportProtocol::Http => self
-                .connection
-                .http_addr
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-            TransportProtocol::Quic => self
-                .connection
-                .quic_addr
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
+            TransportProtocol::Tcp => self.connection.tcp_addr.map_or_default(|a| a.to_string()),
+            TransportProtocol::Http => self.connection.http_addr.map_or_default(|a| a.to_string()),
+            TransportProtocol::Quic => self.connection.quic_addr.map_or_default(|a| a.to_string()),
             TransportProtocol::WebSocket => self
                 .connection
                 .websocket_addr
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
+                .map_or_default(|a| a.to_string()),
         }
     }
 }

@@ -34,20 +34,20 @@ use crate::workload::shadow::Shadow;
 pub use metadata::stm::result::DeleteConsumerGroupResult as Outcome;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub stream: String,
-    pub topic: String,
-    pub group: String,
+pub(crate) struct Input {
+    pub(crate) stream: String,
+    pub(crate) topic: String,
+    pub(crate) group: String,
 }
 
-pub const OUTCOMES: &[Outcome] = &[
+pub(crate) const OUTCOMES: &[Outcome] = &[
     Outcome::Ok,
     Outcome::StreamNotFound,
     Outcome::TopicNotFound,
     Outcome::ConsumerGroupNotFound,
 ];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -86,7 +86,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.delete_consumer_group(&input.stream, &input.topic, &input.group)
 }
 
@@ -100,7 +100,7 @@ pub const fn classify_reply(code: u32) -> Outcome {
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Ok => Effect::RemoveConsumerGroup {
             stream: input.stream.clone(),

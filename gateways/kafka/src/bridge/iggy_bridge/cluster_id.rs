@@ -26,8 +26,8 @@ use std::fmt;
 
 use iggy::prelude::{
     Consumer, Durability, Identifier, IggyError, IggyExpiry, IggyMessage, MaxTopicSize,
-    MessageClient, Partitioning, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions,
-    TopicClient, TopicCreateOptions, TopicDetails,
+    MessageClient, Partitioning, PollOptions, PollingStrategy, SendMessagesResponse, StreamClient,
+    StreamCreateOptions, TopicClient, TopicCreateOptions, TopicDetails,
 };
 use tracing::{info, warn};
 
@@ -51,9 +51,13 @@ pub fn cluster_id_stream(default_stream: &str) -> String {
 /// [`BridgeError::ClusterIdCall`] with the permission it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterIdCall {
+    /// The create of the stream that holds the cluster id.
     CreateStream,
+    /// The create of the topic that holds the cluster id.
     CreateTopic,
+    /// The poll that reads the stored cluster id.
     Poll,
+    /// The send that proposes a new cluster id.
     Send,
 }
 
@@ -136,7 +140,7 @@ impl IggyBridge {
     /// Proposes a new id, then returns whichever one landed first.
     async fn store_cluster_id(&self, store: &IdStore) -> Result<ClusterId, BridgeError> {
         let mut proposal = vec![IggyMessage::from(ClusterId::random().as_str())];
-        with_request_timeout(self.client.send_messages(
+        let _: SendMessagesResponse = with_request_timeout(self.client.send_messages(
             &store.stream_id,
             &store.topic_id,
             &Partitioning::partition_id(0),
@@ -355,6 +359,10 @@ impl IdStore {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use super::*;
 

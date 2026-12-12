@@ -40,7 +40,7 @@ struct TestUserListCmd {
 }
 
 impl TestUserListCmd {
-    fn new(username: String, status: UserStatus, output: OutputFormat) -> Self {
+    const fn new(username: String, status: UserStatus, output: OutputFormat) -> Self {
         Self {
             username,
             status,
@@ -181,13 +181,13 @@ fn seed_users(client: &dyn Client) -> BoxFuture<'_, ()> {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["user", "list", "--help"],
             format!(
-                r#"List all users
+                r"List all users
 
 Examples:
  iggy user list
@@ -228,22 +228,22 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["user", "list", "-h"],
             format!(
-                r#"List all users
+                r"List all users
 
 {USAGE_PREFIX} user list [OPTIONS]
 
@@ -255,8 +255,8 @@ Options:
       --after <CURSOR>         Print the rows after this cursor
       --name <TEXT>            Print only the rows whose name holds this text (case-sensitive)
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

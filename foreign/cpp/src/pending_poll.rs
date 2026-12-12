@@ -47,6 +47,10 @@ impl PendingPoll {
         self.task.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "serialize waits until the result has been converted"
+    )]
     pub fn wait(
         &self,
         timeout_micros: u64,
@@ -66,7 +70,7 @@ impl PendingPoll {
                 batch: RustPolledMessages::empty().into(),
             });
         };
-        task.take();
+        drop(task.take());
         match joined {
             Ok(Ok(batch)) => Ok(ffi::PollOutcome {
                 ready: true,
@@ -85,7 +89,8 @@ impl PendingPoll {
 
     pub fn cancel(&self) {
         self.abort.abort();
-        if let Some(handle) = self.task().take() {
+        let mut task = self.task();
+        if let Some(handle) = task.take() {
             // The task drops the request when it is aborted, so this returns after the drop.
             let _cancelled = RUNTIME.block_on(handle);
         }

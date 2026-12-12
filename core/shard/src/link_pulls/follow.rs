@@ -73,13 +73,18 @@ pub enum HandoverGap {
     Next,
     /// It starts above `from`, the log's next offset, and the origin no
     /// longer holds the offsets in between.
-    AfterGap { from: u64 },
+    AfterGap {
+        /// The shadow offset at which the missing range starts.
+        from: u64,
+    },
 }
 
 /// One whole batch of the origin for the shadow partition to append.
 #[derive(Debug)]
 pub struct Handover {
+    /// The whole batch to propose to the local partition.
     pub batch: FetchedBatch,
+    /// Whether the shadow must skip missing offsets before this batch.
     pub gap: HandoverGap,
 }
 
@@ -248,9 +253,10 @@ impl PartitionFollow {
     pub const fn next_read(&mut self, next: NextRead) -> NextRead {
         let deferred = self.deferred;
         self.deferred = false;
-        match next {
-            NextRead::Now if deferred => NextRead::AfterBackoff,
-            next => next,
+        if matches!(next, NextRead::Now) && deferred {
+            NextRead::AfterBackoff
+        } else {
+            next
         }
     }
 
@@ -284,7 +290,7 @@ impl PartitionFollow {
         match self.assembler.held() {
             Some(held) if held.first_offset() == resume => held.end_offset(),
             Some(_) => {
-                self.assembler.reset();
+                let _: Option<FetchedBatch> = self.assembler.reset();
                 resume
             }
             None => resume,
@@ -308,7 +314,7 @@ impl PartitionFollow {
         if self.fetch_from(shadow_next) != requested {
             // The shadow moved since the read started, so the reply does not
             // continue it.
-            self.assembler.reset();
+            let _: Option<FetchedBatch> = self.assembler.reset();
             return Step::without_batches(NextRead::Now);
         }
         self.failures = 0;
@@ -334,7 +340,7 @@ impl PartitionFollow {
     /// the messages of another partition before it read this one.
     pub fn on_not_read(&mut self, shadow_next: u64, requested: u64, waited: bool) -> Step {
         if self.fetch_from(shadow_next) != requested {
-            self.assembler.reset();
+            let _: Option<FetchedBatch> = self.assembler.reset();
             return Step::without_batches(NextRead::Now);
         }
         self.failures = 0;
@@ -382,7 +388,7 @@ impl PartitionFollow {
 
     /// The partition refused a handed over batch.
     pub fn on_refused(&mut self, error: LinkedAppendError) -> NextRead {
-        self.assembler.reset();
+        let _: Option<FetchedBatch> = self.assembler.reset();
         self.gap = None;
         match error {
             // The log holds those offsets already. The next read starts at
@@ -398,7 +404,7 @@ impl PartitionFollow {
     /// The partition did not take a batch now: its pipeline was full or it
     /// could not propose for a while. The batch is read again.
     pub fn on_not_accepted(&mut self) -> NextRead {
-        self.assembler.reset();
+        let _: Option<FetchedBatch> = self.assembler.reset();
         self.failures = self.failures.saturating_add(1);
         NextRead::AfterBackoff
     }
@@ -410,7 +416,7 @@ impl PartitionFollow {
         match stop {
             None => AfterHandover::Read(then),
             Some(HandoverStop::Gone | HandoverStop::NotPrimary) => {
-                self.assembler.reset();
+                let _: Option<FetchedBatch> = self.assembler.reset();
                 self.gap = None;
                 AfterHandover::Stop
             }
@@ -421,7 +427,7 @@ impl PartitionFollow {
     }
 
     fn on_failed(&mut self, error: &LinkError) -> Step {
-        self.assembler.reset();
+        let _: Option<FetchedBatch> = self.assembler.reset();
         if matches!(error, LinkError::Fenced) {
             self.gap = None;
             self.state = Some(PullState::Fenced);
@@ -433,13 +439,13 @@ impl PartitionFollow {
     /// A record failed its checksums. A partition refuses such a batch, so
     /// it is read again.
     fn on_damaged(&mut self) -> Step {
-        self.assembler.reset();
+        let _: Option<FetchedBatch> = self.assembler.reset();
         self.failures = self.failures.saturating_add(1);
         Step::without_batches(NextRead::AfterBackoff)
     }
 
     fn lost_tail(&mut self) -> NextRead {
-        self.assembler.reset();
+        let _: Option<FetchedBatch> = self.assembler.reset();
         self.state = Some(PullState::OriginLostTail);
         NextRead::AfterPause
     }
@@ -498,7 +504,7 @@ impl PartitionFollow {
                 // Checked before its offsets move the cursor: a damaged
                 // header would otherwise prove offsets gone that it never
                 // held.
-                self.assembler.reset();
+                let _: Option<FetchedBatch> = self.assembler.reset();
                 self.failures = self.failures.saturating_add(1);
                 skips.step.next = NextRead::AfterBackoff;
                 broke = true;
@@ -508,7 +514,7 @@ impl PartitionFollow {
                 if first > proven_to {
                     // Not proven gone: read again from the log's end, which
                     // the next reply proves gone or fills.
-                    self.assembler.reset();
+                    let _: Option<FetchedBatch> = self.assembler.reset();
                     broke = true;
                     break;
                 }
@@ -605,6 +611,7 @@ impl PositionPacer {
     }
 
     /// The last offset the origin took.
+    #[cfg(test)]
     #[must_use]
     pub const fn stored(&self) -> Option<u64> {
         self.stored

@@ -30,7 +30,7 @@ const TEST_CLEANUP_DISABLED_ENV_VAR: &str = "IGGY_TEST_CLEANUP_DISABLED";
 /// the cargo git checkout.
 const TEST_LOGS_DIR_ENV_VAR: &str = "IGGY_TEST_LOGS_DIR";
 const TEST_DIRECTORY_NAME_MAX_BYTES: usize = 255;
-pub(crate) const TEST_STDOUT_LOG_FILE: &str = "test_stdout.log";
+pub const TEST_STDOUT_LOG_FILE: &str = "test_stdout.log";
 
 /// Global registry mapping test names to their log directories.
 static TEST_DIRECTORIES: LazyLock<RwLock<HashMap<String, PathBuf>>> =
@@ -52,20 +52,20 @@ fn register_test_directory(test_name: &str, path: &Path) {
 
 fn is_cleanup_disabled_by_env() -> bool {
     std::env::var(TEST_CLEANUP_DISABLED_ENV_VAR)
-        .map(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
-        .unwrap_or(false)
+        .is_ok_and(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
 }
 
 static TEST_LOGS_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    std::env::var_os(TEST_LOGS_DIR_ENV_VAR)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+    std::env::var_os(TEST_LOGS_DIR_ENV_VAR).map_or_else(
+        || {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .and_then(|p| p.parent())
                 .expect("Failed to find workspace root")
                 .join("test_logs")
-        })
+        },
+        PathBuf::from,
+    )
 });
 
 /// Owns the test directory and provides paths for all binaries within a test.
@@ -77,6 +77,20 @@ pub struct TestContext {
 }
 
 impl TestContext {
+    /// A context for `test_name`, or for the name of the current thread when it
+    /// is `None`. The directory gets a random suffix and lies under the env var
+    /// `IGGY_TEST_LOGS_DIR`, or under `test_logs/` in the workspace root. It is
+    /// created on the first [`Self::ensure_created`]. `cleanup` deletes it on
+    /// drop.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error: it does not touch the file system.
+    ///
+    /// # Panics
+    ///
+    /// When `IGGY_TEST_LOGS_DIR` is unset and the crate does not lie two
+    /// levels below the workspace root.
     pub fn new(test_name: Option<String>, cleanup: bool) -> Result<Self, TestBinaryError> {
         let test_name = test_name.unwrap_or_else(Self::derive_test_name);
         let uuid_suffix = Uuid::new_v4().to_string()[..8].to_string();
@@ -95,6 +109,11 @@ impl TestContext {
     }
 
     /// Creates the test directory structure. Called lazily on first access.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::FileSystemError`] when the directory cannot be
+    /// created.
     pub fn ensure_created(&mut self) -> Result<(), TestBinaryError> {
         if self.created {
             return Ok(());
@@ -113,45 +132,64 @@ impl TestContext {
     fn derive_test_name() -> String {
         thread::current()
             .name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| Uuid::new_v4().to_string())
+            .map_or_else(|| Uuid::new_v4().to_string(), ToString::to_string)
     }
 
+    /// The test name, which also keys the directory registry of
+    /// [`get_test_directory`].
+    #[must_use]
     pub fn test_name(&self) -> &str {
         &self.test_name
     }
 
+    /// The test directory. It exists only after [`Self::ensure_created`].
+    #[must_use]
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
     }
 
+    /// The stdout log of the MCP server with id `server_id`.
+    #[must_use]
     pub fn mcp_stdout_path(&self, server_id: u32) -> PathBuf {
         self.base_dir.join(format!("mcp_{server_id}_stdout.log"))
     }
 
+    /// The stderr log of the MCP server with id `server_id`.
+    #[must_use]
     pub fn mcp_stderr_path(&self, server_id: u32) -> PathBuf {
         self.base_dir.join(format!("mcp_{server_id}_stderr.log"))
     }
 
+    /// The state directory of the connectors runtime with id `server_id`.
+    #[must_use]
     pub fn connectors_runtime_state_path(&self, server_id: u32) -> PathBuf {
         self.base_dir
             .join(format!("connectors_runtime_{server_id}_state"))
     }
 
+    /// The stdout log of the connectors runtime with id `server_id`.
+    #[must_use]
     pub fn connectors_runtime_stdout_path(&self, server_id: u32) -> PathBuf {
         self.base_dir
             .join(format!("connectors_runtime_{server_id}_stdout.log"))
     }
 
+    /// The stderr log of the connectors runtime with id `server_id`.
+    #[must_use]
     pub fn connectors_runtime_stderr_path(&self, server_id: u32) -> PathBuf {
         self.base_dir
             .join(format!("connectors_runtime_{server_id}_stderr.log"))
     }
 
+    /// The file that keeps the captured stdout of the test itself.
+    #[must_use]
     pub fn test_stdout_path(&self) -> PathBuf {
         self.base_dir.join(TEST_STDOUT_LOG_FILE)
     }
 
+    /// Deletes the test directory, unless cleanup is off for this context or
+    /// the env var `IGGY_TEST_CLEANUP_DISABLED` is `true` or `1`. A failed
+    /// delete is ignored. Drop calls it when the thread is not panicking.
     pub fn cleanup(&self) {
         if !self.cleanup || is_cleanup_disabled_by_env() {
             return;
@@ -161,7 +199,8 @@ impl TestContext {
         }
     }
 
-    pub fn set_cleanup(&mut self, cleanup: bool) {
+    /// Turns the delete of the test directory by [`Self::cleanup`] on or off.
+    pub const fn set_cleanup(&mut self, cleanup: bool) {
         self.cleanup = cleanup;
     }
 }

@@ -63,6 +63,113 @@ async fn should_fill_data_with_headers_and_verify_after_restart_using_api(encryp
 
     let stream_name = "test-stream-api";
     let topic_name = "test-topic-api";
+    create_eager_topic(&client, stream_name, topic_name).await;
+
+    let messages_per_batch = 1000;
+    let mut messages_batch_1 = header_batch(1, "test-message", 0, messages_per_batch, encryption);
+
+    client
+        .send_messages(
+            &Identifier::named(stream_name).unwrap(),
+            &Identifier::named(topic_name).unwrap(),
+            &Partitioning::partition_id(0),
+            &mut messages_batch_1,
+        )
+        .await
+        .unwrap();
+
+    // No flush primitive exists; `eager_flush_options()` makes every committed
+    // batch hit disk instead.
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    assert_disk_encryption(&harness, encryption);
+
+    let initial_stats = client.get_stats().await.unwrap();
+    let initial_messages_count = initial_stats.messages_count;
+    let initial_messages_size = initial_stats.messages_size_bytes;
+
+    let consumer = Consumer::default();
+    let polled = client
+        .poll_messages(
+            &Identifier::named(stream_name).unwrap(),
+            &Identifier::named(topic_name).unwrap(),
+            0,
+            &consumer,
+            &PollingStrategy::offset(0),
+            PollOptions {
+                count: messages_per_batch.try_into().unwrap(),
+                ..PollOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let all_polled_messages_1 = polled.messages;
+
+    assert_first_batch_read_back(&all_polled_messages_1, messages_per_batch, encryption);
+
+    harness.restart_server().await.unwrap();
+
+    let client = harness.tcp_root_client().await.unwrap();
+
+    let mut messages_batch_2 = header_batch(
+        2,
+        "test-message-after-restart",
+        messages_per_batch,
+        messages_per_batch,
+        encryption,
+    );
+
+    client
+        .send_messages(
+            &Identifier::named(stream_name).unwrap(),
+            &Identifier::named(topic_name).unwrap(),
+            &Partitioning::partition_id(0),
+            &mut messages_batch_2,
+        )
+        .await
+        .unwrap();
+
+    // No flush primitive exists; `eager_flush_options()` makes every committed
+    // batch hit disk instead.
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    let polled = client
+        .poll_messages(
+            &Identifier::named(stream_name).unwrap(),
+            &Identifier::named(topic_name).unwrap(),
+            0,
+            &consumer,
+            &PollingStrategy::offset(0),
+            PollOptions {
+                count: u32::try_from(messages_per_batch).unwrap() * 2,
+                ..PollOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let all_polled_messages = polled.messages;
+
+    assert_eq!(
+        all_polled_messages.len(),
+        usize::try_from(messages_per_batch * 2).unwrap()
+    );
+
+    assert_both_batches_read_back(&all_polled_messages, messages_per_batch, encryption);
+
+    let final_stats = client.get_stats().await.unwrap();
+    assert_eq!(final_stats.messages_count, initial_messages_count * 2);
+    assert!(
+        final_stats.messages_size_bytes.as_bytes_u64() >= initial_messages_size.as_bytes_u64() * 2,
+        "Final message size ({}) should be at least 2x initial size ({})",
+        final_stats.messages_size_bytes.as_bytes_u64(),
+        initial_messages_size.as_bytes_u64()
+    );
+}
+
+/// Creates the stream and its one-partition topic, which flushes every committed batch.
+async fn create_eager_topic(client: &IggyClient, stream_name: &str, topic_name: &str) {
     let partition_count = 1;
 
     client
@@ -81,46 +188,44 @@ async fn should_fill_data_with_headers_and_verify_after_restart_using_api(encryp
         )
         .await
         .unwrap();
+}
 
-    let messages_per_batch = 1000;
-    let mut messages_batch_1 = Vec::new();
-
-    for i in 0..messages_per_batch {
+/// `count` messages of batch `batch` with `message_type` in their headers. Their IDs start
+/// after `id_offset`.
+fn header_batch(
+    batch: u64,
+    message_type: &str,
+    id_offset: i32,
+    count: i32,
+    encryption: bool,
+) -> Vec<IggyMessage> {
+    let mut messages = Vec::new();
+    for i in 0..count {
         let mut headers = BTreeMap::new();
-        headers.insert(HeaderKey::try_from("batch").unwrap(), 1u64.into());
+        headers.insert(HeaderKey::try_from("batch").unwrap(), batch.into());
         headers.insert(HeaderKey::try_from("index").unwrap(), i.into());
         headers.insert(
             HeaderKey::try_from("type").unwrap(),
-            HeaderValue::try_from("test-message").unwrap(),
+            HeaderValue::try_from(message_type).unwrap(),
         );
         headers.insert(HeaderKey::try_from("encrypted").unwrap(), encryption.into());
 
         let message = IggyMessage::builder()
-            .id((i + 1) as u128)
+            .id(u128::try_from(id_offset + i + 1).unwrap())
             .payload(Bytes::from(format!(
-                "Message batch 1 index {i} with encryption {encryption}"
+                "Message batch {batch} index {i} with encryption {encryption}"
             )))
             .user_headers(headers)
             .build()
             .expect("Failed to create message");
 
-        messages_batch_1.push(message);
+        messages.push(message);
     }
+    messages
+}
 
-    client
-        .send_messages(
-            &Identifier::named(stream_name).unwrap(),
-            &Identifier::named(topic_name).unwrap(),
-            &Partitioning::partition_id(0),
-            &mut messages_batch_1,
-        )
-        .await
-        .unwrap();
-
-    // No flush primitive exists; `eager_flush_options()` makes every committed
-    // batch hit disk instead.
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
+/// The segment files hold header values and payloads as plain text only without encryption.
+fn assert_disk_encryption(harness: &TestHarness, encryption: bool) {
     // Verify on-disk encryption of headers and payload
     let data_path = harness.server().data_path();
     let log_files = find_log_files(&data_path);
@@ -157,29 +262,14 @@ async fn should_fill_data_with_headers_and_verify_after_restart_using_api(encryp
             "When encryption is disabled, payload should appear as plaintext on disk"
         );
     }
+}
 
-    let initial_stats = client.get_stats().await.unwrap();
-    let initial_messages_count = initial_stats.messages_count;
-    let initial_messages_size = initial_stats.messages_size_bytes;
-
-    let consumer = Consumer::default();
-    let polled = client
-        .poll_messages(
-            &Identifier::named(stream_name).unwrap(),
-            &Identifier::named(topic_name).unwrap(),
-            0,
-            &consumer,
-            &PollingStrategy::offset(0),
-            PollOptions {
-                count: messages_per_batch.try_into().unwrap(),
-                ..PollOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    let all_polled_messages_1 = polled.messages;
-
+/// The first batch has every message back, with the headers it was sent with.
+fn assert_first_batch_read_back(
+    all_polled_messages_1: &[IggyMessage],
+    messages_per_batch: i32,
+    encryption: bool,
+) {
     eprintln!(
         "Polled {} messages, expected {}",
         all_polled_messages_1.len(),
@@ -197,8 +287,11 @@ async fn should_fill_data_with_headers_and_verify_after_restart_using_api(encryp
             );
         }
     }
-    assert_eq!(all_polled_messages_1.len(), messages_per_batch as usize);
-    for msg in all_polled_messages_1.iter() {
+    assert_eq!(
+        all_polled_messages_1.len(),
+        usize::try_from(messages_per_batch).unwrap()
+    );
+    for msg in all_polled_messages_1 {
         assert!(msg.user_headers.is_some());
         let headers = msg.user_headers_map().unwrap().unwrap();
         assert_eq!(
@@ -226,72 +319,18 @@ async fn should_fill_data_with_headers_and_verify_after_restart_using_api(encryp
             encryption
         );
     }
+}
 
-    harness.restart_server().await.unwrap();
-
-    let client = harness.tcp_root_client().await.unwrap();
-
-    let mut messages_batch_2 = Vec::new();
-
-    for i in 0..messages_per_batch {
-        let mut headers = BTreeMap::new();
-        headers.insert(HeaderKey::try_from("batch").unwrap(), 2u64.into());
-        headers.insert(HeaderKey::try_from("index").unwrap(), i.into());
-        headers.insert(
-            HeaderKey::try_from("type").unwrap(),
-            HeaderValue::try_from("test-message-after-restart").unwrap(),
-        );
-        headers.insert(HeaderKey::try_from("encrypted").unwrap(), encryption.into());
-
-        let message = IggyMessage::builder()
-            .id((messages_per_batch + i + 1) as u128)
-            .payload(Bytes::from(format!(
-                "Message batch 2 index {i} with encryption {encryption}"
-            )))
-            .user_headers(headers)
-            .build()
-            .expect("Failed to create message");
-
-        messages_batch_2.push(message);
-    }
-
-    client
-        .send_messages(
-            &Identifier::named(stream_name).unwrap(),
-            &Identifier::named(topic_name).unwrap(),
-            &Partitioning::partition_id(0),
-            &mut messages_batch_2,
-        )
-        .await
-        .unwrap();
-
-    // No flush primitive exists; `eager_flush_options()` makes every committed
-    // batch hit disk instead.
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-    let polled = client
-        .poll_messages(
-            &Identifier::named(stream_name).unwrap(),
-            &Identifier::named(topic_name).unwrap(),
-            0,
-            &consumer,
-            &PollingStrategy::offset(0),
-            PollOptions {
-                count: messages_per_batch as u32 * 2,
-                ..PollOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    let all_polled_messages = polled.messages;
-
-    assert_eq!(all_polled_messages.len(), (messages_per_batch * 2) as usize);
-
+/// Each batch has every message back, with the headers it was sent with.
+fn assert_both_batches_read_back(
+    all_polled_messages: &[IggyMessage],
+    messages_per_batch: i32,
+    encryption: bool,
+) {
     let mut batch_1_count = 0;
     let mut batch_2_count = 0;
 
-    for msg in &all_polled_messages {
+    for msg in all_polled_messages {
         assert!(msg.user_headers.is_some());
         let headers = msg.user_headers_map().unwrap().unwrap();
         let batch_num = headers
@@ -331,17 +370,8 @@ async fn should_fill_data_with_headers_and_verify_after_restart_using_api(encryp
         }
     }
 
-    assert_eq!(batch_1_count, messages_per_batch as usize);
-    assert_eq!(batch_2_count, messages_per_batch as usize);
-
-    let final_stats = client.get_stats().await.unwrap();
-    assert_eq!(final_stats.messages_count, initial_messages_count * 2);
-    assert!(
-        final_stats.messages_size_bytes.as_bytes_u64() >= initial_messages_size.as_bytes_u64() * 2,
-        "Final message size ({}) should be at least 2x initial size ({})",
-        final_stats.messages_size_bytes.as_bytes_u64(),
-        initial_messages_size.as_bytes_u64()
-    );
+    assert_eq!(batch_1_count, usize::try_from(messages_per_batch).unwrap());
+    assert_eq!(batch_2_count, usize::try_from(messages_per_batch).unwrap());
 }
 
 #[test_matrix(
@@ -396,24 +426,7 @@ async fn should_encrypt_and_decrypt_headers_with_client_side_encryption(
     let stream_id = Identifier::named(&stream_name).unwrap();
     let topic_id = Identifier::named(topic_name).unwrap();
 
-    let mut messages = Vec::new();
-    for i in 0..10i64 {
-        let mut headers = BTreeMap::new();
-        headers.insert(HeaderKey::try_from("index").unwrap(), HeaderValue::from(i));
-        headers.insert(
-            HeaderKey::try_from("transport").unwrap(),
-            HeaderValue::try_from(transport.to_string().as_str()).unwrap(),
-        );
-
-        messages.push(
-            IggyMessage::builder()
-                .id((i + 1) as u128)
-                .payload(Bytes::from(format!("client encrypted msg {i}")))
-                .user_headers(headers)
-                .build()
-                .unwrap(),
-        );
-    }
+    let mut messages = indexed_messages(transport);
 
     encrypting_client
         .send_messages(
@@ -441,30 +454,7 @@ async fn should_encrypt_and_decrypt_headers_with_client_side_encryption(
         .unwrap();
 
     assert_eq!(polled.messages.len(), 10);
-    for (i, msg) in polled.messages.iter().enumerate() {
-        assert_eq!(
-            std::str::from_utf8(&msg.payload).unwrap(),
-            format!("client encrypted msg {i}")
-        );
-
-        let headers = msg.user_headers_map().unwrap().unwrap();
-        assert_eq!(
-            headers
-                .get(&HeaderKey::try_from("index").unwrap())
-                .unwrap()
-                .as_int64()
-                .unwrap(),
-            i as i64
-        );
-        assert_eq!(
-            headers
-                .get(&HeaderKey::try_from("transport").unwrap())
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            transport.to_string().as_str()
-        );
-    }
+    assert_decrypted_messages(&polled.messages, transport);
 
     let client_without_encryptor = harness.root_client_for(transport).await.unwrap();
     let polled_without_decryption = client_without_encryptor
@@ -498,11 +488,62 @@ async fn should_encrypt_and_decrypt_headers_with_client_side_encryption(
     }
 }
 
-fn encryption_enabled() -> bool {
+/// Ten messages, each with its index and `transport` in headers.
+fn indexed_messages(transport: TransportProtocol) -> Vec<IggyMessage> {
+    let mut messages = Vec::new();
+    for i in 0..10i64 {
+        let mut headers = BTreeMap::new();
+        headers.insert(HeaderKey::try_from("index").unwrap(), HeaderValue::from(i));
+        headers.insert(
+            HeaderKey::try_from("transport").unwrap(),
+            HeaderValue::try_from(transport.to_string().as_str()).unwrap(),
+        );
+
+        messages.push(
+            IggyMessage::builder()
+                .id(u128::try_from(i + 1).unwrap())
+                .payload(Bytes::from(format!("client encrypted msg {i}")))
+                .user_headers(headers)
+                .build()
+                .unwrap(),
+        );
+    }
+    messages
+}
+
+/// Each message reads back as sent, payload and headers, through the encryptor.
+fn assert_decrypted_messages(messages: &[IggyMessage], transport: TransportProtocol) {
+    for (i, msg) in messages.iter().enumerate() {
+        assert_eq!(
+            std::str::from_utf8(&msg.payload).unwrap(),
+            format!("client encrypted msg {i}")
+        );
+
+        let headers = msg.user_headers_map().unwrap().unwrap();
+        assert_eq!(
+            headers
+                .get(&HeaderKey::try_from("index").unwrap())
+                .unwrap()
+                .as_int64()
+                .unwrap(),
+            i64::try_from(i).unwrap()
+        );
+        assert_eq!(
+            headers
+                .get(&HeaderKey::try_from("transport").unwrap())
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            transport.to_string().as_str()
+        );
+    }
+}
+
+const fn encryption_enabled() -> bool {
     true
 }
 
-fn encryption_disabled() -> bool {
+const fn encryption_disabled() -> bool {
     false
 }
 
@@ -997,6 +1038,10 @@ fn opened_on_disk(harness: &TestHarness, encryptor: &EncryptorKind, length: usiz
         .collect()
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the HTTP error wraps its code in a body, and every other `IggyError` compares by code"
+)]
 fn is_error(error: &IggyError, expected: &IggyError) -> bool {
     match error {
         IggyError::HttpResponseError(_, body) => {

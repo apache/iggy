@@ -37,14 +37,10 @@ fn assert_invalid_offset_error(err: &IggyError, expected_offset: u64) {
         || matches!(
             err,
             IggyError::HttpResponseError(400, reason)
-            if reason.contains(&format!("\"id\":{}", expected_code))
+            if reason.contains(&format!("\"id\":{expected_code}"))
         );
 
-    assert!(
-        is_match,
-        "Expected error code {}, got {:?}",
-        expected_code, err
-    );
+    assert!(is_match, "Expected error code {expected_code}, got {err:?}");
 }
 
 pub async fn run(harness: &TestHarness) {
@@ -117,7 +113,7 @@ async fn initialize(client: &IggyClient, stream: &Identifier, topic: &Identifier
         )
         .await;
     match join_result {
-        Ok(_) => {
+        Ok(()) => {
             wait_for_consumer_group_assignment(
                 client,
                 stream,
@@ -204,7 +200,7 @@ async fn test_offset_for_non_empty_partition(
     assert_eq!(offset_info.stored_offset, 2);
 
     // Attempt to store exactly current_offset (should succeed)
-    let max_offset = (MESSAGES_COUNT - 1) as u64;
+    let max_offset = u64::from(MESSAGES_COUNT - 1);
     client
         .store_consumer_offset(consumer, stream, topic, Some(PARTITION_ID), max_offset)
         .await
@@ -231,8 +227,8 @@ async fn send_messages(client: &IggyClient, stream: &Identifier, topic: &Identif
     for offset in 0..MESSAGES_COUNT {
         messages.push(
             IggyMessage::builder()
-                .id((offset + 1) as u128)
-                .payload(Bytes::from(format!("message {}", offset)))
+                .id(u128::from(offset + 1))
+                .payload(Bytes::from(format!("message {offset}")))
                 .build()
                 .expect("Failed to create message"),
         );

@@ -389,8 +389,7 @@ async fn assert_old_shadow_holds_only_old(
             },
         )
         .await
-        .map(|polled| polled.messages)
-        .unwrap_or_default();
+        .map_or_else(|_| Vec::new(), |polled| polled.messages);
     // The id of the topic created again may be the old one, so a poll counts
     // only while the topic under that id is the old shadow on both sides.
     if shadow_topic_created_at(client, stream, created_at)

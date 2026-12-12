@@ -571,7 +571,7 @@ impl GroupState {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &expired_pending {
-            self.pending.remove(id);
+            let _: Option<Instant> = self.pending.remove(id);
         }
         changed |= !expired_pending.is_empty();
 
@@ -626,10 +626,11 @@ impl GroupState {
     /// Adds a member, indexing it under its instance id when it names one.
     fn insert_member(&mut self, member_id: StrBytes, member: Member) {
         if let Some(instance_id) = &member.group_instance_id {
-            self.static_members
+            let _: Option<StrBytes> = self
+                .static_members
                 .insert(instance_id.clone(), member_id.clone());
         }
-        self.members.insert(member_id, member);
+        let _: Option<Member> = self.members.insert(member_id, member);
     }
 
     /// Removes a member for good. Its instance id goes with it.
@@ -639,7 +640,7 @@ impl GroupState {
             .remove(member_id)
             .and_then(|member| member.group_instance_id)
         {
-            self.static_members.remove(&instance_id);
+            let _: Option<StrBytes> = self.static_members.remove(&instance_id);
         }
         if self.leader.as_ref() == Some(member_id) {
             self.leader = self.members.keys().next().cloned();
@@ -1119,7 +1120,7 @@ impl GroupState {
 fn assignments_by_member(assignments: &[(StrBytes, Bytes)]) -> HashMap<&StrBytes, &Bytes> {
     let mut by_member = HashMap::with_capacity(assignments.len());
     for (member_id, blob) in assignments {
-        by_member.entry(member_id).or_insert(blob);
+        let _: &mut &Bytes = by_member.entry(member_id).or_insert(blob);
     }
     by_member
 }
@@ -1148,7 +1149,7 @@ pub fn restore_groups(
             continue;
         }
         if let Some(group) = GroupState::restore(snapshot, now, config.max_rebalance_timeout) {
-            groups.insert(group_id, group);
+            let _: Option<GroupState> = groups.insert(group_id, group);
         }
     }
 }
@@ -1206,7 +1207,7 @@ fn tick_group(groups: &mut Groups, group_id: &StrBytes, now: Instant) -> bool {
     group.tick(now);
     if group.is_empty() {
         // Its offsets stay in Iggy, and the admin APIs find the group there.
-        groups.remove(group_id);
+        let _: Option<GroupState> = groups.remove(group_id);
         return false;
     }
     true
@@ -1308,7 +1309,7 @@ fn ensure_group(
         return Err(ERROR_UNKNOWN_MEMBER_ID);
     }
     if groups.len() >= config.max_groups {
-        reclaim_expired(groups, now, &request.group_id);
+        let _: usize = reclaim_expired(groups, now, &request.group_id);
     }
     if groups.len() >= config.max_groups {
         tracing::warn!(
@@ -1317,7 +1318,7 @@ fn ensure_group(
         );
         return Err(ERROR_COORDINATOR_NOT_AVAILABLE);
     }
-    groups.insert(
+    let _: Option<GroupState> = groups.insert(
         owned_str(&request.group_id),
         GroupState::new(owned_str(&request.protocol_type), now),
     );
@@ -1344,7 +1345,7 @@ pub fn join_step(
 /// `join_step`, except that with `store_first` a static member that takes its instance id over
 /// in `Stable` asks for the group to be stored before it is answered.
 pub fn join_or_store_step(
-    groups: &mut Groups,
+    all_groups: &mut Groups,
     config: &GroupCoordinatorConfig,
     request: &JoinRequest,
     now: Instant,
@@ -1361,7 +1362,7 @@ pub fn join_or_store_step(
     // ever expire and release it.
     let reject_created = |groups: &mut Groups, created: bool, error: i16| {
         if created {
-            groups.remove(&request.group_id);
+            let _: Option<GroupState> = groups.remove(&request.group_id);
         }
         reject(error)
     };
@@ -1370,19 +1371,19 @@ pub fn join_or_store_step(
         return reject(error);
     }
 
-    let created = match ensure_group(groups, config, request, now) {
+    let created = match ensure_group(all_groups, config, request, now) {
         Ok(fresh) => fresh,
         Err(error) => return reject(error),
     };
 
-    let Some(group) = groups.get_mut(&request.group_id) else {
+    let Some(group) = all_groups.get_mut(&request.group_id) else {
         return reject(ERROR_UNKNOWN_MEMBER_ID);
     };
 
     if group.protocol_type != request.protocol_type
         || !group.protocols_compatible(&request.member_id, &request.protocols)
     {
-        return reject_created(groups, created, ERROR_INCONSISTENT_GROUP_PROTOCOL);
+        return reject_created(all_groups, created, ERROR_INCONSISTENT_GROUP_PROTOCOL);
     }
 
     if request.member_id.is_empty()
@@ -1396,21 +1397,21 @@ pub fn join_or_store_step(
     }
 
     if request.member_id.is_empty() {
-        return JoinStep::Step(join_new_member(groups, config, request, created, now));
+        return JoinStep::Step(join_new_member(all_groups, config, request, created, now));
     }
 
     if group.pending.contains_key(&request.member_id) {
         // Kafka hands pending ids to dynamic joins only and throws on a static one. 25 sends the
         // client back with an empty member id, where its instance id is resolved.
         if request.group_instance_id.is_some() {
-            group.pending.remove(&request.member_id);
+            let _: Option<Instant> = group.pending.remove(&request.member_id);
             let departed = Departures {
                 members: false,
                 pending: true,
             };
             group.after_departure(&departed, now);
             if group.is_empty() {
-                groups.remove(&request.group_id);
+                let _: Option<GroupState> = all_groups.remove(&request.group_id);
             }
             return reject(ERROR_UNKNOWN_MEMBER_ID);
         }
@@ -1446,7 +1447,7 @@ pub fn join_or_store_step(
 /// A join with no member id and no instance held: capacity checks, then `MEMBER_ID_REQUIRED` or
 /// direct admission.
 fn join_new_member(
-    groups: &mut Groups,
+    all_groups: &mut Groups,
     config: &GroupCoordinatorConfig,
     request: &JoinRequest,
     created: bool,
@@ -1454,7 +1455,7 @@ fn join_new_member(
 ) -> Step<JoinResult> {
     let reject = |groups: &mut Groups, error: i16| {
         if created {
-            groups.remove(&request.group_id);
+            let _: Option<GroupState> = groups.remove(&request.group_id);
         }
         Step::Respond(JoinResult::error(error, request.member_id.clone()))
     };
@@ -1464,33 +1465,33 @@ fn join_new_member(
             .map(|group| group.members.len() + group.pending.len())
             .sum::<usize>()
     };
-    if total_members(groups) >= config.max_total_members {
-        reclaim_expired(groups, now, &request.group_id);
+    if total_members(all_groups) >= config.max_total_members {
+        let _: usize = reclaim_expired(all_groups, now, &request.group_id);
     }
-    let at_capacity = total_members(groups) >= config.max_total_members;
+    let at_capacity = total_members(all_groups) >= config.max_total_members;
 
-    let Some(group) = groups.get_mut(&request.group_id) else {
-        return reject(groups, ERROR_UNKNOWN_MEMBER_ID);
+    let Some(group) = all_groups.get_mut(&request.group_id) else {
+        return reject(all_groups, ERROR_UNKNOWN_MEMBER_ID);
     };
     if group.members.len() + group.pending.len() >= config.max_members_per_group {
-        return reject(groups, ERROR_GROUP_MAX_SIZE_REACHED);
+        return reject(all_groups, ERROR_GROUP_MAX_SIZE_REACHED);
     }
     if at_capacity {
         tracing::warn!(
             max_total_members = config.max_total_members,
             "consumer group member limit reached; rejecting JoinGroup"
         );
-        return reject(groups, ERROR_COORDINATOR_NOT_AVAILABLE);
+        return reject(all_groups, ERROR_COORDINATOR_NOT_AVAILABLE);
     }
     let member_id = generate_member_id(request);
     // Checked before an id is handed out too, so a member that could never be admitted is
     // not sent round a `MEMBER_ID_REQUIRED` trip first.
     if group.roster_overflows(config, &member_id, request) {
-        return reject(groups, ERROR_GROUP_MAX_SIZE_REACHED);
+        return reject(all_groups, ERROR_GROUP_MAX_SIZE_REACHED);
     }
     // A static member is admitted directly, as in Kafka: its instance id already names it.
     if request.require_known_member_id && request.group_instance_id.is_none() {
-        group
+        let _: Option<Instant> = group
             .pending
             .insert(member_id.clone(), now + request.session_timeout);
         group.bump();
@@ -1828,7 +1829,7 @@ pub fn leave_step(groups: &mut Groups, request: &LeaveRequest, now: Instant) -> 
     group.after_departure(&departed, now);
 
     if group.is_empty() {
-        groups.remove(&request.group_id);
+        let _: Option<GroupState> = groups.remove(&request.group_id);
     }
     LeaveResult {
         error: ERROR_NONE,
@@ -1856,7 +1857,7 @@ pub fn group_removal(groups: &mut Groups, group_id: &StrBytes, now: Instant) -> 
 /// with one of those ids gets `UNKNOWN_MEMBER_ID`, and the client joins again from scratch.
 pub fn remove_empty(groups: &mut Groups, group_id: &StrBytes, now: Instant) {
     if group_removal(groups, group_id, now) == GroupRemoval::Empty {
-        groups.remove(group_id);
+        let _: Option<GroupState> = groups.remove(group_id);
     }
 }
 
@@ -1898,12 +1899,12 @@ fn add_subscription_topics(metadata: &[u8], topics: &mut HashSet<String>) -> Opt
     for _ in 0..count {
         let len = usize::try_from(take_i16(&mut rest)?).ok()?;
         let (name, after) = rest.split_at_checked(len)?;
-        topics.insert(String::from_utf8_lossy(name).into_owned());
+        let _: bool = topics.insert(String::from_utf8_lossy(name).into_owned());
         rest = after;
     }
     // A negative length is null user data.
     if let Ok(user_data_len) = usize::try_from(take_i32(&mut rest)?) {
-        rest.get(..user_data_len)?;
+        let _: &[u8] = rest.get(..user_data_len)?;
     }
     Some(())
 }
@@ -1949,7 +1950,7 @@ pub fn describe_groups(
 ) -> Vec<Option<GroupDescription>> {
     let group_ids = dedup_first_seen(group_ids);
     for group_id in &group_ids {
-        tick_group(groups, group_id, now);
+        let _: bool = tick_group(groups, group_id, now);
     }
     choose_described(version, groups, &group_ids, max_frame_size)
         .into_iter()
@@ -2294,7 +2295,7 @@ fn admit(
     request: &JoinRequest,
     now: Instant,
 ) -> Step<JoinResult> {
-    group.pending.remove(member_id);
+    let _: Option<Instant> = group.pending.remove(member_id);
     // A pending id arrives back as the client's copy of it, a view into its request frame.
     let member_id = &owned_str(member_id);
     group.insert_member(
@@ -2346,16 +2347,16 @@ fn replace_static(
     let previous_leader = group.leader.clone().unwrap_or_default();
     let instance_id = request.group_instance_id.clone().unwrap_or_default();
     let holder = group.static_members.get_mut(&instance_id);
-    let (Some(holder), Some(mut member)) = (holder, group.members.remove(old_member_id)) else {
+    let (Some(holder), Some(mut rejoining)) = (holder, group.members.remove(old_member_id)) else {
         return JoinStep::Step(Step::Respond(JoinResult::error(
             ERROR_UNKNOWN_MEMBER_ID,
             request.member_id.clone(),
         )));
     };
     *holder = new_member_id.clone();
-    let previous = member.previous_join();
-    member.rejoin(request, now, config.max_rebalance_timeout);
-    group.members.insert(new_member_id.clone(), member);
+    let previous = rejoining.previous_join();
+    rejoining.rejoin(request, now, config.max_rebalance_timeout);
+    let _: Option<Member> = group.members.insert(new_member_id.clone(), rejoining);
     if group.leader.as_ref() == Some(old_member_id) {
         group.leader = Some(new_member_id.clone());
     }

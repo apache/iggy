@@ -37,8 +37,8 @@ async fn background_send_receive_ok(harness: &TestHarness) {
 
     let mut messages = Vec::new();
     for offset in 0..messages_count {
-        let id = (offset + 1) as u128;
-        let payload = create_message_payload(offset as u64);
+        let id = u128::from(offset + 1);
+        let payload = create_message_payload(u64::from(offset));
         messages.push(
             IggyMessage::builder()
                 .id(id)
@@ -79,7 +79,10 @@ async fn background_send_receive_ok(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, messages_count);
+    assert_eq!(
+        u32::try_from(polled_messages.messages.len()).unwrap(),
+        messages_count
+    );
     cleanup(&client).await;
 }
 
@@ -115,9 +118,9 @@ async fn background_buffer_overflow_immediate(harness: &TestHarness) {
 /// fails with `BackgroundSendTimeout` if buffer is full and the timeout is exceeded.
 ///
 /// We configure:
-/// - max_in_flight = 1: only one batch can be in-flight;
-/// - batch_length = 0, batch_size = 0: disables trigger-based flushing;
-/// - linger_time = 500ms: messages are flushed only after timeout;
+/// - `max_in_flight` = 1: only one batch can be in-flight;
+/// - `batch_length` = 0, `batch_size` = 0: disables trigger-based flushing;
+/// - `linger_time` = 500ms: messages are flushed only after timeout;
 /// - backpressure timeout = 100ms: sending should fail if not flushed within this window.
 #[iggy_harness]
 async fn background_block_with_timeout(harness: &TestHarness) {
@@ -249,7 +252,7 @@ async fn background_graceful_shutdown(harness: &TestHarness) {
         )
         .await
         .unwrap();
-    assert_eq!(polled_messages.messages.len() as u32, 0);
+    assert_eq!(u32::try_from(polled_messages.messages.len()).unwrap(), 0);
 
     producer.shutdown().await;
     let polled_messages = client
@@ -266,7 +269,7 @@ async fn background_graceful_shutdown(harness: &TestHarness) {
         )
         .await
         .unwrap();
-    assert_eq!(polled_messages.messages.len() as u32, 1);
+    assert_eq!(u32::try_from(polled_messages.messages.len()).unwrap(), 1);
 
     cleanup(&client).await;
 }
@@ -328,16 +331,16 @@ async fn background_many_parallel_producers(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, 10);
+    assert_eq!(u32::try_from(polled_messages.messages.len()).unwrap(), 10);
     cleanup(&client).await;
 }
 
-/// Verifies that linger_time is respected after idle periods with no messages.
+/// Verifies that `linger_time` is respected after idle periods with no messages.
 ///
 /// This tests the fix for a bug where `last_flush` was not updated when the
 /// timeout fired with an empty buffer. Without the fix, the deadline would
 /// always be in the past after the first idle timeout, causing immediate
-/// flushes instead of waiting for the full linger_time.
+/// flushes instead of waiting for the full `linger_time`.
 #[iggy_harness]
 async fn background_linger_time_respected_after_idle(harness: &TestHarness) {
     let client = harness.tcp_root_client().await.unwrap();
@@ -386,7 +389,7 @@ async fn background_linger_time_respected_after_idle(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, 0);
+    assert_eq!(u32::try_from(polled_messages.messages.len()).unwrap(), 0);
 
     // Wait for remaining linger_time + buffer
     sleep(Duration::from_millis(150)).await;
@@ -406,7 +409,7 @@ async fn background_linger_time_respected_after_idle(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, 1);
+    assert_eq!(u32::try_from(polled_messages.messages.len()).unwrap(), 1);
 
     producer.shutdown().await;
     cleanup(&client).await;
@@ -433,7 +436,7 @@ async fn background_preserves_message_ordering(harness: &TestHarness) {
     for i in 0..messages_count {
         let payload = Bytes::from(i.to_le_bytes().to_vec());
         let msg = IggyMessage::builder()
-            .id(i as u128 + 1)
+            .id(u128::from(i) + 1)
             .payload(payload)
             .build()
             .unwrap();
@@ -458,15 +461,17 @@ async fn background_preserves_message_ordering(harness: &TestHarness) {
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, messages_count);
+    assert_eq!(
+        u32::try_from(polled_messages.messages.len()).unwrap(),
+        messages_count
+    );
 
     for (idx, msg) in polled_messages.messages.iter().enumerate() {
-        let expected = idx as u32;
+        let expected = u32::try_from(idx).unwrap();
         let actual = u32::from_le_bytes(msg.payload[..4].try_into().unwrap());
         assert_eq!(
             actual, expected,
-            "Message at position {} has wrong order: expected {}, got {}",
-            idx, expected, actual
+            "Message at position {idx} has wrong order: expected {expected}, got {actual}"
         );
     }
 
@@ -495,7 +500,7 @@ async fn background_preserves_ordering_with_multiple_shards(harness: &TestHarnes
     for i in 0..messages_count {
         let payload = Bytes::from(i.to_le_bytes().to_vec());
         let msg = IggyMessage::builder()
-            .id(i as u128 + 1)
+            .id(u128::from(i) + 1)
             .payload(payload)
             .build()
             .unwrap();
@@ -520,15 +525,17 @@ async fn background_preserves_ordering_with_multiple_shards(harness: &TestHarnes
         .await
         .unwrap();
 
-    assert_eq!(polled_messages.messages.len() as u32, messages_count);
+    assert_eq!(
+        u32::try_from(polled_messages.messages.len()).unwrap(),
+        messages_count
+    );
 
     for (idx, msg) in polled_messages.messages.iter().enumerate() {
-        let expected = idx as u32;
+        let expected = u32::try_from(idx).unwrap();
         let actual = u32::from_le_bytes(msg.payload[..4].try_into().unwrap());
         assert_eq!(
             actual, expected,
-            "Message at position {} has wrong order: expected {}, got {}",
-            idx, expected, actual
+            "Message at position {idx} has wrong order: expected {expected}, got {actual}"
         );
     }
 

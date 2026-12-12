@@ -69,7 +69,6 @@ pub type ClusterReadRule = fn(&Permissioner, u32) -> Result<(), IggyError>;
 
 /// The binary answer to a membership read for an authorized caller: the
 /// request decoded, the evidence from shard 0, then one page.
-#[allow(clippy::future_not_send)]
 pub async fn cluster_read_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     roster: &ClusterRoster,
@@ -173,7 +172,6 @@ where
 
 /// What shard 0 observes of the metadata group. Another shard asks shard 0
 /// under the read budget.
-#[allow(clippy::future_not_send)]
 async fn evidence_from_owner<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
@@ -329,7 +327,7 @@ fn node_evidence(
     let reachability = match observation.reachability {
         PeerReachability::Reachable if voter_evidence || learner => WireReachability::Reachable,
         PeerReachability::Unreachable => WireReachability::Unreachable,
-        _ => WireReachability::Unknown,
+        PeerReachability::Reachable | PeerReachability::Unknown => WireReachability::Unknown,
     };
     let answer_age_us = observation.answered_at.map_or(NO_ANSWER_AGE, |answered| {
         micros(now.saturating_duration_since(answered))
@@ -713,7 +711,7 @@ fn operation_groups(
             .into_iter()
             .find(|progress| progress.report.namespace == namespace)
     };
-    let progress = |namespace, movement| {
+    let partition_progress = |namespace, movement| {
         WireOperationGroup::Partition(group_progress(
             namespace,
             report_for(namespace),
@@ -748,7 +746,7 @@ fn operation_groups(
         SelectedOperation::Move(movement) => {
             let groups = after
                 .is_none_or(|after| movement.namespace > after)
-                .then(|| progress(movement.namespace, group_movement(movement)))
+                .then(|| partition_progress(movement.namespace, group_movement(movement)))
                 .into_iter()
                 .take(limit)
                 .collect();
@@ -758,7 +756,7 @@ fn operation_groups(
             let (page, next) = placement_groups_page(inner, record, after, limit);
             let groups = page
                 .into_iter()
-                .map(|(namespace, movement)| progress(namespace, movement))
+                .map(|(namespace, movement)| partition_progress(namespace, movement))
                 .collect();
             (groups, next)
         }
@@ -970,6 +968,12 @@ fn micros(duration: Duration) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use configs::cluster::{ClusterNodeConfig, ResolvedClusterNode, TransportPorts};

@@ -148,7 +148,7 @@ pub fn preflight(config: &TieredStorageConfig) -> Result<(), ServerError> {
             }
         }
     }
-    layout(config)?;
+    let _: KeyLayout = layout(config)?;
     Ok(())
 }
 
@@ -173,7 +173,7 @@ pub fn preflight_peer_copies(
                 "keep_copy needs a [tiered_storage] backend to hold the copy".to_owned(),
             ));
         }
-        layout(config)?
+        let _: KeyLayout = layout(config)?
             .peer_copy_root(&peer.origin)
             .map_err(|error| refuse(error.to_string()))?;
     }
@@ -663,17 +663,33 @@ fn probe_verdict(
         ObjectStoreError::Auth(_) | ObjectStoreError::BucketNotFound(_) => {
             Err(ServerError::TieredStorageProbe { key, source: error })
         }
-        error if matches!(error.class(), ErrorClass::Transient) => {
-            warn!(
-                key,
-                %error,
-                "the object store failed the boot probe, so the node boots with \
-                 object_store_unreachable raised"
-            );
-            Ok(false)
-        }
-        // The store answered, so the store identity check judges the answer.
-        error => {
+        error @ (ObjectStoreError::NotFound { .. }
+        | ObjectStoreError::PreconditionFailed { .. }
+        | ObjectStoreError::Throttled(_)
+        | ObjectStoreError::Unavailable(_)
+        | ObjectStoreError::Transport(_)
+        | ObjectStoreError::NotSent(_)
+        | ObjectStoreError::ChecksumMismatch { .. }
+        | ObjectStoreError::UploadConflict { .. }
+        | ObjectStoreError::Archived { .. }
+        | ObjectStoreError::Malformed(_)
+        | ObjectStoreError::InvalidRange { .. }
+        | ObjectStoreError::InvalidKey { .. }
+        | ObjectStoreError::InvalidRequest(_)
+        | ObjectStoreError::Unsupported(_)
+        | ObjectStoreError::ReadOnly { .. }
+        | ObjectStoreError::Body(_)
+        | _) => {
+            if matches!(error.class(), ErrorClass::Transient) {
+                warn!(
+                    key,
+                    %error,
+                    "the object store failed the boot probe, so the node boots with \
+                     object_store_unreachable raised"
+                );
+                return Ok(false);
+            }
+            // The store answered, so the store identity check judges the answer.
             warn!(
                 key,
                 %error,
@@ -686,6 +702,12 @@ fn probe_verdict(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use std::path::Path;
 

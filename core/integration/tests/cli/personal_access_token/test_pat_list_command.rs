@@ -32,7 +32,7 @@ struct TestPatListCmd {
 }
 
 impl TestPatListCmd {
-    fn new(name: String, output: OutputFormat) -> Self {
+    const fn new(name: String, output: OutputFormat) -> Self {
         Self { name, output }
     }
 
@@ -107,13 +107,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["pat", "list", "--help"],
-            format!(
-                r#"List all personal access tokens
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["pat", "list", "--help"],
+        format!(
+            r"List all personal access tokens
 
 Examples
  iggy pat list
@@ -129,30 +128,29 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["pat", "list", "-h"],
             format!(
-                r#"List all personal access tokens
+                r"List all personal access tokens
 
 {USAGE_PREFIX} pat list [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  List mode (table or list) [default: table] [possible values: table, list]
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

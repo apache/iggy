@@ -21,6 +21,17 @@
 //!
 //! A stub [`PrincipalResolver`] stands in for the bridge, so no Iggy server is needed; the
 //! certificate path against a real one is in `kafka_client_e2e_tests.rs`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

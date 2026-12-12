@@ -17,6 +17,16 @@
 
 //! The endpoint of metrics, readiness and liveness of a gateway that runs in-process, without a
 //! bridge. `readiness_real_server_tests.rs` covers the gateway binary against an Iggy server.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;

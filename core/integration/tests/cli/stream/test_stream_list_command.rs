@@ -37,7 +37,7 @@ struct TestStreamListCmd {
 }
 
 impl TestStreamListCmd {
-    fn new(name: String, output: OutputFormat) -> Self {
+    const fn new(name: String, output: OutputFormat) -> Self {
         Self { name, output }
     }
 
@@ -183,13 +183,13 @@ fn seed_streams(client: &dyn Client) -> BoxFuture<'_, ()> {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["stream", "list", "--help"],
             format!(
-                r#"List all streams
+                r"List all streams
 
 Examples:
  iggy stream list
@@ -236,22 +236,22 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["stream", "list", "-h"],
             format!(
-                r#"List all streams
+                r"List all streams
 
 {USAGE_PREFIX} stream list [OPTIONS]
 
@@ -264,8 +264,8 @@ Options:
       --after <CURSOR>         Print the rows after this cursor
       --name <TEXT>            Print only the rows whose name holds this text (case-sensitive)
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

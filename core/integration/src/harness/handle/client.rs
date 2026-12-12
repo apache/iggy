@@ -29,6 +29,11 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::sync::Arc;
 
+/// A client of the harness for one server address, built from a
+/// [`ClientConfig`].
+///
+/// It derefs to the SDK [`ClientWrapper`], and the deref panics while the
+/// client is not connected.
 pub struct ClientHandle {
     config: ClientConfig,
     address: SocketAddr,
@@ -46,7 +51,9 @@ impl std::fmt::Debug for ClientHandle {
 }
 
 impl ClientHandle {
-    pub fn new(config: ClientConfig, address: SocketAddr) -> Self {
+    /// A client for `address` that is not connected yet.
+    #[must_use]
+    pub const fn new(config: ClientConfig, address: SocketAddr) -> Self {
         Self {
             config,
             address,
@@ -54,6 +61,14 @@ impl ClientHandle {
         }
     }
 
+    /// Builds the SDK client, connects it and logs in when the config names a
+    /// user. It replaces the client that was connected before.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::ClientCreation`] when the SDK client cannot be
+    /// built, and [`TestBinaryError::ClientConnection`] when the connect or
+    /// the login fails.
     pub async fn connect(&mut self) -> Result<(), TestBinaryError> {
         let client = self.create_client().await?;
 
@@ -64,7 +79,7 @@ impl ClientHandle {
                 .map_err(|e| TestBinaryError::ClientConnection {
                     transport: format!("{:?}", self.config.transport),
                     address: self.address.to_string(),
-                    source: format!("Auto-login failed: {}", e),
+                    source: format!("Auto-login failed: {e}"),
                 })?;
         }
 
@@ -72,11 +87,17 @@ impl ClientHandle {
         Ok(())
     }
 
+    /// Disconnects, then connects again as [`Self::connect`] does.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::connect`].
     pub async fn reconnect(&mut self) -> Result<(), TestBinaryError> {
         self.disconnect().await;
         self.connect().await
     }
 
+    /// Disconnects and drops the SDK client. A failed disconnect is ignored.
     pub async fn disconnect(&mut self) {
         if let Some(ref client) = self.client {
             let _ = client.disconnect().await;
@@ -84,19 +105,24 @@ impl ClientHandle {
         self.client = None;
     }
 
-    pub fn update_address(&mut self, address: SocketAddr) {
+    /// Sets the server address of the next connect, for example after the
+    /// server restarted on new ports.
+    pub const fn update_address(&mut self, address: SocketAddr) {
         self.address = address;
     }
 
-    pub fn transport(&self) -> TransportProtocol {
+    /// The transport of the config.
+    pub const fn transport(&self) -> TransportProtocol {
         self.config.transport
     }
 
-    pub fn address(&self) -> SocketAddr {
+    /// The server address of the next connect.
+    pub const fn address(&self) -> SocketAddr {
         self.address
     }
 
-    pub fn inner(&self) -> Option<&ClientWrapper> {
+    /// The SDK client, `None` while not connected.
+    pub const fn inner(&self) -> Option<&ClientWrapper> {
         self.client.as_ref()
     }
 
@@ -104,7 +130,7 @@ impl ClientHandle {
         match self.config.transport {
             TransportProtocol::Tcp => self.create_tcp_client().await,
             TransportProtocol::Quic => self.create_quic_client().await,
-            TransportProtocol::Http => self.create_http_client().await,
+            TransportProtocol::Http => self.create_http_client(),
             TransportProtocol::WebSocket => self.create_websocket_client().await,
         }
     }
@@ -167,7 +193,7 @@ impl ClientHandle {
         Ok(ClientWrapper::Quic(client))
     }
 
-    async fn create_http_client(&self) -> Result<ClientWrapper, TestBinaryError> {
+    fn create_http_client(&self) -> Result<ClientWrapper, TestBinaryError> {
         let config = HttpClientConfig {
             api_url: format!("http://{}", self.address),
             ..HttpClientConfig::default()
