@@ -21,7 +21,7 @@
 
 use arc_swap::ArcSwap;
 use nix::sys::resource::{Resource, getrlimit};
-use partitions::{FreeSpaceChange, FreeSpaceReserve};
+use partitions::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use server_common::DISK_USAGE;
 use std::io;
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::System as SysinfoSystem;
 use system_stats::{SystemProbe, count_open_files, count_open_files_without_scan};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// The last completed process-wide sample. CPU deltas cover the sampler interval.
 /// Slow probes leave the previous sample available without delaying shard readers.
@@ -116,7 +116,8 @@ pub fn init_free_space_reserve(reserve_bytes: u64) {
         .ok();
 }
 
-/// The reserve every partition of this node checks, or `None` when disabled.
+/// The reserve every partition of this node checks, or `None` when the
+/// reserve is 0. While the data disk reports no size, it refuses nothing.
 pub fn free_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
     FREE_SPACE_RESERVE
         .get()
@@ -171,18 +172,21 @@ impl SystemStats {
         let disk = STATS_DATA_PATH.get().and_then(|path| {
             DISK_USAGE.rebase(|| {
                 let stats = fs2::statvfs(path).ok()?;
-                let used_bytes = stats.total_space().saturating_sub(stats.free_space());
-                Some(((stats, used_bytes), used_bytes))
+                let sample = DiskSample {
+                    total: stats.total_space(),
+                    free: stats.available_space(),
+                };
+                Some((
+                    sample,
+                    stats.total_space().saturating_sub(stats.free_space()),
+                ))
             })
         });
         // A failed sample keeps the last one: neither refusing messages nor
         // accepting them again on a disk that could not be measured.
-        if let (Some(reserve), Some((stats, used_bytes))) =
-            (FREE_SPACE_RESERVE.get(), disk.as_ref())
-        {
-            observe_free_space(reserve, stats.available_space(), *used_bytes);
+        if let (Some(reserve), Some((sample, settled_bytes))) = (FREE_SPACE_RESERVE.get(), disk) {
+            observe_free_space(reserve, sample, settled_bytes);
         }
-        let disk = disk.map(|(stats, _)| stats);
         Self {
             process_id: probe.process_id,
             cpu_usage: probe.cpu_usage,
@@ -206,23 +210,36 @@ impl SystemStats {
             os_name: host.os_name.clone(),
             os_version: host.os_version.clone(),
             kernel_version: host.kernel_version.clone(),
-            free_disk_space: disk.as_ref().map_or(0, fs2::FsStats::available_space),
-            total_disk_space: disk.as_ref().map_or(0, fs2::FsStats::total_space),
+            free_disk_space: disk.map_or(0, |(sample, _)| sample.free),
+            total_disk_space: disk.map_or(0, |(sample, _)| sample.total),
         }
     }
 }
 
-fn observe_free_space(reserve: &FreeSpaceReserve, free_bytes: u64, used_bytes: u64) {
+fn observe_free_space(reserve: &FreeSpaceReserve, sample: DiskSample, settled_bytes: u64) {
     let reserve_bytes = reserve.reserve_bytes();
-    match reserve.observe(free_bytes, used_bytes) {
+    let change = reserve.observe(sample, settled_bytes);
+    // A reserve of 0 is installed only to share the sample with transfers.
+    if reserve_bytes == 0 {
+        return;
+    }
+    match change {
         FreeSpaceChange::FellShort => error!(
-            free_bytes,
+            free_bytes = sample.free,
             reserve_bytes,
             "data disk is below its free-space reserve; refusing new messages until space returns"
         ),
         FreeSpaceChange::Recovered => info!(
-            free_bytes,
+            free_bytes = sample.free,
             reserve_bytes, "data disk is back above its free-space reserve; accepting new messages"
+        ),
+        FreeSpaceChange::NoSize => warn!(
+            reserve_bytes,
+            "data disk reports no size, as ramfs does; accepting new messages without the free-space reserve"
+        ),
+        FreeSpaceChange::HasSize => info!(
+            free_bytes = sample.free,
+            reserve_bytes, "data disk reports a size again; the free-space reserve applies"
         ),
         FreeSpaceChange::Unchanged => {}
     }
