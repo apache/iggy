@@ -93,13 +93,13 @@ warnings = "deny"
 [workspace.dependencies]
 actix-cors = "0.7.2"
 actix-files = "0.7.3"
-# The benchmark dashboard does not use Actix's cookie support.
+# The benchmark dashboard does not use Actix cookies. Keep HTTP/2 disabled
+# to avoid h2 0.3.27 (RUSTSEC-2026-0258).
 actix-web = { version = "4.18.1", default-features = false, features = [
     "compat",
     "compress-brotli",
     "compress-gzip",
     "compress-zstd",
-    "http2",
     "macros",
     "unicode",
     "ws",
