@@ -179,6 +179,16 @@ async fn given_a_committing_fetch_whose_topic_is_recreated_during_its_read_when_
     );
 }
 
+#[test]
+fn given_a_single_fragment_when_building_a_section_should_keep_the_handle_inline() {
+    let record = stored_batch_record(None);
+    let (frames, count) = fetch_section_records(whole(&record), None).unwrap();
+    assert_eq!(count, STORED_BATCH_MESSAGES);
+    assert!(!frames.spilled());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].as_slice().as_ptr(), record.as_slice().as_ptr());
+}
+
 #[compio::test]
 async fn given_records_split_across_fragments_when_serving_should_answer_them_whole_without_a_copy()
 {
@@ -512,6 +522,78 @@ async fn given_an_encrypted_partition_when_serving_should_answer_plaintext_and_a
         sections[0].records, plaintext,
         "a fetch serves the records that a poll serves"
     );
+}
+
+#[test]
+fn given_single_ready_want_when_planning_should_match_split_fetch_across_edge_cases() {
+    for available in [0u32, 1, 5, 100, u32::MAX] {
+        for bytes in [0u32, MIN_READ_BYTES - 1, MIN_READ_BYTES, 4096, u32::MAX] {
+            let want = ReadWant {
+                index: 2,
+                available,
+                bytes,
+            };
+            for count in [0u32, 1, 10] {
+                for max_bytes in [0u32, MIN_READ_BYTES - 1, MIN_READ_BYTES, 2048, 8192] {
+                    for every_target in [false, true] {
+                        let expected = split_fetch(&[want], (count, max_bytes), every_target).pop();
+                        let actual = plan_single_want(want, (count, max_bytes), every_target);
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for want={want:?} count={count} max_bytes={max_bytes} every_target={every_target}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[compio::test]
+async fn given_single_read_when_reply_is_dropped_or_times_out_should_report_comm_error_and_release_quota()
+ {
+    let fixture = Fixture::new(1);
+    let wire = fetch_of(vec![fixture.target(0, WirePollingStrategy::offset(0))]);
+
+    // Case 1: owner drops the reply channel without answering -> ShardCommunicationError.
+    let fetch = fixture.fetch(&wire);
+    let mut fetch = pin!(fetch);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+    fixture.answer_wait(vec![ready(0, u64::from(STORED_BATCH_MESSAGES))]);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+    let mut reads = fixture.reads();
+    drop(reads.remove(&0).expect("single read submitted"));
+    let Poll::Ready(reply) = futures::poll!(fetch.as_mut()) else {
+        panic!("dropped read channel answers immediately");
+    };
+    let reply = reply.expect("error section reply").into_contiguous();
+    let got = sections(reply.as_slice());
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].header,
+        error_header(0, &IggyError::ShardCommunicationError)
+    );
+
+    // Case 2: owner refuses the single read -> error section and reservation released.
+    let fetch = fixture.fetch(&wire);
+    let mut fetch = pin!(fetch);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+    fixture.answer_wait(vec![ready(0, u64::from(STORED_BATCH_MESSAGES))]);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+    let mut reads = fixture.reads();
+    reads
+        .remove(&0)
+        .expect("single read submitted")
+        .answer(PartitionReadReply::Rejected(IggyError::NotPrimary));
+    let Poll::Ready(reply) = futures::poll!(fetch.as_mut()) else {
+        panic!("refused single read answers immediately");
+    };
+    let reply = reply
+        .expect("refused error section reply")
+        .into_contiguous();
+    let got = sections(reply.as_slice());
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].header, error_header(0, &IggyError::NotPrimary));
 }
 
 /// The table entry of a section whose target failed with `error`.
