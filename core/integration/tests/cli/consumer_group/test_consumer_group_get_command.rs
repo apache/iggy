@@ -26,10 +26,14 @@ use iggy::prelude::IggyExpiry;
 use iggy::prelude::StreamCreateOptions;
 use iggy::prelude::TopicCreateOptions;
 use iggy::prelude::{Consumer, IggyMessage, Partitioning};
+use integration::harness::{wait_for_consumer_group_assignment, wait_for_topic_messages_count};
 use predicates::str::{contains, starts_with};
 use serial_test::parallel;
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+const ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(10);
+const MESSAGES_COUNT: u64 = 10;
 
 struct TestConsumerGroupGetCmd {
     stream_id: u32,
@@ -193,32 +197,29 @@ impl IggyCmdTestCase for TestConsumerGroupGetCmd {
 }
 
 struct TestConsumerGroupGetLagCmd {
-    stream_name: String,
-    topic_name: String,
-    group_name: String,
-    messages_count: u32,
+    group: TestConsumerGroupGetCmd,
     stored_offset: Option<u64>,
-    stream_id: u32,
-    topic_id: u32,
-    group_id: u32,
+    owner: Option<u32>,
+    commit_budget: Duration,
 }
 
 impl TestConsumerGroupGetLagCmd {
-    fn new(stored_offset: Option<u64>) -> Self {
-        let label = if stored_offset.is_some() {
-            "stored"
-        } else {
-            "no-offset"
-        };
+    fn new(stored_offset: Option<u64>, commit_budget: Duration) -> Self {
         Self {
-            stream_name: format!("cg-get-lag-{label}-stream"),
-            topic_name: format!("cg-get-lag-{label}-topic"),
-            group_name: format!("cg-get-lag-{label}-group"),
-            messages_count: 10,
+            group: TestConsumerGroupGetCmd::new(
+                0,
+                "stream".to_owned(),
+                0,
+                "topic".to_owned(),
+                0,
+                "group".to_owned(),
+                TestStreamId::Named,
+                TestTopicId::Named,
+                TestConsumerGroupId::Named,
+            ),
             stored_offset,
-            stream_id: 0,
-            topic_id: 0,
-            group_id: 0,
+            owner: None,
+            commit_budget,
         }
     }
 }
@@ -226,184 +227,118 @@ impl TestConsumerGroupGetLagCmd {
 #[async_trait]
 impl IggyCmdTestCase for TestConsumerGroupGetLagCmd {
     async fn prepare_server_state(&mut self, client: &dyn Client) {
-        let stream = client
-            .create_stream(&self.stream_name, &StreamCreateOptions::default())
-            .await
-            .unwrap();
-        self.stream_id = stream.id;
-
-        let topic = client
-            .create_topic(
-                &self.stream_id.try_into().unwrap(),
-                &self.topic_name,
-                &TopicCreateOptions {
-                    partitions_count: Some(1),
-                    message_expiry: Some(IggyExpiry::NeverExpire),
-                    ..TopicCreateOptions::default()
-                },
-            )
-            .await
-            .unwrap();
-        self.topic_id = topic.id;
-
-        let consumer_group = client
-            .create_consumer_group(
-                &self.stream_id.try_into().unwrap(),
-                &self.topic_id.try_into().unwrap(),
-                &self.group_name,
-            )
-            .await
-            .unwrap();
-        self.group_id = consumer_group.id;
-
-        if self.stored_offset.is_some() {
-            let join_result = client
-                .join_consumer_group(
-                    &self.stream_id.try_into().unwrap(),
-                    &self.topic_id.try_into().unwrap(),
-                    &self.group_name.clone().try_into().unwrap(),
-                )
-                .await;
-            assert!(
-                join_result.is_ok(),
-                "join_consumer_group failed: {:?}",
-                join_result.err()
-            );
-
-            // The server fences a group offset write to the calling connection's
-            // membership. Join returns before that assignment is visible.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let stream_id = self.stream_id.try_into().unwrap();
-            let topic_id = self.topic_id.try_into().unwrap();
-            let group_id = self.group_id.try_into().unwrap();
-            loop {
-                let group = client
-                    .get_consumer_group(&stream_id, &topic_id, &group_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let owns_partition = group
-                    .members
-                    .iter()
-                    .any(|member| member.partitions.contains(&0));
-                if group.members_count == 1 && owns_partition {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "partition 0 was not assigned: {group:?}"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-
-        let mut messages = (1..=self.messages_count)
-            .map(|id| {
-                IggyMessage::from_str(format!("Test message {id}").as_str()).expect("test message")
-            })
+        self.group.prepare_server_state(client).await;
+        let stream_id = self.group.stream_id.try_into().unwrap();
+        let topic_id = self.group.topic_id.try_into().unwrap();
+        let mut messages = (1..=MESSAGES_COUNT)
+            .map(|id| IggyMessage::from_str(&format!("Test message {id}")).expect("test message"))
             .collect::<Vec<_>>();
         client
             .send_messages(
-                &self.stream_id.try_into().unwrap(),
-                &self.topic_id.try_into().unwrap(),
+                &stream_id,
+                &topic_id,
                 &Partitioning::partition_id(0),
                 &mut messages,
             )
             .await
-            .unwrap();
+            .expect("send messages");
 
-        if let Some(stored_offset) = self.stored_offset {
-            let group_consumer = Consumer::group(self.group_name.clone().try_into().unwrap());
-            client
-                .store_consumer_offset(
-                    &group_consumer,
-                    &self.stream_id.try_into().unwrap(),
-                    &self.topic_id.try_into().unwrap(),
-                    Some(0),
-                    stored_offset,
-                )
-                .await
-                .unwrap();
-        }
+        let Some(stored_offset) = self.stored_offset else {
+            wait_for_topic_messages_count(
+                client,
+                &stream_id,
+                &topic_id,
+                MESSAGES_COUNT,
+                self.commit_budget,
+            )
+            .await;
+            return;
+        };
+
+        let group_id = self.group.group_id.try_into().unwrap();
+        client
+            .join_consumer_group(&stream_id, &topic_id, &group_id)
+            .await
+            .expect("join consumer group");
+        let group = wait_for_consumer_group_assignment(
+            client,
+            &stream_id,
+            &topic_id,
+            &group_id,
+            1,
+            ASSIGNMENT_TIMEOUT,
+        )
+        .await;
+        let member = group
+            .members
+            .iter()
+            .find(|member| member.partitions.contains(&0))
+            .expect("partition 0 should have an owner");
+        self.owner = Some(member.id);
+        client
+            .store_consumer_offset(
+                &Consumer::group(group_id),
+                &stream_id,
+                &topic_id,
+                Some(0),
+                stored_offset,
+            )
+            .await
+            .expect("store group offset");
     }
 
     fn get_command(&self) -> IggyCmdCommand {
-        IggyCmdCommand::new()
-            .arg("consumer-group")
-            .arg("get")
-            .arg(self.stream_name.clone())
-            .arg(self.topic_name.clone())
-            .arg(self.group_name.clone())
-            .with_env_credentials()
+        self.group.get_command()
     }
 
     fn verify_command(&self, command_state: Assert) {
-        let current_offset = self.messages_count - 1;
         let assertion = command_state.success();
         let stdout = std::str::from_utf8(&assertion.get_output().stdout)
             .expect("CLI output should be UTF-8");
-        let rows = stdout
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>();
-        let partition_row = rows
-            .iter()
-            .find(|line| line.starts_with("0 |"))
-            .unwrap_or_else(|| panic!("partition 0 row missing\n{stdout}"));
-        let cells: Vec<&str> = partition_row.split(" | ").collect();
-        assert_eq!(cells.len(), 5, "{stdout}");
-        assert_eq!(cells[0], "0", "{stdout}");
-        match self.stored_offset {
-            Some(stored_offset) => {
-                let lag = current_offset as u64 - stored_offset;
-                assert!(cells[1].parse::<u32>().is_ok(), "{stdout}");
-                assert_eq!(cells[2], current_offset.to_string(), "{stdout}");
-                assert_eq!(cells[3], stored_offset.to_string(), "{stdout}");
-                assert_eq!(cells[4], lag.to_string(), "{stdout}");
-            }
-            None => assert_eq!(cells[1..], ["-", "-", "-", "-"], "{stdout}"),
-        }
+        let current_offset = MESSAGES_COUNT - 1;
+        let expected = self.stored_offset.map_or_else(
+            || format!("0 | - | {current_offset} | - | {MESSAGES_COUNT}"),
+            |stored_offset| {
+                let owner = self
+                    .owner
+                    .expect("assignment observed before storing offset");
+                let lag = current_offset - stored_offset;
+                format!("0 | {owner} | {current_offset} | {stored_offset} | {lag}")
+            },
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq(expected.split_whitespace())),
+            "missing partition row {expected:?}\n{stdout}"
+        );
     }
 
     async fn verify_server_state(&self, client: &dyn Client) {
-        if self.stored_offset.is_some() {
-            let _ = client
+        if self.owner.is_some() {
+            client
                 .leave_consumer_group(
-                    &self.stream_id.try_into().unwrap(),
-                    &self.topic_id.try_into().unwrap(),
-                    &self.group_name.clone().try_into().unwrap(),
+                    &self.group.stream_id.try_into().unwrap(),
+                    &self.group.topic_id.try_into().unwrap(),
+                    &self.group.group_id.try_into().unwrap(),
                 )
-                .await;
+                .await
+                .expect("leave consumer group");
         }
-        client
-            .delete_consumer_group(
-                &self.stream_id.try_into().unwrap(),
-                &self.topic_id.try_into().unwrap(),
-                &self.group_name.clone().try_into().unwrap(),
-            )
-            .await
-            .unwrap();
-        client
-            .delete_topic(
-                &self.stream_id.try_into().unwrap(),
-                &self.topic_id.try_into().unwrap(),
-            )
-            .await
-            .unwrap();
-        client
-            .delete_stream(&self.stream_id.try_into().unwrap())
-            .await
-            .unwrap();
+        self.group.verify_server_state(client).await;
     }
 }
 
 #[tokio::test]
 #[parallel]
-pub async fn should_print_dashes_without_stored_offset() {
+pub async fn should_show_message_count_as_lag_without_stored_offset() {
     let mut iggy_cmd_test = IggyCmdTest::default();
     iggy_cmd_test.setup().await;
     iggy_cmd_test
-        .execute_test(TestConsumerGroupGetLagCmd::new(None))
+        .execute_test(TestConsumerGroupGetLagCmd::new(
+            None,
+            iggy_cmd_test.backup_commit_budget(),
+        ))
         .await;
 }
 
@@ -413,7 +348,10 @@ pub async fn should_show_lag_with_stored_offset() {
     let mut iggy_cmd_test = IggyCmdTest::default();
     iggy_cmd_test.setup().await;
     iggy_cmd_test
-        .execute_test(TestConsumerGroupGetLagCmd::new(Some(3)))
+        .execute_test(TestConsumerGroupGetLagCmd::new(
+            Some(3),
+            iggy_cmd_test.backup_commit_budget(),
+        ))
         .await;
 }
 
@@ -493,10 +431,10 @@ pub async fn should_help_match() {
         format!(
             r"Get details of a single consumer group with given ID for given stream ID and topic ID
 
-Prints each partition, its current offset, its stored offset, and its lag.
-A stored offset sets lag to the current offset minus the stored offset.
-No stored offset prints "-" for the current offset, the stored offset, and the lag.
-The topic reply's message count stays 0 until a report, so it is not the lag.
+Shows each partition, its member, current and stored offsets, and lag.
+Lag is the current offset minus the stored offset, with a minimum of zero.
+Without a stored offset (-), lag is the partition's reported message count.
+Partition statistics can be stale.
 
 Stream ID can be specified as a stream name or ID
 Topic ID can be specified as a topic name or ID
