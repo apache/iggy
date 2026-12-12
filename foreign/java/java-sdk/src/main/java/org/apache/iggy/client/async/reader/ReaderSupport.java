@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
 
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -426,6 +427,28 @@ final class ReaderSupport {
                         || (every instanceof CommitEvery.Messages many && sinceStore >= many.count())
                         || (every instanceof CommitEvery.Batch && endsBatch))
                 .orElse(false);
+    }
+
+    static boolean needsProbe(Partition partition, PollingStrategy strategy) {
+        return strategy.kind() == PollingKind.Next && partition.received == null && partition.baseline == null;
+    }
+
+    static Map<Long, PollingStrategy> targetsOf(List<Partition> ready) {
+        Map<Long, PollingStrategy> targets = new LinkedHashMap<>();
+        ready.forEach(partition -> targets.put(partition.id, partition.position));
+        return targets;
+    }
+
+    static void takeLookup(Partition partition, Optional<ConsumerOffsetInfo> stored) {
+        partition.startUnresolved = false;
+        partition.startFoundNoOffset = stored.isEmpty();
+        if (stored.isPresent()) {
+            partition.position = PollingStrategy.next();
+            partition.fromRead = false;
+        } else if (partition.position.kind() == PollingKind.Offset) {
+            // The first read stores from the start offset on, so the close moves back before it.
+            partition.baseline = partition.position.value();
+        }
     }
 
     /** Whether the time {@code at} passed, where zero is no time. */

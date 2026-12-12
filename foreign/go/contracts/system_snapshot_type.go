@@ -15,26 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Cucumber runner for `bdd/scenarios/raw_command.feature`.
-//!
-//! The steps drive the Rust SDK against the servers that
-//! `scripts/run-bdd-tests.sh` starts.
+package iggcon
 
-#![expect(
-    clippy::expect_used,
-    clippy::panic,
-    unused_results,
-    reason = "test code stops at the first broken assumption"
-)]
+type SystemSnapshotType uint8
 
-pub(crate) mod common;
-pub(crate) mod helpers;
-pub(crate) mod steps;
-
-use crate::common::global_context::GlobalContext;
-use cucumber::World;
-
-#[tokio::main]
-async fn main() {
-    GlobalContext::run("../../bdd/scenarios/raw_command.feature").await;
-}
+const (
+	SystemSnapshotTypeFilesystemOverview SystemSnapshotType = 1
+	SystemSnapshotTypeProcessList        SystemSnapshotType = 2
+	SystemSnapshotTypeResourceUsage      SystemSnapshotType = 3
+	SystemSnapshotTypeTest               SystemSnapshotType = 4
+	SystemSnapshotTypeServerLogs         SystemSnapshotType = 5
+	SystemSnapshotTypeServerConfig       SystemSnapshotType = 6
+	SystemSnapshotTypeAll                SystemSnapshotType = 100
+)

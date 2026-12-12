@@ -622,16 +622,17 @@ public final class BytesDeserializer {
         if (userId != 0) {
             userIdOptional = Optional.of(userId);
         }
-        var transport = response.readByte();
-        var transportString = "Tcp";
-        if (transport == 2) {
-            transportString = "Quic";
-        }
+        var transport = switch (response.readUnsignedByte()) {
+            case 1 -> "Tcp";
+            case 2 -> "Quic";
+            case 4 -> "WebSocket";
+            default -> "Unknown";
+        };
         var addressLength = response.readUnsignedIntLE();
         var address = response.readCharSequence(toInt(addressLength), StandardCharsets.UTF_8)
                 .toString();
         var consumerGroupsCount = response.readUnsignedIntLE();
-        return new ClientInfo(clientId, userIdOptional, address, transportString, consumerGroupsCount);
+        return new ClientInfo(clientId, userIdOptional, address, transport, consumerGroupsCount);
     }
 
     public static ConsumerGroupInfo readConsumerGroupInfo(ByteBuf response) {

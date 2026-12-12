@@ -923,6 +923,27 @@ func TestDriverPureReadDeadlineReportsUnknownWithoutRetainingAnOperation(t *test
 	require.Empty(t, client.operations.lanes)
 }
 
+func TestSnapshotDeadlineEndsTheCallWithoutReplay(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Second, time.Minute} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := newPipeClient(t)
+				server := serve(peer, func(int, request) []byte { return nil })
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+
+				start := time.Now()
+				_, err := client.Snapshot(ctx, iggcon.SnapshotCompressionStored,
+					[]iggcon.SystemSnapshotType{iggcon.SystemSnapshotTypeTest})
+
+				require.ErrorIs(t, err, ierror.ErrTransientNotCommitted)
+				require.Equal(t, min(timeout, responseReadTimeout), time.Since(start))
+				require.Equal(t, 1, requestCount(server.recorded(), command.GetSnapshotFileCode))
+			})
+		})
+	}
+}
+
 func TestDriverAfterSilentMetadataReplicaDiscoversThroughAnotherLink(t *testing.T) {
 	const oldAddress = "127.0.0.1:19001"
 	const newAddress = "127.0.0.1:19002"

@@ -89,11 +89,21 @@ ports = { tcp = 8090, quic = 8080, http = 3000, websocket = 8093, tcp_replica = 
 
 Node name, unique within the roster and non-empty.
 
-### `ip`
+### `ip` and `hostname`
 
-The node's roster address. Replica-to-replica consensus traffic and follower-to-primary HTTP forwarding dial it, so it must be a **literal IPv4 or IPv6 address**. Hostnames and unspecified addresses (`0.0.0.0` or `::`) are rejected when the server resolves the roster at startup.
+Set exactly one per node. Use `ip` for a literal IPv4 or IPv6 address and `hostname` for a bare DNS name. Omit the other field entirely, including in environment overrides. For example, replace `ip` in the node above with `hostname = "iggy-n0.iggy.svc.cluster.local"` or use `IGGY_CLUSTER_NODES_0_HOSTNAME` in place of `IGGY_CLUSTER_NODES_0_IP`. A shared Service that selects multiple replicas cannot identify one peer.
 
-`ip` is **not the bind interface** for the client transports. `tcp`, `quic`, `http`, and `websocket` bind whatever their own `address` settings say. The roster supplies only their ports. The defaults bind loopback, so a cluster spread across hosts needs each transport's `address` set to `0.0.0.0` or the routable interface. The server warns at startup when a bind cannot serve the advertised `ip`.
+The server rejects unspecified addresses, names with ports or trailing dots, and numeric final labels. It validates the roster without DNS. Replica connections and HTTP relays resolve names on new connections using a bounded pool outside the shards. Temporary failures leave a replica disconnected until a retry. A DNS answer can change without rewriting the roster or restarting the dialer.
+
+Admission compares the canonical host spelling and port. It treats DNS names case-insensitively and normalizes IPv4-mapped IPv6 addresses. Two DNS aliases for the same listener still count as different names. Give each replica its own endpoint.
+
+On restart, a stored metadata formation takes precedence over the configured roster. The server logs a warning if the configured host differs. Editing the roster cannot rename a bound replica. You can change the DNS answer for its existing name.
+
+A pending lookup can span several reconnect periods while other peers keep retrying. Replica TCP dials share the remaining time across the returned addresses. When a name has multiple addresses, a new HTTP relay connection first checks TCP reachability within a two-second budget. The check sends no HTTP data. The relay uses the original hostname for TLS.
+
+A literal replica listener binds its IP. A DNS replica binds `0.0.0.0` or `::` according to the TCP listener's address family, on `ports.tcp_replica`. Restrict access to this port to cluster peers and enable `cluster.auth.enabled`. The server warns at startup if a wildcard replica listener has authentication disabled.
+
+Client transports bind the interfaces in their own `address` settings. Use a routable interface or wildcard for each enabled transport across hosts.
 
 ### `replica_id`
 
@@ -101,13 +111,13 @@ Numeric replica id for VSR consensus, `0`-based. Ids must be unique and strictly
 
 ### `ports`
 
-Per-node listener ports: `tcp`, `quic`, `http`, `websocket`, and `tcp_replica`. In cluster mode `ports` is the **single source of listener ports**: every enabled transport needs an explicit per-node port, otherwise the server refuses to start. `tcp` and `tcp_replica` are always required, even when client TCP is disabled. `tcp_replica` carries consensus traffic. Port `0` is rejected, and no two roster entries may claim the same `ip:port`.
+Per-node listener ports: `tcp`, `quic`, `http`, `websocket`, and `tcp_replica`. In cluster mode `ports` is the **single source of listener ports**: every enabled transport needs an explicit per-node port, otherwise the server refuses to start. `tcp` and `tcp_replica` are always required, even when client TCP is disabled. `tcp_replica` carries consensus traffic. Port `0` is rejected, and no two roster entries may claim the same `host:port`.
 
 ### `advertised_address`
 
-Optional client-facing address handed out in cluster metadata and leader redirects. Set it when `ip` is a private replica-network address unreachable by clients (Docker, Kubernetes, NAT). Accepts a literal IP or an RFC 1123 DNS hostname: ASCII letters, digits, `-` and `.`, no port, no trailing dot. When unset, clients receive `ip`.
+Optional client-facing address handed out in cluster metadata and leader redirects. Set it when the roster host is a private replica-network address unreachable by clients (Docker, Kubernetes, NAT). Accepts a literal IP or an RFC 1123 DNS hostname: ASCII letters, digits, `-` and `.`, no port, no trailing dot. When unset, clients receive the roster `hostname` or `ip`.
 
-Neither `advertised_address` nor `advertised_addresses` applies to a node admitted outside `cluster.nodes`. After its promotion to a metadata voter, cluster metadata and HTTP redirects hand clients the replica-plane IP of its admission, so that IP must be reachable by clients. See [Joining a running cluster](#joining-a-running-cluster).
+Neither `advertised_address` nor `advertised_addresses` applies to a node admitted outside `cluster.nodes`. After its promotion to a metadata voter, cluster metadata and HTTP redirects hand clients the host of its admission, so that host must be reachable by clients. See [Joining a running cluster](#joining-a-running-cluster).
 
 ### `advertised_addresses`
 
@@ -126,7 +136,7 @@ client_cidr = "10.0.0.0/16"            # in-VPC clients stay private
 address = "10.0.1.5"
 ```
 
-Clients whose transport-level peer IP falls inside `client_cidr` are handed `address` instead of the catch-all. The **longest matching prefix** wins. Clients matching no selector fall back to `advertised_address`, then `ip`. `address` takes the same forms as `advertised_address` (literal IP or hostname, never a port).
+Clients whose transport-level peer IP falls inside `client_cidr` are handed `address` instead of the catch-all. The **longest matching prefix** wins. Clients matching no selector fall back to `advertised_address`, then the roster `hostname` or `ip`. `address` takes the same forms as `advertised_address` (literal IP or hostname, never a port).
 
 Rules and caveats:
 
@@ -155,18 +165,23 @@ secret = ""
 | Key | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Ask a seed for admission when `--replica-id` names a slot no roster entry lists. Requires `cluster.auth.enabled = true`. |
-| `seeds` | `[]` | Replica addresses (`ip:port`, literal IPs) of running members, tried in order. At least one, at most 32, no duplicates. |
+| `seeds` | `[]` | Replica addresses (`host:port` or `[IPv6]:port`) of running members, tried in order. At least one, at most 32, no duplicates. |
 | `operation_id` | `0` | Id of the admission operation created for this node. Must be nonzero. |
-| `endpoint` | `""` | This node's replica address (`ip:port`, literal IP). It must match the endpoint the operation names and must differ from every seed and roster address. |
+| `endpoint` | `""` | This node's replica address (`host:port` or `[IPv6]:port`). It must match the endpoint the operation names and must differ from every seed and active replica endpoint. |
 | `secret` | `""` | The admission secret, 64 hex characters. Set it through `IGGY_CLUSTER_JOIN_SECRET`. It is masked in logs and never written to `runtime/current_config.toml`. |
+
+For a DNS endpoint, choose a replica port distinct from the joiner's enabled TCP, HTTP and WebSocket ports. The replica listener binds the wildcard address. The server checks for conflicts before contacting a seed.
 
 Before its first attempt the node creates its storage identity in the data directory. It then dials the seeds over the replica port. The seed authenticates the link with the cluster secret, and the node sends its admission secret only after the seed proved it holds the cluster secret too.
 
-The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot. Before the node saves the accepted slot, disk identity and voter endpoints in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. When they differ, no record is written: correct `cluster.nodes`, keep the storage identity file, and start again with the same operation and secret. The node repeats the check against `join.record` on restart. After a voter endpoint changes, stop the learner, move `join.record` aside, keep the storage identity file, and rejoin with the original operation and secret. Local roster edits cannot promote the admitted disk to a voter.
+The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot.
+Before the node saves the accepted slot, disk identity and voter endpoints in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. When they differ, no record is written: correct `cluster.nodes`, keep the storage identity file, and start again with the same operation and secret.
+The node repeats the check against `join.record` on restart. A changed DNS answer leaves the endpoint unchanged. After a voter endpoint changes, stop the learner, move `join.record` aside, keep the storage identity file, and rejoin with the original operation and secret. Local roster edits cannot promote the admitted disk to a voter.
 
-After the metadata voters move, the authenticated join answer supplies the original formation, the current configuration epoch and its ordered voters, disk identities, replica endpoints and certificate pins. The joining disk stores these in `join.record` and uses them to catch up as a learner. Promotion requires a separate committed transition.
+After the metadata voters move, the authenticated join answer supplies the original formation, the released slots, the current configuration epoch and its ordered voters, disk identities, replica endpoints and certificate pins. The joining disk stores these in `join.record` and uses them to catch up as a learner. Promotion requires a separate committed transition.
 
-After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and a nonzero `cluster.join.operation_id` on every restart. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
+After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and a nonzero `cluster.join.operation_id` on every restart. The server uses the operation saved in `join.record`.
+A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
 
 An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
 

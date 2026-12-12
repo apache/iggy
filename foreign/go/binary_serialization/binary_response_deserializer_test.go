@@ -411,3 +411,36 @@ func TestDeserializeAccessTokens_EmptyPayloadIsAnEmptyList(t *testing.T) {
 		t.Fatalf("got %+v, want no tokens", tokens)
 	}
 }
+
+func TestMapClientInfo_MapsEachTransportCode(t *testing.T) {
+	// The literals pin the strings each code decodes to.
+	tests := []struct {
+		code byte
+		want string
+	}{
+		{1, "tcp"},
+		{2, "quic"},
+		{4, "ws"},
+		{3, "Unknown"},
+	}
+	address := "127.0.0.1:50000"
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("code %d", tt.code), func(t *testing.T) {
+			payload := binary.LittleEndian.AppendUint32(nil, 7)
+			payload = binary.LittleEndian.AppendUint32(payload, 1)
+			payload = append(payload, tt.code)
+			payload = binary.LittleEndian.AppendUint32(payload, uint32(len(address)))
+			payload = append(payload, address...)
+			payload = binary.LittleEndian.AppendUint32(payload, 0)
+
+			client, readBytes := MapClientInfo(payload, 0)
+
+			if client.Transport != tt.want {
+				t.Errorf("transport code %d decoded as %q, want %q", tt.code, client.Transport, tt.want)
+			}
+			if readBytes != len(payload) {
+				t.Errorf("read %d bytes, want %d", readBytes, len(payload))
+			}
+		})
+	}
+}

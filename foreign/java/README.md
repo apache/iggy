@@ -603,6 +603,8 @@ The blocking client builds a blocking reader with `org.apache.iggy.client.blocki
 
 An `IggyConsumer` hands over one message at a time from a reader. Under `Auto` with `PROCESSING`, a message counts when the next one is asked for, or after its handler succeeds in `consume`. A handler that fails leaves its message uncounted and ends `consume` with its error. During a `seek`, the consumer holds the messages of its partition back. A seek that moves drops them, and a failed one hands them over.
 
+When a partition leaves the assignment or the membership is lost, the consumer drops its held messages under `Manual` and `Auto`, and still hands them over under `OnRead`. After a lost membership the reader reads again from the stored offset once a sync grants the partition.
+
 ```java
 IggyConsumer consumer = IggyConsumer.build(client.reader(streamId, topicId, Consumer.group(groupId))
         .options(PollOptions.waitFor(Duration.ofSeconds(5)).withCommit(CommitPolicy.auto())))

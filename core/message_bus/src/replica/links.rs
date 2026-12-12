@@ -165,7 +165,7 @@ pub const fn peer_slot(self_id: u8, peer: u8) -> u8 {
 /// The epoch is local to the node that placed the link. It never goes on
 /// the wire; it only tells a late close of an old link from the links of
 /// the bundle that replaced it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReplicaLinkId {
     /// Replica id of the peer.
     pub replica: u8,

@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::router::COOPERATIVE_EVENT_BUDGET;
 
 /// A replica applies the delete fence from its partition log, and its metadata
 /// can apply the delete later. Until then that metadata authorizes reads of the
@@ -804,6 +805,44 @@ async fn given_owner_processed_completion_when_shutdown_sender_drops_should_wake
     assert_eq!(owner.inbox_len(), 0);
     assert_eq!(owner.poll_completion_inbox_len(), 0);
     assert!(!shutdown_flag.load(Ordering::Relaxed));
+}
+
+#[compio::test]
+async fn given_parked_pump_when_shutdown_and_main_are_ready_should_stop_before_draining() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (partition, config) = partition_with_messages(&bus, namespace, &["message"]).await;
+    let (owner, sender) = owner_with_inbox(&bus, config, namespace);
+    owner.plane.partitions().insert(namespace, partition);
+    let (stop, receiver) = channel(1);
+    let pump = owner.run_message_pump(receiver, Arc::new(AtomicBool::new(false)));
+    futures::pin_mut!(pump);
+
+    let first = Arc::new(PumpWakeObserver::default());
+    let latest = Arc::new(PumpWakeObserver::default());
+    for observer in [&first, &latest] {
+        let waker = Arc::clone(observer).into();
+        assert!(
+            pump.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        observer.notified.store(false, Ordering::Relaxed);
+    }
+
+    stop.try_send(()).unwrap();
+    assert!(latest.notified.load(Ordering::Relaxed));
+    assert!(!first.notified.load(Ordering::Relaxed));
+    assert!(
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+            .is_ok()
+    );
+    owner.cooperative_events.set(COOPERATIVE_EVENT_BUDGET - 1);
+    assert!(futures::poll!(pump.as_mut()).is_pending());
+    assert!(owner.shutting_down.get());
+    assert_eq!(owner.inbox_len(), 0);
+    assert!(pump.await.is_none());
 }
 
 fn queue_resident_poll(

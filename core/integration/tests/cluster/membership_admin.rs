@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::common_move::{create_topic, expect_messages, send};
 use super::crash_recovery_corruption::stderr_is_captured;
 #[cfg(target_os = "linux")]
 use super::metadata_membership::refused_boot;
+use super::metadata_membership::{await_voters, create_stream, logged_in, promote, remove_voter};
 use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
@@ -224,7 +226,7 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
         .map(|_| ()),
     );
 
-    let accepted = admission(after.revision, "10.250.0.10");
+    let accepted = admission(after.revision, "joiner.example.invalid");
     let committed = root
         .admit_cluster_node(&accepted)
         .await
@@ -240,6 +242,7 @@ async fn given_a_read_servers_user_when_managing_the_cluster_should_be_refused_o
         .iter()
         .find(|member| member.node_id == committed.node_id)
         .expect("the admitted node is listed");
+    assert_eq!(joining.endpoint.ip, accepted.endpoint.ip);
     assert_eq!(joining.intent, ClusterMemberIntent::Learner);
     assert_eq!(joining.committed_role, ClusterCommittedRole::None);
     assert_eq!(members.active_operation, Some(committed.operation_id));
@@ -292,6 +295,111 @@ async fn given_an_admitted_node_when_booting_and_restarting_should_follow_metada
     harness: &mut TestHarness,
 ) {
     admitted_learner_follows_metadata(harness, false).await;
+}
+
+#[iggy_harness(
+    cluster_nodes = 1,
+    server(
+        cluster.enabled = true,
+        sharding.cpu_allocation = "2",
+        cluster.coordinator.replica_connections_per_peer = "2",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_one_voter_when_promoting_a_learner_should_recover_the_last_acknowledged_create(
+    harness: &mut TestHarness,
+) {
+    let learner = boot_bound_learner(harness).await;
+    let page = await_learner_revision(harness, learner.node, learner.revision).await;
+    assert_eq!(page.observation.observer, learner.committed.node_id);
+    harness
+        .node_mut(learner.node)
+        .remove_env("IGGY_CLUSTER_JOIN_SECRET");
+    drop(learner);
+    let primary = logged_in(harness, 0).await;
+    let (stream_id, topic_id) = persist_message(&primary).await;
+    promote(&primary, &[1], 0).await;
+    let voters = [0, 1];
+    await_voters(&primary, &voters).await;
+    let name = "last-before-restart";
+    create_stream(&primary, name).await;
+    drop(primary);
+    harness
+        .restart_cluster()
+        .await
+        .expect("restart both voters");
+
+    let stream = Identifier::named(name).expect("stream name");
+    for voter in voters {
+        let client = logged_in(harness, usize::from(voter)).await;
+        await_voters(&client, &voters).await;
+        assert!(
+            client
+                .get_stream(&stream)
+                .await
+                .expect("read recovered metadata")
+                .is_some(),
+            "voter {voter} lost the last acknowledged create"
+        );
+        if voter == 0 {
+            expect_messages(&client, &stream_id, &topic_id, 0, 1).await;
+        }
+    }
+}
+
+#[iggy_harness(
+    cluster_nodes = 2,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_two_voters_when_shrinking_to_one_should_serve_persisted_messages_after_restart(
+    harness: &mut TestHarness,
+) {
+    let client = logged_in(harness, 0).await;
+    remove_voter(&client, 1, 0).await;
+    await_voters(&client, &[0]).await;
+    let (stream, topic) = persist_message(&client).await;
+    drop(client);
+    harness.stop_node(1).expect("stop removed voter");
+    harness.stop_node(0).expect("stop remaining voter");
+    // A crash between writing the cut and proving the previous group's
+    // storage can leave its pending marker on the only surviving disk.
+    let data_path = harness.node(0).data_path().clone();
+    let mut marker = super::STORAGE_REVISION_MAGIC.to_vec();
+    marker.extend_from_slice(&super::STORAGE_REVISION_PENDING.to_le_bytes());
+    marker.extend_from_slice(&iggy_common::calculate_checksum(&marker).to_le_bytes());
+    fs::write(data_path.join(super::STORAGE_REVISION_FILE), marker).expect("pending revision");
+    harness.start_node(0).expect("restart remaining voter");
+    let client = logged_in(harness, 0).await;
+    await_voters(&client, &[0]).await;
+    assert!(
+        super::storage_revision(&data_path).is_some_and(|op| op != super::STORAGE_REVISION_PENDING)
+    );
+    expect_messages(&client, &stream, &topic, 0, 1).await;
+}
+
+async fn persist_message(client: &TcpClient) -> (Identifier, Identifier) {
+    let (stream, topic) = create_topic(
+        client,
+        "membership-restart",
+        "messages",
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(1),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream).expect("stream id");
+    let topic = Identifier::numeric(topic).expect("topic id");
+    send(client, &stream, &topic, 0, 0..1).await;
+    expect_messages(client, &stream, &topic, 0, 1).await;
+    (stream, topic)
 }
 
 /// A full stop leaves the admission in metadata and the binding on the
@@ -495,7 +603,7 @@ struct BoundLearner {
     disk: StorageIncarnation,
 }
 
-/// Admit node 3 through a root client, boot it with its grant and wait until
+/// Admit the next free slot through a root client, boot it with its grant and wait until
 /// a seed binds its disk.
 async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
     let root = harness.tcp_root_client().await.expect("root client");
@@ -503,7 +611,8 @@ async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
         .get_cluster_members_page(&PageQuery::default())
         .await
         .expect("static members");
-    let mut joiner = harness.node(0).joiner(3).expect("reserve joiner ports");
+    let slot = u8::try_from(harness.cluster_size()).expect("cluster fits replica slots");
+    let mut joiner = harness.node(0).joiner(slot).expect("reserve joiner ports");
     let address = joiner.join_endpoint().expect("replica endpoint");
     let secret = JoinGrantSecret::generate().expect("join grant");
     let mut request = admission(initial.revision, &address.ip().to_string());
@@ -515,7 +624,7 @@ async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
         .admit_cluster_node(&request)
         .await
         .expect("reserve the slot");
-    assert_eq!(committed.node_id.get(), 3);
+    assert_eq!(committed.node_id.get(), slot);
     let seeds = initial
         .members
         .items

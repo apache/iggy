@@ -17,6 +17,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { MAX_U32 } from '../../constant.js';
 import { DELETE_SEGMENTS } from './delete-segments.command.js';
 
 describe('DeleteSegments', () => {
@@ -63,21 +64,27 @@ describe('DeleteSegments', () => {
 
     const params = { streamId: 1, topicId: 2, partitionId: 3 };
 
-    it('accepts a segments count of 1', () => {
-      const serialized = DELETE_SEGMENTS.serialize({ ...params, segmentsCount: 1 });
-      assert.deepEqual(serialized.subarray(-4), Buffer.from([1, 0, 0, 0]));
-    });
+    for (const [segmentsCount, bytes] of [
+      [0, [0, 0, 0, 0]],
+      [1, [1, 0, 0, 0]],
+      [1000, [0xe8, 0x03, 0, 0]],
+      [1001, [0xe9, 0x03, 0, 0]],
+      [MAX_U32, [0xff, 0xff, 0xff, 0xff]]
+    ] as const) {
+      it(`encodes a segment count of ${segmentsCount}`, () => {
+        const serialized = DELETE_SEGMENTS.serialize({ ...params, segmentsCount });
+        assert.deepEqual(serialized.subarray(-bytes.length), Buffer.from(bytes));
+      });
+    }
 
-    it('accepts a segments count of 1000', () => {
-      const serialized = DELETE_SEGMENTS.serialize({ ...params, segmentsCount: 1000 });
-      assert.deepEqual(serialized.subarray(-4), Buffer.from([0xe8, 0x03, 0, 0]));
-    });
-
-    it('throws on segments count < 1', () => {
-      assert.throws(
-        () => DELETE_SEGMENTS.serialize({ ...params, segmentsCount: 0 })
-      );
-    });
+    for (const segmentsCount of [-1, 1001.5, Number.NaN, MAX_U32 + 1]) {
+      it(`rejects a segment count of ${segmentsCount}`, () => {
+        assert.throws(
+          () => DELETE_SEGMENTS.serialize({ ...params, segmentsCount }),
+          { name: 'RangeError', message: `segmentsCount must be an integer between 0 and ${MAX_U32}` }
+        );
+      });
+    }
 
   });
 });

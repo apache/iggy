@@ -42,6 +42,8 @@ import org.apache.iggy.topic.TopicType;
 import org.apache.iggy.user.UserStatus;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -1143,6 +1145,25 @@ class BytesDeserializerTest {
             assertThat(clientInfo.userId()).isPresent().hasValue(5L);
             assertThat(clientInfo.address()).isEqualTo("127.0.0.1");
             assertThat(clientInfo.transport()).isEqualTo("Tcp");
+        }
+
+        @ParameterizedTest
+        @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "3, Unknown", "255, Unknown"})
+        void shouldMapTransportCode(int code, String expected) {
+            // given
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeIntLE(100); // client ID
+            buffer.writeIntLE(5); // user ID
+            buffer.writeByte(code); // transport
+            buffer.writeIntLE(9); // address length
+            buffer.writeBytes("127.0.0.1".getBytes());
+            buffer.writeIntLE(0); // consumer groups count
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.transport()).isEqualTo(expected);
         }
 
         @Test

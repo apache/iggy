@@ -37,6 +37,7 @@ use message_bus::replica::preamble::read_preamble;
 use message_bus::{AcceptedReplicaFn, IggyMessageBus};
 use server_common::Message;
 use std::cell::{Cell, RefCell};
+use std::net::SocketAddr;
 use tempfile::{TempDir, tempdir};
 
 const CLUSTER_SECRET: &str = "cluster-secret-of-at-least-32-bytes!";
@@ -144,6 +145,7 @@ async fn given_a_joiner_when_preflighting_should_require_an_existing_admission_w
     let calls = authority.calls.get();
     let mut offline = joiner_config(&directory, &[unreachable_seed().await]);
     offline.cluster.join.secret.clear();
+    offline.cluster.join.operation_id = OPERATION + 1;
     assert_eq!(
         inspect_join_record(&offline, Some(SLOT)).await.unwrap(),
         Some(admitted)
@@ -188,6 +190,7 @@ async fn given_admitted_node_or_its_full_disk_clone_when_restarting_without_the_
     for directory in [&original, &clone] {
         let mut restarted = joiner_config(directory, &[unreachable]);
         restarted.cluster.join.secret.clear();
+        restarted.cluster.join.operation_id = OPERATION + 1;
         let reused = join_cluster(&restarted, Some(SLOT))
             .await
             .expect("boots from its record")
@@ -211,7 +214,7 @@ async fn given_admitted_node_at_a_new_endpoint_when_booting_should_refuse_before
         .await
         .expect_err("an admitted node keeps its endpoint");
 
-    let configured: SocketAddr = MOVED_ENDPOINT.parse().expect("endpoint");
+    let configured: ReplicaEndpoint = MOVED_ENDPOINT.parse().expect("endpoint");
     assert_eq!(authority.calls.get(), calls, "no seed is asked");
     assert!(
         matches!(
@@ -440,7 +443,7 @@ async fn given_node_absent_from_every_roster_when_joining_should_skip_seeds_that
     );
     assert!(authority.calls.get() >= 2, "the first bind answers pending");
     assert_eq!(
-        (record.slot, record.endpoint),
+        (record.slot, record.endpoint.clone()),
         (SLOT, ENDPOINT.parse().expect("endpoint"))
     );
     assert_eq!(
@@ -492,7 +495,7 @@ async fn given_roster_member_or_join_off_when_joining_should_do_nothing() {
 struct ModelAuthority {
     cluster_id: u128,
     slot: u8,
-    endpoint: SocketAddr,
+    endpoint: ReplicaEndpoint,
     bound: RefCell<Option<StorageIncarnation>>,
     calls: Cell<usize>,
 }
@@ -545,7 +548,7 @@ impl JoinAuthority for ModelAuthority {
         JoinDecision::Accepted(JoinAcceptance {
             configuration: None,
             slot: self.slot,
-            endpoint: self.endpoint,
+            endpoint: self.endpoint.clone(),
             directory_revision: 5,
             members: members(),
         })
@@ -580,12 +583,12 @@ impl JoinAuthority for SelfListingAuthority {
         members.push(DirectoryMember {
             slot: request.slot,
             storage_incarnation: request.storage_incarnation,
-            endpoint: request.endpoint,
+            endpoint: request.endpoint.clone(),
         });
         JoinDecision::Accepted(JoinAcceptance {
             configuration: None,
             slot: request.slot,
-            endpoint: request.endpoint,
+            endpoint: request.endpoint.clone(),
             directory_revision: 5,
             members,
         })
@@ -597,7 +600,9 @@ fn members() -> Vec<DirectoryMember> {
         .map(|slot| DirectoryMember {
             slot,
             storage_incarnation: StorageIncarnation::UNBOUND,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 9090 + u16::from(slot))),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9090 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
         })
         .collect()
 }

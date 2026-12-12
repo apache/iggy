@@ -5,6 +5,8 @@ description: Build the binaries and run a three-node Apache Iggy cluster
 
 Build `iggy-server` and the `iggy` CLI, run a single development node, then bring up a three-node cluster on one machine. See [Configuration](/docs/clustering/configuration) for the full `[cluster]` reference.
 
+On Kubernetes, use the [Helm charts](/docs/server/helm#start-a-three-replica-cluster) to deploy a cluster, [add a replica](/docs/server/helm#scale-out) or [remove one](/docs/server/helm#scale-in).
+
 ## Build from source
 
 Build the server and CLI from the repository root:
@@ -106,12 +108,12 @@ In cluster mode:
 - `replica_id` values must be unique and contiguous from `0`
 - `ports` is the single source of listener ports: every enabled transport needs an explicit per-node port, otherwise the server **refuses to start**
 - `tcp` and `tcp_replica` ports are **always required**, even when client TCP is disabled. `tcp_replica` carries replica-to-replica consensus traffic
-- `ip` must be a **literal IP address**. Use `advertised_address` when clients can't reach it (see [Configuration](/docs/clustering/configuration))
+- Use `ip` for a literal address or `hostname` for a per-replica DNS name. Set `advertised_address` when clients cannot reach it (see [Configuration](/docs/clustering/configuration))
 - use a different root `path` for each process on the same host
 
 ## Spanning multiple hosts
 
-The roster `ip` is the address other replicas dial. It's **not the bind interface** for the client transports: `tcp`, `quic`, `http`, and `websocket` bind whatever their own `address` settings say, and the roster supplies only the port. The defaults listen on loopback, so a cluster spread across hosts needs each transport's `address` set to `0.0.0.0` or the routable interface. The server warns at startup when a bind cannot serve the advertised `ip`.
+Other replicas dial the roster `hostname` or `ip`. It's **not the bind interface** for the client transports: `tcp`, `quic`, `http`, and `websocket` bind whatever their own `address` settings say, and the roster supplies only the port. The defaults listen on loopback, so a cluster spread across hosts needs each transport's `address` set to `0.0.0.0` or the routable interface. For a literal roster IP, the server warns at startup if a client listener cannot serve that IP.
 
 ## Containers
 
@@ -146,7 +148,7 @@ IGGY_ROOT_USERNAME=iggy
 IGGY_ROOT_PASSWORD=iggy
 ```
 
-Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. Release `server-0.10.0` ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), the real two-node cluster that the BDD suites of that release used.
+Give each container a unique service name in `cluster.nodes[*].hostname`, or assign a static IP and use `ip`. For Kubernetes, see the [Helm DNS example](https://github.com/apache/iggy/blob/master/helm/charts/iggy/examples/cluster-dns.yaml). Release `server-0.10.0` ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), the real two-node cluster that the BDD suites of that release used.
 
 ### Clients outside the Docker network
 
@@ -235,4 +237,4 @@ cargo build --bin iggy-server --bin iggy
 ./scripts/run-bdd-tests.sh rust deferred_polling
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`raw_command`, `deferred_polling`, or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`deferred_polling` or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.

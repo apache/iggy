@@ -115,7 +115,7 @@ Each tool checks these MCP permissions before forwarding the request. The broker
 | `update` | `update_stream`, `update_topic`, `update_user`, `update_permissions`, `change_password` |
 | `delete` | `delete_stream`, `delete_topic`, `delete_partitions`, `delete_segments`, `delete_consumer_group`, `delete_personal_access_token`, `delete_user` |
 
-`poll_messages` stores the consumer offset when `auto_commit = true` or `strategy = "next"`. The `next` strategy enables auto-commit even when `auto_commit` is omitted or false.
+`poll_messages` stores the consumer offset when `auto_commit = true` or `strategy = "next"`. The `next` strategy enables auto-commit even when `auto_commit` is omitted or false. The tool annotations mark `poll_messages` as destructive, so a client can ask before each poll. See [Tool annotations](https://iggy.apache.org/docs/ai/mcp#tool-annotations).
 
 The offset tools and auto-committing `poll_messages` need only `read`, like the broker, which asks only for poll permission. They act on the server's own consumer (`iggy.consumer`, default `iggy-mcp`), so an agent can only move that consumer's offsets. Don't give `iggy.consumer` the same name or ID as an application's consumer: with `read` alone, the MCP server can move that application's offsets. A numeric value is a consumer ID, so `7` and `007` share offsets.
 

@@ -63,49 +63,7 @@ fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_search() {
 fn given_a_group_poll_of_many_partitions_when_resolving_once_should_match_one_poll_each() {
     const CLIENT: u128 = 7;
     const OTHER_CLIENT: u128 = 8;
-    let mut inner = StreamsInner::new();
-    create_stream(&mut inner, "alpha");
-    let create_topic = CreateTopicWithAssignmentsRequest {
-        request: make_topic_request(0, 4, "logs"),
-        derived_options: WireOptions::empty(),
-        partitions: (0..4)
-            .map(|partition_id| CreatedPartitionAssignment {
-                initial_view: 0,
-                partition_id,
-                consensus_group_id: u64::from(partition_id) + 1,
-                members: Vec::new(),
-            })
-            .collect(),
-    };
-    let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
-    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
-    let incarnation = topic.partitions[0].created_revision;
-    let owner = |client_id, incarnation| ConsumerGroupAssignment {
-        incarnation,
-        owner: Some(ConsumerGroupOwner {
-            client_id,
-            session: 1,
-            generation: 5,
-        }),
-        pending: None,
-    };
-    let mut group = ConsumerGroup::new(3, Arc::from("readers"));
-    group.members.insert(ConsumerGroupMember {
-        partitions: vec![0, 1, 2, 3],
-        pending_revocations: vec![1],
-        ..ConsumerGroupMember::new(0, CLIENT)
-    });
-    // Partition 0 serves the client, 1 drains a handoff, 2 is owned by
-    // another client, 3 belongs to an older incarnation and 4 is missing.
-    group.assignments.insert(0, owner(CLIENT, incarnation));
-    group.assignments.insert(1, owner(CLIENT, incarnation));
-    group
-        .assignments
-        .insert(2, owner(OTHER_CLIENT, incarnation));
-    group.assignments.insert(3, owner(CLIENT, incarnation + 1));
-    topic.consumer_groups.insert(group.id, Box::new(group));
-    topic.consumer_group_index.insert(Arc::from("readers"), 3);
-    let streams = Streams::from(inner);
+    let streams = poll_streams(CLIENT, OTHER_CLIENT);
     let stream_id = WireIdentifier::numeric(0);
     let topic_id = WireIdentifier::numeric(0);
     let partitions = [0, 1, 2, 3, 4];
@@ -146,12 +104,28 @@ fn given_a_group_poll_of_many_partitions_when_resolving_once_should_match_one_po
                         })
                 });
             assert_eq!(target, one_poll, "partition {partition_id} of {group_id}");
+            assert_eq!(
+                streams.poll_target(
+                    &stream_id,
+                    &topic_id,
+                    Some(&group_id),
+                    client_id,
+                    partition_id
+                ),
+                (resolved_group, one_poll)
+            );
         }
     }
     let (group, targets) = streams.poll_targets(&stream_id, &topic_id, None, CLIENT, &partitions);
     assert_eq!(group, None);
     assert!(matches!(targets[0], PollTarget::Pollable { .. }));
     assert_eq!(targets[4], PollTarget::NotFound);
+    for (&partition_id, target) in partitions.iter().zip(targets) {
+        assert_eq!(
+            streams.poll_target(&stream_id, &topic_id, None, CLIENT, partition_id),
+            (None, target)
+        );
+    }
     let (_, targets) = streams.poll_targets(
         &WireIdentifier::numeric(5),
         &topic_id,
@@ -160,6 +134,52 @@ fn given_a_group_poll_of_many_partitions_when_resolving_once_should_match_one_po
         &partitions,
     );
     assert_eq!(targets, vec![PollTarget::NotFound; partitions.len()]);
+}
+
+fn poll_streams(client: u128, other_client: u128) -> Streams {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "alpha");
+    let create_topic = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 4, "logs"),
+        derived_options: WireOptions::empty(),
+        partitions: (0..4)
+            .map(|partition_id| CreatedPartitionAssignment {
+                initial_view: 0,
+                partition_id,
+                consensus_group_id: u64::from(partition_id) + 1,
+                members: Vec::new(),
+            })
+            .collect(),
+    };
+    let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
+    let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
+    let incarnation = topic.partitions[0].created_revision;
+    let owner = |client_id, incarnation| ConsumerGroupAssignment {
+        incarnation,
+        owner: Some(ConsumerGroupOwner {
+            client_id,
+            session: 1,
+            generation: 5,
+        }),
+        pending: None,
+    };
+    let mut group = ConsumerGroup::new(3, Arc::from("readers"));
+    group.members.insert(ConsumerGroupMember {
+        partitions: vec![0, 1, 2, 3],
+        pending_revocations: vec![1],
+        ..ConsumerGroupMember::new(0, client)
+    });
+    // Partition 0 serves the client, 1 drains a handoff, 2 is owned by
+    // another client, 3 belongs to an older incarnation and 4 is missing.
+    group.assignments.insert(0, owner(client, incarnation));
+    group.assignments.insert(1, owner(client, incarnation));
+    group
+        .assignments
+        .insert(2, owner(other_client, incarnation));
+    group.assignments.insert(3, owner(client, incarnation + 1));
+    topic.consumer_groups.insert(group.id, Box::new(group));
+    topic.consumer_group_index.insert(Arc::from("readers"), 3);
+    Streams::from(inner)
 }
 
 /// A checkpoint reads a stream's total and each of its topics' as separate

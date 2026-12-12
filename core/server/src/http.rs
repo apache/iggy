@@ -30,6 +30,7 @@ mod handlers;
 mod jwks;
 mod jwt;
 mod metrics;
+mod peer;
 mod reads;
 mod relay_proof;
 mod reply;
