@@ -105,7 +105,8 @@ the pod is already scheduled.
 */}}
 {{- define "iggy.validateCluster" -}}
   {{- $cluster := .Values.server.cluster }}
-  {{- if not $cluster.nodes }}
+  {{- $join := $cluster.join | default dict }}
+  {{- if and (not $cluster.nodes) (not $join.enabled) }}
     {{- fail "server.cluster.enabled is true but server.cluster.nodes is empty. Every node runs the identical roster; see the Cluster Mode section of the chart README." }}
   {{- end }}
   {{- $self := int $cluster.selfReplicaId }}
@@ -145,7 +146,6 @@ the pod is already scheduled.
     {{- end }}
   {{- end }}
   {{- $member := hasKey $seen (toString $self) }}
-  {{- $join := $cluster.join }}
   {{- if $join.enabled }}
     {{- if or $member (not $cluster.auth.enabled) }}
       {{- fail "a joiner needs replica auth and a reserved selfReplicaId outside the discovery roster" }}
@@ -173,7 +173,8 @@ the pod is already scheduled.
         {{- end }}
       {{- end }}
     {{- end }}
-    {{- if or (hasKey $join "secret") (and $join.existingSecret.name (not $join.existingSecret.key)) }}
+    {{- $grant := $join.existingSecret | default dict }}
+    {{- if or (hasKey $join "secret") (and $grant.name (not $grant.key)) }}
       {{- fail "use server.cluster.join.existingSecret.name and key for the join secret" }}
     {{- end }}
   {{- else if not $member }}
@@ -224,8 +225,9 @@ mandatory on every entry and there is no replica listener outside cluster mode.
         {{- $_ := set $resolved "dns" (hasKey . "hostname") }}
       {{- end }}
     {{- end }}
-    {{- if .Values.server.cluster.join.enabled }}
-      {{- $endpoint := .Values.server.cluster.join.endpoint }}
+    {{- $join := .Values.server.cluster.join | default dict }}
+    {{- if $join.enabled }}
+      {{- $endpoint := $join.endpoint }}
       {{- $_ := set $resolved "tcpReplica" (int (last (splitList ":" $endpoint))) }}
       {{- $_ := set $resolved "dns" (not (regexMatch "^(\\[|[0-9.]+:)" $endpoint)) }}
     {{- end }}
@@ -233,10 +235,16 @@ mandatory on every entry and there is no replica listener outside cluster mode.
   {{- $resolved | toJson }}
 {{- end }}
 
-{{/*
-Render the roster as IGGY_CLUSTER_* environment variables. The server accepts
-the whole cluster config this way, so the chart needs no config file mount.
-*/}}
+{{/* Literal-IP deployments keep their public ports across upgrades. DNS
+peers dial the Service on the ports advertised in the roster. */}}
+{{- define "iggy.servicePorts" -}}
+  {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- if $ports.dns }}
+    {{- $ports | toJson }}
+  {{- else }}
+    {{- .Values.server.ports | toJson }}
+  {{- end }}
+{{- end }}
 {{- define "iggy.clusterEnv" -}}
   {{- $ports := .Values.server.ports }}
 - name: IGGY_CLUSTER_ENABLED
@@ -271,7 +279,7 @@ the whole cluster config this way, so the chart needs no config file mount.
 - name: IGGY_CLUSTER_NODES_{{ $id }}_PORTS_TCP_REPLICA
   value: {{ .ports.tcpReplica | quote }}
   {{- end }}
-  {{- $join := .Values.server.cluster.join }}
+  {{- $join := .Values.server.cluster.join | default dict }}
   {{- if $join.enabled }}
 - name: IGGY_CLUSTER_JOIN_ENABLED
   value: "true"
@@ -281,12 +289,13 @@ the whole cluster config this way, so the chart needs no config file mount.
   value: {{ $join.operationId | quote }}
 - name: IGGY_CLUSTER_JOIN_ENDPOINT
   value: {{ $join.endpoint | quote }}
-    {{- if $join.existingSecret.name }}
+    {{- $grant := $join.existingSecret | default dict }}
+    {{- if $grant.name }}
 - name: IGGY_CLUSTER_JOIN_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ $join.existingSecret.name | quote }}
-      key: {{ $join.existingSecret.key | quote }}
+      name: {{ $grant.name | quote }}
+      key: {{ $grant.key | quote }}
     {{- end }}
   {{- end }}
 {{- end }}

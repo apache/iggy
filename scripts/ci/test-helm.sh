@@ -670,7 +670,7 @@ validate_dns_cluster() {
   helm template iggy-n3 "$CHART_DIR" -f "$roster" -f "$join" \
     --set-string server.cluster.join.operationId=18446744073709551615 \
     --set-string server.cluster.join.endpoint=iggy-n3.antithesis.svc.cluster.local:9191 > "$render"
-  grep -A1 'name: IGGY_CLUSTER_JOIN_SEEDS$' "$render" | grep -F '[\"iggy-n0.antithesis.svc.cluster.local:9090\",\"iggy-n1.antithesis.svc.cluster.local:9090\"]' > /dev/null
+  grep -A1 'name: IGGY_CLUSTER_JOIN_SEEDS$' "$render" | grep -F '[\"iggy-n0.antithesis.svc.cluster.local:9090\",\"iggy-n1.antithesis.svc.cluster.local:9090\",\"iggy-n2.antithesis.svc.cluster.local:9090\"]' > /dev/null
   grep -A1 'name: IGGY_CLUSTER_JOIN_OPERATION_ID$' "$render" | grep '"18446744073709551615"' > /dev/null
   grep -A4 'name: IGGY_CLUSTER_JOIN_SECRET$' "$render" | grep 'name: "iggy-n3-join"' > /dev/null
   grep -A4 'name: IGGY_CLUSTER_JOIN_SECRET$' "$render" | grep 'key: "secret"' > /dev/null
@@ -680,6 +680,28 @@ validate_dns_cluster() {
     --set-string server.cluster.join.existingSecret.name="" > "$render"
   test "$(grep -c 'name: IGGY_CLUSTER_JOIN_SECRET$' "$render")" -eq 0
   grep -q 'name: IGGY_CLUSTER_JOIN_ENDPOINT$' "$render"
+
+  helm template iggy-n0 "$CHART_DIR" -f "$roster" -f "$join" \
+    --set-json 'server.cluster.nodes=[]' --set server.cluster.selfReplicaId=0 \
+    --set server.cluster.join.existingSecret=null > "$render"
+  grep -q '^    nodes = \[\]$' "$render"
+  grep -A1 'name: IGGY_CONFIG_PATH$' "$render" | grep -F '/etc/iggy/discovery/config.toml' > /dev/null
+  grep -A1 'configMap:$' "$render" | grep 'name: iggy-n0-discovery$' > /dev/null
+  grep -q 'mountPath: /etc/iggy/discovery$' "$render"
+  test "$(grep -c 'name: IGGY_CLUSTER_NODES_' "$render")" -eq 0
+  assert_render_rejected "a roster override during empty discovery" -f "$roster" -f "$join" \
+    --set-json 'server.cluster.nodes=[]' --set 'server.env[0].name=IGGY_CLUSTER_NODES_0_NAME,server.env[0].value=old'
+  assert_render_rejected "an empty static roster" -f "$roster" --set-json 'server.cluster.nodes=[]'
+
+  # Older releases reused on upgrade have no join map.
+  helm template iggy "$CHART_DIR" --set server.cluster.join=null > /dev/null
+  sed '/tcpReplica: 9090/a\          http: 4343' "$CHART_DIR/examples/cluster-3-node.yaml" > "$values"
+  helm template iggy "$CHART_DIR" -f "$values" --set server.cluster.join=null \
+    --set server.ingress.enabled=true --set ui.enabled=true > "$render"
+  grep -q 'containerPort: 4343$' "$render"
+  grep -A1 'port: 3000$' "$render" | grep 'targetPort: http$' > /dev/null
+  grep -q 'value: http://iggy:3000$' "$render"
+  grep -q 'number: 3000$' "$render"
 
   sed '/hostname:/a\        ip: 10.1.1.1' "$roster" > "$values"
   assert_render_rejected "both ip and hostname" -f "$values"
@@ -704,6 +726,10 @@ validate_dns_cluster() {
     --set 'server.env[0].name=IGGY_CLUSTER_NODES_0_IP,server.env[0].value=10.1.1.1'
   assert_render_rejected "a cluster setting override" -f "$roster" \
     --set 'server.env[0].name=IGGY_CLUSTER_NAME,server.env[0].value=other'
+  assert_render_rejected "a cluster auth override" -f "$roster" -f "$join" \
+    --set 'server.env[0].name=IGGY_CLUSTER_AUTH_ENABLED,server.env[0].value=false'
+  assert_render_rejected "a root credential override" -f "$roster" \
+    --set 'server.env[0].name=IGGY_ROOT_USERNAME,server.env[0].value=other'
   assert_render_rejected "a join grant override" -f "$roster" -f "$join" \
     --set 'server.env[0].name=IGGY_CLUSTER_JOIN_SECRET,server.env[0].value=inline'
   helm template iggy-n0 "$CHART_DIR" -f "$roster" \

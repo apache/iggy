@@ -27,6 +27,7 @@ server:
       seeds:
         - iggy-n0.antithesis.svc.cluster.local:9090
         - iggy-n1.antithesis.svc.cluster.local:9090
+        - iggy-n2.antithesis.svc.cluster.local:9090
       existingSecret:
         name: iggy-n3-join
         key: secret

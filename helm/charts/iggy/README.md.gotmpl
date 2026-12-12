@@ -214,8 +214,21 @@ helm upgrade --install iggy-n3 ./helm/charts/iggy -n antithesis \
   --set-string "server.cluster.join.operationId=$OPERATION_ID"
 ```
 
-Check `iggy cluster members`. Admission creates a learner. Promotion is a
-separate management operation. After durable binding, repeat the upgrade with
+List all current voters as seeds so the joiner can reach the primary for its
+first binding. To replace a released slot such as 0 after reconfiguration,
+set `server.cluster.nodes: []` and supply the reserved ID and current seeds.
+For empty discovery the chart mounts a minimal config with `nodes = []`
+through `IGGY_CONFIG_PATH` to clear the embedded roster.
+
+A bound learner can appear in `iggy cluster members` before it saves
+`join.record`. Wait for the new Pod to become Ready before removing the
+Secret reference. Promotion is a separate management operation.
+
+```bash
+kubectl rollout status deployment/iggy-n3 -n antithesis
+```
+
+After the rollout succeeds, repeat the upgrade with
 `--set-string server.cluster.join.existingSecret.name=""`. Keep the same PVC,
 slot, seeds, endpoint, operation ID and shared authentication Secret.
 
@@ -238,10 +251,14 @@ A literal replica listener binds that IP directly. Only disable
 
 ### Upgrades
 
+Literal-IP replicas keep the Service ports in `server.ports`. Named targets
+route to the Pod's roster ports. DNS replicas expose their roster ports
+directly so that other replicas can dial the Service by name.
+
 Remove duplicate names from `server.env` before upgrading. Rendering also
-fails if an entry overrides the chart's cluster name, enabled flag, roster
-variables or active join settings. Configure the roster in
-`server.cluster.nodes` and reference the join grant through
+fails if an entry overrides generated root credentials, Secret-backed
+settings, the cluster name, enabled flag, roster or active join settings.
+Configure the roster in `server.cluster.nodes` and reference the join grant through
 `server.cluster.join.existingSecret`. The chart supplies wildcard addresses
 for listeners omitted from `server.env`. You can still override a listener
 address once, for example with `IGGY_HTTP_ADDRESS`.

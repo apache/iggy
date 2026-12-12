@@ -17,7 +17,7 @@
 
 {{ if .Values.server.ingress.enabled -}}
   {{ $fullName := include "iggy.fullname" . -}}
-  {{ $svcPort := ternary (int (include "iggy.serverPorts" . | fromJson).http) .Values.server.service.port .Values.server.cluster.enabled -}}
+  {{ $svcPort := ternary (int (include "iggy.servicePorts" . | fromJson).http) .Values.server.service.port .Values.server.cluster.enabled -}}
   {{- if and .Values.server.ingress.className (not (semverCompare ">=1.18-0" .Capabilities.KubeVersion.GitVersion)) }}
     {{- if not (hasKey .Values.server.ingress.annotations "kubernetes.io/ingress.class") }}
       {{- $_ := set .Values.server.ingress.annotations "kubernetes.io/ingress.class" .Values.server.ingress.className}}

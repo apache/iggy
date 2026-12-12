@@ -196,8 +196,21 @@ helm upgrade --install iggy-n3 ./helm/charts/iggy -n antithesis \
   --set-string "server.cluster.join.operationId=$OPERATION_ID"
 ```
 
-Check `iggy cluster members`. Admission creates a learner. Promotion is a
-separate management operation. After durable binding, repeat the upgrade with
+List all current voters as seeds so the joiner can reach the primary for its
+first binding. To replace a released slot such as 0 after reconfiguration,
+set `server.cluster.nodes: []` and supply the reserved ID and current seeds.
+For empty discovery the chart mounts a minimal config with `nodes = []`
+through `IGGY_CONFIG_PATH` to clear the embedded roster.
+
+A bound learner can appear in `iggy cluster members` before it saves
+`join.record`. Wait for the new Pod to become Ready before removing the
+Secret reference. Promotion is a separate management operation.
+
+```bash
+kubectl rollout status deployment/iggy-n3 -n antithesis
+```
+
+After the rollout succeeds, repeat the upgrade with
 `--set-string server.cluster.join.existingSecret.name=""`. Keep the same PVC,
 slot, seeds, endpoint, operation ID and shared authentication Secret.
 
@@ -220,10 +233,14 @@ A literal replica listener binds that IP directly. Only disable
 
 ### Upgrades
 
+Literal-IP replicas keep the Service ports in `server.ports`. Named targets
+route to the Pod's roster ports. DNS replicas expose their roster ports
+directly so that other replicas can dial the Service by name.
+
 Remove duplicate names from `server.env` before upgrading. Rendering also
-fails if an entry overrides the chart's cluster name, enabled flag, roster
-variables or active join settings. Configure the roster in
-`server.cluster.nodes` and reference the join grant through
+fails if an entry overrides generated root credentials, Secret-backed
+settings, the cluster name, enabled flag, roster or active join settings.
+Configure the roster in `server.cluster.nodes` and reference the join grant through
 `server.cluster.join.existingSecret`. The chart supplies wildcard addresses
 for listeners omitted from `server.env`. You can still override a listener
 address once, for example with `IGGY_HTTP_ADDRESS`.
@@ -641,11 +658,11 @@ pre-commit install
 | server.cluster.auth.existingSecret.sharedSecretKey | string | `"clusterSharedSecret"` | Key inside that Secret holding the active shared secret |
 | server.cluster.auth.previousSharedSecret | string | `""` | Retiring key, accepted for verification only while a rotation is in flight. Leave empty outside a rotation. |
 | server.cluster.auth.sharedSecret | string | `""` | Cluster-wide pre-shared key, at least 32 bytes of CSPRNG output, byte-identical on every node. Ignored when `existingSecret.name` is set. |
-| server.cluster.enabled | bool | `false` | Enable cluster (VSR consensus) mode. One Helm release per node: every release shares the same `nodes` roster and overrides only `selfReplicaId`. See the Cluster Mode section of the chart README. |
-| server.cluster.join.enabled | bool | `false` | Run an already admitted replica outside the discovery roster. |
+| server.cluster.enabled | bool | `false` | Enable cluster (VSR consensus) mode with one release per node. Initial voters share the same `nodes` roster and override only `selfReplicaId`. See the Cluster Mode section of the chart README. |
+| server.cluster.join.enabled | bool | `false` | Run an already admitted replica outside the discovery roster. Set nodes to [] when rejoining a released slot through reconfigured voters. |
 | server.cluster.join.endpoint | string | `""` | Admitted host:port or [IPv6]:port. |
 | server.cluster.join.existingSecret.key | string | `"secret"` | Key holding the admission secret. |
-| server.cluster.join.existingSecret.name | string | `""` | Secret for first binding. Omit after binding on a retained PVC. |
+| server.cluster.join.existingSecret.name | string | `""` | Secret for first binding. Omit only after the joiner is Ready on a retained PVC. |
 | server.cluster.join.operationId | string | `""` | Admission operation ID as a quoted decimal string. |
 | server.cluster.join.seeds | list | `[]` | Replica endpoints of the seeds in connection order. |
 | server.cluster.name | string | `"iggy-cluster"` | Cluster name, byte-identical on every node. Hashed into the on-disk cluster id on first boot, so changing it later means starting from an empty data directory. |

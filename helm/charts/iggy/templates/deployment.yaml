@@ -22,7 +22,8 @@
   {{- if gt (int .Values.server.replicaCount) 1 }}
     {{- fail "server.replicaCount > 1 is refused: the replicas share one PVC at one subPath and one advertised address, so they would run as independent servers writing the same data directory, and the server takes no lock against that. Run cluster mode instead: one release per node, each with server.cluster.enabled and its own server.cluster.selfReplicaId. See the Cluster Mode section of the chart README." }}
   {{- end }}
-  {{- if and .Values.server.cluster.join.enabled (not .Values.server.cluster.enabled) }}
+  {{- $join := .Values.server.cluster.join | default dict }}
+  {{- if and $join.enabled (not .Values.server.cluster.enabled) }}
     {{- fail "server.cluster.join requires server.cluster.enabled" }}
   {{- end }}
   {{- if .Values.server.cluster.enabled }}
@@ -30,6 +31,20 @@
   {{- end }}
   {{- include "iggy.validateSecrets" . }}
   {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- $emptyDiscovery := and $join.enabled (empty .Values.server.cluster.nodes) }}
+  {{- if $emptyDiscovery }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "iggy.fullname" . }}-discovery
+  labels:
+    {{- include "iggy.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    [cluster]
+    nodes = []
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -149,18 +164,31 @@ spec:
                   key: password
   {{- end }}{{- end}}
   {{- $env := dict }}
+  {{- if or .Values.server.users.root.existingSecret.name .Values.server.users.root.createSecret }}
+    {{- $_ := set $env "IGGY_ROOT_USERNAME" true }}
+    {{- $_ := set $env "IGGY_ROOT_PASSWORD" true }}
+  {{- end }}
+  {{- if $emptyDiscovery }}
+    {{- $_ := set $env "IGGY_CONFIG_PATH" true }}
+            - name: IGGY_CONFIG_PATH
+              value: /etc/iggy/discovery/config.toml
+  {{- end }}
   {{- $clusterEnv := "" }}
   {{- if .Values.server.cluster.enabled }}
     {{- $clusterEnv = include "iggy.clusterEnv" . }}
-    {{- range $clusterEnv | fromYamlArray }}
+  {{- end }}
+  {{- $secretEnv := include "iggy.secretEnv" . | trim }}
+  {{- range list $clusterEnv $secretEnv }}
+    {{- range . | fromYamlArray }}
       {{- $_ := set $env .name true }}
     {{- end }}
   {{- end }}
   {{- $declaredInEnv := false }}
   {{- range .Values.server.env }}
     {{- $rosterAddress := and $.Values.server.cluster.enabled (regexMatch "^IGGY_CLUSTER_NODES_[0-9]+_(IP|HOSTNAME)$" .name) }}
-    {{- $grant := and $.Values.server.cluster.join.enabled (eq .name "IGGY_CLUSTER_JOIN_SECRET") }}
-    {{- if or (hasKey $env .name) $rosterAddress $grant }}
+    {{- $grant := and $join.enabled (eq .name "IGGY_CLUSTER_JOIN_SECRET") }}
+    {{- $discovery := and $emptyDiscovery (hasPrefix "IGGY_CLUSTER_NODES_" .name) }}
+    {{- if or (hasKey $env .name) $rosterAddress $grant $discovery }}
       {{- fail (printf "duplicate or chart-managed server.env variable %s" .name) }}
     {{- end }}
     {{- $_ := set $env .name true }}
@@ -184,7 +212,7 @@ spec:
   {{- if $clusterEnv }}
             {{- $clusterEnv | nindent 12 }}
   {{- end }}
-  {{- with (include "iggy.secretEnv" . | trim) }}
+  {{- with $secretEnv }}
             {{- . | nindent 12 }}
   {{- end }}
   {{- range $transport := list "http" "tcp" "quic" "websocket" }}
@@ -204,6 +232,11 @@ spec:
             - name: iggy-server-data
               mountPath: /app/local_data
               subPath: {{ ternary "root" (printf "%s/root" .Values.server.persistence.subPath) (empty .Values.server.persistence.subPath) }}
+  {{- if $emptyDiscovery }}
+            - name: discovery
+              mountPath: /etc/iggy/discovery
+              readOnly: true
+  {{- end }}
   {{- with .Values.server.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
   {{- end }}
@@ -243,6 +276,11 @@ spec:
             claimName: {{ if .Values.server.persistence.existingClaim }}{{ .Values.server.persistence.existingClaim }}{{- else }}{{ template "iggy.fullname" . }}{{- end }}
   {{- else }}
           emptyDir: {}
+  {{- end }}
+  {{- if $emptyDiscovery }}
+        - name: discovery
+          configMap:
+            name: {{ include "iggy.fullname" . }}-discovery
   {{- end }}
   {{- with .Values.server.extraVolumes }}
         {{- toYaml . | nindent 8 }}
@@ -306,7 +344,7 @@ spec:
   {{- if .Values.ui.server.endpoint }}
               value: {{ .Values.ui.server.endpoint }}
   {{- else }}
-              value: http://{{ include "iggy.fullname" . }}:{{ int (include "iggy.serverPorts" . | fromJson).http }}{{- end }}
+              value: http://{{ include "iggy.fullname" . }}:{{ int (include "iggy.servicePorts" . | fromJson).http }}{{- end }}
     {{- with .Values.ui.env }}
           {{ . | toYaml | nindent 10 }}
     {{- end }}

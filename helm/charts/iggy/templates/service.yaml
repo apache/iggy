@@ -16,7 +16,7 @@
 # under the License.
 
 {{ if .Values.server.enabled }}
-  {{- $ports := include "iggy.serverPorts" . | fromJson }}
+  {{- $ports := include "iggy.servicePorts" . | fromJson }}
 apiVersion: v1
 kind: Service
 metadata:

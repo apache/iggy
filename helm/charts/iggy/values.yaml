@@ -154,8 +154,8 @@ server:
       decodingSecretKey: jwtDecodingSecret
 
   cluster:
-    # -- Enable cluster (VSR consensus) mode. One Helm release per node: every
-    # release shares the same `nodes` roster and overrides only `selfReplicaId`.
+    # -- Enable cluster (VSR consensus) mode with one release per node. Initial
+    # voters share the same `nodes` roster and override only `selfReplicaId`.
     # See the Cluster Mode section of the chart README.
     enabled: false
     # -- Cluster name, byte-identical on every node. Hashed into the on-disk
@@ -168,7 +168,8 @@ server:
     # the Pod owns that IP. DNS members use the Pod network by default.
     requireHostNetwork: true
     join:
-      # -- Run an already admitted replica outside the discovery roster.
+      # -- Run an already admitted replica outside the discovery roster. Set nodes
+      # to [] when rejoining a released slot through reconfigured voters.
       enabled: false
       # -- Replica endpoints of the seeds in connection order.
       seeds: []
@@ -177,7 +178,7 @@ server:
       # -- Admission operation ID as a quoted decimal string.
       operationId: ""
       existingSecret:
-        # -- Secret for first binding. Omit after binding on a retained PVC.
+        # -- Secret for first binding. Omit only after the joiner is Ready on a retained PVC.
         name: ""
         # -- Key holding the admission secret.
         key: secret
