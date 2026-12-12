@@ -18,22 +18,28 @@
 //! External authentication callout.
 //!
 //! When enabled, the server POSTs credential and connection metadata to an
-//! external HTTP service during login. The service decides whether to map the
-//! caller to a pre-provisioned Iggy user (by username) or deny the login.
+//! external HTTP service during login: a username and password, or a personal
+//! access token, for each kind `credential_types` lists. The service decides
+//! whether to map the caller to a pre-provisioned Iggy user (by username) or
+//! deny the login.
 //!
-//! Per-thread in-flight callouts are capped at [`ExternalAuthConfig::max_concurrent_callouts`]
-//! via [`CalloutGuard`]. There is no per-client rate limit: operators should
+//! Per-thread in-flight callouts of each credential type are capped at
+//! [`ExternalAuthConfig::max_concurrent_callouts`] via [`CalloutGuard`]. There is no per-client rate limit: operators should
 //! rate-limit brute-force attempts at the network layer or inside the
 //! external auth service itself.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::thread::LocalKey;
+use std::time::{Duration, Instant};
 
-use configs::external_auth::ExternalAuthConfig;
+use configs::external_auth::{ExternalAuthConfig, ExternalAuthCredentialType};
 use futures::StreamExt;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+
+use crate::dispatch::login_error::LoginRegisterError;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 1_048_576;
 
@@ -41,33 +47,149 @@ const MAX_RESPONSE_BODY_BYTES: usize = 1_048_576;
 /// callout body.
 const MAX_CREDENTIAL_BYTES: usize = 8_192;
 
+/// Shortest gap between two warnings about refused callouts of one kind.
+/// Each shard thread keeps its own gap.
+const REFUSAL_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
 thread_local! {
     // Lazily built per shard thread. `preflight` probes the build at boot
     // so a missing CA store fails startup, not the first login.
     static HTTP_CLIENT: RefCell<Option<cyper::Client>> = const { RefCell::new(None) };
 
-    static IN_FLIGHT_CALLOUTS: Cell<u32> = const { Cell::new(0) };
+    // Counted apart: a random token costs the sender no Argon2 wait, so a
+    // flood of them must not take the slots of password logins.
+    static IN_FLIGHT_PASSWORD_CALLOUTS: Cell<u32> = const { Cell::new(0) };
+    static IN_FLIGHT_TOKEN_CALLOUTS: Cell<u32> = const { Cell::new(0) };
+
+    // A client that is not signed in reaches both refusals with random
+    // tokens, so an unthrottled warning lets it flood the log.
+    static NOT_PRIMARY_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+    static OVERLOADED_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
 }
 
+/// Why a node answered a login retryable instead of calling out.
+#[derive(Debug, Clone, Copy)]
+pub enum CalloutRefusal {
+    NotPrimary,
+    Overloaded(u32),
+}
+
+impl CalloutRefusal {
+    const fn throttle(self) -> &'static LocalKey<Cell<WarnThrottle>> {
+        match self {
+            Self::NotPrimary => &NOT_PRIMARY_WARN,
+            Self::Overloaded(_) => &OVERLOADED_WARN,
+        }
+    }
+}
+
+impl fmt::Display for CalloutRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPrimary => {
+                f.write_str("node is not a metadata primary that applied its inherited log")
+            }
+            Self::Overloaded(in_flight) => write!(f, "{in_flight} callouts already in flight"),
+        }
+    }
+}
+
+/// Log a refused callout. The first refusal of each kind in an interval
+/// gets a `warn!` with the count of refusals logged at `debug!` since the
+/// previous warning. A retryable answer gives the client no reason, so this
+/// line is the only place where an operator sees it.
+pub fn log_callout_refusal(
+    refusal: CalloutRefusal,
+    credential_type: ExternalAuthCredentialType,
+    transport_client_id: Option<u128>,
+) {
+    let throttle = refusal.throttle();
+    let mut state = throttle.get();
+    let due = state.record(Instant::now(), REFUSAL_WARN_INTERVAL);
+    throttle.set(state);
+    if let Some(suppressed) = due {
+        tracing::warn!(
+            transport_client_id,
+            credential_type = %credential_type,
+            reason = %refusal,
+            suppressed,
+            "external auth callout refused"
+        );
+    } else {
+        tracing::debug!(
+            transport_client_id,
+            credential_type = %credential_type,
+            reason = %refusal,
+            "external auth callout refused"
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WarnThrottle {
+    last_warned_at: Option<Instant>,
+    suppressed: u64,
+}
+
+impl WarnThrottle {
+    const fn new() -> Self {
+        Self {
+            last_warned_at: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, now: Instant, interval: Duration) -> Option<u64> {
+        if self
+            .last_warned_at
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last_warned_at = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// One in-flight callout slot. [`callout_external_auth`] takes it by value.
+///
+/// The binary path takes the slot before the primary gate on every shard,
+/// because a random token costs no Argon2 wait and the cap must stop a flood
+/// before it reaches the bounded shard-0 inbox. On shard 0 the gate is a sync
+/// read, so a backup holds the slot across no await. The HTTP path runs on
+/// shard 0 and checks the gate before it takes the slot.
 #[derive(Debug)]
-struct CalloutGuard;
+pub struct CalloutGuard {
+    in_flight: &'static LocalKey<Cell<u32>>,
+}
 
 impl CalloutGuard {
-    fn acquire(max: u32) -> Result<Self, ExternalAuthError> {
-        IN_FLIGHT_CALLOUTS.with(|c| {
-            let current = c.get();
-            if current >= max {
-                return Err(ExternalAuthError::Overloaded(current));
-            }
-            c.set(current + 1);
-            Ok(Self)
-        })
+    /// Take a slot for `credential_type` on this shard thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CalloutRefusal::Overloaded`] when `max` slots are in use.
+    pub fn acquire(
+        credential_type: ExternalAuthCredentialType,
+        max: u32,
+    ) -> Result<Self, CalloutRefusal> {
+        let in_flight = match credential_type {
+            ExternalAuthCredentialType::UsernamePassword => &IN_FLIGHT_PASSWORD_CALLOUTS,
+            ExternalAuthCredentialType::PersonalAccessToken => &IN_FLIGHT_TOKEN_CALLOUTS,
+        };
+        let current = in_flight.get();
+        if current >= max {
+            return Err(CalloutRefusal::Overloaded(current));
+        }
+        in_flight.set(current + 1);
+        Ok(Self { in_flight })
     }
 }
 
 impl Drop for CalloutGuard {
     fn drop(&mut self) {
-        IN_FLIGHT_CALLOUTS.with(|c| c.set(c.get() - 1));
+        self.in_flight.set(self.in_flight.get() - 1);
     }
 }
 
@@ -121,7 +243,8 @@ pub struct ExternalAuthRequest<'a> {
 ///
 /// Internally tagged on `"type"` so each variant carries exactly the fields
 /// it needs. Future credential kinds (bearer tokens, client certificates)
-/// add a variant here without touching the request envelope.
+/// add a variant here without touching the request envelope. The tag matches
+/// the `ExternalAuthCredentialType` that gates the variant.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Credentials<'a> {
@@ -130,6 +253,31 @@ pub enum Credentials<'a> {
         #[serde(serialize_with = "serialize_secret")]
         password: &'a SecretString,
     },
+    PersonalAccessToken {
+        #[serde(serialize_with = "serialize_secret")]
+        token: &'a SecretString,
+    },
+}
+
+impl Credentials<'_> {
+    pub(crate) const fn credential_type(&self) -> ExternalAuthCredentialType {
+        match self {
+            Self::UsernamePassword { .. } => ExternalAuthCredentialType::UsernamePassword,
+            Self::PersonalAccessToken { .. } => ExternalAuthCredentialType::PersonalAccessToken,
+        }
+    }
+
+    /// Terminal error for a login whose credential the callout rejects. It
+    /// matches the error of a local rejection of the same credential kind, so
+    /// a deny or terminal failure from the primary's callout looks like a
+    /// local rejection. Backups, view changes and an unavailable service
+    /// answer retryable instead.
+    pub(crate) const fn rejection(&self) -> LoginRegisterError {
+        match self {
+            Self::UsernamePassword { .. } => LoginRegisterError::InvalidCredentials,
+            Self::PersonalAccessToken { .. } => LoginRegisterError::InvalidToken,
+        }
+    }
 }
 
 fn default_deny_reason() -> String {
@@ -171,9 +319,6 @@ pub enum ExternalAuthError {
     /// too large). Distinguished from `BadResponse` so callers/logs can tell
     /// which side was at fault.
     BadRequest(String),
-    /// Too many concurrent callouts on this shard thread. The caller must
-    /// return a retryable error so the SDK retries after backoff.
-    Overloaded(u32),
 }
 
 impl ExternalAuthError {
@@ -183,7 +328,7 @@ impl ExternalAuthError {
     pub const fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::Overloaded(_) | Self::Timeout | Self::HttpError(_) | Self::ServiceUnavailable(_)
+            Self::Timeout | Self::HttpError(_) | Self::ServiceUnavailable(_)
         )
     }
 }
@@ -201,9 +346,6 @@ impl fmt::Display for ExternalAuthError {
             Self::Timeout => write!(f, "external auth callout timed out"),
             Self::BadResponse(msg) => write!(f, "external auth bad response: {msg}"),
             Self::BadRequest(msg) => write!(f, "external auth bad request: {msg}"),
-            Self::Overloaded(n) => {
-                write!(f, "too many concurrent ext-auth callouts ({n})")
-            }
         }
     }
 }
@@ -250,22 +392,28 @@ pub fn preflight(config: &ExternalAuthConfig) -> Result<(), crate::server_error:
     Ok(())
 }
 
-fn validate_credential_size(credentials: &Credentials<'_>) -> Result<(), ExternalAuthError> {
-    match credentials {
+/// Reject a credential that is too large to send to the service.
+///
+/// # Errors
+///
+/// Returns [`ExternalAuthError::BadRequest`] when the username or the secret
+/// is longer than the limit.
+pub fn validate_credential_size(credentials: &Credentials<'_>) -> Result<(), ExternalAuthError> {
+    let secret = match credentials {
         Credentials::UsernamePassword { username, password } => {
-            if username.len() > MAX_CREDENTIAL_BYTES {
-                return Err(ExternalAuthError::BadRequest(format!(
-                    "username too large ({} bytes, limit {MAX_CREDENTIAL_BYTES})",
-                    username.len()
-                )));
-            }
-            let password_len = password.expose_secret().len();
-            if password_len > MAX_CREDENTIAL_BYTES {
-                return Err(ExternalAuthError::BadRequest(format!(
-                    "credential too large ({password_len} bytes, limit {MAX_CREDENTIAL_BYTES})",
-                )));
-            }
+            check_credential_len("username", username.len())?;
+            password
         }
+        Credentials::PersonalAccessToken { token } => token,
+    };
+    check_credential_len("credential", secret.expose_secret().len())
+}
+
+fn check_credential_len(label: &str, len: usize) -> Result<(), ExternalAuthError> {
+    if len > MAX_CREDENTIAL_BYTES {
+        return Err(ExternalAuthError::BadRequest(format!(
+            "{label} too large ({len} bytes, limit {MAX_CREDENTIAL_BYTES})"
+        )));
     }
     Ok(())
 }
@@ -294,7 +442,8 @@ fn validate_decision(
     }
 }
 
-/// Call the external auth service and parse the response.
+/// Call the external auth service and parse the response. `_slot` stays
+/// held until the round trip ends.
 ///
 /// # Errors
 ///
@@ -303,10 +452,10 @@ fn validate_decision(
 pub async fn callout_external_auth(
     config: &ExternalAuthConfig,
     request: ExternalAuthRequest<'_>,
+    _slot: CalloutGuard,
 ) -> Result<ValidatedDecision, ExternalAuthError> {
     validate_credential_size(&request.credentials)?;
 
-    let _guard = CalloutGuard::acquire(config.max_concurrent_callouts)?;
     let client = get_http_client()?;
     let timeout = config.timeout.get_duration();
 
@@ -388,6 +537,8 @@ pub fn validate_provisioned_account(
 }
 
 /// Why a pre-provisioned account was rejected during external verification.
+/// Logged for debugging. The caller maps every variant except
+/// `CredentialChanged` to the terminal rejection of the credential kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountRejection {
     NotFound,
@@ -410,7 +561,8 @@ impl std::fmt::Display for AccountRejection {
 }
 
 /// Resolve an externally authenticated username to a pre-provisioned Iggy
-/// user and log the reason for a refused account.
+/// user and log the reason for a refused account. The caller picks the wire
+/// error from the credential kind.
 ///
 /// # Errors
 /// Returns the account policy that refused the login.
@@ -493,6 +645,51 @@ mod tests {
         assert_eq!(creds["username"], "alice");
         assert_eq!(creds["password"], "s3cret");
         assert_eq!(creds.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn given_each_credential_when_serialized_should_tag_with_gating_type_name() {
+        let secret = SecretString::from("s3cret".to_owned());
+        let cases = [
+            (
+                Credentials::UsernamePassword {
+                    username: "alice",
+                    password: &secret,
+                },
+                ExternalAuthCredentialType::UsernamePassword,
+                serde_json::json!({
+                    "type": "username_password",
+                    "username": "alice",
+                    "password": "s3cret",
+                }),
+            ),
+            (
+                Credentials::PersonalAccessToken { token: &secret },
+                ExternalAuthCredentialType::PersonalAccessToken,
+                serde_json::json!({"type": "personal_access_token", "token": "s3cret"}),
+            ),
+        ];
+        for (credentials, credential_type, expected) in cases {
+            let val = serde_json::to_value(&credentials).unwrap();
+            assert_eq!(val, expected);
+            assert_eq!(credentials.credential_type(), credential_type);
+            assert_eq!(val["type"], credential_type.to_string());
+        }
+    }
+
+    #[test]
+    fn given_oversized_token_when_validating_size_should_reject() {
+        let token = SecretString::from("x".repeat(MAX_CREDENTIAL_BYTES + 1));
+        let err = validate_credential_size(&Credentials::PersonalAccessToken { token: &token })
+            .unwrap_err();
+        assert!(matches!(err, ExternalAuthError::BadRequest(_)));
+    }
+
+    #[test]
+    fn given_debug_format_when_credentials_carry_token_should_redact() {
+        let token = SecretString::from("pat-secret".to_owned());
+        let rendered = format!("{:?}", Credentials::PersonalAccessToken { token: &token });
+        assert!(!rendered.contains("pat-secret"));
     }
 
     // ── response deserialization: allow ──────────────────────────────
@@ -658,28 +855,48 @@ mod tests {
     #[test]
     fn given_guard_at_capacity_when_acquired_should_return_overloaded() {
         const CAP: u32 = 4;
-        IN_FLIGHT_CALLOUTS.with(|c| c.set(0));
+        const TOKEN: ExternalAuthCredentialType = ExternalAuthCredentialType::PersonalAccessToken;
 
         let mut guards = Vec::with_capacity(CAP as usize);
         for _ in 0..CAP {
-            guards.push(CalloutGuard::acquire(CAP).expect("acquire must succeed below cap"));
+            guards.push(CalloutGuard::acquire(TOKEN, CAP).expect("acquire must succeed below cap"));
         }
 
-        let err = CalloutGuard::acquire(CAP).unwrap_err();
-        assert!(matches!(err, ExternalAuthError::Overloaded(_)));
-        assert!(err.is_transient());
-        assert!(err.to_string().contains("too many concurrent"));
+        let err = CalloutGuard::acquire(TOKEN, CAP).unwrap_err();
+        assert!(matches!(err, CalloutRefusal::Overloaded(CAP)));
+
+        let _password = CalloutGuard::acquire(ExternalAuthCredentialType::UsernamePassword, CAP)
+            .expect("token callouts must not take password slots");
 
         // Drop one guard and verify the next acquire succeeds.
         guards.pop();
-        let _recovered = CalloutGuard::acquire(CAP).expect("acquire must succeed after drop");
+        let _recovered =
+            CalloutGuard::acquire(TOKEN, CAP).expect("acquire must succeed after drop");
 
         drop(guards);
     }
 
     #[test]
+    fn given_refusals_within_interval_when_recorded_should_warn_once_and_count_the_rest() {
+        const INTERVAL: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let mut throttle = WarnThrottle::new();
+
+        assert_eq!(throttle.record(start, INTERVAL), Some(0));
+        assert_eq!(
+            throttle.record(start + Duration::from_secs(1), INTERVAL),
+            None
+        );
+        assert_eq!(
+            throttle.record(start + Duration::from_secs(9), INTERVAL),
+            None
+        );
+        assert_eq!(throttle.record(start + INTERVAL, INTERVAL), Some(2));
+        assert_eq!(throttle.record(start + INTERVAL * 2, INTERVAL), Some(0));
+    }
+
+    #[test]
     fn given_transient_errors_when_checked_should_report_transient() {
-        assert!(ExternalAuthError::Overloaded(64).is_transient());
         assert!(ExternalAuthError::Timeout.is_transient());
         assert!(ExternalAuthError::HttpError("connection refused".to_owned()).is_transient());
         assert!(ExternalAuthError::ServiceUnavailable(503).is_transient());

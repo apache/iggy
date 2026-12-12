@@ -29,8 +29,10 @@
 //! hide which node actually served the register.
 
 use iggy::prelude::*;
-use integration::harness::TestHarness;
+use integration::harness::ext_auth_server::ExtAuthServer;
+use integration::harness::{TestHarness, TestServerConfig};
 use integration::iggy_harness;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -380,5 +382,47 @@ async fn given_a_backup_when_auto_login_dials_it_should_settle_on_the_leader(
         polled.messages.len(),
         1,
         "the produced message must poll back"
+    );
+}
+
+/// Only the primary calls the external auth service. With tokens forwarded,
+/// a backup cannot tell a mistyped token from one the service accepts, so it
+/// answers retryable. A client that is not signed in cannot look up the
+/// primary, so it replays at the same backup until its deadline.
+#[tokio::test]
+async fn given_a_backup_with_forwarded_tokens_when_an_unknown_pat_arrives_should_answer_retryable()
+{
+    let ext_server = ExtAuthServer::start().await;
+    let envs = HashMap::from([
+        ("IGGY_EXTERNAL_AUTH_ENABLED".to_owned(), "true".to_owned()),
+        ("IGGY_EXTERNAL_AUTH_URL".to_owned(), ext_server.url()),
+        (
+            "IGGY_EXTERNAL_AUTH_CREDENTIAL_TYPES".to_owned(),
+            "[username_password, personal_access_token]".to_owned(),
+        ),
+        ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "0..1".to_owned()),
+    ]);
+    let mut harness = TestHarness::builder()
+        .server(TestServerConfig::builder().extra_envs(envs).build())
+        .cluster_nodes(3)
+        .build()
+        .expect("build harness");
+    harness.start().await.expect("start cluster");
+
+    let address = backup_address(&harness).await;
+    let client = connect_without_login(address).await;
+    let error = client
+        .login_with_personal_access_token("not-a-token-anyone-issued")
+        .await
+        .expect_err("a backup must not accept an unknown token");
+    assert_eq!(
+        error.as_code(),
+        IggyError::TransientNotAccepted.as_code(),
+        "a backup must answer an unknown forwarded token as retryable, got {error}"
+    );
+    assert_eq!(
+        ext_server.request_count(),
+        0,
+        "a backup must not call the external auth service"
     );
 }
