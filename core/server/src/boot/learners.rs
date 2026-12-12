@@ -36,14 +36,14 @@ pub(in crate::boot) struct LearnerSync {
     /// This node's own learner entry when it runs outside the roster. Its own
     /// admission may not have reached its metadata yet.
     own: Option<Learner>,
-    join_peers: Option<(u64, Vec<DirectoryPeer>)>,
+    join_peers: Option<(u64, u32, Vec<DirectoryPeer>)>,
     attempted: Cell<Option<(u64, u64)>>,
 }
 
 impl LearnerSync {
     pub(in crate::boot) const fn new(
         own: Option<Learner>,
-        join_peers: Option<(u64, Vec<DirectoryPeer>)>,
+        join_peers: Option<(u64, u32, Vec<DirectoryPeer>)>,
     ) -> Self {
         Self {
             own,
@@ -77,7 +77,7 @@ impl LearnerSync {
             for admission in inner.cluster.bound_nodes() {
                 let slot = admission.slot.get();
                 if slot != self_node
-                    && let Some(endpoint) = admission.endpoint.replica_endpoint()
+                    && let Some(endpoint) = admission.endpoint.replica_target()
                 {
                     peers.push(DirectoryPeer {
                         slot,
@@ -124,10 +124,10 @@ impl LearnerSync {
                 return;
             }
         }
-        if let Some((admission, peers)) = &self.join_peers
+        if let Some((admission, join_released, peers)) = &self.join_peers
             && revision < *admission
         {
-            bus.set_directory_peers(peers.clone());
+            bus.set_placement_directory(peers.clone(), *join_released);
             return;
         }
         bus.set_placement_directory(directory_peers, released);

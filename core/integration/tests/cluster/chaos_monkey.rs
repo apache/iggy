@@ -251,6 +251,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use aws_lc_rs::digest::{Context, SHA256};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use iggy::prelude::*;
@@ -261,7 +262,6 @@ use integration::harness::{
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use ring::digest::{Context, SHA256};
 use serde::Serialize;
 use serde_json::json;
 use serial_test::parallel;

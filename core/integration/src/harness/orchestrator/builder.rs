@@ -325,7 +325,12 @@ fn build_servers(
 
     let node_count = cluster_node_count.unwrap_or_else(default_cluster_node_count);
 
-    if node_count == 1 {
+    // A one-voter cluster still needs its roster and replica listener to admit learners.
+    let cluster_enabled = config
+        .extra_envs
+        .get("IGGY_CLUSTER_ENABLED")
+        .is_some_and(|value| value == "true");
+    if node_count == 1 && !cluster_enabled {
         if peer_relays {
             return Err(TestBinaryError::InvalidState {
                 message: "peer_relays needs a cluster, but the harness has a single node"
@@ -348,7 +353,7 @@ fn build_servers(
         });
     }
 
-    // Multi-node cluster: pre-reserve all ports
+    // Cluster: pre-reserve all ports
     let cluster_ports = ClusterPortReserver::reserve(node_count, config.ip_kind, &config)?;
     let all_addrs = cluster_ports.all_addresses();
     let cluster_name = format!("test-cluster-{}", Uuid::new_v4());

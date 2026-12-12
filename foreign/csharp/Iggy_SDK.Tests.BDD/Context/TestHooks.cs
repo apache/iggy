@@ -29,13 +29,6 @@ public class TestHooks
         _context = context;
     }
 
-    [BeforeScenario]
-    public void BeforeScenario()
-    {
-        _context.LastRawResponse = null;
-        _context.LastRawError = null;
-    }
-
     [AfterScenario]
     public void AfterScenario()
     {
@@ -43,15 +36,5 @@ public class TestHooks
         {
             try { _context.IggyClient.Dispose(); } catch { /* best-effort cleanup */ }
         }
-    }
-
-    [BeforeFeature]
-    public static void BeforeFeature()
-    {
-    }
-
-    [AfterFeature]
-    public static void AfterFeature()
-    {
     }
 }
