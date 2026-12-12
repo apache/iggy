@@ -19,6 +19,7 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { getTestClient } from './test-client.utils.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
+import { ResponseError } from '../wire/error.utils.js';
 
 describe('e2e -> raw', async () => {
 
@@ -75,7 +76,8 @@ describe('e2e -> raw', async () => {
   it('e2e -> raw::vendorCodeRejectedByServer', async () => {
     await assert.rejects(
       () => c.sendBinaryRequest(VENDOR_CODE, Buffer.alloc(0)),
-      /code: 3, message: Invalid command/
+      (error: unknown) => error instanceof ResponseError && error.fromServer &&
+        error.commandCode === VENDOR_CODE && /code: 3, message: Invalid command/.test(error.message)
     );
 
     // The rejection is request-level, so the connection stays usable.

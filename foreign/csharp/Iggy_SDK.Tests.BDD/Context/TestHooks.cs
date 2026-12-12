@@ -37,14 +37,4 @@ public class TestHooks
             try { _context.IggyClient.Dispose(); } catch { /* best-effort cleanup */ }
         }
     }
-
-    [BeforeFeature]
-    public static void BeforeFeature()
-    {
-    }
-
-    [AfterFeature]
-    public static void AfterFeature()
-    {
-    }
 }

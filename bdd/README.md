@@ -40,7 +40,6 @@ bdd/
 ├── docker-compose.yml          # Base: SDK test clients (always included)
 ├── docker-compose.server.yml   # Single iggy-server test setup
 ├── docker-compose.coverage.yml # Coverage collection overlay
-├── Dockerfile                  # Debug build of Iggy server
 └── README.md
 ```
 
@@ -52,6 +51,9 @@ bdd/
 # Usage: ../scripts/run-bdd-tests.sh [--coverage] <sdk> [feature]
 #   sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean  (default: all)
 #   feature: deferred_polling | all  (default: all)
+
+# Build the server and the CLI that every suite runs against
+cargo build --bin iggy-server --bin iggy
 
 # Run all features for all SDKs
 ../scripts/run-bdd-tests.sh all
@@ -69,9 +71,6 @@ bdd/
 # Run only deferred_polling feature for Rust SDK
 ../scripts/run-bdd-tests.sh rust deferred_polling
 
-# Every suite runs against iggy-server. Build the binaries first:
-#   cargo build --bin iggy-server --bin iggy
-
 # Clean up Docker resources
 ../scripts/run-bdd-tests.sh clean
 ```
@@ -79,7 +78,8 @@ bdd/
 ### Requirements
 
 - Docker and Docker Compose
-- The tests build the latest Iggy server from source in debug mode for faster compilation
+- Debug builds of `iggy-server` and `iggy` in `target/debug/`. The server image copies both binaries and builds nothing.
+  `IGGY_SERVER_PATH` and `IGGY_CLI_PATH` select other builds.
 
 ### How it Works
 
