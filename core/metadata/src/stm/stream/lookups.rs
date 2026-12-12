@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{PollMetadata, PollTarget, find_partition};
+use super::{PollMetadata, PollTarget, Topic, find_partition};
 use crate::stm::cluster::{AdmissionRecord, ClusterState};
+use crate::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember};
 use crate::stm::shadow::{RetiredOrigin, ShadowTopic};
 use crate::stm::stream::CommittedRoute;
 use crate::stm::stream::MoveRecord;
@@ -58,6 +59,111 @@ pub struct GeoLinkHolder {
     pub group_id: u32,
     /// The `geo.origin` of the peer, from the group's name.
     pub origin: String,
+}
+
+struct PollLookup<'a> {
+    stream_id: usize,
+    topic_id: usize,
+    topic: &'a Topic,
+    group: Option<(&'a ConsumerGroup, &'a ConsumerGroupMember)>,
+    client_id: u128,
+    blocked: bool,
+}
+
+impl<'a> PollLookup<'a> {
+    fn resolve(
+        inner: &'a StreamsInner,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        wire_group_id: Option<&WireIdentifier>,
+        client_id: u128,
+    ) -> Result<Self, (Option<u64>, PollTarget)> {
+        let missing = if wire_group_id.is_some() {
+            PollTarget::NotOwned
+        } else {
+            PollTarget::NotFound
+        };
+        let Some((stream_id, topic_id, topic)) =
+            inner.resolve_stream_id(stream_id).and_then(|stream_id| {
+                let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
+                let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+                Some((stream_id, topic_id, topic))
+            })
+        else {
+            return Err((None, missing));
+        };
+        let group = match wire_group_id {
+            Some(wire_id) => {
+                let group = topic
+                    .resolve_group_id(wire_id)
+                    .and_then(|id| topic.consumer_groups.get(&id));
+                let member = group.and_then(|group| {
+                    group
+                        .members
+                        .iter()
+                        .find(|(_, member)| member.client_id == client_id)
+                });
+                let (Some(group), Some((_, member))) = (group, member) else {
+                    return Err((group.map(|group| group.id), missing));
+                };
+                Some((group.as_ref(), member))
+            }
+            None => None,
+        };
+        let group_id = group.map(|(group, _)| group.id);
+        let blocked = inner.lifecycle_blocks_consumer(stream_id, topic_id, group_id);
+        Ok(Self {
+            stream_id,
+            topic_id,
+            topic,
+            group,
+            client_id,
+            blocked,
+        })
+    }
+
+    fn group_id(&self) -> Option<u64> {
+        self.group.map(|(group, _)| group.id)
+    }
+
+    fn target(&self, partition_id: u32) -> PollTarget {
+        let partition_id = partition_id as usize;
+        if self
+            .group
+            .is_some_and(|(_, member)| !member.is_pollable(partition_id))
+        {
+            return PollTarget::NotOwned;
+        }
+        let Some(partition) = find_partition(&self.topic.partitions, partition_id) else {
+            return PollTarget::NotFound;
+        };
+        if self.blocked {
+            return PollTarget::Unavailable;
+        }
+        let owner = match self.group {
+            Some((group, _)) => {
+                let Some(owner) = group
+                    .assignments
+                    .get(&partition_id)
+                    .filter(|assignment| assignment.incarnation == partition.created_revision)
+                    .and_then(|assignment| assignment.owner)
+                    .filter(|owner| owner.client_id == self.client_id)
+                else {
+                    return PollTarget::Unavailable;
+                };
+                Some((group.id, owner.generation))
+            }
+            None => None,
+        };
+        PollTarget::Pollable {
+            namespace: IggyNamespace::new(self.stream_id, self.topic_id, partition_id),
+            metadata: PollMetadata {
+                created_revision: partition.created_revision,
+                group: owner,
+                client_id: self.client_id,
+            },
+        }
+    }
 }
 
 impl Streams {
@@ -157,84 +263,31 @@ impl Streams {
         partition_ids: &[u32],
     ) -> (Option<u64>, Vec<PollTarget>) {
         self.read(|inner| {
-            let missing = if wire_group_id.is_some() {
-                PollTarget::NotOwned
-            } else {
-                PollTarget::NotFound
-            };
-            let Some((stream_id, topic_id, topic)) =
-                inner.resolve_stream_id(stream_id).and_then(|stream_id| {
-                    let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
-                    let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
-                    Some((stream_id, topic_id, topic))
-                })
-            else {
-                return (None, vec![missing; partition_ids.len()]);
-            };
-            let group = match wire_group_id {
-                Some(wire_id) => {
-                    let group = topic
-                        .resolve_group_id(wire_id)
-                        .and_then(|id| topic.consumer_groups.get(&id));
-                    let member = group.and_then(|group| {
-                        group
-                            .members
-                            .iter()
-                            .find(|(_, member)| member.client_id == client_id)
-                    });
-                    let (Some(group), Some((_, member))) = (group, member) else {
-                        return (
-                            group.map(|group| group.id),
-                            vec![missing; partition_ids.len()],
-                        );
-                    };
-                    Some((group, member))
-                }
-                None => None,
-            };
-            let group_id = group.map(|(group, _)| group.id);
-            let blocked = inner.lifecycle_blocks_consumer(stream_id, topic_id, group_id);
-            let targets = partition_ids
-                .iter()
-                .map(|&partition_id| {
-                    let partition_id = partition_id as usize;
-                    if group.is_some_and(|(_, member)| !member.is_pollable(partition_id)) {
-                        return PollTarget::NotOwned;
-                    }
-                    let Some(partition) = find_partition(&topic.partitions, partition_id) else {
-                        return PollTarget::NotFound;
-                    };
-                    if blocked {
-                        return PollTarget::Unavailable;
-                    }
-                    let owner = match group {
-                        Some((group, _)) => {
-                            let Some(owner) = group
-                                .assignments
-                                .get(&partition_id)
-                                .filter(|assignment| {
-                                    assignment.incarnation == partition.created_revision
-                                })
-                                .and_then(|assignment| assignment.owner)
-                                .filter(|owner| owner.client_id == client_id)
-                            else {
-                                return PollTarget::Unavailable;
-                            };
-                            Some((group.id, owner.generation))
-                        }
-                        None => None,
-                    };
-                    PollTarget::Pollable {
-                        namespace: IggyNamespace::new(stream_id, topic_id, partition_id),
-                        metadata: PollMetadata {
-                            created_revision: partition.created_revision,
-                            group: owner,
-                            client_id,
-                        },
-                    }
-                })
-                .collect();
-            (group_id, targets)
+            match PollLookup::resolve(inner, stream_id, topic_id, wire_group_id, client_id) {
+                Ok(lookup) => (
+                    lookup.group_id(),
+                    partition_ids.iter().map(|&id| lookup.target(id)).collect(),
+                ),
+                Err((group, missing)) => (group, vec![missing; partition_ids.len()]),
+            }
+        })
+    }
+
+    /// Resolves one partition with the same checks as [`Self::poll_targets`] in one read.
+    #[must_use]
+    pub fn poll_target(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        wire_group_id: Option<&WireIdentifier>,
+        client_id: u128,
+        partition_id: u32,
+    ) -> (Option<u64>, PollTarget) {
+        self.read(|inner| {
+            match PollLookup::resolve(inner, stream_id, topic_id, wire_group_id, client_id) {
+                Ok(lookup) => (lookup.group_id(), lookup.target(partition_id)),
+                Err(missing) => missing,
+            }
         })
     }
 
