@@ -1,0 +1,1003 @@
+---
+title: CPU placement
+description: "Keep network interrupts and other processes off the CPUs that run Iggy shards, on Linux hosts, bare metal, AWS, Google Cloud and Azure."
+---
+
+This guide is for operators who run `iggy-server` on a host of its own, a VM or bare metal, and want steady tail latency. It complements [Linux tuning](/docs/server/linux-tuning), which covers the build, process limits, memory, writeback, storage and socket buffers. This guide covers CPU placement: which CPUs run the server, which CPUs take interrupts and everything else, and how to keep it that way across restarts, reboots and device changes.
+
+Every Iggy setting named here comes from the server's `config.toml` and its [configuration reference](/docs/server/configuration). Check the `config.toml` of the release you deploy, since settings move between releases.
+
+## Why tune a dedicated host
+
+The server runs a fixed set of shards. Each shard is a single-threaded `io_uring` runtime, and with the default `[sharding] pin_cores = true` each shard thread is pinned to one CPU. A shard does its best work when nothing else runs on its CPU. On an untuned host, four things break that:
+
+- Network interrupts and the receive softirq work that follows them run on whatever CPU the interrupt lands on. On a default host that includes shard CPUs, so packet processing steals time from the shard that is pinned there.
+- Every other process on the host, such as agents, log shippers, monitoring, a connector runtime or a sidecar, can be scheduled onto a shard CPU.
+- On a host with several NUMA nodes, a shard that touches memory or a NIC on the other node pays for the cross-node trip.
+- CPU frequency scaling and deep idle states add wake-up latency to a shard that waits for I/O.
+
+The layout this guide builds splits the CPUs in two. A few housekeeping CPUs take every movable interrupt and run every process except the server. The remaining shard CPUs run the server alone, one shard per physical core.
+
+```text
+housekeeping CPUs: NIC queue IRQs, other movable IRQs, systemd, sshd, agents, containers
+shard CPUs:        iggy-server shards, nothing else that can be moved
+```
+
+On a 16 vCPU KVM guest (8 cores with SMT) with a 4-queue virtio-net NIC and irqbalance running, an 8-stream `iperf3` run over 15 seconds delivered 427,280 network queue interrupts to the CPUs that would run shards. After the split, the same run delivered 4 to those CPUs, and the housekeeping CPUs took the rest.
+
+The interrupt counts measure placement. Measure Iggy latency and throughput separately to see whether the split helps your workload. The split needs no change to the server. It uses systemd slices with cgroup v2 CPU sets, IRQ affinity under `/proc/irq`, and the irqbalance ban list, all of which are standard Linux interfaces.
+
+## Run the server natively
+
+Every step of this guide assumes the server runs as a native binary under its own systemd unit, `iggy-server.service`, because the split is built from that unit, its slice and its drop-in. A container works too, as described under [Containers](#containers), with extra settings to carry over. [Linux tuning](/docs/server/linux-tuning#build-for-the-host-cpu) describes the build for the CPU you deploy on, the `systemd` feature and profile-guided builds.
+
+## Sizing the split
+
+### How many housekeeping cores
+
+Count physical cores, not logical CPUs. Housekeeping always takes whole physical cores, every online SMT sibling of a core together. A housekeeping thread on the sibling of a shard CPU would share that core's hardware resources, such as its L1 data cache, with the shard.
+
+These counts are a sensible starting point:
+
+| Physical cores on the host | Housekeeping cores | Shard cores |
+| --- | --- | --- |
+| 1 to 3 | none, do not split | all |
+| 4 to 7 | 1 | the rest |
+| 8 to 31 | 2 | the rest |
+| 32 to 63 | 4 | the rest |
+| 64 or more | 8 | the rest |
+
+Take more housekeeping cores when heavy work shares the host with the server, such as a connector runtime, a protocol gateway or a busy log pipeline. On hosts with 8 to 15 cores, two housekeeping cores can run short under that kind of load. Watch the busy share of the housekeeping CPUs with `mpstat -P ALL 1` and add a core when they stay busy.
+
+### SMT siblings
+
+Read the sibling groups from sysfs. Each file lists the logical CPUs that share one physical core:
+
+```bash
+grep . /sys/devices/system/cpu/cpu*/topology/core_cpus_list
+lscpu --extended=CPU,CORE,SOCKET,NODE,ONLINE
+```
+
+Kernels older than 5.3 have only `thread_siblings_list`, which newer kernels keep as well. Sibling numbering differs between hosts, so read it instead of assuming a pattern. On a 16-core AMD Ryzen 9 7950X host, CPU `i` pairs with `i+16`. In a QEMU guest with 8 cores of 2 threads, CPU `2i` pairs with `2i+1`.
+
+Some CPUs have no SMT at all. On AWS Graviton every vCPU maps to a physical core, and the Graviton performance runbook warns about scripts that assume two hardware threads per core, such as dividing `nproc` by two. Each file then lists a single CPU, and the split takes one CPU per housekeeping core.
+
+The default allocation, `numa:auto`, selects one logical CPU per physical core in the topology that `hwloc` reports. With pinning enabled it chooses the lowest CPU number on each core. Other siblings in the server's CPU set can run unpinned server threads. The `all` allocation uses the logical CPU count reported by `available_parallelism`, which a CPU quota can reduce.
+
+### NUMA nodes
+
+On a host with more than one NUMA node, take the same number of housekeeping cores from every node, and leave at least one shard core on every node. Round the count from the table up to a multiple of the node count. With two nodes and four housekeeping cores, take the two lowest cores of each node.
+
+`numa:auto` takes its per-node core count from the first node and asks every other node for the same number. A node with fewer allowed cores than the first makes the server refuse to start with an "Insufficient cores on node" error. A node with more allowed cores leaves the extra cores idle. For the same reason, a host whose nodes hold different numbers of cores is a poor fit for the split.
+
+Read the node of each CPU from `/sys/devices/system/node/node*/cpulist`. A host without that directory is one node.
+
+Give every node housekeeping cores, not only the first. A NIC is attached to one node, and its queue interrupts should be handled by housekeeping CPUs on that node. Read the NIC's node from `/sys/class/net/<interface>/device/numa_node`, where `-1` means the platform did not report one.
+
+### Small hosts
+
+Do not split a host with fewer than 4 physical cores. On most x86 instance types of AWS and Google Cloud two vCPUs share a physical core, so a 4 vCPU VM there is 2 physical cores. Read `core_cpus_list` on the VM to see how many vCPUs share a core. Splitting two cores leaves only one for the server. Start with a shared CPU set, avoid other workloads and check the interrupt distribution under load.
+
+## Linux setup with systemd and cgroup v2
+
+The steps below require systemd 244 or newer, the unified cgroup v2 hierarchy and the `cpuset` controller. They use only standard interfaces: `AllowedCPUs=` on systemd units, `/proc/irq`, sysfs and the irqbalance environment.
+
+The examples use one host throughout: 16 physical cores with SMT, siblings `i` and `i+16`, one NUMA node, 32 logical CPUs. The table above gives it 2 housekeeping cores, so housekeeping is CPUs `0-1,16-17` and the shards get `2-15,18-31`. With `numa:auto` the server then starts 14 shards, pinned to CPUs 2 to 15. Replace the CPU lists with your own.
+
+The examples assume the server runs as the systemd service `iggy-server.service`. Use the name of your unit.
+
+### Check the prerequisites
+
+```bash
+stat -fc %T /sys/fs/cgroup          # cgroup2fs means the unified hierarchy
+cat /sys/fs/cgroup/cgroup.controllers  # must list cpuset
+systemctl --version                 # AllowedCPUs= needs systemd 244 or newer
+systemd-detect-virt --container     # must print none
+```
+
+`AllowedCPUs=` works only on the unified cgroup hierarchy and drives the cgroup v2 `cpuset` controller. Do not run these steps inside a container. A container in its own cgroup namespace sees its own cgroup as the root, not the host's.
+
+### Step 1: write the split down
+
+Use a root-owned `/etc/iggy-cpu-layout` directory and `layout.conf` file that only root can modify. The script sources this file as shell code. Include each online CPU exactly once across `HOUSEKEEPING_CPUS` and `SHARD_CPUS`. `NIC_IRQ_CPUS` is the order in which NIC queues get a housekeeping CPU: the first sibling of every housekeeping core first, then the second siblings, so queues land on separate cores before they share one. On a host with several NUMA nodes, list only housekeeping CPUs on the NIC's node.
+
+```bash
+# /etc/iggy-cpu-layout/layout.conf
+# Whole physical cores, every SMT sibling included.
+HOUSEKEEPING_CPUS=0-1,16-17
+SHARD_CPUS=2-15,18-31
+# Housekeeping CPUs for NIC queue interrupts, in order, local to the NIC.
+NIC_IRQ_CPUS=0,1,16,17
+```
+
+Write the file again after any change of CPU count, such as a resize to another instance size. The lists name CPU numbers, and a stale list confines the server to the wrong CPUs.
+
+### Step 2: give the server its own slice
+
+A slice of its own keeps the server apart from `system.slice`, where every other service runs. Create the slice unit:
+
+```ini
+# /etc/systemd/system/iggy.slice
+[Unit]
+Description=Slice for the Iggy server
+Before=slices.target
+```
+
+Move the service into it with a drop-in. The same drop-in orders the service after the layout unit of step 5 and lifts the locked-memory limit, as [Linux tuning](/docs/server/linux-tuning#runtime-access-and-process-limits) suggests for a dedicated service. A finite limit also works when it covers the server's needs.
+
+```ini
+# /etc/systemd/system/iggy-server.service.d/10-cpu-layout.conf
+[Unit]
+After=iggy-cpu-layout.service
+
+[Service]
+Slice=iggy.slice
+LimitMEMLOCK=infinity
+```
+
+The CPU sets themselves are set at runtime by the script in step 4, on both `iggy.slice` and `iggy-server.service`. Set them on the service as well as on the slice. In testing, a server whose CPU set lived only on the parent slice planned one shard per core of the whole host and then failed to start with `failed to bind shard 0 to its CPU set: Binding Failed`.
+
+### Step 3: match the server's CPU allocation to the slice
+
+The server decides its shard count once, at start, from `[sharding] cpu_allocation` and the CPUs the process may use. Keep the default:
+
+```toml
+[sharding]
+cpu_allocation = "numa:auto"
+pin_cores = true
+```
+
+As environment variables the same settings are `IGGY_SHARDING_CPU_ALLOCATION=numa:auto` and `IGGY_SHARDING_PIN_CORES=true`. Every key follows that pattern: `IGGY_` and the TOML path in upper case, dots turned into underscores.
+
+These rules assume `pin_cores = true`. Counts and ranges use the process affinity mask. NUMA allocation uses the topology that `hwloc` detects, so check the shard log and thread masks after applying a CPU set. A `taskset` mask alone need not change that topology.
+
+| `cpu_allocation` | Under the shard slice |
+| --- | --- |
+| `numa:auto` | One shard per physical core in the detected topology on a symmetric host. Selects the first sibling of each core. |
+| `all` | Uses allowed logical CPUs in ascending order, up to the count reported by `available_parallelism`. |
+| a count, such as `12` | Shards on the first N allowed CPUs in CPU number order. Refuses to start when N exceeds the allowed CPUs. With siblings numbered `2i` and `2i+1`, two shards land on one core. |
+| a range, such as `"2..14"` | Names CPUs 2 through 13. The upper bound is exclusive. Refuses to start if any requested CPU falls outside the allowed set. |
+| `numa:nodes=...;cores=...;no_ht=...` | Takes the named cores per node from the allowed CPUs. Refuses to start when a node has fewer. |
+
+Start with `numa:auto`, or `all` on a host without SMT. A count follows the allowed CPUs but fixes the shard count. A range fixes both. Recheck either after a resize. With `pin_cores = false`, the scheduler places the threads, ranges specify only the number of shards and NUMA bindings are ignored.
+
+In a cluster, check `[cluster.coordinator] replica_connections_per_peer` (`IGGY_CLUSTER_COORDINATOR_REPLICA_CONNECTIONS_PER_PEER`). The server refuses more replica links than shards, and every node must use the same effective count. A split lowers the shard count, so a pinned value that fits every CPU of the host may not fit the shard CPUs. Left unset, the server derives a count from its shards and the cluster roster. When nodes end up with different shard counts, for example while only some of them carry the split, set a common value that fits the smallest node.
+
+### Step 4: the layout script
+
+This script applies the split. `apply` sets the CPU sets of the six units and places the interrupts, `irq` places the interrupts only, and `off` clears the runtime CPU restrictions and allows movable IRQs on all online CPUs. Before applying the split, record any custom CPU and interrupt settings so you can restore them.
+
+```bash
+#!/bin/bash
+# /usr/local/sbin/iggy-cpu-layout
+# Applies the CPU split for iggy-server. Usage: iggy-cpu-layout apply|irq|off
+set -u
+
+# shellcheck source=/dev/null
+. /etc/iggy-cpu-layout/layout.conf || exit 1
+
+log() { echo "iggy-cpu-layout: $*" >&2; }
+
+# Prints the CPUs of a list such as 0-1,16-17, one per line.
+expand_list() {
+  local part cpu
+  local IFS=,
+  for part in $1; do
+    for ((cpu = ${part%-*}; cpu <= ${part#*-}; cpu++)); do
+      echo "$cpu"
+    done
+  done
+}
+
+# Prints a CPU list as the comma separated 32-bit hex words of a kernel mask.
+list_to_mask() {
+  local -a words=()
+  local cpu index top=0 mask=""
+  for cpu in $(expand_list "$1"); do
+    index=$((cpu / 32))
+    words[index]=$((${words[index]:-0} | (1 << (cpu % 32))))
+    if ((index > top)); then top=$index; fi
+  done
+  for ((index = top; index >= 0; index--)); do
+    mask+=$(printf '%08x' "${words[index]:-0}")
+    if ((index > 0)); then mask+=,; fi
+  done
+  echo "$mask"
+}
+
+set_slices() {
+  local cpus=$1 housekeeping=$2 unit failed=0
+  for unit in iggy.slice iggy-server.service; do
+    if ! systemctl set-property --runtime "$unit" "AllowedCPUs=$cpus"; then
+      log "$unit did not take AllowedCPUs=$cpus"
+      failed=1
+    fi
+  done
+  for unit in system.slice user.slice machine.slice init.scope; do
+    if ! systemctl set-property --runtime "$unit" "AllowedCPUs=$housekeeping"; then
+      log "$unit did not take AllowedCPUs=$housekeeping"
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+# Succeeds when two kernel hex masks share a CPU. Words are compared from the right.
+masks_overlap() {
+  local -a left right
+  local i j
+  IFS=, read -ra left <<< "$1"
+  IFS=, read -ra right <<< "$2"
+  for ((i = ${#left[@]} - 1, j = ${#right[@]} - 1; i >= 0 && j >= 0; i--, j--)); do
+    if ((16#${left[i]} & 16#${right[j]})); then return 0; fi
+  done
+  return 1
+}
+
+valid_layout() {
+  local cpu list item
+  local -A housekeeping=()
+  local number='(0|[1-9][0-9]*)'
+  local range="$number(-$number)?"
+  local pattern="^$range(,$range)*$"
+  for list in "$HOUSEKEEPING_CPUS" "$SHARD_CPUS" "${NIC_IRQ_CPUS:-$HOUSEKEEPING_CPUS}"; do
+    [[ $list =~ $pattern ]] || return 1
+    for item in ${list//,/ }; do
+      (( ${item%-*} <= ${item#*-} )) || return 1
+    done
+  done
+  local online
+  online=$(cat /sys/devices/system/cpu/online) || return 1
+  [[ $(expand_list "$HOUSEKEEPING_CPUS,$SHARD_CPUS" | sort -n) == "$(expand_list "$online")" ]] || return 1
+  for cpu in $(expand_list "$HOUSEKEEPING_CPUS"); do housekeeping[$cpu]=1; done
+  for cpu in $(expand_list "${NIC_IRQ_CPUS:-}"); do
+    [[ -n ${housekeeping[$cpu]:-} ]] || return 1
+  done
+}
+
+# Moves IRQs to the given CPU list, with "all" every IRQ, otherwise only those on shard CPUs.
+# Managed, per-CPU and unbalanceable IRQs refuse the write.
+move_irqs() {
+  local cpus=$1 which=$2 irq refused=0 shard_mask
+  shard_mask=$(list_to_mask "$SHARD_CPUS")
+  list_to_mask "$cpus" > /proc/irq/default_smp_affinity || log "the default IRQ mask was refused"
+  for irq in /proc/irq/[0-9]*; do
+    if [ "$which" != all ] && ! masks_overlap "$(cat "$irq/smp_affinity")" "$shard_mask"; then
+      continue
+    fi
+    echo "$cpus" 2> /dev/null > "$irq/smp_affinity_list" || refused=$((refused + 1))
+  done
+  if ((refused > 0)); then log "$refused IRQs kept their affinity, the kernel refused the change"; fi
+}
+
+# Moves Hyper-V VMBus channels off shard CPUs. They are not Linux IRQs, so neither /proc/irq nor irqbalance moves them.
+move_vmbus_channels() {
+  local -a cpus
+  local -A shard=()
+  local channel cpu next=0 refused=0
+  for cpu in $(expand_list "$SHARD_CPUS"); do shard[$cpu]=1; done
+  mapfile -t cpus < <(expand_list "$HOUSEKEEPING_CPUS")
+  for channel in /sys/bus/vmbus/devices/*/channels/*/cpu; do
+    [ -f "$channel" ] || continue
+    cpu=$(cat "$channel")
+    [ -n "${shard[$cpu]:-}" ] || continue
+    echo "${cpus[next % ${#cpus[@]}]}" 2> /dev/null > "$channel" || refused=$((refused + 1))
+    next=$((next + 1))
+  done
+  if ((refused > 0)); then log "$refused VMBus channels stay on shard CPUs, the host refused the move"; fi
+}
+
+# Gives each NIC queue one CPU from NIC_IRQ_CPUS. Vectors that end in the same queue number share it.
+spread_nic_queues() {
+  local -a cpus
+  local -A queue_cpu=()
+  local netdev device directory vector name base queue key next=0 channel
+  if [ -z "${NIC_IRQ_CPUS:-}" ]; then
+    log "NIC_IRQ_CPUS is empty, NIC queues stay on every housekeeping CPU"
+    return
+  fi
+  mapfile -t cpus < <(expand_list "$NIC_IRQ_CPUS")
+  for netdev in /sys/class/net/*; do
+    [ -e "$netdev/device" ] || continue
+    device=$(readlink -f "$netdev/device")
+    for directory in "$device/msi_irqs" "$device/../msi_irqs"; do
+      [ -d "$directory" ] || continue
+      for vector in "$directory"/*; do
+        vector=${vector##*/}
+        name=$(find "/proc/irq/$vector" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2> /dev/null | tail -n 1)
+        case $name in
+          "" | *config* | *mgmnt* | *mgmt* | *async* | *hwc* | *ctrl* | *admin* | "${netdev##*/}") continue ;;
+        esac
+        base=${name%%@*}
+        queue=${base##*[!0-9]}
+        key="${netdev##*/}:${queue:-irq$vector}"
+        if [ -z "${queue_cpu[$key]:-}" ]; then
+          queue_cpu[$key]=${cpus[next % ${#cpus[@]}]}
+          next=$((next + 1))
+        fi
+        echo "${queue_cpu[$key]}" > "/proc/irq/$vector/smp_affinity_list" || log "IRQ $vector ($name) was not moved"
+      done
+      break
+    done
+    for channel in "$device"/channels/*/cpu; do
+      [ -f "$channel" ] || continue
+      echo "${cpus[next % ${#cpus[@]}]}" 2> /dev/null > "$channel" || log "VMBus channel $channel stays on CPU $(cat "$channel")"
+      next=$((next + 1))
+    done
+  done
+}
+
+place_irqs() {
+  move_irqs "$HOUSEKEEPING_CPUS" shards
+  move_vmbus_channels
+  if systemctl is-active --quiet irqbalance.service; then
+    log "irqbalance runs, it places the NIC queues inside the housekeeping CPUs"
+  else
+    spread_nic_queues
+  fi
+}
+
+if [[ ${1:-} == apply || ${1:-} == irq ]] && ! valid_layout; then
+  log "check the CPU lists against the online CPUs and the NIC list against housekeeping"
+  exit 1
+fi
+
+case ${1:-} in
+  apply)
+    set_slices "$SHARD_CPUS" "$HOUSEKEEPING_CPUS" || exit 1
+    place_irqs
+    ;;
+  irq)
+    place_irqs
+    ;;
+  off)
+    set_slices "" "" || exit 1
+    move_irqs "$(cat /sys/devices/system/cpu/online)" all
+    ;;
+  *)
+    echo "usage: $0 apply|irq|off" >&2
+    exit 2
+    ;;
+esac
+```
+
+Install the script as a root-owned file and make it executable with `chmod 755 /usr/local/sbin/iggy-cpu-layout`. Before `apply` or `irq`, it checks that the two sets cover the online CPUs exactly once and that the NIC list uses only housekeeping CPUs. Check sibling groups and NUMA placement yourself. A failed `systemctl` call can leave a partial split. Check all six units before starting the server.
+
+- `systemctl set-property --runtime` changes a unit's properties at once and keeps them until the next reboot. The boot unit of step 5 sets them again at every boot. An empty `AllowedCPUs=` removes the unit's own restriction, so the unit gets whatever its parent allows. `off` clears every unit it set, so they all get every CPU again. A unit that had an `AllowedCPUs=` of its own before the split loses it too. Before the first `apply`, note what `systemctl show -p AllowedCPUs --value <unit>` prints for the six units, and set the values that are not empty again after `off`.
+- `system.slice`, `user.slice`, `machine.slice` and `init.scope` hold services, login sessions, registered VMs and containers, and PID 1 itself. A child cgroup cannot use CPUs its parent does not allow, so every service, session and container below them follows. systemd 255 and newer also has `capsule.slice`, and a unit can name a top-level slice of its own. Restrict those too if the host has them. Kernel threads are not in these units, and the split does not move them.
+- `/proc/irq/default_smp_affinity` is the mask a newly allocated IRQ starts with. It takes a hex mask, which `list_to_mask` builds. A driver can still set its own affinity for a new interrupt afterwards, and network drivers such as virtio-net, ENA, gVNIC and mlx5 do so for their queue interrupts.
+- Every IRQ whose affinity reaches a shard CPU takes the housekeeping list through its `smp_affinity_list`. IRQs already inside housekeeping are left alone, so the script can run again at any time without undoing irqbalance's placement.
+- An IRQ that refuses the write is managed by the kernel, per-CPU, marked as not balanceable, or on an interrupt controller that cannot change affinity. On test VMs with kernel 7.0, the managed queue interrupts of NVMe and virtio block devices refused the write with `EPERM`. [Storage interrupts](#storage-interrupts) explains why storage queue interrupts on shard CPUs are acceptable.
+- Without irqbalance, every NIC queue interrupt would be allowed on the whole housekeeping set, and the kernel would pick one CPU of it for each. The script gives each queue one CPU from `NIC_IRQ_CPUS`, round robin. The receive and transmit vectors of one queue, such as `virtio1-input.3` and `virtio1-output.3`, share a CPU, found by the queue number at the end of the handler name. Control vectors (`config`, `mgmnt`, `async` and similar) stay on the housekeeping set.
+- On Hyper-V, Azure included, the synthetic NIC and SCSI controller interrupt the guest through VMBus channels. These are not Linux IRQs, so `/proc/irq` and irqbalance never see them. The script moves every channel that sits on a shard CPU to a housekeeping CPU through its `cpu` file, which later Hyper-V versions allow. Without irqbalance it also spreads the NIC's channels over `NIC_IRQ_CPUS`. The Azure section covers them.
+
+### Step 5: survive reboots and new network devices
+
+A oneshot unit applies the split at every boot, before the server starts:
+
+```ini
+# /etc/systemd/system/iggy-cpu-layout.service
+[Unit]
+Description=CPU split for the Iggy server
+Wants=network-online.target
+After=network-online.target
+Before=iggy-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/iggy-cpu-layout apply
+
+[Install]
+WantedBy=multi-user.target
+```
+
+A second unit places the interrupts of a network device that appears later, such as a hot-added NIC or a virtual function that returns:
+
+```ini
+# /etc/systemd/system/iggy-cpu-layout-irq.service
+[Unit]
+Description=Interrupt placement for a new network device
+After=iggy-cpu-layout.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/iggy-cpu-layout irq
+```
+
+udev starts it for every hardware network device:
+
+```text
+# /etc/udev/rules.d/90-iggy-cpu-layout.rules
+ACTION!="remove", SUBSYSTEM=="net", DEVPATH!="/devices/virtual/*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="iggy-cpu-layout-irq.service"
+```
+
+The rule matches every action except `remove`, not only `add`. systemd acts on `SYSTEMD_WANTS` only when a device first becomes active. In testing, udev renamed a hot-added NIC during its `add` event, systemd took the device as active only on the `move` event that followed, and a rule limited to `add` never started the unit.
+
+Two gaps remain. A network driver can set its own affinity on new queue interrupts, and in testing a hot-added virtio NIC put its queue interrupts on every CPU until the unit ran. Some drivers also set their queue interrupt affinity again when they bring the interface back up, for example after a reset or a queue count change, with no device event. A timer that runs the IRQ step a minute after each run ends closes both gaps. While irqbalance runs, the script leaves IRQs already confined to housekeeping CPUs in place. Otherwise it reapplies the NIC queue assignments.
+
+```ini
+# /etc/systemd/system/iggy-cpu-layout-irq.timer
+[Unit]
+Description=Periodic interrupt placement for the Iggy server
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable the units for the next boot. Start the timer after applying and checking the split in step 8.
+
+```bash
+systemctl daemon-reload
+udevadm control --reload
+systemctl enable iggy-cpu-layout.service
+systemctl enable iggy-cpu-layout-irq.timer
+```
+
+### Step 6: irqbalance
+
+Keep irqbalance running if the host has it, and ban the shard CPUs, so it balances interrupts inside the housekeeping CPUs only. The ban variable changed in irqbalance 1.8:
+
+| irqbalance version | Ban variable | Value for the example host |
+| --- | --- | --- |
+| 1.8 and newer | `IRQBALANCE_BANNED_CPULIST`, a CPU list | `2-15,18-31` |
+| older than 1.8 | `IRQBALANCE_BANNED_CPUS`, a hex mask in 32-bit words | `fffcfffc` |
+
+Check the version with `irqbalance --version`. From 1.8 on, a non-empty `IRQBALANCE_BANNED_CPUS` still wins over the list, but the daemon logs `IRQBALANCE_BANNED_CPUS is discarded, Use IRQBALANCE_BANNED_CPULIST instead`. Set the mask variable empty when you use the list.
+
+Either variable replaces the daemon's own default, which bans the CPUs the kernel marks isolated or `nohz_full`. Add those CPUs, from `/sys/devices/system/cpu/isolated` and `/sys/devices/system/cpu/nohz_full`, and any bans from the distribution's irqbalance file to your list.
+
+Write the bans to a file of their own:
+
+```bash
+# /etc/iggy-cpu-layout/irqbalance.env, irqbalance 1.8 and newer
+IRQBALANCE_BANNED_CPUS=
+IRQBALANCE_BANNED_CPULIST=2-15,18-31
+```
+
+```bash
+# /etc/iggy-cpu-layout/irqbalance.env, irqbalance older than 1.8
+IRQBALANCE_BANNED_CPUS=fffcfffc
+```
+
+Load it from a drop-in. The packaged unit reads its own environment files first. The upstream unit names `/etc/default/irqbalance` among them, and `systemctl cat irqbalance.service` shows the files on any distribution. systemd reads environment files in order and a later value wins, so a file named in a drop-in overrides them.
+
+```ini
+# /etc/systemd/system/irqbalance.service.d/50-iggy-cpu-layout.conf
+[Service]
+EnvironmentFile=-/etc/iggy-cpu-layout/irqbalance.env
+```
+
+irqbalance gets its environment from systemd when it starts, so restart it after every change:
+
+```bash
+systemctl daemon-reload
+systemctl try-restart irqbalance.service
+```
+
+Do not add per-IRQ bans for the NIC queues. With the shard CPUs banned, irqbalance keeps every interrupt it manages on the housekeeping CPUs.
+
+### Step 7: RPS and XPS
+
+Receive Packet Steering moves receive processing from the interrupted CPU to other CPUs. It is off by default, which means a zero mask in each `rps_cpus` file. Check that nothing turned it on toward the shard CPUs:
+
+```bash
+grep . /sys/class/net/*/queues/rx-*/rps_cpus
+```
+
+A non-zero mask that includes shard CPUs sends packet processing back onto them. Set such a mask to the housekeeping CPUs, in the same hex format as above, or to `0`.
+
+Transmit Packet Steering (`xps_cpus`) maps sending CPUs to transmit queues. The shards send from their own CPUs either way, and the transmit completion interrupts follow the queue IRQs onto housekeeping CPUs. Leave XPS as the driver or the image set it.
+
+### Step 8: apply and verify
+
+The server pins its shards once, at start. Stop the server before applying the split. Check that the layout command succeeds before restarting the server. `After=` only orders units, so a failed layout unit alone does not prevent server startup.
+
+```bash
+systemctl stop iggy-server.service
+/usr/local/sbin/iggy-cpu-layout apply
+systemctl show -p AllowedCPUs iggy.slice iggy-server.service system.slice user.slice machine.slice init.scope
+```
+
+Check `AllowedCPUs` for all six units. If they match the layout, start the server and the timer.
+
+```bash
+systemctl start iggy-server.service
+systemctl start iggy-cpu-layout-irq.timer
+```
+
+Compare each active unit's configured `AllowedCPUs` with the `EffectiveCPUs` the kernel granted.
+
+```bash
+systemctl show -p AllowedCPUs,EffectiveCPUs iggy.slice iggy-server.service system.slice user.slice machine.slice init.scope
+cat /sys/fs/cgroup/iggy.slice/iggy-server.service/cpuset.cpus.effective
+grep . /sys/fs/cgroup/*/cpuset.cpus.effective
+```
+
+The last command lists every top-level cgroup. Only `iggy.slice` should reach shard CPUs. A cgroup created directly under `/sys/fs/cgroup` outside systemd's units, for example by a container runtime that does not use systemd, is not limited by these sets and shows up here.
+
+Check the main thread and each `shard-N` thread. Each pinned shard should allow one CPU. Use the service's main PID so the checks also work when several servers share the host.
+
+```bash
+pid=$(systemctl show -p MainPID --value iggy-server.service)
+taskset -cp "$pid"
+for task in /proc/"$pid"/task/*; do
+  printf '%-16s %s\n' "$(cat "$task/comm")" "$(grep Cpus_allowed_list "$task/status")"
+done
+```
+
+Threads named `iou-wrk-<id>` are `io_uring` async workers. They inherit the CPU mask of the thread that created them, so a worker of a pinned shard stays on that shard's CPU. On a test VM, server 0.10.0 also ran threads named `ctrl-c`, `iggy-system-sta`, `log-rotation` and `tracing-appende`, which the kernel truncates to 15 characters, with the process's CPU set. The server's log also says how many shards it started, with a line such as `Using 14 shards with 1 NUMA node, 14 cores per node, and avoid hyperthread true`.
+
+The interrupts. The default mask should be the housekeeping mask (`00030003` on the example host, with leading `00000000,` words when the kernel allows more than 32 possible CPUs), and the NIC queue lines of `/proc/interrupts` should grow only in housekeeping CPU columns under load:
+
+```bash
+cat /proc/irq/default_smp_affinity
+grep -E 'CPU|Tx-Rx|input|output|ntfy|comp' /proc/interrupts
+for irq in /proc/irq/[0-9]*; do echo "${irq##*/} $(cat "$irq/smp_affinity_list")"; done
+```
+
+irqbalance. The running daemon's environment should carry the bans:
+
+```bash
+tr '\0' '\n' < /proc/"$(pidof irqbalance)"/environ | grep BANNED
+journalctl -u irqbalance.service -b | grep -i banned
+```
+
+### Undo the split
+
+Stop the server and disable the timer and device rule before clearing the split. Remove only files you installed for this setup. Restore any previous versions and custom CPU or IRQ settings before starting the server.
+
+```bash
+systemctl stop iggy-server.service
+systemctl disable --now iggy-cpu-layout-irq.timer
+rm -f /etc/udev/rules.d/90-iggy-cpu-layout.rules
+udevadm control --reload
+systemctl stop iggy-cpu-layout-irq.service
+systemctl disable --now iggy-cpu-layout.service
+/usr/local/sbin/iggy-cpu-layout off
+rm -f /etc/systemd/system/iggy-cpu-layout.service /etc/systemd/system/iggy-cpu-layout-irq.service /etc/systemd/system/iggy-cpu-layout-irq.timer
+rm -f /etc/systemd/system/iggy-cpu-layout.service.d/10-gce.conf
+rm -f /etc/systemd/system/irqbalance.service.d/50-iggy-cpu-layout.conf
+rm -f /etc/systemd/system/iggy-server.service.d/10-cpu-layout.conf /etc/systemd/system/iggy.slice
+rm -f /etc/iggy-cpu-layout/layout.conf /etc/iggy-cpu-layout/irqbalance.env /usr/local/sbin/iggy-cpu-layout
+systemctl daemon-reload
+systemctl try-restart irqbalance.service
+```
+
+`off` gives every movable IRQ and the default IRQ mask all online CPUs, which is not always what the kernel or a driver chose at boot. VMBus channels keep their housekeeping CPUs. A reboot after the files are gone clears the runtime unit settings and lets the kernel and drivers place the interrupts again. If you restore the settings without a reboot, run `systemctl start iggy-server.service` after checking them.
+
+## Kernel and operating system settings
+
+The split above needs no boot parameter. The settings in this section go further, and each has a cost. Change one at a time and measure it with the benchmark you trust.
+
+### Boot parameters
+
+| Parameter | What it does | Trade-off |
+| --- | --- | --- |
+| `irqaffinity=<housekeeping list>` | Sets the default IRQ affinity mask at boot, the same mask `/proc/irq/default_smp_affinity` shows. | Cheap. IRQs allocated during boot start on housekeeping CPUs before any script runs. Changing it needs a reboot, and a write to `/proc/irq/default_smp_affinity` still overrides it at runtime. |
+| `isolcpus=managed_irq,<shard list>` | Asks the kernel to keep managed interrupts, such as NVMe queues, off the listed CPUs when a queue's mask also holds housekeeping CPUs. | Best effort. A queue whose mask holds only shard CPUs still interrupts them, but only for I/O those CPUs submit. |
+| `isolcpus=domain,<shard list>` | Removes the CPUs from scheduler load balancing. Tasks move onto or off them only through explicit affinity. | Fixed until reboot. Threads the server does not pin are no longer balanced across the shard CPUs. |
+| `rcu_nocbs=<shard list>` | Runs the RCU callbacks of those CPUs in `rcuo` kernel threads instead of softirq on the CPU itself. Bind those threads to housekeeping CPUs, for example with `taskset`. | Callback processing gets more expensive overall. |
+| `nohz_full=<shard list>` | Stops the timer tick on a CPU that runs a single task. Implies `rcu_nocbs` for the same CPUs. | Kernel entry and exit get more expensive, the CPU must run one task only, and the housekeeping CPUs run a residual tick for it. |
+
+The kernel's CPU isolation guide describes these options and their costs in detail. `nohz_full` is aimed at workloads that stay in user space and rarely call the kernel. The server's shard threads enter the kernel themselves to submit and reap `io_uring` work, since the server sets up no kernel submission polling thread, so this guide does not recommend `nohz_full` without a measurement that shows a gain.
+
+If you set `isolcpus` or `nohz_full`, remember that irqbalance bans those CPUs by itself only when no ban variable is set. Step 6 merges them into the list.
+
+### Why a cgroup split instead of isolcpus
+
+`isolcpus=domain` is the older way to keep a set of CPUs free of other work. The kernel documentation now recommends cpuset partitions instead, because they can change at runtime. The cgroup split in this guide has the same advantage and a few more:
+
+- It changes at runtime. A new split needs a server restart, not a reboot, and a resized VM gets its new layout from a new configuration file.
+- Threads the server does not pin, and the shards themselves with `pin_cores = false`, may run on any shard CPU, since the CPU set allows all of them.
+- `isolcpus=domain` moves no interrupts by itself. You still need `irqaffinity=` or the IRQ step, and managed interrupts need the separate `managed_irq` flag.
+
+### Unbound kernel work
+
+The split moves processes and interrupts. Kernel work on unbound workqueues, such as the `writeback` workqueue that flushes dirty pages, can still run on any CPU, because by default all online CPUs are available for unbound workqueues. The global mask in `/sys/devices/virtual/workqueue/cpumask` limits all unbound workqueues at runtime, and the boot parameter `workqueue.unbound_cpus=<list>` sets the allowed CPUs at boot. Write the housekeeping mask, in the same hex format as the IRQ masks:
+
+```bash
+cat /sys/devices/virtual/workqueue/cpumask
+echo 00030003 > /sys/devices/virtual/workqueue/cpumask
+```
+
+The write is not saved. The layout script does not set this mask, so add the write to your boot unit if you keep it. Per-CPU workqueues, such as `kblockd`, stay on their CPUs.
+
+### CPU frequency and idle states
+
+A shard that waits for I/O lets its CPU go idle. Deep idle states and low clock speeds add wake-up time to the next request. On hosts that expose these controls:
+
+- Compare the `performance` cpufreq governor with the current one. Read the current governor from `/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`.
+- Inspect the idle states of a CPU under `/sys/devices/system/cpu/cpu<N>/cpuidle/state*/`, where `name` and `latency` (exit latency in microseconds) describe each state. Writing `1` to a state's `disable` file stops that CPU from entering it. The setting is per CPU, so you can limit only the shard CPUs.
+- `/sys/devices/system/cpu/cpu<N>/power/pm_qos_resume_latency_us` sets a per-CPU limit on the exit latency of the idle states the kernel may pick. It is shared by all of user space, so only one tool should own it.
+- The boot parameters `processor.max_cstate=` and `intel_idle.max_cstate=` limit idle depth for every CPU.
+
+Shallow idle states cost power. Some VMs expose neither cpufreq nor cpuidle controls, and [Linux tuning](/docs/server/linux-tuning#cpu-placement-and-numa) notes that many cloud guests cannot control the host's governor. Record what the guest shows instead of assuming a write took effect.
+
+### Memory
+
+[Linux tuning](/docs/server/linux-tuning) covers swappiness, writeback limits, transparent huge pages and explicit huge pages, and how to measure them. Apply its transparent huge page setting before you measure the split, so that memory compaction stalls do not hide the effect. Two points tie memory to the split. Keep any per-node huge page pool on the NUMA nodes that run the shards. On a host with several nodes, `numa:auto` binds each shard's memory to the node of its CPU, so a pool on another node does not help it.
+
+### Storage interrupts
+
+[Linux tuning](/docs/server/linux-tuning#storage) covers the I/O scheduler, mount options, TRIM and segment preallocation. ext4 and XFS both work for the data directory, and this guide's steps were tested with each.
+
+NVMe I/O queue interrupts stay where the kernel put them. The NVMe driver requests them with automatic affinity spreading, which makes them managed interrupts, and the kernel refuses user space writes to the affinity of a managed interrupt. The IRQ step reports them as refused, and that is expected. The admin queue interrupt is not managed and moves with the others.
+
+It is also mostly harmless. A managed queue whose CPUs are all shard CPUs interrupts only for I/O those CPUs submitted, which is the shards' own reads and writes. A queue that covers both housekeeping and shard CPUs can be steered toward housekeeping with `isolcpus=managed_irq`. Virtio block devices behave the same way.
+
+### Time sync
+
+The HTTP API checks token times with a tolerance of `[http.jwt] clock_skew`, 5 seconds by default. Run a time sync daemon, such as chrony, against the platform's time source. It runs on the housekeeping CPUs like every other service.
+
+## On premise and bare metal
+
+Everything above applies to bare metal as written. Bare metal adds settings that a VM hides behind the hypervisor.
+
+### Firmware
+
+Firmware settings change what the kernel sees, so set them before you size the split, and size it again after any change.
+
+- Power profile. Most server firmware offers a power or performance profile. Choose the profile the vendor recommends for low latency, and check its effect on idle states and clock speed from the kernel side afterwards.
+- C-states. Deep idle states add wake-up latency to an idle shard. If the firmware lets you cap them, compare a cap with the default under load.
+- SMT. With SMT off, `numa:auto` and `all` start the same number of shards, and housekeeping cores lose their second thread. With SMT on and `numa:auto`, the second sibling of each shard core is open only to threads the server does not pin and to kernel work, so the shards do not compete with other programs for the core. Measure both if tail latency matters more than headroom.
+- NUMA nodes per socket. Some CPUs can split the cores that share one L3 cache into several NUMA nodes, for example Intel Sub-NUMA Clustering. More nodes mean the split takes housekeeping cores from each of them, and `numa:auto` starts the same number of shards on each. Keep the node sizes equal, or the server refuses to start or leaves cores unused, as described under sizing.
+- Firmware interrupts. Firmware can raise interrupts of its own, such as System Management Interrupts on x86. The kernel's CPU isolation guide suggests checking the firmware settings and the vendor's low-latency tuning guidance for them.
+
+### NIC placement
+
+A PCI NIC is attached to one NUMA node. Read it with `cat /sys/class/net/<interface>/device/numa_node`. Put the NIC in a slot of the socket that runs the shards, and list only that node's housekeeping CPUs in `NIC_IRQ_CPUS`.
+
+On a two-socket host with one NIC, the shards on the other socket reach the NIC across the socket interconnect. Two ways avoid it: one NIC per socket, or run the server on the NIC's node only. For the second, confine the shard slice to that node's CPUs minus its housekeeping cores, and name the node in the allocation, for example `cpu_allocation = "numa:nodes=0"`, which takes every allowed physical core of node 0. The other node's CPUs then join housekeeping or run other work.
+
+### NIC queue count
+
+Each receive queue has its own interrupt. With the split, every queue interrupt lands on a housekeeping CPU, so queues beyond the number of housekeeping CPUs that serve the NIC only stack up on the same CPUs. The kernel's scaling guide notes that, with interrupt coalescing on, the number of interrupts and so the work grows with each queue, and that SMT threads showed no benefit for interrupt handling. It suggests one queue per CPU for low latency and as few queues as avoid overflow for efficiency. Under the split, the CPUs that take NIC interrupts are the housekeeping cores. Read the current and maximum queue counts and try a count equal to the housekeeping cores that serve the NIC:
+
+```bash
+ethtool -l eth0
+ethtool -L eth0 combined 2
+```
+
+Some drivers name separate `rx` and `tx` counts instead of `combined`. Watch the NIC statistics (`ethtool -S eth0`) and the per-CPU receive queue statistics (`/proc/net/softnet_stat`) for drops under peak load. If a housekeeping CPU saturates on network work, add a housekeeping core rather than spreading queues onto shard CPUs. Some drivers set their queue interrupt affinity again after a queue count change, so run `iggy-cpu-layout irq` afterwards.
+
+## AWS
+
+### Instance sizes
+
+On many EC2 instance types each vCPU is one SMT thread, and the default is two threads per core. An `m5.xlarge`, for example, has 2 cores and 4 vCPUs. Graviton types and some AMD types, such as the M7a, C7a and R7a families, run one thread per core. The EC2 documentation lists the default cores and threads per core of every type.
+
+So a split, which needs at least 4 physical cores, starts at 8 vCPUs on a type with two threads per core and at 4 vCPUs on a type with one. Check the result on the instance with `lscpu` rather than from the type name. Where the CPU options allow it, you can set one thread per core, at launch or later. AWS does not allow it on T2, C7a, M7a, R7a, Graviton and Mac instances, and bare metal instances take no CPU options. The instance then has half the vCPUs at the same core count, and `numa:auto` starts the same number of shards.
+
+Size the split from the instance in front of you. After a change of instance type, write the layout file again before the server starts.
+
+### ENA network interrupts
+
+The ENA driver uses one MSI-X vector per queue pair, shared by transmit and receive, plus one management vector. In `/proc/interrupts` they appear as:
+
+```text
+ena-mgmnt@pci:<PCI domain:bus:slot.function>
+<interface name>-Tx-Rx-<queue index>
+```
+
+The script in step 4 treats `ena-mgmnt` as a control vector. When irqbalance is inactive, it distributes the `Tx-Rx` vectors across the listed housekeeping CPUs. The driver registers the queue interrupts when the interface comes up and removes them when it goes down, so an interface restart creates them again. The driver also provides affinity hints of its own. An interface restart is not a device event, so the timer of step 5 is what brings re-created interrupts back to the housekeeping CPUs.
+
+The driver requests at most as many queues as the device supports, as it has MSI-X vectors for, and as there are online CPUs. On a large instance that is often more queues than housekeeping CPUs. `ethtool -l <interface>` shows the count, and `ethtool -L <interface> combined <n>` lowers it.
+
+AWS recommends keeping irqbalance enabled on ENA instances and banning the CPUs that should not take network interrupts, which is what step 6 does. The ENA best practices guide also covers Rx ring size. Check the current and maximum sizes with `ethtool -g <interface>`. If the driver supports it, test `ethtool -G <interface> rx 4096` to see whether a larger ring reduces drops during short stalls.
+
+### Nitro NVMe storage
+
+On instances built on the Nitro System, EBS volumes appear as NVMe block devices, named `/dev/nvme0n1`, `/dev/nvme1n1` and so on, in an order that may differ from the block device mapping. Some instance types also offer NVMe instance store volumes. Both use the kernel's NVMe driver, so their queue interrupts are managed and stay where the kernel puts them, as described under [Storage interrupts](#storage-interrupts). Expect the IRQ step to report them as refused.
+
+An I/O that exceeds `nvme_core.io_timeout` can fail and cause a filesystem to be remounted read-only. For EBS volumes, [AWS recommends the maximum timeout](https://docs.aws.amazon.com/ebs/latest/userguide/timeout-nvme-ebs-volumes.html) for behavior similar to Xen instances. The maximum is 4294967295 on current kernels. Some images already set it, and `/sys/module/nvme_core/parameters/io_timeout` shows the value in use.
+
+### Placement groups and ENA Express
+
+A cluster placement group keeps instances in one Availability Zone on a high-bisection-bandwidth segment of the network. AWS recommends it for low latency and high throughput between the instances of the group. Inside the group, a single flow can use up to 10 Gbps, against 5 Gbps outside it. The group cannot span Availability Zones, so it trades zone failure isolation for latency. A spread placement group puts each instance on distinct hardware, with at most seven running instances per zone, and suits a small cluster that values failure isolation over the last bit of latency.
+
+ENA Express uses the AWS Scalable Reliable Datagram protocol between two supported instances in the same Region. It raises the single-flow limit from 5 Gbps up to 25 Gbps, within the instance's aggregate limit, and, between instances in the same Availability Zone, reduces tail latency, especially during periods of high network load. It is set per network interface attachment and must be enabled on both the sender and the receiver, or traffic falls back to plain ENA. UDP traffic, and so the server's QUIC transport, uses ENA Express only when its separate UDP setting is on at both ends as well. AWS notes that median latency can rise by tens of microseconds when the network is quiet. It needs a lower MTU: TCP clamps its segment size on new connections by itself, but UDP traffic, which includes the server's QUIC transport, needs the MTU lowered. AWS publishes a script that checks an instance's settings for ENA Express.
+
+### Time sync on EC2
+
+Every EC2 instance can reach a local NTP endpoint of the Amazon Time Sync Service at `169.254.169.123`. Point chrony at it. Instances in a precision time placement group, available on supported Gen7 and later families, get a more accurate local time source and, on Linux, a PTP hardware clock.
+
+## Google Cloud
+
+### Machine types
+
+On most Compute Engine machine series each vCPU is one hardware thread and two vCPUs share a physical core by default, so a split starts at 8 vCPUs. The C4A, N4A, T2D, T2A, H4D and H3 series, among others, always have one vCPU per core, so a split starts at 4 vCPUs there. The vCPUs to core ratio, also called threads per core, can be set to 1 when the VM is created or while it is stopped. The VM then has half the vCPUs, and `numa:auto` starts the same number of shards. Some machine types, such as shared-core types and a few Arm and HPC series, do not offer this setting. Check `lscpu` on the VM.
+
+### gVNIC and virtio-net interrupts
+
+Compute Engine offers two virtual NICs. VirtIO-Net is the older one. gVNIC, driver `gve`, succeeds it, and third generation and later machine series, except bare metal, support only gVNIC. Their interrupts look different in `/proc/interrupts`:
+
+| NIC | Queue interrupts | Control interrupt |
+| --- | --- | --- |
+| virtio-net | `virtio<N>-input.<queue>` and `virtio<N>-output.<queue>`, one vector per direction | `virtio<N>-config` |
+| gVNIC | `gve-ntfy-blk<block>@pci:<address>`, one per notification block | `gve-mgmnt@pci:<address>` |
+
+Without irqbalance the script gives the input and output vectors of one virtio-net queue the same CPU. gVNIC puts the transmit side of queue `i` on block `i` and the receive side on block `i` plus half the block count. The driver gives both the same CPU. Without irqbalance the script assigns the two blocks independently, so their interrupts can land on different housekeeping CPUs.
+
+### The guest environment rewrites queue affinity at boot
+
+Google's guest agent runs a multiqueue setup on every startup. Its script pins each virtio-net queue interrupt to the CPU whose number equals the queue index and moves a virtio-net device without MSI-X to a single CPU. On multi-NIC accelerator machine types it also pins gVNIC queue interrupts and sets XPS. The gVNIC driver places its own queue interrupts, one CPU each, and virtio-net sets its own XPS map. The script's own notes say Compute Engine images run without irqbalance by default. Left alone, the drivers and this script put queue interrupts back on shard CPUs after every boot.
+
+Two ways handle it:
+
+- Order the layout unit after the agent and keep the timer of step 5, which repairs a rewrite that lands later. Since December 2024 the agent package installs `google-guest-agent-manager.service` next to `google-guest-agent.service`, and a later release merges them into one unit. Ordering against a unit that does not exist has no effect, so naming both is safe:
+
+```ini
+# /etc/systemd/system/iggy-cpu-layout.service.d/10-gce.conf
+[Unit]
+After=google-guest-agent.service google-guest-agent-manager.service
+```
+
+- Or turn the agent's multiqueue setup off with `set_multiqueue = false` in the `[InstanceSetup]` section of `/etc/default/instance_configs.cfg`. The agent then leaves queue affinity and XPS alone. The drivers still set their own defaults, and the script in step 4 replaces them.
+
+Either way, check `xps_cpus` after boot and treat it like the RPS step if your measurements call for it.
+
+### Tier_1 networking
+
+Per VM Tier_1 networking raises the maximum egress bandwidth to between 50 and 200 Gbps, depending on machine type and size. It requires gVNIC and a supported machine series with a minimum vCPU count that differs per series. Google advises the highest MTU the VPC network allows. For the largest machine types above 100 Gbps, Google notes that thread and interrupt placement may need control because of NUMA effects. That is what this guide's split does: list only housekeeping CPUs on the NIC's node in `NIC_IRQ_CPUS`.
+
+Watch the housekeeping CPUs under peak load, as in the checklist, and add housekeeping cores when they saturate.
+
+### Persistent Disk and Hyperdisk
+
+Check the interface on the VM. [Persistent Disk](https://docs.cloud.google.com/compute/docs/disks/persistent-disks) uses NVMe on Tau T2A, third generation VMs such as M3, and Confidential VM instances. Other series can use SCSI. [Hyperdisk](https://docs.cloud.google.com/compute/docs/disks/hyperdisks) uses NVMe or SCSI depending on the machine type. On NVMe, the disk's queue interrupts are managed by the kernel, as described under [Storage interrupts](#storage-interrupts).
+
+### Local SSD
+
+Local SSD reaches its full performance only on the NVMe interface. Depending on the machine type, NVMe is the only interface, one of two, or not offered. Its NVMe queue interrupts are managed by the kernel, as described under [Storage interrupts](#storage-interrupts). By default, Compute Engine discards Local SSD data when the VM stops, so a server that keeps its data there needs replicas on other VMs.
+
+### Time sync on Compute Engine
+
+Compute Engine VMs should use the internal NTP service at `metadata.google.internal`. Most Linux images run chrony.
+
+## Azure
+
+### VM sizes
+
+Azure lists sizes in vCPUs. The Dsv5 series, for example, runs in a hyper-threaded configuration, so check `lscpu` on the VM and apply the sizing rule to physical cores, not vCPUs. Most general purpose and compute optimized sizes with two or more vCPUs support Accelerated Networking, and on sizes with hyper-threading, those with four or more vCPUs do. Some series, Dsv5 among them, require it.
+
+### Accelerated Networking gives each NIC two interfaces
+
+Azure creates a synthetic network interface for each virtual NIC. It uses the `hv_netvsc` driver and is always named `eth<n>`. With Accelerated Networking, the platform creates a second interface for each virtual NIC, an SR-IOV virtual function (VF) that appears in Linux as a PCI device. The VF has the same MAC address as the synthetic interface and carries the `SLAVE` flag. Depending on the distribution, a udev rule renames it to a name such as `enP53091s1np0`.
+
+IP addresses are assigned only to the synthetic interface, and applications should use only that one. Most packets go directly between the guest and the physical NIC through the VF. Incoming TCP SYN packets and broadcast and multicast packets are processed by the synthetic interface only. So both kinds of interrupts reach the guest:
+
+| Interface | Interrupts | Where they show |
+| --- | --- | --- |
+| Synthetic, `hv_netvsc` | VMBus channels | `/sys/bus/vmbus/devices/<device GUID>/channels/<channel id>/cpu` |
+| VF, NVIDIA/Mellanox `mlx5` | `mlx5_async0@pci:<address>` for vector 0, `mlx5_comp<N>@pci:<address>` for the others | `/proc/interrupts` |
+| VF, Microsoft Azure Network Adapter (MANA) | `mana_hwc@...` and `mana_msi<N>@...` | `/proc/interrupts` |
+
+On NVIDIA/Mellanox hosts, Linux picks either the `mlx4` or the `mlx5` driver. This table does not cover `mlx4` names, so read them from `/proc/interrupts`. `ethtool -i <interface>` tells the interfaces apart: `hv_netvsc` is the synthetic interface, a driver name that contains `mlx` or the `mana` driver is a VF. The VF's queue count is independent of the synthetic interface's, and `ethtool -l` and `ethtool -L` work directly on the VF interface.
+
+irqbalance moves an interrupt by writing `/proc/irq/<n>/smp_affinity`, so it places the VF's interrupts. VMBus channel interrupts have no entry in `/proc/irq`, so irqbalance cannot move them. The script in step 4 moves them whether irqbalance runs or not.
+
+### The VF leaves and comes back
+
+During Azure host servicing, all VF interfaces might be removed from the VM for a while and added back when servicing completes. Microsoft says such a period typically lasts about 30 seconds, sometimes a few minutes, and that the events typically happen several times a year. Live migration revokes and restores the VF the same way.
+
+Meanwhile, traffic flows through the synthetic interface and so through its VMBus channels. When the VF returns, Linux detects a new PCI device and the driver initializes it as at boot, and the dmesg output Microsoft shows includes a udev rename. A stopped or deallocated VM that starts again might also land on hardware with a different NIC model and use a different driver.
+
+The returning VF is a new network device on the PCI bus. The udev rule of step 5 matches its `add` event and the `move` event of a rename, and runs the placement again. The timer of step 5 catches any interrupt the driver creates after those events.
+
+### Placing VMBus channels
+
+VMBus channel interrupts are not Linux IRQs. They don't appear in `/proc/interrupts` or `/proc/irq`. The kernel assigns the channels of slow devices, such as the heartbeat and time sync, to CPU 0, and spreads the channels of the synthetic SCSI controller and synthetic NIC among the available CPUs. Each channel's CPU is in its `cpu` file:
+
+```bash
+grep . /sys/bus/vmbus/devices/*/channels/*/cpu
+```
+
+On later versions of Hyper-V, writing a CPU number to that file moves the channel. The kernel refuses the write with `EIO` when the host's VMBus protocol version is older than the one that supports the move. It refuses with `EINVAL` when the CPU is offline or not a housekeeping CPU for managed interrupts, which is the case for CPUs listed in `isolcpus=managed_irq`.
+
+When the host refuses, the channels stay where the kernel put them, shard CPUs included, and the script logs how many. On x86, `/proc/interrupts` counts VMBus interrupts together, per CPU, on its `HYP` line.
+
+From kernel 6.15, taking a CPU offline moves its channels to another CPU that the kernel picks without balancing, and bringing the CPU back does not return them. The kernel documentation says optimal assignments must then be set again by hand, so run `iggy-cpu-layout irq` after CPU hotplug.
+
+### Azure disks
+
+Older generations of general purpose, memory optimized and compute optimized sizes, D/Ev5 or Fv2 and older, typically support SCSI. Linux reaches Hyper-V's synthetic SCSI controller through the `storvsc` driver, whose interrupts are VMBus channels, and the script moves them off the shard CPUs like the NIC's.
+
+Newer generations, Da/Ea/Fav6 and newer, typically support only NVMe, and some, such as Ebsv5, support both. From Da/Ea/Fav6, local SSD disks use NVMe too. Azure uses the industry standard NVMe interface, and [Storage interrupts](#storage-interrupts) explains how the kernel manages NVMe queue interrupts. NVMe disks need a Generation 2 VM and an image marked as NVMe capable.
+
+Data on the temporary disk, typically `/dev/disk/azure/resource`, might be lost during a maintenance event, a redeploy or a stop. Microsoft intends it for data such as page files and swap files, and advises data disks for applications and their data.
+
+### Azure time sync
+
+The VMICTimeSync provider exposes the Azure host's clock to Linux as a PTP hardware clock, a `/dev/ptp` device. Chrony can synchronize against it, which is the default in the newest images. The `mlx5` driver of an Accelerated Networking VF creates a `/dev/ptp` device of its own, and the numbering can change between boots.
+
+Recent images create the symlink `/dev/ptp_hyperv` for the host's clock, and Microsoft says chrony should always use the symlink, never `/dev/ptp0` or `/dev/ptp1`. The line Microsoft documents for `chrony.conf`:
+
+```text
+refclock PHC /dev/ptp_hyperv poll 3 dpoll -2 offset 0 stratum 2
+```
+
+During memory preserving maintenance, VMs are paused for up to 30 seconds, and VMICTimeSync updates the clock after the VM resumes.
+
+## Verification and benchmarking checklist
+
+Run through this list after every change of layout, instance size or kernel. Step 8 has the commands for the first six checks.
+
+1. The server log reports the shard count you planned, in a line such as `Using 14 shards with 1 NUMA node, 14 cores per node, and avoid hyperthread true`. A range allocation logs `Using N shards with affinity to cores a..b` instead.
+2. `EffectiveCPUs` of `iggy.slice` and `iggy-server.service` lists the shard CPUs, and that of `system.slice`, `user.slice`, `machine.slice` and `init.scope` lists the housekeeping CPUs.
+3. Among the top-level cgroups under `/sys/fs/cgroup`, only `iggy.slice` reaches shard CPUs.
+4. Every `shard-N` thread of the server allows exactly one CPU.
+5. `/proc/irq/default_smp_affinity` holds the housekeeping mask.
+6. When irqbalance runs, its environment carries the bans and its log has no `IRQBALANCE_BANNED_CPUS is discarded` warning.
+7. Under load, the network queue interrupt counters grow only in housekeeping CPU columns. `watch` highlights the counters that change:
+
+   ```bash
+   watch -d -n 5 "grep -E 'CPU|Tx-Rx|input|output|ntfy|comp|mana' /proc/interrupts"
+   ```
+
+8. On Hyper-V and Azure, no VMBus channel `cpu` file names a shard CPU, unless the script logged that the host refused the move.
+9. The housekeeping CPUs keep headroom at peak load. Watch them with `mpstat -P ALL 1`.
+10. After a reboot, checks 1 to 8 pass with no manual step.
+
+An earlier version of this procedure was tested on two Ubuntu 26.04 VMs with kernel 7.0, systemd 259, irqbalance 1.9.4 and server 0.10.0: an x86 guest with 8 cores of 2 threads and an arm64 Neoverse N1 guest with 8 cores and no SMT, each with a 4-queue virtio-net NIC and two NVMe disks, one formatted ext4 and one XFS. On both, checks 1 to 6 passed with the server's data on either filesystem, and the undo steps restored the defaults. Check 7 held in four of five runs under `iperf3` and `iggy-bench` load. In the first x86 run the shard CPUs took 8 of 590,145 network queue interrupts, in the four later runs none. The x86 guest also passed check 10 and placed the queue interrupts of a hot-added NIC on housekeeping CPUs.
+
+Then measure the effect. Iggy ships a benchmark tool, `iggy-bench`, which connects to a running server and does not start one. Throughput and latency depend heavily on hardware, transport and payload shape (`messages-per-batch * message-size`), so run the same benchmark kind, transport, message size, batch size and client counts before and after the split. `iggy-bench` can store each run under an identifier for later comparison:
+
+```bash
+./target/release/iggy-bench pinned-producer tcp output -o performance_results --identifier before-split
+```
+
+Run it again with `--identifier after-split` once the split is in place, and compare both runs in the benchmark dashboard. [Benchmarking](/docs/server/benchmarking) lists the benchmark kinds, the `--server-address` option for a remote server and the credential flags.
+
+## Troubleshooting
+
+### The server starts fewer shards than expected, or refuses to start
+
+Start from the server's log line and the configured `cpu_allocation`:
+
+- `numa:auto` uses one sibling per physical core in the topology `hwloc` reports. On a symmetric host with two online siblings per core, expect half as many shards as logical CPUs in that topology.
+- `all` starts one shard per CPU that `available_parallelism` reports. The Iggy source notes that this accounts for both the affinity mask and any cgroup CPU quota, so a quota-restricted process gets proportionally fewer shards. A `CPUQuota=` on the unit or a container CPU limit such as Docker's `--cpus` lowers the count.
+- With pinning enabled, an explicit count larger than the allowed set stops the server with `Requested N shard(s) but only M CPU core(s) are allowed for this process (affinity/cpuset mask)`.
+- With pinning enabled, an explicit range with a CPU outside the allowed set stops it with `Configured CPU N is outside the set of cores allowed for this process (affinity/cpuset mask)`.
+- A NUMA allocation that asks a node for more cores than it has stops it with `Insufficient cores on node N: requested X, only Y available`. Check that each node keeps shard cores after the split.
+- `failed to bind shard N to its CPU set` with `Binding Failed` means the server could not pin a shard thread. On a test VM this happened when the CPU set was on the slice only and not on the service. Check that both units carry it, as in step 2, and that the server was restarted after the split.
+
+### Interrupts move back onto shard CPUs
+
+Something wrote a new affinity after the layout script ran. The usual writers:
+
+- irqbalance moves interrupts by writing `/proc/irq/<n>/smp_affinity`. With neither `IRQBALANCE_BANNED_CPUS` nor `IRQBALANCE_BANNED_CPULIST` set, it bans only isolated and `nohz_full` CPUs, so it may place interrupts on the shard CPUs. Check the environment of the running daemon, as in step 8, and restart it after any change, since it reads the variables at start.
+- On Google Cloud, the guest agent's multiqueue setup runs at every startup and sets queue affinity and XPS. See the Google Cloud section.
+- Drivers create new interrupts. The ENA driver registers its queue interrupts each time the interface comes up, and a returning Azure VF brings new ones. The udev rule and the timer of step 5 place them again.
+- On Hyper-V and Azure, taking a CPU offline moves its VMBus channels elsewhere from kernel 6.15, and they don't move back when the CPU returns. Run `iggy-cpu-layout irq`.
+
+An interrupt that never left a shard CPU, with the script logging that it kept its affinity, is managed by the kernel or bound to one CPU. [Storage interrupts](#storage-interrupts) explains why managed storage queue interrupts on shard CPUs are acceptable.
+
+### irqbalance logs that `IRQBALANCE_BANNED_CPUS` is discarded
+
+irqbalance 1.8.0 and later read `IRQBALANCE_BANNED_CPUS` first. When it is set and not empty, irqbalance uses that mask, logs `IRQBALANCE_BANNED_CPUS is discarded, Use IRQBALANCE_BANNED_CPULIST instead`, and ignores `IRQBALANCE_BANNED_CPULIST`. The bans still apply, but from the mask, so a stale mask wins over a correct list.
+
+`systemctl cat irqbalance.service` shows the unit and its drop-ins with every `EnvironmentFile=` line. Find the file that sets the mask and leave the variable empty or unset. Versions before 1.8.0 read only the mask, as step 6 describes.
+
+### A CPU set is refused or does not take effect
+
+On cgroup v2, a cgroup cannot use CPUs that its parent does not allow. The kernel does not refuse such a request. It grants the subset its parent allows, and when none of the requested CPUs can be granted, the cgroup behaves as if its `cpuset.cpus` were empty and uses its parent's CPUs.
+
+So compare `AllowedCPUs` with `EffectiveCPUs` in `systemctl show`, and `cpuset.cpus` with `cpuset.cpus.effective` in the cgroup files. A child below `system.slice` that asked only for shard CPUs, such as a container started with `--cpuset-cpus`, runs on the housekeeping CPUs after the split.
+
+cgroup v2 rejects a write that breaks the exclusivity rule of `cpuset.cpus.exclusive`, and a cpuset partition can turn invalid. `cpuset.cpus.partition` then reads `root invalid (<reason>)` or `isolated invalid (<reason>)`. The setup in this guide uses neither.
+
+On cgroup v1, a cpuset's CPUs must be a subset of its parent's, and the kernel refuses with `EBUSY` a change that would leave a child cpuset outside its parent. systemd supports `AllowedCPUs=` only with the unified control group hierarchy, so without it the units of this guide don't confine anything. Check the hierarchy as in the prerequisites.
+
+### Containers
+
+This guide's steps run the server as a native binary under systemd. When the server runs in a container instead, for example where Kubernetes or Docker manages it, the split still applies from the host, with the settings below. The steps change host-wide state: systemd units, `/proc/irq` and irqbalance. Run them on the host, not inside a container.
+
+When the server itself runs in a container, the container's cgroup decides its CPUs. Docker places containers below `system.slice` when it uses the systemd cgroup driver, so after the split such a container runs on the housekeeping CPUs. Docker's `--cgroup-parent` runs a container in a given parent cgroup, and with systemd cgroups the parent should be a slice name. Set `AllowedCPUs` on `iggy.slice` and use it as the container's parent. If there is no native `iggy-server.service`, omit that unit from the script's `set_slices` loop. Add these options to the [Docker](/docs/server/docker) example for the 32-CPU host.
+
+```text
+--cgroup-parent=iggy.slice --cpuset-cpus=2-15,18-31 -e MIMALLOC_ALLOW_THP=0
+```
+
+The remaining flags, such as listener addresses, ports and the data volume, are on the [Docker](/docs/server/docker) page, which also explains the seccomp and memlock settings. With the `cgroupfs` driver, Docker's default cgroup parent is `/docker`, a top-level cgroup outside the systemd slices, so containers there do not inherit the split. The top-level cgroup check of step 8 shows it.
+
+Inside the container, verify the detected topology and each pinned shard's CPU mask. If the NUMA topology includes CPUs outside the container, pinning can fail. A `--cpus` limit sets a CPU quota, which can lower the shard count when `cpu_allocation` is `all`.
+
+## References
+
+### Apache Iggy
+
+- [Linux tuning](/docs/server/linux-tuning)
+- [Server configuration](/docs/server/configuration)
+- [Benchmarking](/docs/server/benchmarking) and the [benchmark dashboard](https://benchmarks.iggy.apache.org)
+- [Docker](/docs/server/docker)
+- [Default server configuration, `core/server/config.toml`](https://github.com/apache/iggy/blob/master/core/server/config.toml)
+- [Shard allocator, `core/server/src/shard_allocator.rs`](https://github.com/apache/iggy/blob/master/core/server/src/shard_allocator.rs)
+- [Allowed CPU detection, `core/cpu_allocation/src/allowed_cpus.rs`](https://github.com/apache/iggy/blob/master/core/cpu_allocation/src/allowed_cpus.rs)
+
+### Linux kernel documentation
+
+- [Kernel parameters](https://docs.kernel.org/admin-guide/kernel-parameters.html)
+- [CPU isolation](https://docs.kernel.org/admin-guide/cpu-isolation.html)
+- [Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+- [cgroup v1 cpusets](https://docs.kernel.org/admin-guide/cgroup-v1/cpusets.html)
+- [SMP IRQ affinity](https://docs.kernel.org/core-api/irq/irq-affinity.html)
+- [Scaling in the Linux networking stack (RSS, RPS, XPS)](https://docs.kernel.org/networking/scaling.html)
+- [CPU idle time management](https://docs.kernel.org/admin-guide/pm/cpuidle.html)
+- [Transparent hugepage support](https://docs.kernel.org/admin-guide/mm/transhuge.html)
+- [Switching I/O schedulers](https://docs.kernel.org/block/switching-sched.html)
+- [NO_HZ: reducing scheduling-clock ticks](https://docs.kernel.org/timers/no_hz.html)
+- [Reducing OS jitter due to per-CPU kthreads](https://docs.kernel.org/admin-guide/kernel-per-CPU-kthreads.html)
+- [The MSI driver guide](https://docs.kernel.org/PCI/msi-howto.html)
+- [Hyper-V VMBus](https://docs.kernel.org/virt/hyperv/vmbus.html)
+
+### Linux kernel source
+
+- [`kernel/irq/proc.c`](https://github.com/torvalds/linux/blob/master/kernel/irq/proc.c), the `/proc/irq` interface
+- [`kernel/cgroup/cpuset-v1.c`](https://github.com/torvalds/linux/blob/master/kernel/cgroup/cpuset-v1.c), the cgroup v1 subset check
+- [`drivers/hv/vmbus_drv.c`](https://github.com/torvalds/linux/blob/master/drivers/hv/vmbus_drv.c), VMBus channel CPU changes
+- [`drivers/nvme/host/pci.c`](https://github.com/torvalds/linux/blob/master/drivers/nvme/host/pci.c) and [`drivers/block/virtio_blk.c`](https://github.com/torvalds/linux/blob/master/drivers/block/virtio_blk.c), managed queue interrupts
+- [`gve_main.c`](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/google/gve/gve_main.c) and [`gve_adminq.c`](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/google/gve/gve_adminq.c), gVNIC interrupt names
+- [`mlx5/core/pci_irq.c`](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/mellanox/mlx5/core/pci_irq.c) and [`pci_irq.h`](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/mellanox/mlx5/core/pci_irq.h), mlx5 interrupt names
+- [`mana/gdma_main.c`](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/microsoft/mana/gdma_main.c), MANA interrupt names
+
+### systemd
+
+- [systemd.resource-control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
+- [systemctl](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)
+- [systemd.special](https://www.freedesktop.org/software/systemd/man/latest/systemd.special.html)
+- [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+- [systemd.unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+- [systemd.slice](https://www.freedesktop.org/software/systemd/man/latest/systemd.slice.html)
+- [systemd.scope](https://www.freedesktop.org/software/systemd/man/latest/systemd.scope.html)
+- [systemd.device](https://www.freedesktop.org/software/systemd/man/latest/systemd.device.html)
+- [systemd.timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
+
+### irqbalance
+
+- [irqbalance repository](https://github.com/Irqbalance/irqbalance)
+- [`cputree.c`, banned CPU handling](https://github.com/Irqbalance/irqbalance/blob/v1.9.4/cputree.c)
+- [`activate.c`, affinity writes](https://github.com/Irqbalance/irqbalance/blob/v1.9.4/activate.c)
+- [`misc/irqbalance.service`](https://github.com/Irqbalance/irqbalance/blob/v1.9.4/misc/irqbalance.service)
+
+### AWS documentation
+
+- [Optimize CPU options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-optimize-cpu.html)
+- [Supported CPU options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/cpu-options-supported-instances-values.html)
+- [ENA Linux driver README](https://github.com/amzn/amzn-drivers/blob/master/kernel/linux/ena/README.rst)
+- [ENA Linux best practices](https://github.com/amzn/amzn-drivers/blob/master/kernel/linux/ena/ENA_Linux_Best_Practices.rst)
+- [ENA Express](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ena-express.html) and its [settings check script](https://github.com/amzn/amzn-ec2-ena-utilities/blob/main/ena-express/check-ena-express-settings.sh)
+- [Placement strategies](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/placement-strategies.html)
+- [Amazon EBS and NVMe](https://docs.aws.amazon.com/ebs/latest/userguide/nvme-ebs-volumes.html)
+- [SSD instance store volumes](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ssd-instance-store.html)
+- [Precision clock and time synchronization](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/set-time.html)
+
+### Google Cloud documentation
+
+- [Set the number of threads per core](https://docs.cloud.google.com/compute/docs/instances/set-threads-per-core)
+- [Using Google Virtual NIC](https://docs.cloud.google.com/compute/docs/networking/using-gvnic)
+- [Configure per VM Tier_1 networking performance](https://docs.cloud.google.com/compute/docs/networking/configure-vm-with-high-bandwidth-configuration)
+- [Guest agent functionality](https://docs.cloud.google.com/compute/docs/images/guest-agent-functions)
+- [Configure the guest agent](https://docs.cloud.google.com/compute/docs/images/manage-guest-agent)
+- [`google_set_multiqueue`](https://github.com/GoogleCloudPlatform/guest-configs/blob/master/src/usr/bin/google_set_multiqueue)
+- [About Local SSD disks](https://docs.cloud.google.com/compute/docs/disks/local-ssd)
+- [Configure NTP](https://docs.cloud.google.com/compute/docs/instances/configure-ntp)
+
+### Azure documentation
+
+- [Dsv5 size series](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/general-purpose/dsv5-series)
+- [Accelerated Networking overview](https://learn.microsoft.com/en-us/azure/virtual-network/accelerated-networking-overview)
+- [How Accelerated Networking works in Linux and FreeBSD VMs](https://learn.microsoft.com/en-us/azure/virtual-network/accelerated-networking-how-it-works)
+- [NVMe overview](https://learn.microsoft.com/en-us/azure/virtual-machines/nvme-overview)
+- [Overview of Azure Disk Storage](https://learn.microsoft.com/en-us/azure/virtual-machines/managed-disks-overview)
+- [Time sync for Linux VMs](https://learn.microsoft.com/en-us/azure/virtual-machines/linux/time-sync)
+
+### Docker
+
+- [dockerd reference](https://docs.docker.com/reference/cli/dockerd/)
+- [docker container run](https://docs.docker.com/reference/cli/docker/container/run/)
+- [Resource constraints](https://docs.docker.com/engine/containers/resource_constraints/)
