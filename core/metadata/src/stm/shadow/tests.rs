@@ -33,7 +33,6 @@ use crate::stm::snapshot::Snapshotable;
 use crate::stm::stamped_slab::WITHOUT_OP;
 use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
 use crate::stm::stream::{Streams, Topic, TruncatePartitionRequest};
-use iggy_binary_protocol::WireOptions;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
@@ -43,6 +42,7 @@ use iggy_binary_protocol::requests::partitions::{
 };
 use iggy_binary_protocol::requests::streams::{CreateStreamRequest, UpdateStreamResolvedRequest};
 use iggy_binary_protocol::requests::topics::{CreateTopicRequest, UpdateTopicResolvedRequest};
+use iggy_binary_protocol::{PrepareHeader, WireOptions};
 use iggy_common::{Durability, IggyByteSize, TopicCreateOptions, TopicReadCache, TopicType};
 
 const PEER: &str = "dc-b";

@@ -22,6 +22,7 @@ use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_reque
 use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
+use message_bus::{IggyMessageBus, MessageBusConfig};
 
 pub(super) fn placement_request(
     client: u128,
@@ -38,6 +39,49 @@ fn assigned_views(prepare: &Message<PrepareHeader>) -> Vec<u32> {
         .into_iter()
         .map(|partition| partition.initial_view)
         .collect()
+}
+
+#[compio::test]
+async fn given_a_create_topic_when_the_prepare_exceeds_the_frame_limit_should_refuse_before_placement()
+ {
+    let request = || placement_request(1, "events", 2);
+    let required = placement_metadata()
+        .prepare_request(request())
+        .unwrap()
+        .as_slice()
+        .len();
+    let with_limit = |max_message_size| {
+        placement_metadata_with_bus(Rc::new(IggyMessageBus::with_tunables(
+            0,
+            MessageBusConfig {
+                max_message_size,
+                ..MessageBusConfig::default()
+            },
+        )))
+    };
+    let exact = with_limit(required);
+    assert_eq!(
+        exact.prepare_request(request()).unwrap().as_slice().len(),
+        required
+    );
+
+    for limit in [required - 1, request().as_slice().len()] {
+        let limited = with_limit(limit);
+        let reply = limited
+            .submit_request_in_process(request())
+            .await
+            .unwrap()
+            .try_into_typed::<ReplyHeader>()
+            .unwrap();
+        assert_eq!(
+            iggy_binary_protocol::result_code(reply.body()),
+            Some(IggyError::TooBigMessagePayload.as_code()),
+            "frame limit {limit}"
+        );
+        assert!(!reply.header().has_committed_result());
+        assert_eq!(limited.allocator.highest(), 0);
+        assert_eq!(limited.consensus.as_ref().unwrap().pipeline_len(), 0);
+    }
 }
 
 #[test]

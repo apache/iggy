@@ -20,9 +20,9 @@ use super::{
     resolve_acting_user_id, resolve_manage_cluster, resolve_replication_factor,
     resolve_update_resource,
 };
-use crate::stm::StateMachine;
 use crate::stm::cluster::AdmissionState;
 use crate::stm::shadow::ShadowTopicRequest;
+use crate::stm::{StateMachine, partitions_per_prepare};
 use consensus::{
     Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
     send_prepare_ok as send_prepare_ok_common,
@@ -342,23 +342,30 @@ where
         validate_local_retention(&stored)?;
         validate_read_cache(&stored)?;
         let derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
-        let partitions = self.assign_partitions(
-            consensus.view(),
-            request.partitions_count,
-            Some(replication_factor),
-        )?;
-        let body = PersistedCreateTopicRequest {
+        let mut create = PersistedCreateTopicRequest {
             request,
             derived_options,
-            partitions,
+            partitions: Vec::new(),
             initial_segments_count: iggy_common::MATERIALIZED_SEGMENTS_FLOOR,
+        };
+        let capacity = partitions_per_prepare(
+            &create,
+            usize::from(replication_factor),
+            consensus.message_bus().max_message_size(),
+        );
+        if capacity.is_none_or(|limit| create.request.partitions_count as usize > limit) {
+            return Err(IggyError::TooBigMessagePayload);
         }
-        .to_bytes();
+        create.partitions = self.assign_partitions(
+            consensus.view(),
+            create.request.partitions_count,
+            Some(replication_factor),
+        )?;
         Ok(build_prepare_message(
             consensus,
             header,
             Operation::CreateTopicWithAssignments,
-            &body,
+            &create.to_bytes(),
         ))
     }
 
