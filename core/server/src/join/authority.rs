@@ -281,9 +281,7 @@ fn acceptance(
                 Some(DirectoryPeer {
                     slot,
                     storage_incarnation,
-                    endpoint: admission
-                        .and_then(|admission| admission.endpoint.replica_target())
-                        .unwrap_or_else(|| member.endpoint.clone()),
+                    endpoint: member.endpoint.clone(),
                     certificate: admission
                         .map_or_else(|| certificate(slot), |admission| admission.certificate),
                 })

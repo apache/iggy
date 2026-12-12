@@ -20,8 +20,9 @@ use clap::{Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
     AdvertisedAddress, ClusterNodeId, ClusterRequestId, IggyDuration, JoinGrantSecret,
-    MAX_ADMISSION_TTL_US,
+    MAX_ADMISSION_TTL_US, ReplicaEndpointError,
 };
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Subcommand)]
 #[expect(
@@ -173,13 +174,22 @@ impl ClusterOperationArgs {
     }
 }
 
+fn admission_host(text: &str) -> Result<String, ReplicaEndpointError> {
+    let host = AdvertisedAddress::replica_host(text)?;
+    // The request fingerprint includes the old CLI's IpAddr spelling, even
+    // for IPv4-mapped IPv6. The server canonicalizes the stored endpoint.
+    Ok(text
+        .parse::<IpAddr>()
+        .map_or_else(|_| host.to_string(), |ip| ip.to_string()))
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
     /// Replica plane host of the joining node, a literal IP or DNS name
-    #[clap(value_parser = AdvertisedAddress::replica_host)]
-    pub(crate) host: AdvertisedAddress,
+    #[clap(value_parser = admission_host)]
+    pub(crate) host: String,
     /// Replica port of the joining node
     #[clap(value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) replica_port: u16,
@@ -433,6 +443,27 @@ mod tests {
     }
 
     #[test]
+    fn given_mapped_ipv6_when_retrying_admit_should_keep_the_original_wire_host() {
+        let action = parse(&[
+            "admit",
+            "joiner",
+            "::ffff:a00:9",
+            "8091",
+            "--request-id",
+            REQUEST_ID,
+            "--secret",
+            SECRET,
+            "--expires-at",
+            "1",
+        ])
+        .unwrap();
+        let ClusterAction::Admit(args) = action else {
+            panic!("expected cluster admit");
+        };
+        assert_eq!(args.host, "::ffff:10.0.0.9");
+    }
+
+    #[test]
     fn given_request_id_secret_and_expiry_when_parsing_admit_should_keep_the_retry() {
         let action = parse(&[
             "admit",
@@ -451,7 +482,7 @@ mod tests {
             panic!("expected cluster admit, got {action:?}");
         };
 
-        assert_eq!(args.host.to_string(), "joiner.example.org");
+        assert_eq!(args.host, "joiner.example.org");
         assert_eq!(
             (
                 args.request_id.map(|id| id.to_string()),

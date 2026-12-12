@@ -317,7 +317,7 @@ async fn validate_four_node_cluster_config_env_override() {
         ),
     ];
     let sparse_name = "node-4";
-    let sparse_hostname = "iggy-n3.antithesis.svc.cluster.local";
+    let sparse_hostname = "TRUE";
     let sparse_replica_id = 3_u8;
     let sparse_tcp = 8096_u16;
     let sparse_http = 3006_u16;

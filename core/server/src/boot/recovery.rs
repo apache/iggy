@@ -316,7 +316,7 @@ fn new_partition_store(
         )
         .map_err(|error| ServerError::Iggy(Box::new(error)))?,
     );
-    let solo = topology.replica_count == 1 && topology.admission.is_none();
+    let solo = topology.is_solo();
     if shard_id == 0 {
         refuse_partitionless_stream_keys(streams, &key_context, solo)?;
     }

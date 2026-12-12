@@ -92,6 +92,12 @@ pub(in crate::boot) struct TcpTopology {
     pub(in crate::boot) admission: Option<JoinRecord>,
 }
 
+impl TcpTopology {
+    pub(in crate::boot) const fn is_solo(&self) -> bool {
+        self.replica_count == 1 && self.admission.is_none()
+    }
+}
+
 /// Process-wide cells behind every shard's [`ClusterRoster`], written by
 /// shard 0 and read by each shard's cluster-metadata reply: the metadata-group
 /// view its consensus publishes, so leader marking works off-shard, and the

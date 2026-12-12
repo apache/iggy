@@ -205,7 +205,15 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
                 env_name, display_value
             );
 
-            let parsed_value = parse_env_value(&env_value);
+            // Valid single-label replica names such as "true" and "1e3"
+            // must reach hostname validation with their spelling intact.
+            let parsed_value = if mapping.config_path.starts_with("cluster.nodes.")
+                && mapping.config_path.ends_with(".hostname")
+            {
+                FigmentValue::from(env_value)
+            } else {
+                parse_env_value(&env_value)
+            };
             Self::insert_at_path(&mut root_dict, mapping.config_path, parsed_value);
         }
 

@@ -111,7 +111,7 @@ In cluster mode:
 
 ## Spanning multiple hosts
 
-Other replicas dial the roster `hostname` or `ip`. It's **not the bind interface** for the client transports: `tcp`, `quic`, `http`, and `websocket` bind whatever their own `address` settings say, and the roster supplies only the port. The defaults listen on loopback, so a cluster spread across hosts needs each transport's `address` set to `0.0.0.0` or the routable interface. The server warns at startup when a bind cannot serve the advertised host.
+Other replicas dial the roster `hostname` or `ip`. It's **not the bind interface** for the client transports: `tcp`, `quic`, `http`, and `websocket` bind whatever their own `address` settings say, and the roster supplies only the port. The defaults listen on loopback, so a cluster spread across hosts needs each transport's `address` set to `0.0.0.0` or the routable interface. For a literal roster IP, the server warns at startup if a client listener cannot serve that IP.
 
 ## Containers
 

@@ -81,7 +81,7 @@ pub(in crate::boot) async fn start_tcp_runtime(
     shard_metrics_all: &[ShardMetrics],
     root_credentials: Option<&RootCredentials>,
 ) -> Result<(), ServerError> {
-    if topology.replica_count == 1 {
+    if topology.is_solo() {
         initialize_root_user(
             shard,
             root_credentials,

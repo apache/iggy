@@ -295,6 +295,24 @@ async fn given_an_admitted_node_when_booting_and_restarting_should_follow_metada
     admitted_learner_follows_metadata(harness, false).await;
 }
 
+#[iggy_harness(
+    cluster_nodes = 1,
+    server(
+        cluster.enabled = true,
+        sharding.cpu_allocation = "2",
+        cluster.coordinator.replica_connections_per_peer = "2",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_one_voter_when_a_learner_joins_should_replicate_root_before_login(
+    harness: &mut TestHarness,
+) {
+    let learner = boot_bound_learner(harness).await;
+    let page = await_learner_revision(harness, learner.node, learner.revision).await;
+    assert_eq!(page.observation.observer, learner.committed.node_id);
+}
+
 /// A full stop leaves the admission in metadata and the binding on the
 /// learner's disk, so every node returns in its role with its config untouched
 /// and the learner follows new metadata again.
@@ -496,7 +514,7 @@ struct BoundLearner {
     disk: StorageIncarnation,
 }
 
-/// Admit node 3 through a root client, boot it with its grant and wait until
+/// Admit the next free slot through a root client, boot it with its grant and wait until
 /// a seed binds its disk.
 async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
     let root = harness.tcp_root_client().await.expect("root client");
@@ -504,7 +522,8 @@ async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
         .get_cluster_members_page(&PageQuery::default())
         .await
         .expect("static members");
-    let mut joiner = harness.node(0).joiner(3).expect("reserve joiner ports");
+    let slot = u8::try_from(harness.cluster_size()).expect("cluster fits replica slots");
+    let mut joiner = harness.node(0).joiner(slot).expect("reserve joiner ports");
     let address = joiner.join_endpoint().expect("replica endpoint");
     let secret = JoinGrantSecret::generate().expect("join grant");
     let mut request = admission(initial.revision, &address.ip().to_string());
@@ -516,7 +535,7 @@ async fn boot_bound_learner(harness: &mut TestHarness) -> BoundLearner {
         .admit_cluster_node(&request)
         .await
         .expect("reserve the slot");
-    assert_eq!(committed.node_id.get(), 3);
+    assert_eq!(committed.node_id.get(), slot);
     let seeds = initial
         .members
         .items
