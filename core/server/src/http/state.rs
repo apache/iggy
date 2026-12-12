@@ -379,10 +379,10 @@ impl HttpInner {
         })
     }
 
-    pub(in crate::http) fn node_http_authority(&self, node: u8) -> Option<String> {
+    pub(in crate::http) fn node_http_authority(&self, node: u8) -> Option<ReplicaEndpoint> {
         match self.http_owner(node)? {
             HttpOwner::Roster => primary_http_authority(&self.roster, node),
-            HttpOwner::Admitted(target) => Some(target.to_string()),
+            HttpOwner::Admitted(target) => Some(target),
         }
     }
 

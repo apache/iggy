@@ -784,6 +784,7 @@ pub struct ResolvedClusterNode {
     /// The client override or, when absent, the configured replica host.
     catch_all: AdvertisedAddress,
     replica_host: AdvertisedAddress,
+    http_endpoint: Option<ReplicaEndpoint>,
 }
 
 impl ClusterNodeConfig {
@@ -837,11 +838,14 @@ impl ClusterNodeConfig {
     /// The logical replica endpoint when this node has a replica port.
     #[must_use]
     pub fn replica_target(&self) -> Option<ReplicaEndpoint> {
-        let port = self.ports.tcp_replica?;
-        match self.replica_host().ok()? {
-            AdvertisedAddress::Ip(ip) => SocketAddr::new(ip, port).try_into().ok(),
-            AdvertisedAddress::Hostname(name) => ReplicaEndpoint::new(&name, port).ok(),
-        }
+        internal_endpoint(&self.replica_host().ok()?, self.ports.tcp_replica?)
+    }
+}
+
+fn internal_endpoint(host: &AdvertisedAddress, port: u16) -> Option<ReplicaEndpoint> {
+    match host {
+        AdvertisedAddress::Ip(ip) => SocketAddr::new(*ip, port).try_into().ok(),
+        AdvertisedAddress::Hostname(name) => ReplicaEndpoint::new(name, port).ok(),
     }
 }
 
@@ -850,6 +854,10 @@ impl TryFrom<ClusterNodeConfig> for ResolvedClusterNode {
 
     fn try_from(config: ClusterNodeConfig) -> Result<Self, Self::Error> {
         let replica_host = config.replica_host()?;
+        let http_endpoint = config
+            .ports
+            .http
+            .and_then(|port| internal_endpoint(&replica_host, port));
         let catch_all =
             match config.advertised_address.as_deref() {
                 Some(advertised_address) => advertised_address
@@ -894,6 +902,7 @@ impl TryFrom<ClusterNodeConfig> for ResolvedClusterNode {
             selectors,
             catch_all,
             replica_host,
+            http_endpoint,
         })
     }
 }
@@ -910,6 +919,12 @@ impl ResolvedClusterNode {
     #[must_use]
     pub const fn replica_host(&self) -> &AdvertisedAddress {
         &self.replica_host
+    }
+
+    /// Internal HTTP relay target, independent of client address overrides.
+    #[must_use]
+    pub const fn http_endpoint(&self) -> Option<&ReplicaEndpoint> {
+        self.http_endpoint.as_ref()
     }
 
     /// The client-facing address for a client connecting from `client_ip`:

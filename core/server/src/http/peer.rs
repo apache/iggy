@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{LocalBoxFuture, Shared, WeakShared};
 use futures::{FutureExt, Stream};
@@ -39,28 +39,39 @@ pub(super) struct PeerResolver {
     pending: Rc<RefCell<Pending>>,
 }
 
-pub(super) struct SelectedPeer {
-    target: ReplicaEndpoint,
-    ip: IpAddr,
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DispatchError {
+    #[error("peer selection failed: {0}")]
+    Selection(#[from] io::Error),
+    #[error("peer request failed: {0}")]
+    Request(#[from] cyper::Error),
 }
 
 tokio::task_local! {
-    static SELECTED: SelectedPeer;
-}
-
-impl SelectedPeer {
-    // Keep the hostname in the URL for TLS and pooling. Scope the answer to
-    // this send so Cyper cannot spend the signed budget on a second lookup.
-    pub(super) async fn dispatch<T>(self, send: impl Future<Output = T>) -> T {
-        SELECTED.scope(self, send).await
-    }
+    static SELECTED: Option<(ReplicaEndpoint, IpAddr)>;
 }
 
 impl PeerResolver {
-    pub(super) async fn select(&self, authority: &str) -> io::Result<SelectedPeer> {
-        let target = authority.parse().map_err(io::Error::other)?;
-        let ip = self.address(&target).await?;
-        Ok(SelectedPeer { target, ip })
+    // Let Cyper take a pooled connection first. In that scope the resolver
+    // refuses a fresh dial. Only a connect failure proves no bytes were sent,
+    // so only then can we select an address and sign the request again.
+    pub(super) async fn dispatch<T>(
+        &self,
+        target: &ReplicaEndpoint,
+        lookup_deadline: Instant,
+        send: impl AsyncFn() -> Result<T, cyper::Error>,
+    ) -> Result<T, DispatchError> {
+        if target.socket().is_some() {
+            return Ok(send().await?);
+        }
+        match SELECTED.scope(None, send()).await {
+            Err(cyper::Error::HyperClient(error)) if error.is_connect() => {}
+            result => return Ok(result?),
+        }
+        let ip = compio::time::timeout_at(lookup_deadline, self.address(target))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        Ok(SELECTED.scope(Some((target.clone(), ip)), send()).await?)
     }
 
     async fn address(&self, target: &ReplicaEndpoint) -> io::Result<IpAddr> {
@@ -117,11 +128,20 @@ impl cyper::resolve::Resolve for PeerResolver {
             Some("https") => 443,
             _ => 80,
         });
-        let target = ReplicaEndpoint::new(host, port).map_err(io::Error::other)?;
-        let selected = SELECTED.try_with(|peer| (peer.target == target).then_some(peer.ip));
+        let selected = SELECTED.try_with(|selection| {
+            let (peer, ip) = selection.as_ref()?;
+            let AdvertisedAddress::Hostname(name) = peer.host() else {
+                return None;
+            };
+            (name == host && peer.port() == port).then_some(*ip)
+        });
         let ip = match selected {
             Ok(Some(ip)) => ip,
-            _ => self.address(&target).await?,
+            Ok(None) => return Err(io::ErrorKind::NotConnected.into()),
+            Err(_) => {
+                let target = ReplicaEndpoint::new(host, port).map_err(io::Error::other)?;
+                self.address(&target).await?
+            }
         };
         Ok(futures::stream::iter([ip]))
     }

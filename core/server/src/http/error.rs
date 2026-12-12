@@ -27,7 +27,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use configs::cluster::ResolvedClusterNode;
 use iggy_binary_protocol::Operation;
-use iggy_common::IggyError;
+use iggy_common::{IggyError, ReplicaEndpoint};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -720,9 +720,9 @@ pub(in crate::http) fn primary_redirect_location(
 pub(in crate::http) fn primary_http_authority(
     roster: &ClusterRoster,
     primary_index: u8,
-) -> Option<String> {
-    let (node, http_port) = primary_node(roster, primary_index)?;
-    Some(node.replica_host().authority(http_port))
+) -> Option<ReplicaEndpoint> {
+    let (node, _) = primary_node(roster, primary_index)?;
+    node.http_endpoint().cloned()
 }
 
 /// Resolve the client-facing HTTP authority (`host:port`) for a redirect
@@ -936,7 +936,7 @@ mod tests {
 
         assert_eq!(
             primary_http_authority(&roster, 0),
-            Some("10.0.0.1:8080".to_owned())
+            Some("10.0.0.1:8080".parse().unwrap())
         );
     }
 

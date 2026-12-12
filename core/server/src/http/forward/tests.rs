@@ -37,7 +37,7 @@ use hyper_util::service::TowerToHyperService;
 use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
-use iggy_common::{IggyDuration, ReplicaEndpoint};
+use iggy_common::IggyDuration;
 use server_common::sharding::{PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
 use shard::{LifecycleFrame, ShardFrame, shard_channel};
@@ -540,7 +540,7 @@ async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_sho
         ControlFlow::Break(Some(FLOOR)),
     ] {
         assert_eq!(
-            read_metadata_floor(&state, relay_key, &address.to_string()).await,
+            read_metadata_floor(&state, relay_key, &address.try_into().unwrap()).await,
             read
         );
     }
@@ -577,7 +577,7 @@ async fn given_noncanonical_applied_op_when_reading_metadata_floor_should_retry(
     )).collect());
     let mut outcomes = Vec::new();
     for _ in floors {
-        outcomes.push(read_metadata_floor(&state, relay_key, &address.to_string()).await);
+        outcomes.push(read_metadata_floor(&state, relay_key, &address.try_into().unwrap()).await);
     }
     server.join().unwrap();
     assert_eq!(
@@ -1375,6 +1375,49 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
         (1, 1),
         "a hop target looks its view up for the refusal and never relays"
     );
+}
+
+#[compio::test]
+async fn given_an_idle_relay_connection_when_dns_fails_should_reuse_the_socket() {
+    const HOST: &str = "pooled.invalid";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = state_with_metadata_primary_at(address, Some(HOST));
+    let target = ReplicaEndpoint::new(HOST, address.port()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for _ in 0..2 {
+            let head = read_request_head(&mut socket);
+            assert!(head.contains(HOST));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+    });
+    let primary = PartitionPrimary {
+        configuration_epoch: 0,
+        view: 0,
+        replica: 0,
+    };
+    for answer in [Ok(address.ip()), Err(std::io::ErrorKind::NotFound.into())] {
+        let selection = state.forward.peers.share(&target, || async move { answer });
+        let outcome = relay_to_primary(
+            &state,
+            &partition_request(PartitionHop::Contacted, BUDGET),
+            IggyNamespace::new(1, 1, 0),
+            primary,
+            NO_CONTEXT,
+            PartitionEffect::Write,
+            &mut None,
+        )
+        .await;
+        let AttemptOutcome::Relay(response) = outcome else {
+            panic!("a healthy pooled connection must survive a DNS outage")
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(selection);
+    }
+    server.join().unwrap();
 }
 
 #[compio::test]

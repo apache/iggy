@@ -106,7 +106,7 @@ use consensus::{MetadataHandle, is_settled_primary};
 use cyper::IntoUrl;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-use iggy_common::{IggyError, IggyTimestamp, erase_buffer};
+use iggy_common::{IggyError, IggyTimestamp, ReplicaEndpoint, erase_buffer};
 use message_bus::MessageBus;
 use message_bus::transports::tls::load_pem;
 
@@ -128,7 +128,7 @@ use crate::http::error::{
     forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
 use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resolve_credential};
-use crate::http::peer::PeerResolver;
+use crate::http::peer::{DispatchError, PeerResolver};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
     APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, VIEW_HEADER,
@@ -735,12 +735,15 @@ async fn relay_to_primary(
     {
         return AttemptOutcome::Relay(not_admitted());
     }
-    let remaining = request.deadline.saturating_duration_since(Instant::now());
     // A target without time would dispatch a write it cannot wait for and
     // answer an unknown outcome.
-    if remaining <= RELAY_MARGIN {
+    let Some(lookup_deadline) = request
+        .deadline
+        .checked_sub(RELAY_MARGIN)
+        .filter(|deadline| *deadline > Instant::now())
+    else {
         return AttemptOutcome::Relay(not_admitted());
-    }
+    };
     if guard.is_none() {
         let in_flight = if request.deferred {
             &state.forward.deferred_in_flight
@@ -752,45 +755,50 @@ async fn relay_to_primary(
             return AttemptOutcome::Relay(forward_busy());
         }
     }
-    let selection = state.forward.peers.select(&socket);
-    let peer = match compio::time::timeout(remaining.saturating_sub(RELAY_MARGIN), selection).await
-    {
-        Ok(Ok(peer)) => peer,
-        Ok(Err(error)) => {
-            debug!(%socket, %error, "relay address selection failed");
-            return AttemptOutcome::Retry(None);
-        }
-        Err(_) => return AttemptOutcome::Relay(not_admitted()),
-    };
-    let remaining = request.deadline.saturating_duration_since(Instant::now());
-    if remaining <= RELAY_MARGIN {
-        return AttemptOutcome::Relay(not_admitted());
-    }
-    let route = PartitionRoute {
-        partition_id,
-        context,
-        configuration_epoch: primary.configuration_epoch,
-        budget: remaining.saturating_sub(RELAY_MARGIN),
-    };
     let url = format!(
         "{}://{socket}{}",
         state.forward.scheme, request.path_and_query
     );
-    let Some(headers) = relay_headers(relay_key, request, route, &url) else {
-        return AttemptOutcome::Relay(not_admitted());
-    };
-    let _: u64 = state.metrics.partition_relays.inc();
-    let outcome = peer
-        .dispatch(attempt(
+    let kind = RelayKind::Partition(effect);
+    let send = async || {
+        let available = request.deadline.saturating_duration_since(Instant::now());
+        if available <= RELAY_MARGIN {
+            return Ok(AttemptOutcome::Relay(not_admitted()));
+        }
+        let route = PartitionRoute {
+            partition_id,
+            context,
+            configuration_epoch: primary.configuration_epoch,
+            budget: available.saturating_sub(RELAY_MARGIN),
+        };
+        let Some(headers) = relay_headers(relay_key, request, route, &url) else {
+            return Ok(AttemptOutcome::Relay(not_admitted()));
+        };
+        attempt(
             state,
             &request.method,
             headers,
             &request.body,
             &url,
-            RelayKind::Partition(effect),
-            remaining,
-        ))
-        .await;
+            kind,
+            available,
+        )
+        .await
+    };
+    let _: u64 = state.metrics.partition_relays.inc();
+    let outcome = match state
+        .forward
+        .peers
+        .dispatch(&socket, lookup_deadline, send)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(DispatchError::Selection(error)) => {
+            debug!(%socket, %error, "relay address selection failed");
+            return AttemptOutcome::Retry(None);
+        }
+        Err(DispatchError::Request(error)) => classify_transport_error(&error, kind),
+    };
     match outcome {
         AttemptOutcome::Relay(response) => AttemptOutcome::Relay(match guard.take() {
             Some(guard) if request.method == Method::GET && response.status().is_success() => {
@@ -846,31 +854,35 @@ pub(in crate::http) async fn metadata_floor(
 async fn read_metadata_floor(
     state: &HttpInner,
     relay_key: &RelayKey,
-    socket: &str,
+    socket: &ReplicaEndpoint,
 ) -> ControlFlow<Option<u64>> {
-    let Ok(peer) = state.forward.peers.select(socket).await else {
-        return ControlFlow::Continue(());
-    };
-    let Ok(proof) = relay_key.prove(
-        &Method::GET,
-        METADATA_FLOOR_PATH,
-        &NO_PARTITION_ROUTE,
-        IggyTimestamp::now(),
-    ) else {
-        return ControlFlow::Continue(());
-    };
     let url = format!("{}://{socket}{METADATA_FLOOR_PATH}", state.forward.scheme);
-    let sent = async {
+    let send = async || {
+        let Ok(proof) = relay_key.prove(
+            &Method::GET,
+            METADATA_FLOOR_PATH,
+            &NO_PARTITION_ROUTE,
+            IggyTimestamp::now(),
+        ) else {
+            return Ok(None);
+        };
         state
             .forward
             .client
-            .get(url)?
+            .get(url.as_str())?
             .header(RELAY_PROOF_HEADER, proof)?
             .send()
             .await
+            .map(Some)
     };
-    let response = match peer.dispatch(sent).await {
-        Ok(response) => response,
+    let response = match state
+        .forward
+        .peers
+        .dispatch(socket, Instant::now() + FORWARD_ATTEMPT_TIMEOUT, send)
+        .await
+    {
+        Ok(Some(response)) => response,
+        Ok(None) => return ControlFlow::Continue(()),
         Err(error) => {
             debug!(%error, "metadata floor read failed; retrying");
             return ControlFlow::Continue(());
@@ -1189,6 +1201,7 @@ async fn forward(state: &HttpInner, parts: &Parts, body: &Bytes, deadline: Insta
                     FORWARD_ATTEMPT_TIMEOUT,
                 )
                 .await
+                .unwrap_or_else(|error| classify_transport_error(&error, RelayKind::Metadata))
             }
         };
         match outcome {
@@ -1245,24 +1258,21 @@ async fn attempt(
     url: &str,
     kind: RelayKind,
     timeout: Duration,
-) -> AttemptOutcome {
+) -> Result<AttemptOutcome, cyper::Error> {
     let builder = match state.forward.client.request(method.clone(), url) {
         Ok(builder) => builder,
         Err(error) => {
             warn!(%error, "forward request build failed");
-            return AttemptOutcome::Relay(bad_gateway());
+            return Ok(AttemptOutcome::Relay(bad_gateway()));
         }
     };
     let request = builder.headers(headers).body(body.clone()).build();
     let attempt = async {
-        let response = match state.forward.client.execute(request).await {
-            Ok(response) => response,
-            Err(error) => return classify_transport_error(&error, kind),
-        };
-        classify_forwarded_reply(response, method, kind).await
+        let response = state.forward.client.execute(request).await?;
+        Ok(classify_forwarded_reply(response, method, kind).await)
     };
     match compio::time::timeout(timeout, attempt).await {
-        Err(_elapsed) => AttemptOutcome::Relay(forward_timeout(kind)),
+        Err(_elapsed) => Ok(AttemptOutcome::Relay(forward_timeout(kind))),
         Ok(outcome) => outcome,
     }
 }
@@ -1539,7 +1549,7 @@ fn error_code(body: &[u8]) -> Option<u32> {
 }
 
 /// HTTP authority of the current metadata primary, if it serves HTTP.
-fn primary_authority(state: &HttpInner) -> Option<String> {
+fn primary_authority(state: &HttpInner) -> Option<ReplicaEndpoint> {
     state.node_http_authority(state.metadata_primary_node()?)
 }
 
