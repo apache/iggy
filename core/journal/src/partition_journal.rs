@@ -1731,7 +1731,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .try_into()
                 .map_err(|_| invalid("invalid WAL record kind"))?,
         );
-        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !self.state.segment_references) {
+        // The surviving frontier can predate the first reference in the tail.
+        let references_allowed = self.state.segment_references || position == self.state.length;
+        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !references_allowed) {
             return Err(invalid("unknown partition WAL record kind"));
         }
         let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(

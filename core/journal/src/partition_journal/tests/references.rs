@@ -404,6 +404,42 @@ async fn references_coexist_with_legacy_records_and_survive_segment_replacement(
 }
 
 #[compio::test]
+async fn given_a_lost_publication_when_reopening_should_recover_the_first_segment_reference() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, REFERENCE_TEST_BODY_BYTES);
+    let reference = write_segment(partition.path(), 0, 0, &first).await;
+    journal
+        .append_batch_referenced_buffered(&[first.clone().into_frozen()], &[Some(reference)])
+        .await
+        .unwrap();
+    journal.sync().await.unwrap();
+    let newest = usize::try_from(frontier_offset(journal.frontier_sequence)).unwrap();
+    drop(journal);
+
+    let path = directory.join(FRONTIER_FILE_NAME);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[newest..newest + PARTITION_WAL_BLOCK_SIZE].fill(0);
+    std::fs::write(&path, bytes).unwrap();
+
+    for phase in ["recovering the tail", "reading the repaired frontier"] {
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            journal.segment_reference(first.header()),
+            Some(reference),
+            "{phase}"
+        );
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered[0].as_slice(), first.as_slice(), "{phase}");
+    }
+}
+
+#[compio::test]
 async fn recovery_sweeps_unpublished_references_and_keeps_the_durable_prefix() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");
