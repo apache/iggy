@@ -71,7 +71,6 @@ use compio::BufResult;
 use compio::io::AsyncWriteExt;
 use compio_quic::{
     Connection, Endpoint, IdleTimeout, Incoming, RecvStream, SendStream, VarInt, congestion,
-    crypto::rustls::QuicServerConfig,
 };
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -83,6 +82,7 @@ use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, Fetc
 use iggy_binary_protocol::{
     Command, GenericHeader, HEADER_SIZE, Operation, ReplyHeader, RequestHeader, WireDecode,
 };
+use quinn_proto::crypto::rustls::QuicServerConfig;
 use server_common::Message;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -785,10 +785,11 @@ pub fn server_config_with_cert(
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
+    use crate::transports::tls::install_default_crypto_provider;
     use async_channel::bounded;
     use compio::io::AsyncWrite;
     use compio::net::UdpSocket;
-    use compio_quic::ClientBuilder;
+    use compio_quic::{ClientConfig, EndpointConfig};
     use iggy_binary_protocol::requests::messages::{
         FetchMessagesTarget, MAX_DEFERRED_POLL_TIMEOUT_US, MAX_DEFERRED_POLL_WAIT_US,
         MIN_DEFERRED_POLL_MAX_BYTES, MIN_DEFERRED_POLL_REPLY_MARGIN_US, PollMessagesRequest,
@@ -831,12 +832,6 @@ mod tests {
     /// No consumer kind has this value.
     const UNKNOWN_CONSUMER_KIND: u8 = u8::MAX;
 
-    fn install_crypto_provider() {
-        // Idempotent. Tests in the same process race on
-        // `install_default`, so swallow the second-installer error.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
         #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
         Message::<GenericHeader>::new(HEADER_SIZE)
@@ -861,17 +856,18 @@ mod tests {
         tuning: &QuicTuning,
     ) -> Endpoint {
         let server_cfg = server_config_with_cert(vec![cert], key, tuning).expect("server config");
-        Endpoint::server("127.0.0.1:0", server_cfg)
-            .await
-            .expect("bind")
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("server bind");
+        Endpoint::new(socket, EndpointConfig::default(), Some(server_cfg), None)
+            .expect("server endpoint")
     }
 
     async fn client_endpoint(server_cert: CertificateDer<'static>) -> Endpoint {
-        let builder = ClientBuilder::new_with_empty_roots()
-            .with_custom_certificate(server_cert)
-            .expect("trust cert")
-            .with_no_crls();
-        builder.bind("127.0.0.1:0").await.expect("client bind")
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server_cert).expect("trust cert");
+        let config = ClientConfig::with_root_certificates(Arc::new(roots)).expect("client config");
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+        Endpoint::new(socket, EndpointConfig::default(), None, Some(config))
+            .expect("client endpoint")
     }
 
     /// Spawn `conn.run(ctx)` with fresh channels; return the test-side
@@ -929,7 +925,7 @@ mod tests {
         Connection,
         (QuicTransportListener, Endpoint),
     ) {
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, tuning).await;
         let server_addr = server.local_addr().unwrap();
@@ -1070,7 +1066,7 @@ mod tests {
     /// client sent.
     #[compio::test]
     async fn loopback_round_trip_three_frames() {
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, &tuning(ONE_STREAM)).await;
         let server_addr = server.local_addr().unwrap();
@@ -1132,7 +1128,7 @@ mod tests {
     /// shutdown.
     #[compio::test]
     async fn read_message_reports_oversize_via_run() {
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, &QuicTuning::default()).await;
         let server_addr = server.local_addr().unwrap();
@@ -1696,7 +1692,7 @@ mod tests {
     #[compio::test]
     async fn given_reply_fin_before_shutdown_when_ack_arrives_late_should_drain_before_closing() {
         const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
-        install_crypto_provider();
+        install_default_crypto_provider();
         let (cert, key) = self_signed();
         let server = server_endpoint(cert.clone(), key, &tuning(ONE_STREAM)).await;
         let server_addr = server.local_addr().unwrap();

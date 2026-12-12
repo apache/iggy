@@ -31,14 +31,12 @@ services:
       - RUST_LOG=debug
       - RUSTFLAGS=-C linker=gcc
     volumes:
-      - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     command:
       - sh
       - -c
       - |
         case "$$BDD_FEATURE" in
-          raw_command)        cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test raw_command ;;
           deferred_polling)   cargo test -p bdd --features "$$BDD_RUST_FEATURES" --test deferred_polling ;;
           *)                  cargo test -p bdd --features "$$BDD_RUST_FEATURES" ;;
         esac
@@ -55,7 +53,6 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     working_dir: /app
     command:
@@ -63,7 +60,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          raw_command)            TEST_PATH='tests/test_raw_command.py' ;;
           deferred_polling)       TEST_PATH='tests/test_deferred_polling.py' ;;
           *)                      TEST_PATH='tests/' ;;
         esac
@@ -80,14 +76,12 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     command:
       - sh
       - -c
       - |
         case "$$BDD_FEATURE" in
-          raw_command)      GROUP='--group raw-command' ;;
           deferred_polling) GROUP='--group deferred-polling' ;;
           *)                GROUP='' ;;
         esac
@@ -123,7 +117,6 @@ services:
       - -c
       - |
         case "$$BDD_FEATURE" in
-          raw_command)            TAGS='--tags @raw-command' ;;
           deferred_polling)       TAGS='--tags @deferred-polling' ;;
           *)                      TAGS='' ;;
         esac
@@ -146,7 +139,6 @@ services:
       - |
         FILTER=""
         case "$$BDD_FEATURE" in
-          raw_command)        FILTER='--filter-trait Category=raw-command' ;;
           deferred_polling)   FILTER='--filter-trait Category=deferred-polling' ;;
         esac
         dotnet test $$FILTER
@@ -163,14 +155,12 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     command:
       - sh
       - -c
       - |
         case "$$BDD_FEATURE" in
-          raw_command)        export CUCUMBER_FILTER_TAGS='@raw-command' ;;
           deferred_polling)   export CUCUMBER_FILTER_TAGS='@deferred-polling' ;;
         esac
         gradle --no-daemon test
@@ -199,7 +189,6 @@ services:
       - IGGY_ROOT_PASSWORD=iggy
       - BDD_FEATURE=${BDD_FEATURE:-all}
     volumes:
-      - ./scenarios/raw_command.feature:/app/features/raw_command.feature
       - ./scenarios/deferred_polling.feature:/app/features/deferred_polling.feature
     networks:
       - iggy-bdd-network

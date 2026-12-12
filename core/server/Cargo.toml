@@ -42,6 +42,7 @@ ahash = { workspace = true }
 arc-swap = { workspace = true }
 async-channel = { workspace = true }
 async_zip = { workspace = true }
+aws-lc-rs = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
@@ -79,7 +80,6 @@ partitions = { workspace = true }
 peer_link = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }
-ring = { workspace = true }
 rust-embed = { workspace = true, optional = true }
 rustls = { workspace = true }
 sd-notify = { workspace = true, optional = true }
