@@ -18,14 +18,17 @@
 //! Shards have no blocking pool. Only these workers call the OS name service.
 //! The pool outlives the temporary join executor and never caches a completed answer.
 
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, Sender, TrySendError};
 use compio::net::TcpStream;
 use futures::channel::oneshot;
+use futures::executor::block_on;
+use futures::lock::Mutex;
+use futures::stream::{self, StreamExt};
 use iggy_common::{AdvertisedAddress, ReplicaEndpoint};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 // Allow the system resolver to retry a lost query across reconnect sweeps.
@@ -33,18 +36,15 @@ pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKERS: usize = 4;
 const QUEUE_SIZE: usize = 32;
 const MAX_WAITERS_PER_HOST: usize = 256;
+const MAX_PARALLEL_DIALS: usize = 2;
 static RESOLVER: OnceLock<Resolver> = OnceLock::new();
 
 type Reply = oneshot::Sender<io::Result<Vec<IpAddr>>>;
 type Pending = Arc<Mutex<HashMap<String, Vec<(Instant, Reply)>>>>;
 
 struct Resolver {
-    jobs: Sender<Job>,
+    jobs: Sender<String>,
     pending: Pending,
-}
-
-struct Job {
-    host: String,
 }
 
 /// Closes the queue on server exit. A system lookup may outlive its requester.
@@ -64,11 +64,11 @@ pub fn start() -> io::Result<ResolverGuard> {
         let _worker = std::thread::Builder::new()
             .name(format!("replica-dns-{index}"))
             .spawn(move || {
-                while let Ok(job) = jobs.recv_blocking() {
+                while let Ok(host) = jobs.recv_blocking() {
                     if jobs.is_closed() {
                         break;
                     }
-                    job.run(&pending, lookup);
+                    Resolver::run(&host, &pending, lookup);
                 }
             })?;
     }
@@ -85,11 +85,7 @@ impl Drop for ResolverGuard {
     fn drop(&mut self) {
         if let Some(resolver) = RESOLVER.get() {
             let _: bool = resolver.jobs.close();
-            resolver
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+            block_on(resolver.pending.lock()).clear();
         }
     }
 }
@@ -155,24 +151,47 @@ async fn connect_addresses(
     budget: Duration,
     current: impl Fn() -> bool,
 ) -> io::Result<TcpStream> {
-    let started = Instant::now();
-    let mut last = io::ErrorKind::AddrNotAvailable.into();
-    let mut remaining = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
-    for ip in addresses {
-        if !current() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let available = budget
-            .checked_sub(started.elapsed())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        // A black-holed first AAAA record must leave time for IPv4.
-        match connect_one(SocketAddr::new(ip, port), available / remaining).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = error,
-        }
-        remaining -= 1;
+    race_addresses(addresses, port, budget, current, TcpStream::connect).await
+}
+
+async fn race_addresses<T, F: Future<Output = io::Result<T>>>(
+    mut addresses: Vec<IpAddr>,
+    port: u16,
+    budget: Duration,
+    current: impl Fn() -> bool,
+    dial: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    // A black-holed family must not occupy both slots.
+    if let Some(first) = addresses.first()
+        && let Some(other) = addresses
+            .iter()
+            .position(|ip| ip.is_ipv4() != first.is_ipv4())
+    {
+        addresses.swap(1, other);
     }
-    Err(last)
+    let dial = &dial;
+    let current = &current;
+    let attempts = stream::iter(addresses)
+        .map(|ip| async move {
+            if !current() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            dial(SocketAddr::new(ip, port)).await
+        })
+        .buffer_unordered(MAX_PARALLEL_DIALS);
+    compio::time::timeout(budget, async {
+        futures::pin_mut!(attempts);
+        let mut last = io::ErrorKind::AddrNotAvailable.into();
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 async fn connect_one(address: SocketAddr, budget: Duration) -> io::Result<TcpStream> {
@@ -182,7 +201,7 @@ async fn connect_one(address: SocketAddr, budget: Duration) -> io::Result<TcpStr
 }
 
 impl Resolver {
-    fn channel() -> (Self, Receiver<Job>) {
+    fn channel() -> (Self, Receiver<String>) {
         let (jobs, receiver) = async_channel::bounded(QUEUE_SIZE);
         (
             Self {
@@ -193,29 +212,29 @@ impl Resolver {
         )
     }
 
-    fn submit(
+    async fn submit(
         &self,
         host: &str,
         deadline: Instant,
     ) -> io::Result<oneshot::Receiver<io::Result<Vec<IpAddr>>>> {
         let (reply, receiver) = oneshot::channel();
-        let mut pending = self
-            .pending
-            .try_lock()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut pending = self.pending.lock().await;
         if let Some(waiters) = pending.get_mut(host) {
-            waiters.retain(|(_, waiter)| !waiter.is_canceled());
             if waiters.len() >= MAX_WAITERS_PER_HOST {
-                return Err(io::ErrorKind::WouldBlock.into());
+                waiters.retain(|(_, waiter)| !waiter.is_canceled());
+                if waiters.len() >= MAX_WAITERS_PER_HOST {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
             }
             waiters.push((deadline, reply));
         } else {
             // Publish under the lock so a fast worker cannot lose a reply.
             self.jobs
-                .try_send(Job {
-                    host: host.to_owned(),
-                })
-                .map_err(|_| io::ErrorKind::WouldBlock)?;
+                .try_send(host.to_owned())
+                .map_err(|error| match error {
+                    TrySendError::Full(_) => io::ErrorKind::WouldBlock,
+                    TrySendError::Closed(_) => io::ErrorKind::NotConnected,
+                })?;
             drop(pending.insert(host.to_owned(), vec![(deadline, reply)]));
         }
         drop(pending);
@@ -223,18 +242,18 @@ impl Resolver {
     }
 
     async fn resolve(&self, host: &str, budget: Duration) -> io::Result<Vec<IpAddr>> {
-        let receiver = self.submit(host, Instant::now() + budget)?;
-        compio::time::timeout(budget, receiver)
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
-            .map_err(|_| io::ErrorKind::Interrupted)?
+        let deadline = Instant::now() + budget;
+        compio::time::timeout(budget, async {
+            let receiver = self.submit(host, deadline).await?;
+            receiver.await.map_err(|_| io::ErrorKind::Interrupted)?
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
     }
-}
 
-impl Job {
-    fn run(self, pending: &Pending, lookup: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>) {
-        let mut queued = pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(waiters) = queued.get(&self.host) else {
+    fn run(host: &str, pending: &Pending, lookup: impl FnOnce(&str) -> io::Result<Vec<IpAddr>>) {
+        let mut queued = block_on(pending.lock());
+        let Some(waiters) = queued.get(host) else {
             return;
         };
         let now = Instant::now();
@@ -243,15 +262,18 @@ impl Job {
             .any(|(deadline, reply)| *deadline > now && !reply.is_canceled())
         {
             drop(queued);
-            let result = lookup(&self.host);
-            queued = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = lookup(host);
+            queued = block_on(pending.lock());
             result
         } else {
             Err(io::ErrorKind::TimedOut.into())
         };
-        let replies = queued.remove(&self.host).unwrap_or_default();
+        let replies = queued.remove(host).unwrap_or_default();
         drop(queued);
         for (deadline, waiter) in replies {
+            if waiter.is_canceled() {
+                continue;
+            }
             if Instant::now() >= deadline {
                 drop(waiter.send(Err(io::ErrorKind::TimedOut.into())));
                 continue;
@@ -285,6 +307,8 @@ mod tests {
     use super::*;
     use crate::{IggyMessageBus, connector, replica::listener};
     use server_common::executor::create_shard_executor;
+    use std::cell::Cell;
+    use std::collections::HashSet;
     use std::rc::Rc;
     use std::sync::mpsc;
 
@@ -299,24 +323,30 @@ mod tests {
         let initial: IpAddr = "192.0.2.1".parse().unwrap();
         let moved: IpAddr = "192.0.2.2".parse().unwrap();
         let worker = std::thread::spawn(move || {
-            jobs.recv_blocking().unwrap().run(&pending, |_| {
+            Resolver::run(&jobs.recv_blocking().unwrap(), &pending, |_| {
                 started.send(()).unwrap();
                 stalled
                     .recv_timeout(WATCHDOG)
                     .expect("shard stalled on DNS");
                 Ok(vec![initial])
             });
-            jobs.recv_blocking()
-                .unwrap()
-                .run(&pending, |_| Ok(vec![moved]));
+            Resolver::run(&jobs.recv_blocking().unwrap(), &pending, |_| {
+                Ok(vec![moved])
+            });
         });
         let runtime = create_shard_executor().unwrap();
         runtime.block_on(async {
-            let first = resolver.submit("voter", Instant::now() + WATCHDOG).unwrap();
+            let first = resolver
+                .submit("voter", Instant::now() + WATCHDOG)
+                .await
+                .unwrap();
             ready.await.unwrap();
             let timeout = resolver.resolve("voter", Duration::from_millis(10)).await;
             assert_eq!(timeout.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            let coalesced = resolver.submit("voter", Instant::now() + WATCHDOG).unwrap();
+            let coalesced = resolver
+                .submit("voter", Instant::now() + WATCHDOG)
+                .await
+                .unwrap();
             assert!(resolver.jobs.is_empty());
             release.send(()).unwrap();
             assert_eq!(first.await.unwrap().unwrap(), [initial]);
@@ -355,23 +385,20 @@ mod tests {
             compio::time::timeout(WATCHDOG, async {
                 let period = Duration::from_millis(40);
                 connector::start(&bus, 0, peers, delegate, period).await;
-                let mut lookups = HashMap::new();
+                let mut lookups = HashSet::new();
                 for _ in 0..3 {
-                    let job = jobs.recv().await.unwrap();
-                    assert!(lookups.insert(job.host.clone(), job).is_none());
+                    assert!(lookups.insert(jobs.recv().await.unwrap()));
                 }
                 for _ in 0..3 {
                     assert_eq!(installs.recv().await.unwrap(), 2);
                 }
                 assert!(jobs.is_empty());
-                let waiters = pending.lock().unwrap()["delayed.example"].len();
+                let waiters = pending.lock().await["delayed.example"].len();
                 assert_eq!(waiters, 1, "repeated a pending dial");
                 bus.set_placement_directory(Vec::new(), 1 << 1);
                 for name in ["retired.example", "delayed.example"] {
-                    lookups
-                        .remove(name)
-                        .unwrap()
-                        .run(&pending, |_| Ok(vec![addr.ip()]));
+                    assert!(lookups.remove(name));
+                    Resolver::run(name, &pending, |_| Ok(vec![addr.ip()]));
                 }
                 loop {
                     let peer = installs.recv().await.unwrap();
@@ -391,6 +418,69 @@ mod tests {
     }
 
     #[compio::test]
+    async fn pending_lock_should_wait_until_the_lookup_deadline_and_release_without_retry() {
+        let (resolver, jobs) = Resolver::channel();
+        let held = resolver.pending.lock().await;
+        let result = resolver.resolve("voter", Duration::from_millis(10)).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let next = resolver.resolve("voter", WATCHDOG);
+        futures::pin_mut!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(jobs.is_empty());
+        drop(held);
+        assert!(futures::poll!(&mut next).is_pending());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        Resolver::run(&jobs.try_recv().unwrap(), &resolver.pending, |_| {
+            Ok(vec![ip])
+        });
+        assert_eq!(next.await.unwrap(), [ip]);
+    }
+
+    #[compio::test]
+    async fn full_waiter_list_should_reuse_canceled_slots_without_another_lookup() {
+        let (resolver, jobs) = Resolver::channel();
+        let deadline = Instant::now() + WATCHDOG;
+        let mut waiters = Vec::new();
+        for _ in 0..MAX_WAITERS_PER_HOST {
+            waiters.push(resolver.submit("voter", deadline).await.unwrap());
+        }
+        let error = resolver.submit("voter", deadline).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(waiters.pop());
+        let replacement = resolver.submit("voter", deadline).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        Resolver::run(&jobs.try_recv().unwrap(), &resolver.pending, |_| {
+            Ok(vec![ip])
+        });
+        assert_eq!(replacement.await.unwrap().unwrap(), [ip]);
+    }
+
+    #[compio::test]
+    async fn stalled_ipv6_dials_should_race_ipv4_under_the_same_deadline() {
+        let addresses =
+            ["2001:db8::1", "2001:db8::2", "192.0.2.1"].map(|host| host.parse::<IpAddr>().unwrap());
+        let started = Cell::new(0);
+        let dial = |addr: SocketAddr| {
+            started.set(started.get() + 1);
+            async move {
+                if addr.is_ipv6() {
+                    futures::future::pending().await
+                } else {
+                    Ok(addr.ip())
+                }
+            }
+        };
+        let selection = race_addresses(addresses.to_vec(), 9090, WATCHDOG, || true, dial);
+        futures::pin_mut!(selection);
+        assert_eq!(
+            futures::poll!(selection).map(Result::unwrap),
+            std::task::Poll::Ready(addresses[2])
+        );
+        assert_eq!(started.get(), MAX_PARALLEL_DIALS);
+    }
+
+    #[compio::test]
     async fn unreachable_first_address_leaves_time_for_the_next_peer_address() {
         let (_listener, addr) = listener::bind("127.0.0.1:0".parse().unwrap())
             .await
@@ -402,15 +492,18 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), addr);
     }
 
-    #[test]
-    fn queued_lookup_keeps_the_later_waiters_deadline() {
+    #[compio::test]
+    async fn queued_lookup_keeps_the_later_waiters_deadline() {
         let (resolver, jobs) = Resolver::channel();
-        let mut expired = resolver.submit("voter", Instant::now()).unwrap();
-        let mut live = resolver.submit("voter", Instant::now() + WATCHDOG).unwrap();
+        let mut expired = resolver.submit("voter", Instant::now()).await.unwrap();
+        let mut live = resolver
+            .submit("voter", Instant::now() + WATCHDOG)
+            .await
+            .unwrap();
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
-        jobs.try_recv()
-            .unwrap()
-            .run(&resolver.pending, |_| Ok(vec![ip]));
+        Resolver::run(&jobs.try_recv().unwrap(), &resolver.pending, |_| {
+            Ok(vec![ip])
+        });
         assert!(jobs.is_empty());
         assert_eq!(
             expired.try_recv().unwrap().unwrap().unwrap_err().kind(),
@@ -419,22 +512,23 @@ mod tests {
         assert_eq!(live.try_recv().unwrap().unwrap().unwrap(), [ip]);
     }
 
-    #[test]
-    fn full_queue_rejects_work_and_expired_jobs_skip_the_system_resolver() {
+    #[compio::test]
+    async fn full_queue_rejects_work_and_expired_jobs_skip_the_system_resolver() {
         let (resolver, jobs) = Resolver::channel();
         let deadline = Instant::now();
         for index in 0..QUEUE_SIZE {
             drop(
                 resolver
                     .submit(&format!("voter-{index}"), deadline)
+                    .await
                     .unwrap(),
             );
         }
-        let error = resolver.submit("extra", deadline).unwrap_err();
+        let error = resolver.submit("extra", deadline).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         while let Ok(job) = jobs.try_recv() {
-            job.run(&resolver.pending, |_| panic!("expired lookup"));
+            Resolver::run(&job, &resolver.pending, |_| panic!("expired lookup"));
         }
-        assert!(resolver.pending.lock().unwrap().is_empty());
+        assert!(resolver.pending.lock().await.is_empty());
     }
 }

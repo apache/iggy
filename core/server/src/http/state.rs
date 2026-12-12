@@ -54,6 +54,7 @@ use crate::http::relay_proof::RelayKey;
 
 use crate::http::jwt::{JwtManager, TrustedIssuer};
 use crate::http::metrics::HttpMetrics;
+use crate::http::peer::PeerResolver;
 use crate::http::session::{
     BarrierEntry, FIRST_REQUEST_ID, FRESH_ENTRY_WATERMARK, HttpSession, RegistrationBarrier,
     forget_if_same, live_entry, sweep_expired,
@@ -195,6 +196,7 @@ pub(in crate::http) struct ForwardState {
     /// off and every relay field is refused.
     pub(in crate::http) relay_key: Option<RelayKey>,
     pub(in crate::http) client: cyper::Client,
+    pub(in crate::http) peers: PeerResolver,
     /// Also read by the 307 redirect builder: the primary is assumed to serve
     /// the same scheme as this node (uniform cluster HTTP config).
     pub(in crate::http) scheme: &'static str,

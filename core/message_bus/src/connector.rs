@@ -65,7 +65,8 @@ pub async fn start(
 ) {
     // HTTP starts after this function returns. A DNS outage must not delay it.
     let token = bus.token();
-    let mut missing = missing_links(bus, self_id, &peers);
+    let mut active = HashSet::new();
+    let mut missing = missing_links(bus, self_id, &peers, &active);
     if missing.iter().all(|(_, addr)| addr.socket().is_some()) {
         let initial = std::mem::take(&mut missing)
             .into_iter()
@@ -83,7 +84,6 @@ pub async fn start(
         let connector = &bus_for_task;
         let on_dialed = &on_dialed;
         let mut dials = FuturesUnordered::new();
-        let mut active = HashSet::new();
         loop {
             for (link, addr) in missing {
                 // A DNS lookup can span several sweeps. Keep one dial per
@@ -112,7 +112,7 @@ pub async fn start(
                     }
                 }
             }
-            missing = missing_links(connector, self_id, &peers);
+            missing = missing_links(connector, self_id, &peers, &active);
         }
     });
     bus.track_background(handle);
@@ -122,38 +122,28 @@ fn missing_links(
     bus: &IggyMessageBus,
     self_id: u8,
     peers: &[(u8, ReplicaEndpoint)],
+    active: &HashSet<ReplicaLinkId>,
 ) -> Vec<(ReplicaLinkId, ReplicaEndpoint)> {
-    let directory = bus.peer_directory().peers();
-    let released = bus.peer_directory().released_slots();
-    let mut peers: Vec<_> = peers
+    let (directory, released) = bus.peer_directory().snapshot();
+    let roster = peers
         .iter()
-        .filter(|(slot, _)| released & (1 << slot) == 0)
-        .cloned()
-        .collect();
-    for peer in directory {
-        if let Some((_, address)) = peers.iter_mut().find(|(slot, _)| *slot == peer.slot) {
-            *address = peer.endpoint;
-        } else {
-            peers.push((peer.slot, peer.endpoint));
+        .filter(|(slot, _)| {
+            released & (1 << slot) == 0 && !directory.iter().any(|peer| peer.slot == *slot)
+        })
+        .map(|(slot, addr)| (*slot, addr));
+    let admitted = directory.iter().map(|peer| (peer.slot, &peer.endpoint));
+    let mut missing = Vec::new();
+    for (peer_id, addr) in roster.chain(admitted) {
+        bus.refresh_replica_bundle(peer_id);
+        if peer_id > self_id {
+            for link in bus.replica_links_to_dial(peer_id) {
+                if !active.contains(&link) {
+                    missing.push((link, addr.clone()));
+                }
+            }
         }
     }
-    for &(peer_id, _) in &peers {
-        bus.refresh_replica_bundle(peer_id);
-    }
-    // `replica_links_to_dial` skips links that are installed or whose
-    // delegated handshake is still in flight (`check_dial_pending`):
-    // redialing there would open a second connection for the same link.
-    // The owner-table claim in `install_replica_conn` refuses any that
-    // still gets through.
-    peers
-        .into_iter()
-        .filter(|(peer_id, _)| *peer_id > self_id)
-        .flat_map(|(peer_id, addr)| {
-            bus.replica_links_to_dial(peer_id)
-                .into_iter()
-                .map(move |link| (link, addr.clone()))
-        })
-        .collect()
+    missing
 }
 
 /// Dial one link and hand the raw stream to `on_dialed` on success.

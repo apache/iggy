@@ -84,7 +84,6 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::net::IpAddr;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -129,6 +128,7 @@ use crate::http::error::{
     forward_busy, gateway_timeout_response, relay_refused, with_retry_after,
 };
 use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resolve_credential};
+use crate::http::peer::PeerResolver;
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
     APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, VIEW_HEADER,
@@ -191,34 +191,6 @@ const RELAY_MARGIN: Duration = Duration::from_millis(100);
 /// budget with no per-attempt bound (the HTTP client itself has no timeout).
 /// A partition relay attempt ends at the request deadline instead.
 const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
-
-// Leave time for the request inside the shorter partition relay deadline.
-const ADDRESS_SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
-
-struct PeerResolver;
-
-impl cyper::resolve::Resolve for PeerResolver {
-    type Err = std::io::Error;
-
-    async fn resolve(
-        &self,
-        uri: &axum::http::Uri,
-    ) -> Result<impl Stream<Item = IpAddr> + '_, Self::Err> {
-        let host = uri.host().ok_or(std::io::ErrorKind::InvalidInput)?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host);
-        // Cyper collects every result before dialing serially, with no
-        // per-address timeout. A stalled first address can exhaust the relay.
-        let port = uri.port_u16().unwrap_or_else(|| match uri.scheme_str() {
-            Some("https") => 443,
-            _ => 80,
-        });
-        let ip = message_bus::resolver::resolve_peer(host, port, ADDRESS_SELECTION_TIMEOUT).await?;
-        Ok(futures::stream::iter([ip]))
-    }
-}
 
 /// Cadence between retryable attempts, mirroring the binary SDKs' in-client
 /// replay loop and the local submit path's transient replay interval.
@@ -498,8 +470,9 @@ pub(in crate::http) fn build_forward_state(
     body_limit: usize,
     key_material: Option<&str>,
 ) -> Result<ForwardState, ServerError> {
+    let peers = PeerResolver::default();
     let builder = cyper::Client::builder()
-        .custom_resolver(PeerResolver)
+        .custom_resolver(peers.clone())
         // The retry loop re-resolves the primary from the local roster; a
         // followed `Location` would let the peer steer the bearer anywhere.
         .redirect(cyper::redirect::Policy::none());
@@ -550,6 +523,7 @@ pub(in crate::http) fn build_forward_state(
     Ok(ForwardState {
         relay_key: key_material.map(RelayKey::derive),
         client,
+        peers,
         scheme,
         body_limit,
         in_flight: Rc::new(Cell::new(0)),
@@ -778,6 +752,20 @@ async fn relay_to_primary(
             return AttemptOutcome::Relay(forward_busy());
         }
     }
+    let selection = state.forward.peers.select(&socket);
+    let peer = match compio::time::timeout(remaining.saturating_sub(RELAY_MARGIN), selection).await
+    {
+        Ok(Ok(peer)) => peer,
+        Ok(Err(error)) => {
+            debug!(%socket, %error, "relay address selection failed");
+            return AttemptOutcome::Retry(None);
+        }
+        Err(_) => return AttemptOutcome::Relay(not_admitted()),
+    };
+    let remaining = request.deadline.saturating_duration_since(Instant::now());
+    if remaining <= RELAY_MARGIN {
+        return AttemptOutcome::Relay(not_admitted());
+    }
     let route = PartitionRoute {
         partition_id,
         context,
@@ -792,16 +780,17 @@ async fn relay_to_primary(
         return AttemptOutcome::Relay(not_admitted());
     };
     let _: u64 = state.metrics.partition_relays.inc();
-    let outcome = attempt(
-        state,
-        &request.method,
-        headers,
-        &request.body,
-        &url,
-        RelayKind::Partition(effect),
-        remaining,
-    )
-    .await;
+    let outcome = peer
+        .dispatch(attempt(
+            state,
+            &request.method,
+            headers,
+            &request.body,
+            &url,
+            RelayKind::Partition(effect),
+            remaining,
+        ))
+        .await;
     match outcome {
         AttemptOutcome::Relay(response) => AttemptOutcome::Relay(match guard.take() {
             Some(guard) if request.method == Method::GET && response.status().is_success() => {
@@ -838,7 +827,7 @@ pub(in crate::http) async fn metadata_floor(
                 return ControlFlow::Continue(());
             };
             let _: u64 = state.metrics.metadata_floor_reads.inc();
-            read_metadata_floor(state, relay_key, socket).await
+            read_metadata_floor(state, relay_key, &socket).await
         });
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Ok(ControlFlow::Break(floor)) = compio::time::timeout(remaining, read).await {
@@ -857,8 +846,11 @@ pub(in crate::http) async fn metadata_floor(
 async fn read_metadata_floor(
     state: &HttpInner,
     relay_key: &RelayKey,
-    socket: impl fmt::Display,
+    socket: &str,
 ) -> ControlFlow<Option<u64>> {
+    let Ok(peer) = state.forward.peers.select(socket).await else {
+        return ControlFlow::Continue(());
+    };
     let Ok(proof) = relay_key.prove(
         &Method::GET,
         METADATA_FLOOR_PATH,
@@ -877,7 +869,7 @@ async fn read_metadata_floor(
             .send()
             .await
     };
-    let response = match sent.await {
+    let response = match peer.dispatch(sent).await {
         Ok(response) => response,
         Err(error) => {
             debug!(%error, "metadata floor read failed; retrying");

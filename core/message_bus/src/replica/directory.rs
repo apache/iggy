@@ -20,7 +20,7 @@
 
 use iggy_common::ReplicaEndpoint;
 use iggy_common::StorageIncarnation;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// A node outside the static roster that this node links to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ pub struct PeerDirectory {
 struct DirectoryState {
     released_slots: u32,
     self_incarnation: StorageIncarnation,
-    peers: Vec<DirectoryPeer>,
+    peers: Arc<[DirectoryPeer]>,
 }
 
 impl PeerDirectory {
@@ -81,7 +81,7 @@ impl PeerDirectory {
         changed.sort_unstable();
         changed.dedup();
         state.released_slots = releases;
-        state.peers = next;
+        state.peers = next.into();
         changed
     }
 
@@ -92,7 +92,11 @@ impl PeerDirectory {
     /// Every directory peer, sorted by slot.
     #[must_use]
     pub fn peers(&self) -> Vec<DirectoryPeer> {
-        self.read(|state| state.peers.clone())
+        self.read(|state| state.peers.to_vec())
+    }
+
+    pub(crate) fn snapshot(&self) -> (Arc<[DirectoryPeer]>, u32) {
+        self.read(|state| (Arc::clone(&state.peers), state.released_slots))
     }
 
     /// The directory peer in `slot`, if there is one.
