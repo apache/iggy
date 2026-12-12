@@ -621,7 +621,11 @@ async fn shared_partitions_push_each_watch_sequence_and_retry_with_the_latest_st
     ];
     for (shard, seq) in [(1, 7), (2, 11)] {
         owner.watch_partitions(ReadinessWatch { shard, seq }, &targets);
-        owner.set_readiness_interest(shard, vec![(namespace(), seq)], true);
+        owner.set_readiness_interest(
+            shard,
+            vec![(namespace(), seq), (partition_namespace(1), seq)],
+            true,
+        );
     }
 
     let take_push = |lane: &Receiver<ShardFrame>, seq| {
@@ -655,23 +659,32 @@ async fn shared_partitions_push_each_watch_sequence_and_retry_with_the_latest_st
     );
     assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 4);
 
+    owner.deferred_polls.state.borrow_mut().flush_id = u64::MAX;
     commit(&owner, &["second"], 2).await;
+    commit_to(&owner, 1, &["more"], 2).await;
     owner.service_deferred_polls().await;
     owner.flush_readiness_pushes();
     let next = take_push(&fast, 7);
-    assert!(
-        matches!(&next[..], [(key, state)] if *key == group && state.visibility.offset == Some(1))
-    );
-    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 5);
+    assert_eq!(next.len(), 2);
+    assert_eq!((next[0].0, next[0].1.visibility.offset), (group, Some(1)));
+    assert_eq!((next[1].0, next[1].1.visibility.offset), (other, Some(2)));
+    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 6);
 
     assert_eq!(take_push(&slow, 11), initial);
     commit(&owner, &["third"], 3).await;
+    commit_to(&owner, 1, &["latest"], 3).await;
     owner.flush_readiness_pushes();
     let retried = take_push(&slow, 11);
-    assert!(
-        matches!(&retried[..], [(key, state)] if *key == group && state.visibility.offset == Some(2))
+    assert_eq!(retried.len(), 2);
+    assert_eq!(
+        (retried[0].0, retried[0].1.visibility.offset),
+        (group, Some(2))
     );
-    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 6);
+    assert_eq!(
+        (retried[1].0, retried[1].1.visibility.offset),
+        (other, Some(3))
+    );
+    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 8);
     assert!(owner.deferred_polls.state.borrow().pushes.is_empty());
 }
 

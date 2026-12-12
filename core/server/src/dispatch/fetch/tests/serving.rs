@@ -179,6 +179,16 @@ async fn given_a_committing_fetch_whose_topic_is_recreated_during_its_read_when_
     );
 }
 
+#[test]
+fn given_a_single_fragment_when_building_a_section_should_keep_the_handle_inline() {
+    let record = stored_batch_record(None);
+    let (frames, count) = fetch_section_records(whole(&record), None).unwrap();
+    assert_eq!(count, STORED_BATCH_MESSAGES);
+    assert!(!frames.spilled());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].as_slice().as_ptr(), record.as_slice().as_ptr());
+}
+
 #[compio::test]
 async fn given_records_split_across_fragments_when_serving_should_answer_them_whole_without_a_copy()
 {

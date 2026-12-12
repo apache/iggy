@@ -669,6 +669,7 @@ struct Watch {
     notifier: Rc<dyn Fn()>,
     /// The state of the last push, so that a sweep pushes only a change.
     last: Option<ServedState>,
+    last_flush: u64,
 }
 
 /// The copy of a partition of another shard that local waits evaluate.
@@ -773,6 +774,7 @@ struct State {
     /// The watched partitions to push at the next flush, by watching shard.
     /// A flush reads the current state, so the latest state wins.
     pushes: BTreeMap<u16, PendingPush>,
+    flush_id: u64,
     watch_cursor: Option<IggyNamespace>,
     status_cursor: Option<IggyNamespace>,
     closed: bool,
@@ -2275,6 +2277,7 @@ where
                         groups: BTreeSet::new(),
                         notifier,
                         last: None,
+                        last_flush: 0,
                     })
                 }
             };
@@ -2333,7 +2336,15 @@ where
             let mut state = self.deferred_polls.state.borrow_mut();
             let state = &mut *state;
             let mut disconnected = Vec::new();
-            let mut first_namespace = None;
+            if state.pushes.is_empty() {
+                return;
+            }
+            state.flush_id = state.flush_id.checked_add(1).unwrap_or_else(|| {
+                for watch in state.watches.values_mut() {
+                    watch.last_flush = 0;
+                }
+                1
+            });
             state.pushes.retain(|watcher, namespaces| {
                 let Some(sender) = self.senders.get(usize::from(*watcher)) else {
                     return false;
@@ -2352,12 +2363,12 @@ where
                         .iter()
                         .find(|candidate| candidate.shard == *watcher)?
                         .seq;
-                    let served = if first_namespace == Some(*namespace) {
+                    let served = if watch.last_flush == state.flush_id {
                         watch.last.clone()
                     } else {
                         let served = self.served_state(*namespace, &watch.groups);
                         watch.last.clone_from(&served);
-                        let _: &mut IggyNamespace = first_namespace.get_or_insert(*namespace);
+                        watch.last_flush = state.flush_id;
                         served
                     };
                     Some(WatchedState {

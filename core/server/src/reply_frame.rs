@@ -553,9 +553,9 @@ pub fn build_polled_messages_body(
 pub fn fetch_section_records(
     fragments: PollFragments,
     encryptor: Option<&EncryptorKind>,
-) -> Result<(Vec<Frozen<MESSAGE_ALIGN>>, u32), IggyError> {
+) -> Result<(ResponseFragments, u32), IggyError> {
     let Some(encryptor) = encryptor else {
-        let frames: Vec<_> = fragments.into_iter().map(Fragment::into_frozen).collect();
+        let frames: ResponseFragments = fragments.into_iter().map(Fragment::into_frozen).collect();
         let count = polled_message_count(&frames)?;
         return Ok((frames, count));
     };
@@ -564,7 +564,7 @@ pub fn fetch_section_records(
     let count = walk_polled_records(fragments, Some(encryptor), |record| {
         records.extend_from_slice(record);
     })?;
-    Ok((vec![records.into()], count))
+    Ok((ResponseFragments::from_buf([records.into()]), count))
 }
 
 /// Build the `FetchMessages` reply as a vectored frame: one buffer holding
@@ -574,7 +574,7 @@ pub fn fetch_section_records(
 pub fn build_fetch_messages_reply(
     request_header: &RoutedRequestHeader,
     commit: u64,
-    sections: Vec<(FetchMessagesSectionHeader, Vec<Frozen<MESSAGE_ALIGN>>)>,
+    sections: Vec<(FetchMessagesSectionHeader, ResponseFragments)>,
 ) -> Result<BusMessage, IggyError> {
     let headers: Vec<_> = sections.iter().map(|(header, _)| *header).collect();
     let head_len = FetchMessagesResponse::head_size(headers.len());

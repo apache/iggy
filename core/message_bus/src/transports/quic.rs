@@ -85,6 +85,7 @@ use iggy_binary_protocol::{
 };
 use server_common::Message;
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::mem::offset_of;
@@ -363,6 +364,11 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
         .map(u64::from_le_bytes)
 }
 
+struct ReplyWaiters {
+    first: oneshot::Sender<BusMessage>,
+    retries: VecDeque<oneshot::Sender<BusMessage>>,
+}
+
 /// Hands the outbound frames of one connection to the streams that wait
 /// for them.
 ///
@@ -370,7 +376,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
 /// never comes before the stream it answers.
 struct ReplyRouter {
     /// Waiting streams by request id, oldest first.
-    waiters: HashMap<u64, VecDeque<oneshot::Sender<BusMessage>>>,
+    waiters: HashMap<u64, ReplyWaiters>,
     /// Keyed replies that came while no stream waited for them, oldest first.
     unclaimed: VecDeque<BusMessage>,
     /// When `unclaimed` holds this many frames, it drops its oldest one.
@@ -402,10 +408,15 @@ impl ReplyRouter {
                 return reply;
             }
         }
-        self.waiters
-            .entry(request_id)
-            .or_default()
-            .push_back(waiter);
+        match self.waiters.entry(request_id) {
+            Entry::Vacant(entry) => {
+                let _: &mut ReplyWaiters = entry.insert(ReplyWaiters {
+                    first: waiter,
+                    retries: VecDeque::new(),
+                });
+            }
+            Entry::Occupied(mut entry) => entry.get_mut().retries.push_back(waiter),
+        }
         reply
     }
 
@@ -431,36 +442,43 @@ impl ReplyRouter {
 
     /// Drop the waiters of `request_id` whose streams ended without a reply.
     fn release(&mut self, request_id: u64) {
-        if let Some(waiters) = self.waiters.get_mut(&request_id) {
-            waiters.retain(|waiter| !waiter.is_canceled());
-            if waiters.is_empty() {
-                let _: Option<_> = self.waiters.remove(&request_id);
+        if let Entry::Occupied(mut entry) = self.waiters.entry(request_id) {
+            let waiters = entry.get_mut();
+            waiters.retries.retain(|waiter| !waiter.is_canceled());
+            if waiters.first.is_canceled() {
+                if let Some(next) = waiters.retries.pop_front() {
+                    waiters.first = next;
+                } else {
+                    drop(entry.remove());
+                }
             }
         }
     }
 
     /// Returns the frame if no waiter took it.
     fn deliver(&mut self, request_id: u64, mut frame: BusMessage) -> Option<BusMessage> {
-        let Some(waiters) = self.waiters.get_mut(&request_id) else {
+        let Entry::Occupied(mut entry) = self.waiters.entry(request_id) else {
             return Some(frame);
         };
-        let unclaimed = loop {
-            let Some(waiter) = waiters.pop_front() else {
-                break Some(frame);
+        loop {
+            let waiters = entry.get_mut();
+            let Some(next) = waiters.retries.pop_front() else {
+                return entry.remove().first.send(frame).err();
             };
+            let waiter = std::mem::replace(&mut waiters.first, next);
             match waiter.send(frame) {
-                Ok(()) => break None,
+                Ok(()) => return None,
                 Err(returned) => frame = returned,
             }
-        };
-        if waiters.is_empty() {
-            let _: Option<_> = self.waiters.remove(&request_id);
         }
-        unclaimed
     }
 
     fn broadcast(&mut self, frame: &BusMessage) {
-        for waiter in self.waiters.drain().flat_map(|(_, waiters)| waiters) {
+        for waiter in self
+            .waiters
+            .drain()
+            .flat_map(|(_, waiters)| std::iter::once(waiters.first).chain(waiters.retries))
+        {
             // A waiter whose stream already ended has dropped its receiver.
             let _: Option<()> = waiter.send(frame.clone()).ok();
         }
@@ -1426,9 +1444,10 @@ mod tests {
     fn given_live_waiters_when_evicted_should_broadcast_only_to_existing_streams() {
         let mut router = ReplyRouter::new(UNCLAIMED_MAX);
         let mut first = router.register(FIRST_REQUEST);
+        let mut retry = router.register(FIRST_REQUEST);
         let mut second = router.register(SECOND_REQUEST);
         router.route(header_only(Command::Eviction).into());
-        for receiver in [&mut first, &mut second] {
+        for receiver in [&mut first, &mut retry, &mut second] {
             assert_eq!(
                 receiver.try_recv().unwrap().unwrap().first().as_slice()[COMMAND_OFFSET],
                 Command::Eviction as u8
@@ -1581,12 +1600,30 @@ mod tests {
         let mut live = router.register(SECOND_REQUEST);
         drop(router.register(SECOND_REQUEST));
         router.release(SECOND_REQUEST);
-        assert_eq!(
-            router.waiters.get(&SECOND_REQUEST).map(VecDeque::len),
-            Some(1)
-        );
+        assert!(router.waiters[&SECOND_REQUEST].retries.is_empty());
         router.route(reply(SECOND_REQUEST, SECOND_COMMIT));
         assert_eq!(routed_commit(&mut live), Some(SECOND_COMMIT));
+    }
+
+    #[test]
+    fn given_cancelled_streams_when_retrying_should_answer_live_waiters_in_order() {
+        for release in [false, true] {
+            let mut router = ReplyRouter::new(UNCLAIMED_MAX);
+            drop(router.register(FIRST_REQUEST));
+            let mut first = router.register(FIRST_REQUEST);
+            drop(router.register(FIRST_REQUEST));
+            let mut second = router.register(FIRST_REQUEST);
+            if release {
+                router.release(FIRST_REQUEST);
+            }
+            router.route(reply(FIRST_REQUEST, FIRST_COMMIT));
+            assert_eq!(routed_commit(&mut first), Some(FIRST_COMMIT));
+            assert_eq!(routed_commit(&mut second), None);
+            router.route(reply(FIRST_REQUEST, SECOND_COMMIT));
+            assert_eq!(routed_commit(&mut second), Some(SECOND_COMMIT));
+            assert!(router.waiters.is_empty());
+            assert!(router.unclaimed.is_empty());
+        }
     }
 
     /// A connection that carries nothing closes after the idle timeout of the

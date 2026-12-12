@@ -25,10 +25,9 @@ use crate::dispatch::authz::{
 
 use crate::dispatch::failure::ClientOrigin;
 use crate::dispatch::partition::{
-    fence_poll_context, polling_consumer_from_wire, refuse_view_routes,
+    fence_poll_context, polling_consumer_from_wire, refuse_view_routes, resolve_poll_target,
 };
 use crate::fetch_chains::ChainTicket;
-use crate::namespace::resolve_partition_namespace;
 use crate::reply_frame::{
     build_fetch_messages_reply, current_metadata_commit, fetch_section_records,
 };
@@ -55,11 +54,11 @@ use journal::{Journal, JournalHandle};
 use message_bus::BusMessage;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
-use metadata::stm::stream::{PollMetadata, PollTarget};
+use metadata::stm::stream::PollMetadata;
 use partitions::{Fragment, PollFragments, PollingArgs, PollingConsumer};
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
-use server_common::{MESSAGE_ALIGN, Message};
+use server_common::{Message, ResponseFragments};
 use shard::metrics::FetchRecord;
 use shard::shards_table::ShardsTable;
 use shard::{
@@ -87,7 +86,7 @@ const MIN_READ_BYTES: u32 = MIN_DEFERRED_POLL_MAX_BYTES as u32;
 /// with that condition.
 type RefusedTargets = Vec<(u32, IggyError)>;
 
-type Section = (FetchMessagesSectionHeader, Vec<Frozen<MESSAGE_ALIGN>>);
+type Section = (FetchMessagesSectionHeader, ResponseFragments);
 
 /// The answer of a stored-offset read: the start after the stored offset and
 /// the current offset of the partition.
@@ -145,13 +144,7 @@ where
         request.header(),
         (consumer_client_id, user_id),
     )?;
-    let caller = DeferredPollContext {
-        session: Some(attachment.clone()),
-        user_id,
-        credential: None,
-        quota: PollQuotaIdentity::Session(consumer_client_id),
-        primary: true,
-    };
+    let caller = fetch_caller(attachment, user_id, consumer_client_id);
     let (mut chains, wait_from) = start_chains(
         shard,
         (sessions, connection_id),
@@ -169,17 +162,22 @@ where
         hold_until: started,
         answer_by: owner_wait_end(read_deadline),
     };
-    let (starts, (mut early_replies, mut held_reads)) = join(
-        next_starts(shard, &targets, &asked, unheld),
-        read_allotted(
-            shard,
-            &targets,
-            early.into_iter().collect(),
-            (caller.clone(), wire.auto_commit, commit_gate.clone()),
-            (started, timeout, turn.clone()),
-        ),
-    )
-    .await;
+    let starts = next_starts(shard, &targets, &asked, unheld);
+    let (starts, (mut early_replies, mut held_reads)) = if let Some(read) = early {
+        join(
+            starts,
+            read_allotted(
+                shard,
+                &targets,
+                vec![read],
+                (caller.clone(), wire.auto_commit, commit_gate.clone()),
+                (started, timeout, turn.clone()),
+            ),
+        )
+        .await
+    } else {
+        (starts.await, (Vec::new(), Vec::new()))
+    };
     let first = early_replies.first_mut().and_then(Option::take);
     let first_served =
         matches!(&first, Some(PartitionReadReply::Poll { fragments, .. }) if !fragments.is_empty());
@@ -188,7 +186,7 @@ where
     refused.extend(next_refused);
     let (replies, budget_waits, fired) = if first_served {
         // The reply carries what that read found, and the next fetch reads the others first.
-        early_replies = iter::repeat_with(|| None).take(targets.len()).collect();
+        early_replies.truncate(targets.len());
         early_replies[0] = first;
         (early_replies, 0, shard.bus.monotonic_micros())
     } else {
@@ -237,6 +235,20 @@ where
     fetch.fire_to_reply = Duration::from_micros(shard.bus.monotonic_micros().saturating_sub(fired));
     shard.metrics().record_fetch(&fetch);
     Ok((reply, held_reads))
+}
+
+fn fetch_caller(
+    attachment: &SessionAttachment,
+    user_id: u32,
+    consumer_client_id: u128,
+) -> DeferredPollContext {
+    DeferredPollContext {
+        session: Some(attachment.clone()),
+        user_id,
+        credential: None,
+        quota: PollQuotaIdentity::Session(consumer_client_id),
+        primary: true,
+    }
 }
 
 fn quota_exhausted(fetch: &FetchRecord, sections: &[Section]) -> bool {
@@ -1057,7 +1069,7 @@ impl FetchTarget {
                 next_offset: self.start,
                 records_len: 0,
             },
-            Vec::new(),
+            ResponseFragments::new(),
         ))
     }
 }
@@ -1125,25 +1137,14 @@ where
         let target = (|| {
             let not_owned =
                 IggyError::ConsumerGroupPartitionNotOwned(consumer_client_id, partition_id);
-            let (namespace, metadata) = match resolved {
-                PollTarget::Pollable {
-                    namespace,
-                    metadata,
-                } => (namespace, metadata),
-                PollTarget::NotOwned => return Err(not_owned),
-                // The typed error names the level that is missing. The
-                // partition can appear between the two reads.
-                PollTarget::NotFound => {
-                    return Err(resolve_partition_namespace(
-                        shard,
-                        &wire.stream_id,
-                        &wire.topic_id,
-                        Some(partition_id),
-                    )
-                    .map_or_else(|error| error, |_| IggyError::TransientNotAccepted));
-                }
-                PollTarget::Unavailable => return Err(IggyError::TransientNotAccepted),
-            };
+            let (namespace, metadata) = resolve_poll_target(
+                shard,
+                &wire.stream_id,
+                &wire.topic_id,
+                consumer_client_id,
+                partition_id,
+                resolved,
+            )?;
             refuse_view_routes(shard, origin, namespace)?;
             let local = metadata.context(commit);
             fence_poll_context(
@@ -1341,7 +1342,7 @@ fn apply_next_starts(
 /// end at once.
 fn next_backlog(targets: &[FetchTarget], min_count: u32) -> Option<Vec<ReadyTarget>> {
     let mut held: u64 = 0;
-    let mut ready = Vec::with_capacity(targets.len());
+    let mut ready = None;
     for target in targets.iter().filter(|target| target.start_known()) {
         let current = target.resolved.filter(|_| target.next)?;
         // An empty partition also reports the current offset 0.
@@ -1352,14 +1353,16 @@ fn next_backlog(targets: &[FetchTarget], min_count: u32) -> Option<Vec<ReadyTarg
         };
         if available > 0 {
             held = held.saturating_add(available);
-            ready.push(ReadyTarget {
-                partition_id: target.partition_id,
-                available,
-                known_bytes: None,
-            });
+            ready
+                .get_or_insert_with(|| Vec::with_capacity(targets.len()))
+                .push(ReadyTarget {
+                    partition_id: target.partition_id,
+                    available,
+                    known_bytes: None,
+                });
         }
     }
-    (held >= u64::from(min_count.max(1))).then_some(ready)
+    ready.filter(|_| held >= u64::from(min_count))
 }
 
 /// The reads of a fetch, and the ready targets that wait for a later fetch,
@@ -1385,15 +1388,27 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let ready: AHashMap<u32, &ReadyTarget> = ready_targets
-        .iter()
-        .map(|target| (target.partition_id, target))
-        .collect();
+    let by_id = (ready_targets.len() > 1).then(|| {
+        ready_targets
+            .iter()
+            .map(|target| (target.partition_id, target))
+            .collect::<AHashMap<_, _>>()
+    });
+    let ready = |partition_id| {
+        by_id.as_ref().map_or_else(
+            || {
+                ready_targets
+                    .first()
+                    .filter(|target| target.partition_id == partition_id)
+            },
+            |index| index.get(&partition_id).copied(),
+        )
+    };
     let wants: Vec<ReadWant> = targets
         .iter()
         .enumerate()
         .filter_map(|(index, target)| {
-            let readiness = ready.get(&target.partition_id)?;
+            let readiness = ready(target.partition_id)?;
             let bytes = readiness.known_bytes.map_or(target.max_bytes, |known| {
                 u32::try_from(known)
                     .unwrap_or(u32::MAX)
@@ -1436,8 +1451,7 @@ where
             budget_waits += 1;
             continue;
         };
-        let covered = ready
-            .get(&target.partition_id)
+        let covered = ready(target.partition_id)
             .and_then(|readiness| readiness.known_bytes)
             .is_some_and(|known| {
                 u64::from(read.max_bytes) >= known.saturating_add(u64::from(KNOWN_BYTES_SLACK))
@@ -1599,7 +1613,7 @@ fn error_section(partition_id: u32, error: &IggyError) -> Section {
             next_offset: 0,
             records_len: 0,
         },
-        Vec::new(),
+        ResponseFragments::new(),
     )
 }
 
