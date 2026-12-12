@@ -403,6 +403,15 @@ async fn references_coexist_with_legacy_records_and_survive_segment_replacement(
     );
 }
 
+fn lose_newest_frontier_slot(journal: PartitionPrepareJournal) {
+    let path = journal.directory.join(FRONTIER_FILE_NAME);
+    let newest = usize::try_from(frontier_offset(journal.frontier_sequence)).unwrap();
+    drop(journal);
+    let mut slots = std::fs::read(&path).unwrap();
+    slots[newest..newest + PARTITION_WAL_BLOCK_SIZE].fill(0);
+    std::fs::write(path, slots).unwrap();
+}
+
 #[compio::test]
 async fn given_a_lost_publication_when_reopening_should_recover_the_first_segment_reference() {
     let partition = tempdir().unwrap();
@@ -417,26 +426,62 @@ async fn given_a_lost_publication_when_reopening_should_recover_the_first_segmen
         .await
         .unwrap();
     journal.sync().await.unwrap();
-    let newest = usize::try_from(frontier_offset(journal.frontier_sequence)).unwrap();
-    drop(journal);
-
-    let path = directory.join(FRONTIER_FILE_NAME);
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[newest..newest + PARTITION_WAL_BLOCK_SIZE].fill(0);
-    std::fs::write(&path, bytes).unwrap();
+    lose_newest_frontier_slot(journal);
 
     for phase in ["recovering the tail", "reading the repaired frontier"] {
         let journal = PartitionPrepareJournal::open(&directory, 42, 7)
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{phase}: {error}"));
+        assert!(journal.segment_checkpoint().is_none(), "{phase}");
         assert_eq!(
             journal.segment_reference(first.header()),
             Some(reference),
             "{phase}"
         );
-        let recovered = journal.prepares().await.unwrap();
+        let recovered = journal
+            .prepares()
+            .await
+            .unwrap_or_else(|error| panic!("{phase}: {error}"));
         assert_eq!(recovered[0].as_slice(), first.as_slice(), "{phase}");
     }
+}
+
+#[compio::test]
+async fn given_a_lost_slot_when_the_first_segment_body_is_missing_should_preserve_history() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    let published = prepare(1, 0);
+    let inline = prepare(2, published.header().checksum);
+    let referenced = segment_prepare(3, inline.header().checksum, 0, REFERENCE_TEST_BODY_BYTES);
+    let reference = write_segment(partition.path(), 0, 0, &referenced).await;
+    journal.append(published.into_frozen()).await.unwrap();
+    journal
+        .append_batch_referenced_buffered(
+            &[inline.into_frozen(), referenced.into_frozen()],
+            &[None, Some(reference)],
+        )
+        .await
+        .unwrap();
+    journal.sync().await.unwrap();
+    lose_newest_frontier_slot(journal);
+    DiskStorage
+        .remove_file(&reference.path(&directory))
+        .await
+        .unwrap();
+
+    let data = data_path(&directory, 0);
+    let frontier = directory.join(FRONTIER_FILE_NAME);
+    let records = std::fs::read(&data).unwrap();
+    let slots = std::fs::read(&frontier).unwrap();
+    let Err(error) = PartitionPrepareJournal::open(&directory, 42, 7).await else {
+        panic!("reopened without the referenced body");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    assert_eq!(std::fs::read(data).unwrap(), records);
+    assert_eq!(std::fs::read(frontier).unwrap(), slots);
 }
 
 #[compio::test]
