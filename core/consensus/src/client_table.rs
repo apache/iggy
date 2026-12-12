@@ -23,6 +23,7 @@ use iggy_binary_protocol::consensus::ConsensusError;
 use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
 use iggy_binary_protocol::{GenericHeader, Operation, ReplyHeader};
 use iggy_common::IggyError;
+pub use message_bus::RESERVED_CLIENT_ID;
 use serde::{Deserialize, Serialize};
 use server_common::{
     MESSAGE_ALIGN, Message,
@@ -110,10 +111,6 @@ impl CachedReply {
 /// Reserved request number for [`Operation::Register`].
 /// Real requests start at 1 (header validation enforces `request > 0`).
 pub const REGISTER_REQUEST_ID: u64 = 0;
-
-/// Server-originated operations have no session or cached receipt. Wire
-/// validation rejects this id, so no external client can claim it.
-pub const RESERVED_CLIENT_ID: u128 = 0;
 
 /// True iff a partition group keeps a dedup receipt for `operation`: the
 /// writes a client can retry.
