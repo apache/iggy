@@ -950,6 +950,10 @@ where
             return;
         }
         let now = self.bus.monotonic_now();
+        // After a shrink the sole voter has a quorum without a peer probe.
+        if consensus.replica_count() == 1 {
+            let _: bool = self.credit_partition_admission(consensus, now, Duration::ZERO);
+        }
         let RebalanceSends {
             outgoing,
             learner_probes,

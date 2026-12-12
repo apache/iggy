@@ -13,6 +13,7 @@
     "external-authentication",
     "monitoring",
     "docker",
+    "helm",
     "testing",
     "linux-tuning",
     "benchmarking"

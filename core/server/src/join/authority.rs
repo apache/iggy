@@ -19,6 +19,7 @@ use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
+use iggy_common::ReplicaEndpoint;
 use iggy_common::{ClusterOperationState, StorageIncarnation};
 use message_bus::replica::auth;
 use message_bus::replica::join::{
@@ -29,7 +30,6 @@ use message_bus::{DirectoryPeer, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
 use std::cell::RefCell;
-use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 use tracing::{info, warn};
 
@@ -50,7 +50,7 @@ enum Assessment {
     /// The operation is bound to the presenting disk.
     Accept {
         slot: u8,
-        endpoint: SocketAddr,
+        endpoint: ReplicaEndpoint,
     },
     /// The operation waits for a disk and the request may bind it.
     Bind,
@@ -58,7 +58,7 @@ enum Assessment {
 }
 
 impl Assessment {
-    const fn at_seed(self, caught_up_primary: bool) -> Self {
+    fn at_seed(self, caught_up_primary: bool) -> Self {
         match self {
             Self::Bind | Self::Refuse(_) if !caught_up_primary => {
                 Self::Refuse(JoinRefusal::Unavailable)
@@ -224,13 +224,8 @@ fn assess(
     if request.slot != reserved {
         return Assessment::Refuse(JoinRefusal::SlotMismatch { admitted: reserved });
     }
-    let endpoint = record.endpoint.replica_endpoint();
-    if endpoint
-        != Some(SocketAddr::new(
-            request.endpoint.ip().to_canonical(),
-            request.endpoint.port(),
-        ))
-    {
+    let endpoint = record.endpoint.replica_target();
+    if endpoint.as_ref() != Some(&request.endpoint) {
         return Assessment::Refuse(JoinRefusal::EndpointMismatch);
     }
     match (state, endpoint) {
@@ -251,18 +246,24 @@ fn acceptance(
     static_members: &[DirectoryMember],
     formation: Option<&[u8]>,
     joiner_slot: u8,
-    endpoint: SocketAddr,
+    endpoint: ReplicaEndpoint,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<JoinAcceptance> {
+    let released_slots = state.released_slots();
     let admitted = state.bound_nodes().filter_map(|admission| {
         Some(DirectoryMember {
             slot: admission.slot.get(),
             storage_incarnation: admission.bound_incarnation,
-            endpoint: admission.endpoint.replica_endpoint()?,
+            endpoint: admission.endpoint.replica_target()?,
         })
     });
     let mut members: Vec<DirectoryMember> = admitted
-        .chain(static_members.iter().copied())
+        .chain(
+            static_members
+                .iter()
+                .filter(|member| released_slots & (1 << member.slot) == 0)
+                .cloned(),
+        )
         .filter(|member| member.slot != joiner_slot)
         .collect();
     members.sort_by_key(|member| member.slot);
@@ -281,15 +282,14 @@ fn acceptance(
                 Some(DirectoryPeer {
                     slot,
                     storage_incarnation,
-                    endpoint: admission
-                        .and_then(|admission| admission.endpoint.replica_endpoint())
-                        .unwrap_or(member.endpoint),
+                    endpoint: member.endpoint.clone(),
                     certificate: admission
                         .map_or_else(|| certificate(slot), |admission| admission.certificate),
                 })
             })
             .collect::<Option<Vec<_>>>()?;
         Some(JoinVoters {
+            released_slots,
             formation: formation?.to_vec(),
             epoch: group.epoch,
             members: voters,
@@ -312,6 +312,7 @@ mod tests {
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
     use metadata::stm::cluster::AdmissionState;
     use std::collections::BTreeMap;
+    use std::net::SocketAddr;
     use std::str::FromStr;
 
     const CLUSTER: u128 = 0x00C0_FFEE;
@@ -454,7 +455,9 @@ mod tests {
             .map(|slot| DirectoryMember {
                 slot,
                 storage_incarnation: StorageIncarnation::UNBOUND,
-                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071)),
+                endpoint: SocketAddr::from(([10, 0, 0, slot], 8071))
+                    .try_into()
+                    .unwrap(),
             })
             .collect();
         let mut other = record(AdmissionState::Bound, OTHER_DISK);

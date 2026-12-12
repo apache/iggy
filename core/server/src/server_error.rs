@@ -200,6 +200,9 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    /// The replica name resolver could not start its workers.
+    #[error("failed to start the replica DNS resolver: {0}")]
+    ReplicaResolver(#[source] std::io::Error),
     /// Boot could not spawn the thread that samples system stats.
     #[error("failed to spawn the system stats sampler: {source}")]
     SystemStatsSamplerSpawnFailed {

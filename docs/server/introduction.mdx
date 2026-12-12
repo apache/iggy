@@ -21,7 +21,7 @@ The server uses `io_uring` on Linux, which sets a minimum kernel version.
 - **WSL2 often ships incomplete `io_uring`**, missing setup flags or operations even on a kernel that reports 5.19 or newer. Run `wsl --update` first.
 - **macOS uses a polling backend** rather than `io_uring` when the server runs natively, so this requirement does not apply there. Apache Iggy 0.10.0 skips memory binding on a single-NUMA-node topology. The older Docker Desktop workaround is no longer required for that case. Use `IGGY_SHARDING_CPU_ALLOCATION=all` when you explicitly want CPU pinning without NUMA memory binding.
 
-Containers use the host's kernel, so it is the host that has to meet this requirement. See [Docker & Helm](/docs/server/docker#why-these-capabilities).
+Containers use the host's kernel, so it is the host that has to meet this requirement. See [Docker](/docs/server/docker#why-these-capabilities).
 
 ## Running the server
 

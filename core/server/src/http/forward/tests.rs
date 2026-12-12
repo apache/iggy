@@ -27,13 +27,14 @@ use std::io::{Read, Write};
 use std::pin::pin;
 
 use configs::cluster::{ClusterNodeConfig, ResolvedClusterNode, TransportPorts};
+use futures::channel::oneshot;
 use futures::poll;
 use hyper::service::Service as _;
 use hyper_util::service::TowerToHyperService;
 use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
-use iggy_common::IggyDuration;
+use iggy_common::{IggyDuration, ReplicaEndpoint};
 use message_bus::transports::tls::install_default_crypto_provider;
 use server_common::sharding::{PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
@@ -522,8 +523,6 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
 #[compio::test]
 async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_should_stop() {
     const FLOOR: u64 = 41;
-    let state = read_state_on(None, Some(KEY_MATERIAL));
-    let relay_key = state.forward.relay_key.as_ref().expect("a relay key");
     let (address, server) = answer_with(vec![
         refused_proof_reply(UnprovenRelay::Invalid),
         plain_reply(StatusCode::SERVICE_UNAVAILABLE),
@@ -531,12 +530,15 @@ async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_sho
             "HTTP/1.1 204 No Content\r\n{APPLIED_OP_HEADER}: {FLOOR}\r\nconnection: close\r\n\r\n"
         ),
     ]);
+    let state = state_with_metadata_primary_at(address, None);
+    let relay_key = state.forward.relay_key.as_ref().expect("a relay key");
+    let peer = state.node_http_authority(0).unwrap();
     for read in [
         ControlFlow::Break(None),
         ControlFlow::Continue(()),
         ControlFlow::Break(Some(FLOOR)),
     ] {
-        assert_eq!(read_metadata_floor(&state, relay_key, address).await, read);
+        assert_eq!(read_metadata_floor(&state, relay_key, &peer).await, read);
     }
     server.join().expect("HTTP server finished");
 }
@@ -544,7 +546,7 @@ async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_sho
 #[compio::test]
 async fn given_a_rejected_proof_when_awaiting_the_metadata_floor_should_report_relay_refused() {
     let (address, server) = answer_with(vec![refused_proof_reply(UnprovenRelay::Invalid)]);
-    let state = state_with_metadata_primary_at(address);
+    let state = state_with_metadata_primary_at(address, None);
     let refusal = crate::http::reads::await_metadata_floor(
         &state,
         Instant::now() + PARTITION_REQUEST_DEADLINE,
@@ -563,15 +565,16 @@ async fn given_a_rejected_proof_when_awaiting_the_metadata_floor_should_report_r
 
 #[compio::test]
 async fn given_noncanonical_applied_op_when_reading_metadata_floor_should_retry() {
-    let state = read_state_on(None, Some(KEY_MATERIAL));
-    let relay_key = state.forward.relay_key.as_ref().unwrap();
     let floors = ["+41", "041", "41"];
     let (address, server) = answer_with(floors.iter().map(|floor| format!(
         "HTTP/1.1 204 No Content\r\n{APPLIED_OP_HEADER}: {floor}\r\nconnection: close\r\n\r\n"
     )).collect());
     let mut outcomes = Vec::new();
+    let state = state_with_metadata_primary_at(address, None);
+    let relay_key = state.forward.relay_key.as_ref().unwrap();
+    let peer = state.node_http_authority(0).unwrap();
     for _ in floors {
-        outcomes.push(read_metadata_floor(&state, relay_key, address).await);
+        outcomes.push(read_metadata_floor(&state, relay_key, &peer).await);
     }
     server.join().unwrap();
     assert_eq!(
@@ -605,14 +608,14 @@ fn answer_with(replies: Vec<String>) -> (SocketAddr, std::thread::JoinHandle<()>
     let server = std::thread::spawn(move || {
         for reply in replies {
             let (mut socket, _) = listener.accept().expect("client connection");
-            read_request_head(&mut socket);
+            drop(read_request_head(&mut socket));
             socket.write_all(reply.as_bytes()).expect("reply");
         }
     });
     (address, server)
 }
 
-fn read_request_head(socket: &mut std::net::TcpStream) {
+fn read_request_head(socket: &mut std::net::TcpStream) -> String {
     const READ_TIMEOUT: Duration = Duration::from_secs(10);
     socket
         .set_read_timeout(Some(READ_TIMEOUT))
@@ -624,10 +627,11 @@ fn read_request_head(socket: &mut std::net::TcpStream) {
         assert_ne!(read, 0);
         request.extend_from_slice(&bytes[..read]);
     }
+    String::from_utf8(request).expect("ASCII HTTP request")
 }
 
 /// A state whose metadata primary, replica 0, serves HTTP at `address`.
-fn state_with_metadata_primary_at(address: SocketAddr) -> HttpState {
+fn state_with_metadata_primary_at(address: SocketAddr, hostname: Option<&str>) -> HttpState {
     let mut state = read_state_on(None, Some(KEY_MATERIAL));
     let roster = Rc::get_mut(&mut Rc::get_mut(&mut state).expect("one state owner").roster)
         .expect("one roster owner");
@@ -636,7 +640,8 @@ fn state_with_metadata_primary_at(address: SocketAddr) -> HttpState {
         ResolvedClusterNode::try_from(ClusterNodeConfig {
             rack: None,
             name: "primary".to_owned(),
-            ip: address.ip().to_string(),
+            ip: hostname.is_none().then(|| address.ip().to_string()),
+            hostname: hostname.map(str::to_owned),
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id: 0,
@@ -967,7 +972,7 @@ async fn only_a_partition_read_retries_a_failure_after_its_send() {
     let server = std::thread::spawn(move || {
         for _ in 0..connections {
             let (mut socket, _) = listener.accept().expect("client connection");
-            read_request_head(&mut socket);
+            drop(read_request_head(&mut socket));
         }
     });
     for (kind, retries) in kinds {
@@ -1042,7 +1047,7 @@ async fn given_concurrent_floor_waiters_when_a_read_is_in_flight_should_share_th
     const FIRST_FLOOR: u64 = 41;
     const NEXT_FLOOR: u64 = 42;
     let (address, server) = answer_with(vec![floor_reply(FIRST_FLOOR), floor_reply(NEXT_FLOOR)]);
-    let state = state_with_metadata_primary_at(address);
+    let state = state_with_metadata_primary_at(address, None);
     let deadline = Instant::now() + Duration::from_secs(2);
     let floors = futures::join!(
         metadata_floor(&state, deadline),
@@ -1149,7 +1154,7 @@ async fn forwarded_poll_accepts_large_http_content_length() {
         socket
             .set_write_timeout(Some(Duration::from_secs(10)))
             .expect("write timeout");
-        read_request_head(&mut socket);
+        drop(read_request_head(&mut socket));
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", 65 * 1024 * 1024)
             .expect("response headers");
         let chunk = vec![0; 1024 * 1024];
@@ -1367,6 +1372,113 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
         (1, 1),
         "a hop target looks its view up for the refusal and never relays"
     );
+}
+
+#[compio::test]
+async fn given_an_idle_relay_connection_when_dns_fails_should_reuse_the_socket() {
+    const HOST: &str = "pooled.invalid";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = state_with_metadata_primary_at(address, Some(HOST));
+    let target = ReplicaEndpoint::new(HOST, address.port()).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for _ in 0..2 {
+            let head = read_request_head(&mut socket);
+            assert!(head.contains(HOST));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+    });
+    let primary = PartitionPrimary {
+        configuration_epoch: 0,
+        view: 0,
+        replica: 0,
+    };
+    for answer in [Ok(address.ip()), Err(std::io::ErrorKind::NotFound.into())] {
+        let selection = state.forward.peers.share(&target, || async move { answer });
+        let outcome = relay_to_primary(
+            &state,
+            &partition_request(PartitionHop::Contacted, BUDGET),
+            IggyNamespace::new(1, 1, 0),
+            primary,
+            NO_CONTEXT,
+            PartitionEffect::Write,
+            &mut None,
+        )
+        .await;
+        let AttemptOutcome::Relay(response) = outcome else {
+            panic!("a healthy pooled connection must survive a DNS outage")
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(selection);
+    }
+    server.join().unwrap();
+}
+
+#[compio::test]
+async fn given_slow_shared_address_selection_when_relaying_should_sign_only_the_remaining_time() {
+    const HOST: &str = "primary.invalid";
+    const SELECTION_DELAY: Duration = Duration::from_millis(50);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = state_with_metadata_primary_at(address, Some(HOST));
+    let target = ReplicaEndpoint::new(HOST, address.port()).unwrap();
+    let peers = &state.forward.peers;
+    let (release, stalled) = oneshot::channel();
+    let lookup = peers.share(&target, || async move { Ok(stalled.await.unwrap()) });
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let head = read_request_head(&mut socket);
+        socket
+            .write_all(plain_reply(StatusCode::OK).as_bytes())
+            .unwrap();
+        head
+    });
+
+    let primary = PartitionPrimary {
+        configuration_epoch: 0,
+        view: 0,
+        replica: 0,
+    };
+    let request = partition_request(PartitionHop::Contacted, BUDGET);
+    let mut guard = None;
+    let relay = relay_to_primary(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        primary,
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        &mut guard,
+    );
+    let early = async {
+        assert!(
+            compio::time::timeout(SELECTION_DELAY, lookup)
+                .await
+                .is_err()
+        );
+        release.send(address.ip()).unwrap();
+    };
+    let (answer, ()) = futures::join!(relay, early);
+    let AttemptOutcome::Relay(response) = answer else {
+        panic!("the remaining waiter must use the selected peer")
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let head = server.join().unwrap();
+    assert!(head.contains(&target.to_string()));
+    let route = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| PARTITION_ROUTE_HEADER == *name)
+        .expect("partition route")
+        .1
+        .trim()
+        .parse::<PartitionRoute>()
+        .unwrap();
+    assert!(route.budget <= BUDGET.saturating_sub(RELAY_MARGIN + SELECTION_DELAY));
+    assert!(!route.budget.is_zero());
 }
 
 #[test]

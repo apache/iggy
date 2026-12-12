@@ -7,6 +7,8 @@ The Kafka gateway is a separate service named `iggy-gateway-kafka`. It accepts K
 
 This guide targets the gateway on the `master` branch, which is newer than release 0.2.0.
 
+For Kubernetes, see [Install and scale the gateway with Helm](/docs/server/helm#kafka-gateway).
+
 ## Enable the bridge
 
 The bridge is the gateway's connection to Iggy. It is disabled by default. Without it, data and topic APIs do not store data. Producer ID allocation and in-memory group coordination alone do not prove that storage is enabled.
