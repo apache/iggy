@@ -25,6 +25,7 @@ use futures::executor::block_on;
 use futures::lock::Mutex;
 use futures::stream::{self, StreamExt};
 use iggy_common::{AdvertisedAddress, ReplicaEndpoint};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -169,25 +170,29 @@ async fn race_addresses<T, F: Future<Output = io::Result<T>>>(
     {
         addresses.swap(1, other);
     }
-    // Bound a stalled pair only while another answer is queued. The
-    // last pair can use all of the remaining shared deadline.
-    let queued = addresses.len().saturating_sub(MAX_PARALLEL_DIALS);
+    let untried = &Cell::new(addresses.len());
     let waves = addresses.len().div_ceil(MAX_PARALLEL_DIALS);
     let dial = &dial;
     let current = &current;
-    let attempts = stream::iter(addresses.into_iter().enumerate())
-        .map(|(index, ip)| async move {
+    let attempts = stream::iter(addresses)
+        .map(|ip| async move {
+            untried.set(untried.get() - 1);
             if !current() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let attempt = dial(SocketAddr::new(ip, port));
-            if index >= queued {
+            if untried.get() < MAX_PARALLEL_DIALS {
                 return attempt.await;
             }
             let slice = budget / u32::try_from(waves).unwrap_or(u32::MAX);
-            compio::time::timeout(slice, attempt)
-                .await
-                .map_err(|_| io::ErrorKind::TimedOut)?
+            // A fast refusal can drain the queue while this dial is pending.
+            // Only cancel it if another address still needs the slot.
+            futures::pin_mut!(attempt);
+            match compio::time::timeout(slice, &mut attempt).await {
+                Ok(result) => result,
+                Err(_) if untried.get() == 0 => attempt.await,
+                Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            }
         })
         .buffer_unordered(MAX_PARALLEL_DIALS);
     compio::time::timeout(budget, async {
@@ -318,7 +323,6 @@ mod tests {
     use super::*;
     use crate::{IggyMessageBus, connector, replica::listener};
     use server_common::executor::create_shard_executor;
-    use std::cell::Cell;
     use std::collections::HashSet;
     use std::rc::Rc;
     use std::sync::mpsc;
@@ -512,6 +516,24 @@ mod tests {
         .await
         .expect("reach the third answer before the shared deadline");
         assert_eq!(selected, answers[2]);
+    }
+
+    #[compio::test]
+    async fn fast_refusals_should_leave_the_active_dial_its_full_deadline() {
+        let answers =
+            ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|host| host.parse::<IpAddr>().unwrap());
+        let budget = Duration::from_millis(400);
+        let dial = |addr: SocketAddr| async move {
+            if addr.ip() != answers[0] {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            compio::time::sleep(budget * 3 / 4).await;
+            Ok(addr.ip())
+        };
+        let selected = race_addresses(answers.to_vec(), 9090, budget, || true, dial)
+            .await
+            .expect("the last active dial still has time to connect");
+        assert_eq!(selected, answers[0]);
     }
 
     #[compio::test]
