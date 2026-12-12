@@ -189,38 +189,6 @@ cc_library(
     }),
 )
 
-cc_binary(
-    name = "bdd_wire_server",
-    testonly = True,
-    srcs = [
-        "tests/bdd/background_steps.cpp",
-        "tests/bdd/cluster_scaling_steps.cpp",
-        "tests/bdd/deferred_polling_steps.cpp",
-        "tests/bdd/world.hpp",
-    ],
-    copts = [
-        "-finput-charset=UTF-8",
-        "-fexec-charset=UTF-8",
-        "-Wall",
-        "-Wpedantic",
-        "-Werror",
-        "-Wextra",
-        "-g3",
-        "-O0",
-        "-fno-omit-frame-pointer",
-        "-DDEBUG",
-    ],
-    includes = [
-        "tests/bdd",
-    ],
-    linkopts = ["-g"],
-    deps = [
-        ":iggy-cpp",
-        "@cucumber-cpp//:cucumber-cpp",
-        "@googletest//:gtest",
-    ],
-)
-
 cc_test(
     name = "unit",
     srcs = glob([

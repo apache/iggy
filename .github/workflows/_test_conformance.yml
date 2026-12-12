@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-name: _test_bdd
+name: _test_conformance
 on:
   workflow_call:
     inputs:
@@ -23,10 +23,6 @@ on:
         type: string
         required: true
         description: "Selected component/task entries"
-
-    secrets:
-      CODECOV_TOKEN:
-        required: false
 
 permissions:
   contents: read
@@ -43,16 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Run BDD suite
-        if: ${{ !startsWith(matrix.task, 'conformance-') }}
-        uses: ./.github/actions/bdd/pre-merge
-        with:
-          component: ${{ matrix.component }}
-          task: ${{ matrix.task }}
-          codecov-token: ${{ secrets.CODECOV_TOKEN }}
-
       - name: Run conformance suite
-        if: ${{ startsWith(matrix.task, 'conformance-') }}
         uses: ./.github/actions/conformance/pre-merge
         with:
           component: ${{ matrix.component }}
@@ -62,7 +49,7 @@ jobs:
   conformance-matrix:
     name: Conformance matrix
     needs: run
-    if: ${{ !cancelled() && contains(inputs.matrix, 'conformance-') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:

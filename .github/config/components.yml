@@ -331,7 +331,6 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/go/**"
-      - "bdd/go/**"
       - "examples/go/**"
       # The SDK compiles against the VSR wire contract, so a change to the
       # protocol crate or the VSR server must rerun it.
@@ -376,19 +375,10 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/swift/**"
-      - "bdd/swift/**"
       - "examples/swift/**"
       - "Package.swift"
       - ".spi.yml"
     tasks: ["lint", "test", "build", "build-macos", "golden", "e2e"]
-
-  # Shared BDD infrastructure that affects all BDD tests
-  bdd-infrastructure:
-    paths:
-      - "scripts/run-bdd-tests.sh"
-      - "bdd/docker-compose.yml"
-      - "bdd/docker-compose.server.yml"
-      - "bdd/docker-compose.coverage.yml"
 
   # The conformance corpus, its orchestrator and its runner affect every SDK agent.
   conformance-infrastructure:
@@ -489,117 +479,6 @@ components:
     paths:
       - "conformance/agents/php/**"
     tasks: ["conformance-php"]
-
-  # Individual BDD tests per SDK - only run when specific SDK changes
-  bdd-rust:
-    depends_on:
-      - "rust-sdk"
-      - "rust-server"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/rust/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-rust"]
-
-  bdd-python:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-python"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/python/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-python"]
-
-  bdd-php:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-php"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/php/**"
-      - "bdd/scenarios/deferred_polling.feature"
-    tasks: ["bdd-php"]
-
-  bdd-go:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-go"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/go/**"
-      - "bdd/scenarios/**"
-      # The Go suites run against the VSR server, so its sources gate them.
-      - "core/binary_protocol/**"
-      - "core/server/**"
-    tasks: ["bdd-go", "bdd-go-race"]
-
-  bdd-node:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-node"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/node/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-node"]
-
-  bdd-csharp:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-csharp"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/csharp/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-csharp"]
-
-  bdd-java:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-java"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/java/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-java"]
-
-  bdd-cpp:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-cpp"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/cpp/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-cpp"]
-
-  bdd-swift:
-    depends_on:
-      - "rust-server"
-      - "rust-sdk"
-      - "sdk-swift"
-      - "bdd-infrastructure"
-      - "ci-infrastructure"
-    paths:
-      - "bdd/swift/**"
-      - "bdd/scenarios/**"
-    tasks: ["bdd-swift"]
 
   examples-rust:
     depends_on:

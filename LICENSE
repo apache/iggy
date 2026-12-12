@@ -213,8 +213,6 @@ Gradle Wrapper
 -------------------------------------------------------------------------------
 
 Files:
-  bdd/java/gradlew
-  bdd/java/gradle/wrapper/gradle-wrapper.properties
   examples/java/gradlew
   examples/java/gradle/wrapper/gradle-wrapper.properties
   foreign/java/gradlew

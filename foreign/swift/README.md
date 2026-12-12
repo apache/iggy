@@ -16,7 +16,8 @@ leader. It manages streams, topics, partitions, segments, users, personal access
 and consumer groups, sends and polls messages, stores consumer offsets, produces with a
 batching producer, and consumes with a consumer that tracks and commits its position.
 A runnable producer and consumer live in [`examples/swift`](../../examples/swift), and the
-scenarios every SDK shares run against this one from [`bdd/swift`](../../bdd/swift).
+conformance corpus that every SDK shares runs against this one through
+[`conformance/agents/swift`](../../conformance/agents/swift).
 
 Swift supports the consensus wire protocol and checks commitment proof during
 automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
@@ -632,11 +633,9 @@ The resource options tests compare against `Tests/IggyTests/Fixtures/resource_op
 
 The metadata changes scenario that churns the change log past its capacity runs only when `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY` is set for both the server and the test run, for example to 64.
 
-The shared scenarios in `bdd/scenarios` run through `bdd/swift/tests`, a package with a
-small Gherkin runner. CI runs it in Docker with `scripts/run-bdd-tests.sh swift`. Against a
-local server started as above, run one feature with
-`IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy
-BDD_FEATURE=deferred_polling swift run iggy-bdd` from `bdd/swift/tests`. The examples run with
+The shared corpus in `conformance/tests` runs through the agent in
+`conformance/agents/swift`. From the repository root, `scripts/run-conformance-tests.sh swift`
+starts the servers and runs it. The examples run with
 `scripts/run-examples-from-readme.sh --language swift`.
 
 ## Contributing
@@ -650,12 +649,11 @@ swift format lint --strict --recursive Sources Tests Package.swift
 swift build -Xswiftc -warnings-as-errors
 ```
 
-The same configuration covers the examples, the BDD runner and the root manifest, from the repository root:
+The same configuration covers the examples and the root manifest, from the repository root:
 
 ```bash
-for package in examples/swift/getting-started bdd/swift/tests; do
-  swift format lint --strict --recursive --configuration foreign/swift/.swift-format "$package/Sources" "$package/Package.swift"
-done
+swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
+  examples/swift/getting-started/Sources examples/swift/getting-started/Package.swift
 swift format lint --strict --configuration foreign/swift/.swift-format Package.swift
 ```
 

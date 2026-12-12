@@ -513,7 +513,7 @@ runs:
 
         NO_TESTS=fail
         if [[ "$TEST_SCOPE" == "packages" ]]; then
-          # BDD targets require features, so a BDD-only scope can contain no runnable tests.
+          # A scope of affected packages can contain no runnable tests.
           NO_TESTS=warn
         fi
         # nextest can archive non-test binaries with dev-dependency features.

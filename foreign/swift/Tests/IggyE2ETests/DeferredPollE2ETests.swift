@@ -251,7 +251,10 @@ struct DeferredPollE2ETests {
             try await Task.sleep(for: .milliseconds(500))
 
             await client.disconnect()
+            let disconnected = ContinuousClock.now
             let lost = await #expect(throws: IggyError.self) { _ = try await parked.value }
+            let failedAfter = ContinuousClock.now - disconnected
+            #expect(failedAfter < .seconds(5), "the poll failed \(failedAfter) after the disconnect")
 
             #expect(lost?.code == .fetchProgressUncertain, "\(String(describing: lost))")
             try await client.connect()

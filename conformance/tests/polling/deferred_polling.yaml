@@ -390,11 +390,13 @@ tests:
         expect_error: {name: fetch_progress_uncertain, operation_id: {$$capture: lost}}
       - object: client0
         name: connect
+        within: 30s
       - object: client0
         name: login_user
         arguments:
           username: {$$ref: root_username}
           password: {$$ref: root_password}
+        within: 30s
       - object: client0
         name: poll_messages
         arguments:
@@ -428,3 +430,47 @@ tests:
           commit: on_read
         expect_result:
           messages: [{payload: after}]
+
+  # Without the cancel, the poll of the cancelled poll test parks until its max wait and then
+  # stores the offset of its message. So the cancel there finds it parked.
+  - description: A deferred poll with fewer messages than its min count waits for its max wait and then commits.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 2}
+          messages: [{payload: unseen}]
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partition_id: 2
+          consumer: {consumer: cancel-check}
+          strategy: next
+          count: 10
+          commit: on_read
+          min_count: 2
+          max_wait_ms: 1000
+        background: poll0
+      - object: orchestrator
+        name: await
+        arguments: {task: poll0}
+        not_before: 1s
+        within: 3s
+        expect_result:
+          messages: [{payload: unseen}]
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partition_id: 2
+          consumer: {consumer: cancel-check}
+          strategy: next
+          count: 10
+        expect_result: {messages: []}
