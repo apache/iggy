@@ -211,7 +211,7 @@ the pod is already scheduled.
   {{- $image := .Values.server.image }}
   {{- $tag := $image.tag | default .Chart.AppVersion | toString }}
   {{- if has $image.repository (list "apache/iggy" "docker.io/apache/iggy" "index.docker.io/apache/iggy") }}
-    {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+(-(edge|rc)[.][0-9]+)?$" $tag) (semverCompare "<=0.10.1-edge.2" $tag) }}
+    {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+(-(edge|rc)[.][0-9]+)?$" $tag) (semverCompare "<=0.10.1-edge.3" $tag) }}
       {{- fail (printf "Server image %s:%s predates replica DNS support. Set server.image.tag to a build containing Iggy commit 9832a45bdd or later." $image.repository $tag) }}
     {{- end }}
   {{- end }}

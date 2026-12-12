@@ -124,10 +124,17 @@ class ChartPackages(unittest.TestCase):
         custom = render(
             "--set",
             "server.statefulSet.terminationGracePeriodSeconds=120,server.statefulSet.startupProbeFailureThreshold=90",
+            "--set-string",
+            "server.env[0].name=IGGY_HTTP_TLS_ENABLED,server.env[0].value=true",
         )
         pod = custom["StatefulSet", "iggy"]["template"]["spec"]
         self.assertEqual(pod["terminationGracePeriodSeconds"], 120)
         self.assertEqual(pod["containers"][0]["startupProbe"]["failureThreshold"], 90)
+        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+            self.assertEqual(
+                pod["containers"][0][probe]["httpGet"],
+                {"path": "/ping", "port": "http", "scheme": "HTTPS"},
+            )
         stopped = render("--set", "server.statefulSet.stopped=true")
         self.assertEqual(stopped["StatefulSet", "iggy"], dict(running, replicas=0))
 

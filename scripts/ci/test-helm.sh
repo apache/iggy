@@ -870,6 +870,9 @@ validate_stateful_set() {
   assert_helm_rejected "requires Kubernetes 1.32+" template iggy "$CHART_DIR" -f "$example" --set server.image.tag=local --kube-version 1.31.0
   assert_helm_rejected "predates replica DNS support" template iggy "$CHART_DIR" -f "$example" --kube-version 1.32.0
   local render_args=(template iggy "$CHART_DIR" "${options[@]}")
+  assert_helm_rejected "predates replica DNS support" "${render_args[@]}" --set server.image.tag=0.10.1-edge.3
+  helm "${render_args[@]}" --set server.image.tag=0.10.1-edge.4 >/dev/null
+  assert_helm_rejected "literal server.cluster.name" "${render_args[@]}" --set-string "server.cluster.name=iggy-\$(POD_INDEX)"
   assert_helm_rejected "Unknown server.statefulSet.voter" "${render_args[@]}" --set server.statefulSet.voter=1
   assert_helm_rejected "Unknown server.statefulSet.enable" template iggy "$CHART_DIR" --set server.statefulSet.enable=true
   assert_helm_rejected "five distinct ports including QUIC" "${render_args[@]}" --set server.ports.quic=9191,server.ports.tcpReplica=9191
@@ -1290,6 +1293,21 @@ assert_layout_rejected() {
   assert_helm_rejected "$@" -n "$HELM_SMOKE_NAMESPACE" --dry-run=server
 }
 
+smoke_shared_release() (
+  local release="${HELM_SMOKE_RELEASE}-combined" chart
+  chart=$(mktemp -d)
+  trap 'rm -rf "$chart"' EXIT
+  mkdir "$chart/charts"
+  printf 'apiVersion: v2\nname: combined\nversion: 0.1.0\n' > "$chart/Chart.yaml"
+  helm package "$CHART_DIR" "$KAFKA_GATEWAY_CHART_DIR" --destination "$chart/charts"
+  helm install "$release" "$chart" -n "$HELM_SMOKE_NAMESPACE" \
+    --set iggy.server.replicaCount=0,iggy.server.persistence.enabled=false,iggy.ui.enabled=false \
+    --set "iggy-kafka-gateway.iggy.address=$release:8090,iggy-kafka-gateway.iggy.existingSecret.name=$release" \
+    --set iggy-kafka-gateway.nodeSelector.iggy-guard-test=unscheduled
+  helm upgrade "$release" "$chart" -n "$HELM_SMOKE_NAMESPACE" --reuse-values
+  helm uninstall "$release" -n "$HELM_SMOKE_NAMESPACE" --wait
+)
+
 smoke_stateful_set_guards() {
   local release="${HELM_SMOKE_RELEASE}-fixed"
   local stopped=(-f "$CHART_DIR/examples/cluster-statefulset.yaml" --set 'server.statefulSet.stopped=true,server.image.tag=local')
@@ -1314,6 +1332,17 @@ smoke_stateful_set_guards() {
     persistence.size=9Gi persistence.storageClass=other persistence.accessMode=ReadWriteMany persistence.subPath=other; do
     assert_layout_rejected "server.${change%%=*}" "${upgrade[@]}" --set "server.$change"
   done
+  # A controller can create a PVC before Helm requests the first start.
+  "${kube[@]}" scale "statefulset/$release" --replicas=1
+  "${kube[@]}" wait --for=create "pvc/$claim-0" --timeout=60s
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=true --dry-run=server >/dev/null
+  # kubectl owns spec.replicas after scaling. Match the stop request before Helm 4 applies it.
+  "${kube[@]}" scale "statefulset/$release" --replicas=0
+  helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=true
+  assert_layout_rejected "Retained PVC $claim-0" "${upgrade[@]}" --set server.statefulSet.stopped=false
+  volumes=$("${kube[@]}" get pvc "$claim-0" -o jsonpath='{.spec.volumeName}')
+  test -z "$volumes"
+  "${kube[@]}" delete pvc "$claim-0"
   helm "${upgrade[@]}" -n "$HELM_SMOKE_NAMESPACE" --set server.statefulSet.stopped=false
   "${kube[@]}" wait --for=create "pvc/$claim-0" "pvc/$claim-1" "pvc/$claim-2" --timeout=60s
   "${kube[@]}" patch statefulset "$release" --type=merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenScaled":"Delete"}}}'
@@ -1396,7 +1425,7 @@ smoke() {
 
   mkdir -p "$HELM_SMOKE_REPORT_DIR"
 
-  for release in "${HELM_SMOKE_RELEASE}-fixed" "${HELM_SMOKE_RELEASE}-voters"; do
+  for release in "${HELM_SMOKE_RELEASE}-combined" "${HELM_SMOKE_RELEASE}-fixed" "${HELM_SMOKE_RELEASE}-voters"; do
     if helm status "$release" -n "$HELM_SMOKE_NAMESPACE" >/dev/null 2>&1 ||
       kubectl -n "$HELM_SMOKE_NAMESPACE" get secret "$release" >/dev/null 2>&1 ||
       [ -n "$(kubectl -n "$HELM_SMOKE_NAMESPACE" get sts,pvc -l "app.kubernetes.io/instance=$release" -o name 2>/dev/null)" ]; then
@@ -1546,6 +1575,7 @@ EOF
 
   test "$ui_healthz_status" = "200"
 
+  smoke_shared_release
   smoke_stateful_set_guards
   smoke_stateful_set
   smoke_kafka_gateway

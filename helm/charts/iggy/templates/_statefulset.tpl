@@ -46,8 +46,10 @@ under the License.
     {{- $installed := dict }}
     {{- range $sets.items }}
       {{- $instance := get (.spec.selector.matchLabels | default dict) "app.kubernetes.io/instance" }}
-      {{- $owner := get (.metadata.annotations | default dict) "meta.helm.sh/release-name" }}
-      {{- if and (eq $instance $.Release.Name) (eq $owner $.Release.Name) }}
+      {{- $annotations := .metadata.annotations | default dict }}
+      {{- $owned := and (eq (get $annotations "meta.helm.sh/release-name") $.Release.Name) (eq (get $annotations "meta.helm.sh/release-namespace") $.Release.Namespace) }}
+      {{- $claim := first (.spec.volumeClaimTemplates | default list) }}
+      {{- if and $owned (eq $instance $.Release.Name) $claim (eq $claim.metadata.name "iggy-server-data") }}
         {{- if not $statefulSet.enabled }}
           {{- fail "Keep server.statefulSet.enabled=true for this release. Use server.statefulSet.stopped=true to stop the voters." }}
         {{- end }}
@@ -66,7 +68,7 @@ under the License.
   {{- else if and $statefulSet.enabled (lookup "apps/v1" "Deployment" .Release.Namespace (include "iggy.fullname" .)) }}
     {{- fail "Keep server.statefulSet.enabled=false for a Deployment release. Install a new cluster under a different name." }}
   {{- end }}
-  {{- if and $statefulSet.enabled (or $firstStart (not $statefulSet.stopped)) }}
+  {{- if and $statefulSet.enabled (or .Release.IsInstall (not $statefulSet.stopped)) }}
     {{- include "iggy.checkVoterClaims" (dict "root" . "firstStart" $firstStart) }}
   {{- end }}
   {{- if and $statefulSet.enabled $statefulSet.stopped $firstStart }}true{{ end }}
@@ -86,6 +88,9 @@ under the License.
   {{- end }}
   {{- if not (and (kindIs "string" $cluster.name) $cluster.name) }}
     {{- fail "Set server.cluster.name to a nonempty string before installing a StatefulSet." }}
+  {{- end }}
+  {{- if contains "$(" $cluster.name }}
+    {{- fail "Use a literal server.cluster.name without variable references. All voters must share one cluster ID." }}
   {{- end }}
   {{- if or (not (regexMatch "^[1-9][0-9]?$" (toJson $statefulSet.voters))) (gt (int $statefulSet.voters) 32) }}
     {{- fail "Set server.statefulSet.voters to an integer from 1 to 32 at install." }}
@@ -279,7 +284,7 @@ under the License.
       {{- $mounted = and (eq .mountPath "/app/local_data") (eq .subPath (include "iggy.dataSubPath" $.root)) }}
     {{- end }}
   {{- end }}
-  {{- if or (ne $claim.metadata.name "iggy-server-data") (not $mounted) (ne $env.IGGY_PATH "/app/local_data") }}
+  {{- if or (not $mounted) (ne $env.IGGY_PATH "/app/local_data") }}
     {{- fail "Restore server.persistence.subPath and the original data mount for this release." }}
   {{- end }}
 {{- end }}
