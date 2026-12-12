@@ -97,7 +97,7 @@ static WATCH: StdMutex<Watch> = StdMutex::new(Watch::new());
 
 /// Why an upgrade gave no link. Its text is for the log line of the slot.
 #[derive(Debug)]
-pub(crate) enum Reason {
+pub enum Reason {
     /// No connect service has the key that the server sent: the server runs
     /// on another host, or it stopped after it sent the key.
     NotOnThisHost(ServerKey),
@@ -128,7 +128,7 @@ impl Reason {
     /// Whether a later attempt on the same TCP link can pass. An error that
     /// this function does not name ends the attempts, so a new error of
     /// iceoryx2 never becomes an endless retry.
-    pub(crate) fn is_transient(&self) -> bool {
+    pub(crate) const fn is_transient(&self) -> bool {
         match self {
             Self::NoAnswer(_) => true,
             Self::NotOnThisHost(_)
@@ -215,7 +215,7 @@ impl fmt::Display for Reason {
 /// for the reply and removes what it created.
 ///
 /// The timer closes the link when the server node is dead or absent.
-pub(crate) async fn upgrade(target: &UpgradeTarget<'_>) -> Result<MuxLink, Reason> {
+pub async fn upgrade(target: &UpgradeTarget<'_>) -> Result<MuxLink, Reason> {
     upgrade_with(target, config::config(), ProcessNode::shared).await
 }
 
@@ -302,7 +302,7 @@ impl Drop for Claim {
             .get(&self.0)
             .is_some_and(|turn| Arc::strong_count(turn) == 1)
         {
-            turns.remove(&self.0);
+            let _: Option<Arc<Mutex<()>>> = turns.remove(&self.0);
         }
     }
 }
@@ -352,6 +352,7 @@ impl ProcessNode {
         }
         let process = Arc::new(Self::new(config)?);
         *shared = Some(Arc::clone(&process));
+        drop(shared);
         Ok(process)
     }
 }
@@ -393,7 +394,12 @@ impl Handshake {
                 ConnectServiceError::Open(RequestResponseOpenError::DoesNotExist) => {
                     Reason::NotOnThisHost(self.key.clone())
                 }
-                other => Reason::Connect(other),
+                other @ (ConnectServiceError::Name(_)
+                | ConnectServiceError::OpenOrCreate(_)
+                | ConnectServiceError::Open(_)
+                | ConnectServiceError::Server(_)
+                | ConnectServiceError::Client(_)
+                | ConnectServiceError::Details(_)) => Reason::Connect(other),
             })?;
             let client = connect::client(&service).map_err(Reason::Connect)?;
             let connect_wake = WakeLimits::CONNECT
@@ -407,11 +413,12 @@ impl Handshake {
                 .map_err(Reason::Wake)?;
             let listener = WakeListener::new_isolated(&client_wake).map_err(Reason::Wake)?;
             let request = ConnectRequest::new(&names, self.client_id, *node.id());
+            drop(node);
             (client, notifier, listener, request)
         };
 
         let pending = client.send_copy(request).map_err(Reason::Request)?;
-        notifier.notify().map_err(Reason::Notify)?;
+        let _: usize = notifier.notify().map_err(Reason::Notify)?;
         let sent = Instant::now();
         let reply = loop {
             if let Some(reply) = pending.receive().map_err(Reason::Reply)? {
@@ -455,7 +462,7 @@ impl Handshake {
     }
 }
 
-fn connect_is_transient(error: &ConnectServiceError) -> bool {
+const fn connect_is_transient(error: &ConnectServiceError) -> bool {
     match error {
         ConnectServiceError::Open(error) => matches!(
             error,
@@ -485,7 +492,7 @@ fn connect_is_transient(error: &ConnectServiceError) -> bool {
     }
 }
 
-fn wake_is_transient(error: &WakeError) -> bool {
+const fn wake_is_transient(error: &WakeError) -> bool {
     match error {
         // A client opens a wake service of the server only after it found
         // the connect service or got an accepting reply. A missing one
@@ -508,15 +515,17 @@ fn wake_is_transient(error: &WakeError) -> bool {
         WakeError::Notifier(error) => {
             matches!(error, NotifierCreateError::ExceedsMaxSupportedNotifiers)
         }
-        // A client neither opens or creates a wake service in one call
-        // nor reads events in the handshake.
-        WakeError::Name(_) | WakeError::OpenOrCreate(_) | WakeError::Wait(_) => false,
-        // A seccomp profile that blocks `unshare` blocks it at each attempt.
-        WakeError::Isolate(_) => false,
+        // A client neither opens or creates a wake service in one call nor
+        // reads events in the handshake. A seccomp profile that blocks the
+        // `unshare` of `Isolate` blocks it at each attempt.
+        WakeError::Name(_)
+        | WakeError::OpenOrCreate(_)
+        | WakeError::Wait(_)
+        | WakeError::Isolate(_) => false,
     }
 }
 
-fn stream_is_transient(error: &StreamError) -> bool {
+const fn stream_is_transient(error: &StreamError) -> bool {
     match error {
         // The reply said that both services exist. A missing one means
         // that the server removed the connection.
@@ -564,6 +573,7 @@ fn watch(server_node: UniqueNodeId, config: Config, link: CloseHandle) -> io::Re
         );
     }
     watch.add(server_node, config, link);
+    drop(watch);
     Ok(())
 }
 
@@ -581,9 +591,9 @@ fn watch_servers() {
             .flat_map(|(config, nodes)| read_states(config, nodes))
             .collect();
         let Tick { dead, unclear } = lock(&WATCH).apply(&read);
-        for (node, unclear) in unclear {
+        for (node, error) in unclear {
             warn!(
-                "Cannot tell whether server node {node} lives, so its shared memory links stay open: {unclear}"
+                "Cannot tell whether server node {node} lives, so its shared memory links stay open: {error}"
             );
         }
         close_dead(dead);
@@ -773,4 +783,13 @@ impl fmt::Display for Unclear {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::future_not_send,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and awaits its fake server on the test thread"
+)]
 mod tests;

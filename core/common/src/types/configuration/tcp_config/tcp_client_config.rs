@@ -23,6 +23,11 @@ use std::str::FromStr;
 
 /// Configuration for the TCP client.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one independent option of \
+              the TCP client"
+)]
 pub struct TcpClientConfig {
     /// The address of the Iggy server.
     pub server_address: String,

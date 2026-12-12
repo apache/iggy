@@ -350,6 +350,10 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
 async fn given_clients_on_two_shards_when_they_move_should_put_each_link_on_the_shard_of_its_tcp_connection(
     harness: &TestHarness,
 ) {
+    #[expect(
+        clippy::collection_is_never_read,
+        reason = "the vector keeps each client connected, so its link stays up until the checks end"
+    )]
     let mut clients = Vec::with_capacity(SPREAD_CLIENTS);
     for _ in 0..SPREAD_CLIENTS {
         let client = link_client(harness).await;

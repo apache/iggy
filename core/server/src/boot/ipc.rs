@@ -20,17 +20,6 @@
 //! The link exists on Linux only. On another target [`prepare`] logs a
 //! warning when `ipc.enabled` is set, and the hooks do nothing.
 
-// On another target each hook keeps the signature of Linux over an empty
-// body.
-#![cfg_attr(
-    not(target_os = "linux"),
-    allow(
-        clippy::missing_const_for_fn,
-        clippy::unnecessary_wraps,
-        clippy::unused_async
-    )
-)]
-
 #[cfg(target_os = "linux")]
 pub mod error;
 #[cfg(target_os = "linux")]
@@ -53,6 +42,42 @@ use tracing::warn;
 /// shard 0 for the endpoints of its peers.
 pub(in crate::boot) type IpcBoot = (u64, BootstrapBarrier);
 
+/// The boot value of the link, and the channel on which each peer of shard 0
+/// reports that its endpoint exists.
+pub(in crate::boot) struct IpcEndpoints {
+    boot: u64,
+    ready_tx: crossfire::MAsyncTx<crossfire::mpmc::Array<u16>>,
+    ready_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<u16>>,
+}
+
+impl IpcEndpoints {
+    /// The channel holds `peers` signals, so a peer never blocks on its one
+    /// send.
+    pub(in crate::boot) fn new(boot: u64, peers: usize) -> Self {
+        let (ready_tx, ready_rx) = crossfire::mpmc::bounded_async::<u16>(peers);
+        Self {
+            boot,
+            ready_tx,
+            ready_rx,
+        }
+    }
+
+    /// The boot value and the side of shard `shard_id` in the wait: shard 0
+    /// receives the signals, and each peer sends one.
+    pub(in crate::boot) fn for_shard(&self, shard_id: u16) -> IpcBoot {
+        let barrier = if shard_id == 0 {
+            BootstrapBarrier::Owner {
+                ready_rx: self.ready_rx.clone(),
+            }
+        } else {
+            BootstrapBarrier::Waiter {
+                ready_tx: self.ready_tx.clone(),
+            }
+        };
+        (self.boot, barrier)
+    }
+}
+
 /// What shard 0 keeps from [`start_shard`] to [`start_listener`].
 #[cfg(target_os = "linux")]
 pub(in crate::boot) use linux::Started as IpcStarted;
@@ -66,6 +91,13 @@ pub(in crate::boot) type IpcStarted = std::convert::Infallible;
 ///
 /// Returns the boot value that names the wake services of this process,
 /// or `None` if the link is off.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the hook keeps the signature of its Linux version over an empty body"
+    )
+)]
 pub(in crate::boot) fn prepare(config: &ServerConfig) -> Result<Option<u64>, ServerError> {
     #[cfg(target_os = "linux")]
     {
@@ -86,6 +118,13 @@ pub(in crate::boot) fn prepare(config: &ServerConfig) -> Result<Option<u64>, Ser
     clippy::future_not_send,
     reason = "compio runs each shard on one thread, so its futures never move"
 )]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unused_async,
+        reason = "the hook keeps the signature of its Linux version over an empty body"
+    )
+)]
 pub(in crate::boot) async fn start_shard(
     bus: &Rc<IggyMessageBus>,
     config: &ServerConfig,
@@ -100,7 +139,7 @@ pub(in crate::boot) async fn start_shard(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (bus, config, topology, boot, total_shards, shutdown_flag);
+        _ = (bus, config, topology, boot, total_shards, shutdown_flag);
         Ok(None)
     }
 }
@@ -108,6 +147,14 @@ pub(in crate::boot) async fn start_shard(
 /// Starts the connect listener and the sweep for dead clients on shard 0.
 /// It runs before the client listeners bind, so a client that connects
 /// over TCP always finds a server that answers its connect request.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        reason = "the hook keeps the signature of its Linux version over an empty body"
+    )
+)]
 pub(in crate::boot) fn start_listener(
     shard: &Rc<ServerShard>,
     coordinator: &Rc<ShardZeroCoordinator>,
@@ -124,7 +171,7 @@ pub(in crate::boot) fn start_listener(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (shard, coordinator, connections, config);
+        _ = (shard, coordinator, connections, config);
         match started {}
     }
 }

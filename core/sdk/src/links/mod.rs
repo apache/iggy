@@ -46,7 +46,7 @@ mod dial;
 #[cfg(test)]
 pub mod fake_cluster;
 #[cfg(all(feature = "ipc", target_os = "linux"))]
-pub(crate) mod ipc;
+pub mod ipc;
 pub mod mux;
 pub mod quic;
 mod replicas;
@@ -116,7 +116,7 @@ pub enum Link {
 
 /// What carries a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Transport {
+pub enum Transport {
     /// A TCP connection to `peer`, plain or TLS.
     Tcp {
         peer: SocketAddr,
@@ -142,7 +142,7 @@ impl fmt::Display for Transport {
 }
 
 impl Link {
-    pub(crate) fn transport(&self) -> Transport {
+    pub(crate) const fn transport(&self) -> Transport {
         match self {
             Self::Mux(link) => link.transport(),
             Self::Quic(_) => Transport::Quic,

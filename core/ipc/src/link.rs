@@ -220,7 +220,7 @@ fn join_with<S: Service>(
     let publisher = up.publisher(&up.open(node, &names.up())?)?;
     let pool = PoolSegment::of(&publisher, node.config());
     let (sender, mut receiver) = halves(down.window(), publisher, notifier, inbound, subscriber);
-    reserve(&pool)?;
+    let _: u64 = reserve(&pool)?;
     receiver.peer_seen = true;
     Ok((sender, receiver))
 }
@@ -265,7 +265,7 @@ struct CloseNotify<S: Service>(Notifier<S>);
 impl<S: Service> Drop for CloseNotify<S> {
     fn drop(&mut self) {
         // The peer can be gone already. Its liveness test covers that.
-        let _ = self.0.notify();
+        let _: Option<usize> = self.0.notify().ok();
     }
 }
 
@@ -409,6 +409,10 @@ impl<S: Service> LinkReceiver<S> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::chunk::ChunkHeader;

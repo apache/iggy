@@ -962,9 +962,11 @@ mod tests {
             sessions
                 .bind_authenticated_connection(
                     connection,
-                    client,
-                    EPOCH,
-                    USER,
+                    SessionBinding {
+                        client_id: client,
+                        session: EPOCH,
+                        user_id: USER,
+                    },
                     attachment,
                     EPOCH,
                     Instant::now(),

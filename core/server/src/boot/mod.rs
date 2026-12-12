@@ -419,6 +419,11 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// Panics if [`shard_mesh_channels`] returns an inbox slot already
 /// consumed - a bootstrap programming error that would only fire if this
 /// function were called twice with the same inboxes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat sequence of boot steps, which must run in this order before the shard \
+              threads start"
+)]
 pub fn bootstrap(
     mut config: ServerConfig,
     current_replica_id: Option<u8>,
@@ -528,8 +533,7 @@ pub fn bootstrap(
     // The same shape for the shared memory link: every peer sends one signal
     // once its endpoint exists, and shard 0 drains them all before it binds
     // its own sockets and recovers (see `ipc::start_shard`).
-    let ipc_endpoints =
-        ipc_boot.map(|boot| (boot, crossfire::mpmc::bounded_async::<u16>(metadata_peers)));
+    let ipc_endpoints = ipc_boot.map(|boot| ipc::IpcEndpoints::new(boot, metadata_peers));
 
     // Shard 0 blocks on this at exit until every peer thread is done (see
     // `PeerExitCountdown`). Sized to the real peer count, not the clamped
@@ -712,13 +716,7 @@ struct ShardSpawn<'a> {
     ready_rx: crossfire::MAsyncRx<crossfire::mpmc::Array<u16>>,
     /// The boot value of the shared memory link and the channel of its
     /// endpoint signals, `None` when the link is off.
-    ipc_endpoints: Option<(
-        u64,
-        (
-            crossfire::MAsyncTx<crossfire::mpmc::Array<u16>>,
-            crossfire::MAsyncRx<crossfire::mpmc::Array<u16>>,
-        ),
-    )>,
+    ipc_endpoints: Option<ipc::IpcEndpoints>,
     roster_cells: &'a RosterCells,
     metadata_applied_frontier: &'a Arc<AppliedFrontier>,
     shard_metrics_all: &'a Vec<ShardMetrics>,
@@ -837,18 +835,7 @@ fn spawn_shard_thread(
     let ipc_boot_for_shard = spawn
         .ipc_endpoints
         .as_ref()
-        .map(|(boot, (bound_tx, bound_rx))| {
-            let endpoints = if shard_id == 0 {
-                BootstrapBarrier::Owner {
-                    ready_rx: bound_rx.clone(),
-                }
-            } else {
-                BootstrapBarrier::Waiter {
-                    ready_tx: bound_tx.clone(),
-                }
-            };
-            (*boot, endpoints)
-        });
+        .map(|endpoints| endpoints.for_shard(shard_id));
 
     let roster_cells_for_shard = spawn.roster_cells.clone();
     let applied_frontier_for_shard = Arc::clone(spawn.metadata_applied_frontier);
@@ -930,6 +917,10 @@ pub(in crate::boot) struct ShardThread {
 /// constructs the `IggyShard` for this shard's slice of partitions,
 /// wires listeners on shard 0, and runs the message pump until
 /// shutdown.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat sequence of shard start steps, which must run in this order"
+)]
 async fn shard_main(
     ShardThread {
         shard_id,

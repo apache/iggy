@@ -439,7 +439,7 @@ async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_no_repl
     cluster.script(&endpoint(1), POLL_MESSAGES_DEFERRED_CODE, [Answer::Silence]);
     let (driver, op) = poll_left_after_the_move(&cluster).await;
 
-    sleep(RETIRED_LINK_LIFETIME - BEFORE_EXPIRY).await;
+    sleep(RETIRED_LINK_LIFETIME.saturating_sub(BEFORE_EXPIRY)).await;
     assert_eq!(
         cluster.open_connections(&endpoint(1)),
         1,

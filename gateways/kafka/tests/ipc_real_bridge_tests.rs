@@ -18,6 +18,16 @@
 //! The bridge beside an Iggy server that has its shared memory link on.
 
 #![cfg(target_os = "linux")]
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

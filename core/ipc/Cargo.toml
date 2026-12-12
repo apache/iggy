@@ -46,10 +46,5 @@ compio = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-nursery = "warn"
-pedantic = "deny"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

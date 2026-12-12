@@ -276,6 +276,11 @@ impl IggyBridgeConfig {
     /// `IGGY_KAFKA_PRODUCE_SESSIONS`, `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS`,
     /// `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` or one of [`TopicDefaults::KNOWN_ENV_VARS`] does not
     /// parse.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each setting of the bridge takes one statement or one field, so a split would \
+                  only move part of the list"
+    )]
     pub fn from_env() -> Result<Self, BridgeError> {
         let address =
             std::env::var("IGGY_KAFKA_IGGY_ADDR").unwrap_or_else(|_| DEFAULT_IGGY_ADDR.to_string());
@@ -776,6 +781,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_reads_the_shared_memory_link_setting() {
         // Safety: process-wide, not per-variable - see the note on
         // from_env_uses_documented_defaults_when_only_password_is_set above.
@@ -836,6 +847,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn from_env_refuses_a_shared_memory_link_setting_that_is_not_utf8() {
         let not_utf8 = OsStr::from_bytes(b"true\xff");
         // Safety: process-wide, not per-variable - see the note on

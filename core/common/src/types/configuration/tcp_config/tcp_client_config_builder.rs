@@ -140,7 +140,8 @@ impl TcpClientConfigBuilder {
     /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
     /// the process never changes. If the kernel refuses that call, for example
     /// under the default seccomp profile of Docker, the connection stays on TCP.
-    pub fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+    #[must_use]
+    pub const fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
         self.config.ipc_enabled = ipc_enabled;
         self
     }
@@ -245,16 +246,16 @@ mod tests {
 
     #[test]
     fn ipc_setting_should_keep_the_last_value() {
-        let config = TcpClientConfigBuilder::new()
+        let enabled = TcpClientConfigBuilder::new()
             .with_ipc_enabled(true)
             .build()
             .unwrap();
-        assert!(config.ipc_enabled);
-        let config = TcpClientConfigBuilder::new()
+        assert!(enabled.ipc_enabled);
+        let disabled = TcpClientConfigBuilder::new()
             .with_ipc_enabled(true)
             .with_ipc_enabled(false)
             .build()
             .unwrap();
-        assert!(!config.ipc_enabled);
+        assert!(!disabled.ipc_enabled);
     }
 }

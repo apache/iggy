@@ -54,6 +54,10 @@ impl AutoLoginConfig {
 /// A client that the harness connects to a server at start. The TLS fields
 /// apply to TCP and WebSocket only.
 #[derive(Debug, Clone, Builder)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool switches one independent option of the test client, and tests set them by field name through the bon builder, so an enum would change the public config"
+)]
 pub struct ClientConfig {
     /// The transport. Default TCP.
     #[builder(default)]
@@ -61,11 +65,15 @@ pub struct ClientConfig {
     /// Sets `TCP_NODELAY` on a TCP client. Default `false`.
     #[builder(default)]
     pub tcp_nodelay: bool,
-    /// Whether the client connects over TLS. Default `false`.
+    /// Whether a TCP client moves to the shared memory link of the server.
+    /// Default `false`.
     #[builder(default)]
     pub ipc: bool,
+    /// Whether the TCP client dials no lost connection again. It still dials
+    /// TCP once when a shared memory link closes. Default `false`.
     #[builder(default)]
     pub reconnection_disabled: bool,
+    /// Whether the client connects over TLS. Default `false`.
     #[builder(default)]
     pub tls_enabled: bool,
     /// The server name that the client expects in the certificate. Empty when
@@ -157,14 +165,16 @@ impl ClientConfig {
     }
 
     /// Lets the TCP client move its connection to the shared memory link.
-    pub fn with_ipc(mut self) -> Self {
+    #[must_use]
+    pub const fn with_ipc(mut self) -> Self {
         self.ipc = true;
         self
     }
 
     /// The TCP client dials no lost connection again. It still dials TCP
     /// once when a shared memory link closes.
-    pub fn with_reconnection_disabled(mut self) -> Self {
+    #[must_use]
+    pub const fn with_reconnection_disabled(mut self) -> Self {
         self.reconnection_disabled = true;
         self
     }

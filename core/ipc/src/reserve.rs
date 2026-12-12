@@ -129,9 +129,12 @@ impl ReserveError {
 /// Returns an error if the free space is below `needed` or unreadable.
 pub fn ensure_free_space(needed: u64) -> Result<(), ReserveError> {
     let stats = statvfs(SHM_DIR).map_err(ReserveError::FreeSpace)?;
-    #[allow(
-        clippy::useless_conversion,
-        reason = "the values are 32 bits wide on a 32 bit target"
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::useless_conversion,
+            reason = "the values are 32 bits wide on a 32 bit target"
+        )
     )]
     let (blocks, blocks_available, fragment_size) = (
         u64::from(stats.blocks()),

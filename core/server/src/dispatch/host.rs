@@ -239,7 +239,7 @@ where
                     let address = self.sessions.borrow().bound_tcp_address(client_id)?;
                     Some((address, shard.id))
                 });
-                let _ = reply.try_send(found);
+                let _: Option<()> = reply.try_send(found).ok();
             }
         }
     }

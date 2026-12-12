@@ -267,6 +267,7 @@ impl TcpClientBuilder {
     /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
     /// the process never changes. If the kernel refuses that call, for example
     /// under the default seccomp profile of Docker, the connection stays on TCP.
+    #[must_use]
     pub fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
         self.config = self.config.with_ipc_enabled(ipc_enabled);
         self

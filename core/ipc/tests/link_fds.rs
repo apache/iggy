@@ -22,6 +22,15 @@
 //! so this process holds only the descriptors of the server side.
 
 #![cfg(target_os = "linux")]
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 use iceoryx2::node::Node;
 use iceoryx2::prelude::{FileName, SemanticString};
@@ -159,7 +168,7 @@ fn down() -> StreamLimits {
 fn take_chunk<S: Service>(receiver: &mut LinkReceiver<S>) -> Vec<u8> {
     match receiver.take().unwrap() {
         Taken::Chunk(sample) => sample.payload().to_vec(),
-        other => panic!("expected a chunk, found {other:?}"),
+        other @ (Taken::Empty | Taken::Closed) => panic!("expected a chunk, found {other:?}"),
     }
 }
 
