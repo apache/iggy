@@ -255,7 +255,8 @@ consumer.shutdown().get();
 | `sources(...)` | `GeoSources.BOTH` | Read the topic in this cluster, its shadow topics, or both |
 | `discoveryInterval(...)` | Five seconds | How often the consumer lists the streams for shadow topics that appeared or went away |
 
-The options set on the reader builder before `withShadows()` apply to the consumer of each topic, and a change after `build()` reaches none. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. A message counts in its topic only once `next()` yields it, so `shutdown()` stores nothing past the messages it read and did not yield. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. A topic without messages does not hold back the others. `build()` waits for no shadow topic to join its group.
+The options set on the reader builder before `withShadows()` apply to the consumer of each topic, and a change after `build()` reaches none. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none.
+`commit(checkpoint)` stores the checkpoint in the topic that yielded it. A message counts in its topic only once `next()` yields it, so `shutdown()` stores nothing past the messages it read and did not yield. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. A topic without messages does not hold back the others. `build()` waits for no shadow topic to join its group.
 
 A read error is a `GeoReadException` that names the origin and the stream of the topic. Pass its origin to `seek(origin, partition, start)` to move a stopped partition. The consumer finds only the shadow streams the user may read, and reports a shadow topic it cannot open once. Only a consumer group named by its name on the TCP client can read shadow topics this way, and `build()` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream of the consumer.
 
@@ -263,7 +264,8 @@ The futures of `next()` and `build()` complete on the thread of the consumer, wh
 
 ## External groups and your own assignment
 
-An application that assigns the partitions itself, such as a stream processor, keeps its positions in the external offsets of a consumer group. `Consumer.externalGroup(ConsumerId.of("billing"))` names them in the offset calls: `storeConsumerOffset`, `getConsumerOffset` and `deleteConsumerOffset`. The group must exist on the topic to store one. The server checks no membership, so any client may store the offset of any partition, and the offsets hold no messages back from retention. Deleting the group deletes them. An external group cannot poll: the client refuses the poll before it sends it, so poll each partition as a plain consumer with `Consumer.of(...)` and store the positions under the external group. Over HTTP each offset request names the kind of its consumer.
+An application that assigns the partitions itself, such as a stream processor, keeps its positions in the external offsets of a consumer group. `Consumer.externalGroup(ConsumerId.of("billing"))` names them in the offset calls: `storeConsumerOffset`, `getConsumerOffset` and `deleteConsumerOffset`. The group must exist on the topic to store one.
+The server checks no membership, so any client may store the offset of any partition, and the offsets hold no messages back from retention. Deleting the group deletes them. An external group cannot poll: the client refuses the poll before it sends it, so poll each partition as a plain consumer with `Consumer.of(...)` and store the positions under the external group. Over HTTP each offset request names the kind of its consumer.
 
 ```java
 Consumer positions = Consumer.externalGroup(ConsumerId.of("billing"));
@@ -290,6 +292,48 @@ for (GeoTopicLog log : found.logs()) {
 ```
 
 `find` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream. `GeoTopicFinder.namesMissingLog(error)` tells a read error of a stream or topic that is gone, such as the shadow of a retired origin, from the other errors. The Flink connector's source reads geo topics this way.
+
+## System snapshots
+
+Build the Java SDK and server from the same checkout to use `snapshot()`. It returns a ZIP archive of server
+diagnostics. The request requires root access or the global `manageServers` permission.
+
+Each snapshot covers only the node that answers the request. The TCP client can switch to the cluster leader at login.
+
+Use an authenticated blocking client to save the logs in a new file.
+
+```java
+import org.apache.iggy.system.SnapshotCompression;
+import org.apache.iggy.system.SystemSnapshotType;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+
+var snapshot = client.system().snapshot(
+        SnapshotCompression.Deflated, List.of(SystemSnapshotType.ServerLogs));
+try (var output = Files.newOutputStream(Path.of("iggy-snapshot.zip"), StandardOpenOption.CREATE_NEW)) {
+    snapshot.writeTo(output);
+}
+```
+
+Blocking TCP and HTTP clients return a `Snapshot`. The async TCP client returns a `CompletableFuture<Snapshot>`.
+`writeTo` writes to the stream without copying the entire archive and leaves the stream open.
+Use `data()` when you need a separate byte array. Each call copies the archive.
+
+Use `SystemSnapshotType.All` on its own to request every diagnostic section.
+`ServerLogs` includes all log files the node retains. The server reads them into memory before compression.
+Use `logging.max_total_size` and `logging.retention` on the server to control how much log history it keeps.
+
+The Java HTTP client accepts archives up to 64 MiB. TCP reserves 256 bytes of its 64 MiB frame for the header.
+If you lower `maxVsrFrameSize` on the async TCP builder, allow room for the archive plus the 256-byte header.
+A frame larger than the client limit closes the connection and fails all pending requests on it.
+
+`SNAPSHOT_FILE_COMPLETION_FAILED` (9000) means the server could not return an archive. This can happen when
+another collection is running, the collector fails, or the archive exceeds the server's TCP frame limit.
+A client timeout or disconnect leaves the collector running. If it hangs, the node rejects further snapshots
+until the collector exits or the node restarts.
 
 ## Examples
 

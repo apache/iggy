@@ -23,6 +23,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.iggy.cluster.ClusterNodeRole;
 import org.apache.iggy.cluster.ClusterNodeStatus;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.message.HeaderKind;
@@ -45,6 +46,8 @@ import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.MetadataCurrentItem;
 import org.apache.iggy.system.OptionSpec;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.SnapshotCompression;
+import org.apache.iggy.system.SystemSnapshotType;
 import org.apache.iggy.user.GlobalPermissions;
 import org.apache.iggy.user.Permissions;
 import org.apache.iggy.user.UserOptionKey;
@@ -52,11 +55,17 @@ import org.apache.iggy.user.UserOptions;
 import org.apache.iggy.user.UserStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import tools.jackson.databind.JsonNode;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -64,6 +73,9 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import static org.apache.iggy.ResourceOptionsFixture.section;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -147,6 +159,60 @@ public abstract class SystemClientBaseTest extends IntegrationTest {
         assertThat(stats.totalDiskSpace()).isNotNull();
         assertThat(stats.openFilesCount()).isNotNull();
         assertThat(stats.openFilesLimit()).isNotNull();
+    }
+
+    static Stream<Arguments> snapshotCompressionMethods() {
+        return Stream.of(
+                Arguments.of(SnapshotCompression.Deflated, ZipEntry.DEFLATED),
+                Arguments.of(SnapshotCompression.Stored, ZipEntry.STORED));
+    }
+
+    @ParameterizedTest
+    @MethodSource("snapshotCompressionMethods")
+    void shouldGetSnapshot(SnapshotCompression compression, int zipMethod) throws IOException {
+        var snapshot = systemClient.snapshot(compression, List.of(SystemSnapshotType.Test));
+
+        assertSnapshotEntry(snapshot.data(), "test.txt", zipMethod);
+    }
+
+    @Test
+    void givenAllCombinedWithAnotherTypeWhenTakingSnapshotShouldBeRefusedAsInvalidCommand() {
+        // when
+        var types = List.of(SystemSnapshotType.All, SystemSnapshotType.Test);
+
+        // then the server accepts All only on its own
+        assertThatThrownBy(() -> systemClient.snapshot(SnapshotCompression.Deflated, types))
+                .isInstanceOfSatisfying(
+                        IggyServerException.class,
+                        refusal -> assertThat(refusal.getErrorCode()).isEqualTo(IggyErrorCode.INVALID_COMMAND));
+    }
+
+    @Test
+    void shouldRejectMoreThan255SnapshotTypes() {
+        var types = Collections.nCopies(256, SystemSnapshotType.Test);
+
+        assertThatThrownBy(() -> systemClient.snapshot(SnapshotCompression.Deflated, types))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessage("Too many snapshot types: 256 (max 255)");
+    }
+
+    @Test
+    void givenUserWithoutManageServersWhenTakingSnapshotShouldBeRefusedAsUnauthorized() {
+        // given
+        String username = unique("snapshot-reader");
+        var permissions = new Permissions(
+                new GlobalPermissions(false, true, false, false, false, false, false, false, false, false), Map.of());
+        var user = client.users()
+                .createUser(
+                        username, "snapshot-secret", UserStatus.Active, Optional.of(permissions), UserOptions.empty());
+        trackUser(user.id());
+        client.users().login(username, "snapshot-secret");
+
+        // then
+        assertThatThrownBy(() -> systemClient.snapshot(SnapshotCompression.Deflated, List.of(SystemSnapshotType.Test)))
+                .isInstanceOfSatisfying(
+                        IggyServerException.class,
+                        refusal -> assertThat(refusal.getErrorCode()).isEqualTo(IggyErrorCode.UNAUTHORIZED));
     }
 
     @Test
@@ -577,5 +643,15 @@ public abstract class SystemClientBaseTest extends IntegrationTest {
 
     private static String unique(String prefix) {
         return prefix + "-" + UUID.randomUUID().toString().replace("-", "");
+    }
+
+    private static void assertSnapshotEntry(byte[] data, String expectedName, int expectedMethod) throws IOException {
+        try (var archive = new ZipInputStream(new ByteArrayInputStream(data))) {
+            var entry = archive.getNextEntry();
+            assertThat(entry).isNotNull();
+            assertThat(entry.getName()).isEqualTo(expectedName);
+            assertThat(entry.getMethod()).isEqualTo(expectedMethod);
+            assertThat(archive.readAllBytes()).isNotEmpty();
+        }
     }
 }
