@@ -19,11 +19,15 @@
 
 package org.apache.iggy.system;
 
+import org.apache.iggy.exception.IggyEmptyResponseException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
+import org.apache.iggy.serde.CommandCode;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.util.Arrays;
 
 /**
@@ -62,7 +66,7 @@ public final class Snapshot {
             }
         }
         if (data.length == 0) {
-            throw new IggyMalformedResponseException("Snapshot response is empty");
+            throw new IggyEmptyResponseException(CommandCode.System.GET_SNAPSHOT.toString());
         }
     }
 
@@ -73,6 +77,16 @@ public final class Snapshot {
     /** Returns a copy of the ZIP archive bytes. */
     public byte[] data() {
         return data.clone();
+    }
+
+    /** Writes the archive without a full copy. The caller owns the stream. */
+    public void writeTo(OutputStream output) throws IOException {
+        // A caller-supplied stream must never receive the backing array.
+        var source = ByteBuffer.wrap(data).asReadOnlyBuffer();
+        var channel = Channels.newChannel(output);
+        while (source.hasRemaining()) {
+            channel.write(source);
+        }
     }
 
     @Override

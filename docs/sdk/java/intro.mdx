@@ -313,14 +313,27 @@ import java.util.List;
 
 var snapshot = client.system().snapshot(
         SnapshotCompression.Deflated, List.of(SystemSnapshotType.ServerLogs));
-Files.write(Path.of("iggy-snapshot.zip"), snapshot.data(), StandardOpenOption.CREATE_NEW);
+try (var output = Files.newOutputStream(Path.of("iggy-snapshot.zip"), StandardOpenOption.CREATE_NEW)) {
+    snapshot.writeTo(output);
+}
 ```
 
 Blocking TCP and HTTP clients return a `Snapshot`. The async TCP client returns a `CompletableFuture<Snapshot>`.
-Use `SystemSnapshotType.All` on its own to request every diagnostics type.
+`writeTo` writes to the stream without copying the entire archive and leaves the stream open.
+Use `data()` when you need a separate byte array. Each call copies the archive.
+
+Use `SystemSnapshotType.All` on its own to request every diagnostic section.
+`ServerLogs` includes all log files the node retains. The server reads them into memory before compression.
+Use `logging.max_total_size` and `logging.retention` on the server to control how much log history it keeps.
 
 The Java HTTP client accepts archives up to 64 MiB. TCP reserves 256 bytes of its 64 MiB frame for the header.
-If the archive exceeds the remaining space, the server returns `SNAPSHOT_FILE_COMPLETION_FAILED`.
+If you lower `maxVsrFrameSize` on the async TCP builder, allow room for the archive plus the 256-byte header.
+A frame larger than the client limit closes the connection and fails all pending requests on it.
+
+`SNAPSHOT_FILE_COMPLETION_FAILED` (9000) means the server could not return an archive. This can happen when
+another collection is running, the collector fails, or the archive exceeds the server's TCP frame limit.
+A client timeout or disconnect leaves the collector running. If it hangs, the node rejects further snapshots
+until the collector exits or the node restarts.
 
 ## Examples
 

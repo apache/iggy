@@ -22,6 +22,7 @@ package org.apache.iggy.client.blocking.http;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.iggy.exception.IggyEmptyResponseException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyServerException;
@@ -45,13 +46,13 @@ class SnapshotHttpResponseTest {
 
     @ParameterizedTest
     @CsvSource({
-        "204, application/zip, ''",
-        "206, application/zip, partial",
-        "200, application/zip, ''",
-        "200, text/html, error",
-        "200, , missing"
+        "204, application/zip, '', got 204",
+        "206, application/zip, partial, got 206",
+        "200, text/html, error, text/html",
+        "200, , missing, missing Content-Type"
     })
-    void shouldRejectAnIncompleteOrNonZipResponse(int status, String contentType, String body) throws IOException {
+    void shouldReportAnIncompleteOrNonZipResponse(int status, String contentType, String body, String detail)
+            throws IOException {
         try (var peer = new SnapshotPeer(exchange -> {
                     if (contentType != null) {
                         exchange.getResponseHeaders().set("Content-Type", contentType);
@@ -66,7 +67,64 @@ class SnapshotHttpResponseTest {
             var request = client.preparePostRequest("/snapshot", Map.of());
 
             assertThatThrownBy(() -> client.executeSnapshot(request))
-                    .isInstanceOf(IggyMalformedResponseException.class);
+                    .isInstanceOf(IggyMalformedResponseException.class)
+                    .hasMessageContaining(detail);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldReportAnEmptyArchiveLikeTcp(boolean chunked) throws IOException {
+        try (var peer = new SnapshotPeer(exchange -> {
+                    exchange.getResponseHeaders().set("Content-Type", "application/zip");
+                    exchange.sendResponseHeaders(200, chunked ? 0 : -1);
+                });
+                var client = peer.client()) {
+            var request = client.preparePostRequest("/snapshot", Map.of());
+
+            assertThatThrownBy(() -> client.executeSnapshot(request))
+                    .isInstanceOfSatisfying(
+                            IggyEmptyResponseException.class,
+                            error -> assertThat(error.getCommand()).isEqualTo("GET_SNAPSHOT"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldLimitErrorBodiesIndependentlyOfArchiveSize(boolean chunked) throws IOException {
+        var attempts = new AtomicInteger();
+        try (var peer = new SnapshotPeer(exchange -> {
+                    attempts.incrementAndGet();
+                    exchange.getResponseHeaders().set("WWW-Authenticate", "Basic realm=\"iggy\"");
+                    respond(exchange, 401, chunked, "x".repeat(64 * 1024 + 1));
+                });
+                var client = peer.client()) {
+            var request = client.preparePostRequest("/snapshot", Map.of());
+
+            assertThatThrownBy(() -> client.executeSnapshot(request))
+                    .isInstanceOf(IggyMalformedResponseException.class)
+                    .hasMessageContaining("limit of 65536 bytes");
+            assertThat(attempts.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void shouldReturnOnlyTheArchiveAfterRetryingA503() throws IOException {
+        var attempts = new AtomicInteger();
+        try (var peer = new SnapshotPeer(exchange -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        exchange.getResponseHeaders().set("Retry-After", "0");
+                        respond(exchange, 503, false, "busy");
+                    } else {
+                        exchange.getResponseHeaders().set("Content-Type", "application/zip");
+                        respond(exchange, 200, false, "archive");
+                    }
+                });
+                var client = peer.client()) {
+            var request = client.preparePostRequest("/snapshot", Map.of());
+
+            assertThat(client.executeSnapshot(request).data()).isEqualTo("archive".getBytes(StandardCharsets.UTF_8));
+            assertThat(attempts.get()).isEqualTo(2);
         }
     }
 

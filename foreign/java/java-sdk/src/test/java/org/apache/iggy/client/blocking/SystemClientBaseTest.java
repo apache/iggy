@@ -55,6 +55,9 @@ import org.apache.iggy.user.UserOptions;
 import org.apache.iggy.user.UserStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import tools.jackson.databind.JsonNode;
 
 import java.io.ByteArrayInputStream;
@@ -70,6 +73,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -157,22 +161,18 @@ public abstract class SystemClientBaseTest extends IntegrationTest {
         assertThat(stats.openFilesLimit()).isNotNull();
     }
 
-    @Test
-    void shouldGetSnapshot() throws IOException {
-        // when
-        var snapshot = systemClient.snapshot(SnapshotCompression.Deflated, List.of(SystemSnapshotType.Test));
-
-        // then
-        assertSnapshotEntry(snapshot.data(), "test.txt", ZipEntry.DEFLATED);
+    static Stream<Arguments> snapshotCompressionMethods() {
+        return Stream.of(
+                Arguments.of(SnapshotCompression.Deflated, ZipEntry.DEFLATED),
+                Arguments.of(SnapshotCompression.Stored, ZipEntry.STORED));
     }
 
-    @Test
-    void shouldGetStoredSnapshot() throws IOException {
-        // when
-        var snapshot = systemClient.snapshot(SnapshotCompression.Stored, List.of(SystemSnapshotType.Test));
+    @ParameterizedTest
+    @MethodSource("snapshotCompressionMethods")
+    void shouldGetSnapshot(SnapshotCompression compression, int zipMethod) throws IOException {
+        var snapshot = systemClient.snapshot(compression, List.of(SystemSnapshotType.Test));
 
-        // then
-        assertSnapshotEntry(snapshot.data(), "test.txt", ZipEntry.STORED);
+        assertSnapshotEntry(snapshot.data(), "test.txt", zipMethod);
     }
 
     @Test

@@ -54,6 +54,7 @@ import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyConnectionException;
+import org.apache.iggy.exception.IggyEmptyResponseException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyException;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
@@ -65,6 +66,7 @@ import org.apache.iggy.exception.IggyTlsException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.CommandCode;
 import org.apache.iggy.system.Snapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -113,6 +115,7 @@ final class InternalHttpClient implements Closeable {
     private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
     private static final ContentType SNAPSHOT_TYPE = ContentType.create("application/zip");
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_SNAPSHOT_ERROR_BYTES = 64 * 1024;
     private static final Set<IggyErrorCode> SETTLED_REFUSALS = EnumSet.of(
             IggyErrorCode.HISTORY_UNAVAILABLE,
             IggyErrorCode.LIFECYCLE_BUSY,
@@ -137,7 +140,6 @@ final class InternalHttpClient implements Closeable {
     private final String url;
     private final ObjectMapper objectMapper = ObjectMapperFactory.getInstance();
     private final CloseableHttpClient httpClient;
-    private final RequestConfig snapshotRequestConfig;
     private final CloseableHttpClient deferredHttpClient;
     private final ScheduledThreadPoolExecutor deadlines = createDeadlineTimer();
     private final AtomicInteger pendingDeferred = new AtomicInteger();
@@ -155,19 +157,12 @@ final class InternalHttpClient implements Closeable {
             Optional<File> tlsCertificate) {
         UrlValidator.validateHttpUrl(url);
         this.url = url;
-        var requestConfigBuilder = RequestConfig.custom();
-        requestTimeout.ifPresent(timeout -> requestConfigBuilder.setResponseTimeout(Timeout.of(timeout)));
-        var requestConfig = requestConfigBuilder.build();
-        this.httpClient = createHttpClient(connectionTimeout, requestConfig, tlsCertificate);
-        // Snapshot requests carry a Bearer token and need no HTTP authentication negotiation.
-        this.snapshotRequestConfig = RequestConfig.copy(requestConfig)
-                .setAuthenticationEnabled(false)
-                .build();
+        this.httpClient = createHttpClient(connectionTimeout, requestTimeout, tlsCertificate);
         this.deferredHttpClient = createDeferredHttpClient(connectionTimeout, tlsCertificate);
     }
 
     private static CloseableHttpClient createHttpClient(
-            Optional<Duration> connectionTimeout, RequestConfig requestConfig, Optional<File> tlsCertificate) {
+            Optional<Duration> connectionTimeout, Optional<Duration> requestTimeout, Optional<File> tlsCertificate) {
         var connectionConfigBuilder = ConnectionConfig.custom();
         connectionTimeout.ifPresent(timeout -> connectionConfigBuilder.setConnectTimeout(Timeout.of(timeout)));
 
@@ -176,9 +171,12 @@ final class InternalHttpClient implements Closeable {
 
         applyTlsCertificate(connectionManagerBuilder, tlsCertificate);
 
+        var requestConfigBuilder = RequestConfig.custom();
+        requestTimeout.ifPresent(timeout -> requestConfigBuilder.setResponseTimeout(Timeout.of(timeout)));
+
         return HttpClients.custom()
                 .setConnectionManager(connectionManagerBuilder.build())
-                .setDefaultRequestConfig(requestConfig)
+                .setDefaultRequestConfig(requestConfigBuilder.build())
                 .setRequestExecutor(new AttemptRecordingExecutor())
                 .setRetryStrategy(new UncertainAttempts())
                 .addExecInterceptorAfter(
@@ -496,7 +494,6 @@ final class InternalHttpClient implements Closeable {
 
     Snapshot executeSnapshot(ClassicHttpRequest request, int maxBodyBytes) {
         var context = HttpClientContext.create();
-        context.setRequestConfig(snapshotRequestConfig);
         var snapshot = new SnapshotResponse(maxBodyBytes);
         context.setAttribute(SNAPSHOT_RESPONSE, snapshot);
         try {
@@ -525,7 +522,7 @@ final class InternalHttpClient implements Closeable {
         try {
             snapshot.read(response);
             response.setEntity(null);
-        } catch (IOException | RuntimeException unread) {
+        } catch (IOException | RuntimeException | Error unread) {
             ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
             throw unread;
         }
@@ -690,38 +687,46 @@ final class InternalHttpClient implements Closeable {
         void read(ClassicHttpResponse response) throws IOException {
             int status = response.getCode();
             var entity = response.getEntity();
-            if (isSuccessful(status) && status != HttpStatus.SC_OK) {
-                throw new IggyMalformedResponseException("Expected HTTP 200 for a snapshot, got " + status);
-            }
-            if (entity == null) {
-                if (status == HttpStatus.SC_OK) {
-                    throw new IggyMalformedResponseException("Snapshot response is empty");
-                }
-                errorBody = new byte[0];
+            if (!isSuccessful(status)) {
+                errorBody = readError(entity);
                 return;
             }
-
-            var content = entity.getContent();
-            if (status == HttpStatus.SC_OK) {
-                if (!SNAPSHOT_TYPE.isSameMimeType(ContentType.parseLenient(entity.getContentType()))) {
-                    throw new IggyMalformedResponseException("Expected an application/zip snapshot response");
-                }
-                archive = new Snapshot(content, entity.getContentLength(), maxBodyBytes);
-            } else {
-                if (entity.getContentLength() > maxBodyBytes) {
-                    throw oversized();
-                }
-                errorBody = content.readNBytes(maxBodyBytes + 1);
-                if (errorBody.length > maxBodyBytes) {
-                    throw oversized();
-                }
+            if (status != HttpStatus.SC_OK) {
+                throw new IggyMalformedResponseException("Expected HTTP 200 for a snapshot, got " + status);
             }
+            if (entity == null || entity.getContentLength() == 0) {
+                throw new IggyEmptyResponseException(CommandCode.System.GET_SNAPSHOT.toString());
+            }
+            var contentType = entity.getContentType();
+            if (!SNAPSHOT_TYPE.isSameMimeType(ContentType.parseLenient(contentType))) {
+                throw new IggyMalformedResponseException("Expected an application/zip snapshot response, got "
+                        + Objects.toString(contentType, "missing Content-Type"));
+            }
+            var content = entity.getContent();
+            archive = new Snapshot(content, entity.getContentLength(), maxBodyBytes);
             content.close();
         }
 
-        private IggyMalformedResponseException oversized() {
+        private byte[] readError(HttpEntity entity) throws IOException {
+            if (entity == null) {
+                return new byte[0];
+            }
+            int limit = Math.min(maxBodyBytes, MAX_SNAPSHOT_ERROR_BYTES);
+            if (entity.getContentLength() > limit) {
+                throw oversized(limit);
+            }
+            var content = entity.getContent();
+            var body = content.readNBytes(limit + 1);
+            if (body.length > limit) {
+                throw oversized(limit);
+            }
+            content.close();
+            return body;
+        }
+
+        private static IggyMalformedResponseException oversized(int limit) {
             return new IggyMalformedResponseException(
-                    "Snapshot response exceeds the limit of " + maxBodyBytes + " bytes");
+                    "Snapshot error response exceeds the limit of " + limit + " bytes");
         }
     }
 

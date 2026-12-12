@@ -23,6 +23,9 @@ import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 
@@ -68,9 +71,40 @@ class SnapshotTest {
     }
 
     @Test
-    void shouldNotEqualAnUnrelatedObject() {
-        var snapshot = new Snapshot(new byte[] {1, 2, 3});
+    void shouldCompareSnapshotsByArchiveBytes() {
+        var snapshot = new Snapshot(new byte[] {'P', 'K', 3, 4});
+        var same = new Snapshot(new byte[] {'P', 'K', 3, 4});
 
+        assertThat(snapshot).isEqualTo(same).hasSameHashCodeAs(same);
+        assertThat(snapshot).isNotEqualTo(new Snapshot(new byte[] {'P', 'K'}));
         assertThat(snapshot).isNotEqualTo(new Object());
+        assertThat(snapshot).hasToString("Snapshot[4 bytes]");
+    }
+
+    @Test
+    void shouldWriteTheArchiveWithoutExposingItsBytesToTheOutputStream() throws IOException {
+        byte[] bytes = {1, 2, 3};
+        var snapshot = new Snapshot(bytes);
+        var output = new ByteArrayOutputStream() {
+            @Override
+            public void write(byte[] buffer, int offset, int length) {
+                super.write(buffer, offset, length);
+                buffer[offset] = 0;
+            }
+        };
+
+        snapshot.writeTo(output);
+
+        assertThat(output.toByteArray()).isEqualTo(bytes);
+        assertThat(snapshot.data()).isEqualTo(bytes);
+    }
+
+    @Test
+    void shouldPropagateArchiveWriteFailures() throws IOException {
+        var snapshot = new Snapshot(new byte[] {1});
+        var closed = OutputStream.nullOutputStream();
+        closed.close();
+
+        assertThatThrownBy(() -> snapshot.writeTo(closed)).isInstanceOf(IOException.class);
     }
 }

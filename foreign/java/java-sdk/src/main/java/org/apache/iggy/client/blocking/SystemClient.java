@@ -64,6 +64,8 @@ public interface SystemClient {
      * <p>The request requires root or the global {@code manageServers} permission.
      * When present, {@link SystemSnapshotType#All} must be the only entry.
      * The HTTP client accepts archives of up to 64 MiB. TCP reserves 256 bytes of that limit for the frame header.
+     * The server reports {@code SNAPSHOT_FILE_COMPLETION_FAILED} (9000) if another collection is running,
+     * collection fails, or the archive exceeds the TCP frame limit. A timeout does not stop collection.
      *
      * @throws IggyOperationNotSupportedException if the client does not support snapshots
      */

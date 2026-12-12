@@ -79,6 +79,10 @@ public interface SystemClient {
      * Captures a diagnostic snapshot of the server state as a compressed archive asynchronously.
      *
      * <p>The request requires root or the global {@code manageServers} permission.
+     * The TCP client's {@code maxVsrFrameSize} must cover the archive plus the 256-byte header.
+     * An oversized frame closes the connection and fails other pending requests on it.
+     * The server reports {@code SNAPSHOT_FILE_COMPLETION_FAILED} (9000) if another collection is running,
+     * collection fails, or the archive exceeds the server's TCP frame limit. A timeout does not stop collection.
      *
      * @param compression how the server compresses the archive
      * @param snapshotTypes which kinds of data to include. {@link SystemSnapshotType#All} must be the only entry

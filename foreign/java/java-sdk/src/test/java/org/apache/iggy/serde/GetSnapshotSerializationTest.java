@@ -21,7 +21,6 @@ package org.apache.iggy.serde;
 
 import io.netty.buffer.ByteBufUtil;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
-import org.apache.iggy.system.Snapshot;
 import org.apache.iggy.system.SnapshotCompression;
 import org.apache.iggy.system.SystemSnapshotType;
 import org.junit.jupiter.api.Test;
@@ -83,15 +82,5 @@ class GetSnapshotSerializationTest {
                 .containsExactly(1, 2, 3, 4, 5, 6);
         assertThat(List.of(SystemSnapshotType.values()).stream().map(SystemSnapshotType::asCode))
                 .containsExactly(1, 2, 3, 4, 5, 6, 100);
-    }
-
-    @Test
-    void snapshotsWithTheSameBytesShouldBeEqual() {
-        var snapshot = new Snapshot(new byte[] {'P', 'K', 3, 4});
-
-        assertThat(snapshot).isEqualTo(new Snapshot(new byte[] {'P', 'K', 3, 4}));
-        assertThat(snapshot).hasSameHashCodeAs(new Snapshot(new byte[] {'P', 'K', 3, 4}));
-        assertThat(snapshot).isNotEqualTo(new Snapshot(new byte[] {'P', 'K'}));
-        assertThat(snapshot).hasToString("Snapshot[4 bytes]");
     }
 }
