@@ -2073,6 +2073,13 @@ where
         /// The committed `created_revision` of the partition.
         epoch: u64,
     },
+    /// Apply committed tiering and geo mode to a mounted partition.
+    RefreshTopicOptions {
+        /// The partition.
+        namespace: IggyNamespace,
+        /// The committed `created_revision` when the refresh was staged.
+        epoch: u64,
+    },
     /// Final phase of teardown: drop the `IggyPartition` value and clear
     /// the tombstone. The reconciler sets the tombstone + removes the
     /// `shards_table` row synchronously *before* awaiting the disk delete
@@ -2087,21 +2094,6 @@ where
         /// The partition whose row to drop.
         namespace: IggyNamespace,
     },
-}
-
-impl<B, SB> ReconcileOp<B, SB>
-where
-    B: MessageBus,
-{
-    #[must_use]
-    pub(crate) const fn namespace(&self) -> IggyNamespace {
-        match self {
-            Self::InsertOwned { namespace, .. }
-            | Self::InsertRouted { namespace, .. }
-            | Self::ConfirmRemove { namespace }
-            | Self::RemoveRouted { namespace } => *namespace,
-        }
-    }
 }
 
 /// Inter-shard channel envelope.

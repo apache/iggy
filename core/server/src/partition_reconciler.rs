@@ -35,7 +35,7 @@
 //!   deletes, which leave the partition as it was and feed only the group
 //!   offset sweep;
 //! - the namespaces the pump records for local changes that no commit
-//!   announces: every applied `ReconcileOp`, and every finished partition
+//!   announces: every mount or routing change, and every finished partition
 //!   install (`IggyShard::take_reconcile_needed`);
 //! - a full fill from committed metadata and every local structure: at boot,
 //!   and when the change feed lost entries the last pass did not read
@@ -1888,8 +1888,7 @@ async fn reconcile_mounted(
     if let Some(convergence) = reconcile_left_behind(ctx, ns, counters).await {
         return convergence;
     }
-    enable_committed_tiering(ctx, ns, epoch);
-    apply_committed_geo_mode(ctx, ns);
+    stage_topic_options(ctx, ns, epoch);
     trim_to_watermark(ctx, ns, target.delete_watermark, counters)
 }
 
@@ -2664,70 +2663,25 @@ fn shards_table_has_epoch(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) ->
     ctx.shard.shards_table().epoch_for(ns) == Some(epoch)
 }
 
-/// Start the chain file of a live owned partition whose topic turned tiered
-/// storage on. The partition's I/O lane does the work, and a partition that
-/// keeps a chain already is left alone, so every pass can ask.
-fn enable_committed_tiering(ctx: &ReconcilerCtx, ns: IggyNamespace, created_revision: u64) {
-    let tiered = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
+/// The pump can hold a mutable partition across state transfer I/O. Only
+/// inspect metadata here, even when deciding whether a change is needed.
+fn stage_topic_options(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) {
+    let applicable = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
         inner
             .items
             .get(ns.stream_id())
             .and_then(|stream| stream.topics.get(ns.topic_id()))
-            .is_some_and(|topic| topic.resolved.tiered_storage)
-    });
-    if !tiered {
-        return;
-    }
-    if let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&ns)
-        && !partition.is_tiered()
-    {
-        partition.enable_tiering(partitions::object_prefix(ns, created_revision));
-    }
-}
-
-/// Make a live owned partition of a geo topic write its next sends the way
-/// the topic's committed mode does: placed in the `geo` mode, whole in the
-/// `geo_tiered` mode. The batches it already holds keep their shape, and the
-/// partition reads and rewrites both, so the switch has no other step. Every
-/// pass can ask: a partition that writes the committed way is left alone,
-/// and one built after the commit took the mode when it was built.
-fn apply_committed_geo_mode(ctx: &ReconcilerCtx, ns: IggyNamespace) {
-    let committed = ctx.shard.plane.metadata().mux_stm.streams().read(|inner| {
-        inner
-            .items
-            .get(ns.stream_id())
-            .and_then(|stream| stream.topics.get(ns.topic_id()))
-            .filter(|topic| topic.resolved.runtime.geo_topic)
-            .filter(|topic| !topic.resolved.runtime.geo_link_origin)
-            .map(|topic| {
-                (
-                    topic.resolved.runtime.places_batches,
-                    topic.resolved.geo_mode.unwrap_or_default(),
-                )
+            .is_some_and(|topic| {
+                let runtime = topic.resolved.runtime;
+                topic.resolved.tiered_storage || (runtime.geo_topic && !runtime.geo_link_origin)
             })
     });
-    let Some((places_batches, geo_mode)) = committed else {
-        return;
-    };
-    if let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&ns)
-        && partition.peer_log().is_none()
-        && partition.places_batches() != places_batches
-    {
-        partition.set_places_batches(places_batches);
-        let created_revision = partition.created_revision();
-        info!(
-            stream_id = ns.stream_id(),
-            topic_id = ns.topic_id(),
-            partition_id = ns.partition_id(),
-            ns_raw = ns.inner(),
-            %geo_mode,
-            "geo topic partition writes its next sends in its new mode"
-        );
-        // A primary that now writes whole batches takes them at once, so
-        // the manifest that says it may hold them is not left to the next
-        // tick, which a recovery after a loss of every disk reads.
+    if applicable {
         ctx.shard
-            .request_publish_manifest(ns, created_revision, IggyTimestamp::now());
+            .enqueue_reconcile_op(ReconcileOp::RefreshTopicOptions {
+                namespace: ns,
+                epoch,
+            });
     }
 }
 

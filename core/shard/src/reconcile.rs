@@ -33,6 +33,20 @@ use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardI
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+impl<B: MessageBus, SB> ReconcileOp<B, SB> {
+    const fn follow_up_namespace(&self) -> Option<IggyNamespace> {
+        match self {
+            Self::InsertOwned { namespace, .. }
+            | Self::InsertRouted { namespace, .. }
+            | Self::ConfirmRemove { namespace }
+            | Self::RemoveRouted { namespace } => Some(*namespace),
+            // A refresh changes neither mount nor routing. Rechecking it
+            // would queue another refresh on every pass.
+            Self::RefreshTopicOptions { .. } => None,
+        }
+    }
+}
+
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
     B: MessageBus + 'static,
@@ -111,7 +125,7 @@ where
     }
 
     /// The namespaces recorded for the reconciler since the last call: every
-    /// op the pump applied, and every partition install that finished. An op
+    /// mount or routing change, and every partition install that finished. An op
     /// staged before a delete and applied after it leaves a ghost that only
     /// this record names.
     #[must_use]
@@ -351,18 +365,16 @@ where
         B: MessageBus + 'static,
         M: StreamsFrontend,
     {
-        let staged: Vec<ReconcileOp<B, SB>> = {
-            let mut q = self.reconcile_queue.borrow_mut();
-            if q.is_empty() {
-                return;
-            }
-            q.drain(..).collect()
-        };
+        if self.reconcile_queue.borrow().is_empty() {
+            return;
+        }
         let self_shard_id = self.id;
         let partitions = self.plane.partitions();
         let mut confirmed_remove = false;
-        for op in staged {
-            let _: bool = self.reconcile_needed.borrow_mut().insert(op.namespace());
+        for op in self.reconcile_queue.take() {
+            if let Some(namespace) = op.follow_up_namespace() {
+                let _: bool = self.reconcile_needed.borrow_mut().insert(namespace);
+            }
             match op {
                 ReconcileOp::InsertOwned {
                     namespace,
@@ -444,6 +456,9 @@ where
                     self.shards_table
                         .insert(namespace, PartitionLocation::new(owner, epoch));
                 }
+                ReconcileOp::RefreshTopicOptions { namespace, epoch } => {
+                    self.refresh_topic_options(namespace, epoch);
+                }
                 ReconcileOp::ConfirmRemove { namespace } => {
                     // Tombstone bit set + shards_table row removed synchronously
                     // before this op was enqueued -- by the reconciler on a real
@@ -512,6 +527,58 @@ where
             // a per-op wake would coalesce anyway; firing once avoids K
             // redundant handler borrows on a bulk DeleteStream.
             let _: bool = self.signal_reconcile_wake();
+        }
+    }
+
+    fn refresh_topic_options(&self, namespace: IggyNamespace, epoch: u64)
+    where
+        M: StreamsFrontend,
+    {
+        // A second mode switch can commit while the first refresh is queued.
+        let streams = self.plane.metadata().mux_stm.streams();
+        let Some((tiered, geo)) = streams.read(|inner| {
+            let stream = inner.items.get(namespace.stream_id())?;
+            let topic = stream.topics.get(namespace.topic_id())?;
+            let runtime = topic.resolved.runtime;
+            let geo = (runtime.geo_topic && !runtime.geo_link_origin).then_some((
+                runtime.places_batches,
+                topic.resolved.geo_mode.unwrap_or_default(),
+            ));
+            Some((topic.resolved.tiered_storage, geo))
+        }) else {
+            return;
+        };
+        if streams.created_revision_for_namespace(namespace) != Some(epoch) {
+            return;
+        }
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        if partition.created_revision() != epoch || partition.peer_log().is_some() {
+            return;
+        }
+        if tiered && !partition.is_tiered() {
+            partition.enable_tiering(partitions::object_prefix(namespace, epoch));
+        }
+        if let Some((places_batches, geo_mode)) = geo
+            && partition.places_batches() != places_batches
+        {
+            partition.set_places_batches(places_batches);
+            tracing::info!(
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                ns_raw = namespace.inner(),
+                %geo_mode,
+                "geo topic partition writes its next sends in its new mode"
+            );
+            // The primary can accept whole batches immediately. Recovery
+            // needs the manifest to reflect that before the next tick.
+            self.request_publish_manifest(
+                namespace,
+                epoch,
+                IggyTimestamp::from(self.bus.realtime_micros()),
+            );
         }
     }
 }
