@@ -102,12 +102,14 @@ Use the CLI inside the first Pod so it can resolve the other replicas. The follo
 
 ```bash
 iggy_cluster() {
-  kubectl -n antithesis exec -it deployment/iggy-n0 -- iggy -u iggy cluster "$@"
+  kubectl -n antithesis exec -it "deployment/${iggy_release:-iggy-n0}" -- iggy -u iggy cluster "$@"
 }
 iggy_cluster members
 ```
 
-Check that nodes 0, 1 and 2 are voters. Before moving partitions, check [client support for partition routing](/docs/sdk/cluster-placement). Clients must also be able to reach the hostname of any promoted replica.
+Check that nodes 0, 1 and 2 are voters. Read the observer role above the table. A backup can report `unknown` reachability for healthy peers. For a live view, run `iggy_release=iggy-n1 iggy_cluster members`, trying each voter until the observer is the metadata primary.
+
+Before moving partitions, check [client support for partition routing](/docs/sdk/cluster-placement). Clients must also be able to reach the hostname of any promoted replica.
 
 ## Scale out
 
@@ -216,7 +218,7 @@ done
 iggy_cluster members
 ```
 
-Check that all expected voters and learners are connected and that a test write and read succeed. A successful `/ping` proves only that HTTP is up. To roll back, stop every replica and restore the whole backup before starting the old binaries. A Helm rollback alone leaves the newer records on disk.
+Check reachability on the metadata primary and verify that a test write and read succeed. A successful `/ping` proves only that HTTP is up. To roll back, stop every replica and restore the whole backup before starting the old binaries. A Helm rollback alone leaves the newer records on disk.
 
 ## Kafka gateway
 
