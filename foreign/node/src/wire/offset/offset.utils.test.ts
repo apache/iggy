@@ -32,7 +32,12 @@ describe('offset serializers', () => {
       bytes: [0x01, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00]
     },
     {
-      name: 'group consumer',
+      name: 'group consumer with a numeric ID',
+      consumer: Consumer.Group(0x10203040),
+      bytes: [0x02, 0x01, 0x04, 0x40, 0x30, 0x20, 0x10]
+    },
+    {
+      name: 'group consumer with a name',
       consumer: Consumer.Group('workers'),
       bytes: [0x02, 0x02, 0x07, 0x77, 0x6f, 0x72, 0x6b, 0x65, 0x72, 0x73]
     }
@@ -65,14 +70,15 @@ describe('offset serializers', () => {
         assert.deepEqual(serializeGetOffset(streamId, topicId, consumer, null), expected);
       });
 
-      it('serializes store with an offset above Number.MAX_SAFE_INTEGER and quorum acknowledgement', () => {
+      it('serializes store with an offset above the signed 64-bit range and quorum acknowledgement', () => {
+        const offset = 0x8123456789abcdefn;
         const expected = Buffer.from([
           ...prefix, 0x01, 0xef, 0xcd, 0xab, 0x90,
-          0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+          0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x81,
           0x01
         ]);
         assert.deepEqual(
-          serializeStoreOffset(streamId, topicId, consumer, partitionId, 0x0123456789abcdefn),
+          serializeStoreOffset(streamId, topicId, consumer, partitionId, offset),
           expected
         );
       });
