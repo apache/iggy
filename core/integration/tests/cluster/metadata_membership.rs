@@ -919,7 +919,7 @@ pub(super) async fn promote(client: &TcpClient, nodes: &[u8], primary_node: u8) 
     .await;
 }
 
-async fn remove_voter(client: &TcpClient, node: u8, primary_node: u8) {
+pub(super) async fn remove_voter(client: &TcpClient, node: u8, primary_node: u8) {
     let request_id = ClusterRequestId::generate().expect("request id");
     admitted(client, BUDGET, |revision| {
         let removal = RemoveMetadataVoter {

@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::common_move::{create_topic, expect_messages, send};
 use super::crash_recovery_corruption::stderr_is_captured;
 #[cfg(target_os = "linux")]
 use super::metadata_membership::refused_boot;
-use super::metadata_membership::{await_voters, create_stream, logged_in, promote};
+use super::metadata_membership::{await_voters, create_stream, logged_in, promote, remove_voter};
 use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
@@ -317,6 +318,7 @@ async fn given_one_voter_when_promoting_a_learner_should_recover_the_last_acknow
         .remove_env("IGGY_CLUSTER_JOIN_SECRET");
     drop(learner);
     let primary = logged_in(harness, 0).await;
+    let (stream_id, topic_id) = persist_message(&primary).await;
     promote(&primary, &[1], 0).await;
     let voters = [0, 1];
     await_voters(&primary, &voters).await;
@@ -340,7 +342,53 @@ async fn given_one_voter_when_promoting_a_learner_should_recover_the_last_acknow
                 .is_some(),
             "voter {voter} lost the last acknowledged create"
         );
+        if voter == 0 {
+            expect_messages(&client, &stream_id, &topic_id, 0, 1).await;
+        }
     }
+}
+
+#[iggy_harness(
+    cluster_nodes = 2,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_two_voters_when_shrinking_to_one_should_serve_persisted_messages_after_restart(
+    harness: &mut TestHarness,
+) {
+    let client = logged_in(harness, 0).await;
+    remove_voter(&client, 1, 0).await;
+    await_voters(&client, &[0]).await;
+    let (stream, topic) = persist_message(&client).await;
+    drop(client);
+    harness.stop_node(1).expect("stop removed voter");
+    harness.restart_node(0).expect("restart remaining voter");
+    let client = logged_in(harness, 0).await;
+    await_voters(&client, &[0]).await;
+    expect_messages(&client, &stream, &topic, 0, 1).await;
+}
+
+async fn persist_message(client: &TcpClient) -> (Identifier, Identifier) {
+    let (stream, topic) = create_topic(
+        client,
+        "membership-restart",
+        "messages",
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(1),
+            durability: Durability::Persisted,
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(stream).expect("stream id");
+    let topic = Identifier::numeric(topic).expect("topic id");
+    send(client, &stream, &topic, 0, 0..1).await;
+    expect_messages(client, &stream, &topic, 0, 1).await;
+    (stream, topic)
 }
 
 /// A full stop leaves the admission in metadata and the binding on the

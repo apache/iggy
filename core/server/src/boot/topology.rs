@@ -24,7 +24,7 @@ use crate::cluster_meta::{
 use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
 use crate::server_error::ServerError;
 use configs::server::ServerConfig;
-use consensus::quorum_view_change;
+use consensus::{MetadataRestore, quorum_view_change};
 use iggy_common::ReplicaEndpoint;
 use message_bus::LinkLayout;
 use message_bus::replica::auth;
@@ -95,6 +95,18 @@ pub(in crate::boot) struct TcpTopology {
 impl TcpTopology {
     pub(in crate::boot) const fn is_solo(&self) -> bool {
         self.replica_count == 1 && self.admission.is_none()
+    }
+
+    // A promoted disk keeps its join record even after entering the voter set.
+    pub(in crate::boot) const fn starts_as_learner(&self, role: &MetadataRestore) -> bool {
+        self.admission.is_some()
+            && !matches!(
+                role,
+                MetadataRestore::Voter {
+                    entry_view: None,
+                    ..
+                }
+            )
     }
 }
 

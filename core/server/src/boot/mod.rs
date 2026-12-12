@@ -97,7 +97,7 @@ use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
 use configs::sharding::ShardingConfig;
-use consensus::{Learner, MetadataBootstrap, MetadataHandle, MetadataRestore, PartitionsHandle};
+use consensus::{Learner, MetadataBootstrap, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
@@ -547,7 +547,7 @@ pub fn bootstrap(
     // would gate reads on a number nothing moves - and it carries the held
     // reads' budget, which is sized from the configured commit-broadcast
     // cadence and which a peer shard has no other way to learn.
-    let metadata_applied_frontier = applied_frontier(&config, admission);
+    let metadata_applied_frontier = applied_frontier(&config);
     // Every shard's metric handles, minted before the threads spawn: each
     // shard bumps its own entry, and shard 0's HTTP scrape endpoint registers
     // the whole set (counters are Arc-backed, so cross-thread reads see the
@@ -653,20 +653,17 @@ fn replica_owner_table(
 }
 
 /// The applied-metadata frontier that every shard shares.
-fn applied_frontier(config: &ServerConfig, admission: Option<&JoinRecord>) -> Arc<AppliedFrontier> {
+fn applied_frontier(config: &ServerConfig) -> Arc<AppliedFrontier> {
     let mut metadata_applied_frontier = AppliedFrontier::new(read_frontier_budget(config))
         .with_partition_request_budget(partition_frontier_budget(config));
-    if config.cluster.enabled && config.cluster.nodes.len() > 1 {
+    // A one-voter cluster can promote a learner without restarting.
+    if config.cluster.enabled {
         metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
             std::time::Instant::now(),
             config.cluster.commit_busy_heartbeat_timeout.get_duration(),
         );
     }
-    let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
-    if config.cluster.enabled && (config.cluster.nodes.len() > 1 || admission.is_some()) {
-        metadata_applied_frontier.begin_storage_verification();
-    }
-    metadata_applied_frontier
+    Arc::new(metadata_applied_frontier)
 }
 
 /// One metrics handle per shard of `senders`. The object store gauges are
@@ -952,6 +949,7 @@ async fn shard_main(
         total_shards,
         config,
         topology: &topology,
+        frontier: &metadata_applied_frontier,
         data_dir: Path::new(&config.path),
         bus: &bus,
         shutdown_flag: &shutdown_flag_for_handoff,
@@ -989,13 +987,7 @@ async fn shard_main(
 
     send_metadata_bundles(&env, pending_bundle_tx, &mux_stm, &change_log).await?;
 
-    let metadata = assemble_metadata(
-        &env,
-        owner_state,
-        &mux_stm,
-        &change_log,
-        metadata_applied_frontier,
-    )?;
+    let metadata = assemble_metadata(&env, owner_state, &mux_stm, &change_log)?;
 
     let (senders_for_notifier, metrics_for_notifier, shard_build) = build_shard(
         &env,
@@ -1087,6 +1079,7 @@ struct ShardEnv<'a> {
     total_shards: u16,
     config: &'a ServerConfig,
     topology: &'a TcpTopology,
+    frontier: &'a Arc<AppliedFrontier>,
     data_dir: &'a Path,
     bus: &'a Rc<IggyMessageBus>,
     shutdown_flag: &'a Arc<AtomicBool>,
@@ -1297,9 +1290,9 @@ async fn recover_owner_metadata(
     // metadata recovery reads anything it holds.
     let stored_identity =
         storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
-    let verify_storage = topology.admission.is_none()
-        && recorded.map_or(topology.replica_count, |r| r.in_force().members().len()) > 1;
-    if verify_storage {
+    let multiple_voters =
+        recorded.map_or(topology.replica_count, |r| r.in_force().members().len()) > 1;
+    if multiple_voters && topology.admission.is_none() {
         record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
     }
     let replica_identity = ReplicaIdentity {
@@ -1326,20 +1319,16 @@ async fn recover_owner_metadata(
     )
     .await
     .map_err(ServerError::MetadataRecovery)?;
-    // An admitted node that entered the voters restarts as a voter,
-    // and a voter proves its disk before it trusts it.
-    let entered_voter = topology.admission.is_some()
-        && matches!(
-            recovered.restore,
-            MetadataRestore::Voter {
-                entry_view: None,
-                ..
-            }
-        );
-    if entered_voter {
+    let learner = topology.starts_as_learner(&recovered.restore);
+    let verify_storage = multiple_voters && !learner;
+    if verify_storage && topology.admission.is_some() {
         record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING).await?;
     }
-    let verify_storage = verify_storage || entered_voter;
+    // The disk marker and the shared read gate must agree before the other
+    // shards receive their metadata. Learners wait for the adopted view head.
+    if verify_storage || learner {
+        env.frontier.begin_storage_verification();
+    }
     let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
         recovered
             .snapshot
@@ -1516,7 +1505,6 @@ fn assemble_metadata(
     owner_state: Option<RecoveredOwnerState>,
     mux_stm: &Rc<ServerMuxStateMachine>,
     change_log: &Rc<MetadataChangeLog>,
-    metadata_applied_frontier: Arc<AppliedFrontier>,
 ) -> Result<ServerMetadata, ServerError> {
     let ShardEnv {
         config,
@@ -1561,7 +1549,7 @@ fn assemble_metadata(
         Rc::clone(mux_stm),
         Some(PathBuf::from(&config.path)),
     )
-    .with_applied_frontier(metadata_applied_frontier)
+    .with_applied_frontier(Arc::clone(env.frontier))
     .with_change_log(Rc::clone(change_log));
     metadata.seed_applied_frontier_from_consensus();
     // Size the VSR client table before listeners bind and any client registers.
