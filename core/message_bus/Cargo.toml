@@ -31,6 +31,7 @@ publish = false
 [dependencies]
 ahash = { workspace = true }
 async-channel = { workspace = true }
+aws-lc-rs = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
@@ -40,11 +41,12 @@ compio-ws = { workspace = true }
 configs = { workspace = true }
 futures = { workspace = true }
 futures-rustls = { workspace = true }
+getrandom = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 libc = { workspace = true }
 prometheus-client = { workspace = true }
-ring = { workspace = true }
+quinn-proto = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 scopeguard = { workspace = true }

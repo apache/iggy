@@ -39,7 +39,7 @@ const TO: &str = "dc-b/peers/dc-a/00000000000000000009.log";
 const FROM: &str = "dc-a/x y+z.log";
 
 fn store(endpoint: &str, region: &str, bucket: &str, url_style: UrlStyle) -> S3Store {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     S3Store::new(S3Config {
         endpoint: endpoint.to_owned(),
         region: region.to_owned(),
