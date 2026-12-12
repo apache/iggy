@@ -90,6 +90,7 @@ pub struct Invariants {
 }
 
 impl Invariants {
+    /// A checker with no high-water mark recorded yet.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

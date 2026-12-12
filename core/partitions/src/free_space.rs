@@ -55,8 +55,11 @@ pub struct FreeSpaceReserve {
 /// What a sample changed, for the sampler to log once per crossing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreeSpaceChange {
+    /// The sample is on the same side of the reserve as the one before.
     Unchanged,
+    /// The free bytes fell below the reserve.
     FellShort,
+    /// The free bytes are back at or above the reserve.
     Recovered,
 }
 
@@ -117,25 +120,26 @@ impl FreeSpaceReserve {
 
     /// Counts a send that a primary refused for the reserve.
     pub fn count_refusal(&self) {
-        self.refused_requests.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = self.refused_requests.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts bytes that are accepted and will be written to the data disk.
     pub fn add_pending(&self, bytes: u64) {
-        self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let _: u64 = self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Takes back what [`Self::add_pending`] or [`Self::admit`] counted, once
     /// the bytes are written, dropped or counted elsewhere.
     pub fn release_pending(&self, bytes: u64) {
-        self.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let _: u64 = self.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     #[must_use]
-    pub fn pending_bytes(&self) -> u64 {
+    pub(crate) fn pending_bytes(&self) -> u64 {
         self.pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Free bytes the data disk keeps: a send that would leave less is refused.
     #[must_use]
     pub const fn reserve_bytes(&self) -> u64 {
         self.reserve_bytes
@@ -160,12 +164,21 @@ impl FreeSpaceReserve {
             .saturating_sub(self.pending_bytes())
     }
 
+    /// Sends refused for the reserve, as [`Self::count_refusal`] counts them.
     #[must_use]
     pub fn refused_requests(&self) -> u64 {
         self.refused_requests.load(Ordering::Relaxed)
     }
 }
 
+/// Counts one live transfer session against the transfer caps of its shard
+/// and its node, and holds the disk and buffer bytes reserved for it.
+///
+/// Every clone shares one lease, and the last one to drop gives back the
+/// counts and the bytes. A staging writer holds the node-wide permit until
+/// its write lands. The session or its queued install owns the slot, so every
+/// path that drops them frees it, a partition dropped during its transfer
+/// included.
 #[derive(Clone, Debug)]
 pub struct TransferSlot {
     lease: Rc<TransferLease>,
@@ -177,7 +190,7 @@ pub struct NodeTransferSlot(Arc<AtomicUsize>);
 
 impl Drop for NodeTransferSlot {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        let _: usize = self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -190,6 +203,8 @@ struct TransferLease {
 }
 
 impl TransferSlot {
+    /// Counts one more session in `shard`, without a node reserve or a
+    /// node-wide permit. The last drop counts it out again.
     #[must_use]
     pub fn new(shard: &Rc<Cell<usize>>) -> Self {
         Self::acquired(shard, None, None)
@@ -205,7 +220,7 @@ impl TransferSlot {
             return None;
         }
         let node_permit = if let Some(available) = available {
-            available
+            let _: usize = available
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
                     free.checked_sub(1)
                 })
@@ -215,7 +230,8 @@ impl TransferSlot {
             None
         };
         if let Some(node) = node {
-            node.transfers
+            let _: usize = node
+                .transfers
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                     (active < cap).then(|| active + 1)
                 })
@@ -241,6 +257,8 @@ impl TransferSlot {
         }
     }
 
+    /// Takes `bytes` that the session staged on disk out of the node's
+    /// pending bytes, at most the disk bytes that the slot still holds.
     pub fn staged(&self, bytes: u64) {
         let remaining = self.lease.disk.get();
         let used = bytes.min(remaining);
@@ -250,8 +268,15 @@ impl TransferSlot {
         }
     }
 
+    /// Reserves `disk` pending bytes on the node, and `buffers` bytes of the
+    /// node's transfer buffers up to `buffer_limit`, for the session. `false`
+    /// when the node lacks either, or before the first sample of the disk.
+    ///
+    /// Always `true` without a node reserve. Once the slot holds reserved
+    /// bytes, a later call reserves nothing and returns whether it asks for
+    /// the same amounts.
     #[must_use]
-    pub fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
+    pub(crate) fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
         let lease = &self.lease;
         let Some(node) = &lease.node else { return true };
         if lease.disk.get() != 0 || lease.buffers.get() != 0 {
@@ -283,7 +308,7 @@ impl TransferSlot {
             lease.disk.set(disk);
             lease.buffers.set(buffers);
         } else {
-            node.transfer_buffers.fetch_sub(buffers, Ordering::Relaxed);
+            let _: u64 = node.transfer_buffers.fetch_sub(buffers, Ordering::Relaxed);
         }
         admitted
     }
@@ -294,14 +319,19 @@ impl Drop for TransferLease {
         self.shard.set(self.shard.get() - 1);
         if let Some(node) = &self.node {
             node.release_pending(self.disk.get());
-            node.transfer_buffers
+            let _: u64 = node
+                .transfer_buffers
                 .fetch_sub(self.buffers.get(), Ordering::Relaxed);
-            node.transfers.fetch_sub(1, Ordering::Relaxed);
+            let _: usize = node.transfers.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::thread;

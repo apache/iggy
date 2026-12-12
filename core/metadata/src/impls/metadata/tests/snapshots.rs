@@ -182,7 +182,6 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
 
 /// A caught-up single-node primary that checkpoints under `directory`, with a
 /// persisted snapshot of `snapshot_seq` when one is given.
-#[allow(clippy::future_not_send)]
 async fn offering_primary(
     directory: &Path,
     snapshot_seq: Option<u64>,

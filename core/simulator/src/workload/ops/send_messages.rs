@@ -34,22 +34,22 @@ use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::Shadow;
 
 #[derive(Debug, Clone)]
-pub struct Input {
-    pub ns: IggyNamespace,
-    pub batch_len: u32,
+pub(crate) struct Input {
+    pub(crate) ns: IggyNamespace,
+    pub(crate) batch_len: u32,
     /// `Bytes` so `build_message` does refcount bumps, not allocations.
     pub payloads: Vec<Bytes>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Success,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Success];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Success];
 
-pub fn sample(
-    shadow: &mut Shadow,
+pub(crate) fn sample(
+    shadow: &Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
     options: &WorkloadOptions,
@@ -74,17 +74,17 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     client.send_messages(input.ns, &input.payloads)
 }
 
 #[must_use]
-pub const fn classify_reply(_code: u32) -> Outcome {
+pub(crate) const fn classify_reply(_code: u32) -> Outcome {
     Outcome::Success
 }
 
 #[must_use]
-pub fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
+pub(crate) fn predicted_effect(input: &Input, outcome: Outcome) -> Effect {
     match outcome {
         Outcome::Success => Effect::SendCommitted {
             ns: input.ns,

@@ -27,7 +27,9 @@ use super::iggy_error::IggyError;
 
 /// Map a session-terminal [`EvictionReason`], plus the accepted protocol window
 /// an `IncompatibleProtocol` frame carries, to the [`IggyError`] the caller
-/// renders. Session-terminal reasons collapse to re-authentication statuses;
+/// renders.
+///
+/// Session-terminal reasons collapse to re-authentication statuses;
 /// `IncompatibleProtocol` reports the exact window unless it is degenerate (a
 /// zero minimum or an inverted range), which also falls back to
 /// re-authentication.
@@ -36,7 +38,11 @@ use super::iggy_error::IggyError;
 /// `EvictionHeader`, the SDK by wire offset off an unaligned buffer - then grade
 /// through here so the mappings cannot drift apart.
 #[must_use]
-pub fn eviction_reason_to_error(
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the Go and .NET drift tests pin unknown reason bytes to this catch-all"
+)]
+pub const fn eviction_reason_to_error(
     reason: EvictionReason,
     server_protocol_version: u32,
     server_protocol_version_min: u32,

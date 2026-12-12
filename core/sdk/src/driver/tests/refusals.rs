@@ -31,7 +31,7 @@ async fn given_a_refusal_that_can_follow_the_read_when_the_poll_commits_should_b
                 let case = format!("{code} auto_commit={auto_commit}: {refusal}");
                 f.cluster
                     .script(&endpoint(PRIMARY), code, [Answer::Refuse(refusal.clone())]);
-                let request = f.poll(auto_commit, WirePollingStrategy::next());
+                let request = poll_request(auto_commit, WirePollingStrategy::next());
                 let options =
                     (code == POLL_MESSAGES_DEFERRED_CODE).then(DeferredPollOptions::default);
 
@@ -95,7 +95,7 @@ async fn given_a_refusal_before_the_store_when_a_committing_poll_is_refused_shou
             POLL_MESSAGES_DEFERRED_CODE,
             [Answer::Refuse(refusal.clone())],
         );
-        let request = f.poll(true, WirePollingStrategy::next());
+        let request = poll_request(true, WirePollingStrategy::next());
         let options = Some(DeferredPollOptions::default());
 
         let result = f.driver.poll_with_options(&request, None, options).await;
@@ -438,7 +438,10 @@ async fn given_an_evicted_poll_when_it_moves_its_consumer_should_end_uncertain_w
             [Answer::Evict(EvictionReason::NoSession)],
         );
 
-        let result = f.driver.poll(&f.poll(auto_commit, strategy), None).await;
+        let result = f
+            .driver
+            .poll(&poll_request(auto_commit, strategy), None)
+            .await;
 
         let polls = f.cluster.received(POLL_MESSAGES_CODE);
         let op = polls[0].header.request;
@@ -472,7 +475,7 @@ async fn given_a_lease_wait_and_shorter_caller_deadline_when_polling_should_keep
         let lease = fixture
             .driver
             .deferred_requests
-            .acquire_many(MAX_DEFERRED_REQUESTS as u32)
+            .acquire_many(u32::try_from(MAX_DEFERRED_REQUESTS).unwrap())
             .await
             .unwrap();
         let options = DeferredPollOptions {
@@ -480,7 +483,7 @@ async fn given_a_lease_wait_and_shorter_caller_deadline_when_polling_should_keep
             request_timeout: Duration::from_secs(8).into(),
             ..DeferredPollOptions::default()
         };
-        let poll = fixture.poll(true, WirePollingStrategy::next());
+        let poll = poll_request(true, WirePollingStrategy::next());
         let deadline = Instant::now() + budget;
         let (result, ()) = tokio::join!(
             with_deadline(
@@ -496,7 +499,7 @@ async fn given_a_lease_wait_and_shorter_caller_deadline_when_polling_should_keep
         let polls = fixture.cluster.received(POLL_MESSAGES_DEFERRED_CODE);
         assert_eq!(polls.len(), 1);
         let request = DeferredPollMessagesRequest::decode_from(&polls[0].body).unwrap();
-        assert!(request.request_timeout_us <= (budget - LEASE_DELAY).as_micros() as u64);
+        assert!(request.request_timeout_us <= micros(budget.checked_sub(LEASE_DELAY).unwrap()));
         assert!(request.request_timeout_us > 0);
         if request.request_timeout_us <= MIN_DEFERRED_POLL_REPLY_MARGIN_US {
             assert_eq!(
@@ -534,36 +537,15 @@ async fn given_deferred_routing_and_refusal_delays_when_retrying_should_shrink_e
             request_timeout: REQUEST_TIMEOUT.into(),
             ..DeferredPollOptions::default()
         };
-        let poll = fixture.poll(true, WirePollingStrategy::next());
+        let poll = poll_request(true, WirePollingStrategy::next());
         let fetch_request = FetchMessagesRequest {
             wait_us: options.max_wait.as_micros(),
             request_timeout_us: options.request_timeout.as_micros(),
-            ..fetch([PARTITION_ID], poll.auto_commit, poll.strategy.clone())
+            ..fetch([PARTITION_ID], poll.auto_commit, &poll.strategy)
         };
         fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
         fixture.cluster.hold(code);
-        if refusal == IggyError::NotPrimary {
-            fixture.cluster.script(
-                &endpoint(PRIMARY),
-                GET_PARTITION_EPOCH_ROUTE_CODE,
-                [route_body(PartitionEpochRouteResponse {
-                    view: ROUTE.view + 1,
-                    ..ROUTE
-                })],
-            );
-        }
-        fixture.cluster.script(
-            &endpoint(PRIMARY),
-            code,
-            [
-                Answer::Refuse(refusal),
-                if code == FETCH_MESSAGES_CODE {
-                    fetched_body(&[])
-                } else {
-                    Answer::Body(Vec::new())
-                },
-            ],
-        );
+        script_refusal_then_success(&fixture, code, refusal);
         let (result, ()) = tokio::join!(
             async {
                 match code {
@@ -603,35 +585,82 @@ async fn given_deferred_routing_and_refusal_delays_when_retrying_should_shrink_e
             bytemuck::bytes_of(&attempts[1].header),
             "only the deferred budget changes on a refused attempt"
         );
-        let budgets: Vec<_> = attempts
-            .iter()
-            .map(|attempt| match code {
-                POLL_MESSAGES_DEFERRED_CODE => {
-                    let request = DeferredPollMessagesRequest::decode_from(&attempt.body).unwrap();
-                    assert_eq!(request.poll, poll);
-                    assert_eq!(request.min_count, options.min_count);
-                    assert_eq!(request.max_bytes, options.max_bytes);
-                    (request.wait_us, request.request_timeout_us)
-                }
-                _ => {
-                    let request = FetchMessagesRequest::decode_from(&attempt.body).unwrap();
-                    let fenced = FetchMessagesTarget {
-                        incarnation: ROUTE.incarnation,
-                        ..fetch_request.targets[0].clone()
-                    };
-                    assert_eq!(request.targets, [fenced]);
-                    (request.wait_us, request.request_timeout_us)
-                }
-            })
-            .collect();
-        assert!(budgets[0].0 <= (WAIT - ROUTE_DELAY).as_micros() as u64);
-        assert!(budgets[0].1 <= (REQUEST_TIMEOUT - ROUTE_DELAY).as_micros() as u64);
+        let budgets = attempt_budgets(&attempts, code, &poll, options, &fetch_request);
+        assert!(budgets[0].0 <= micros(WAIT.checked_sub(ROUTE_DELAY).unwrap()));
+        assert!(budgets[0].1 <= micros(REQUEST_TIMEOUT.checked_sub(ROUTE_DELAY).unwrap()));
         assert!(budgets[1].0 < budgets[0].0);
-        assert!(budgets[1].1 <= (REQUEST_TIMEOUT - ROUTE_DELAY - REFUSAL_DELAY).as_micros() as u64);
+        assert!(
+            budgets[1].1
+                <= micros(
+                    REQUEST_TIMEOUT
+                        .checked_sub(ROUTE_DELAY)
+                        .unwrap()
+                        .checked_sub(REFUSAL_DELAY)
+                        .unwrap()
+                )
+        );
         assert!(budgets.iter().all(|(wait_us, timeout_us)| {
             *wait_us > 0 && *timeout_us >= *wait_us + MIN_DEFERRED_POLL_REPLY_MARGIN_US
         }));
     }
+}
+
+/// Scripts `refusal` and then a success as the answers of the primary to `code`. After a
+/// `NotPrimary`, the route lookup also finds the next view.
+fn script_refusal_then_success(fixture: &Fixture, code: u32, refusal: IggyError) {
+    if refusal == IggyError::NotPrimary {
+        fixture.cluster.script(
+            &endpoint(PRIMARY),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [route_body(PartitionEpochRouteResponse {
+                view: ROUTE.view + 1,
+                ..ROUTE
+            })],
+        );
+    }
+    fixture.cluster.script(
+        &endpoint(PRIMARY),
+        code,
+        [
+            Answer::Refuse(refusal),
+            if code == FETCH_MESSAGES_CODE {
+                fetched_body(&[])
+            } else {
+                Answer::Body(Vec::new())
+            },
+        ],
+    );
+}
+
+/// The wait and the request timeout of each attempt. Checks that nothing else in an attempt
+/// differs from `poll` or `fetch_request`.
+fn attempt_budgets(
+    attempts: &[Received],
+    code: u32,
+    poll: &PollMessagesRequest,
+    options: DeferredPollOptions,
+    fetch_request: &FetchMessagesRequest,
+) -> Vec<(u64, u64)> {
+    attempts
+        .iter()
+        .map(|attempt| {
+            if code == POLL_MESSAGES_DEFERRED_CODE {
+                let request = DeferredPollMessagesRequest::decode_from(&attempt.body).unwrap();
+                assert_eq!(&request.poll, poll);
+                assert_eq!(request.min_count, options.min_count);
+                assert_eq!(request.max_bytes, options.max_bytes);
+                (request.wait_us, request.request_timeout_us)
+            } else {
+                let request = FetchMessagesRequest::decode_from(&attempt.body).unwrap();
+                let fenced = FetchMessagesTarget {
+                    incarnation: ROUTE.incarnation,
+                    ..fetch_request.targets[0].clone()
+                };
+                assert_eq!(request.targets, [fenced]);
+                (request.wait_us, request.request_timeout_us)
+            }
+        })
+        .collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -647,7 +676,7 @@ async fn given_capacity_refusals_when_polling_should_back_off_without_refreshing
                 Answer::Body(Vec::new()),
             ],
         );
-        let request = fixture.poll(auto_commit, WirePollingStrategy::first());
+        let request = poll_request(auto_commit, WirePollingStrategy::first());
         let started = Instant::now();
 
         fixture
@@ -678,7 +707,7 @@ async fn given_many_quiet_polls_when_a_client_is_shared_should_admit_another_con
         POLL_MESSAGES_DEFERRED_CODE,
         repeat_n(Answer::Silence, QUIET_POLLS + 1),
     );
-    let request = fixture.poll(false, WirePollingStrategy::first());
+    let request = poll_request(false, WirePollingStrategy::first());
     let mut polls: FuturesUnordered<_> = (0..=QUIET_POLLS)
         .map(|_| {
             fixture
@@ -718,7 +747,7 @@ async fn given_a_slow_poll_when_a_send_shares_the_link_should_not_wait_for_the_p
             POLL_MESSAGES_DEFERRED_CODE,
             [Answer::Silence],
         );
-        let request = f.poll(auto_commit, strategy);
+        let request = poll_request(auto_commit, strategy);
         let poll = f
             .driver
             .poll_with_options(&request, None, Some(DeferredPollOptions::default()));

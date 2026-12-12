@@ -88,6 +88,7 @@ const SUM_STRIDE_BYTES: usize = REWRITE_PACED_YIELD_BYTES;
 
 /// One rewrite, as the partition's owner captured it.
 pub struct SegmentRewrite {
+    /// The prefix of the partition incarnation's objects.
     pub prefix: ObjectPrefix,
     /// The first offset of the segment: the long-term floor plus one.
     pub start_offset: u64,
@@ -115,7 +116,9 @@ pub struct SegmentPlan {
 /// The offsets of the segment a plan found, which name its object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedSegment {
+    /// The first offset of the segment.
     pub start_offset: u64,
+    /// The last offset of the segment.
     pub end_offset: u64,
 }
 
@@ -132,6 +135,7 @@ pub enum RewriteStart {
     Rewrite(u64, SegmentRewrite, TierScopeToken),
 }
 
+/// Why a rewrite stored no segment.
 #[derive(Debug, thiserror::Error)]
 pub enum RewriteError {
     /// A batch could not be read, from the disk or from the object store.
@@ -139,11 +143,21 @@ pub enum RewriteError {
     Read(DiskFault),
     /// The batches read are not the run of offsets the segment needs.
     #[error("the batches read from offset {expected} continue at {found:?}")]
-    Gap { expected: u64, found: Option<u64> },
+    Gap {
+        /// The offset the next batch had to start at.
+        expected: u64,
+        /// The first offset of the batch that does not continue the run,
+        /// `None` when no batch was read.
+        found: Option<u64>,
+    },
     /// The batches end elsewhere than the registered segment does, so
     /// nothing is stored under offsets the log may never list.
     #[error("the batches end at offset {end_offset}, not where the registered segment ends")]
-    Unregistered { end_offset: u64 },
+    Unregistered {
+        /// The last offset of the batches read.
+        end_offset: u64,
+    },
+    /// The segment could not be stored.
     #[error(transparent)]
     Upload(UploadError),
 }
@@ -217,15 +231,10 @@ pub struct ExecutorLongTermWriter<E> {
 }
 
 impl<E> ExecutorLongTermWriter<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
-    }
-
-    /// The executor the rewrites go through.
-    #[must_use]
-    pub const fn executor(&self) -> &E {
-        &self.executor
     }
 }
 
@@ -918,8 +927,8 @@ where
     /// [`Self::finish_backlog_walk`] with the returned number. What commits
     /// and floor advances change meanwhile is added to the walk's count.
     pub fn begin_backlog_walk(&mut self) -> Option<(u64, BacklogWalk)> {
-        let backlog = &self.long_term_backlog;
-        if !self.keeps_long_term_log() || backlog.bytes.is_some() || backlog.walk.is_some() {
+        let current = &self.long_term_backlog;
+        if !self.keeps_long_term_log() || current.bytes.is_some() || current.walk.is_some() {
             return None;
         }
         let from = self
@@ -1034,6 +1043,11 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::ops::Range;

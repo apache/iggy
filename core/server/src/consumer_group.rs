@@ -54,6 +54,10 @@ use std::rc::Rc;
 
 /// Retain the authenticated member identity in the replicated join or leave.
 /// Ownership is activated only by the partition installation protocol.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` other than a group join or leave passes through unchanged"
+)]
 pub fn maybe_rewrite_consumer_group_request(
     request: Message<RoutedRequestHeader>,
 ) -> Result<Message<RoutedRequestHeader>, IggyError> {
@@ -101,7 +105,10 @@ pub fn maybe_rewrite_consumer_group_request(
 /// before its waits. The owner of that partition keys the offset by the id,
 /// and a rename during a wait can give the name of the topic to another one,
 /// whose group of the same name has another id.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the `matches!` at the top returns every `Operation` other than the two offset ops, so the catch-all arm never runs"
+)]
 pub fn maybe_rewrite_consumer_offset_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     request: Message<RoutedRequestHeader>,
@@ -165,6 +172,12 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{

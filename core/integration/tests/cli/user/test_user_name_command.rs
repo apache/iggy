@@ -36,7 +36,7 @@ struct TestUserNameCmd {
 }
 
 impl TestUserNameCmd {
-    fn new(username: String, new_username: String, using_identifier: TestUserId) -> Self {
+    const fn new(username: String, new_username: String, using_identifier: TestUserId) -> Self {
         Self {
             username,
             new_username,
@@ -142,13 +142,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "name", "--help"],
-            format!(
-                r#"Change username for user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "name", "--help"],
+        format!(
+            r"Change username for user with given ID
 
 The user ID can be specified as either a username or an ID
 
@@ -173,22 +172,20 @@ Arguments:
 Options:
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["user", "name", "-h"],
-            format!(
-                r#"Change username for user with given ID
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["user", "name", "-h"],
+        format!(
+            r"Change username for user with given ID
 
 {USAGE_PREFIX} user name <USER_ID> <USERNAME>
 
@@ -198,8 +195,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

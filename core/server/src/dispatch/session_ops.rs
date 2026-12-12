@@ -90,7 +90,7 @@ static DUMMY_PASSWORD_HASH: LazyLock<String> =
 /// Pay the one-time Argon2 cost of [`DUMMY_PASSWORD_HASH`] at boot instead of
 /// inside the first unknown-username login request.
 pub fn warm_dummy_password_hash() {
-    LazyLock::force(&DUMMY_PASSWORD_HASH);
+    let _: &String = LazyLock::force(&DUMMY_PASSWORD_HASH);
 }
 
 /// The id of the account `username` names and what its password proved, read
@@ -128,7 +128,11 @@ where
             // username is indistinguishable by response timing from a wrong
             // password. UserNotFound lets the ext-auth guard distinguish the
             // two cases; on the wire both surface as InvalidCredentials.
-            let _ = crypto::verify_password(password, DUMMY_PASSWORD_HASH.as_str());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the verify against the dummy hash only spends the time of a real one, and its verdict is not used"
+            )]
+            let _: bool = crypto::verify_password(password, DUMMY_PASSWORD_HASH.as_str());
             return Err(LoginRegisterError::UserNotFound);
         };
         // Verify before the status check and collapse inactive to
@@ -230,7 +234,13 @@ where
     })
 }
 
-#[allow(clippy::future_not_send, clippy::too_many_arguments)]
+/// What a client sends with its login to register a session: its version and
+/// its bind secret.
+struct ClientRegistration<'a> {
+    client_version: &'a ClientVersionInfo,
+    secret: &'a BindSecret,
+}
+
 async fn complete_login_register<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -238,8 +248,10 @@ async fn complete_login_register<B, MJ, S, SB>(
     vsr_client_id: u128,
     request_header: &RoutedRequestHeader,
     (user_id, credential): (u32, CredentialProof),
-    client_version: &ClientVersionInfo,
-    secret: &BindSecret,
+    ClientRegistration {
+        client_version,
+        secret,
+    }: ClientRegistration<'_>,
 ) -> Result<(), LoginRegisterError>
 where
     B: ShellBus,
@@ -274,7 +286,7 @@ where
         }
     };
 
-    complete_session_binding(
+    let _: (u32, u64) = complete_session_binding(
         shard,
         sessions,
         transport_client_id,
@@ -324,7 +336,6 @@ where
 /// `UserInactive` / `Session`) fast-fail with a typed `Eviction` frame so the
 /// SDK surfaces the real reason (every frame transport decodes
 /// `Command::Eviction`) instead of a decode error or a timeout.
-#[allow(clippy::future_not_send)]
 async fn surface_login_failure<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     origin: ClientOrigin,
@@ -384,7 +395,14 @@ const fn transient_login_code(error: &LoginRegisterError) -> IggyError {
         | LoginRegisterError::Binding(
             IggyError::TransientNotCommitted | IggyError::TransientNotAccepted,
         ) => IggyError::TransientNotCommitted,
-        _ => IggyError::TransientNotAccepted,
+        LoginRegisterError::InvalidCredentials
+        | LoginRegisterError::UserNotFound
+        | LoginRegisterError::InvalidToken
+        | LoginRegisterError::UserInactive
+        | LoginRegisterError::Binding(_)
+        | LoginRegisterError::Transient(_)
+        | LoginRegisterError::ExternalAuthUnavailable
+        | LoginRegisterError::CredentialChanged => IggyError::TransientNotAccepted,
     }
 }
 
@@ -399,7 +417,10 @@ const fn eviction_reason_for(error: &LoginRegisterError) -> EvictionReason {
         }
         LoginRegisterError::InvalidToken => EvictionReason::InvalidToken,
         LoginRegisterError::UserInactive => EvictionReason::UserInactive,
-        _ => EvictionReason::SessionError,
+        LoginRegisterError::Binding(_)
+        | LoginRegisterError::Transient(_)
+        | LoginRegisterError::ExternalAuthUnavailable
+        | LoginRegisterError::CredentialChanged => EvictionReason::SessionError,
     }
 }
 
@@ -410,7 +431,6 @@ const fn eviction_reason_for(error: &LoginRegisterError) -> EvictionReason {
 /// removes the connection binding and sends `Eviction(StaleClient)`. The
 /// shared logical session and its group membership remain until committed
 /// lease expiry or explicit logout.
-#[allow(clippy::future_not_send)]
 pub async fn run_heartbeat_verifier<B, MJ, S, SB>(
     shard: Rc<ShellShard<B, MJ, S, SB>>,
     sessions: Rc<RefCell<SessionManager>>,
@@ -457,7 +477,6 @@ pub async fn run_heartbeat_verifier<B, MJ, S, SB>(
 }
 
 /// Remove one stale connection binding and notify it with `Eviction(StaleClient)`.
-#[allow(clippy::future_not_send)]
 async fn evict_stale_client<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -469,7 +488,7 @@ async fn evict_stale_client<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    sessions.borrow_mut().remove_connection(transport_client_id);
+    let _: Option<(u128, u64)> = sessions.borrow_mut().remove_connection(transport_client_id);
     warn!(
         transport_client_id,
         "evicted stale client (missed heartbeat); sending the eviction notice"
@@ -492,7 +511,6 @@ async fn evict_stale_client<B, MJ, S, SB>(
 /// that is what bounds a forward at one hop. A node that has since lost
 /// primaryship answers `NotPrimary`, and the origin's client replays against
 /// whichever node it names next.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn answer_forwarded_register<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     vsr_client_id: u128,
@@ -578,7 +596,6 @@ const FORWARD_SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// The primary checks the proof against its applied state. After a successful
 /// Register the backup waits for that epoch before binding the connection.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn submit_register_local_or_forward<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     vsr_client_id: u128,
@@ -697,7 +714,11 @@ const fn forward_register_outcome(
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the frame is one header and a `RegisterRequest` body of `REGISTER_REQUEST_BYTES` \
+              (56) bytes"
+)]
 fn build_forward_register_message(
     cluster: u128,
     view: u32,
@@ -724,7 +745,7 @@ fn build_forward_register_message(
     })
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
 fn build_forward_register_result_message(
     cluster: u128,
     view: u32,
@@ -752,7 +773,6 @@ fn build_forward_register_result_message(
 }
 
 /// Answer a backup's forwarded Logout from the node it named primary.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn answer_forwarded_logout<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     vsr_client_id: u128,
@@ -799,7 +819,6 @@ pub(in crate::dispatch) async fn answer_forwarded_logout<B, MJ, S, SB>(
 
 /// Commit a Logout locally when this node is primary, otherwise forward it
 /// once to the primary named by the current normal view.
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn submit_logout_local_or_forward<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     vsr_client_id: u128,
@@ -892,7 +911,7 @@ const fn forward_logout_outcome(
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+#[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
 fn build_forward_logout_message(
     cluster: u128,
     view: u32,
@@ -918,7 +937,7 @@ fn build_forward_logout_message(
     )
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
 fn build_forward_logout_result_message(
     cluster: u128,
     view: u32,
@@ -954,7 +973,6 @@ fn build_forward_logout_result_message(
 /// [`shard::MetadataSubmit`] to shard 0 and awaits the committed op. A dropped
 /// reply (shard-0 inbox full / shutdown) maps to a transient `Canceled`, which
 /// the caller wraps so the SDK replays.
-#[allow(clippy::future_not_send)]
 pub async fn submit_register_on_owner<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     vsr_client_id: u128,
@@ -986,7 +1004,6 @@ where
 }
 
 /// Logout counterpart of [`submit_register_on_owner`].
-#[allow(clippy::future_not_send)]
 pub async fn submit_logout_on_owner<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     vsr_client_id: u128,
@@ -1014,7 +1031,6 @@ where
         .await
         .unwrap_or(Err(MetadataSubmitError::Canceled))
 }
-#[allow(clippy::future_not_send)]
 pub(in crate::dispatch) async fn handle_logout_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -1078,7 +1094,7 @@ pub(in crate::dispatch) async fn handle_logout_request<B, MJ, S, SB>(
         }
     };
 
-    sessions.borrow_mut().remove_connection(transport_client_id);
+    let _: Option<(u128, u64)> = sessions.borrow_mut().remove_connection(transport_client_id);
 
     let reply = build_empty_reply(request.header(), vsr_client_id, session, commit);
     send_host_frame(
@@ -1101,11 +1117,16 @@ const fn logout_deny_code(error: &MetadataSubmitError) -> IggyError {
         MetadataSubmitError::ForwardTimedOut
         | MetadataSubmitError::InProgress
         | MetadataSubmitError::Canceled => IggyError::TransientNotCommitted,
-        _ => IggyError::TransientNotAccepted,
+        MetadataSubmitError::NotPrimary
+        | MetadataSubmitError::NotCaughtUp
+        | MetadataSubmitError::PipelineFull
+        | MetadataSubmitError::PrimaryUnreachable
+        | MetadataSubmitError::ClientIdOwnedByAnotherUser
+        | MetadataSubmitError::Unauthenticated
+        | _ => IggyError::TransientNotAccepted,
     }
 }
 
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub(in crate::dispatch) async fn handle_login_register_request<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
@@ -1185,105 +1206,32 @@ pub(in crate::dispatch) async fn handle_login_register_request<B, MJ, S, SB>(
     if let Ok((wire_request, _)) =
         LoginRegisterRequest::decode_after_prefix(version_info.clone(), body_tail)
     {
-        // verify_login_credentials handles not-caught-up (transient),
-        // unknown users (constant-cost dummy hash), and wrong passwords in
-        // one call. On InvalidCredentials with ext-auth enabled, the dummy
-        // hash has already equalized timing before the callout adds to it.
-        match verify_login_credentials(
+        register_with_password(
             shard,
-            wire_request.username.as_str(),
-            wire_request.password.expose_secret(),
-        ) {
-            Ok(account) => {
-                if let Err(error) = complete_login_register(
-                    shard,
-                    sessions,
-                    origin,
-                    vsr_client_id,
-                    request.header(),
-                    account,
-                    &wire_request.version_info,
-                    &wire_request.bind_secret,
-                )
-                .await
-                {
-                    warn!(transport_client_id, error = %error, "login/register failed");
-                    surface_login_failure(shard, origin, request.header(), &error).await;
-                }
-            }
-            Err(LoginRegisterError::UserNotFound) if ext_auth.enabled => {
-                // Only the normal-status primary does callouts. Backups
-                // have a partially-replicated user store, and nodes in a
-                // view change cannot complete the Register proposal. Both
-                // cases block: peer shards forward the check to shard 0
-                // (the only shard that holds a consensus instance).
-                if is_metadata_primary(shard).await {
-                    // Boxed to keep the ext-auth state machine out of the
-                    // handle_client_request future, which every request pays.
-                    Box::pin(try_external_auth_login(
-                        shard,
-                        sessions,
-                        ext_auth,
-                        origin,
-                        vsr_client_id,
-                        request.header(),
-                        &wire_request,
-                    ))
-                    .await;
-                } else {
-                    surface_login_failure(
-                        shard,
-                        origin,
-                        request.header(),
-                        &LoginRegisterError::ExternalAuthUnavailable,
-                    )
-                    .await;
-                }
-            }
-            Err(error) => {
-                warn!(transport_client_id, error = %error, "login/register failed");
-                surface_login_failure(shard, origin, request.header(), &error).await;
-            }
-        }
+            sessions,
+            ext_auth,
+            origin,
+            vsr_client_id,
+            request.header(),
+            &wire_request,
+        )
+        .await;
         return;
     }
 
     if let Ok((wire_request, _)) =
         LoginRegisterWithPatRequest::decode_after_prefix(version_info, body_tail)
     {
-        match verify_pat_credentials(shard, wire_request.token.expose_secret()) {
-            Ok(account) => {
-                if let Err(error) = complete_login_register(
-                    shard,
-                    sessions,
-                    origin,
-                    vsr_client_id,
-                    request.header(),
-                    account,
-                    &wire_request.version_info,
-                    &wire_request.bind_secret,
-                )
-                .await
-                {
-                    warn!(
-                        transport_client_id,
-                        error = %error,
-                        "login/register with PAT failed"
-                    );
-                    surface_login_failure(shard, origin, request.header(), &error).await;
-                }
-                return;
-            }
-            Err(error) => {
-                warn!(
-                    transport_client_id,
-                    error = %error,
-                    "login/register with PAT failed"
-                );
-                surface_login_failure(shard, origin, request.header(), &error).await;
-                return;
-            }
-        }
+        register_with_pat(
+            shard,
+            sessions,
+            origin,
+            vsr_client_id,
+            request.header(),
+            &wire_request,
+        )
+        .await;
+        return;
     }
 
     warn!(
@@ -1298,6 +1246,138 @@ pub(in crate::dispatch) async fn handle_login_register_request<B, MJ, S, SB>(
         "login_rejection",
     )
     .await;
+}
+
+/// Register a session for a password login. A wrong password is final.
+async fn register_with_password<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    ext_auth: &configs::external_auth::ExternalAuthConfig,
+    origin: ClientOrigin,
+    vsr_client_id: u128,
+    header: &RoutedRequestHeader,
+    wire_request: &LoginRegisterRequest,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    // verify_login_credentials handles not-caught-up (transient),
+    // unknown users (constant-cost dummy hash), and wrong passwords in
+    // one call. On InvalidCredentials with ext-auth enabled, the dummy
+    // hash has already equalized timing before the callout adds to it.
+    match verify_login_credentials(
+        shard,
+        wire_request.username.as_str(),
+        wire_request.password.expose_secret(),
+    ) {
+        Ok(account) => {
+            if let Err(error) = complete_login_register(
+                shard,
+                sessions,
+                origin,
+                vsr_client_id,
+                header,
+                account,
+                ClientRegistration {
+                    client_version: &wire_request.version_info,
+                    secret: &wire_request.bind_secret,
+                },
+            )
+            .await
+            {
+                warn!(transport_client_id, error = %error, "login/register failed");
+                surface_login_failure(shard, origin, header, &error).await;
+            }
+        }
+        Err(LoginRegisterError::UserNotFound) if ext_auth.enabled => {
+            // Only the normal-status primary does callouts. Backups
+            // have a partially-replicated user store, and nodes in a
+            // view change cannot complete the Register proposal. Both
+            // cases block: peer shards forward the check to shard 0
+            // (the only shard that holds a consensus instance).
+            if is_metadata_primary(shard).await {
+                // Boxed to keep the ext-auth state machine out of the
+                // handle_client_request future, which every request pays.
+                Box::pin(try_external_auth_login(
+                    shard,
+                    sessions,
+                    ext_auth,
+                    origin,
+                    vsr_client_id,
+                    header,
+                    wire_request,
+                ))
+                .await;
+            } else {
+                surface_login_failure(
+                    shard,
+                    origin,
+                    header,
+                    &LoginRegisterError::ExternalAuthUnavailable,
+                )
+                .await;
+            }
+        }
+        Err(error) => {
+            warn!(transport_client_id, error = %error, "login/register failed");
+            surface_login_failure(shard, origin, header, &error).await;
+        }
+    }
+}
+
+/// Register a session for a personal access token login.
+async fn register_with_pat<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    origin: ClientOrigin,
+    vsr_client_id: u128,
+    header: &RoutedRequestHeader,
+    wire_request: &LoginRegisterWithPatRequest,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let transport_client_id = origin.id;
+    match verify_pat_credentials(shard, wire_request.token.expose_secret()) {
+        Ok(account) => {
+            if let Err(error) = complete_login_register(
+                shard,
+                sessions,
+                origin,
+                vsr_client_id,
+                header,
+                account,
+                ClientRegistration {
+                    client_version: &wire_request.version_info,
+                    secret: &wire_request.bind_secret,
+                },
+            )
+            .await
+            {
+                warn!(
+                    transport_client_id,
+                    error = %error,
+                    "login/register with PAT failed"
+                );
+                surface_login_failure(shard, origin, header, &error).await;
+            }
+        }
+        Err(error) => {
+            warn!(
+                transport_client_id,
+                error = %error,
+                "login/register with PAT failed"
+            );
+            surface_login_failure(shard, origin, header, &error).await;
+        }
+    }
 }
 
 /// `true` when the node's metadata consensus is in normal status and is the
@@ -1399,8 +1479,10 @@ async fn try_external_auth_login<B, MJ, S, SB>(
                         vsr_client_id,
                         header,
                         account,
-                        &wire_request.version_info,
-                        &wire_request.bind_secret,
+                        ClientRegistration {
+                            client_version: &wire_request.version_info,
+                            secret: &wire_request.bind_secret,
+                        },
                     )
                     .await
                     {
@@ -1432,12 +1514,21 @@ async fn try_external_auth_login<B, MJ, S, SB>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{
         FIRST_BOOT, SECOND_BOOT, SpyBus, TestMux, TestShard, prepare_message, register_reply,
         request_message, test_shard,
     };
+    use crate::session_manager::SessionBinding;
     use consensus::{LocalPipeline, Plane as _, PlaneKind, VsrConsensus};
     use iggy_binary_protocol::Operation;
     use iggy_binary_protocol::WireName;
@@ -1761,9 +1852,11 @@ mod tests {
             .borrow_mut()
             .bind_authenticated_connection(
                 TRANSPORT_A,
-                CLIENT_A,
-                SESSION,
-                ACTING_USER,
+                SessionBinding {
+                    client_id: CLIENT_A,
+                    session: SESSION,
+                    user_id: ACTING_USER,
+                },
                 attachment,
                 SESSION,
                 std::time::Instant::now(),
@@ -2327,7 +2420,12 @@ mod tests {
             ForwardRegisterOutcome::ClientIdOwnedByAnotherUser => {
                 Err(MetadataSubmitError::ClientIdOwnedByAnotherUser)
             }
-            _ => Err(MetadataSubmitError::NotPrimary),
+            ForwardRegisterOutcome::NotPrimary
+            | ForwardRegisterOutcome::NotCaughtUp
+            | ForwardRegisterOutcome::PipelineFull
+            | ForwardRegisterOutcome::InProgress
+            | ForwardRegisterOutcome::Canceled
+            | ForwardRegisterOutcome::Unauthenticated => Err(MetadataSubmitError::NotPrimary),
         };
         MessageBag::ForwardRegisterResult(build_forward_register_result_message(
             forward.cluster,
@@ -2423,7 +2521,10 @@ mod tests {
             )) => {
                 let _ = reply.try_send(shard0_answer);
             }
-            _ => panic!("expected IsMetadataPrimary"),
+            shard::ShardFrame::Consensus { .. }
+            | shard::ShardFrame::Replica { .. }
+            | shard::ShardFrame::Lifecycle(_)
+            | _ => panic!("expected IsMetadataPrimary"),
         }
 
         check.await.expect("join")

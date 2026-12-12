@@ -283,7 +283,21 @@ const fn offset_refusal_cause(error: &BridgeError) -> &'static str {
             "a server without the external group kind answers this"
         }
         error if error.is_bridge_login_rejected() => "Iggy rejected the bridge's credentials",
-        _ => "no Kafka code fits this Iggy error",
+        BridgeError::InvalidConfig(_)
+        | BridgeError::Iggy(_)
+        | BridgeError::Timeout
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::InvalidKafkaTopicName { .. }
+        | BridgeError::InvalidPartitionCount { .. }
+        | BridgeError::ShadowTopic { .. }
+        | BridgeError::InternalTopic { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. } => "no Kafka code fits this Iggy error",
     }
 }
 

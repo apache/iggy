@@ -237,7 +237,7 @@ impl RoutingCost {
         }
     }
 
-    fn since(self, earlier: Self) -> Self {
+    const fn since(self, earlier: Self) -> Self {
         Self {
             probes: self.probes - earlier.probes,
             relays: self.relays - earlier.relays,
@@ -260,6 +260,10 @@ fn counter(metrics: &str, name: &str) -> u64 {
         .unwrap_or_else(|| panic!("{name} missing from the exposition:\n{metrics}"))
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`kill` takes only integers and touches no memory of this process"
+)]
 pub(super) fn pause_node(harness: &TestHarness, node: usize, paused: bool) {
     let pid = harness.node(node).pid().expect("the node is running");
     let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };

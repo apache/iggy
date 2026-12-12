@@ -48,10 +48,5 @@ rcgen = { workspace = true }
 secrecy = { workspace = true }
 tempfile = { workspace = true }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = { level = "deny", priority = -1 }
-nursery = "warn"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

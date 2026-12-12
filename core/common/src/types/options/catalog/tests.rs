@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use super::super::{OptionsProvenance, TopicReadCache, topic_option_keys};
 use super::*;
 use crate::wire_conversions::resource_options_to_wire;
@@ -72,6 +78,22 @@ fn given_catalog_when_iterating_should_have_unique_scoped_descriptors() {
         assert_eq!(OptionKey::try_from(&header), Ok(key));
         assert_eq!(OptionKey::from_str(&key.to_string()), Ok(key));
     }
+    assert_topic_option_keys_name_their_catalog_keys();
+    let resettable: Vec<OptionKey> = OptionKey::iter()
+        .filter(|key| key.descriptor().is_resettable())
+        .collect();
+    assert_eq!(
+        resettable,
+        [
+            OptionKey::MessageExpiry,
+            OptionKey::MaxTopicSize,
+            OptionKey::LocalRetentionAge,
+            OptionKey::LocalRetentionSize,
+        ]
+    );
+}
+
+fn assert_topic_option_keys_name_their_catalog_keys() {
     for (constant, key) in [
         (
             topic_option_keys::COMPRESSION_ALGORITHM,
@@ -146,18 +168,6 @@ fn given_catalog_when_iterating_should_have_unique_scoped_descriptors() {
     ] {
         assert_eq!(constant, key.to_string());
     }
-    let resettable: Vec<OptionKey> = OptionKey::iter()
-        .filter(|key| key.descriptor().is_resettable())
-        .collect();
-    assert_eq!(
-        resettable,
-        [
-            OptionKey::MessageExpiry,
-            OptionKey::MaxTopicSize,
-            OptionKey::LocalRetentionAge,
-            OptionKey::LocalRetentionSize,
-        ]
-    );
 }
 
 #[test]
@@ -336,8 +346,8 @@ fn derived_for(entries: &[(OptionKey, &str)]) -> ResourceOptions {
     derived_defaults(OptionsScope::Topic, &explicit).unwrap()
 }
 
-fn derived_entry(value: &str) -> Option<OptionValue> {
-    Some(OptionValue::derived(HeaderValue::try_from(value).unwrap()))
+fn derived_entry(value: &str) -> OptionValue {
+    OptionValue::derived(HeaderValue::try_from(value).unwrap())
 }
 
 #[test]
@@ -346,8 +356,8 @@ fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_grow_o
     let policy = HeaderKey::from(OptionKey::PartitionResizePolicy);
 
     let geo = derived_for(&[(OptionKey::TopicType, "geo")]);
-    assert_eq!(geo.get(&mode).cloned(), derived_entry("geo"));
-    assert_eq!(geo.get(&policy).cloned(), derived_entry("grow_only"));
+    assert_eq!(geo.get(&mode).cloned(), Some(derived_entry("geo")));
+    assert_eq!(geo.get(&policy).cloned(), Some(derived_entry("grow_only")));
     assert!(!geo.contains_key(&HeaderKey::from(OptionKey::TopicType)));
     let named = derived_for(&[
         (OptionKey::TopicType, "geo"),
@@ -358,7 +368,7 @@ fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_grow_o
     assert!(!named.contains_key(&policy));
     let normal = derived_for(&[(OptionKey::TopicType, "normal")]);
     assert!(!normal.contains_key(&mode));
-    assert_eq!(normal.get(&policy).cloned(), derived_entry("mutable"));
+    assert_eq!(normal.get(&policy).cloned(), Some(derived_entry("mutable")));
 }
 
 #[test]
@@ -381,7 +391,7 @@ fn given_a_topic_without_durability_when_deriving_defaults_should_derive_what_it
         for key in Durability::KEYS {
             assert_eq!(
                 geo.get(&HeaderKey::from(key)).cloned(),
-                derived_entry("persisted"),
+                Some(derived_entry("persisted")),
                 "{case} {key}"
             );
         }
@@ -401,7 +411,7 @@ fn given_a_topic_without_durability_when_deriving_defaults_should_derive_what_it
         for key in Durability::KEYS {
             assert_eq!(
                 derived.get(&HeaderKey::from(key)).cloned(),
-                derived_entry("replicated"),
+                Some(derived_entry("replicated")),
                 "{case} {key}"
             );
         }
@@ -474,7 +484,7 @@ fn given_a_create_naming_a_durability_when_admitted_should_ignore_it_on_a_geo_to
                 assert!(!geo.contains_key(&key), "{named} {key:?} is ignored");
                 assert_eq!(
                     derived.get(&key).cloned(),
-                    derived_entry("persisted"),
+                    Some(derived_entry("persisted")),
                     "{named} {key:?}"
                 );
             }
@@ -556,14 +566,14 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
                 options
                     .get(&HeaderKey::from(OptionKey::PartitionResizePolicy))
                     .cloned(),
-                derived_entry("grow_only"),
+                Some(derived_entry("grow_only")),
                 "{case} reports the policy of a geo topic"
             );
         }
         for key in Durability::KEYS {
             let key = HeaderKey::from(key);
             let expected = if fixed {
-                derived_entry("persisted")
+                Some(derived_entry("persisted"))
             } else {
                 before.get(&key).cloned()
             };
@@ -958,7 +968,47 @@ fn given_an_update_when_patching_should_reset_then_set_over_the_stored_map() {
 
 #[test]
 fn given_canonical_and_text_values_when_decoding_should_match_typed_values() {
-    let cases: Vec<(OptionKey, HeaderValue, HeaderValue)> = vec![
+    for (key, input, expected) in decodable_cases() {
+        let canonical = canonical_value(key, &entry(key, &input))
+            .unwrap_or_else(|error| panic!("{key} {input:?}: {error}"))
+            .expect("not a sentinel");
+        assert_eq!(canonical, expected, "{key}");
+    }
+    let invalid_cases: Vec<(OptionKey, HeaderValue)> = vec![
+        (OptionKey::CompressionAlgorithm, HeaderValue::from(9u8)),
+        (OptionKey::MessageExpiry, HeaderValue::from(7u32)),
+        (
+            OptionKey::MessageExpiry,
+            HeaderValue::try_from("99999999999999999999").unwrap(),
+        ),
+        (OptionKey::MessagesRequiredToSave, HeaderValue::from(0u32)),
+        (OptionKey::MessagesRequiredToSave, HeaderValue::from(7u64)),
+        (
+            OptionKey::MessagesRequiredToSave,
+            HeaderValue::from(MAX_MESSAGES_REQUIRED_TO_SAVE + 1),
+        ),
+        (
+            OptionKey::SizeOfMessagesRequiredToSave,
+            HeaderValue::from(MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE + 1),
+        ),
+        (OptionKey::PreallocateSegments, HeaderValue::from(2u8)),
+        (
+            OptionKey::Durability,
+            HeaderValue::try_from("eventually").unwrap(),
+        ),
+    ];
+    for (key, input) in invalid_cases {
+        assert_eq!(
+            canonical_value(key, &entry(key, &input)),
+            Err(IggyError::InvalidOptionValue(key.to_string())),
+            "{key} {input:?}"
+        );
+    }
+}
+
+/// Each key with an input value and the canonical value it decodes to.
+fn decodable_cases() -> Vec<(OptionKey, HeaderValue, HeaderValue)> {
+    vec![
         (
             OptionKey::CompressionAlgorithm,
             HeaderValue::from(2u8),
@@ -1029,43 +1079,7 @@ fn given_canonical_and_text_values_when_decoding_should_match_typed_values() {
             HeaderValue::from(false),
             HeaderValue::from(false),
         ),
-    ];
-    for (key, input, expected) in cases {
-        let canonical = canonical_value(key, &entry(key, &input))
-            .unwrap_or_else(|error| panic!("{key} {input:?}: {error}"))
-            .expect("not a sentinel");
-        assert_eq!(canonical, expected, "{key}");
-    }
-    let invalid_cases: Vec<(OptionKey, HeaderValue)> = vec![
-        (OptionKey::CompressionAlgorithm, HeaderValue::from(9u8)),
-        (OptionKey::MessageExpiry, HeaderValue::from(7u32)),
-        (
-            OptionKey::MessageExpiry,
-            HeaderValue::try_from("99999999999999999999").unwrap(),
-        ),
-        (OptionKey::MessagesRequiredToSave, HeaderValue::from(0u32)),
-        (OptionKey::MessagesRequiredToSave, HeaderValue::from(7u64)),
-        (
-            OptionKey::MessagesRequiredToSave,
-            HeaderValue::from(MAX_MESSAGES_REQUIRED_TO_SAVE + 1),
-        ),
-        (
-            OptionKey::SizeOfMessagesRequiredToSave,
-            HeaderValue::from(MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE + 1),
-        ),
-        (OptionKey::PreallocateSegments, HeaderValue::from(2u8)),
-        (
-            OptionKey::Durability,
-            HeaderValue::try_from("eventually").unwrap(),
-        ),
-    ];
-    for (key, input) in invalid_cases {
-        assert_eq!(
-            canonical_value(key, &entry(key, &input)),
-            Err(IggyError::InvalidOptionValue(key.to_string())),
-            "{key} {input:?}"
-        );
-    }
+    ]
 }
 
 #[test]
@@ -1613,7 +1627,7 @@ fn given_invalid_requests_when_admitting_should_report_categories_in_order() {
     assert_eq!(stored.value.as_bytes(), (0u8..32).collect::<Vec<_>>());
 }
 
-fn entry<'a>(key: OptionKey, value: &'a HeaderValue) -> WireUserHeaderEntry<'a> {
+fn entry(key: OptionKey, value: &HeaderValue) -> WireUserHeaderEntry<'_> {
     let name: &'static str = key.into();
     WireUserHeaderEntry {
         key_kind: WireHeaderKind(HeaderKind::String.as_code()),

@@ -379,7 +379,6 @@ mod serialized {
             .expect("build harness");
         harness.start().await.expect("start server");
 
-        let mut handles = Vec::new();
         for _ in 0..2 {
             let client = harness
                 .client_builder_for(TransportProtocol::Tcp)
@@ -387,7 +386,7 @@ mod serialized {
                 .connect()
                 .await
                 .expect("connect");
-            handles.push(tokio::spawn(async move {
+            drop(tokio::spawn(async move {
                 client
                     .login_user(EXT_AUTH_USERNAME, EXT_AUTH_PASSWORD)
                     .await

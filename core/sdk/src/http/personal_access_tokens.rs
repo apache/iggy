@@ -71,7 +71,7 @@ impl PersonalAccessTokenClient for HttpClient {
         if matches!(name, "." | "..") {
             return Err(IggyError::InvalidPersonalAccessTokenName);
         }
-        self.delete(&delete_path(name)).await?;
+        let _: reqwest::Response = self.delete(&delete_path(name)).await?;
         Ok(())
     }
 

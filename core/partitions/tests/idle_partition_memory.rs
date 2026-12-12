@@ -23,6 +23,16 @@
 //! partitions on file storage (`build_partition_fresh`), and these tests do
 //! not count the heap of that storage.
 
+#![expect(
+    clippy::future_not_send,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, and compio runs each test on one \
+              thread, where the partitions it drives hold `Cell`, `RefCell` and `Rc` state"
+)]
+
 use consensus::{LocalPipeline, PipelineEntry, PlaneKind, Sequencer, TimeoutManager, VsrConsensus};
 use iggy_binary_protocol::{Command, Operation, PrepareOkHeader, RoutedRequestHeader};
 use iggy_common::{DEFAULT_SEGMENT_SIZE, IggyByteSize, PartitionStats};
@@ -211,7 +221,6 @@ fn append(
 /// Commits every pipelined prepare without a remote replica. The primary
 /// acknowledges its own writes, then the commit point moves to the head, as
 /// the acknowledgments of a quorum move it.
-#[allow(clippy::future_not_send)]
 async fn commit_pipelined(partition: &mut ReplicatedPartition, config: &PartitionsConfig) {
     let mut acknowledgments = Vec::new();
     partition
@@ -266,6 +275,11 @@ fn count(total: &'static LocalKey<Cell<usize>>, bytes: usize) {
 
 // SAFETY: every call forwards to `System` with the caller's arguments. The
 // default `realloc` goes through `alloc` and `dealloc`, so it is counted too.
+#[expect(
+    unsafe_code,
+    reason = "the counting allocator forwards every call to `System` with the caller's \
+              arguments, and its counters are thread-local `Cell`s that never allocate"
+)]
 unsafe impl GlobalAlloc for LiveBytes {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(&ALLOCATED, layout.size());

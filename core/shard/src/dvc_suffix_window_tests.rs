@@ -21,6 +21,11 @@
 //! generation stops at the sender's commit. These pin the two paths that break
 //! that premise, so it cannot be quietly reintroduced.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use super::{DVC_HEADERS_MAX, build_dvc_suffix};
 use iggy_binary_protocol::{Command, Operation, PrepareHeader};
 

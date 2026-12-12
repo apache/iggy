@@ -77,6 +77,10 @@ pub fn build_deny_reply(
 ) -> Message<ReplyHeader> {
     let mut reply = build_empty_reply(request_header, client_id, session, commit);
     let header_len = std::mem::size_of::<ReplyHeader>();
+    #[expect(
+        clippy::expect_used,
+        reason = "`build_empty_reply` wrote a whole `ReplyHeader` with `bytemuck::bytes_of` at the start of a `Message` buffer aligned to `MESSAGE_ALIGN`, and the slice is exactly that header"
+    )]
     let header = bytemuck::checked::try_from_bytes_mut::<ReplyHeader>(
         &mut reply.as_mut_slice()[..header_len],
     )
@@ -135,6 +139,10 @@ pub fn build_login_register_reply(
     // A transient Register instead ships a `[count=1][index=0]
     // [TransientNotCommitted]` frame (`build_transient_reply`), which the SDK
     // decodes and replays.
+    #[expect(
+        clippy::expect_used,
+        reason = "`SERVER_VERSION` is the package version, a non-empty semver string that Cargo checks, far shorter than the 255 bytes of a `WireName`"
+    )]
     let payload = LoginRegisterResponse {
         user_id,
         session,
@@ -304,6 +312,10 @@ pub fn build_reply_with_body(
 ) -> Message<ReplyHeader> {
     let header_len = std::mem::size_of::<ReplyHeader>();
     let total_size = header_len + body_len;
+    #[expect(
+        clippy::expect_used,
+        reason = "the u32 `size` of a reply header states the whole frame, so a body that does not fit stops the build; `deny_oversized_reply` bounds the body first on the read paths that call it"
+    )]
     let size = u32::try_from(total_size).expect("reply size must fit into u32");
     let mut reply = Message::<ReplyHeader>::new(total_size);
     let header = reply_header(request_header, client_id, session, commit, size);

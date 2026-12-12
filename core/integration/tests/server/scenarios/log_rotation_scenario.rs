@@ -318,11 +318,11 @@ async fn validate_log_rotation_rules(
     let log_dir_display = log_dir.display();
     let mut dir_entries = fs::read_dir(log_dir)
         .await
-        .map_err(|e| format!("Failed to read log directory '{log_dir_display}': {e}",))?;
+        .map_err(|e| format!("Failed to read log directory '{log_dir_display}': {e}"))?;
 
     let mut valid_log_files = Vec::new();
     while let Some(entry) = dir_entries.next_entry().await.map_err(|e| {
-        format!("Failed to read next entry in log directory '{log_dir_display}': {e}",)
+        format!("Failed to read next entry in log directory '{log_dir_display}': {e}")
     })? {
         let file_path = entry.path();
 
@@ -330,9 +330,8 @@ async fn validate_log_rotation_rules(
             continue;
         }
 
-        let file_name = match file_path.file_name().and_then(|name| name.to_str()) {
-            Some(name) => name,
-            None => continue,
+        let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()) else {
+            continue;
         };
 
         if is_valid_iggy_log_file(file_name) {
@@ -342,8 +341,7 @@ async fn validate_log_rotation_rules(
 
     if valid_log_files.is_empty() {
         return Err(format!(
-            "No valid Iggy log files found in directory '{}'. Expected files matching '{}' (original) or '{}.<numeric>' (archived).",
-            log_dir_display, IGGY_LOG_BASE_NAME, IGGY_LOG_BASE_NAME
+            "No valid Iggy log files found in directory '{log_dir_display}'. Expected files matching '{IGGY_LOG_BASE_NAME}' (original) or '{IGGY_LOG_BASE_NAME}.<numeric>' (archived)."
         ));
     }
 
@@ -361,14 +359,12 @@ async fn validate_log_rotation_rules(
 
     if max_single_kb == 0 && present_file_amount > 1 {
         return Err(format!(
-            "Log size should be unlimited if `max_file_size` is set to 0, found {} files.",
-            present_file_amount,
+            "Log size should be unlimited if `max_file_size` is set to 0, found {present_file_amount} files.",
         ));
     } else if max_total_kb == 0 && max_single_kb != 0 {
         if present_file_amount as u64 <= 1 {
             return Err(format!(
-                "Archives should be unlimited if `max_total_size` is set to 0, found {} files.",
-                present_file_amount,
+                "Archives should be unlimited if `max_total_size` is set to 0, found {present_file_amount} files.",
             ));
         }
     } else {
@@ -399,8 +395,7 @@ async fn validate_log_rotation_rules(
     let current_total_kb = total_log_size.as_bytes_u64() / FROM_BYTES_TO_KB;
     if max_total_kb != 0 && max_single_kb != 0 && current_total_kb > max_total_kb {
         return Err(format!(
-            "Total log size exceeds maximum:{} expected: '{}'KB",
-            log_dir_display, max_total_kb,
+            "Total log size exceeds maximum:{log_dir_display} expected: '{max_total_kb}'KB",
         ));
     } else if max_total_kb != 0
         && max_single_kb != 0
@@ -421,7 +416,7 @@ fn is_valid_iggy_log_file(file_name: &str) -> bool {
         return true;
     }
 
-    let archive_log_prefix = format!("{}.", IGGY_LOG_BASE_NAME);
+    let archive_log_prefix = format!("{IGGY_LOG_BASE_NAME}.");
     if file_name.starts_with(&archive_log_prefix) {
         let numeric_suffix = &file_name[archive_log_prefix.len()..];
         return !numeric_suffix.is_empty() && numeric_suffix.chars().all(|c| c.is_ascii_digit());

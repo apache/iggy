@@ -126,8 +126,9 @@ pub struct StateChecker {
 }
 
 impl StateChecker {
+    #[cfg(test)]
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -1369,7 +1370,6 @@ mod tests {
     /// primary journaled before it crashed. The snapshot superseded it, so it is not
     /// the receiver's committed history.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn given_a_transfer_over_a_lost_prepare_when_checked_every_step_should_not_compare_the_superseded_resident()
      {
         const OLD_PRIMARY: u8 = 0;
@@ -1382,17 +1382,6 @@ mod tests {
         const ELECTION_STEPS: usize = 4_000;
         const REJOIN_STEPS: usize = 8_000;
 
-        fn drop_every_packet(_: &Packet) -> bool {
-            true
-        }
-
-        fn run(sim: &mut Simulator, checker: &mut StateChecker, steps: usize) {
-            for _ in 0..steps {
-                sim.step();
-                checker.check(sim, SEED);
-            }
-        }
-
         server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
             enabled: false,
             size: iggy_common::IggyByteSize::from(0u64),
@@ -1400,21 +1389,7 @@ mod tests {
         });
         let root = tempfile::tempdir().expect("temp dir for the simulator's snapshots");
         let client_id: u128 = 1;
-        let mut sim = Simulator::with_checkpoints(
-            3,
-            std::iter::once(client_id),
-            PacketSimulatorOptions {
-                node_count: 3,
-                client_count: 1,
-                seed: SEED,
-                ..PacketSimulatorOptions::default()
-            },
-            false,
-            root.path(),
-        );
-        sim.set_metadata_journal_slots(JOURNAL_SLOTS);
-        let client = SimClient::new(client_id);
-        sim.register_client_with_primary(&client);
+        let (mut sim, client) = small_journal_cluster(root.path(), client_id, JOURNAL_SLOTS);
         let mut checker = StateChecker::new();
         assert_eq!(sim.metadata_primary_index(), Some(OLD_PRIMARY));
 
@@ -1488,5 +1463,43 @@ mod tests {
             canonical.witnesses.len() > 1,
             "no two survivors witnessed op {lost_op}, so the canonical entry compares nothing"
         );
+    }
+
+    /// Drops every packet on the link it is set on.
+    fn drop_every_packet(_: &Packet) -> bool {
+        true
+    }
+
+    /// Steps `sim` `steps` times and runs `checker` after every step.
+    fn run(sim: &mut Simulator, checker: &mut StateChecker, steps: usize) {
+        for _ in 0..steps {
+            sim.step();
+            checker.check(sim, SEED);
+        }
+    }
+
+    /// A three-replica cluster that checkpoints under `root`, with a metadata
+    /// journal of `journal_slots` slots and client `client_id` registered.
+    fn small_journal_cluster(
+        root: &std::path::Path,
+        client_id: u128,
+        journal_slots: usize,
+    ) -> (Simulator, SimClient) {
+        let mut sim = Simulator::with_checkpoints(
+            3,
+            std::iter::once(client_id),
+            PacketSimulatorOptions {
+                node_count: 3,
+                client_count: 1,
+                seed: SEED,
+                ..PacketSimulatorOptions::default()
+            },
+            false,
+            root,
+        );
+        sim.set_metadata_journal_slots(journal_slots);
+        let client = SimClient::new(client_id);
+        sim.register_client_with_primary(&client);
+        (sim, client)
     }
 }

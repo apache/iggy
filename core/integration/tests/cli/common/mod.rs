@@ -15,16 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod command;
-pub(crate) mod help;
-pub(crate) mod json_output;
-pub(crate) mod keyring;
-pub(crate) mod list_runs;
-pub(crate) use crate::cli::common::command::IggyCmdCommand;
-pub(crate) use crate::cli::common::help::{CLAP_INDENT, TestHelpCmd, USAGE_PREFIX};
-pub(crate) use crate::cli::common::keyring::clear_session_entry;
+pub mod command;
+pub mod help;
+pub mod json_output;
+pub mod keyring;
+pub mod list_runs;
+pub use crate::cli::common::command::IggyCmdCommand;
+pub use crate::cli::common::help::{CLAP_INDENT, TestHelpCmd, USAGE_PREFIX};
+pub use crate::cli::common::keyring::clear_session_entry;
 #[cfg(not(any(target_os = "macos", target_env = "musl")))]
-pub(crate) use crate::cli::common::keyring::ensure_keyring_store;
+pub use crate::cli::common::keyring::ensure_keyring_store;
 use assert_cmd::assert::{Assert, OutputAssertExt};
 use async_trait::async_trait;
 use iggy::prelude::Client;
@@ -38,7 +38,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// The ID that the command printed right after `prefix`, as in "... and ID: 3 created".
-pub(crate) fn printed_id(command_state: &Assert, prefix: &str) -> u32 {
+pub fn printed_id(command_state: &Assert, prefix: &str) -> u32 {
     let stdout = std::str::from_utf8(&command_state.get_output().stdout)
         .expect("CLI output should be UTF-8");
     stdout
@@ -53,22 +53,22 @@ pub(crate) fn printed_id(command_state: &Assert, prefix: &str) -> u32 {
         .expect("CLI should print the ID")
 }
 
-pub(crate) enum TestIdentifier {
+pub enum TestIdentifier {
     Numeric,
     Named,
 }
 
-pub(crate) type TestStreamId = TestIdentifier;
+pub type TestStreamId = TestIdentifier;
 
-pub(crate) type TestTopicId = TestIdentifier;
+pub type TestTopicId = TestIdentifier;
 
-pub(crate) type TestUserId = TestIdentifier;
+pub type TestUserId = TestIdentifier;
 
-pub(crate) type TestConsumerGroupId = TestIdentifier;
+pub type TestConsumerGroupId = TestIdentifier;
 
-pub(crate) type TestConsumerId = TestIdentifier;
+pub type TestConsumerId = TestIdentifier;
 
-pub(crate) enum OutputFormat {
+pub enum OutputFormat {
     Default,
     List,
     Table,
@@ -77,9 +77,8 @@ pub(crate) enum OutputFormat {
 impl Display for OutputFormat {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
-            Self::Default => write!(f, "table"),
+            Self::Default | Self::Table => write!(f, "table"),
             Self::List => write!(f, "list"),
-            Self::Table => write!(f, "table"),
         }
     }
 }
@@ -95,7 +94,7 @@ impl OutputFormat {
 }
 
 #[async_trait]
-pub(crate) trait IggyCmdTestCase {
+pub trait IggyCmdTestCase {
     async fn prepare_server_state(&mut self, client: &dyn Client);
     fn get_command(&self) -> IggyCmdCommand;
     fn provide_stdin_input(&self) -> Option<Vec<String>> {
@@ -112,7 +111,7 @@ pub(crate) trait IggyCmdTestCase {
 }
 
 /// Runs the wrapped test case with `--transport ws` against the server's WebSocket address.
-pub(crate) struct OverWebSocket<T>(pub(crate) T);
+pub struct OverWebSocket<T>(pub(crate) T);
 
 #[async_trait]
 impl<T: IggyCmdTestCase + Send + Sync> IggyCmdTestCase for OverWebSocket<T> {
@@ -144,7 +143,7 @@ impl<T: IggyCmdTestCase + Send + Sync> IggyCmdTestCase for OverWebSocket<T> {
     }
 }
 
-pub(crate) struct IggyCmdTest {
+pub struct IggyCmdTest {
     harness: TestHarness,
     start_server: bool,
 }
@@ -232,7 +231,7 @@ impl IggyCmdTest {
         }
     }
 
-    pub(crate) async fn execute_test(&mut self, mut test_case: impl IggyCmdTestCase) {
+    pub(crate) async fn execute_test(&self, mut test_case: impl IggyCmdTestCase) {
         // Make sure server is started
         assert!(
             self.harness.server().is_running(),
@@ -294,11 +293,11 @@ impl IggyCmdTest {
 
             let mut stdin = child.stdin.take().expect("Failed to open stdin");
             std::thread::spawn(move || {
-                stdin_input.into_iter().for_each(|line| {
+                for line in stdin_input {
                     stdin
                         .write_all(format!("{line}\n").as_bytes())
-                        .unwrap_or_else(|_| panic!("Failed to write to stdin \"{line}\"",))
-                });
+                        .unwrap_or_else(|_| panic!("Failed to write to stdin \"{line}\""));
+                }
             });
 
             child
@@ -316,7 +315,11 @@ impl IggyCmdTest {
         test_case.verify_server_state(&client).await;
     }
 
-    pub(crate) async fn execute_test_for_help_command(&mut self, test_case: TestHelpCmd) {
+    #[expect(
+        clippy::unused_self,
+        reason = "the help tests run each case through the `IggyCmdTest` that `help_message` builds, as the other CLI tests do"
+    )]
+    pub(crate) fn execute_test_for_help_command(&self, test_case: &TestHelpCmd) {
         // Get iggy tool
         let mut command = Command::new(cargo_bin_path("iggy").unwrap());
         // Get command line arguments and environment variables from test case and execute command

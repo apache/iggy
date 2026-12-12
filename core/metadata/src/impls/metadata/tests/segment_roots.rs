@@ -17,9 +17,16 @@
 
 use super::*;
 
+fn segment_refusal(refusal: SnapshotError, expected_path: &Path) -> SnapshotError {
+    let SnapshotError::ReferencedSegment { path, source } = refusal else {
+        panic!("wanted a refusal of {expected_path:?}, got {refusal:?}");
+    };
+    assert_eq!(path, expected_path);
+    *source
+}
+
 /// Boots the directory of `checkpoint`, which must refuse, and fails if
 /// the boot changed a file. Returns the refusal.
-#[allow(clippy::future_not_send)]
 async fn refused_boot(checkpoint: &SegmentedCheckpoint) -> RecoveryError {
     let before = checkpoint.files();
     let refused = recover_checkpoint(checkpoint.directory.path())
@@ -143,6 +150,10 @@ async fn given_a_stream_key_at_the_stream_limit_when_loading_should_refuse_it_in
     let in_a_segment_file = IggySnapshot::load(&root).unwrap_err();
     checkpoint.inline.persist(&root).await.unwrap();
     let inline = IggySnapshot::load(&root).unwrap_err();
+    let in_a_segment_file = segment_refusal(
+        in_a_segment_file,
+        &checkpoint.segment_path(checkpoint.segments.len() - 1),
+    );
 
     assert!(
         matches!(
@@ -164,7 +175,8 @@ async fn given_a_stream_key_at_the_stream_limit_when_loading_should_refuse_it_in
 async fn given_a_listed_segment_file_that_is_missing_when_loading_should_refuse() {
     let checkpoint = SegmentedCheckpoint::write().await;
 
-    for refused in checkpoint.refusals(|_| None) {
+    for (position, refused) in checkpoint.refusals(|_| None).into_iter().enumerate() {
+        let refused = segment_refusal(refused, &checkpoint.segment_path(position));
         assert!(
             matches!(&refused, SnapshotError::Io(error) if error.kind() == io::ErrorKind::NotFound),
             "{refused:?}"
@@ -177,7 +189,12 @@ async fn given_a_listed_segment_file_that_is_missing_when_loading_should_refuse(
 async fn given_a_listed_segment_file_one_byte_shorter_when_loading_should_refuse() {
     let checkpoint = SegmentedCheckpoint::write().await;
 
-    for refused in checkpoint.refusals(|file| Some(file[..file.len() - 1].to_vec())) {
+    for (position, refused) in checkpoint
+        .refusals(|file| Some(file[..file.len() - 1].to_vec()))
+        .into_iter()
+        .enumerate()
+    {
+        let refused = segment_refusal(refused, &checkpoint.segment_path(position));
         assert!(
             matches!(
                 refused,
@@ -192,7 +209,12 @@ async fn given_a_listed_segment_file_one_byte_shorter_when_loading_should_refuse
 async fn given_a_listed_segment_file_one_byte_longer_when_loading_should_refuse() {
     let checkpoint = SegmentedCheckpoint::write().await;
 
-    for refused in checkpoint.refusals(|file| Some([file, &[0]].concat())) {
+    for (position, refused) in checkpoint
+        .refusals(|file| Some([file, &[0]].concat()))
+        .into_iter()
+        .enumerate()
+    {
+        let refused = segment_refusal(refused, &checkpoint.segment_path(position));
         assert!(
             matches!(
                 refused,
@@ -214,17 +236,19 @@ async fn given_a_flipped_payload_bit_of_a_listed_segment_file_when_loading_shoul
 
     let refusals = checkpoint.refusals(|file| Some(flip(file)));
 
-    for ((refused, segment), payload) in refusals
-        .iter()
+    for (position, ((refused, segment), payload)) in refusals
+        .into_iter()
         .zip(&checkpoint.segments)
         .zip(&checkpoint.payloads)
+        .enumerate()
     {
+        let refused = segment_refusal(refused, &checkpoint.segment_path(position));
         assert!(
             matches!(
                 refused,
                 SnapshotError::ChecksumMismatch { expected, actual }
-                    if *expected == segment.checksum
-                        && *actual == checkpoint_checksum(&flip(payload))
+                    if expected == segment.checksum
+                        && actual == checkpoint_checksum(&flip(payload))
             ),
             "{refused:?}"
         );
@@ -241,7 +265,8 @@ async fn given_a_damaged_trailer_of_a_listed_segment_file_when_loading_should_re
         Some(damaged)
     });
 
-    for refused in refusals {
+    for (position, refused) in refusals.into_iter().enumerate() {
+        let refused = segment_refusal(refused, &checkpoint.segment_path(position));
         assert!(
             matches!(refused, SnapshotError::InvalidTrailer),
             "{refused:?}"
@@ -259,7 +284,10 @@ async fn given_a_listed_checksum_that_is_not_the_one_of_the_file_when_loading_sh
         listed[position].checksum ^= 1;
         checkpoint.write_root(listed).await;
 
-        let refused = IggySnapshot::load(&checkpoint.root_path()).unwrap_err();
+        let refused = segment_refusal(
+            IggySnapshot::load(&checkpoint.root_path()).unwrap_err(),
+            &checkpoint.segment_path(position),
+        );
 
         let in_file = checkpoint.segments[position].checksum;
         assert!(
@@ -345,11 +373,15 @@ async fn given_a_listed_segment_file_that_is_missing_when_recovering_should_stop
     std::fs::remove_file(checkpoint.segment_path(0)).unwrap();
 
     let refused = refused_boot(&checkpoint).await;
+    let RecoveryError::Snapshot(refused) = refused else {
+        panic!("wanted a snapshot refusal, got {refused:?}");
+    };
+    let refused = segment_refusal(refused, &checkpoint.segment_path(0));
 
     assert!(
         matches!(
             &refused,
-            RecoveryError::Snapshot(SnapshotError::Io(error))
+            SnapshotError::Io(error)
                 if error.kind() == io::ErrorKind::NotFound
         ),
         "{refused:?}"

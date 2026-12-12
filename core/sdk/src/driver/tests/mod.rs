@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+
 use super::*;
 use crate::links::fake_cluster::{
     Answer, FIRST_SESSION, FakeCluster, PORT, Received, TEST_BUDGET, UNANSWERED_CODE, connected,
@@ -132,31 +139,6 @@ impl Fixture {
             .await
     }
 
-    fn poll(&self, auto_commit: bool, strategy: WirePollingStrategy) -> PollMessagesRequest {
-        PollMessagesRequest {
-            consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
-            stream_id: WireIdentifier::numeric(1),
-            topic_id: WireIdentifier::numeric(2),
-            partition_id: Some(PARTITION_ID),
-            strategy,
-            count: 1,
-            auto_commit,
-        }
-    }
-
-    /// The body of a raw deferred poll that moves its consumer.
-    fn deferred_poll(&self) -> Bytes {
-        let options = DeferredPollOptions::default();
-        DeferredPollMessagesRequest {
-            poll: self.poll(true, WirePollingStrategy::next()),
-            wait_us: options.max_wait.as_micros(),
-            min_count: options.min_count,
-            max_bytes: options.max_bytes,
-            request_timeout_us: options.request_timeout.as_micros(),
-        }
-        .to_bytes()
-    }
-
     async fn send_messages(&self) -> Result<Bytes, IggyError> {
         self.call(SEND_MESSAGES_CODE, self.partition(None)).await
     }
@@ -190,13 +172,13 @@ impl Fixture {
             SEND_MESSAGES_CODE => self.send_messages().await,
             POLL_MESSAGES_CODE => {
                 self.driver
-                    .poll(&self.poll(true, WirePollingStrategy::first()), None)
+                    .poll(&poll_request(true, WirePollingStrategy::first()), None)
                     .await
             }
             POLL_MESSAGES_DEFERRED_CODE => {
                 self.driver
                     .poll_with_options(
-                        &self.poll(true, WirePollingStrategy::first()),
+                        &poll_request(true, WirePollingStrategy::first()),
                         None,
                         Some(DeferredPollOptions::default()),
                     )
@@ -236,12 +218,43 @@ fn route_body(route: PartitionEpochRouteResponse) -> Answer {
     Answer::Body(route.to_bytes().to_vec())
 }
 
+/// `duration` in whole microseconds, the unit of the wire budgets.
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap()
+}
+
+/// The body of a raw deferred poll that moves its consumer.
+fn deferred_poll_body() -> Bytes {
+    let options = DeferredPollOptions::default();
+    DeferredPollMessagesRequest {
+        poll: poll_request(true, WirePollingStrategy::next()),
+        wait_us: options.max_wait.as_micros(),
+        min_count: options.min_count,
+        max_bytes: options.max_bytes,
+        request_timeout_us: options.request_timeout.as_micros(),
+    }
+    .to_bytes()
+}
+
+/// A poll of one message of `PARTITION_ID` by consumer 1.
+fn poll_request(auto_commit: bool, strategy: WirePollingStrategy) -> PollMessagesRequest {
+    PollMessagesRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(2),
+        partition_id: Some(PARTITION_ID),
+        strategy,
+        count: 1,
+        auto_commit,
+    }
+}
+
 /// A fetch of consumer 1 from `partitions` by the default options. No
 /// target carries a fence.
 fn fetch(
     partitions: impl IntoIterator<Item = u32>,
     auto_commit: bool,
-    strategy: WirePollingStrategy,
+    strategy: &WirePollingStrategy,
 ) -> FetchMessagesRequest {
     let options = DeferredPollOptions::default();
     FetchMessagesRequest {

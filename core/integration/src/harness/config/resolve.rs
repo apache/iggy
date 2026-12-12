@@ -31,7 +31,7 @@ fn non_config_env_vars() -> impl Iterator<Item = &'static str> {
 
 /// Resolve config paths to environment variable names.
 ///
-/// Takes a map of dot-notation config paths (e.g., "partition.validate_checksum") and their values,
+/// Takes a map of dot-notation config paths (e.g., `partition.validate_checksum`) and their values,
 /// validates them against the `ServerConfig` mappings, and returns the
 /// corresponding environment variable names with values.
 ///
@@ -44,6 +44,10 @@ fn non_config_env_vars() -> impl Iterator<Item = &'static str> {
 /// # Errors
 ///
 /// Returns an error message if any path is invalid, including suggestions for similar paths.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "`#[iggy_harness]` output and the tests pass a std `HashMap`, and a hasher parameter would change this public signature"
+)]
 pub fn resolve_config_paths(
     overrides: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, String> {
@@ -59,31 +63,25 @@ pub fn resolve_config_paths(
         };
 
         let mapping = find_mapping(resolved_path)
-            .or_else(|| find_mapping(&format!("system.{}", resolved_path)));
+            .or_else(|| find_mapping(&format!("system.{resolved_path}")));
 
-        match mapping {
-            Some(m) => {
-                env_vars.insert(m.env_name.to_string(), value.clone());
+        if let Some(m) = mapping {
+            env_vars.insert(m.env_name.to_string(), value.clone());
 
-                // Track if encryption key is set (auto-enable encryption)
-                if path == "encryption" || path == "encryption.key" {
-                    needs_encryption_enabled = true;
-                }
+            // Track if encryption key is set (auto-enable encryption)
+            if path == "encryption" || path == "encryption.key" {
+                needs_encryption_enabled = true;
             }
-            None => {
-                let suggestions = find_similar_paths(path);
+        } else {
+            let suggestions = find_similar_paths(path);
 
-                let suggestions_str = if suggestions.is_empty() {
-                    String::new()
-                } else {
-                    format!("\nDid you mean: {:?}?", suggestions)
-                };
+            let suggestions_str = if suggestions.is_empty() {
+                String::new()
+            } else {
+                format!("\nDid you mean: {suggestions:?}?")
+            };
 
-                return Err(format!(
-                    "Unknown config path: '{}'{}",
-                    path, suggestions_str
-                ));
-            }
+            return Err(format!("Unknown config path: '{path}'{suggestions_str}"));
         }
     }
 
@@ -120,6 +118,10 @@ fn find_mapping(path: &str) -> Option<&'static EnvVarMapping> {
 ///
 /// Returns a message naming every unknown variable, with near-miss
 /// suggestions drawn from the live mapping table.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "the server handle passes its std `HashMap` of extra envs, and a hasher parameter would change this public signature"
+)]
 pub fn validate_env_var_names(envs: &HashMap<String, String>) -> Result<(), String> {
     let known: Vec<&'static str> = ServerConfig::all_env_var_names();
     let mut unknown: Vec<&String> = envs
@@ -136,7 +138,9 @@ pub fn validate_env_var_names(envs: &HashMap<String, String>) -> Result<(), Stri
     unknown.sort();
     let mut report = String::new();
     for name in unknown {
-        report.push_str(&format!("  unknown config env var: {name}\n"));
+        report.push_str("  unknown config env var: ");
+        report.push_str(name);
+        report.push('\n');
         let lowered = name.trim_start_matches("IGGY_").to_ascii_lowercase();
         let mut near: Vec<&&str> = known
             .iter()
@@ -182,7 +186,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
         curr_row[0] = i + 1;
 
         for (j, cb) in b.chars().enumerate() {
-            let cost = if ca == cb { 0 } else { 1 };
+            let cost = usize::from(ca != cb);
             curr_row[j + 1] = (prev_row[j + 1] + 1)
                 .min(curr_row[j] + 1)
                 .min(prev_row[j] + cost);

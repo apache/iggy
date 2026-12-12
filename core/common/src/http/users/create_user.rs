@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::defaults::*;
+use super::defaults::{
+    MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH, MIN_USERNAME_LENGTH,
+};
 use crate::OptionInputMap;
 use crate::Permissions;
 use crate::UserStatus;
@@ -48,7 +50,7 @@ pub struct CreateUser {
 
 impl Default for CreateUser {
     fn default() -> Self {
-        CreateUser {
+        Self {
             username: "user".to_string(),
             password: SecretString::from("secret"),
             status: UserStatus::Active,

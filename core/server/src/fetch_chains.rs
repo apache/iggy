@@ -214,7 +214,7 @@ impl ChainTicket {
             _ => self.unread(),
         };
         if let Some(sender) = self.link.sender.take() {
-            let _ = sender.send(settled);
+            let _: Option<Settled> = sender.send(settled).err();
         }
     }
 
@@ -230,12 +230,16 @@ impl ChainTicket {
 impl Drop for ChainTicket {
     fn drop(&mut self) {
         if let Some(sender) = self.link.sender.take() {
-            let _ = sender.send(self.unread());
+            let _: Option<Settled> = sender.send(self.unread()).err();
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names or discards results it does not assert on"
+)]
 mod tests {
     use super::*;
     use futures::executor::block_on;

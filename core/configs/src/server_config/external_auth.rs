@@ -105,7 +105,7 @@ impl Validatable<ConfigurationError> for ExternalAuthConfig {
     }
 }
 
-fn default_external_auth_timeout() -> IggyDuration {
+const fn default_external_auth_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 

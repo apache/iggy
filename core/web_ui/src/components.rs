@@ -20,16 +20,86 @@ use dioxus::prelude::*;
 use web_sys::HtmlElement;
 use web_sys::wasm_bindgen::JsCast;
 
-use crate::Route;
 use crate::api::{ApiClient, ApiError};
 use crate::auth::Session;
+use crate::settings::UiSettings;
+use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
     use_context()
 }
 
-pub fn api_client(session: Signal<Option<Session>>) -> ApiClient {
-    ApiClient::new(session.read().as_ref())
+/// Bumped by the refresh timer and the Refresh button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshTick(pub Signal<u64>);
+
+/// Cancels a load of `page` that is still running when a dialog opens, and
+/// starts it again when the dialog closes. The refresh tick does not start a
+/// load under a dialog, but one can start just before it opens, and the first
+/// load of a page can still be running. Pages render their dialogs from the
+/// loaded data, so that load, if it failed or no longer listed the item, would
+/// unmount the dialog. A cancelled resource keeps its last value.
+pub fn use_hold_under_dialog<D: 'static, T: 'static>(
+    dialog: Signal<Option<D>>,
+    mut page: Resource<T>,
+) {
+    let mut held = use_signal(|| false);
+    let _: Effect = use_effect(move || {
+        let open = dialog.read().is_some();
+        if open && page.pending() {
+            page.cancel();
+            held.set(true);
+        } else if !open && *held.peek() {
+            held.set(false);
+            // A save that closed the dialog can already have restarted it.
+            if !page.pending() {
+                page.restart();
+            }
+        }
+    });
+}
+
+/// This browser's preferences, restored at start and saved by the settings
+/// page.
+pub fn use_settings() -> Signal<UiSettings> {
+    use_context()
+}
+
+pub fn use_api() -> Api {
+    Api {
+        session: use_session(),
+        refresh: use_context::<RefreshTick>().0,
+    }
+}
+
+/// Builds API clients for the signed-in session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Api {
+    session: Signal<Option<Session>>,
+    refresh: Signal<u64>,
+}
+
+impl Api {
+    pub const fn session(&self) -> Signal<Option<Session>> {
+        self.session
+    }
+
+    /// Calling this inside a resource also subscribes the resource to the
+    /// refresh tick, which is how every page reloads its data.
+    pub fn client(&self) -> ApiClient {
+        let _tick = (self.refresh)();
+        ApiClient::tracked(self.session.read().as_ref())
+    }
+}
+
+/// Both logo variants are rendered and the stylesheet shows the one that
+/// suits the theme, so following the system theme needs no script.
+#[component]
+pub fn Logo(class: String) -> Element {
+    rsx! {
+        img { class: "{class} logo-on-dark", src: LOGO_ON_DARK, alt: "Apache Iggy" }
+        img { class: "{class} logo-on-light", src: LOGO_ON_LIGHT, alt: "Apache Iggy" }
+    }
 }
 
 /// How many [`Modal`]s are mounted. The dashboard layout makes the sidebar

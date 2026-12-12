@@ -48,29 +48,56 @@ pub struct ProvenBatch<'a> {
     pub batch: &'a FreshBatchRow,
 }
 
+/// Why the rows of a proof do not give back the batch it proves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ProvenBatchError {
+    /// The index is of another object than the one the proof names.
     #[error("the proof names object {named:?}, and the rows are of object {found:?}")]
     WrongSource {
+        /// The object the proof names.
         named: FreshObjectId,
+        /// The object the index is of.
         found: FreshObjectId,
     },
+    /// No batch of the partition starts at the proof's position.
     #[error("no batch of namespace {namespace} starts at {position} of the source object")]
-    NoBatch { namespace: u64, position: u64 },
+    NoBatch {
+        /// The raw namespace of the partition.
+        namespace: u64,
+        /// The position the proof names in the source object.
+        position: u64,
+    },
+    /// The source object holds another incarnation of the partition.
     #[error(
         "the source object holds namespace {namespace} of revision {found}, and the proof is of revision {expected}"
     )]
     OtherIncarnation {
+        /// The raw namespace of the partition.
         namespace: u64,
+        /// The created revision of the partition the proof is of.
         expected: u64,
+        /// The created revision the source object holds.
         found: u64,
     },
+    /// The proof and the batch row count different numbers of messages.
     #[error("the proof counts {proof} messages, and the batch row {batch}")]
-    MessageCount { proof: u32, batch: u32 },
+    MessageCount {
+        /// Messages the proof counts.
+        proof: u32,
+        /// Messages the batch row counts.
+        batch: u32,
+    },
+    /// The batch row's producer does not fit a batch header.
     #[error("the batch row's producer is outside what a batch header carries")]
     InvalidProducer,
+    /// The rebuilt placed batch is not the one the proof covers.
     #[error("the rebuilt placed batch has checksum {rebuilt:#018x}, and the proof {proven:#018x}")]
-    ChecksumMismatch { rebuilt: u64, proven: u64 },
+    ChecksumMismatch {
+        /// Checksum of the rebuilt placed batch.
+        rebuilt: u64,
+        /// Checksum the proof carries.
+        proven: u64,
+    },
 }
 
 impl<'a> ProvenBatch<'a> {
@@ -178,6 +205,10 @@ impl TryFrom<ProvenBatch<'_>> for PlacedBatch {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::Bytes;

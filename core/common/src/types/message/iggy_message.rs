@@ -103,7 +103,7 @@ pub const MAX_USER_HEADERS_SIZE: u32 = 100 * 1000;
 ///     .build()
 ///     .unwrap();
 /// ```
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, PartialEq, Eq, Default)]
 pub struct IggyMessage {
     /// Message metadata
     pub header: IggyMessageHeader,
@@ -161,19 +161,25 @@ impl IggyMessage {
     ///     .unwrap();
     /// ```
     #[builder]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a public signature of a published crate"
+    )]
     pub fn new(
         id: Option<u128>,
         payload: Bytes,
         user_headers: Option<BTreeMap<HeaderKey, HeaderValue>>,
     ) -> Result<Self, IggyError> {
-        if payload.len() > MAX_PAYLOAD_SIZE as usize {
-            return Err(IggyError::TooBigMessagePayload);
-        }
+        let payload_length = u32::try_from(payload.len())
+            .ok()
+            .filter(|length| *length <= MAX_PAYLOAD_SIZE)
+            .ok_or(IggyError::TooBigMessagePayload)?;
 
         let wire_headers = user_headers.as_ref().map(user_headers_to_wire);
         let user_headers_length = wire_headers
             .as_ref()
-            .map_or(0, |w| w.as_bytes().len() as u32);
+            .map_or(Ok(0), |w| u32::try_from(w.as_bytes().len()))
+            .map_err(|_| IggyError::TooBigUserHeaders)?;
 
         if user_headers_length > MAX_USER_HEADERS_SIZE {
             return Err(IggyError::TooBigUserHeaders);
@@ -186,30 +192,35 @@ impl IggyMessage {
             timestamp: 0,
             origin_timestamp: IggyTimestamp::now().as_micros(),
             user_headers_length,
-            payload_length: payload.len() as u32,
+            payload_length,
             reserved: 0,
         };
-
-        let user_headers = wire_headers.map(|w| w.into_bytes());
 
         Ok(Self {
             header,
             payload,
-            user_headers,
+            user_headers: wire_headers.map(iggy_binary_protocol::WireUserHeaders::into_bytes),
         })
     }
 }
 
 impl IggyMessage {
-    /// Gets the user headers as a typed BTreeMap.
+    /// Gets the user headers as a typed `BTreeMap`.
     ///
-    /// This method parses the binary header data into a typed BTreeMap for easy access.
+    /// This method parses the binary header data into a typed `BTreeMap` for easy access.
     ///
     /// # Returns
     ///
     /// * `Ok(Some(BTreeMap))` - Successfully parsed headers
     /// * `Ok(None)` - No headers present
     /// * `Err(IggyError)` - Error parsing headers
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderKind`] for an unknown kind code, and
+    /// [`IggyError::InvalidHeaderKey`] or [`IggyError::InvalidHeaderValue`] for a
+    /// field that does not fit its kind. Headers that do not decode at all count
+    /// as absent and log a warning.
     ///
     /// # Examples
     ///
@@ -266,6 +277,13 @@ impl IggyMessage {
     /// * `Ok(None)` - User header not found or no user headers present
     /// * `Err(IggyError)` - Error accessing user headers
     ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderKind`] for an unknown kind code, and
+    /// [`IggyError::InvalidHeaderKey`] or [`IggyError::InvalidHeaderValue`] for a
+    /// field that does not fit its kind. Headers that do not decode at all count
+    /// as absent and log a warning.
+    ///
     /// # Examples
     ///
     /// ```
@@ -304,6 +322,13 @@ impl IggyMessage {
     /// * `Ok(false)` - User header doesn't exist or user headers couldn't be parsed
     /// * `Err(IggyError)` - Error accessing user headers
     ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidHeaderKind`] for an unknown kind code, and
+    /// [`IggyError::InvalidHeaderKey`] or [`IggyError::InvalidHeaderValue`] for a
+    /// field that does not fit its kind. Headers that do not decode at all count
+    /// as absent and log a warning.
+    ///
     /// # Examples
     ///
     /// ```
@@ -337,6 +362,10 @@ impl IggyMessage {
     /// * `Ok(String)` - Successfully converted payload to string
     /// * `Err(IggyError)` - Payload is not valid UTF-8
     ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidUtf8`] when the payload is not UTF-8.
+    ///
     /// # Examples
     ///
     /// ```
@@ -353,6 +382,7 @@ impl IggyMessage {
         String::from_utf8(self.payload.to_vec()).map_err(|_| IggyError::InvalidUtf8)
     }
 
+    /// The encoded message: the header, the payload, then the user headers.
     pub fn to_bytes(&self) -> Bytes {
         let mut bytes = BytesMut::with_capacity(self.get_size_bytes().as_bytes_usize());
         self.header.write_to(&mut bytes);
@@ -363,6 +393,20 @@ impl IggyMessage {
         bytes.freeze()
     }
 
+    /// Decodes a message from the layout of [`Self::to_bytes`]. The payload
+    /// and the user headers are slices of `bytes`, and bytes after them are
+    /// ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`IggyError::InvalidCommand`] for a short header,
+    /// [`IggyError::InvalidReservedField`] for a reserved field that is not 0,
+    /// [`IggyError::CannotReadMessagePayload`] for a short payload, and
+    /// [`IggyError::InvalidHeaderValue`] for short user headers.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "a public signature of a published crate"
+    )]
     pub fn from_bytes(bytes: Bytes) -> Result<Self, IggyError> {
         if bytes.len() < IGGY_MESSAGE_HEADER_SIZE {
             return Err(IggyError::InvalidCommand);
@@ -391,22 +435,18 @@ impl IggyMessage {
             None
         };
 
-        #[cfg(debug_assertions)]
-        {
-            assert_eq!(
-                user_headers.as_ref().map(|h| h.len()).unwrap_or(0),
-                header.user_headers_length as usize,
-                "user_headers.len() != header.user_headers_length"
-            );
+        debug_assert_eq!(
+            user_headers.as_ref().map_or(0, bytes::Bytes::len),
+            header.user_headers_length as usize,
+            "user_headers.len() != header.user_headers_length"
+        );
+        debug_assert_eq!(
+            payload.len(),
+            header.payload_length as usize,
+            "payload.len() != header.payload_length"
+        );
 
-            assert_eq!(
-                payload.len(),
-                header.payload_length as usize,
-                "payload.len() != header.payload_length"
-            )
-        }
-
-        Ok(IggyMessage {
+        Ok(Self {
             header,
             payload,
             user_headers,
@@ -468,7 +508,7 @@ impl Sizeable for IggyMessage {
     fn get_size_bytes(&self) -> IggyByteSize {
         let message_header_len = IGGY_MESSAGE_HEADER_SIZE;
         let payload_len = self.payload.len();
-        let user_headers_len = self.user_headers.as_ref().map(|h| h.len()).unwrap_or(0);
+        let user_headers_len = self.user_headers.as_ref().map_or(0, bytes::Bytes::len);
 
         #[cfg(debug_assertions)]
         {
@@ -480,7 +520,7 @@ impl Sizeable for IggyMessage {
             assert_eq!(
                 payload_len, self.header.payload_length as usize,
                 "payload.len() != header.payload_length"
-            )
+            );
         }
 
         IggyByteSize::from((message_header_len + payload_len + user_headers_len) as u64)
@@ -494,6 +534,10 @@ impl From<IggyMessage> for Bytes {
 }
 
 impl From<String> for IggyMessage {
+    #[expect(
+        clippy::expect_used,
+        reason = "From has no error path, so a payload above MAX_PAYLOAD_SIZE panics"
+    )]
     fn from(s: String) -> Self {
         Self::builder()
             .payload(Bytes::from(s))
@@ -503,6 +547,10 @@ impl From<String> for IggyMessage {
 }
 
 impl From<&str> for IggyMessage {
+    #[expect(
+        clippy::expect_used,
+        reason = "From has no error path, so a payload above MAX_PAYLOAD_SIZE panics"
+    )]
     fn from(s: &str) -> Self {
         Self::builder()
             .payload(Bytes::from(s.to_owned()))
@@ -512,6 +560,10 @@ impl From<&str> for IggyMessage {
 }
 
 impl From<Vec<u8>> for IggyMessage {
+    #[expect(
+        clippy::expect_used,
+        reason = "From has no error path, so a payload above MAX_PAYLOAD_SIZE panics"
+    )]
     fn from(v: Vec<u8>) -> Self {
         Self::builder()
             .payload(Bytes::from(v))
@@ -521,6 +573,10 @@ impl From<Vec<u8>> for IggyMessage {
 }
 
 impl From<&[u8]> for IggyMessage {
+    #[expect(
+        clippy::expect_used,
+        reason = "From has no error path, so a payload above MAX_PAYLOAD_SIZE panics"
+    )]
     fn from(bytes: &[u8]) -> Self {
         Self::builder()
             .payload(Bytes::copy_from_slice(bytes))
@@ -552,24 +608,20 @@ impl Serialize for IggyMessage {
         let base64_payload = STANDARD.encode(&self.payload);
         state.serialize_field("payload", &base64_payload)?;
 
-        match self.user_headers.as_ref() {
-            Some(raw_bytes) => match self.user_headers_map() {
-                Ok(Some(map)) => {
-                    let entries: Vec<HeaderEntry> = map
-                        .into_iter()
-                        .map(|(key, value)| HeaderEntry { key, value })
-                        .collect();
-                    state.serialize_field("user_headers", &entries)?;
-                }
-                _ => {
-                    let base64_headers = STANDARD.encode(raw_bytes);
-                    state.serialize_field("user_headers", &base64_headers)?;
-                }
-            },
-            None => {
-                let empty: Vec<HeaderEntry> = Vec::new();
-                state.serialize_field("user_headers", &empty)?;
+        if let Some(raw_bytes) = self.user_headers.as_ref() {
+            if let Ok(Some(map)) = self.user_headers_map() {
+                let entries: Vec<HeaderEntry> = map
+                    .into_iter()
+                    .map(|(key, value)| HeaderEntry { key, value })
+                    .collect();
+                state.serialize_field("user_headers", &entries)?;
+            } else {
+                let base64_headers = STANDARD.encode(raw_bytes);
+                state.serialize_field("user_headers", &base64_headers)?;
             }
+        } else {
+            let empty: Vec<HeaderEntry> = Vec::new();
+            state.serialize_field("user_headers", &empty)?;
         }
 
         state.end()
@@ -609,8 +661,8 @@ impl<'de> Deserialize<'de> for IggyMessage {
                             header = Some(map.next_value()?);
                         }
                         "payload" => {
-                            let payload_str: String = map.next_value()?;
                             use base64::{Engine as _, engine::general_purpose::STANDARD};
+                            let payload_str: String = map.next_value()?;
                             let decoded = STANDARD.decode(payload_str.as_bytes()).map_err(|e| {
                                 de::Error::custom(format!("Failed to decode base64: {e}"))
                             })?;
@@ -635,13 +687,14 @@ impl<'de> Deserialize<'de> for IggyMessage {
                                     })?;
                                 let mut headers_map = BTreeMap::new();
                                 for entry in entries {
-                                    headers_map.insert(entry.key, entry.value);
+                                    let _: Option<HeaderValue> =
+                                        headers_map.insert(entry.key, entry.value);
                                 }
                                 user_headers = Some(headers_map);
                             }
                         }
                         _ => {
-                            let _ = map.next_value::<de::IgnoredAny>()?;
+                            let _: de::IgnoredAny = map.next_value()?;
                         }
                     }
                 }
@@ -649,16 +702,16 @@ impl<'de> Deserialize<'de> for IggyMessage {
                 let header = header.ok_or_else(|| de::Error::missing_field("header"))?;
                 let payload = payload.ok_or_else(|| de::Error::missing_field("payload"))?;
 
-                let user_headers_bytes = if let Some(raw) = raw_user_headers {
-                    Some(raw)
-                } else {
+                let user_headers_bytes = raw_user_headers.or_else(|| {
                     user_headers.map(|headers| user_headers_to_wire(&headers).into_bytes())
-                };
+                });
 
                 let user_headers_length = user_headers_bytes
                     .as_ref()
-                    .map(|h| h.len() as u32)
-                    .unwrap_or(0);
+                    .map_or(Ok(0), |h| u32::try_from(h.len()))
+                    .map_err(|_| {
+                        de::Error::custom("user headers are longer than u32::MAX bytes")
+                    })?;
 
                 let mut header = header;
                 header.user_headers_length = user_headers_length;
@@ -680,6 +733,11 @@ impl<'de> Deserialize<'de> for IggyMessage {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
 
@@ -859,7 +917,7 @@ mod tests {
         assert_eq!(original.payload, deserialized.payload);
 
         let headers_map = deserialized.user_headers_map().unwrap();
-        assert!(headers_map.map(|m| m.is_empty()).unwrap_or(true));
+        assert!(headers_map.is_none_or(|m| m.is_empty()));
     }
 
     #[test]

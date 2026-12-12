@@ -103,7 +103,8 @@ where
                 Err(_) => false,
             };
         if through_op == 0 && !installed_at_zero {
-            self.state_machines.reset();
+            self.restore_machines(None, through_op)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
             if self.partition_dir.is_some()
                 && let Err(error) = self.reclaim_retry_checkpoints(through_op).await
             {

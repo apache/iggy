@@ -36,8 +36,8 @@ enum UsingToken {
 impl Display for UsingToken {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
-            UsingToken::Value => write!(f, "--token"),
-            UsingToken::Name => write!(f, "--token-name"),
+            Self::Value => write!(f, "--token"),
+            Self::Name => write!(f, "--token-name"),
         }
     }
 }
@@ -51,15 +51,15 @@ struct TestLoginOptions {
 }
 
 impl TestLoginOptions {
-    fn new(token_name: String, using_token: UsingToken, server_address: String) -> Self {
+    fn new(token_name: &str, using_token: UsingToken, server_address: &str) -> Self {
         ensure_keyring_store();
         Self {
-            token_name: token_name.clone(),
+            token_name: token_name.to_owned(),
             token_value: None,
             using_token,
             keyring: Entry::new(
                 format!("{IGGY_SERVICE}:{server_address}").as_str(),
-                &token_name,
+                token_name,
             )
             .unwrap_or_else(|_| {
                 panic!(
@@ -88,7 +88,7 @@ impl IggyCmdTestCase for TestLoginOptions {
             .await;
         assert!(token.is_ok());
         let token = token.unwrap();
-        let token_value = token.token.clone();
+        let token_value = token.token;
         self.keyring
             .set_password(&token_value)
             .expect("Failed to set token");
@@ -112,7 +112,7 @@ impl IggyCmdTestCase for TestLoginOptions {
 
         if let Err(e) = self.keyring.delete_credential() {
             panic!("Failed to delete token from keyring due to {e}");
-        };
+        }
     }
 }
 
@@ -127,16 +127,16 @@ pub async fn should_be_successful() {
     let server_address = server_address.unwrap();
     iggy_cmd_test
         .execute_test(TestLoginOptions::new(
-            String::from("sample-token"),
+            &String::from("sample-token"),
             UsingToken::Value,
-            server_address.clone(),
+            &server_address.clone(),
         ))
         .await;
     iggy_cmd_test
         .execute_test(TestLoginOptions::new(
-            String::from("access-token"),
+            &String::from("access-token"),
             UsingToken::Name,
-            server_address,
+            &server_address,
         ))
         .await;
 }

@@ -22,6 +22,10 @@ use tokio::sync::{RwLock as TokioRwLock, RwLockReadGuard, RwLockWriteGuard};
 #[derive(Debug)]
 pub struct IggyTokioRwLock<T>(Arc<TokioRwLock<T>>);
 
+#[expect(
+    clippy::future_not_send,
+    reason = "tokio's RwLock makes the lock futures Send only for a T that is Send and Sync"
+)]
 impl<T> IggyRwLockFn<T> for IggyTokioRwLock<T> {
     type ReadGuard<'a>
         = RwLockReadGuard<'a, T>
@@ -33,7 +37,7 @@ impl<T> IggyRwLockFn<T> for IggyTokioRwLock<T> {
         T: 'a;
 
     fn new(data: T) -> Self {
-        IggyTokioRwLock(Arc::new(TokioRwLock::new(data)))
+        Self(Arc::new(TokioRwLock::new(data)))
     }
 
     async fn read<'a>(&'a self) -> Self::ReadGuard<'a>

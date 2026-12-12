@@ -43,13 +43,13 @@ const MAX_LEN: usize =
 /// What an admitted node keeps of its admission, so a restart needs no join secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinRecord {
-    pub configuration: Option<JoinVoters>,
-    pub cluster: u128,
-    pub operation_id: u64,
-    pub slot: u8,
-    pub storage_incarnation: StorageIncarnation,
-    pub endpoint: SocketAddr,
-    pub voters: Vec<(u8, SocketAddr)>,
+    pub(crate) configuration: Option<JoinVoters>,
+    pub(crate) cluster: u128,
+    pub(crate) operation_id: u64,
+    pub(crate) slot: u8,
+    pub(crate) storage_incarnation: StorageIncarnation,
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) voters: Vec<(u8, SocketAddr)>,
 }
 
 impl JoinRecord {

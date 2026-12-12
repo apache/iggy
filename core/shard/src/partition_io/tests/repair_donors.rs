@@ -130,7 +130,6 @@ async fn given_a_body_from_a_peer_outside_the_session_when_nothing_vouches_for_i
 /// proof walk removes the branch from the view's head down, and the old
 /// peer's late bodies and terminator change nothing.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_an_abandoned_branch_from_the_previous_peer_when_repair_rotates_should_never_splice_it()
  {
     const REPLICAS: u8 = 5;
@@ -397,7 +396,6 @@ fn probe_capturing_bus() -> (Rc<IggyMessageBus>, Rc<RefCell<Vec<RequestStartView
 /// and then received the history up to `head` through repair, in bodies stamped
 /// by an older view that the view's log does not vouch for. With `journaled`, it
 /// held that history before the adoption.
-#[allow(clippy::future_not_send)]
 async fn blank_head_backup(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
@@ -586,7 +584,6 @@ const STALE_SHAPE_NONCE: u128 = 1;
 /// [`STALE_SHAPE_VIEW`] at op 2 and learned commit 3 from its primary, with a
 /// repair session for op 3 against `peer`. Returns view 1's op 3, which the
 /// view replaced, and the op 3 the view's primary prepared.
-#[allow(clippy::future_not_send)]
 async fn requester_past_an_abandoned_op(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
@@ -653,7 +650,6 @@ async fn requester_past_an_abandoned_op(
 
 /// The primary of [`STALE_SHAPE_VIEW`] serves `committed` to the session
 /// `nonce`, which then commits it.
-#[allow(clippy::future_not_send)]
 async fn commit_from_primary(
     owner: &IoTestShard,
     namespace: IggyNamespace,

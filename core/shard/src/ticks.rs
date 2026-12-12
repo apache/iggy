@@ -28,6 +28,7 @@ use super::{
     split_local_actions, status_entry, superblock_wedged,
 };
 use crate::next_repair_peer;
+use crate::prepare_repair::PreparesRequest;
 
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
@@ -50,6 +51,7 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -63,8 +65,6 @@ where
     }
 
     /// Tick partition consensuses. Loop partitions. No partitions-plane journal.
-    #[allow(clippy::future_not_send)]
-    #[allow(clippy::too_many_lines)]
     /// Returns the commit fault that fenced a partition on this shard, if one
     /// has. The pump turns it into a server shutdown: a fenced partition is
     /// divergent from the cluster and can never advance again, so the tick
@@ -80,7 +80,9 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: crate::RestorableMetadataStm,
     {
+        self.tick_release_activation_partitions().await;
         let fatal = self.tick_partition_groups(namespace_scratch).await;
         // One batch per peer node for this shard tick, with the Commits of
         // both planes.
@@ -116,7 +118,7 @@ where
         }
         // The stop plans its checkpoints once, when it begins.
         if !self.shutting_down.get() {
-            partitions.queue_reload_checkpoints();
+            let _: usize = partitions.queue_reload_checkpoints();
         }
         if let Some(bytes_max) = partitions.wal_reload_bytes_max() {
             self.metrics.set_wal_reload_budget(bytes_max);
@@ -226,7 +228,6 @@ where
         self.partition_sleep_check_cursor.set(slot);
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     async fn tick_partition_groups(
         &self,
         namespace_scratch: &mut Vec<IggyNamespace>,
@@ -269,7 +270,7 @@ where
         // across the tick `.await`. The table walks in slot order, but the
         // sweep cursor resumes by namespace order, so the snapshot is sorted.
         // Ahead of the snapshot, so a requested partition starts this tick.
-        partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
+        let _: usize = partitions.request_queued_checkpoints(PARTITION_WALKS_PER_TICK_MAX);
         partitions.due_namespaces(self.ticks(), namespace_scratch);
         namespace_scratch.sort_unstable();
         self.metrics
@@ -278,891 +279,32 @@ where
         // spreads over every group instead of replaying the same prefix.
         rotate_sweep_to_cursor(namespace_scratch, self.partition_walk_cursor.get());
 
-        for namespace in namespace_scratch.iter() {
-            if let Some(partition) = partitions.get_by_ns(namespace) {
-                if partition.needs_offset_reservation_extension() {
-                    let _ = partition.extend_offset_reservation().await;
-                }
-                let _ = partition.persist_superblock_if_needed().await;
-                if partition.view_persist_pending() {
-                    partition.consensus().hold_peer_timeouts();
-                }
-            }
-            if let Some(partition) = partitions.get_io_owner(namespace)
-                && partition.needs_io_retry()
-            {
-                self.partition_io.retry(*namespace, partition.incarnation());
-            }
-        }
-
-        // These counts cover the visited partitions. They are exact, because
-        // a partition in a state that one of them counts never sleeps.
-        let mut persistence_metrics = partitions::PersistenceMetrics::default();
-        let mut untrusted_logs = 0usize;
-        let mut deadlocked_merges = 0usize;
-        let mut storage_recovering = 0usize;
-        let tick = self.ticks();
-        let mut warn_pace = self.recovery_wait_warn.get();
-        let first_sweep = warn_pace.logged_at.is_none();
-        let warning_due = warn_pace.admit(tick) && !first_sweep;
-        self.recovery_wait_warn.set(warn_pace);
-        if tick.is_multiple_of(PARKED_VOTE_EXPIRY_TICKS) {
-            let freed: usize = self
-                .parked_votes
-                .borrow_mut()
-                .extract_if(.., |_, vote| {
-                    tick.saturating_sub(vote.parked_at) >= PARKED_VOTE_EXPIRY_TICKS
-                })
-                .map(|(_, vote)| vote.footprint())
-                .sum();
-            self.parked_vote_bytes
-                .set(self.parked_vote_bytes.get() - freed);
-        }
-        let retired_nodes = self.bus.retired_nodes();
-        let mut awaiting_groups = 0usize;
-        let mut awaited_nodes = BTreeSet::new();
-        let mut record_awaited = |consensus: &VsrConsensus<B>| {
-            let awaited = consensus.recovery_view_awaited();
-            if awaited != 0 {
-                awaiting_groups += 1;
-                awaited_nodes.extend(
-                    (0..consensus.replica_count())
-                        .filter(|member| awaited & (1 << member) != 0)
-                        .map(|member| consensus.member_node(member)),
-                );
-            }
-        };
-        // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
-        // start in a frame handler show up in the count of the next sweep.
-        let mut view_changes_inflight = 0usize;
-        // The gauge counts the view changes that the limit skips too, so a
-        // group that lost its quorum stays visible.
-        let mut view_changes = 0usize;
-        let mut owing_retirement = 0usize;
-        // The replication gauges are scraped, not driven: once per report
-        // interval is enough.
-        let replication_due =
-            u128::from(self.ticks()).is_multiple_of(PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS);
-        for namespace in namespace_scratch.iter() {
-            if let Some(partition) = partitions.get_mut_by_ns(namespace) {
-                partition.expire_transfer_tails(
-                    self.ticks(),
-                    u64::from(repair_retry_ticks.max(1))
-                        * u64::from(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE),
-                );
-                partition.drive_persistence().await;
-                // The stop plans its checkpoints once, when it begins.
-                if !self.shutting_down.get()
-                    && let Some(delays) = partitions.checkpoint_delays()
-                    && let Some(trigger) = partition.take_due_checkpoint(self.ticks(), delays)
-                {
-                    partitions.enqueue_checkpoint(*namespace, trigger);
-                }
-                let consensus = partition.consensus();
-                consensus.note_retired_nodes(retired_nodes);
-                untrusted_logs += usize::from(consensus.has_untrusted_log());
-                deadlocked_merges += usize::from(consensus.merge_deadlocked());
-                storage_recovering += usize::from(consensus.is_storage_recovering());
-                if warning_due {
-                    record_awaited(consensus);
-                }
-                if partition.take_storage_recovery_exit() {
-                    let (stream_id, topic_id, partition_id) = (
-                        namespace.stream_id(),
-                        namespace.topic_id(),
-                        namespace.partition_id(),
-                    );
-                    let (replica, view) = (consensus.replica(), consensus.view());
-                    tracing::info!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace.inner(),
-                        stream_id,
-                        topic_id,
-                        partition_id,
-                        replica,
-                        view,
-                        "Partition {partition_id} of topic {topic_id} in stream {stream_id} left storage recovery in view {view}."
-                    );
-                }
-                view_changes_inflight += usize::from(consensus.view_change_in_flight());
-                view_changes += usize::from(consensus.status() == Status::ViewChange);
-                owing_retirement +=
-                    usize::from(replication_due && partition.owes_session_retirement());
-                if let Some(metrics) = partition.take_persistence_metrics() {
-                    persistence_metrics.queued_bytes += metrics.queued_bytes;
-                    persistence_metrics.in_flight_bytes += metrics.in_flight_bytes;
-                    persistence_metrics.checkpoints_pending += metrics.checkpoints_pending;
-                    persistence_metrics.completed_batches += metrics.completed_batches;
-                    persistence_metrics.batched_prepares += metrics.batched_prepares;
-                    persistence_metrics.group_commit_waits += metrics.group_commit_waits;
-                    persistence_metrics.completed_checkpoints += metrics.completed_checkpoints;
-                    persistence_metrics.failed_writes += metrics.failed_writes;
-                }
-            }
-        }
-        if let Some(shed) = partitions.shed_repair_rings() {
-            self.metrics.record_repair_ring_shed(&shed);
-        }
-        self.drive_replication(namespace_scratch).await;
-        self.metrics.record_persistence(&persistence_metrics);
-        self.metrics.set_checkpoint_queue(
-            partitions.checkpoint_queue_len(),
-            partitions.queued_checkpoints_in_flight(),
-        );
-        self.partition_io.record_metrics(&self.metrics);
-        self.metrics
-            .record_replica_reads(&self.bus.take_replica_read_stats());
-        self.metrics
-            .record_replica_link_stats(&self.bus.take_replica_link_stats());
-        self.metrics.set_partitions_untrusted_log(untrusted_logs);
-        self.metrics
-            .set_partitions_merge_deadlocked(deadlocked_merges);
-        self.metrics
-            .set_partitions_storage_recovering(storage_recovering);
-        if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
-            record_awaited(consensus);
-            let retired_by = consensus.retired_by();
-            if retired_by != 0 {
-                let node = consensus.replica();
-                let nodes: Vec<u8> = (0..consensus.replica_count())
-                    .filter(|member| retired_by & (1 << member) != 0)
-                    .collect();
-                if consensus.storage_empty() {
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        "Node {node} waits for nodes {nodes:?} to lift its retirement as a lost \
-                         voter."
-                    );
-                } else {
-                    tracing::error!(
-                        target: "shard",
-                        shard = self.id,
-                        "Nodes {nodes:?} retired node {node} as lost. Empty its data directory \
-                         and restart it to rejoin."
-                    );
-                }
-            }
-        }
-        if awaiting_groups > 0 {
-            let node = self.partition_consensus.self_replica_id;
-            let nodes: Vec<u8> = awaited_nodes.into_iter().collect();
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                awaiting_groups,
-                "Node {node} waits for nodes {nodes:?} to confirm its restart of \
-                     {awaiting_groups} groups on this shard before they rejoin."
-            );
-        }
-        if replication_due {
-            // Counted once for the cluster, so a partition whose primary is down
-            // or stepped down is not left to a node that no longer leads it.
-            let replication = self.primary_rebalance.borrow().partition_replication();
-            self.metrics.set_partition_replication(
-                replication.under_replicated,
-                replication.below_write_quorum,
-            );
-            self.metrics
-                .set_partitions_owing_retirement(owing_retirement);
-        }
-
-        // Repair sessions this sweep has opened, against
-        // `PARTITION_REPAIR_ARMS_PER_TICK_MAX`.
-        let mut repair_arms = 0usize;
-        // Heartbeat votes this sweep has cast, against
-        // `PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`.
-        let mut view_change_votes = 0usize;
-        let mut view_change_votes_held = 0usize;
-        // Commit walks this sweep has run, against
-        // `PARTITION_WALKS_PER_TICK_MAX`.
-        let mut walks = 0usize;
-        // First group the WALK budget turned away, which becomes the next
-        // sweep's starting point. Recorded per SWEEP, not per group: the cursor
-        // only has to name where the budget ran out, and every group after it
-        // is reached on the next pass by the rotation above.
-        //
-        // The walk cap alone, because only its eligible set regenerates: a
-        // walked group is walk-stalled again on the next produce, so a fixed
-        // start would re-spend the budget on the same prefix forever. An ARMED
-        // group leaves the gap-stopped set for the life of its session, so the
-        // arm cap drains its own queue in namespace order with no cursor, and
-        // letting an arm deferral move this one would pull the walk's resume
-        // point backwards and break the `ceil(groups / cap)` bound below.
-        //
-        // It always advances: the walk budget is fresh at the group the sweep
-        // starts on, so the first group can never be the deferred one, and a
-        // cursor that stood still would re-skip the same tail forever.
-        let mut walk_cursor: Option<IggyNamespace> = None;
-
-        let mut fatal: Option<FatalCommit> = None;
-        for &namespace in namespace_scratch.iter() {
-            let Some(partition) = partitions.get_by_ns(&namespace) else {
-                if fatal.is_none() {
-                    fatal = partitions
-                        .get_io_owner(&namespace)
-                        .and_then(|owner| owner.fatal().cloned());
-                }
-                continue;
-            };
-            // Ahead of the fence check and every `continue` below: the count is
-            // the only record those prepares existed, and a partition that
-            // fences here never ticks again.
-            let gap_drops = partition.take_prepare_gap_drops();
-            if gap_drops > 0 {
-                self.metrics.record_partition_prepare_gap_drops(gap_drops);
-            }
-            let contradictions = partition.consensus().take_applied_log_contradictions();
-            if contradictions > 0 {
-                self.metrics
-                    .record_partition_applied_log_contradictions(contradictions);
-            }
-            // A fenced partition must not tick: its consensus would emit
-            // view-scoped sends for a log the cluster has already passed.
-            if let Some(fault) = partition.fatal() {
-                if fatal.is_none() {
-                    fatal = Some(fault.clone());
-                }
-                continue;
-            }
-            // Same bound the metadata plane fail-stops on, applied per group,
-            // and it exits the NODE rather than fencing the group: a partition
-            // whose superblock keeps refusing withholds every view-scoped send,
-            // and on a solo group refuses every append too, so it serves nothing
-            // while the process still reports healthy.
-            let superblock_failures = partition.superblock_write_failures();
-            if superblock_wedged(
-                superblock_failures,
-                self.superblock_wedged_fatal_failures.get(),
-            ) {
-                consensus::fatal(
-                    FatalReason::SuperblockWedged,
-                    &format!(
-                        "partition superblock persist failed {superblock_failures} consecutive \
-                         times for namespace {}, past the [cluster] \
-                         superblock_wedged_fatal_timeout window; exiting so a supervisor handles \
-                         the wedge instead of the replica limping fenced",
-                        namespace.inner()
-                    ),
-                );
-            }
-
-            let consensus = partition.consensus();
-            // Only while a view change is live. A `Normal` tick has no consumer:
-            // `start_election` records no DoViewChange, and every path that does
-            // either refreshes at its own call site (the SVC and DVC handlers,
-            // still `Normal` at that point) or runs in `ViewChange`.
-            //
-            // Ungated, this rebuilt a 128-entry window every 10 ms per advancing
-            // partition: a linear `header_by_op` scan per entry plus 32 KiB.
-            if consensus.status() != Status::Normal {
-                refresh_partition_dvc_suffix(partition);
-            }
-            partition.ensure_materialization_recovery();
-            let grid_tick = consensus
-                .heartbeat_schedule()
-                .is_grid_tick(self.shard_ticks.get());
-            let vote_held = view_change_votes >= PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
-                || view_changes_inflight >= PARTITION_VIEW_CHANGES_INFLIGHT_MAX;
-            let voted_before = consensus.votes_to_leave_view();
-            let history_fenced = partition.history_writes_pending();
-            let actions = consensus.tick_with_grid(
-                PlaneKind::Partitions,
-                history_fenced,
-                grid_tick,
-                vote_held,
-            );
-            view_change_votes += usize::from(!voted_before && consensus.votes_to_leave_view());
-            view_change_votes_held +=
-                usize::from(vote_held && !history_fenced && consensus.heartbeat_timed_out());
-            partition.ensure_materialization_recovery();
-            // The tick emits view-scoped sends (heartbeats, view-change
-            // retransmits), so it persists first like every dispatch site;
-            // it is also what retries a persist an earlier site withheld on.
-            let (local_actions, wire_actions) = split_local_actions(actions);
-            // Locals to the partition dispatcher only; see the view-change
-            // sites for the rationale.
-            dispatch_partition_journal_actions(consensus, partition, &local_actions).await;
-            dispatch_partition_wire_actions_batched::<B, _, MJ, _>(
-                consensus,
-                partition,
-                wire_actions,
-                Some(&self.commit_outbox),
-            )
+        self.persist_visited_partitions(namespace_scratch).await;
+        let (view_changes_inflight, view_changes) = self
+            .drive_visited_persistence(namespace_scratch, repair_retry_ticks)
             .await;
 
-            // Finish a view change whose quorum decided ahead of the local log.
-            self.advance_pending_partition_view(namespace).await;
-
-            // Stall retry: repair frames are fire-and-forget, so a lost
-            // frame (or a peer that went silent mid-stream) would leave the
-            // session armed forever with commit_min pinned below commit_max.
-            // Re-request the remaining window from the serving peer; the
-            // ingest path skips duplicates, so overlap is harmless.
-            let stalled = {
-                let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                    continue;
-                };
-                partition.retry_consumer_offset_reservations();
-                if partition.queued_requests_ready() {
-                    if walks < PARTITION_WALKS_PER_TICK_MAX {
-                        walks += 1;
-                        partition.resume_queued_requests().await;
-                    } else {
-                        walk_cursor.get_or_insert(namespace);
-                    }
-                }
-                if partition.needs_persistence_checkpoint() {
-                    if walks < PARTITION_WALKS_PER_TICK_MAX {
-                        walks += 1;
-                        if let Some(trigger) =
-                            partition.checkpoint_persistence(partitions.config()).await
-                        {
-                            self.metrics.record_checkpoint_start(trigger);
-                        }
-                    } else {
-                        walk_cursor.get_or_insert(namespace);
-                    }
-                }
-                // Entries that filled the window after its last proof re-drive
-                // nothing themselves once there is nothing left to fetch. A backup
-                // in a view change must not truncate what its DVC reported.
-                if consensus::repair_session_live(partition.consensus())
-                    && partition.view_fence_provable()
-                {
-                    if walks < PARTITION_WALKS_PER_TICK_MAX {
-                        walks += 1;
-                        partition.commit_journal(partitions.config()).await;
-                    } else {
-                        walk_cursor.get_or_insert(namespace);
-                    }
-                }
-                if let Some(fault) = partition.fatal() {
-                    if fatal.is_none() {
-                        fatal = Some(fault.clone());
-                    }
-                    continue;
-                }
-                let consensus_view = partition.consensus().view();
-                let commit_min = partition.consensus().commit_min();
-                // A primary-elect's merged-log session legitimately runs outside
-                // `Normal` (`request_partition_view_repair`). Same predicate as the
-                // two ingest sites, so the arming side and the ingest side cannot
-                // drift apart.
-                let session_live = consensus::repair_session_live(partition.consensus());
-                let repair_finished = partition.repair().is_some_and(|session| {
-                    if !session_live || consensus_view != session.view {
-                        return true;
-                    }
-                    // Floored at the LIVE commit point, like `complete_repair`:
-                    // committing past `commit_to_op` evicts exactly the suffix
-                    // headers this shape would look for, and ops at or below
-                    // `commit_min` are committed and applied, a monotone fact
-                    // the flush cannot erase.
-                    let fetch_complete = session.fetch_to_op <= session.commit_to_op
-                        || partition
-                            .log
-                            .journal()
-                            .inner
-                            .repaired_window_shape(
-                                session.commit_to_op.max(commit_min),
-                                session.fetch_to_op,
-                            )
-                            .complete;
-                    commit_min >= session.commit_to_op && fetch_complete
-                });
-                if repair_finished {
-                    partition.set_repair(None);
-                    partition.transfer_rearm = None;
-                    tracing::info!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace.inner(),
-                        commit_min,
-                        consensus_view,
-                        "partition journal repair completed or was superseded"
-                    );
-                    continue;
-                }
-                let proof_op = partition.consensus().view_log_repair_op();
-                let fetch_ready = partition.repair_fetch_ready();
-                let retry_due = partition.repair_mut().is_some_and(|session| {
-                    if !session_live || !fetch_ready {
-                        return false;
-                    }
-                    session.idle_ticks += 1;
-                    if !partition_repair_retry_due(
-                        session.requested_from,
-                        session.idle_ticks,
-                        repair_retry_ticks,
-                    ) {
-                        return false;
-                    }
-                    session.idle_ticks = 0;
-                    true
-                });
-                // A pending proof names the hole to fetch. Otherwise the held run,
-                // not `commit_min`, marks progress: a fenced commit point cannot
-                // move until the whole window is held.
-                let pull_from = retry_due.then(|| partition.repair_pull_from()).flatten();
-                let due = partition
-                    .repair_mut()
-                    .filter(|_| retry_due)
-                    .and_then(|session| {
-                        let floor_pending = session.floor.is_some_and(|floor| floor > commit_min);
-                        let from_op = match proof_op {
-                            Some(op) => op,
-                            // A fully resident window puts a floor-held pull past
-                            // `fetch_to_op`, yet only a `RepairDone` concludes that
-                            // session, completing or refusing it. Asking again for
-                            // the last op draws one, and keeps the stall budget able
-                            // to rotate off a dead peer.
-                            None if floor_pending => pull_from?.min(session.fetch_to_op),
-                            None => pull_from?,
-                        };
-                        session.from_op = from_op;
-                        session.requested_from = Some(from_op);
-                        if proof_op.is_none() && from_op > session.fetch_to_op {
-                            return None;
-                        }
-                        Some((session.peer, session.nonce, from_op, session.fetch_to_op))
-                    });
-                // A session pins its peer and fences every arming site while it
-                // stands, so a peer that cannot answer wedges the group harder
-                // than having no session at all -- and the gap-stopped-primary
-                // rotation above can pick a peer that is simply down. Past the
-                // budget the session is dropped and re-armed one step around
-                // the ring with a fresh budget, until the ring is spent
-                // (`spent_repair_ring_transfer_peer`); an ordinary lost frame
-                // is re-requested long before that.
-                //
-                // A resident next op leaves progress to the walk backstop
-                // below, or to the I/O lane while a commit is pending. The
-                // re-request then starts at an op this journal holds, so a
-                // correct peer can have nothing new to send, and a charge
-                // would rotate a served session away while this replica's own
-                // walk stalls.
-                due.map(|stalled| {
-                    let walk_owns_progress = group_is_walk_stalled(&partition_gap_probe(partition));
-                    (
-                        stalled,
-                        !walk_owns_progress && partition.burn_repair_attempt(),
-                    )
-                })
-            };
-            if let Some(((peer, nonce, from_op, to_op), rotate)) = stalled
-                && from_op <= to_op
-            {
-                if rotate
-                    && let Some(primary) = partitions
-                        .get_by_ns(&namespace)
-                        .and_then(spent_repair_ring_transfer_peer)
-                {
-                    let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                        continue;
-                    };
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace.inner(),
-                        peer = primary,
-                        from_op,
-                        to_op,
-                        rotations = partition.repair_rotations(),
-                        "partition repair stalled past the ring budget; converting to state transfer"
-                    );
-                    partition.consensus().begin_state_transfer_await();
-                    self.arm_partition_transfer(partition, primary).await;
-                    continue;
-                }
-                if rotate {
-                    let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                        continue;
-                    };
-                    let consensus = partition.consensus();
-                    let next_peer = if consensus.is_learner() {
-                        next_repair_peer(consensus.replica(), peer, consensus.replica_count())
-                    } else {
-                        next_stalled_repair_peer(consensus, peer)
-                    };
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace.inner(),
-                        peer,
-                        next_peer,
-                        from_op,
-                        to_op,
-                        "partition repair stalled past its retry budget; re-arming from \
-                         another replica"
-                    );
-                    partition.set_repair(None);
-                    // A parked view change re-arms from the merged log's senders,
-                    // not around the cluster ring:
-                    // `maybe_request_partition_repair` refuses outside `Normal`,
-                    // and a replica that never named the op answers `RangeEvicted`
-                    // for a range it never held.
-                    if partition.consensus().is_primary_elect() {
-                        self.request_partition_view_repair(partition, from_op, to_op, Some(peer))
-                            .await;
-                        continue;
-                    }
-                    if next_peer == peer {
-                        // The ring had nobody else to offer (a solo group, or a
-                        // two-replica group whose only peer is the one that
-                        // went quiet). Dropping the session is still the right
-                        // move: it unfences the detector, which re-arms after
-                        // its debounce and logs the state each interval.
-                        continue;
-                    }
-                    // The last recount or arming site counted this session.
-                    // Keep its slot until the ring is spent; rings that cannot
-                    // convert must then leave capacity for waiting groups.
-                    let consensus = partition.consensus();
-                    let other_replicas =
-                        u32::from(consensus.replica_count()) - u32::from(!consensus.is_learner());
-                    if partition.repair_rotations().saturating_add(1) < other_replicas {
-                        self.partition_repairs_inflight
-                            .set(self.partition_repairs_inflight.get().saturating_sub(1));
-                    }
-                    if self
-                        .maybe_request_partition_repair(partition, next_peer)
-                        .await
-                    {
-                        partition.note_repair_rotation();
-                    }
-                    continue;
-                }
-                tracing::info!(
-                    target: "shard",
-                    shard = self.id,
-                    namespace_raw = namespace.inner(),
-                    from_op,
-                    to_op,
-                    peer,
-                    "partition repair stalled; re-requesting remaining window"
-                );
-                self.send_request_prepares(
-                    partition.consensus(),
-                    peer,
-                    nonce,
-                    from_op,
-                    to_op,
-                    namespace.inner(),
-                    partition.created_revision(),
-                    partition.note_proof_walk_request(),
-                )
-                .await;
-            }
-
-            // Level-triggered gap detector. Every other partition arming site
-            // is edge-triggered and the edges are starvable: the commit-heartbeat
-            // backstop needs `CommitOutcome::Advanced`, and a follower has
-            // already advanced `commit_max` from each prepare header in
-            // `replicate_preflight` before the gap check dropped the prepare, so
-            // under produce load the heartbeat lands as `Accepted` and the gap
-            // wedges until an unrelated view change. Those edges stay the fast
-            // path; this is the ~1s floor under them.
-            //
-            // Runs entirely on the shared borrow: the in-flight scan below reads
-            // every partition on the shard, so it must not run under a `&mut`,
-            // and `gap_ticks` is a `Cell` for exactly that reason.
-            let (walk_stalled, arm_peer) = {
-                let Some(partition) = partitions.get_by_ns(&namespace) else {
-                    continue;
-                };
-                let probe = partition_gap_probe(partition);
-                // A fenced walk takes only the recovered committed prefix; the
-                // proof, re-driven by repair and the anchor, releases the rest.
-                let walk_stalled = !partition.has_pending_commit()
-                    && group_is_walk_stalled(&probe)
-                    && (!partition.view_fenced() || partition.recovered_prefix_pending());
-                // The RATE cap only. The concurrency cap lives in the arm fn,
-                // which is the funnel every arming site goes through; resolved
-                // before the debounce either way, so a refusal keeps the group
-                // due rather than spending its arm.
-                let may_arm = group_is_gap_stopped(&probe)
-                    && repair_arms < PARTITION_REPAIR_ARMS_PER_TICK_MAX;
-                let mut gap_ticks = partition.gap_ticks.get();
-                let verdict =
-                    drive_group_gap_debounce(&probe, &mut gap_ticks, gap_debounce_ticks, may_arm);
-                partition.gap_ticks.set(gap_ticks);
-                let arm_peer = match verdict {
-                    GapArm::NotDue | GapArm::Deferred => None,
-                    GapArm::Arm => {
-                        let consensus = partition.consensus();
-                        let peer = gap_repair_peer(
-                            consensus.replica(),
-                            consensus.replica_count(),
-                            consensus.primary_hint(),
-                        );
-                        if peer.is_none() {
-                            // Restart the debounce so this repeats at its
-                            // interval rather than every tick.
-                            partition.gap_ticks.set(0);
-                            tracing::warn!(
-                                target: "shard",
-                                shard = self.id,
-                                namespace_raw = namespace.inner(),
-                                commit_min = probe.commit_min,
-                                commit_max = probe.commit_max,
-                                "partition is gap-stopped below its own commit frontier with no \
-                                 peer to repair from"
-                            );
-                        }
-                        peer
-                    }
-                };
-                (walk_stalled, arm_peer)
-            };
-            if let Some(peer) = arm_peer {
-                let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                    continue;
-                };
-                // Logged by `maybe_request_partition_repair` at info, with the
-                // same fields plus the window it settled on. A refusal there
-                // (the concurrency cap, or a guard the probe cannot see) spends
-                // no rate budget and leaves the debounce satisfied, so the group
-                // is due again next pass.
-                if self.maybe_request_partition_repair(partition, peer).await {
-                    repair_arms += 1;
-                }
-            }
-
-            // Capped like the repair arm, and for the same reason: a node-wide
-            // rejoin leaves every group on the shard walk-stalled in the same
-            // tick, and each walk reaches a segment flush. Undebounced, though
-            // -- the predicate guarantees the walk finds at least the next op,
-            // so it cannot spin: `group_is_walk_stalled` reads residency off
-            // `op_to_storage_offset` while the walk reads `headers`, and those
-            // two are written and cleared together (see `Journal::holds_op`), so
-            // a group the predicate admits has an op for the walk to take.
-            if walk_stalled {
-                if walks >= PARTITION_WALKS_PER_TICK_MAX {
-                    // Deferred, not dropped: this group becomes the next
-                    // sweep's starting point, so a shard with more owed walks
-                    // than budget drains them round-robin. Without the cursor
-                    // the leading groups would take the whole budget every
-                    // pass and the tail would keep its committed ops resident
-                    // indefinitely.
-                    walk_cursor.get_or_insert(namespace);
-                } else {
-                    let config = partitions.config();
-                    let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                        continue;
-                    };
-                    let consensus = partition.consensus();
-                    // Debug, not info: an in-flight repair journals bodies
-                    // without walking them, so this is the steady state for the
-                    // whole duration of a rejoin and would be one line per group
-                    // per tick.
-                    tracing::debug!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace.inner(),
-                        commit_min = consensus.commit_min(),
-                        commit_max = consensus.commit_max(),
-                        "partition commit walk parked over resident committed ops; resuming"
-                    );
-                    partition.commit_journal(config).await;
-                    walks += 1;
-                    // Re-read, because the aggregate above was sampled BEFORE
-                    // this walk: a local commit failure fences the partition
-                    // here, and reporting the stale verdict would let the pump
-                    // keep serving a divergent replica until the next tick
-                    // noticed.
-                    if let Some(fault) = partition.fatal() {
-                        if fatal.is_none() {
-                            fatal = Some(fault.clone());
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            // A fence with no anchor stays shut until the view's primary names the
-            // header above it; ask again rather than wait for the next prepare.
-            if let Some(partition) = partitions.get_mut_by_ns(&namespace)
-                && !partition
-                    .consensus()
-                    .is_primary_for_view(partition.consensus().view())
-                // The answer would re-adopt the view and drop the live repair session.
-                && !partition.consensus().view_log_unproven()
-                && partition.view_fence_probe_due(self.repair_retry_ticks.get())
-            {
-                // A probe promises nothing about this replica's view, so it skips the
-                // superblock gate, which cannot certify while the fence holds the
-                // WAL back.
-                let consensus = partition.consensus();
-                let probe = [VsrAction::SendRequestStartView {
-                    view: consensus.view(),
-                    group: consensus.group(),
-                }];
-                dispatch_vsr_actions::<B, _, MJ>(consensus, None, &probe).await;
-            }
-
-            // Transfer stall retry: descriptor and chunk frames are
-            // fire-and-forget, so a lost one must not wedge the session (and
-            // the rejoin behind it) forever. Budget-bounded: a peer that died
-            // mid-transfer is abandoned back to journal repair, which
-            // re-targets the current primary.
-            let mut prefix_read_expired = false;
-            let mut reuse_scan_expired = false;
-            let mut local_work_landed = false;
-            let mut local_work_keepalive = None;
-            let transfer_stalled = {
-                let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                    continue;
-                };
-                partition.transfer_mut().and_then(|session| {
-                    session.idle_ticks += 1;
-                    // A nonce-preserving retry renews the same pinned offer
-                    // while this node validates or syncs its local files.
-                    if session.target_accepted
-                        && (session.scan.is_some()
-                            || session.spill.is_some()
-                            || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
-                        && session.idle_ticks.is_multiple_of(repair_retry_ticks.max(1))
-                    {
-                        local_work_keepalive = Some((session.peer, session.nonce));
-                    }
-                    // Local work, not the peer, holds the pull, so a slow disk
-                    // burns no retry of the peer. Work that outlives its bound
-                    // is asked to stop, and the pull goes on once it lands. A
-                    // stopped prefix read thus frees its artifact buffer before
-                    // the pull fetches the whole artifact into a new one, and a
-                    // stopped reuse scan leaves the rest to the pull. Work that
-                    // landed resumes the pull here when no I/O turn did.
-                    if let Some(scan) = &session.scan {
-                        if scan.landed() {
-                            local_work_landed = true;
-                        } else if session.idle_ticks >= local_work_ticks_max && scan.stop() {
-                            reuse_scan_expired = true;
-                        }
-                        return None;
-                    }
-                    if let Some(spill) = &session.spill {
-                        local_work_landed = spill.work.landed();
-                        return None;
-                    }
-                    if let Some(PrefixSeed::Reading { read, .. }) = &session.seed {
-                        if read.landed() {
-                            local_work_landed = true;
-                        } else if session.idle_ticks >= local_work_ticks_max && read.stop() {
-                            prefix_read_expired = true;
-                        }
-                        return None;
-                    }
-                    if session.idle_ticks < repair_retry_ticks {
-                        return None;
-                    }
-                    session.idle_ticks = 0;
-                    Some((session.peer, session.nonce, session.target_accepted))
-                })
-            };
-            if reuse_scan_expired {
-                tracing::info!(
-                    target: "shard",
-                    shard = self.id,
-                    namespace_raw = namespace.inner(),
-                    "the reuse scan outlived its bound, so the pull fetches the segments \
-                     that it did not reuse"
-                );
-            }
-            if prefix_read_expired {
-                tracing::info!(
-                    target: "shard",
-                    shard = self.id,
-                    namespace_raw = namespace.inner(),
-                    "the local segment prefix read outlived its bound, so it is asked to \
-                     stop before the pull goes on"
-                );
-            }
-            if let Some((peer, nonce)) = local_work_keepalive
-                && let Some(partition) = partitions.get_by_ns(&namespace)
-            {
-                self.send_request_state_transfer(partition.consensus(), peer, nonce)
-                    .await;
-            }
-            if local_work_landed {
-                self.on_partition_transfer_progress(namespace.inner()).await;
-            }
-            if let Some((peer, nonce, target_accepted)) = transfer_stalled {
-                let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                    continue;
-                };
-                if partition.burn_transfer_attempt() {
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        namespace_raw = namespace.inner(),
-                        peer,
-                        "partition state transfer stalled past its retry budget; abandoning with a backed-off re-arm"
-                    );
-                    // Staging files are KEPT: a later attempt adopts every
-                    // segment whose manifest entry still matches. The shared
-                    // path charges the failure, rotates the peer and schedules
-                    // the re-arm.
-                    self.abandon_or_rearm_partition_transfer(partition, peer)
-                        .await;
-                } else if target_accepted {
-                    self.request_pending_partition_chunk(namespace.inner())
-                        .await;
-                } else {
-                    self.send_request_state_transfer(partition.consensus(), peer, nonce)
-                        .await;
-                }
-            }
-
-            // Scheduled transfer re-arm: count the backoff down and fire
-            // once nothing else recovered the partition in the meantime (a
-            // live session or an install owns the slot, so the pending
-            // entry is then dropped as superseded). A journal that holds every
-            // op through `commit_max` is recovered as well, by the live stream
-            // or by repair, and the commit walk owns the rest. That re-arm
-            // stands down at once, not at the end of its backoff: while it
-            // waits, every repair route stays closed, so a gap that opens
-            // meanwhile heals only through a transfer.
-            let rearm_peer = {
-                let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                    continue;
-                };
-                let journal_recovered = partition.transfer_rearm.is_some()
-                    && !partition.requires_state_transfer()
-                    && partition.held_through() >= partition.consensus().commit_max();
-                match partition.transfer_rearm.as_mut() {
-                    Some(pending) if pending.after_ticks > 0 && !journal_recovered => {
-                        pending.after_ticks -= 1;
-                        None
-                    }
-                    Some(pending) => {
-                        let peer = pending.peer;
-                        partition.transfer_rearm = None;
-                        (partition.transfer().is_none() && !journal_recovered).then_some(peer)
-                    }
-                    None => None,
-                }
-            };
-            if let Some(peer) = rearm_peer {
-                let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
-                    continue;
-                };
-                let consensus = partition.consensus();
-                match consensus.state_transfer_stage() {
-                    StateTransferStage::Idle => consensus.begin_state_transfer_await(),
-                    StateTransferStage::AwaitingTarget if consensus.is_learner() => {}
-                    _ => continue,
-                }
-                self.arm_partition_transfer(partition, peer).await;
-            }
+        let mut sweep = GroupSweep {
+            repair_retry_ticks,
+            gap_debounce_ticks,
+            local_work_ticks_max,
+            view_changes_inflight,
+            repair_arms: 0,
+            view_change_votes: 0,
+            view_change_votes_held: 0,
+            walks: 0,
+            walk_cursor: None,
+            fatal: None,
+        };
+        for &namespace in namespace_scratch.iter() {
+            self.tick_partition_group(namespace, &mut sweep).await;
         }
 
         // The first group the walk cap turned away is where the next sweep
         // enters the group set; a sweep that turned nobody away resets to the
         // front, since a stale cursor would keep re-entering at a point no cap
         // chose.
-        self.partition_walk_cursor.set(walk_cursor);
+        self.partition_walk_cursor.set(sweep.walk_cursor);
         // Count after every rotation, transfer abandonment and scheduled arm,
         // including paths that skip the rest of their partition's sweep.
         let mut repairs_live = 0usize;
@@ -1179,14 +321,14 @@ where
         }
         self.partition_repairs_inflight.set(repairs_live);
         self.metrics
-            .set_partition_view_changes(view_changes, view_change_votes_held);
+            .set_partition_view_changes(view_changes, sweep.view_change_votes_held);
         for kind in ConsumerKind::ALL {
             self.metrics
                 .set_consumer_offsets_stranded(kind, stranded[kind.index()]);
         }
         self.publish_partition_views(namespace_scratch);
 
-        fatal
+        sweep.fatal
     }
 
     /// Queue each visited partition whose report to shard 0 changed, then send
@@ -1219,7 +361,7 @@ where
         let taken = queued.len().min(batch - removed);
         let mut views = Vec::new();
         let mut statuses: Vec<_> = retractions.range(..removed).copied().collect();
-        let mut previous = Vec::with_capacity(taken);
+        let mut rollback = Vec::with_capacity(taken);
         for namespace in queued.range(..taken) {
             // A removed partition left its retraction behind, and a namespace
             // created again queued itself, maybe twice: the first entry clears
@@ -1233,7 +375,7 @@ where
             let (view, status, next) = self.next_report(*namespace, partition, report.get());
             views.extend(view);
             statuses.extend(status);
-            previous.push((report, report.replace(next)));
+            rollback.push((report, report.replace(next)));
         }
         if !(views.is_empty() && statuses.is_empty())
             && let Err(error) = sender.try_send(ShardFrame::lifecycle(
@@ -1244,13 +386,13 @@ where
                 metrics::frame_drop_variant::PARTITION_PLACEMENT_VIEWS,
                 coordinator::classify_try_send_err(&error),
             );
-            for (report, previous) in previous {
+            for (report, previous) in rollback {
                 report.set(previous);
             }
             return;
         }
-        queued.drain(..taken);
-        retractions.drain(..removed);
+        drop(queued.drain(..taken));
+        drop(retractions.drain(..removed));
     }
 
     /// Queue `namespace` once shard 0 holds other than what it would report
@@ -1385,6 +527,1207 @@ where
                     sent.view,
                     0,
                 ));
+        }
+    }
+}
+
+/// The phases and per-group steps of `tick_partition_groups`, in the order
+/// the tick runs them.
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    SB: SuperblockStore,
+    T: ShardsTable,
+    MJ: JournalHandle,
+    <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    /// The first pass over the visited groups: extend an offset reservation
+    /// that runs low, drive a superblock write, hold the peer timeouts of a
+    /// group whose view is not durable yet, and queue a retry of the file
+    /// jobs of an owner that asks for one.
+    async fn persist_visited_partitions(&self, visited: &[IggyNamespace]) {
+        let partitions = self.plane.partitions();
+        for namespace in visited {
+            if let Some(partition) = partitions.get_by_ns(namespace) {
+                if partition.needs_offset_reservation_extension() {
+                    // A failure needs no handling here: the writer logs it and
+                    // backs off.
+                    let _: bool = partition.extend_offset_reservation().await;
+                }
+                // Drives the write only: `dispatch_partition_wire_actions_batched`
+                // reads the verdict before it sends.
+                let _: bool = partition.persist_superblock_if_needed().await;
+                if partition.view_persist_pending() {
+                    partition.consensus().hold_peer_timeouts();
+                }
+            }
+            if let Some(partition) = partitions.get_io_owner(namespace)
+                && partition.needs_io_retry()
+            {
+                self.partition_io.retry(*namespace, partition.incarnation());
+            }
+        }
+    }
+
+    /// The persistence pass over the visited groups: expire the parked votes
+    /// that are due, drive the persistence of each group and count its state,
+    /// then report the counts and warn about restarts and retirements that
+    /// wait for other nodes. Returns the view changes in flight and the
+    /// groups in a view change.
+    async fn drive_visited_persistence(
+        &self,
+        visited: &[IggyNamespace],
+        repair_retry_ticks: u32,
+    ) -> (usize, usize) {
+        let tick = self.ticks();
+        let mut warn_pace = self.recovery_wait_warn.get();
+        let first_sweep = warn_pace.logged_at.is_none();
+        let warning_due = warn_pace.admit(tick) && !first_sweep;
+        self.recovery_wait_warn.set(warn_pace);
+        if tick.is_multiple_of(PARKED_VOTE_EXPIRY_TICKS) {
+            let freed: usize = self
+                .parked_votes
+                .borrow_mut()
+                .extract_if(.., |_, vote| {
+                    tick.saturating_sub(vote.parked_at) >= PARKED_VOTE_EXPIRY_TICKS
+                })
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes
+                .set(self.parked_vote_bytes.get() - freed);
+        }
+        let mut pass = PersistencePass {
+            repair_retry_ticks,
+            retired_nodes: self.bus.retired_nodes(),
+            warning_due,
+            // The replication gauges are scraped, not driven: once per report
+            // interval is enough.
+            replication_due: u128::from(self.ticks())
+                .is_multiple_of(PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS),
+            persistence_metrics: partitions::PersistenceMetrics::default(),
+            untrusted_logs: 0,
+            deadlocked_merges: 0,
+            storage_recovering: 0,
+            awaiting_groups: 0,
+            awaited_nodes: BTreeSet::new(),
+            view_changes_inflight: 0,
+            view_changes: 0,
+            owing_retirement: 0,
+        };
+        for namespace in visited {
+            self.drive_group_persistence(namespace, &mut pass).await;
+        }
+        let view_changes = (pass.view_changes_inflight, pass.view_changes);
+        self.report_persistence_pass(visited, pass).await;
+        view_changes
+    }
+
+    /// Drive the persistence of the group `namespace` and count its state in
+    /// `pass`.
+    async fn drive_group_persistence(&self, namespace: &IggyNamespace, pass: &mut PersistencePass) {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions.get_mut_by_ns(namespace) else {
+            return;
+        };
+        partition.expire_transfer_tails(
+            self.ticks(),
+            u64::from(pass.repair_retry_ticks.max(1))
+                * u64::from(STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE),
+        );
+        partition.drive_persistence().await;
+        // The stop plans its checkpoints once, when it begins.
+        if !self.shutting_down.get()
+            && let Some(delays) = partitions.checkpoint_delays()
+            && let Some(trigger) = partition.take_due_checkpoint(self.ticks(), delays)
+        {
+            partitions.enqueue_checkpoint(*namespace, trigger);
+        }
+        let consensus = partition.consensus();
+        consensus.note_retired_nodes(pass.retired_nodes);
+        pass.untrusted_logs += usize::from(consensus.has_untrusted_log());
+        pass.deadlocked_merges += usize::from(consensus.merge_deadlocked());
+        pass.storage_recovering += usize::from(consensus.is_storage_recovering());
+        if pass.warning_due {
+            pass.record_awaited(consensus);
+        }
+        if partition.take_storage_recovery_exit() {
+            let (stream_id, topic_id, partition_id) = (
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+            );
+            let (replica, view) = (consensus.replica(), consensus.view());
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                stream_id,
+                topic_id,
+                partition_id,
+                replica,
+                view,
+                "Partition {partition_id} of topic {topic_id} in stream {stream_id} left storage recovery in view {view}."
+            );
+        }
+        pass.view_changes_inflight += usize::from(consensus.view_change_in_flight());
+        pass.view_changes += usize::from(consensus.status() == Status::ViewChange);
+        pass.owing_retirement +=
+            usize::from(pass.replication_due && partition.owes_session_retirement());
+        if let Some(metrics) = partition.take_persistence_metrics() {
+            pass.persistence_metrics.queued_bytes += metrics.queued_bytes;
+            pass.persistence_metrics.in_flight_bytes += metrics.in_flight_bytes;
+            pass.persistence_metrics.checkpoints_pending += metrics.checkpoints_pending;
+            pass.persistence_metrics.completed_batches += metrics.completed_batches;
+            pass.persistence_metrics.batched_prepares += metrics.batched_prepares;
+            pass.persistence_metrics.group_commit_waits += metrics.group_commit_waits;
+            pass.persistence_metrics.completed_checkpoints += metrics.completed_checkpoints;
+            pass.persistence_metrics.failed_writes += metrics.failed_writes;
+        }
+    }
+
+    /// Drive the replication of the visited groups, report what the
+    /// persistence pass counted, and warn about restarts and retirements
+    /// that wait for other nodes.
+    async fn report_persistence_pass(&self, visited: &[IggyNamespace], mut pass: PersistencePass) {
+        let partitions = self.plane.partitions();
+        if let Some(shed) = partitions.shed_repair_rings() {
+            self.metrics.record_repair_ring_shed(&shed);
+        }
+        self.drive_replication(visited).await;
+        self.metrics.record_persistence(&pass.persistence_metrics);
+        self.metrics.set_checkpoint_queue(
+            partitions.checkpoint_queue_len(),
+            partitions.queued_checkpoints_in_flight(),
+        );
+        self.partition_io.record_metrics(&self.metrics);
+        self.metrics
+            .record_replica_reads(&self.bus.take_replica_read_stats());
+        self.metrics
+            .record_replica_link_stats(&self.bus.take_replica_link_stats());
+        self.metrics
+            .set_partitions_untrusted_log(pass.untrusted_logs);
+        self.metrics
+            .set_partitions_merge_deadlocked(pass.deadlocked_merges);
+        self.metrics
+            .set_partitions_storage_recovering(pass.storage_recovering);
+        if pass.warning_due
+            && let Some(consensus) = &self.plane.metadata().consensus
+        {
+            pass.record_awaited(consensus);
+            let retired_by = consensus.retired_by();
+            if retired_by != 0 {
+                let node = consensus.replica();
+                let nodes: Vec<u8> = (0..consensus.replica_count())
+                    .filter(|member| retired_by & (1 << member) != 0)
+                    .collect();
+                if consensus.storage_empty() {
+                    tracing::warn!(
+                        target: "shard",
+                        shard = self.id,
+                        "Node {node} waits for nodes {nodes:?} to lift its retirement as a lost \
+                         voter."
+                    );
+                } else {
+                    tracing::error!(
+                        target: "shard",
+                        shard = self.id,
+                        "Nodes {nodes:?} retired node {node} as lost. Empty its data directory \
+                         and restart it to rejoin."
+                    );
+                }
+            }
+        }
+        let PersistencePass {
+            awaiting_groups,
+            awaited_nodes,
+            replication_due,
+            owing_retirement,
+            ..
+        } = pass;
+        if awaiting_groups > 0 {
+            let node = self.partition_consensus.self_replica_id;
+            let nodes: Vec<u8> = awaited_nodes.into_iter().collect();
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                awaiting_groups,
+                "Node {node} waits for nodes {nodes:?} to confirm its restart of \
+                     {awaiting_groups} groups on this shard before they rejoin."
+            );
+        }
+        if replication_due {
+            // Counted once for the cluster, so a partition whose primary is down
+            // or stepped down is not left to a node that no longer leads it.
+            let replication = self.primary_rebalance.borrow().partition_replication();
+            self.metrics.set_partition_replication(
+                replication.under_replicated,
+                replication.below_write_quorum,
+            );
+            self.metrics
+                .set_partitions_owing_retirement(owing_retirement);
+        }
+    }
+
+    /// One group's turn in the sweep of the tick. A step that ends the turn
+    /// early moves the sweep on to the next group.
+    async fn tick_partition_group(&self, namespace: IggyNamespace, sweep: &mut GroupSweep) {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions.get_by_ns(&namespace) else {
+            if sweep.fatal.is_none() {
+                sweep.fatal = partitions
+                    .get_io_owner(&namespace)
+                    .and_then(|owner| owner.fatal().cloned());
+            }
+            return;
+        };
+        self.record_dropped_prepares(partition);
+        // A fenced partition must not tick: its consensus would emit
+        // view-scoped sends for a log the cluster has already passed.
+        if let Some(fault) = partition.fatal() {
+            if sweep.fatal.is_none() {
+                sweep.fatal = Some(fault.clone());
+            }
+            return;
+        }
+        self.exit_on_wedged_superblock(namespace, partition);
+        self.tick_group_consensus(namespace, partition, sweep).await;
+        let ControlFlow::Continue(stalled) = self.stalled_repair(namespace, sweep).await else {
+            return;
+        };
+        if self
+            .retry_stalled_repair(namespace, stalled)
+            .await
+            .is_break()
+        {
+            return;
+        }
+        let ControlFlow::Continue(walk_stalled) = self.drive_gap_detector(namespace, sweep).await
+        else {
+            return;
+        };
+        if walk_stalled && self.resume_stalled_walk(namespace, sweep).await.is_break() {
+            return;
+        }
+        self.probe_view_fence(namespace).await;
+        let ControlFlow::Continue(transfer) = self.tick_transfer_session(namespace, sweep) else {
+            return;
+        };
+        if self
+            .retry_stalled_transfer(namespace, transfer)
+            .await
+            .is_break()
+        {
+            return;
+        }
+        self.rearm_scheduled_transfer(namespace).await;
+    }
+
+    /// Record the prepares that the gap check dropped and the applied-log
+    /// contradictions of the group. Ahead of the fence check and every early
+    /// end of the group's turn: the count is the only record those prepares
+    /// existed, and a partition that fences here never ticks again.
+    fn record_dropped_prepares(&self, partition: &IggyPartition<B, SB>) {
+        let gap_drops = partition.take_prepare_gap_drops();
+        if gap_drops > 0 {
+            self.metrics.record_partition_prepare_gap_drops(gap_drops);
+        }
+        let contradictions = partition.consensus().take_applied_log_contradictions();
+        if contradictions > 0 {
+            self.metrics
+                .record_partition_applied_log_contradictions(contradictions);
+        }
+    }
+
+    /// Same bound the metadata plane fail-stops on, applied per group, and it
+    /// exits the NODE rather than fencing the group: a partition whose
+    /// superblock keeps refusing withholds every view-scoped send, and on a
+    /// solo group refuses every append too, so it serves nothing while the
+    /// process still reports healthy.
+    fn exit_on_wedged_superblock(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) {
+        let superblock_failures = partition.superblock_write_failures();
+        if superblock_wedged(
+            superblock_failures,
+            self.superblock_wedged_fatal_failures.get(),
+        ) {
+            consensus::fatal(
+                FatalReason::SuperblockWedged,
+                &format!(
+                    "partition superblock persist failed {superblock_failures} consecutive \
+                     times for namespace {}, past the [cluster] \
+                     superblock_wedged_fatal_timeout window; exiting so a supervisor handles \
+                     the wedge instead of the replica limping fenced",
+                    namespace.inner()
+                ),
+            );
+        }
+    }
+
+    /// Tick the consensus of the group and dispatch what it emits, then finish
+    /// a view change whose quorum decided ahead of the local log.
+    async fn tick_group_consensus(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        sweep: &mut GroupSweep,
+    ) {
+        let consensus = partition.consensus();
+        // Only while a view change is live. A `Normal` tick has no consumer:
+        // `start_election` records no DoViewChange, and every path that does
+        // either refreshes at its own call site (the SVC and DVC handlers,
+        // still `Normal` at that point) or runs in `ViewChange`.
+        //
+        // Ungated, this rebuilt a 128-entry window every 10 ms per advancing
+        // partition: a linear `header_by_op` scan per entry plus 32 KiB.
+        if consensus.status() != Status::Normal {
+            refresh_partition_dvc_suffix(partition);
+        }
+        partition.ensure_materialization_recovery();
+        let grid_tick = consensus
+            .heartbeat_schedule()
+            .is_grid_tick(self.shard_ticks.get());
+        let vote_held = sweep.view_change_votes >= PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX
+            || sweep.view_changes_inflight >= PARTITION_VIEW_CHANGES_INFLIGHT_MAX;
+        let voted_before = consensus.votes_to_leave_view();
+        let history_fenced = partition.history_writes_pending();
+        let actions =
+            consensus.tick_with_grid(PlaneKind::Partitions, history_fenced, grid_tick, vote_held);
+        sweep.view_change_votes += usize::from(!voted_before && consensus.votes_to_leave_view());
+        sweep.view_change_votes_held +=
+            usize::from(vote_held && !history_fenced && consensus.heartbeat_timed_out());
+        partition.ensure_materialization_recovery();
+        // The tick emits view-scoped sends (heartbeats, view-change
+        // retransmits), so it persists first like every dispatch site;
+        // it is also what retries a persist an earlier site withheld on.
+        let (local_actions, wire_actions) = split_local_actions(actions);
+        // Locals to the partition dispatcher only; see the view-change
+        // sites for the rationale.
+        dispatch_partition_journal_actions(consensus, partition, &local_actions).await;
+        dispatch_partition_wire_actions_batched::<B, _, MJ, _>(
+            consensus,
+            partition,
+            wire_actions,
+            Some(&self.commit_outbox),
+        )
+        .await;
+
+        // Finish a view change whose quorum decided ahead of the local log.
+        self.advance_pending_partition_view(namespace).await;
+    }
+
+    /// Stall retry, first part: run the walks the group owes, drop a repair
+    /// session that finished or was superseded, and find the window of a
+    /// stalled session to request again, with whether to rotate its peer.
+    /// `Break` ends the group's turn.
+    ///
+    /// Repair frames are fire-and-forget, so a lost frame (or a peer that
+    /// went silent mid-stream) would leave the session armed forever with
+    /// `commit_min` pinned below `commit_max`. Re-request the remaining window
+    /// from the serving peer; the ingest path skips duplicates, so overlap is
+    /// harmless.
+    async fn stalled_repair(
+        &self,
+        namespace: IggyNamespace,
+        sweep: &mut GroupSweep,
+    ) -> ControlFlow<(), Option<(StalledRepairWindow, bool)>> {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+            return ControlFlow::Break(());
+        };
+        partition.retry_consumer_offset_reservations();
+        if partition.queued_requests_ready() {
+            if sweep.walks < PARTITION_WALKS_PER_TICK_MAX {
+                sweep.walks += 1;
+                partition.resume_queued_requests().await;
+            } else {
+                let _: &mut IggyNamespace = sweep.walk_cursor.get_or_insert(namespace);
+            }
+        }
+        if partition.needs_persistence_checkpoint() {
+            if sweep.walks < PARTITION_WALKS_PER_TICK_MAX {
+                sweep.walks += 1;
+                if let Some(trigger) = partition.checkpoint_persistence(partitions.config()).await {
+                    self.metrics.record_checkpoint_start(trigger);
+                }
+            } else {
+                let _: &mut IggyNamespace = sweep.walk_cursor.get_or_insert(namespace);
+            }
+        }
+        // Entries that filled the window after its last proof re-drive
+        // nothing themselves once there is nothing left to fetch. A backup
+        // in a view change must not truncate what its DVC reported.
+        if consensus::repair_session_live(partition.consensus()) && partition.view_fence_provable()
+        {
+            if sweep.walks < PARTITION_WALKS_PER_TICK_MAX {
+                sweep.walks += 1;
+                partition.commit_journal(partitions.config()).await;
+            } else {
+                let _: &mut IggyNamespace = sweep.walk_cursor.get_or_insert(namespace);
+            }
+        }
+        if let Some(fault) = partition.fatal() {
+            if sweep.fatal.is_none() {
+                sweep.fatal = Some(fault.clone());
+            }
+            return ControlFlow::Break(());
+        }
+        let consensus_view = partition.consensus().view();
+        let commit_min = partition.consensus().commit_min();
+        // A primary-elect's merged-log session legitimately runs outside
+        // `Normal` (`request_partition_view_repair`). Same predicate as the
+        // two ingest sites, so the arming side and the ingest side cannot
+        // drift apart.
+        let session_live = consensus::repair_session_live(partition.consensus());
+        let repair_finished = partition.repair().is_some_and(|session| {
+            if !session_live || consensus_view != session.view {
+                return true;
+            }
+            // Floored at the LIVE commit point, like `complete_repair`:
+            // committing past `commit_to_op` evicts exactly the suffix
+            // headers this shape would look for, and ops at or below
+            // `commit_min` are committed and applied, a monotone fact
+            // the flush cannot erase.
+            let fetch_complete = session.fetch_to_op <= session.commit_to_op
+                || partition
+                    .log
+                    .journal()
+                    .inner
+                    .repaired_window_shape(
+                        session.commit_to_op.max(commit_min),
+                        session.fetch_to_op,
+                    )
+                    .complete;
+            commit_min >= session.commit_to_op && fetch_complete
+        });
+        if repair_finished {
+            partition.set_repair(None);
+            partition.transfer_rearm = None;
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                commit_min,
+                consensus_view,
+                "partition journal repair completed or was superseded"
+            );
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(due_repair_retry(
+            partition,
+            session_live,
+            commit_min,
+            sweep.repair_retry_ticks,
+        ))
+    }
+
+    /// Stall retry, second part: convert a stalled session whose ring is spent
+    /// to a state transfer, re-arm one whose retry budget ran out from another
+    /// replica, or request the rest of its window again. `Break` ends the
+    /// group's turn.
+    async fn retry_stalled_repair(
+        &self,
+        namespace: IggyNamespace,
+        stalled: Option<(StalledRepairWindow, bool)>,
+    ) -> ControlFlow<()> {
+        if let Some(((peer, nonce, from_op, to_op), rotate)) = stalled
+            && from_op <= to_op
+        {
+            if rotate
+                && let Some(primary) = self
+                    .plane
+                    .partitions()
+                    .get_by_ns(&namespace)
+                    .and_then(spent_repair_ring_transfer_peer)
+            {
+                self.convert_stalled_repair(namespace, primary, from_op, to_op)
+                    .await;
+                return ControlFlow::Break(());
+            }
+            if rotate {
+                self.rotate_stalled_repair(namespace, peer, from_op, to_op)
+                    .await;
+                return ControlFlow::Break(());
+            }
+            let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                from_op,
+                to_op,
+                peer,
+                "partition repair stalled; re-requesting remaining window"
+            );
+            self.send_request_prepares(
+                partition.consensus(),
+                PreparesRequest {
+                    target: peer,
+                    nonce,
+                    from_op,
+                    to_op,
+                    namespace: namespace.inner(),
+                    partition_incarnation: partition.created_revision(),
+                    held_below_hole: partition.note_proof_walk_request(),
+                },
+            )
+            .await;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Convert a repair session that stalled past the ring budget to a state
+    /// transfer from `primary`.
+    async fn convert_stalled_repair(
+        &self,
+        namespace: IggyNamespace,
+        primary: u8,
+        from_op: u64,
+        to_op: u64,
+    ) {
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        tracing::warn!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            peer = primary,
+            from_op,
+            to_op,
+            rotations = partition.repair_rotations(),
+            "partition repair stalled past the ring budget; converting to state transfer"
+        );
+        partition.consensus().begin_state_transfer_await();
+        self.arm_partition_transfer(partition, primary).await;
+    }
+
+    /// Drop a repair session that stalled past its retry budget and re-arm it
+    /// from another replica than `peer`.
+    async fn rotate_stalled_repair(
+        &self,
+        namespace: IggyNamespace,
+        peer: u8,
+        from_op: u64,
+        to_op: u64,
+    ) {
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        let group_consensus = partition.consensus();
+        let next_peer = if group_consensus.is_learner() {
+            next_repair_peer(
+                group_consensus.replica(),
+                peer,
+                group_consensus.replica_count(),
+            )
+        } else {
+            next_stalled_repair_peer(group_consensus, peer)
+        };
+        tracing::warn!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            peer,
+            next_peer,
+            from_op,
+            to_op,
+            "partition repair stalled past its retry budget; re-arming from \
+             another replica"
+        );
+        partition.set_repair(None);
+        // A parked view change re-arms from the merged log's senders,
+        // not around the cluster ring:
+        // `maybe_request_partition_repair` refuses outside `Normal`,
+        // and a replica that never named the op answers `RangeEvicted`
+        // for a range it never held.
+        if partition.consensus().is_primary_elect() {
+            self.request_partition_view_repair(partition, from_op, to_op, Some(peer))
+                .await;
+            return;
+        }
+        if next_peer == peer {
+            // The ring had nobody else to offer (a solo group, or a
+            // two-replica group whose only peer is the one that
+            // went quiet). Dropping the session is still the right
+            // move: it unfences the detector, which re-arms after
+            // its debounce and logs the state each interval.
+            return;
+        }
+        // The last recount or arming site counted this session.
+        // Keep its slot until the ring is spent; rings that cannot
+        // convert must then leave capacity for waiting groups.
+        let consensus = partition.consensus();
+        let other_replicas =
+            u32::from(consensus.replica_count()) - u32::from(!consensus.is_learner());
+        if partition.repair_rotations().saturating_add(1) < other_replicas {
+            self.partition_repairs_inflight
+                .set(self.partition_repairs_inflight.get().saturating_sub(1));
+        }
+        if self
+            .maybe_request_partition_repair(partition, next_peer)
+            .await
+        {
+            partition.note_repair_rotation();
+        }
+    }
+
+    /// Level-triggered gap detector. Every other partition arming site is
+    /// edge-triggered and the edges are starvable: the commit-heartbeat
+    /// backstop needs `CommitOutcome::Advanced`, and a follower has already
+    /// advanced `commit_max` from each prepare header in `replicate_preflight`
+    /// before the gap check dropped the prepare, so under produce load the
+    /// heartbeat lands as `Accepted` and the gap wedges until an unrelated
+    /// view change. Those edges stay the fast path; this is the ~1s floor
+    /// under them. Returns whether the commit walk of the group is stalled
+    /// over resident committed ops. `Break` ends the group's turn.
+    async fn drive_gap_detector(
+        &self,
+        namespace: IggyNamespace,
+        sweep: &mut GroupSweep,
+    ) -> ControlFlow<(), bool> {
+        let partitions = self.plane.partitions();
+        // Runs entirely on the shared borrow: the in-flight scan below reads
+        // every partition on the shard, so it must not run under a `&mut`,
+        // and `gap_ticks` is a `Cell` for exactly that reason.
+        let (walk_stalled, arm_peer) = {
+            let Some(partition) = partitions.get_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            let probe = partition_gap_probe(partition);
+            // A fenced walk takes only the recovered committed prefix; the
+            // proof, re-driven by repair and the anchor, releases the rest.
+            let walk_stalled = !partition.has_pending_commit()
+                && group_is_walk_stalled(&probe)
+                && (!partition.view_fenced() || partition.recovered_prefix_pending());
+            // The RATE cap only. The concurrency cap lives in the arm fn,
+            // which is the funnel every arming site goes through; resolved
+            // before the debounce either way, so a refusal keeps the group
+            // due rather than spending its arm.
+            let may_arm = group_is_gap_stopped(&probe)
+                && sweep.repair_arms < PARTITION_REPAIR_ARMS_PER_TICK_MAX;
+            let mut gap_ticks = partition.gap_ticks.get();
+            let verdict =
+                drive_group_gap_debounce(&probe, &mut gap_ticks, sweep.gap_debounce_ticks, may_arm);
+            partition.gap_ticks.set(gap_ticks);
+            let arm_peer = match verdict {
+                GapArm::NotDue | GapArm::Deferred => None,
+                GapArm::Arm => {
+                    let consensus = partition.consensus();
+                    let peer = gap_repair_peer(
+                        consensus.replica(),
+                        consensus.replica_count(),
+                        consensus.primary_hint(),
+                    );
+                    if peer.is_none() {
+                        // Restart the debounce so this repeats at its
+                        // interval rather than every tick.
+                        partition.gap_ticks.set(0);
+                        tracing::warn!(
+                            target: "shard",
+                            shard = self.id,
+                            namespace_raw = namespace.inner(),
+                            commit_min = probe.commit_min,
+                            commit_max = probe.commit_max,
+                            "partition is gap-stopped below its own commit frontier with no \
+                             peer to repair from"
+                        );
+                    }
+                    peer
+                }
+            };
+            (walk_stalled, arm_peer)
+        };
+        if let Some(peer) = arm_peer {
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            // Logged by `maybe_request_partition_repair` at info, with the
+            // same fields plus the window it settled on. A refusal there
+            // (the concurrency cap, or a guard the probe cannot see) spends
+            // no rate budget and leaves the debounce satisfied, so the group
+            // is due again next pass.
+            if self.maybe_request_partition_repair(partition, peer).await {
+                sweep.repair_arms += 1;
+            }
+        }
+        ControlFlow::Continue(walk_stalled)
+    }
+
+    /// Resume the commit walk of a group that is walk-stalled, within the
+    /// walk budget. `Break` ends the group's turn.
+    ///
+    /// Capped like the repair arm, and for the same reason: a node-wide
+    /// rejoin leaves every group on the shard walk-stalled in the same tick,
+    /// and each walk reaches a segment flush. Undebounced, though -- the
+    /// predicate guarantees the walk finds at least the next op, so it
+    /// cannot spin: `group_is_walk_stalled` reads residency off
+    /// `op_to_storage_offset` while the walk reads `headers`, and those two
+    /// are written and cleared together (see `Journal::holds_op`), so a group
+    /// the predicate admits has an op for the walk to take.
+    async fn resume_stalled_walk(
+        &self,
+        namespace: IggyNamespace,
+        sweep: &mut GroupSweep,
+    ) -> ControlFlow<()> {
+        if sweep.walks >= PARTITION_WALKS_PER_TICK_MAX {
+            // Deferred, not dropped: this group becomes the next
+            // sweep's starting point, so a shard with more owed walks
+            // than budget drains them round-robin. Without the cursor
+            // the leading groups would take the whole budget every
+            // pass and the tail would keep its committed ops resident
+            // indefinitely.
+            let _: &mut IggyNamespace = sweep.walk_cursor.get_or_insert(namespace);
+        } else {
+            let partitions = self.plane.partitions();
+            let config = partitions.config();
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            let consensus = partition.consensus();
+            // Debug, not info: an in-flight repair journals bodies
+            // without walking them, so this is the steady state for the
+            // whole duration of a rejoin and would be one line per group
+            // per tick.
+            tracing::debug!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                commit_min = consensus.commit_min(),
+                commit_max = consensus.commit_max(),
+                "partition commit walk parked over resident committed ops; resuming"
+            );
+            partition.commit_journal(config).await;
+            sweep.walks += 1;
+            // Re-read, because the aggregate above was sampled BEFORE
+            // this walk: a local commit failure fences the partition
+            // here, and reporting the stale verdict would let the pump
+            // keep serving a divergent replica until the next tick
+            // noticed.
+            if let Some(fault) = partition.fatal() {
+                if sweep.fatal.is_none() {
+                    sweep.fatal = Some(fault.clone());
+                }
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// A fence with no anchor stays shut until the view's primary names the
+    /// header above it; ask again rather than wait for the next prepare.
+    async fn probe_view_fence(&self, namespace: IggyNamespace) {
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
+            && !partition
+                .consensus()
+                .is_primary_for_view(partition.consensus().view())
+            // The answer would re-adopt the view and drop the live repair session.
+            && !partition.consensus().view_log_unproven()
+            && partition.view_fence_probe_due(self.repair_retry_ticks.get())
+        {
+            // A probe promises nothing about this replica's view, so it skips the
+            // superblock gate, which cannot certify while the fence holds the
+            // WAL back.
+            let consensus = partition.consensus();
+            let probe = [VsrAction::SendRequestStartView {
+                view: consensus.view(),
+                group: consensus.group(),
+            }];
+            dispatch_vsr_actions::<B, _, MJ>(consensus, None, &probe).await;
+        }
+    }
+
+    /// Transfer stall retry, first part: age the state transfer session of
+    /// the group and see what its local work did. `Break` ends the group's
+    /// turn.
+    ///
+    /// Descriptor and chunk frames are fire-and-forget, so a lost one must
+    /// not wedge the session (and the rejoin behind it) forever.
+    /// Budget-bounded: a peer that died mid-transfer is abandoned back to
+    /// journal repair, which re-targets the current primary.
+    fn tick_transfer_session(
+        &self,
+        namespace: IggyNamespace,
+        sweep: &GroupSweep,
+    ) -> ControlFlow<(), TransferTick> {
+        let mut prefix_read_expired = false;
+        let mut reuse_scan_expired = false;
+        let mut local_work_landed = false;
+        let mut local_work_keepalive = None;
+        let transfer_stalled = {
+            let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            partition.transfer_mut().and_then(|session| {
+                session.idle_ticks += 1;
+                // A nonce-preserving retry renews the same pinned offer
+                // while this node validates or syncs its local files.
+                if session.target_accepted
+                    && (session.scan.is_some()
+                        || session.spill.is_some()
+                        || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
+                    && session
+                        .idle_ticks
+                        .is_multiple_of(sweep.repair_retry_ticks.max(1))
+                {
+                    local_work_keepalive = Some((session.peer, session.nonce));
+                }
+                // Local work, not the peer, holds the pull, so a slow disk
+                // burns no retry of the peer. Work that outlives its bound
+                // is asked to stop, and the pull goes on once it lands. A
+                // stopped prefix read thus frees its artifact buffer before
+                // the pull fetches the whole artifact into a new one, and a
+                // stopped reuse scan leaves the rest to the pull. Work that
+                // landed resumes the pull here when no I/O turn did.
+                if let Some(scan) = &session.scan {
+                    if scan.landed() {
+                        local_work_landed = true;
+                    } else if session.idle_ticks >= sweep.local_work_ticks_max && scan.stop() {
+                        reuse_scan_expired = true;
+                    }
+                    return None;
+                }
+                if let Some(spill) = &session.spill {
+                    local_work_landed = spill.work.landed();
+                    return None;
+                }
+                if let Some(PrefixSeed::Reading { read, .. }) = &session.seed {
+                    if read.landed() {
+                        local_work_landed = true;
+                    } else if session.idle_ticks >= sweep.local_work_ticks_max && read.stop() {
+                        prefix_read_expired = true;
+                    }
+                    return None;
+                }
+                if session.idle_ticks < sweep.repair_retry_ticks {
+                    return None;
+                }
+                session.idle_ticks = 0;
+                Some((session.peer, session.nonce, session.target_accepted))
+            })
+        };
+        ControlFlow::Continue(TransferTick {
+            prefix_read_expired,
+            reuse_scan_expired,
+            local_work_landed,
+            local_work_keepalive,
+            transfer_stalled,
+        })
+    }
+
+    /// Transfer stall retry, second part: log the local work that outlived
+    /// its bound, renew the offer while local work holds the pull, resume a
+    /// pull whose local work landed, and retry or abandon a stalled session.
+    /// `Break` ends the group's turn.
+    async fn retry_stalled_transfer(
+        &self,
+        namespace: IggyNamespace,
+        transfer: TransferTick,
+    ) -> ControlFlow<()> {
+        let partitions = self.plane.partitions();
+        let TransferTick {
+            prefix_read_expired,
+            reuse_scan_expired,
+            local_work_landed,
+            local_work_keepalive,
+            transfer_stalled,
+        } = transfer;
+        if reuse_scan_expired {
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                "the reuse scan outlived its bound, so the pull fetches the segments \
+                 that it did not reuse"
+            );
+        }
+        if prefix_read_expired {
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                "the local segment prefix read outlived its bound, so it is asked to \
+                 stop before the pull goes on"
+            );
+        }
+        if let Some((peer, nonce)) = local_work_keepalive
+            && let Some(partition) = partitions.get_by_ns(&namespace)
+        {
+            self.send_request_state_transfer(partition.consensus(), peer, nonce)
+                .await;
+        }
+        if local_work_landed {
+            self.on_partition_transfer_progress(namespace.inner()).await;
+        }
+        if let Some((peer, nonce, target_accepted)) = transfer_stalled {
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            if partition.burn_transfer_attempt() {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    peer,
+                    "partition state transfer stalled past its retry budget; abandoning with a backed-off re-arm"
+                );
+                // Staging files are KEPT: a later attempt adopts every
+                // segment whose manifest entry still matches. The shared
+                // path charges the failure, rotates the peer and schedules
+                // the re-arm.
+                self.abandon_or_rearm_partition_transfer(partition, peer)
+                    .await;
+            } else if target_accepted {
+                self.request_pending_partition_chunk(namespace.inner())
+                    .await;
+            } else {
+                self.send_request_state_transfer(partition.consensus(), peer, nonce)
+                    .await;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Scheduled transfer re-arm: count the backoff down and fire once nothing
+    /// else recovered the partition in the meantime (a live session or an
+    /// install owns the slot, so the pending entry is then dropped as
+    /// superseded). A journal that holds every op through `commit_max` is
+    /// recovered as well, by the live stream or by repair, and the commit
+    /// walk owns the rest. That re-arm stands down at once, not at the end of
+    /// its backoff: while it waits, every repair route stays closed, so a gap
+    /// that opens meanwhile heals only through a transfer.
+    async fn rearm_scheduled_transfer(&self, namespace: IggyNamespace) {
+        let partitions = self.plane.partitions();
+        let rearm_peer = {
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return;
+            };
+            let journal_recovered = partition.transfer_rearm.is_some()
+                && !partition.requires_state_transfer()
+                && partition.held_through() >= partition.consensus().commit_max();
+            match partition.transfer_rearm.as_mut() {
+                Some(pending) if pending.after_ticks > 0 && !journal_recovered => {
+                    pending.after_ticks -= 1;
+                    None
+                }
+                Some(pending) => {
+                    let peer = pending.peer;
+                    partition.transfer_rearm = None;
+                    (partition.transfer().is_none() && !journal_recovered).then_some(peer)
+                }
+                None => None,
+            }
+        };
+        if let Some(peer) = rearm_peer {
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return;
+            };
+            let consensus = partition.consensus();
+            match consensus.state_transfer_stage() {
+                StateTransferStage::Idle => consensus.begin_state_transfer_await(),
+                StateTransferStage::AwaitingTarget if consensus.is_learner() => {}
+                StateTransferStage::AwaitingTarget
+                | StateTransferStage::Fetching
+                | StateTransferStage::Installing => return,
+            }
+            self.arm_partition_transfer(partition, peer).await;
+        }
+    }
+}
+
+/// The window of a repair session that stalled, if its retry is due, with
+/// whether its peer rotates: the part of the stall retry that reads and
+/// updates the session.
+fn due_repair_retry<B, SB>(
+    partition: &mut IggyPartition<B, SB>,
+    session_live: bool,
+    commit_min: u64,
+    repair_retry_ticks: u32,
+) -> Option<(StalledRepairWindow, bool)>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let proof_op = partition.consensus().view_log_repair_op();
+    let fetch_ready = partition.repair_fetch_ready();
+    let retry_due = partition.repair_mut().is_some_and(|session| {
+        if !session_live || !fetch_ready {
+            return false;
+        }
+        session.idle_ticks += 1;
+        if !partition_repair_retry_due(
+            session.requested_from,
+            session.idle_ticks,
+            repair_retry_ticks,
+        ) {
+            return false;
+        }
+        session.idle_ticks = 0;
+        true
+    });
+    // A pending proof names the hole to fetch. Otherwise the held run,
+    // not `commit_min`, marks progress: a fenced commit point cannot
+    // move until the whole window is held.
+    let pull_from = retry_due.then(|| partition.repair_pull_from()).flatten();
+    let due = partition
+        .repair_mut()
+        .filter(|_| retry_due)
+        .and_then(|session| {
+            let floor_pending = session.floor.is_some_and(|floor| floor > commit_min);
+            let from_op = match proof_op {
+                Some(op) => op,
+                // A fully resident window puts a floor-held pull past
+                // `fetch_to_op`, yet only a `RepairDone` concludes that
+                // session, completing or refusing it. Asking again for
+                // the last op draws one, and keeps the stall budget able
+                // to rotate off a dead peer.
+                None if floor_pending => pull_from?.min(session.fetch_to_op),
+                None => pull_from?,
+            };
+            session.from_op = from_op;
+            session.requested_from = Some(from_op);
+            if proof_op.is_none() && from_op > session.fetch_to_op {
+                return None;
+            }
+            Some((session.peer, session.nonce, from_op, session.fetch_to_op))
+        });
+    // A session pins its peer and fences every arming site while it
+    // stands, so a peer that cannot answer wedges the group harder
+    // than having no session at all -- and the gap-stopped-primary
+    // rotation above can pick a peer that is simply down. Past the
+    // budget the session is dropped and re-armed one step around
+    // the ring with a fresh budget, until the ring is spent
+    // (`spent_repair_ring_transfer_peer`); an ordinary lost frame
+    // is re-requested long before that.
+    //
+    // A resident next op leaves progress to the walk backstop
+    // later in the group's turn, or to the I/O lane while a commit is pending. The
+    // re-request then starts at an op this journal holds, so a
+    // correct peer can have nothing new to send, and a charge
+    // would rotate a served session away while this replica's own
+    // walk stalls.
+    due.map(|stalled| {
+        let walk_owns_progress = group_is_walk_stalled(&partition_gap_probe(partition));
+        (
+            stalled,
+            !walk_owns_progress && partition.burn_repair_attempt(),
+        )
+    })
+}
+
+/// The peer, nonce and op window of a stalled repair session to request
+/// again.
+type StalledRepairWindow = (u8, u128, u64, u64);
+
+/// The budgets and results that the steps of one sweep over the partition
+/// groups share.
+struct GroupSweep {
+    /// `repair_retry_ticks` as the tick read it at its start.
+    repair_retry_ticks: u32,
+    /// `repair_gap_debounce_ticks` as the tick read it at its start.
+    gap_debounce_ticks: u32,
+    /// The ticks a state transfer session waits for its local work before it
+    /// asks the work to stop.
+    local_work_ticks_max: u32,
+    /// The view changes in flight that the persistence pass counted, against
+    /// `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`.
+    view_changes_inflight: usize,
+    /// Repair sessions this sweep has opened, against
+    /// `PARTITION_REPAIR_ARMS_PER_TICK_MAX`.
+    repair_arms: usize,
+    /// Heartbeat votes this sweep has cast, against
+    /// `PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX`.
+    view_change_votes: usize,
+    /// Groups whose heartbeat timed out while the limits held their vote
+    /// back, for the view change gauge.
+    view_change_votes_held: usize,
+    /// Commit walks this sweep has run, against
+    /// `PARTITION_WALKS_PER_TICK_MAX`.
+    walks: usize,
+    /// First group the WALK budget turned away, which becomes the next
+    /// sweep's starting point. Recorded per SWEEP, not per group: the cursor
+    /// only has to name where the budget ran out, and every group after it
+    /// is reached on the next pass by the rotation at the start of the sweep.
+    ///
+    /// The walk cap alone, because only its eligible set regenerates: a
+    /// walked group is walk-stalled again on the next produce, so a fixed
+    /// start would re-spend the budget on the same prefix forever. An ARMED
+    /// group leaves the gap-stopped set for the life of its session, so the
+    /// arm cap drains its own queue in namespace order with no cursor, and
+    /// letting an arm deferral move this one would pull the walk's resume
+    /// point backwards and break the `ceil(groups / cap)` bound.
+    ///
+    /// It always advances: the walk budget is fresh at the group the sweep
+    /// starts on, so the first group can never be the deferred one, and a
+    /// cursor that stood still would re-skip the same tail forever.
+    walk_cursor: Option<IggyNamespace>,
+    /// The first commit fault that fenced a partition on this shard.
+    fatal: Option<FatalCommit>,
+}
+
+/// What the transfer stall retry found in the state transfer session of a
+/// group, for the second part of the retry to act on.
+struct TransferTick {
+    /// The local segment prefix read outlived its bound and was asked to stop.
+    prefix_read_expired: bool,
+    /// The reuse scan outlived its bound and was asked to stop.
+    reuse_scan_expired: bool,
+    /// Local work landed, so the pull can go on.
+    local_work_landed: bool,
+    /// The peer and nonce of an accepted offer to renew while local work
+    /// holds the pull.
+    local_work_keepalive: Option<(u8, u128)>,
+    /// The peer, nonce and accepted-target flag of a session that stalled
+    /// past its retry interval.
+    transfer_stalled: Option<(u8, u128, bool)>,
+}
+
+/// The persistence pass of one tick over the groups it visits: what it reads
+/// once for all of them, and what it counts. These counts cover the visited
+/// partitions. They are exact, because a partition in a state that one of
+/// them counts never sleeps.
+struct PersistencePass {
+    /// `repair_retry_ticks` as the tick read it at its start.
+    repair_retry_ticks: u32,
+    /// The nodes this node retired as lost, as a node bitmask.
+    retired_nodes: u32,
+    /// Whether the restart and retirement warnings are due this tick.
+    warning_due: bool,
+    /// Whether the replication gauges are due this tick.
+    replication_due: bool,
+    persistence_metrics: partitions::PersistenceMetrics,
+    untrusted_logs: usize,
+    deadlocked_merges: usize,
+    storage_recovering: usize,
+    /// The groups that wait for other nodes to confirm their restart.
+    awaiting_groups: usize,
+    /// The nodes those groups wait for.
+    awaited_nodes: BTreeSet<u8>,
+    /// Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
+    /// start in a frame handler show up in the count of the next sweep.
+    view_changes_inflight: usize,
+    /// The gauge counts the view changes that the limit skips too, so a
+    /// group that lost its quorum stays visible.
+    view_changes: usize,
+    owing_retirement: usize,
+}
+
+impl PersistencePass {
+    /// Count a group that waits for other nodes to confirm its restart, and
+    /// the nodes it waits for.
+    fn record_awaited<B: MessageBus>(&mut self, consensus: &VsrConsensus<B>) {
+        let awaited = consensus.recovery_view_awaited();
+        if awaited != 0 {
+            self.awaiting_groups += 1;
+            self.awaited_nodes.extend(
+                (0..consensus.replica_count())
+                    .filter(|member| awaited & (1 << member) != 0)
+                    .map(|member| consensus.member_node(member)),
+            );
         }
     }
 }

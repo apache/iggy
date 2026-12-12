@@ -37,17 +37,17 @@ pub(super) async fn test_consumer_offset_permissions(
     let consumer = Consumer::default();
 
     assert_error_code(
-        client
+        &client
             .store_consumer_offset(&consumer, &stream_id, &topic_id, Some(0), 0)
             .await,
-        IggyError::Unauthorized,
+        &IggyError::Unauthorized,
         "no perms: store_consumer_offset",
     );
     assert_error_code(
-        client
+        &client
             .delete_consumer_offset(&consumer, &stream_id, &topic_id, Some(0))
             .await,
-        IggyError::Unauthorized,
+        &IggyError::Unauthorized,
         "no perms: delete_consumer_offset",
     );
     // GET is enumeration-safe: legacy answers Ok(None), the server denies typed.
@@ -85,15 +85,15 @@ pub(super) async fn test_root_user_is_protected(harness: &TestHarness, root_clie
     let root_id = Identifier::numeric(0).unwrap();
 
     assert_error_code(
-        admin.delete_user(&root_id).await,
-        IggyError::CannotDeleteUser(0),
+        &admin.delete_user(&root_id).await,
+        &IggyError::CannotDeleteUser(0),
         "admin delete root",
     );
     assert_error_code(
-        admin
+        &admin
             .update_permissions(&root_id, Some(no_permissions()))
             .await,
-        IggyError::CannotChangePermissions(0),
+        &IggyError::CannotChangePermissions(0),
         "admin re-permission root",
     );
 
@@ -157,7 +157,7 @@ pub(super) async fn test_live_permission_revocation(
 
     let mut msgs = test_messages();
     assert_error_code(
-        client
+        &client
             .send_messages(
                 &stream_id,
                 &topic_id,
@@ -165,7 +165,7 @@ pub(super) async fn test_live_permission_revocation(
                 &mut msgs,
             )
             .await,
-        IggyError::Unauthorized,
+        &IggyError::Unauthorized,
         "send must be denied after send is stripped",
     );
     client
@@ -250,7 +250,7 @@ pub(super) async fn test_deleted_stream_grant_not_inherited(
     );
     let mut msgs = test_messages();
     assert_error_code(
-        client
+        &client
             .send_messages(
                 &stream_id,
                 &topic_id,
@@ -258,7 +258,7 @@ pub(super) async fn test_deleted_stream_grant_not_inherited(
                 &mut msgs,
             )
             .await,
-        IggyError::Unauthorized,
+        &IggyError::Unauthorized,
         "send to the stream that reuses a deleted stream's id",
     );
 
@@ -299,7 +299,7 @@ pub(super) async fn test_grant_on_missing_resource_refused(root_client: &IggyCli
     let dummy_id = Identifier::numeric(0).unwrap();
 
     assert_error_code(
-        root_client
+        &root_client
             .create_user(
                 USER,
                 "secret",
@@ -311,7 +311,7 @@ pub(super) async fn test_grant_on_missing_resource_refused(root_client: &IggyCli
                 &UserCreateOptions::default(),
             )
             .await,
-        IggyError::StreamIdNotFound(dummy_id.clone()),
+        &IggyError::StreamIdNotFound(dummy_id.clone()),
         "create a user with a grant on a missing stream",
     );
     let users = root_client.get_users().await.expect("get users");
@@ -327,7 +327,7 @@ pub(super) async fn test_grant_on_missing_resource_refused(root_client: &IggyCli
         .expect("get stream")
         .expect("stream exists");
     assert_error_code(
-        root_client
+        &root_client
             .update_permissions(
                 &Identifier::named(USER).unwrap(),
                 Some(Permissions {
@@ -345,7 +345,7 @@ pub(super) async fn test_grant_on_missing_resource_refused(root_client: &IggyCli
                 }),
             )
             .await,
-        IggyError::TopicIdNotFound(dummy_id.clone(), dummy_id),
+        &IggyError::TopicIdNotFound(dummy_id.clone(), dummy_id),
         "grant on a missing topic",
     );
 
@@ -503,10 +503,10 @@ pub(super) async fn test_change_password_reply_path(
 
     // Wrong current password: typed rejection, connection still usable.
     assert_error_code(
-        client
+        &client
             .change_password(&user_id, "wrong-current", "password456")
             .await,
-        IggyError::InvalidCredentials,
+        &IggyError::InvalidCredentials,
         "self change with a wrong current password",
     );
     client
@@ -525,8 +525,8 @@ pub(super) async fn test_change_password_reply_path(
         .expect("self change with the correct current password");
     if harness.transport().expect("transport") == TransportProtocol::Http {
         assert_error_code(
-            client.get_personal_access_tokens().await.map(|_| ()),
-            IggyError::Unauthenticated,
+            &client.get_personal_access_tokens().await.map(|_| ()),
+            &IggyError::Unauthenticated,
             "an HTTP token issued before the change",
         );
         client
@@ -545,14 +545,14 @@ pub(super) async fn test_change_password_reply_path(
     // Admin changing a missing target: typed not-found, connection still usable.
     let admin = login_user(harness, ADMIN).await;
     assert_error_code(
-        admin
+        &admin
             .change_password(
                 &Identifier::named("change-password-ghost").unwrap(),
                 "irrelevant",
                 "password456",
             )
             .await,
-        IggyError::ResourceNotFound(String::new()),
+        &IggyError::ResourceNotFound(String::new()),
         "admin change for a non-existent target",
     );
     admin

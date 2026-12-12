@@ -136,6 +136,8 @@ wire_code_enum! {
         Maintenance = 12,
         /// A change of the metadata group's own voters.
         MetadataMembership = 16,
+        /// Activation of a release behavior level.
+        ReleaseActivation = 18,
     }
 }
 
@@ -220,6 +222,8 @@ wire_code_enum! {
         PromoteMetadataVoters = 16,
         /// Remove a voter from the metadata group.
         RemoveMetadataVoter = 17,
+        /// Begin activating a release behavior level.
+        ActivateRelease = 18,
     }
 }
 
@@ -248,6 +252,14 @@ wire_code_enum! {
         MetadataConfirmed = 18,
         /// A node's store responsibilities changed.
         StoreDuty = 24,
+        /// Authorize dispatch for a frozen release activation inventory.
+        AuthorizeActivation = 25,
+        /// Record one participant's durable release activation crossing.
+        ActivationCrossed = 26,
+        /// Publish the new behavior level after all required crossings.
+        FinishActivation = 27,
+        /// Order the metadata group's release activation barrier.
+        OrderMetadataActivationBarrier = 28,
     }
 }
 
@@ -524,7 +536,7 @@ mod tests {
         assert!(WireClusterTransitionKind::from_code(0).is_err());
         assert!(WireClusterTransitionKind::from_code(7).is_err());
         assert!(WireClusterTransitionKind::from_code(9).is_err());
-        assert!(WireClusterTransitionKind::from_code(25).is_err());
+        assert!(WireClusterTransitionKind::from_code(30).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

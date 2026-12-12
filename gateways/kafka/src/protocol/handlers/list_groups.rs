@@ -56,7 +56,7 @@ use crate::protocol::handlers::{
 use crate::protocol::header::response_header_version;
 use crate::protocol::wire_len::{kafka_compact_prefix, kafka_string_len};
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_LIST_GROUPS,
     min_version: 0,
     max_version: 5,
@@ -65,7 +65,7 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// `ListGroups` v5 `group_type` for the classic protocol this coordinator runs.
 const CLASSIC_GROUP_TYPE: &str = "classic";
 
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,

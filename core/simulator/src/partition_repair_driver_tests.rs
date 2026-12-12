@@ -101,6 +101,15 @@ const STRAND_SENDS: usize = 3;
 /// the healer.
 const STRAND_QUIET_STEPS: usize = 300;
 
+/// The lagging replica of the five-replica rotation test: last in the chain
+/// 0 -> 1 -> 2 -> 3 -> 4, so its losses cannot starve the group of quorum.
+const LAGGING_OF_FIVE: u8 = 4;
+
+/// Quiet budget for the five-replica rotation test: the debounce, two silent
+/// sessions and the repair stream. With the produce before it, under
+/// `NORMAL_HEARTBEAT_TICKS`, so no election heals the gap first.
+const RING_QUIET_STEPS: usize = 400;
+
 /// Defines this test's `withhold_one_prepare` chain hook over the statics it
 /// names: swallow the FIRST partition prepare for `$namespace`, once, and
 /// record its op in `$withheld_op`.
@@ -270,17 +279,17 @@ fn ring_budget_cluster(
         seed,
         ..packet::PacketSimulatorOptions::default()
     };
-    let sim = Simulator::build_inner(
-        replica_count as usize,
+    let sim = Simulator::build_inner(BuildParams {
+        replica_count: replica_count as usize,
         shards_per_replica,
-        std::iter::once(CLIENT_ID),
-        network_opts,
-        false,
-        None,
-        true,
+        clients: std::iter::once(CLIENT_ID),
+        network_options: network_opts,
+        shell: false,
+        data_dir_root: None,
+        seed_root: true,
         repair_ring_bytes_max,
-        false,
-    );
+        fenced_bootstrap: false,
+    });
     (sim, SimClient::new(CLIENT_ID))
 }
 
@@ -732,7 +741,7 @@ fn repair_requests(sim: &Simulator) -> Vec<RequestPreparesHeader> {
                 assert_eq!(envelope.to_replica, Some(0));
                 Some(header)
             }
-            _ => None,
+            bus::EnvelopePayload::Replica(_) | bus::EnvelopePayload::Client(_) => None,
         })
         .collect()
 }
@@ -952,7 +961,6 @@ fn given_a_repair_armed_by_the_tick_driver_when_the_range_is_evicted_should_conv
 /// The simulator serves no partition state transfer, so the budgeted run
 /// ends where the backup asks for one.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_convert_to_state_transfer()
  {
     /// Sends that reach the flush threshold, so each one leaves the
@@ -979,17 +987,6 @@ fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_con
         is_commit_for(packet, group)
     }
 
-    /// Where [`LAGGING`] stands once it committed the op it missed or
-    /// asked for a state transfer, and what the primary shed by then.
-    struct Lag {
-        withheld: u64,
-        view: u32,
-        commit_min: u64,
-        transferred: bool,
-        primary_shed: partitions::RepairRingShed,
-        primary_retained_from: Option<u64>,
-    }
-
     fn lag_behind_flushed_sends(repair_ring_bytes_max: Option<usize>) -> Lag {
         let (mut sim, client) =
             ring_budget_cluster(0x5EED_0234, CLUSTER_REPLICAS, 1, repair_ring_bytes_max);
@@ -1005,12 +1002,7 @@ fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_con
             .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(LAGGING)) =
             Some(starve_commit_edge);
 
-        let flush_messages = sim.replicas[0]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .config()
-            .messages_required_to_save;
+        let flush_messages = flush_threshold(&sim, namespace);
         let batch = vec![Bytes::from_static(b"flushed"); flush_messages as usize];
         for _ in 0..FLUSHED_SENDS {
             let reply = tests::submit_and_wait_for_reply(
@@ -1029,29 +1021,8 @@ fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_con
 
         // Judged with the blockade standing, so only journal repair can
         // bring the withheld op to the backup.
-        let mut transferred = false;
-        for _ in 0..STRAND_QUIET_STEPS {
-            sim.step();
-            transferred |= transfer_armed(&sim, LAGGING, namespace);
-            let (_, _, commit_min, _) = group_state(&sim, LAGGING, namespace);
-            if transferred || commit_min >= withheld {
-                break;
-            }
-        }
-        let (_, view, commit_min, _) = group_state(&sim, LAGGING, namespace);
-        let primary = sim.replicas[0].partition_shard(namespace);
-        Lag {
-            withheld,
-            view,
-            commit_min,
-            transferred,
-            primary_shed: primary.metrics().repair_ring_shed_value(),
-            primary_retained_from: primary
-                .plane
-                .partitions()
-                .get_by_ns(&namespace)
-                .and_then(|partition| partition.log.journal().inner.repair_retained_from()),
-        }
+        let transferred = step_until_repaired_or_transferring(&mut sim, namespace, withheld);
+        lag_of(&sim, namespace, withheld, transferred)
     }
 
     let unbudgeted = lag_behind_flushed_sends(None);
@@ -1098,28 +1069,78 @@ fn given_a_ring_budget_that_dropped_the_missed_ops_when_a_backup_lags_should_con
     );
 }
 
+/// Where [`LAGGING`] stands once it committed the op it missed or asked for a
+/// state transfer, and what the primary shed by then.
+struct Lag {
+    withheld: u64,
+    view: u32,
+    commit_min: u64,
+    transferred: bool,
+    primary_shed: partitions::RepairRingShed,
+    primary_retained_from: Option<u64>,
+}
+
+/// The messages a partition of replica 0 holds before it flushes them.
+fn flush_threshold(sim: &Simulator, namespace: IggyNamespace) -> u32 {
+    sim.replicas[0]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .config()
+        .messages_required_to_save
+}
+
+/// Step until [`LAGGING`] commits `withheld` or arms a state transfer, for at
+/// most [`STRAND_QUIET_STEPS`]. Whether it armed one.
+fn step_until_repaired_or_transferring(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    withheld: u64,
+) -> bool {
+    let mut transferred = false;
+    for _ in 0..STRAND_QUIET_STEPS {
+        sim.step();
+        transferred |= transfer_armed(sim, LAGGING, namespace);
+        let (_, _, commit_min, _) = group_state(sim, LAGGING, namespace);
+        if transferred || commit_min >= withheld {
+            break;
+        }
+    }
+    transferred
+}
+
+/// The [`Lag`] of [`LAGGING`] in `namespace`.
+fn lag_of(sim: &Simulator, namespace: IggyNamespace, withheld: u64, transferred: bool) -> Lag {
+    let (_, view, commit_min, _) = group_state(sim, LAGGING, namespace);
+    let primary = sim.replicas[0].partition_shard(namespace);
+    Lag {
+        withheld,
+        view,
+        commit_min,
+        transferred,
+        primary_shed: primary.metrics().repair_ring_shed_value(),
+        primary_retained_from: primary
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .and_then(|partition| partition.log.journal().inner.repair_retained_from()),
+    }
+}
+
 /// The rotation used to step back to the primary after each backup, so in a
 /// group of five a backup alternated between the primary and the replica
 /// after it until it spent the ring and transferred from the primary. Neither
 /// of those answers this group's repair here, nor does replica 3: only
 /// replica 2, two after the primary, serves the withheld op.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_five_replicas_when_only_the_second_after_the_primary_serves_repair_should_repair_from_it()
 {
     const REPLICAS: u8 = 5;
-    /// Last in the chain 0 -> 1 -> 2 -> 3 -> 4, so its losses cannot starve
-    /// the group of quorum.
-    const LAGGING_OF_FIVE: u8 = 4;
     /// Every replica but `primary + 2` drops the lagging replica's repair
     /// requests for the group.
     const SILENT: [u8; 3] = [0, 1, 3];
     /// Short sessions, so two silent peers fit in the quiet budget.
     const ROTATE_RETRY_TICKS: u32 = 10;
-    /// The debounce, two silent sessions and the repair stream. With the
-    /// produce before it, under `NORMAL_HEARTBEAT_TICKS`, so no election
-    /// heals the gap first.
-    const RING_QUIET_STEPS: usize = 400;
 
     static GAP_NS: AtomicU64 = AtomicU64::new(0);
     static WITHHELD_OP: AtomicU64 = AtomicU64::new(0);
@@ -1168,51 +1189,27 @@ fn given_five_replicas_when_only_the_second_after_the_primary_serves_repair_shou
     // Five replicas can outlast the three-replica fixture's fixed send pace.
     // Await replies so an in-flight request cannot discard the next send.
     for _ in 0..WARMUP_SENDS {
-        let reply = tests::submit_and_wait_for_reply(
-            &mut sim,
-            CLIENT_ID,
-            0,
-            client.send_messages(namespace, &[Bytes::from_static(b"warmup")]),
-        );
+        let reply = send_messages_to(&mut sim, &client, 0, namespace, b"warmup");
         assert_eq!(reply.header().status, 0);
     }
-    let next_op = sim.replicas[0]
-        .partition_shard(namespace)
-        .plane
-        .partitions()
-        .get_by_ns(&namespace)
-        .unwrap()
-        .consensus()
-        .sequencer()
-        .current_sequence()
-        + 1;
+    let next_op = partition_sequence(&sim, namespace).unwrap() + 1;
     WITHHELD_OP.store(next_op, Ordering::Relaxed);
 
-    *sim.network.link_drop_packet_fn(
-        ProcessId::Replica(LAGGING_OF_FIVE - 1),
-        ProcessId::Replica(LAGGING_OF_FIVE),
-    ) = Some(withhold_selected_prepare);
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(LAGGING_OF_FIVE)) =
-        Some(starve_commit_edge);
+    hook_link(
+        &mut sim,
+        LAGGING_OF_FIVE - 1,
+        LAGGING_OF_FIVE,
+        withhold_selected_prepare,
+    );
+    hook_link(&mut sim, 0, LAGGING_OF_FIVE, starve_commit_edge);
     for peer in SILENT {
-        *sim.network.link_drop_packet_fn(
-            ProcessId::Replica(LAGGING_OF_FIVE),
-            ProcessId::Replica(peer),
-        ) = Some(drop_repair_request);
+        hook_link(&mut sim, LAGGING_OF_FIVE, peer, drop_repair_request);
     }
 
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(LAGGING_OF_FIVE), ProcessId::Replica(2)) =
-        Some(count_serving_peer_request);
+    hook_link(&mut sim, LAGGING_OF_FIVE, 2, count_serving_peer_request);
 
     for _ in 0..GAP_SENDS {
-        let reply = tests::submit_and_wait_for_reply(
-            &mut sim,
-            CLIENT_ID,
-            0,
-            client.send_messages(namespace, &[Bytes::from_static(b"gap")]),
-        );
+        let reply = send_messages_to(&mut sim, &client, 0, namespace, b"gap");
         assert_eq!(reply.header().status, 0);
         if gap_drops(&sim, LAGGING_OF_FIVE, namespace) > 0 {
             break;
@@ -1230,15 +1227,7 @@ fn given_five_replicas_when_only_the_second_after_the_primary_serves_repair_shou
         journal_holds(&sim, LAGGING_OF_FIVE, namespace, withheld)
     );
 
-    let mut transferred = false;
-    for _ in 0..RING_QUIET_STEPS {
-        sim.step();
-        transferred |= transfer_armed(&sim, LAGGING_OF_FIVE, namespace);
-        let (_, view, commit_min, _) = group_state(&sim, LAGGING_OF_FIVE, namespace);
-        if transferred || view != 0 || commit_min >= withheld {
-            break;
-        }
-    }
+    let transferred = step_until_repaired_or_rotated(&mut sim, namespace, withheld);
 
     let (status, view, commit_min, commit_max) = group_state(&sim, LAGGING_OF_FIVE, namespace);
     assert_eq!(
@@ -1265,6 +1254,83 @@ fn given_five_replicas_when_only_the_second_after_the_primary_serves_repair_shou
         "the commit walk never crossed the hole: stopped at {commit_min} of \
          {commit_max}, the withheld op is {withheld}"
     );
+}
+
+/// Send one message of `payload` to `target` and wait for its reply.
+pub fn send_messages_to(
+    sim: &mut Simulator,
+    client: &SimClient,
+    target: u8,
+    namespace: IggyNamespace,
+    payload: &'static [u8],
+) -> Message<ReplyHeader> {
+    tests::submit_and_wait_for_reply(
+        sim,
+        client.client_id(),
+        target,
+        client.send_messages(namespace, &[Bytes::from_static(payload)]),
+    )
+}
+
+/// The last op replica 0 sequenced in `namespace`.
+fn partition_sequence(sim: &Simulator, namespace: IggyNamespace) -> Option<u64> {
+    sim.replicas[0]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .map(|partition| partition.consensus().sequencer().current_sequence())
+}
+
+/// Hook `drop` on the link from replica `from` to replica `to`: it drops
+/// each packet it returns true for.
+pub fn hook_link(sim: &mut Simulator, from: u8, to: u8, drop: fn(&Packet) -> bool) {
+    *sim.network
+        .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) = Some(drop);
+}
+
+/// Step until `replica` commits `op` in `namespace`, for at most `steps`.
+/// Whether it did.
+pub fn step_until_committed(
+    sim: &mut Simulator,
+    replica: u8,
+    namespace: IggyNamespace,
+    op: u64,
+    steps: u32,
+) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.partition_consensus_state(usize::from(replica), namespace)
+            .is_some_and(|state| state.commit_min >= op)
+    })
+}
+
+/// Step until `done` holds, for at most `steps`. Whether it did.
+pub fn step_until_true(sim: &mut Simulator, steps: u32, done: impl Fn(&Simulator) -> bool) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        done(sim)
+    })
+}
+
+/// Step until [`LAGGING_OF_FIVE`] commits `withheld`, arms a state transfer
+/// or leaves view 0, for at most [`RING_QUIET_STEPS`]. Whether it armed a
+/// state transfer.
+fn step_until_repaired_or_rotated(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    withheld: u64,
+) -> bool {
+    let mut transferred = false;
+    for _ in 0..RING_QUIET_STEPS {
+        sim.step();
+        transferred |= transfer_armed(sim, LAGGING_OF_FIVE, namespace);
+        let (_, view, commit_min, _) = group_state(sim, LAGGING_OF_FIVE, namespace);
+        if transferred || view != 0 || commit_min >= withheld {
+            break;
+        }
+    }
+    transferred
 }
 
 #[test]

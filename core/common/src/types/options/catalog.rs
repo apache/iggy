@@ -702,16 +702,25 @@ pub static CATALOG: [OptionDescriptor; 35] = [
 
 /// One option key's catalog entry.
 pub struct OptionDescriptor {
+    /// The key this entry describes. It is also the entry's index in
+    /// [`CATALOG`].
     pub key: OptionKey,
+    /// The resources that accept the key.
     pub scopes: &'static [OptionsScope],
     /// Canonical kind: what admission stores whatever kind the client sent.
     pub kind: HeaderKind,
+    /// Where the key's value lives.
     pub storage: OptionStorage,
+    /// Which commands may set the key.
     pub mutability: OptionMutability,
+    /// The value an absent key resolves to.
     pub default: OptionDefault,
+    /// Whether clients may send the key and whether reads return it.
     pub visibility: OptionVisibility,
     /// A node that does not understand the key must not serve the resource.
     pub critical: bool,
+    /// The text that `DescribeOptions` serves for the key. A function,
+    /// because some texts name computed bounds.
     pub description: fn() -> String,
 }
 
@@ -726,21 +735,30 @@ pub enum OptionStorage {
     Computed,
 }
 
+/// Which commands may set a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionMutability {
+    /// Only a create sets the key.
     CreateOnly,
+    /// A create sets the key, and an update may set it.
     Updatable,
     /// A boolean that a create sets either way and an update only turns on.
     EnableOnly,
+    /// No command sets the key: the server computes it.
     ReadOnly,
 }
 
+/// The value an absent key resolves to.
 #[derive(Clone, Copy)]
 pub enum OptionDefault {
+    /// No catalog default: the key stays absent, or the server fills it from
+    /// its own settings.
     None,
+    /// A build constant, encoded in the key's canonical kind.
     Const(fn() -> Result<HeaderValue, IggyError>),
 }
 
+/// Whether clients may send a key and whether reads return it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionVisibility {
     /// Accepted from clients and returned on reads.
@@ -756,7 +774,9 @@ pub enum OptionVisibility {
 /// Which command an options block arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionOperation {
+    /// A create of the resource.
     Create,
+    /// An `UpdateResource` patch.
     Update,
 }
 
@@ -776,10 +796,13 @@ pub enum StreamEncryptionSource {
 }
 
 /// The fixed columns a create carries or an update patches.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptionColumns {
+    /// The name of a stream or topic.
     pub name: Option<String>,
+    /// The name of a user.
     pub username: Option<String>,
+    /// The status of a user.
     pub status: Option<UserStatus>,
 }
 
@@ -793,7 +816,7 @@ pub struct OptionAdmissionContext {
 }
 
 /// An options block that passed admission, in canonical kinds.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AdmittedOptions {
     /// Map keys to set, explicit and canonical. Zero sentinels that mean "use
     /// the default" are dropped, so they leave the stored value alone. A secret
@@ -846,13 +869,15 @@ impl OptionKey {
 }
 
 impl OptionDescriptor {
+    /// Whether resources of `scope` accept the key.
     #[must_use]
     pub fn applies_to(&self, scope: OptionsScope) -> bool {
         self.scopes.contains(&scope)
     }
 
+    /// Whether an update may set the key.
     #[must_use]
-    pub fn is_updatable(&self) -> bool {
+    pub const fn is_updatable(&self) -> bool {
         matches!(
             self.mutability,
             OptionMutability::Updatable | OptionMutability::EnableOnly
@@ -954,21 +979,19 @@ pub fn derived_defaults(
         if explicit.contains_key(&key) {
             continue;
         }
-        let default = match descriptor.key {
-            OptionKey::PartitionResizePolicy if geo => {
-                Some(PartitionResizePolicy::GrowOnly.encode()?)
-            }
-            key if fixed_durability.is_some() && Durability::KEYS.contains(&key) => {
-                fixed_durability.clone()
-            }
-            OptionKey::GeoMode if geo => Some(GeoMode::Geo.encode()?),
-            OptionKey::TieredStorage if topic.fixes_tiered_storage() => {
-                Some(HeaderValue::from(true))
-            }
-            _ => descriptor.default_value()?,
+        let default = if geo && descriptor.key == OptionKey::PartitionResizePolicy {
+            Some(PartitionResizePolicy::GrowOnly.encode()?)
+        } else if fixed_durability.is_some() && Durability::KEYS.contains(&descriptor.key) {
+            fixed_durability.clone()
+        } else if geo && descriptor.key == OptionKey::GeoMode {
+            Some(GeoMode::Geo.encode()?)
+        } else if descriptor.key == OptionKey::TieredStorage && topic.fixes_tiered_storage() {
+            Some(HeaderValue::from(true))
+        } else {
+            descriptor.default_value()?
         };
         if let Some(default) = default {
-            derived.insert(key, OptionValue::derived(default));
+            let _: Option<OptionValue> = derived.insert(key, OptionValue::derived(default));
         }
     }
     Ok(derived)
@@ -997,7 +1020,9 @@ pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
 }
 
 /// Resolve a topic's stored options, after storing what its mode fixes as
-/// derived entries, which its partitions and every read of it take:
+/// derived entries.
+///
+/// Its partitions and every read of it take those entries:
 /// [`GeoMode::DURABILITY`] for each of [`Durability::KEYS`] on a geo topic
 /// and on a shadow topic, and `tiered_storage` for a mode that always tiers.
 ///
@@ -1019,7 +1044,7 @@ pub fn fix_options_by_mode(
     let mode = shadow.or_else(|| stored.resolved_geo_mode());
     if mode.is_some() {
         for key in Durability::KEYS {
-            options.insert(
+            let _: Option<OptionValue> = options.insert(
                 HeaderKey::from(key),
                 OptionValue::derived(HeaderValue::from(GeoMode::DURABILITY)),
             );
@@ -1027,7 +1052,7 @@ pub fn fix_options_by_mode(
     }
     // A create that names `tiered_storage = true` keeps its explicit entry.
     if mode.is_some_and(GeoMode::fixes_tiered_storage) && stored.tiered_storage != Some(true) {
-        options.insert(
+        let _: Option<OptionValue> = options.insert(
             HeaderKey::from(OptionKey::TieredStorage),
             OptionValue::derived(HeaderValue::from(true)),
         );
@@ -1076,15 +1101,92 @@ pub fn admit(
     reset: &[String],
     context: &OptionAdmissionContext,
 ) -> Result<AdmittedOptions, IggyError> {
+    let entries: Vec<WireUserHeaderEntry<'_>> = block.into_iter().collect();
+    let set_names = checked_set_names(operation, &entries, reset)?;
+    let set_keys = set_names
+        .iter()
+        .map(|name| scoped_key(scope, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let reset_keys = reset
+        .iter()
+        .map(|name| scoped_key(scope, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stored_geo = check_keys(scope, operation, &set_keys, &reset_keys, context)?;
+
+    let mut columns = match operation {
+        OptionOperation::Create => validated_create_columns(scope, &context.create_columns)?,
+        OptionOperation::Update => OptionColumns::default(),
+    };
+    let mut explicit = ResourceOptions::new();
+    for (key, entry) in set_keys.iter().zip(&entries) {
+        let decoded = match key.descriptor().storage {
+            OptionStorage::Column => decode_column(scope, *key, entry, &mut columns),
+            OptionStorage::Map => canonical_value(*key, entry).and_then(|value| {
+                let Some(value) = value else {
+                    return Ok(());
+                };
+                if operation == OptionOperation::Update
+                    && key.descriptor().mutability == OptionMutability::EnableOnly
+                    && value.as_bool().is_ok_and(|enabled| !enabled)
+                {
+                    return Err(IggyError::OptionNotUpdatable(key.to_string()));
+                }
+                let _: Option<OptionValue> =
+                    explicit.insert(HeaderKey::from(*key), OptionValue::explicit(value));
+                Ok(())
+            }),
+            OptionStorage::Computed => Err(IggyError::ReadOnlyOption(key.to_string())),
+        };
+        if let Err(error) = decoded {
+            erase_options(explicit);
+            return Err(error);
+        }
+    }
+    if stored_geo == Some(false)
+        && let Some(key) = set_keys.iter().find(|key| key.is_geo_duration())
+    {
+        erase_options(explicit);
+        return Err(invalid(*key));
+    }
+    if operation == OptionOperation::Update
+        && explicit.is_empty()
+        && reset_keys.is_empty()
+        && columns == OptionColumns::default()
+    {
+        return Err(IggyError::InvalidCommand);
+    }
+    if operation == OptionOperation::Create && scope == OptionsScope::Topic {
+        // A dropped key is ignored rather than refused, so whether any was
+        // dropped changes nothing here.
+        let _: bool = drop_options_fixed_by_type(&mut explicit);
+    }
+    if let Err(error) = check_block_size(context.current.as_ref(), &reset_keys, &explicit) {
+        erase_options(explicit);
+        return Err(error);
+    }
+
+    Ok(AdmittedOptions {
+        explicit,
+        reset: reset_keys,
+        columns,
+    })
+}
+
+/// Step 1 of [`admit`], the checks on the names alone. Returns the names of
+/// the keys that `entries` set, in block order.
+fn checked_set_names<'block>(
+    operation: OptionOperation,
+    entries: &[WireUserHeaderEntry<'block>],
+    reset: &[String],
+) -> Result<Vec<&'block str>, IggyError> {
     let mut reset_names = BTreeSet::new();
     for name in reset {
         if !reset_names.insert(name.as_str()) {
             return Err(IggyError::InvalidCommand);
         }
     }
-    let entries: Vec<WireUserHeaderEntry<'_>> = block.into_iter().collect();
     let mut set_names = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    for entry in entries {
         // Wire validation already enforced UTF-8 string keys.
         let name = std::str::from_utf8(entry.key).map_err(|_| IggyError::InvalidCommand)?;
         if reset_names.contains(name) {
@@ -1097,17 +1199,21 @@ pub fn admit(
         OptionOperation::Update if entries.is_empty() && reset.is_empty() => {
             return Err(IggyError::InvalidCommand);
         }
-        _ => {}
+        OptionOperation::Create | OptionOperation::Update => {}
     }
+    Ok(set_names)
+}
 
-    let set_keys = set_names
-        .iter()
-        .map(|name| scoped_key(scope, name))
-        .collect::<Result<Vec<_>, _>>()?;
-    let reset_keys = reset
-        .iter()
-        .map(|name| scoped_key(scope, name))
-        .collect::<Result<Vec<_>, _>>()?;
+/// Steps 3 to 5 of [`admit`] and the column check of step 6, the rules on
+/// the keys alone. Returns whether the stored topic is geo, `None` when
+/// `context` does not hold the options of a stored topic.
+fn check_keys(
+    scope: OptionsScope,
+    operation: OptionOperation,
+    set_keys: &[OptionKey],
+    reset_keys: &[OptionKey],
+    context: &OptionAdmissionContext,
+) -> Result<Option<bool>, IggyError> {
     let all_keys = || set_keys.iter().chain(reset_keys.iter()).copied();
 
     if let Some(key) = all_keys().find(|key| {
@@ -1153,61 +1259,7 @@ pub fn admit(
     {
         return Err(invalid(*key));
     }
-
-    let mut columns = match operation {
-        OptionOperation::Create => validated_create_columns(scope, &context.create_columns)?,
-        OptionOperation::Update => OptionColumns::default(),
-    };
-    let mut explicit = ResourceOptions::new();
-    for (key, entry) in set_keys.iter().zip(&entries) {
-        let decoded = match key.descriptor().storage {
-            OptionStorage::Column => decode_column(scope, *key, entry, &mut columns),
-            OptionStorage::Map => canonical_value(*key, entry).and_then(|value| {
-                let Some(value) = value else {
-                    return Ok(());
-                };
-                if operation == OptionOperation::Update
-                    && key.descriptor().mutability == OptionMutability::EnableOnly
-                    && value.as_bool().is_ok_and(|enabled| !enabled)
-                {
-                    return Err(IggyError::OptionNotUpdatable(key.to_string()));
-                }
-                explicit.insert(HeaderKey::from(*key), OptionValue::explicit(value));
-                Ok(())
-            }),
-            OptionStorage::Computed => Err(IggyError::ReadOnlyOption(key.to_string())),
-        };
-        if let Err(error) = decoded {
-            erase_options(explicit);
-            return Err(error);
-        }
-    }
-    if stored_geo == Some(false)
-        && let Some(key) = set_keys.iter().find(|key| key.is_geo_duration())
-    {
-        erase_options(explicit);
-        return Err(invalid(*key));
-    }
-    if operation == OptionOperation::Update
-        && explicit.is_empty()
-        && reset_keys.is_empty()
-        && columns == OptionColumns::default()
-    {
-        return Err(IggyError::InvalidCommand);
-    }
-    if operation == OptionOperation::Create && scope == OptionsScope::Topic {
-        drop_options_fixed_by_type(&mut explicit);
-    }
-    if let Err(error) = check_block_size(context.current.as_ref(), &reset_keys, &explicit) {
-        erase_options(explicit);
-        return Err(error);
-    }
-
-    Ok(AdmittedOptions {
-        explicit,
-        reset: reset_keys,
-        columns,
-    })
+    Ok(stored_geo)
 }
 
 impl AdmittedOptions {
@@ -1223,7 +1275,8 @@ impl AdmittedOptions {
         let mut patched = current.clone();
         for key in &self.reset {
             if let Some(default) = key.descriptor().default_value()? {
-                patched.insert(HeaderKey::from(*key), OptionValue::derived(default));
+                let _: Option<OptionValue> =
+                    patched.insert(HeaderKey::from(*key), OptionValue::derived(default));
             }
         }
         patched.extend(self.explicit.clone());
@@ -1330,7 +1383,7 @@ pub fn stream_key_from_entry(
 /// `InvalidFormat` when `origin` is no header value, which no origin that
 /// the server accepts is.
 pub fn project_shadow_origin(public: &mut ResourceOptions, origin: &str) -> Result<(), IggyError> {
-    public.insert(
+    let _: Option<OptionValue> = public.insert(
         HeaderKey::from(OptionKey::ShadowOrigin),
         OptionValue::derived(HeaderValue::try_from(origin)?),
     );
@@ -1339,8 +1392,10 @@ pub fn project_shadow_origin(public: &mut ResourceOptions, origin: &str) -> Resu
 
 /// Report a topic of a shadow stream as the geo topic it shadows, with the
 /// peer's `geo_mode` and the `grow_only` policy of every geo topic, as
-/// derived entries. The topic is stored as a normal
-/// topic, so this cluster runs none of a geo topic's write path for it.
+/// derived entries.
+///
+/// The topic is stored as a normal topic, so this cluster runs none of a geo
+/// topic's write path for it.
 ///
 /// The durability that the mode fixes is not added here: the stored options
 /// hold it (see [`fix_options_by_mode`]), so a read reports the value the
@@ -1354,15 +1409,15 @@ pub fn project_shadow_topic(
     public: &mut ResourceOptions,
     geo_mode: GeoMode,
 ) -> Result<(), IggyError> {
-    public.insert(
+    let _: Option<OptionValue> = public.insert(
         HeaderKey::from(OptionKey::TopicType),
         OptionValue::derived(TopicType::Geo.encode()?),
     );
-    public.insert(
+    let _: Option<OptionValue> = public.insert(
         HeaderKey::from(OptionKey::GeoMode),
         OptionValue::derived(geo_mode.encode()?),
     );
-    public.insert(
+    let _: Option<OptionValue> = public.insert(
         HeaderKey::from(OptionKey::PartitionResizePolicy),
         OptionValue::derived(PartitionResizePolicy::GrowOnly.encode()?),
     );
@@ -1394,31 +1449,28 @@ pub fn public_options(
                 && descriptor.storage == OptionStorage::Map
         });
         if returned {
-            public.insert(key.clone(), value.clone());
+            let _: Option<OptionValue> = public.insert(key.clone(), value.clone());
         }
     }
     if scope == OptionsScope::Stream {
         let mut project = |key: OptionKey, text: &str| -> Result<(), IggyError> {
-            public.insert(
+            let _: Option<OptionValue> = public.insert(
                 HeaderKey::from(key),
                 OptionValue::derived(HeaderValue::try_from(text)?),
             );
             Ok(())
         };
-        match wrap_set {
-            Some(set) => {
-                let source: &'static str = StreamEncryptionSource::from(set.origin()).into();
-                project(OptionKey::EncryptionKeySource, source)?;
-                project(OptionKey::EncryptionKeyFingerprint, &set.key_fingerprint())?;
-                project(
-                    OptionKey::EncryptionKekFingerprint,
-                    &set.kek_fingerprints().join(","),
-                )?;
-            }
-            None => {
-                let source: &'static str = StreamEncryptionSource::None.into();
-                project(OptionKey::EncryptionKeySource, source)?;
-            }
+        if let Some(set) = wrap_set {
+            let source: &'static str = StreamEncryptionSource::from(set.origin()).into();
+            project(OptionKey::EncryptionKeySource, source)?;
+            project(OptionKey::EncryptionKeyFingerprint, &set.key_fingerprint())?;
+            project(
+                OptionKey::EncryptionKekFingerprint,
+                &set.kek_fingerprints().join(","),
+            )?;
+        } else {
+            let source: &'static str = StreamEncryptionSource::None.into();
+            project(OptionKey::EncryptionKeySource, source)?;
         }
     }
     Ok(public)
@@ -1505,7 +1557,8 @@ fn check_block_size(
     let mut defaults = ResourceOptions::new();
     for key in reset_keys {
         if let Some(default) = key.descriptor().default_value()? {
-            defaults.insert(HeaderKey::from(*key), OptionValue::derived(default));
+            let _: Option<OptionValue> =
+                defaults.insert(HeaderKey::from(*key), OptionValue::derived(default));
         }
     }
     let kept = current
@@ -1558,12 +1611,43 @@ fn decode_column(
                     .map_err(|_| IggyError::InvalidUserStatus)?,
             );
         }
-        _ => return Err(invalid(key)),
+        OptionKey::CompressionAlgorithm
+        | OptionKey::MessageExpiry
+        | OptionKey::MaxTopicSize
+        | OptionKey::SegmentSize
+        | OptionKey::Durability
+        | OptionKey::ConsumerOffsetDurability
+        | OptionKey::PartitionResizePolicy
+        | OptionKey::MessagesRequiredToSave
+        | OptionKey::SizeOfMessagesRequiredToSave
+        | OptionKey::PreallocateSegments
+        | OptionKey::ReplicationFactor
+        | OptionKey::EncryptionKey
+        | OptionKey::EncryptionKeyWrapped
+        | OptionKey::EncryptionKeySource
+        | OptionKey::EncryptionKeyFingerprint
+        | OptionKey::EncryptionKekFingerprint
+        | OptionKey::SegmentMaxAge
+        | OptionKey::TieredStorage
+        | OptionKey::LocalRetentionAge
+        | OptionKey::LocalRetentionSize
+        | OptionKey::TopicType
+        | OptionKey::GeoMode
+        | OptionKey::FreshUploadInterval
+        | OptionKey::ConsumerOffsetUploadInterval
+        | OptionKey::PositionsPublishInterval
+        | OptionKey::TombstoneGrace
+        | OptionKey::PositionsResumeTimeout
+        | OptionKey::LongTermRewriteMaxInterval
+        | OptionKey::ReadCacheSize
+        | OptionKey::ReadAhead
+        | OptionKey::ShadowOrigin
+        | OptionKey::CriticalKeys => return Err(invalid(key)),
     }
     Ok(())
 }
 
-fn validate_name(scope: OptionsScope, name: &str) -> Result<(), IggyError> {
+const fn validate_name(scope: OptionsScope, name: &str) -> Result<(), IggyError> {
     if name.is_empty() || name.len() > MAX_RESOURCE_NAME_LENGTH {
         return Err(name_error(scope));
     }

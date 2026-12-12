@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Builds the CXX bridge for the Iggy C++ client.
+
 fn main() {
     cxx_build::bridge("src/lib.rs")
         .std("c++17")

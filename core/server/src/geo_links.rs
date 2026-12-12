@@ -47,6 +47,7 @@ use iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST;
 use iggy_common::{Credentials, IggyByteSize};
 use partitions::LinkHoldCap;
 use peer_link::PeerTlsSettings;
+use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use secrecy::SecretString;
 use shard::geo_link_positions::LinkPositions;
@@ -227,13 +228,14 @@ pub fn preflight(config: &GeoConfig) -> Result<(), ServerError> {
             )));
         }
         if !tls.ca_file.is_empty() {
-            message_bus::transports::tls::load_ca_pem(PathBuf::from(&tls.ca_file).as_path())
-                .map_err(|error| {
-                    refuse(format!(
-                        "link.tls.ca_file {:?} cannot be read: {error}",
-                        tls.ca_file
-                    ))
-                })?;
+            let _: RootCertStore =
+                message_bus::transports::tls::load_ca_pem(PathBuf::from(&tls.ca_file).as_path())
+                    .map_err(|error| {
+                        refuse(format!(
+                            "link.tls.ca_file {:?} cannot be read: {error}",
+                            tls.ca_file
+                        ))
+                    })?;
         }
     }
     Ok(())
@@ -391,7 +393,7 @@ impl ResolvedPeer {
         for name in wanted {
             match resolve(&name) {
                 Ok(found) if !found.is_empty() => {
-                    self.names.insert(name, found);
+                    let _: Option<Vec<IpAddr>> = self.names.insert(name, found);
                 }
                 Ok(_) => unresolved |= !self.names.contains_key(&name),
                 Err(error) => {
@@ -457,26 +459,28 @@ fn resolve_host(host: &str) -> io::Result<Vec<IpAddr>> {
 /// [`BOOT_RESOLVE_WAIT`].
 fn start_resolver(mut peers: Vec<ResolvedPeer>, wake: ResolverWake) -> Result<(), ServerError> {
     let (first_round, first_round_done) = sync_channel(1);
-    std::thread::Builder::new()
-        .name("iggy-geo-link-dns".to_owned())
-        .spawn(move || {
-            let mut first_round = Some(first_round);
-            loop {
-                let mut unresolved = false;
-                for peer in &mut peers {
-                    unresolved |= peer.round(resolve_host);
+    drop(
+        std::thread::Builder::new()
+            .name("iggy-geo-link-dns".to_owned())
+            .spawn(move || {
+                let mut first_round = Some(first_round);
+                loop {
+                    let mut unresolved = false;
+                    for peer in &mut peers {
+                        unresolved |= peer.round(resolve_host);
+                    }
+                    if let Some(done) = first_round.take() {
+                        let _: Option<()> = done.send(()).ok();
+                    }
+                    wake.wait(if unresolved {
+                        UNRESOLVED_INTERVAL
+                    } else {
+                        RESOLVE_INTERVAL
+                    });
                 }
-                if let Some(done) = first_round.take() {
-                    let _ = done.send(());
-                }
-                wake.wait(if unresolved {
-                    UNRESOLVED_INTERVAL
-                } else {
-                    RESOLVE_INTERVAL
-                });
-            }
-        })
-        .map_err(|source| ServerError::GeoLinkResolver { source })?;
+            })
+            .map_err(|source| ServerError::GeoLinkResolver { source })?,
+    );
     if first_round_done.recv_timeout(BOOT_RESOLVE_WAIT).is_err() {
         warn!(
             "the host names of the geo peers' links did not resolve within {BOOT_RESOLVE_WAIT:?}; \
@@ -487,6 +491,10 @@ fn start_resolver(mut peers: Vec<ResolvedPeer>, wake: ResolverWake) -> Result<()
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code reuses names or discards results it does not assert on"
+)]
 mod tests {
     use super::*;
     use configs::geo::GeoPeerConfig;

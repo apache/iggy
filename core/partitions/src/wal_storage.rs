@@ -30,14 +30,18 @@ use std::rc::Rc;
 /// the simulator injects its filesystem model behind a trait object.
 #[derive(Clone, Default)]
 pub enum WalStorage {
+    /// The local filesystem, through [`DiskStorage`].
     #[default]
     Disk,
+    /// A storage injected behind [`InjectedStorage`].
     Injected(Rc<dyn InjectedStorage>),
 }
 
 /// A file opened through a [`WalStorage`].
 pub enum WalFile {
+    /// A file of the local filesystem.
     Disk(File),
+    /// A file of an injected storage.
     Injected(Box<dyn InjectedFile>),
 }
 
@@ -46,65 +50,87 @@ pub trait InjectedStorage {
     /// # Errors
     /// As [`DurableStorage::writer_identity`].
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>>;
+    /// [`DurableStorage::open`], boxed.
     fn open<'a>(
         &'a self,
         path: &'a Path,
         mode: OpenMode,
     ) -> LocalBoxFuture<'a, io::Result<Box<dyn InjectedFile>>>;
+    /// [`DurableStorage::create_directories`], boxed.
     fn create_directories<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::sync_directory`], boxed.
     fn sync_directory<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::rename`], boxed.
     fn rename<'a>(
         &'a self,
         source: &'a Path,
         target: &'a Path,
     ) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::remove_file`], boxed.
     fn remove_file<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::hard_link`], boxed.
     fn hard_link<'a>(
         &'a self,
         source: &'a Path,
         target: &'a Path,
     ) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::exists`], boxed.
     fn exists<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<bool>>;
+    /// [`DurableStorage::exists_following_links`], boxed.
     fn exists_following_links<'a>(&'a self, path: &'a Path)
     -> LocalBoxFuture<'a, io::Result<bool>>;
+    /// [`DurableStorage::entries`], boxed.
     fn entries<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<Vec<StorageEntry>>>;
+    /// [`DurableStorage::regular_files`], boxed.
     fn regular_files<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<RegularFiles>>;
+    /// [`DurableStorage::remove_tree`], boxed.
     fn remove_tree<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
 }
 
 /// [`DurableFile`] as a trait object.
 pub trait InjectedFile {
+    /// [`DurableFile::preallocate`], boxed.
     fn preallocate<'a>(&'a self, path: &'a Path, length: u64) -> LocalBoxFuture<'a, u64>;
+    /// [`DurableFile::read`], boxed.
     fn read(&self, offset: u64, length: usize) -> LocalBoxFuture<'_, io::Result<Vec<u8>>>;
+    /// [`DurableFile::write`], boxed.
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> LocalBoxFuture<'_, io::Result<()>>;
+    /// [`DurableFile::write_frozen`], boxed.
     fn write_frozen(
         &mut self,
         offset: u64,
         bytes: Frozen<4096>,
     ) -> LocalBoxFuture<'_, io::Result<()>>;
+    /// [`DurableFile::write_frozen_vectored`], boxed.
     fn write_frozen_vectored(
         &mut self,
         offset: u64,
         buffers: Vec<Frozen<4096>>,
     ) -> LocalBoxFuture<'_, io::Result<()>>;
+    /// [`DurableFile::write_aligned`], boxed.
     fn write_aligned(
         &mut self,
         offset: u64,
         bytes: Owned<4096>,
     ) -> LocalBoxFuture<'_, io::Result<()>>;
+    /// [`DurableFile::read_aligned`], boxed.
     fn read_aligned(
         &self,
         offset: u64,
         length: usize,
     ) -> LocalBoxFuture<'_, io::Result<Owned<4096>>>;
+    /// [`DurableFile::read_aligned_tail`], boxed.
     fn read_aligned_tail(
         &self,
         offset: u64,
         bytes: Owned<4096>,
         start: usize,
     ) -> LocalBoxFuture<'_, io::Result<Owned<4096>>>;
+    /// [`DurableFile::length`], boxed.
     fn length(&self) -> LocalBoxFuture<'_, io::Result<u64>>;
+    /// [`DurableFile::truncate`], boxed.
     fn truncate(&self, length: u64) -> LocalBoxFuture<'_, io::Result<()>>;
+    /// [`DurableFile::sync`], boxed.
     fn sync(&self) -> LocalBoxFuture<'_, io::Result<()>>;
 }
 

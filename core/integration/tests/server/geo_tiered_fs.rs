@@ -56,7 +56,7 @@ struct GeoTopic {
 #[tokio::test]
 async fn given_a_geo_tiered_topic_when_its_origin_takes_sends_should_let_the_peer_read_them_from_long_term_segments()
  {
-    let mut pair = started_pair(GeoMode::GeoTiered).await;
+    let pair = started_pair(GeoMode::GeoTiered).await;
     let topic = create_topic(pair.a()).await;
     let client_a = pair.a().root_client().await.expect("a client of dc-a");
 
@@ -68,7 +68,7 @@ async fn given_a_geo_tiered_topic_when_its_origin_takes_sends_should_let_the_pee
         "a geo_tiered topic stores no fresh object"
     );
     assert_reads_own(&client_a, pair.a().origin(), MESSAGES).await;
-    assert_peer_consumes(&mut pair, topic, 0..MESSAGES).await;
+    assert_peer_consumes(&pair, topic, 0..MESSAGES).await;
 }
 
 /// Each switch commits while a producer keeps sending, so the partitions
@@ -77,7 +77,7 @@ async fn given_a_geo_tiered_topic_when_its_origin_takes_sends_should_let_the_pee
 #[tokio::test]
 async fn given_a_geo_topic_when_it_switches_mode_back_and_forth_under_load_should_serve_every_message_once_in_order_locally_and_on_the_peer()
  {
-    let mut pair = started_pair(GeoMode::Geo).await;
+    let pair = started_pair(GeoMode::Geo).await;
     let topic = create_topic(pair.a()).await;
     let client_a = pair.a().root_client().await.expect("a client of dc-a");
     let total = MESSAGES * (SWITCHES + 1);
@@ -104,7 +104,7 @@ async fn given_a_geo_topic_when_it_switches_mode_back_and_forth_under_load_shoul
     producer.await.expect("the producer finishes");
 
     assert_reads_own(&client_a, pair.a().origin(), total).await;
-    assert_peer_consumes(&mut pair, topic, 0..total).await;
+    assert_peer_consumes(&pair, topic, 0..total).await;
 }
 
 /// Producers on connections of their own send while the topic switches
@@ -115,7 +115,7 @@ async fn given_a_geo_topic_when_it_switches_mode_back_and_forth_under_load_shoul
 #[tokio::test]
 async fn given_concurrent_producers_when_the_topic_switches_mode_back_and_forth_should_keep_each_producers_messages_once_and_in_order()
  {
-    let mut pair = started_pair(GeoMode::Geo).await;
+    let pair = started_pair(GeoMode::Geo).await;
     let topic = create_topic(pair.a()).await;
     let client_a = pair.a().root_client().await.expect("a client of dc-a");
     let origin = pair.a().origin().to_owned();
@@ -170,7 +170,7 @@ async fn given_concurrent_producers_when_the_topic_switches_mode_back_and_forth_
         assert_eq!(log.len(), total as usize, "partition {partition}");
         logs.push(log);
     }
-    assert_peer_reads(&mut pair, topic, logs).await;
+    assert_peer_reads(&pair, topic, logs).await;
 }
 
 /// The switch commits and every node of `dc-a` stops before its partitions
@@ -209,7 +209,7 @@ async fn given_a_geo_topic_when_its_cluster_restarts_right_after_a_switch_should
     );
 
     assert_reads_own(&client_a, pair.a().origin(), 3 * MESSAGES).await;
-    assert_peer_consumes(&mut pair, topic, 0..3 * MESSAGES).await;
+    assert_peer_consumes(&pair, topic, 0..3 * MESSAGES).await;
 }
 
 async fn started_pair(geo_mode: GeoMode) -> GeoClusterPair {
@@ -364,7 +364,7 @@ async fn read_own(client: &IggyClient, origin: &str, partition: u32) -> Vec<Stri
 /// Waits until `dc-a` publishes the messages `indexes` of each partition,
 /// then reads them from the shadow topic of `dc-b`, each once and in order,
 /// and nothing after them.
-async fn assert_peer_consumes(pair: &mut GeoClusterPair, topic: GeoTopic, indexes: Range<u32>) {
+async fn assert_peer_consumes(pair: &GeoClusterPair, topic: GeoTopic, indexes: Range<u32>) {
     let origin = pair.a().origin().to_owned();
     let expected = (0..PARTITIONS)
         .map(|partition| payloads_of(&origin, partition, indexes.clone()))
@@ -375,7 +375,7 @@ async fn assert_peer_consumes(pair: &mut GeoClusterPair, topic: GeoTopic, indexe
 /// Waits until `dc-a` publishes the payloads `expected` holds for each
 /// partition, as many in each, then reads them from the shadow topic of
 /// `dc-b`, in that order, and nothing after them.
-async fn assert_peer_reads(pair: &mut GeoClusterPair, topic: GeoTopic, expected: Vec<Vec<String>>) {
+async fn assert_peer_reads(pair: &GeoClusterPair, topic: GeoTopic, expected: Vec<Vec<String>>) {
     let count = expected[0].len();
     assert!(expected.iter().all(|payloads| payloads.len() == count));
     wait_for_published(pair.a(), topic, u32::try_from(count).expect("a count")).await;

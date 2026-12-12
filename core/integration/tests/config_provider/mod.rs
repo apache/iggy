@@ -28,6 +28,12 @@ use std::path::PathBuf;
 
 #[serial]
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the tests that write the environment are `#[serial]`, so no `#[serial]` or \
+              `#[parallel]` test of this binary runs beside them, and nextest runs every test in \
+              its own process"
+)]
 async fn validate_config_env_override() {
     let expected_http = true;
     let expected_tcp = true;
@@ -66,6 +72,12 @@ async fn validate_config_env_override() {
 
 #[serial]
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the tests that write the environment are `#[serial]`, so no `#[serial]` or \
+              `#[parallel]` test of this binary runs beside them, and nextest runs every test in \
+              its own process"
+)]
 async fn validate_byte_size_leaf_override() {
     // A non-primitive `#[config_env(leaf)]` field reads one env var rather than
     // expanding into member variables. Dropping the attribute would not compile
@@ -99,6 +111,12 @@ async fn validate_byte_size_leaf_override() {
 
 #[serial]
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the tests that write the environment are `#[serial]`, so no `#[serial]` or \
+              `#[parallel]` test of this binary runs beside them, and nextest runs every test in \
+              its own process"
+)]
 async fn validate_cluster_config_env_override() {
     // Test data for cluster configuration
     let expected_cluster_enabled = true;
@@ -268,6 +286,12 @@ async fn validate_cluster_config_env_override() {
 
 #[serial]
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the tests that write the environment are `#[serial]`, so no `#[serial]` or \
+              `#[parallel]` test of this binary runs beside them, and nextest runs every test in \
+              its own process"
+)]
 async fn validate_four_node_cluster_config_env_override() {
     let expected_cluster_enabled = true;
     let expected_cluster_name = "test-4node-cluster";
@@ -463,7 +487,24 @@ fn validate_nested_tagged_enum_has_prefixed_tag_mapping() {
 
 #[serial]
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the tests that write the environment are `#[serial]`, so no `#[serial]` or \
+              `#[parallel]` test of this binary runs beside them, and nextest runs every test in \
+              its own process"
+)]
 async fn validate_tagged_enum_deserialization_with_figment() {
+    struct TestEnvProvider;
+    impl Provider for TestEnvProvider {
+        fn metadata(&self) -> figment::Metadata {
+            figment::Metadata::named("test-env")
+        }
+        fn data(&self) -> Result<figment::value::Map<figment::Profile, Dict>, figment::Error> {
+            let provider: TypedEnvProvider<TestRootConfig> = TypedEnvProvider::from_config("TEST_");
+            provider.data()
+        }
+    }
+
     // TOML with "local" variant (mirrors runtime/config.toml in apache/iggy-connectors)
     let toml_content = r#"
         [nested]
@@ -474,17 +515,6 @@ async fn validate_tagged_enum_deserialization_with_figment() {
     unsafe {
         env::set_var("TEST_NESTED_CONFIG_TYPE", "http");
         env::set_var("TEST_NESTED_BASE_URL", "http://example.com");
-    }
-
-    struct TestEnvProvider;
-    impl Provider for TestEnvProvider {
-        fn metadata(&self) -> figment::Metadata {
-            figment::Metadata::named("test-env")
-        }
-        fn data(&self) -> Result<figment::value::Map<figment::Profile, Dict>, figment::Error> {
-            let provider: TypedEnvProvider<TestRootConfig> = TypedEnvProvider::from_config("TEST_");
-            provider.data()
-        }
     }
 
     let config_result: Result<TestRootConfig, figment::Error> = Figment::new()
@@ -499,7 +529,7 @@ async fn validate_tagged_enum_deserialization_with_figment() {
 
     match config_result {
         Ok(config) => {
-            println!("Config loaded successfully: {:?}", config);
+            println!("Config loaded successfully: {config:?}");
             match config.nested {
                 TestTaggedEnum::Http(http) => {
                     assert_eq!(http.base_url, "http://example.com");
@@ -510,7 +540,7 @@ async fn validate_tagged_enum_deserialization_with_figment() {
             }
         }
         Err(e) => {
-            panic!("Failed to load config: {}", e);
+            panic!("Failed to load config: {e}");
         }
     }
 }

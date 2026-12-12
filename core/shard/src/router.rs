@@ -17,30 +17,40 @@
 
 use crate::commit_batch;
 use crate::metrics::{frame_drop_reason, frame_drop_variant};
+use crate::poll::PollCompleted;
 use crate::shards_table::ShardsTable;
 use crate::{
-    FrameOrigin, IggyShard, LifecycleFrame, PARTITION_WALKS_PER_TICK_MAX, Receiver,
-    RestorableMetadataStm, ShardFrame,
+    FrameOrigin, IggyShard, LifecycleFrame, MetadataSubmit, PARTITION_WALKS_PER_TICK_MAX, Receiver,
+    RedispatchedFrame, RestorableMetadataStm, ShardFrame,
 };
 use consensus::{MetadataHandle, PartitionsHandle, configuration_installs};
 use crossfire::TrySendError;
 use futures::FutureExt;
-use futures::future::poll_fn;
+use futures::future::{Fuse, poll_fn};
+use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusError,
     GenericHeader, Operation, PrepareHeader,
 };
+use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::{ConnectionInstaller, MessageBus, ReplicaHandshakeDoneFn, ReplicaLinkId};
-use partitions::{FatalCommit, PartitionIncarnation};
+use message_bus::fd_transfer::DupedFd;
+use message_bus::installer::conn_info::ClientConnMeta;
+use message_bus::{
+    BusMessage, ConnectionInstaller, ConnectionPermit, MessageBus, ReplicaHandshakeDoneFn,
+    ReplicaLinkId, SharedTlsServerConfig,
+};
+use metadata::impls::metadata::PartitionPlacementView;
+use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
-use server_common::{Message, MessageBag};
+use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
 /// How often the shard pump drives `VsrConsensus::tick`.
 ///
@@ -65,7 +75,6 @@ pub struct LoopbackRound {
 }
 
 impl<B: MessageBus, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB> {
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn cooperate(&self) {
         let serviced = self.cooperative_events.get() + 1;
         if serviced < COOPERATIVE_EVENT_BUDGET {
@@ -121,13 +130,32 @@ where
             Some(FrameOrigin {
                 link_node,
                 queued_at: configuration_installs(),
+                link: None,
             }),
         );
     }
 
-    fn route_message(&self, message: Message<GenericHeader>, origin: Option<FrameOrigin>) {
-        let command = message.header().command;
-        let bag = match MessageBag::try_from(message) {
+    /// Dispatch a frame and keep its installed link identity through shard routing.
+    pub fn dispatch_from_replica_link(&self, link: ReplicaLinkId, message: Message<GenericHeader>) {
+        self.route_message(
+            message,
+            Some(FrameOrigin {
+                link_node: link.replica,
+                queued_at: configuration_installs(),
+                link: Some(link),
+            }),
+        );
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Command` has 37 variants, and only a prepare, a repaired prepare and a prepare \
+                  ack stall their group on an unknown operation; `MessageBag` has 25, and only the \
+                  two batch frames split by group"
+    )]
+    fn route_message(&self, raw_message: Message<GenericHeader>, origin: Option<FrameOrigin>) {
+        let command = raw_message.header().command;
+        let bag = match MessageBag::try_from(raw_message) {
             Ok(bag) => bag,
             Err(ConsensusError::UnsupportedOperation { operation }) => {
                 // For a replication frame this is terminal for its consensus
@@ -191,18 +219,19 @@ where
         origin: Option<FrameOrigin>,
     ) {
         let header = *message.header();
-        let Some(entries) =
+        let Some(batch_entries) =
             commit_batch::verified_entries::<_, CommitEntry>(&message, header.checksum_body)
         else {
             self.drop_corrupt_batch(header.command);
             return;
         };
-        self.metrics.record_commit_batch_received(entries.len());
-        if let Some(target) = self.single_target(&entries, |entry| entry.group) {
+        self.metrics
+            .record_commit_batch_received(batch_entries.len());
+        if let Some(target) = self.single_target(&batch_entries, |entry| entry.group) {
             self.try_send_to_target(target, MessageBag::Commit(message), operation, origin);
             return;
         }
-        for (target, entries) in self.entries_by_shard(entries, |entry| entry.group) {
+        for (target, entries) in self.entries_by_shard(batch_entries, |entry| entry.group) {
             if let Some(part) =
                 commit_batch::encode_commit_batch(header.cluster, header.replica, &entries)
             {
@@ -220,19 +249,19 @@ where
         origin: Option<FrameOrigin>,
     ) {
         let header = *message.header();
-        let Some(entries) =
+        let Some(batch_entries) =
             commit_batch::verified_entries::<_, CommitReplyEntry>(&message, header.checksum_body)
         else {
             self.drop_corrupt_batch(header.command);
             return;
         };
         self.metrics
-            .record_commit_reply_batch_received(entries.len());
-        if let Some(target) = self.single_target(&entries, |entry| entry.group) {
+            .record_commit_reply_batch_received(batch_entries.len());
+        if let Some(target) = self.single_target(&batch_entries, |entry| entry.group) {
             self.try_send_to_target(target, MessageBag::CommitReply(message), operation, origin);
             return;
         }
-        for (target, entries) in self.entries_by_shard(entries, |entry| entry.group) {
+        for (target, entries) in self.entries_by_shard(batch_entries, |entry| entry.group) {
             if let Some(part) =
                 commit_batch::encode_commit_reply_batch(header.cluster, header.replica, &entries)
             {
@@ -463,11 +492,6 @@ where
     /// so it can stall indefinitely, and only the flag arms the watchdog and
     /// the bounded pump drain that turn a stalled flush into a timed-out
     /// non-zero exit instead of a process that reports healthy forever.
-    #[allow(clippy::future_not_send)]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Keep the owner select loop and its shutdown sequence together"
-    )]
     pub async fn run_message_pump(
         &self,
         stop: Receiver<()>,
@@ -483,6 +507,155 @@ where
     {
         let _completion_pump = self.poll_completions.pump_guard();
         let _deferred_pump = self.deferred_polls.pump_guard(self.id, &self.senders);
+        self.install_pump_notifiers();
+        // Reused across every pump iteration; pre-size to skip the
+        // first-drain reallocation.
+        let mut loopback_buf = LoopbackRound::default();
+        let mut namespace_scratch: Vec<IggyNamespace> = Vec::with_capacity(64);
+        // Consensus timer driver, folded into the pump: running the tick as a
+        // select! arm (not a sibling task) serializes it with frame processing,
+        // so `tick_partitions` can no longer hold a partition reference across
+        // an `.await` while `apply_reconcile_ops` removes that partition on
+        // this same task. The timer is created once and pinned, then
+        // re-armed only after it fires, so a busy inbox cannot drop-and-reset
+        // it (which would stall heartbeats / prepare retransmit).
+        // Single source for the timer, so the re-arm below cannot drift from the
+        // initial interval.
+        // The tick timer comes from the bus so the environment decides the
+        // clock: compio wall time in production, virtual time in the
+        // simulator (see `MessageBus::sleep`).
+        let rearm_tick = || self.bus.sleep(CONSENSUS_TICK_INTERVAL).fuse();
+        let mut consensus_tick = std::pin::pin!(rearm_tick());
+        let mut tick_due = self.tick_due_from_now();
+        // Keep the receive registered: recreating it repeats Crossfire's initial
+        // backoff on every pump turn while the shutdown channel is empty.
+        let mut stop_signal = std::pin::pin!(stop.recv().fuse());
+        let mut fatal: Option<FatalCommit> = None;
+        let mut armed_deadline = None;
+        let mut deferred_deadline = std::pin::pin!(self.deadline_timer(None));
+        // The uploads of fresh objects run on deadlines of their own, far
+        // shorter than a tick: producers wait for the open window to close.
+        let mut armed_fresh_deadline = None;
+        let mut fresh_deadline = std::pin::pin!(self.deadline_timer(None));
+        loop {
+            self.service_deferred_polls().await;
+            // Here and not at the end of the turn: an idle owner would hold
+            // the pushes of this turn until its next event or tick.
+            self.flush_readiness_pushes();
+            let next_deadline = self.deferred_polls.earliest_deadline();
+            if next_deadline != armed_deadline {
+                armed_deadline = next_deadline;
+                deferred_deadline.set(self.deadline_timer(next_deadline));
+            }
+            let next_fresh_deadline = self.fresh_uploads_deadline();
+            if next_fresh_deadline != armed_fresh_deadline {
+                armed_fresh_deadline = next_fresh_deadline;
+                fresh_deadline.set(self.deadline_timer(next_fresh_deadline));
+            }
+            // `select_biased!`, not `select!`: the unbiased macro draws its
+            // arm order from a process-random thread-local PRNG, which the
+            // deterministic simulator cannot seed. The listed order is the
+            // intended priority anyway: stop, then tick, redispatch, then
+            // newly received frames.
+            futures::select_biased! {
+                _ = stop_signal.as_mut() => break,
+                () = consensus_tick.as_mut() => {
+                    // Sharing the pump task keeps `tick_partitions` borrows
+                    // safe, but a tick can wait for a main frame's processing
+                    // (replication, journal fsync or rotation, and reply), plus
+                    // one reply and one poll completion, including its loopback.
+                    // TODO(hubcio): if a load test shows tick starvation,
+                    // make `tick_partitions` borrow-free so the tick can be
+                    // decoupled from the pump again without reintroducing the
+                    // partition-ref-across-`.await` UB this fold closed.
+                    if let Some(fault) = self.run_consensus_tick(tick_due, &mut namespace_scratch).await {
+                        fatal = Some(fault);
+                        break;
+                    }
+                    consensus_tick.set(rearm_tick());
+                    tick_due = self.tick_due_from_now();
+                    let _: usize = self.process_loopback(&mut loopback_buf).await;
+                }
+                () = deferred_deadline.as_mut() => {
+                    armed_deadline = None;
+                    deferred_deadline.set(self.deadline_timer(None));
+                }
+                () = fresh_deadline.as_mut() => {
+                    armed_fresh_deadline = None;
+                    fresh_deadline.set(self.deadline_timer(None));
+                    self.drive_fresh_uploads();
+                }
+                frame = poll_fn(|_| {
+                    self.pop_redispatched_frame().map_or(Poll::Pending, Poll::Ready)
+                }).fuse() => {
+                    // One frame per select iteration. Ranking this arm above
+                    // the inbox preserves park order without making a full
+                    // queue stall ticks and commit broadcasts for other groups.
+                    self.on_redispatched_frame(frame, &mut loopback_buf).await;
+                }
+                frame = self.inbox.recv().fuse() => {
+                    match frame {
+                        Ok(main_frame) => self.on_main_frame(main_frame, &mut loopback_buf).await,
+                        Err(_) => break,
+                    }
+                }
+                frame = poll_fn(|_| {
+                    self.pop_gated_metadata_frame().map_or(Poll::Pending, Poll::Ready)
+                }).fuse() => {
+                    // Below the main lane, not with the redispatch arm above
+                    // it: a trim can leave a deep queue, and the frames that
+                    // arrive meanwhile, such as the replies to this replica's
+                    // heartbeats, must not wait for all of it.
+                    self.on_gated_metadata_frame(frame, &mut loopback_buf).await;
+                }
+                frame = self.reply_inbox.recv().fuse() => {
+                    // Reached only while the main lane is quiet (biased order):
+                    // serve forwarded client replies without waiting for the
+                    // next main frame or tick.
+                    match frame {
+                        Ok(frame) => self.on_reply_frame(frame, &mut loopback_buf).await,
+                        Err(_) => break,
+                    }
+                }
+                completion = self.partition_io.recv().fuse() => {
+                    self.accept_partition_io_completion(completion);
+                    self.cooperate().await;
+                }
+                completion = self.poll_completions.recv().fuse() => {
+                    match completion {
+                        Ok(completion) => {
+                            self.serve_poll_completion(*completion, &mut loopback_buf).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                () = poll_fn(|context| self.deferred_polls.poll_ready(context)).fuse() => {}
+                () = poll_fn(|context| self.poll_loopback_ready(context, &loopback_buf)).fuse() => {
+                    let _: usize = self.process_loopback(&mut loopback_buf).await;
+                    self.apply_reconcile_ops();
+                }
+            }
+            self.service_partition_io().await;
+            // After every event, as partition I/O, so a busy inbox cannot
+            // starve the serves that wait for a disk read.
+            self.serve_landed_read().await;
+            // After every event too: a commit frees the room that the sends
+            // of a stored fresh object wait for, and it can come in any arm.
+            self.feed_fresh_sends_awaiting_room().await;
+            // Before the sends a switch held, which wait behind these: a
+            // switch of mode or a lost view ends the hold at once.
+            self.end_stale_whole_tail_holds();
+            // And here, as the sends a switch of mode held wait for those.
+            self.release_held_sends().await;
+        }
+
+        self.finish_message_pump(fatal, &mut loopback_buf, &shutdown_flag)
+            .await
+    }
+
+    /// Wires the I/O, loopback and persistence wakeups of the planes to this
+    /// pump.
+    fn install_pump_notifiers(&self) {
         self.plane.partitions().set_io_notifier(
             self.partition_io.notifier(),
             self.partition_io.limits.bytes_max(),
@@ -504,285 +677,243 @@ where
                     }
                 }));
         }
-        // Reused across every pump iteration; pre-size to skip the
-        // first-drain reallocation.
-        let mut loopback_buf = LoopbackRound::default();
-        let mut namespace_scratch: Vec<IggyNamespace> = Vec::with_capacity(64);
-        // Consensus timer driver, folded into the pump: running the tick as a
-        // select! arm (not a sibling task) serializes it with frame processing,
-        // so `tick_partitions` can no longer hold a partition reference across
-        // an `.await` while `apply_reconcile_ops` removes that partition on
-        // this same task. The timer is created once and pinned, then
-        // re-armed only after it fires, so a busy inbox cannot drop-and-reset
-        // it (which would stall heartbeats / prepare retransmit).
-        // Single source for the timer, so the re-arm below cannot drift from the
-        // initial interval.
-        // The tick timer comes from the bus so the environment decides the
-        // clock: compio wall time in production, virtual time in the
-        // simulator (see `MessageBus::sleep`).
-        let rearm_tick = || self.bus.sleep(CONSENSUS_TICK_INTERVAL).fuse();
-        let mut consensus_tick = std::pin::pin!(rearm_tick());
-        // When the armed tick is due, on the timer's own clock. How far past it
-        // the tick arm runs is the time the thread spent on other work, such as
-        // a long frame or a tier job that did not yield.
+    }
+
+    /// When a tick armed now is due, on the timer's own clock. How far past it
+    /// the tick arm runs is the time the thread spent on other work, such as
+    /// a long frame or a tier job that did not yield.
+    fn tick_due_from_now(&self) -> u64 {
         let tick_interval_micros =
             u64::try_from(CONSENSUS_TICK_INTERVAL.as_micros()).unwrap_or(u64::MAX);
-        let tick_due_from_now = || {
-            self.bus
-                .monotonic_micros()
-                .saturating_add(tick_interval_micros)
-        };
-        let mut tick_due = tick_due_from_now();
-        // Keep the receive registered: recreating it repeats Crossfire's initial
-        // backoff on every pump turn while the shutdown channel is empty.
-        let mut stop_signal = std::pin::pin!(stop.recv().fuse());
-        let mut fatal: Option<FatalCommit> = None;
-        let deadline_timer = |deadline: Option<u64>| {
-            async move {
-                if let Some(deadline) = deadline {
-                    self.bus
-                        .sleep(std::time::Duration::from_micros(
-                            deadline.saturating_sub(self.bus.monotonic_micros()),
-                        ))
-                        .await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }
-            .fuse()
-        };
-        let mut armed_deadline = None;
-        let mut deferred_deadline = std::pin::pin!(deadline_timer(None));
-        // The uploads of fresh objects run on deadlines of their own, far
-        // shorter than a tick: producers wait for the open window to close.
-        let mut armed_fresh_deadline = None;
-        let mut fresh_deadline = std::pin::pin!(deadline_timer(None));
-        loop {
-            self.service_deferred_polls().await;
-            // Here and not at the end of the turn: an idle owner would hold
-            // the pushes of this turn until its next event or tick.
-            self.flush_readiness_pushes();
-            let next_deadline = self.deferred_polls.earliest_deadline();
-            if next_deadline != armed_deadline {
-                armed_deadline = next_deadline;
-                deferred_deadline.set(deadline_timer(next_deadline));
-            }
-            let next_fresh_deadline = self.fresh_uploads_deadline();
-            if next_fresh_deadline != armed_fresh_deadline {
-                armed_fresh_deadline = next_fresh_deadline;
-                fresh_deadline.set(deadline_timer(next_fresh_deadline));
-            }
-            // `select_biased!`, not `select!`: the unbiased macro draws its
-            // arm order from a process-random thread-local PRNG, which the
-            // deterministic simulator cannot seed. The listed order is the
-            // intended priority anyway: stop, then tick, redispatch, then
-            // newly received frames.
-            futures::select_biased! {
-                _ = stop_signal.as_mut() => break,
-                () = consensus_tick.as_mut() => {
-                    self.metrics.record_pump_tick_lateness(std::time::Duration::from_micros(
-                        self.bus.monotonic_micros().saturating_sub(tick_due),
-                    ));
-                    // Sharing the pump task keeps `tick_partitions` borrows
-                    // safe, but a tick can wait for a main frame's processing
-                    // (replication, journal fsync or rotation, and reply), plus
-                    // one reply and one poll completion, including its loopback.
-                    // TODO(hubcio): if a load test shows tick starvation,
-                    // make `tick_partitions` borrow-free so the tick can be
-                    // decoupled from the pump again without reintroducing the
-                    // partition-ref-across-`.await` UB this fold closed.
-                    self.tick_metadata().await;
-                    self.tick_primary_handoff();
-                    for request in self.handover_submissions() {
-                        let (reply, _unread) = crate::channel(1);
-                        self.dispatch_partition_submit(request, reply, None, None).await;
-                    }
-                    if let Some(fault) = self.tick_partitions(&mut namespace_scratch).await {
-                        fatal = Some(fault);
-                        break;
-                    }
-                    self.tick_fresh_writes().await;
-                    self.tick_fresh_sweeps();
-                    self.tick_geo_positions();
-                    self.tick_long_term_rewrites().await;
-                    self.tick_long_term_merges().await;
-                    // Runs here, not inside `tick_metadata`: that early-returns
-                    // on shards without metadata consensus, and partition-plane
-                    // offers live on every shard that hosts a serving group --
-                    // parked behind the shard-0 gate they would never expire.
-                    self.expire_idle_state_transfer_offers();
-                    self.serve_parked_partition_transfer_requests().await;
-                    // A drain completes without an event, so a pending
-                    // revocation wakes the reconciler each tick. A published
-                    // fence wakes it once, and retries of an unpublished one
-                    // stay on its periodic pass.
-                    let fence_published = self.plane.partitions().take_fence_published();
-                    let streams = self.plane.metadata().mux_stm.streams();
-                    if fence_published || streams.has_pending_revocations() {
-                        self.dispatch_metadata_commit_tick();
-                    }
-                    // A dropped `ReconcileApply` marker (full inbox at
-                    // `enqueue_reconcile_op`) otherwise strands staged ops on
-                    // a quiet shard until the next inbound frame's tail
-                    // drain; parked partition frames then never re-dispatch.
-                    self.apply_reconcile_ops();
-                    // After the apply: a build that lands on this tick releases
-                    // the held reads whose hold has not ended.
-                    self.expire_held_reads();
-                    self.tick_deferred_polls();
-                    self.sweep_readiness_watches();
-                    consensus_tick.set(rearm_tick());
-                    tick_due = tick_due_from_now();
-                    self.process_loopback(&mut loopback_buf).await;
-                }
-                () = deferred_deadline.as_mut() => {
-                    armed_deadline = None;
-                    deferred_deadline.set(deadline_timer(None));
-                }
-                () = fresh_deadline.as_mut() => {
-                    armed_fresh_deadline = None;
-                    fresh_deadline.set(deadline_timer(None));
-                    self.drive_fresh_uploads();
-                }
-                frame = poll_fn(|_| {
-                    self.pop_redispatched_frame().map_or(Poll::Pending, Poll::Ready)
-                }).fuse() => {
-                    // One frame per select iteration. Ranking this arm above
-                    // the inbox preserves park order without making a full
-                    // queue stall ticks and commit broadcasts for other groups.
-                    self.dispatch_redispatched_frame(frame).await;
-                    self.cooperate().await;
-                    // A request handled by a solo primary self-acks here. If
-                    // loopback waited for another inbox frame, the request
-                    // would remain uncommitted indefinitely on a quiet shard.
-                    self.process_loopback(&mut loopback_buf).await;
-                    self.apply_reconcile_ops();
-                    // Same guaranteed reply-lane service as the inbox arm: this
-                    // arm outranks both lanes, so a deep drain would otherwise
-                    // starve forwarded client replies for its whole duration.
-                    if let Ok(reply) = self.reply_inbox.try_recv()
-                        && self.accept_frame_for_self(&reply)
-                    {
-                        self.process_frame(reply).await;
-                    }
-                    self.process_one_poll_completion(&mut loopback_buf).await;
-                }
-                frame = self.inbox.recv().fuse() => {
-                    match frame {
-                        Ok(frame) => {
-                            if self.accept_frame_for_self(&frame) {
-                                self.process_frame(frame).await;
-                                self.process_loopback(&mut loopback_buf).await;
-                                // Tail drain catches reconcile ops whose marker was dropped.
-                                // Anything it stages is served by the arm above
-                                // on the next pass, before this arm can run again.
-                                self.apply_reconcile_ops();
-                            }
-                            // Guaranteed reply-lane service: `select_biased!`
-                            // polls the main lane first, so a saturated main
-                            // lane would otherwise starve the reply arm below
-                            // indefinitely. Taking at most ONE reply per main
-                            // frame makes the worst case a deterministic 1:1
-                            // interleave - replies keep flowing under a
-                            // consensus storm, and consensus keeps flowing
-                            // under a reply flood.
-                            if let Ok(reply) = self.reply_inbox.try_recv()
-                                && self.accept_frame_for_self(&reply)
-                            {
-                                self.process_frame(reply).await;
-                            }
-                            self.process_one_poll_completion(&mut loopback_buf).await;
-                            // A bounded turn per main frame, as the reply lane
-                            // above: the arm below never runs while the main
-                            // lane is busy.
-                            for _ in 0..GATED_METADATA_FRAMES_PER_MAIN_FRAME {
-                                let Some(frame) = self.pop_gated_metadata_frame() else {
-                                    break;
-                                };
-                                self.replay_gated_metadata_frame(frame, &mut loopback_buf).await;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                frame = poll_fn(|_| {
-                    self.pop_gated_metadata_frame().map_or(Poll::Pending, Poll::Ready)
-                }).fuse() => {
-                    // Below the main lane, not with the redispatch arm above
-                    // it: a trim can leave a deep queue, and the frames that
-                    // arrive meanwhile, such as the replies to this replica's
-                    // heartbeats, must not wait for all of it.
-                    self.replay_gated_metadata_frame(frame, &mut loopback_buf).await;
-                    // As the redispatch arm does: this arm outranks the reply
-                    // lane and the poll completions too.
-                    if let Ok(reply) = self.reply_inbox.try_recv()
-                        && self.accept_frame_for_self(&reply)
-                    {
-                        self.process_frame(reply).await;
-                    }
-                    self.process_one_poll_completion(&mut loopback_buf).await;
-                }
-                frame = self.reply_inbox.recv().fuse() => {
-                    // Reached only while the main lane is quiet (biased order):
-                    // serve forwarded client replies without waiting for the
-                    // next main frame or tick.
-                    match frame {
-                        Ok(frame) => {
-                            if self.accept_frame_for_self(&frame) {
-                                self.process_frame(frame).await;
-                            }
-                            self.process_one_poll_completion(&mut loopback_buf).await;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                completion = self.partition_io.recv().fuse() => {
-                    self.accept_partition_io_completion(completion);
-                    self.cooperate().await;
-                }
-                completion = self.poll_completions.recv().fuse() => {
-                    match completion {
-                        Ok(completion) => {
-                            self.on_poll_completed(*completion).await;
-                            self.cooperate().await;
-                            self.process_loopback(&mut loopback_buf).await;
-                            self.apply_reconcile_ops();
-                        }
-                        Err(_) => break,
-                    }
-                }
-                () = poll_fn(|context| self.deferred_polls.poll_ready(context)).fuse() => {}
-                () = poll_fn(|context| {
-                    self.plane.partitions().register_loopback_waker(context.waker());
-                    self.partition_io.register_waker(context.waker());
-                    self.served_reads.register_waker(context.waker());
-                    if self.has_pending_loopback(&loopback_buf)
-                        || self.partition_io.has_ready()
-                        || self.served_reads.has_landed()
-                    {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                }).fuse() => {
-                    self.process_loopback(&mut loopback_buf).await;
-                    self.apply_reconcile_ops();
-                }
-            }
-            self.service_partition_io().await;
-            // After every event, as partition I/O, so a busy inbox cannot
-            // starve the serves that wait for a disk read.
-            self.serve_landed_read().await;
-            // After every event too: a commit frees the room that the sends
-            // of a stored fresh object wait for, and it can come in any arm.
-            self.feed_fresh_sends_awaiting_room().await;
-            // Before the sends a switch held, which wait behind these: a
-            // switch of mode or a lost view ends the hold at once.
-            self.end_stale_whole_tail_holds();
-            // And here, as the sends a switch of mode held wait for those.
-            self.release_held_sends().await;
-        }
+        self.bus
+            .monotonic_micros()
+            .saturating_add(tick_interval_micros)
+    }
 
+    /// A timer that fires at `deadline` on the bus clock, and never when it is
+    /// `None`.
+    fn deadline_timer(&self, deadline: Option<u64>) -> Fuse<impl Future<Output = ()> + '_> {
+        async move {
+            if let Some(deadline) = deadline {
+                self.bus
+                    .sleep(std::time::Duration::from_micros(
+                        deadline.saturating_sub(self.bus.monotonic_micros()),
+                    ))
+                    .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+        .fuse()
+    }
+
+    /// The work of one consensus tick, up to the re-arm of its timer. Returns
+    /// the commit fault that ends the pump, before the rest of the tick runs.
+    async fn run_consensus_tick(
+        &self,
+        tick_due: u64,
+        namespace_scratch: &mut Vec<IggyNamespace>,
+    ) -> Option<FatalCommit>
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        SB: 'static,
+    {
+        self.metrics
+            .record_pump_tick_lateness(std::time::Duration::from_micros(
+                self.bus.monotonic_micros().saturating_sub(tick_due),
+            ));
+        self.tick_metadata().await;
+        self.tick_primary_handoff();
+        for request in self.handover_submissions() {
+            let (reply, _unread) = crate::channel(1);
+            self.dispatch_partition_submit(request, reply, None, None)
+                .await;
+        }
+        if let Some(fault) = self.tick_partitions(namespace_scratch).await {
+            return Some(fault);
+        }
+        self.tick_fresh_writes().await;
+        self.tick_fresh_sweeps();
+        self.tick_geo_positions();
+        self.tick_long_term_rewrites().await;
+        self.tick_long_term_merges().await;
+        // Runs here, not inside `tick_metadata`: that early-returns
+        // on shards without metadata consensus, and partition-plane
+        // offers live on every shard that hosts a serving group --
+        // parked behind the shard-0 gate they would never expire.
+        self.expire_idle_state_transfer_offers();
+        self.serve_parked_partition_transfer_requests().await;
+        // A drain completes without an event, so a pending
+        // revocation wakes the reconciler each tick. A published
+        // fence wakes it once, and retries of an unpublished one
+        // stay on its periodic pass.
+        let fence_published = self.plane.partitions().take_fence_published();
+        let streams = self.plane.metadata().mux_stm.streams();
+        if fence_published || streams.has_pending_revocations() {
+            let _: bool = self.dispatch_metadata_commit_tick();
+        }
+        // A dropped `ReconcileApply` marker (full inbox at
+        // `enqueue_reconcile_op`) otherwise strands staged ops on
+        // a quiet shard until the next inbound frame's tail
+        // drain; parked partition frames then never re-dispatch.
+        self.apply_reconcile_ops();
+        // After the apply: a build that lands on this tick releases
+        // the held reads whose hold has not ended.
+        self.expire_held_reads();
+        self.tick_deferred_polls();
+        self.sweep_readiness_watches();
+        None
+    }
+
+    /// Serves one frame of the redispatch lane.
+    async fn on_redispatched_frame(
+        &self,
+        frame: RedispatchedFrame,
+        loopback_buf: &mut LoopbackRound,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        self.dispatch_redispatched_frame(frame).await;
+        self.cooperate().await;
+        // A request handled by a solo primary self-acks here. If
+        // loopback waited for another inbox frame, the request
+        // would remain uncommitted indefinitely on a quiet shard.
+        let _: usize = self.process_loopback(loopback_buf).await;
+        self.apply_reconcile_ops();
+        // Same guaranteed reply-lane service as the inbox arm: the
+        // redispatch arm outranks both lanes, so a deep drain would otherwise
+        // starve forwarded client replies for its whole duration.
+        self.serve_one_reply().await;
+        self.process_one_poll_completion(loopback_buf).await;
+    }
+
+    /// Serves one frame of the main lane.
+    async fn on_main_frame(&self, main_frame: ShardFrame, loopback_buf: &mut LoopbackRound)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        if self.accept_frame_for_self(&main_frame) {
+            self.process_frame(main_frame).await;
+            let _: usize = self.process_loopback(loopback_buf).await;
+            // Tail drain catches reconcile ops whose marker was dropped.
+            // Anything it stages is served by the redispatch arm
+            // on the next pass, before the main arm can run again.
+            self.apply_reconcile_ops();
+        }
+        // Guaranteed reply-lane service: `select_biased!`
+        // polls the main lane first, so a saturated main
+        // lane would otherwise starve the reply arm
+        // indefinitely. Taking at most ONE reply per main
+        // frame makes the worst case a deterministic 1:1
+        // interleave - replies keep flowing under a
+        // consensus storm, and consensus keeps flowing
+        // under a reply flood.
+        self.serve_one_reply().await;
+        self.process_one_poll_completion(loopback_buf).await;
+        // A bounded turn per main frame, as the reply lane
+        // above: the gated arm never runs while the main
+        // lane is busy.
+        for _ in 0..GATED_METADATA_FRAMES_PER_MAIN_FRAME {
+            let Some(frame) = self.pop_gated_metadata_frame() else {
+                break;
+            };
+            self.replay_gated_metadata_frame(frame, loopback_buf).await;
+        }
+    }
+
+    /// Serves one frame of the gated metadata lane.
+    async fn on_gated_metadata_frame(&self, frame: MessageBag, loopback_buf: &mut LoopbackRound)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        self.replay_gated_metadata_frame(frame, loopback_buf).await;
+        // As the redispatch arm does: the gated arm outranks the reply
+        // lane and the poll completions too.
+        self.serve_one_reply().await;
+        self.process_one_poll_completion(loopback_buf).await;
+    }
+
+    /// Serves one frame of the reply lane.
+    async fn on_reply_frame(&self, frame: ShardFrame, loopback_buf: &mut LoopbackRound)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        if self.accept_frame_for_self(&frame) {
+            self.process_frame(frame).await;
+        }
+        self.process_one_poll_completion(loopback_buf).await;
+    }
+
+    /// Serves the next frame of the reply lane, if one is queued.
+    async fn serve_one_reply(&self)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        if let Ok(reply) = self.reply_inbox.try_recv()
+            && self.accept_frame_for_self(&reply)
+        {
+            self.process_frame(reply).await;
+        }
+    }
+
+    /// Ready when loopback, partition I/O or a landed read has work for the
+    /// pump. Registers the waker of `context` with each of them first.
+    fn poll_loopback_ready(&self, context: &Context<'_>, loopback_buf: &LoopbackRound) -> Poll<()> {
+        self.plane
+            .partitions()
+            .register_loopback_waker(context.waker());
+        self.partition_io.register_waker(context.waker());
+        self.served_reads.register_waker(context.waker());
+        if self.has_pending_loopback(loopback_buf)
+            || self.partition_io.has_ready()
+            || self.served_reads.has_landed()
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// The shutdown of the pump once its loop ends: the queued drain, the
+    /// final flush and the fault that the pump returns.
+    async fn finish_message_pump(
+        &self,
+        mut fatal: Option<FatalCommit>,
+        loopback_buf: &mut LoopbackRound,
+        shutdown_flag: &AtomicBool,
+    ) -> Option<FatalCommit>
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        SB: 'static,
+    {
         self.poll_completions.close();
         self.deferred_polls.close(self.id, &self.senders);
 
@@ -805,9 +936,7 @@ where
         self.reject_held_reads();
         let stop_began_micros = self.bus.monotonic_micros();
         if fatal.is_none() {
-            fatal = self
-                .drain_queued_frames_for_shutdown(&mut loopback_buf)
-                .await;
+            fatal = self.drain_queued_frames_for_shutdown(loopback_buf).await;
         }
 
         if fatal.is_some() {
@@ -824,8 +953,7 @@ where
         // graceful restart recovers consumer offsets ahead of the data. On a
         // fault, healthy partitions still flush. A fenced partition skips the
         // flush, leaving any resident committed data unpersisted at shutdown.
-        self.flush_partitions(&mut loopback_buf, stop_began_micros)
-            .await;
+        self.flush_partitions(loopback_buf, stop_began_micros).await;
         self.partition_io.close();
 
         // A failed flush fences its partition: the data it could not write is
@@ -842,7 +970,6 @@ where
     /// the stop can checkpoint hold before they drain their writers, until the
     /// checkpoint starts or the stop checkpoint window, counted from
     /// `stop_began_micros` on the bus clock, ends.
-    #[allow(clippy::future_not_send)]
     async fn flush_partitions(&self, loopback: &mut LoopbackRound, stop_began_micros: u64)
     where
         B: MessageBus + 'static,
@@ -880,7 +1007,7 @@ where
         loop {
             self.process_one_poll_completion(loopback).await;
             self.service_partition_io().await;
-            self.process_loopback(loopback).await;
+            let _: usize = self.process_loopback(loopback).await;
             let finished = !self.partition_io.has_ready()
                 && self.partition_io.outstanding() == 0
                 && namespaces.iter().all(|namespace| {
@@ -902,7 +1029,7 @@ where
                         }
                     }
                     self.tick_metadata().await;
-                    let _ = self.tick_partitions(&mut namespace_scratch).await;
+                    let _: Option<FatalCommit> = self.tick_partitions(&mut namespace_scratch).await;
                     self.tick_fresh_writes().await;
                     self.tick_long_term_rewrites().await;
                     self.tick_long_term_merges().await;
@@ -949,7 +1076,6 @@ where
 
     /// A busy ordinary lane yields one completion per frame. Keeping this
     /// service bounded lets ordinary work progress under a completion flood.
-    #[allow(clippy::future_not_send)]
     async fn process_one_poll_completion(&self, loopback_buf: &mut LoopbackRound)
     where
         B: MessageBus + 'static,
@@ -959,16 +1085,31 @@ where
         M: RestorableMetadataStm,
     {
         if let Ok(completion) = self.poll_completions.try_recv() {
-            self.on_poll_completed(*completion).await;
-            self.cooperate().await;
-            self.process_loopback(loopback_buf).await;
-            self.apply_reconcile_ops();
+            self.serve_poll_completion(*completion, loopback_buf).await;
         }
+    }
+
+    /// Hands a finished poll to the shard and serves the loopback that it
+    /// leaves.
+    async fn serve_poll_completion(
+        &self,
+        completion: PollCompleted,
+        loopback_buf: &mut LoopbackRound,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        self.on_poll_completed(completion).await;
+        self.cooperate().await;
+        let _: usize = self.process_loopback(loopback_buf).await;
+        self.apply_reconcile_ops();
     }
 
     /// Hand the plane one metadata frame that waited for the end of a WAL
     /// trim, see `Self::defer_gated_metadata_frame`.
-    #[allow(clippy::future_not_send)]
     async fn replay_gated_metadata_frame(&self, frame: MessageBag, loopback_buf: &mut LoopbackRound)
     where
         B: MessageBus + 'static,
@@ -979,14 +1120,13 @@ where
     {
         self.deliver_message(frame, None).await;
         self.cooperate().await;
-        self.process_loopback(loopback_buf).await;
+        let _: usize = self.process_loopback(loopback_buf).await;
         self.apply_reconcile_ops();
     }
 
     /// Process queued work after the select loop has stopped. Redispatch keeps
     /// its live-pump rank over the inbox, and every delivered frame gets its
     /// loopback before another frame can run.
-    #[allow(clippy::future_not_send)]
     async fn drain_queued_frames_for_shutdown(
         &self,
         loopback_buf: &mut LoopbackRound,
@@ -1002,7 +1142,7 @@ where
             while let Some(frame) = self.pop_redispatched_frame() {
                 self.dispatch_redispatched_frame(frame).await;
                 self.cooperate().await;
-                self.process_loopback(loopback_buf).await;
+                let _: usize = self.process_loopback(loopback_buf).await;
                 self.apply_reconcile_ops();
                 if let Some(fault) = self.first_partition_commit_fault() {
                     return Some(fault);
@@ -1016,7 +1156,7 @@ where
                 if let Ok(completion) = self.poll_completions.try_recv() {
                     self.on_poll_completed(*completion).await;
                     self.cooperate().await;
-                    self.process_loopback(loopback_buf).await;
+                    let _: usize = self.process_loopback(loopback_buf).await;
                     self.apply_reconcile_ops();
                     if let Some(fault) = self.first_partition_commit_fault() {
                         return Some(fault);
@@ -1026,7 +1166,7 @@ where
                     continue;
                 }
                 if self.has_pending_loopback(loopback_buf) {
-                    self.process_loopback(loopback_buf).await;
+                    let _: usize = self.process_loopback(loopback_buf).await;
                     self.apply_reconcile_ops();
                     if let Some(fault) = self.first_partition_commit_fault() {
                         return Some(fault);
@@ -1037,7 +1177,7 @@ where
             };
             if self.accept_frame_for_self(&frame) {
                 self.process_frame(frame).await;
-                self.process_loopback(loopback_buf).await;
+                let _: usize = self.process_loopback(loopback_buf).await;
                 self.apply_reconcile_ops();
                 if let Some(fault) = self.first_partition_commit_fault() {
                     return Some(fault);
@@ -1117,7 +1257,6 @@ where
         false
     }
 
-    #[allow(clippy::future_not_send)]
     async fn process_frame(&self, frame: ShardFrame)
     where
         B: MessageBus + 'static,
@@ -1138,7 +1277,10 @@ where
         self.cooperate().await;
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat dispatch over the 64 `LifecycleFrame` kinds, and each arm makes one call"
+    )]
     async fn process_lifecycle(&self, payload: LifecycleFrame)
     where
         B: MessageBus + 'static,
@@ -1153,171 +1295,48 @@ where
                 slot,
                 link,
                 deadline,
-            } => {
-                tracing::info!(
-                    shard = self.id,
-                    slot,
-                    replica_id = link.replica,
-                    link = link.link,
-                    epoch = link.epoch,
-                    raw_fd = fd.as_raw_fd(),
-                    "installing delegated inbound replica link fd"
-                );
-                let on_done =
-                    self.replica_handshake_done_fn(ReplicaHandshakeOutcome::Inbound { slot, link });
-                self.bus.install_replica_inbound_fd(
-                    fd,
-                    link,
-                    deadline,
-                    self.on_replica_message.clone(),
-                    on_done,
-                );
-            }
+            } => self.install_replica_inbound(fd, slot, link, deadline),
             LifecycleFrame::ReplicaOutboundSetup { fd, link } => {
-                tracing::info!(
-                    shard = self.id,
-                    replica_id = link.replica,
-                    link = link.link,
-                    epoch = link.epoch,
-                    raw_fd = fd.as_raw_fd(),
-                    "installing delegated outbound replica link fd"
-                );
-                let on_done =
-                    self.replica_handshake_done_fn(ReplicaHandshakeOutcome::Outbound(link));
-                self.bus.install_replica_outbound_fd(
-                    fd,
-                    link,
-                    self.on_replica_message.clone(),
-                    on_done,
-                );
+                self.install_replica_outbound(fd, link);
             }
             LifecycleFrame::ReplicaInboundHandshakeDone { slot, link } => {
-                // Only shard 0 tracks in-flight handshake slots and
-                // bundles; a non-zero owning shard's ack closure addresses
-                // senders[0] (shard 0 itself acks inline, no frame).
-                debug_assert_eq!(
-                    self.id, 0,
-                    "ReplicaInboundHandshakeDone routed to shard {}",
-                    self.id
-                );
-                self.bus.replica_inbound_handshake_done(slot, link);
+                self.on_replica_inbound_handshake_done(slot, link);
             }
             LifecycleFrame::ReplicaOutboundHandshakeDone { link } => {
-                debug_assert_eq!(
-                    self.id, 0,
-                    "ReplicaOutboundHandshakeDone routed to shard {}",
-                    self.id
-                );
-                self.bus.replica_outbound_handshake_done(link);
+                self.on_replica_outbound_handshake_done(link);
             }
             LifecycleFrame::ReplicaLinkClosed { link } => {
-                debug_assert_eq!(self.id, 0, "ReplicaLinkClosed routed to shard {}", self.id);
-                self.bus.replica_link_closed(link);
+                self.on_replica_link_closed(link);
             }
             LifecycleFrame::ReplicaLinkClose { link } => {
                 self.bus.close_replica_link(link);
             }
             LifecycleFrame::ClientConnectionSetup { fd, meta, permit } => {
-                tracing::info!(
-                    shard = self.id,
-                    client_id = meta.client_id,
-                    peer_addr = %meta.peer_addr,
-                    raw_fd = fd.as_raw_fd(),
-                    "installing delegated client fd"
-                );
-                self.bus
-                    .install_client_fd(fd, meta, permit, self.on_client_request.clone());
+                self.install_client(fd, meta, permit);
             }
             LifecycleFrame::ClientWsConnectionSetup { fd, meta, permit } => {
-                tracing::info!(
-                    shard = self.id,
-                    client_id = meta.client_id,
-                    peer_addr = %meta.peer_addr,
-                    raw_fd = fd.as_raw_fd(),
-                    "installing delegated WS client fd (pre-upgrade)"
-                );
-                self.bus
-                    .install_client_ws_fd(fd, meta, permit, self.on_client_request.clone());
+                self.install_ws_client(fd, meta, permit);
             }
             LifecycleFrame::ClientTcpTlsConnectionSetup {
                 fd,
                 meta,
                 config,
                 permit,
-            } => {
-                tracing::info!(
-                    shard = self.id,
-                    client_id = meta.client_id,
-                    peer_addr = %meta.peer_addr,
-                    raw_fd = fd.as_raw_fd(),
-                    "installing delegated TCP-TLS client fd (pre-handshake)"
-                );
-                self.bus.install_client_tcp_tls_fd(
-                    fd,
-                    meta,
-                    config,
-                    permit,
-                    self.on_client_request.clone(),
-                );
-            }
+            } => self.install_tcp_tls_client(fd, meta, config, permit),
             LifecycleFrame::ClientWssConnectionSetup {
                 fd,
                 meta,
                 config,
                 permit,
-            } => {
-                tracing::info!(
-                    shard = self.id,
-                    client_id = meta.client_id,
-                    peer_addr = %meta.peer_addr,
-                    raw_fd = fd.as_raw_fd(),
-                    "installing delegated WSS client fd (pre-handshake)"
-                );
-                self.bus.install_client_wss_fd(
-                    fd,
-                    meta,
-                    config,
-                    permit,
-                    self.on_client_request.clone(),
-                );
-            }
+            } => self.install_wss_client(fd, meta, config, permit),
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
-                if let Err(e) = self.bus.send_to_replica(replica_id, msg).await {
-                    tracing::debug!(
-                        shard = self.id,
-                        replica_id,
-                        error = ?e,
-                        "forward-replica-send delivery failed"
-                    );
-                }
+                self.forward_replica_send(replica_id, msg).await;
             }
             LifecycleFrame::ForwardClientSend { client_id, msg } => {
-                if let Err(e) = self.bus.send_to_client(client_id, msg).await {
-                    // The production bus refuses every frame sent by id, so
-                    // this is the expected outcome there, not a fault.
-                    self.metrics.record_frame_drop(
-                        frame_drop_variant::FORWARD_CLIENT_SEND,
-                        frame_drop_reason::DELIVERY_FAILED,
-                    );
-                    tracing::debug!(
-                        shard = self.id,
-                        client_id,
-                        error = ?e,
-                        "staged client deny has no route by client id"
-                    );
-                }
+                self.forward_client_send(client_id, msg).await;
             }
             LifecycleFrame::MetadataSubmit(submit) => {
-                // Only shard 0 owns the metadata consensus group, and
-                // `forward_metadata_submit` always addresses shard 0, so a
-                // non-zero shard here is a routing bug. The handler (wired
-                // by the server) replies `None` on the carried sender if it
-                // cannot submit, so the awaiting peer never blocks forever.
-                debug_assert_eq!(
-                    self.id, 0,
-                    "MetadataSubmit must only be processed on shard 0"
-                );
-                self.host.on_metadata_submit(submit);
+                self.on_metadata_submit(submit);
             }
             LifecycleFrame::ListClients { reply } => {
                 // Every shard handles this (not shard-0-only): each replies
@@ -1367,45 +1386,16 @@ where
                     .await;
             }
             LifecycleFrame::MetadataCommitTick => {
-                // Reconciler may not yet be wired (e.g. mid-bootstrap, or
-                // single-shard tests that never enable the reconciler loop).
-                // Count the drop so operators can detect a stuck handler
-                // slot; the reconciler also runs a periodic tick that
-                // recovers any missed wake-up.
-                if !self.dispatch_metadata_commit_tick() {
-                    self.metrics.record_frame_drop(
-                        frame_drop_variant::METADATA_COMMIT_TICK,
-                        frame_drop_reason::UNROUTABLE,
-                    );
-                    tracing::trace!(
-                        shard = self.id,
-                        "metadata commit tick received before reconciler handler installed; dropping"
-                    );
-                }
+                self.on_metadata_commit_tick();
             }
             LifecycleFrame::PartitionPlacementViews(reports, statuses) => {
-                if self.id == 0 {
-                    self.plane.metadata().observe_partition_views(&reports);
-                    self.partition_status_outbox.record(&statuses);
-                    self.record_partition_statuses(&statuses);
-                } else {
-                    self.metrics.record_frame_drop(
-                        frame_drop_variant::PARTITION_PLACEMENT_VIEWS,
-                        frame_drop_reason::MISROUTED,
-                    );
-                }
+                self.on_partition_placement_views(&reports, &statuses);
             }
             LifecycleFrame::PrimaryRebalance(frame) => {
                 self.on_local_rebalance(*frame).await;
             }
             LifecycleFrame::PartitionPersistenceCompleted(completion) => {
-                let namespace = IggyNamespace::from_raw(completion.group);
-                let partitions = self.plane.partitions();
-                if let Some(partition) = partitions.get_mut_by_ns(&namespace) {
-                    partition
-                        .on_persistence_completed(completion, partitions.config())
-                        .await;
-                }
+                self.on_partition_persistence_completed(completion).await;
             }
             LifecycleFrame::ReconcileApply => {
                 self.apply_reconcile_ops();
@@ -1416,58 +1406,14 @@ where
                 message_expiry,
                 max_bytes,
             } => {
-                // Pump-side: the single writer of partition state. The timer
-                // task already resolved the retention decision off-pump, so
-                // this only mutates, serialized with reads on the same loop.
-                if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-                    let removal = partition
-                        .clean_expired_segments(now, message_expiry, max_bytes)
-                        .await;
-                    if removal.segments > 0 {
-                        // Any unlink invalidates what this shard is SERVING:
-                        // the offer names files that are gone and the payload
-                        // cache can answer from RAM without touching disk, so a
-                        // puller would install deleted messages. Neither cache
-                        // can notice on its own -- one is keyed on the
-                        // partition's commit_op, which retention does not move,
-                        // the other on a checksum over the deleted bytes.
-                        self.drop_partition_transfer_state(namespace, partition);
-                        tracing::debug!(
-                            shard = self.id,
-                            namespace_raw = namespace.inner(),
-                            segments = removal.segments,
-                            messages = removal.messages,
-                            "segment cleaner removed sealed segments"
-                        );
-                    }
-                    if removal.budget_spent {
-                        // The pass stopped on its per-frame budget with more to
-                        // remove. Leaving the rest to the next interval tick
-                        // caps reclaim at one budget per interval, which a
-                        // producer outruns forever on small segments. Re-stage
-                        // as a frame rather than looping, so the pump keeps
-                        // interleaving consensus ticks between passes. This
-                        // terminates: a pass re-arms only when MORE than a full
-                        // budget was removable and it retires exactly the
-                        // budget, so the backlog strictly shrinks; a pass held
-                        // by the consumer barrier stops at or below the budget
-                        // and does not re-arm at all.
-                        self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-                    }
-                }
+                self.on_clean_partition(namespace, now, message_expiry, max_bytes)
+                    .await;
             }
             LifecycleFrame::EvictPartition {
                 namespace,
                 now,
                 envelope,
-            } => {
-                // The envelope stays on the partition, so a floor advance that
-                // applies before the next tick evicts against it too.
-                if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-                    partition.set_local_envelope(Some(envelope));
-                    partition.stage_eviction(now);
-                }
-            }
+            } => self.on_evict_partition(namespace, now, envelope),
             LifecycleFrame::RetainPartition {
                 namespace,
                 created_revision,
@@ -1508,8 +1454,12 @@ where
                 now,
                 committed_up_to,
             } => {
-                self.on_delete_objects(namespace, created_revision, now, committed_up_to);
-                self.on_verify_segments(namespace, created_revision, now);
+                self.on_delete_and_verify_objects(
+                    namespace,
+                    created_revision,
+                    now,
+                    committed_up_to,
+                );
             }
             LifecycleFrame::ObjectDeleteFinished(finished) => {
                 self.on_object_delete_finished(*finished);
@@ -1645,28 +1595,349 @@ where
             LifecycleFrame::TruncatePartition {
                 namespace,
                 up_to_offset,
-            } => {
-                // Pump-side enforcement of a committed delete watermark. The
-                // committed offset is identical on every replica, so the local
-                // deletion converges; idempotent if already trimmed past it.
-                if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-                    let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
-                    if removal.segments > 0 {
-                        // See the cleaner arm: a truncate commits on the
-                        // METADATA plane, so this partition's commit_op never
-                        // moves and the cached offer stays a hit over unlinked
-                        // files.
-                        self.drop_partition_transfer_state(namespace, partition);
-                        tracing::debug!(
-                            shard = self.id,
-                            namespace_raw = namespace.inner(),
-                            segments = removal.segments,
-                            messages = removal.messages,
-                            up_to_offset,
-                            "truncate-partition removed sealed segments"
-                        );
-                    }
-                }
+            } => self.on_truncate_partition(namespace, up_to_offset).await,
+        }
+    }
+
+    fn install_replica_inbound(
+        &self,
+        fd: DupedFd,
+        slot: u64,
+        link: ReplicaLinkId,
+        deadline: Instant,
+    ) {
+        tracing::info!(
+            shard = self.id,
+            slot,
+            replica_id = link.replica,
+            link = link.link,
+            epoch = link.epoch,
+            raw_fd = fd.as_raw_fd(),
+            "installing delegated inbound replica link fd"
+        );
+        let on_done =
+            self.replica_handshake_done_fn(ReplicaHandshakeOutcome::Inbound { slot, link });
+        self.bus.install_replica_inbound_fd(
+            fd,
+            link,
+            deadline,
+            self.on_replica_message.clone(),
+            on_done,
+        );
+    }
+
+    fn install_replica_outbound(&self, fd: DupedFd, link: ReplicaLinkId) {
+        tracing::info!(
+            shard = self.id,
+            replica_id = link.replica,
+            link = link.link,
+            epoch = link.epoch,
+            raw_fd = fd.as_raw_fd(),
+            "installing delegated outbound replica link fd"
+        );
+        let on_done = self.replica_handshake_done_fn(ReplicaHandshakeOutcome::Outbound(link));
+        self.bus
+            .install_replica_outbound_fd(fd, link, self.on_replica_message.clone(), on_done);
+    }
+
+    fn on_replica_inbound_handshake_done(&self, slot: u64, link: ReplicaLinkId) {
+        // Only shard 0 tracks in-flight handshake slots and
+        // bundles; a non-zero owning shard's ack closure addresses
+        // senders[0] (shard 0 itself acks inline, no frame).
+        debug_assert_eq!(
+            self.id, 0,
+            "ReplicaInboundHandshakeDone routed to shard {}",
+            self.id
+        );
+        self.bus.replica_inbound_handshake_done(slot, link);
+    }
+
+    fn on_replica_outbound_handshake_done(&self, link: ReplicaLinkId) {
+        debug_assert_eq!(
+            self.id, 0,
+            "ReplicaOutboundHandshakeDone routed to shard {}",
+            self.id
+        );
+        self.bus.replica_outbound_handshake_done(link);
+    }
+
+    fn on_replica_link_closed(&self, link: ReplicaLinkId) {
+        debug_assert_eq!(self.id, 0, "ReplicaLinkClosed routed to shard {}", self.id);
+        self.bus.replica_link_closed(link);
+    }
+
+    fn install_client(&self, fd: DupedFd, meta: ClientConnMeta, permit: ConnectionPermit) {
+        tracing::info!(
+            shard = self.id,
+            client_id = meta.client_id,
+            peer_addr = %meta.peer_addr,
+            raw_fd = fd.as_raw_fd(),
+            "installing delegated client fd"
+        );
+        self.bus
+            .install_client_fd(fd, meta, permit, self.on_client_request.clone());
+    }
+
+    fn install_ws_client(&self, fd: DupedFd, meta: ClientConnMeta, permit: ConnectionPermit) {
+        tracing::info!(
+            shard = self.id,
+            client_id = meta.client_id,
+            peer_addr = %meta.peer_addr,
+            raw_fd = fd.as_raw_fd(),
+            "installing delegated WS client fd (pre-upgrade)"
+        );
+        self.bus
+            .install_client_ws_fd(fd, meta, permit, self.on_client_request.clone());
+    }
+
+    fn install_tcp_tls_client(
+        &self,
+        fd: DupedFd,
+        meta: ClientConnMeta,
+        config: SharedTlsServerConfig,
+        permit: ConnectionPermit,
+    ) {
+        tracing::info!(
+            shard = self.id,
+            client_id = meta.client_id,
+            peer_addr = %meta.peer_addr,
+            raw_fd = fd.as_raw_fd(),
+            "installing delegated TCP-TLS client fd (pre-handshake)"
+        );
+        self.bus.install_client_tcp_tls_fd(
+            fd,
+            meta,
+            config,
+            permit,
+            self.on_client_request.clone(),
+        );
+    }
+
+    fn install_wss_client(
+        &self,
+        fd: DupedFd,
+        meta: ClientConnMeta,
+        config: SharedTlsServerConfig,
+        permit: ConnectionPermit,
+    ) {
+        tracing::info!(
+            shard = self.id,
+            client_id = meta.client_id,
+            peer_addr = %meta.peer_addr,
+            raw_fd = fd.as_raw_fd(),
+            "installing delegated WSS client fd (pre-handshake)"
+        );
+        self.bus
+            .install_client_wss_fd(fd, meta, config, permit, self.on_client_request.clone());
+    }
+
+    async fn forward_replica_send(&self, replica_id: u8, msg: Frozen<MESSAGE_ALIGN>) {
+        if let Err(e) = self.bus.send_to_replica(replica_id, msg).await {
+            tracing::debug!(
+                shard = self.id,
+                replica_id,
+                error = ?e,
+                "forward-replica-send delivery failed"
+            );
+        }
+    }
+
+    async fn forward_client_send(&self, client_id: u128, msg: BusMessage) {
+        if let Err(e) = self.bus.send_to_client(client_id, msg).await {
+            // The production bus refuses every frame sent by id, so
+            // this is the expected outcome there, not a fault.
+            self.metrics.record_frame_drop(
+                frame_drop_variant::FORWARD_CLIENT_SEND,
+                frame_drop_reason::DELIVERY_FAILED,
+            );
+            tracing::debug!(
+                shard = self.id,
+                client_id,
+                error = ?e,
+                "staged client deny has no route by client id"
+            );
+        }
+    }
+
+    fn on_metadata_submit(&self, submit: MetadataSubmit) {
+        // Only shard 0 owns the metadata consensus group, and
+        // `forward_metadata_submit` always addresses shard 0, so a
+        // non-zero shard here is a routing bug. The handler (wired
+        // by the server) replies `None` on the carried sender if it
+        // cannot submit, so the awaiting peer never blocks forever.
+        debug_assert_eq!(
+            self.id, 0,
+            "MetadataSubmit must only be processed on shard 0"
+        );
+        self.host.on_metadata_submit(submit);
+    }
+
+    fn on_metadata_commit_tick(&self) {
+        // Reconciler may not yet be wired (e.g. mid-bootstrap, or
+        // single-shard tests that never enable the reconciler loop).
+        // Count the drop so operators can detect a stuck handler
+        // slot; the reconciler also runs a periodic tick that
+        // recovers any missed wake-up.
+        if !self.dispatch_metadata_commit_tick() {
+            self.metrics.record_frame_drop(
+                frame_drop_variant::METADATA_COMMIT_TICK,
+                frame_drop_reason::UNROUTABLE,
+            );
+            tracing::trace!(
+                shard = self.id,
+                "metadata commit tick received before reconciler handler installed; dropping"
+            );
+        }
+    }
+
+    fn on_partition_placement_views(
+        &self,
+        reports: &[PartitionPlacementView],
+        statuses: &[PartitionStatusEntry],
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        if self.id == 0 {
+            self.plane.metadata().observe_partition_views(reports);
+            self.partition_status_outbox.record(statuses);
+            self.record_partition_statuses(statuses);
+        } else {
+            self.metrics.record_frame_drop(
+                frame_drop_variant::PARTITION_PLACEMENT_VIEWS,
+                frame_drop_reason::MISROUTED,
+            );
+        }
+    }
+
+    async fn on_partition_persistence_completed(&self, completion: PersistenceCompletion)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        let namespace = IggyNamespace::from_raw(completion.group);
+        let partitions = self.plane.partitions();
+        if let Some(partition) = partitions.get_mut_by_ns(&namespace) {
+            partition
+                .on_persistence_completed(completion, partitions.config())
+                .await;
+        }
+    }
+
+    async fn on_clean_partition(
+        &self,
+        namespace: IggyNamespace,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        // Pump-side: the single writer of partition state. The timer
+        // task already resolved the retention decision off-pump, so
+        // this only mutates, serialized with reads on the same loop.
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+            let removal = partition
+                .clean_expired_segments(now, message_expiry, max_bytes)
+                .await;
+            if removal.segments > 0 {
+                // Any unlink invalidates what this shard is SERVING:
+                // the offer names files that are gone and the payload
+                // cache can answer from RAM without touching disk, so a
+                // puller would install deleted messages. Neither cache
+                // can notice on its own -- one is keyed on the
+                // partition's commit_op, which retention does not move,
+                // the other on a checksum over the deleted bytes.
+                self.drop_partition_transfer_state(namespace, partition);
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    segments = removal.segments,
+                    messages = removal.messages,
+                    "segment cleaner removed sealed segments"
+                );
+            }
+            if removal.budget_spent {
+                // The pass stopped on its per-frame budget with more to
+                // remove. Leaving the rest to the next interval tick
+                // caps reclaim at one budget per interval, which a
+                // producer outruns forever on small segments. Re-stage
+                // as a frame rather than looping, so the pump keeps
+                // interleaving consensus ticks between passes. This
+                // terminates: a pass re-arms only when MORE than a full
+                // budget was removable and it retires exactly the
+                // budget, so the backlog strictly shrinks; a pass held
+                // by the consumer barrier stops at or below the budget
+                // and does not re-arm at all.
+                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+            }
+        }
+    }
+
+    fn on_evict_partition(
+        &self,
+        namespace: IggyNamespace,
+        now: IggyTimestamp,
+        envelope: LocalEnvelope,
+    ) {
+        // The envelope stays on the partition, so a floor advance that
+        // applies before the next tick evicts against it too.
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+            partition.set_local_envelope(Some(envelope));
+            partition.stage_eviction(now);
+        }
+    }
+
+    fn on_delete_and_verify_objects(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        now: IggyTimestamp,
+        committed_up_to: u64,
+    ) where
+        M: RestorableMetadataStm,
+    {
+        self.on_delete_objects(namespace, created_revision, now, committed_up_to);
+        self.on_verify_segments(namespace, created_revision, now);
+    }
+
+    async fn on_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64)
+    where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        // Pump-side enforcement of a committed delete watermark. The
+        // committed offset is identical on every replica, so the local
+        // deletion converges; idempotent if already trimmed past it.
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+            let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
+            if removal.segments > 0 {
+                // See `on_clean_partition`: a truncate commits on the
+                // METADATA plane, so this partition's commit_op never
+                // moves and the cached offer stays a hit over unlinked
+                // files.
+                self.drop_partition_transfer_state(namespace, partition);
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    segments = removal.segments,
+                    messages = removal.messages,
+                    up_to_offset,
+                    "truncate-partition removed sealed segments"
+                );
             }
         }
     }
@@ -1732,6 +2003,11 @@ enum ReplicaHandshakeOutcome {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::host::NoopHost;
@@ -2134,7 +2410,9 @@ mod tests {
                         ..
                     } => commit_batch::verified_entries(&message, message.header().checksum_body)
                         .map(|entries| (message.header().replica, entries)),
-                    _ => None,
+                    ShardFrame::Consensus { .. }
+                    | ShardFrame::Replica { .. }
+                    | ShardFrame::Lifecycle(_) => None,
                 };
                 decoded.expect("only batch frames with a matching body checksum")
             })
@@ -2254,7 +2532,6 @@ mod tests {
 
     /// A single-replica partition with an empty WAL, in the directory that
     /// the partitions config of `shard` names.
-    #[allow(clippy::future_not_send)]
     async fn insert_wal_partition(shard: &PlacementShard, id: usize) -> IggyNamespace {
         let namespace = IggyNamespace::new(0, 0, id);
         let consensus = VsrConsensus::new(
@@ -2288,7 +2565,6 @@ mod tests {
 
     /// Backs the first segment with files, so the stop can flush the
     /// committed messages.
-    #[allow(clippy::future_not_send)]
     async fn attach_segment_files(
         partition: &mut IggyPartition<Rc<IggyMessageBus>>,
         config: &PartitionsConfig,
@@ -2332,7 +2608,6 @@ mod tests {
     /// Commits [`COMMITTED_OPS`] sends on `namespace` through the running
     /// pump, from a tick of its own, so each partition has its own first op
     /// tick.
-    #[allow(clippy::future_not_send)]
     async fn commit_sends(shard: &PlacementShard, sender: &TaggedSender, namespace: IggyNamespace) {
         let clock = shard.plane.partitions().tick_clock();
         let tick = clock.now();
@@ -2393,7 +2668,6 @@ mod tests {
 
     /// Runs the pump and stops it once `exercise` ends. Panics when the stop
     /// does not finish within [`STOP_BOUND`].
-    #[allow(clippy::future_not_send)]
     async fn run_until_stopped(
         shard: &PlacementShard,
         exercise: impl std::future::Future<Output = ()>,
@@ -2422,7 +2696,6 @@ mod tests {
 
     /// The checkpoint op and the ops of the WAL of `namespace` in its
     /// partition directory `directory`, read back as a boot reads them.
-    #[allow(clippy::future_not_send)]
     async fn reopened_wal(
         directory: &Path,
         namespace: IggyNamespace,
@@ -2451,7 +2724,6 @@ mod tests {
     /// Commits [`COMMITTED_OPS`] sends on each of `partition_count` WAL
     /// partitions, against namespace order, then stops the pump with the stop
     /// window `window`. Every partition must complete its stop.
-    #[allow(clippy::future_not_send)]
     async fn stop_after_commits(partition_count: usize, window: Duration) -> StopOutcome {
         let root = tempfile::tempdir().unwrap();
         let (shard, sender) = wired_owner(root.path(), partition_count, None);

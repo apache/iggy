@@ -107,6 +107,10 @@ pub fn shadow_partition(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code reuses names or discards results it does not assert on"
+)]
 mod tests {
     use std::sync::Arc;
 

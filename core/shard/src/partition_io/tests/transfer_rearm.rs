@@ -263,7 +263,6 @@ async fn given_hole_below_a_repaired_op_when_a_live_prepare_does_not_chain_to_it
 /// A backup that journaled the first of three ops from the live stream and
 /// the third from repair, so the second is a hole below a repaired op.
 /// Returned with the three prepares.
-#[allow(clippy::future_not_send)]
 async fn backup_with_repaired_op_above_a_hole(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -1117,7 +1116,6 @@ async fn given_hole_filled_while_a_long_re_arm_waits_when_a_new_gap_opens_should
 /// A backup lagging from op 1 to the last of `prepares` whose first repair
 /// met a peer that evicted every op up to `floor`. The backup journaled the
 /// prepares served above the floor and armed a transfer.
-#[allow(clippy::future_not_send)]
 async fn floor_converted_backup(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -1183,7 +1181,6 @@ const FRAMES_ABOVE_FLOOR: u64 = 4;
 /// Answer the repair request `(peer, nonce)` as a peer that evicted every
 /// op up to `floor`: `RangeEvicted`, the next [`FRAMES_ABOVE_FLOOR`]
 /// prepares, then `RepairDone`.
-#[allow(clippy::future_not_send)]
 async fn serve_above_floor(
     owner: &IoTestShard,
     namespace: IggyNamespace,

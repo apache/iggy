@@ -150,30 +150,30 @@ pub async fn load_emptied_marker_with_storage<S: DurableStorage>(
 
 async fn load_offsets<S: DurableStorage, T>(
     storage: &S,
-    path: &str,
+    directory: &str,
     kind: ConsumerKind,
     construct: impl Fn(ConsumerOffset) -> T,
 ) -> Result<RecoveredOffsets<T>, IggyError> {
-    trace!(?kind, path, "loading consumer offsets");
+    trace!(?kind, path = directory, "loading consumer offsets");
     // Read-only, but a failed listing fails the partition load, which stops
     // the server at boot, so it counts like a write open. The directory opens
     // on the scan worker, so that failure can also arrive as the first entry.
     let mut dir_entries = storage
-        .regular_files(Path::new(path))
+        .regular_files(Path::new(directory))
         .await
-        .note_descriptor_exhaustion(|| format!("listing directory {path}"))
+        .note_descriptor_exhaustion(|| format!("listing directory {directory}"))
         .map_err(|error| {
-            warn!(?kind, path, %error, "failed to enumerate offset directory");
-            IggyError::CannotReadConsumerOffsets(path.to_owned())
+            warn!(?kind, path = directory, %error, "failed to enumerate offset directory");
+            IggyError::CannotReadConsumerOffsets(directory.to_owned())
         })?;
     let mut recovered = RecoveredOffsets::default();
     while let Some(entry) = dir_entries.next().await {
         let entry_path =
-            match entry.note_descriptor_exhaustion(|| format!("listing directory {path}")) {
+            match entry.note_descriptor_exhaustion(|| format!("listing directory {directory}")) {
                 Ok(path) => path,
                 Err(error) => {
-                    warn!(?kind, path, %error, "failed to enumerate offset directory");
-                    return Err(IggyError::CannotReadConsumerOffsets(path.to_owned()));
+                    warn!(?kind, path = directory, %error, "failed to enumerate offset directory");
+                    return Err(IggyError::CannotReadConsumerOffsets(directory.to_owned()));
                 }
             };
         let name = entry_path

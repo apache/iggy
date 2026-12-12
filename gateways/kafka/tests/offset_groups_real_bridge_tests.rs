@@ -19,6 +19,17 @@
 //! report a group with no members on the coordinator whose offsets are in Iggy, as Kafka keeps
 //! such a group and reports it as `Empty`. `DeleteGroups` and `OffsetDelete` delete those offsets.
 //! Responses are decoded by hand for the reason that `create_topics_real_bridge_tests.rs` gives.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;

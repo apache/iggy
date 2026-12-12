@@ -478,7 +478,14 @@ async fn given_queued_requests_when_primary_transfer_drains_should_refuse_them_a
                 break;
             }
             crate::PartitionIoStep::Pending => break,
-            _ => panic!("the drain must only commit and hand off"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("the drain must only commit and hand off")
+            }
         }
     }
     let Some(request) = transfer else {
@@ -583,7 +590,15 @@ async fn given_unapplied_commit_when_primary_transfer_drains_should_apply_before
                 finished = true;
                 break;
             }
-            _ => panic!("committed prefix must drain under the admission fence"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Pending
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("committed prefix must drain under the admission fence")
+            }
         }
     }
     assert!(finished);
@@ -628,7 +643,16 @@ async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_
             crate::PartitionIoStep::Ready(plan) => {
                 break partition.capture_io(plan, &config).unwrap().unwrap();
             }
-            _ => panic!("accepted store must reach its file write"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Pending
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("accepted store must reach its file write")
+            }
         }
     };
     assert_eq!(
@@ -661,7 +685,15 @@ async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_
                 finished = true;
                 break;
             }
-            _ => panic!("accepted store must settle before transfer"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Pending
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("accepted store must settle before transfer")
+            }
         }
     }
     assert!(finished);

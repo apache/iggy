@@ -44,11 +44,11 @@ use tokio::time::sleep;
 
 const STREAM_NAME: &str = "partition-view-durability-stream";
 const TOPIC_NAME: &str = "partition-view-durability-topic";
-/// Partition ids are 0-based (CreateTopic assigns them from 0).
+/// Partition ids are 0-based (`CreateTopic` assigns them from 0).
 const PARTITION_ID: u32 = 0;
 const MESSAGES_COUNT: u32 = 10;
 
-/// A view change plus a rejoin is not instant (primary timeout, SVC, DVC, StartView,
+/// A view change plus a rejoin is not instant (primary timeout, SVC, DVC, `StartView`,
 /// then the restarted node's probe and repair), and CI runners are slow. 60s bounds
 /// the worst case without hanging the suite.
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -245,7 +245,7 @@ async fn poll_all(client: &IggyClient) -> Result<u32, IggyError> {
             },
         )
         .await?;
-    Ok(polled.messages.len() as u32)
+    Ok(u32::try_from(polled.messages.len()).unwrap())
 }
 
 /// Find the single partition directory's superblock record on `node`, `None`

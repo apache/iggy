@@ -98,7 +98,7 @@ impl OffsetWork {
             group.deletions.push(Arc::clone(&waited));
         }
         // Under the lock, so no commit ends before it is counted.
-        waited.send_replace(commits);
+        let _: usize = waited.send_replace(commits);
         drop(running);
         RunningDeletion {
             work: Arc::clone(self),
@@ -131,7 +131,7 @@ impl Drop for RunningCommit {
             waited.send_modify(|commits| *commits = commits.saturating_sub(1));
         }
         if group.commits == 0 && group.deletions.is_empty() {
-            running.remove(&self.group_id);
+            let _: Option<Running> = running.remove(&self.group_id);
         }
     }
 }
@@ -168,16 +168,21 @@ impl Drop for RunningDeletion {
                 .iter()
                 .position(|waited| Arc::ptr_eq(waited, &self.waited))
             {
-                group.deletions.swap_remove(at);
+                let _: Arc<watch::Sender<usize>> = group.deletions.swap_remove(at);
             }
             if group.commits == 0 && group.deletions.is_empty() {
-                running.remove(group_id);
+                let _: Option<Running> = running.remove(group_id);
             }
         }
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::time::Duration;
 

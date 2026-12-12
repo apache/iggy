@@ -54,9 +54,10 @@ impl Display for ClusterIdentity {
     }
 }
 
-/// The id of a cluster: the id of its metadata change log, which every
-/// replica holds with the same value and which survives restarts. It is the
-/// `cluster_uid` that the cluster writes into the objects of its store.
+/// The id of a cluster: the id of its metadata change log.
+///
+/// Every replica holds it with the same value, and it survives restarts. It
+/// is the `cluster_uid` that the cluster writes into the objects of its store.
 ///
 /// Serialized as 32 hex characters, which no JSON number reader rounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

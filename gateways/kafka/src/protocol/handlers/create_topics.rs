@@ -57,12 +57,17 @@ use crate::protocol::handlers::{
     unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_CREATE_TOPICS,
     min_version: 2,
     max_version: 5,
 };
 
+/// Answers one `CreateTopics` request: creates each named topic in Iggy, with the settings that it
+/// names.
+///
+/// A `principal` without Iggy's `manage_topics` is refused every topic. `None`, on a listener that
+/// authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -564,7 +569,17 @@ fn bridge_error_result(
                     "the Iggy node has reached its partition limit".to_string(),
                 )))
         }
-        other => {
+        other @ (BridgeError::InvalidConfig(_)
+        | BridgeError::Iggy(_)
+        | BridgeError::Timeout
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. }) => {
             tracing::error!(kafka_topic, %other, "CreateTopics failed against the Iggy bridge");
             result
                 .with_error_code(error_code)
@@ -755,6 +770,10 @@ fn encode_inner(version: i16, topics: &[CreatableTopic], forced_error: i16) -> R
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use kafka_protocol::messages::TopicName;
     use kafka_protocol::messages::create_topics_request::CreatableTopicConfig;

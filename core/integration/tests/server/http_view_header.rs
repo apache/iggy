@@ -95,7 +95,7 @@ async fn primary_view(primary: &HttpClient) -> u64 {
 
 /// Three nodes, the smallest cluster that keeps a quorum through a leader
 /// change, one shard each so every request is served by shard 0, where the
-/// metadata consensus lives (see cluster_metadata_vsr.rs). No `http.jwt`
+/// metadata consensus lives (see `cluster_metadata_vsr.rs`). No `http.jwt`
 /// secret and no `cluster.auth`: bearers are node-local, forwarding is off,
 /// and a follower answers a linearizable read with the 307 primary redirect.
 #[iggy_harness(cluster_nodes = 3, server(sharding.cpu_allocation = "0..1"))]

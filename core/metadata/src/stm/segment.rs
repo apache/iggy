@@ -68,6 +68,7 @@ pub(crate) const FULL_MERGE_ENTRY_RATIO: usize = 2;
 /// One segment file, as a root lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamSegmentRef {
+    /// The id of the file, which its name holds.
     pub id: u64,
     /// The id of the first file of the write that produced this file. The
     /// files of one checkpoint or of one merge share it.
@@ -745,6 +746,12 @@ fn decode_exact<T: DeserializeOwned>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 pub(crate) mod tests {
     use super::*;
     use crate::stm::StateHandler;

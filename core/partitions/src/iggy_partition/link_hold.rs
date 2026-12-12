@@ -37,7 +37,7 @@ pub struct LinkHoldCap {
 }
 
 impl LinkHoldCap {
-    fn widened_expiry(self, expiry: IggyExpiry) -> IggyExpiry {
+    const fn widened_expiry(self, expiry: IggyExpiry) -> IggyExpiry {
         match (expiry, self.max_age) {
             (IggyExpiry::ExpireDuration(expiry), Some(max_age)) => IggyExpiry::ExpireDuration(
                 IggyDuration::new(expiry.get_duration().saturating_add(max_age.get_duration())),

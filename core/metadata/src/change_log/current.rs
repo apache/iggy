@@ -42,7 +42,9 @@ const PAST_EVERY_ID: usize = u32::MAX as usize;
 
 /// The applied state a current page projects, all of one image.
 pub struct CurrentState<'a> {
+    /// The stream catalog: streams, topics, partitions and consumer groups.
     pub streams: &'a StreamsInner,
+    /// The users and their personal access tokens.
     pub users: &'a UsersInner,
     /// The client table aligned with the applied state, `None` while the
     /// protection table runs ahead of it.
@@ -174,229 +176,286 @@ struct Projection<'a> {
 }
 
 impl Projection<'_> {
-    /// Projects `group` after `after`, `false` once the page is full.
-    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    /// Projects `group` after `last_key`, `false` once the page is full.
     fn project(
         &mut self,
         group: MetadataChangeGroup,
-        after: Option<&[u8]>,
+        last_key: Option<&[u8]>,
     ) -> Result<bool, IggyError> {
-        let streams = self.state.streams;
-        let users = self.state.users;
-        let key = |index: usize| -> Result<Option<usize>, IggyError> {
-            after
-                .map(|key| {
-                    read_u32_le(key, index * 4)
-                        .map(|id| id as usize)
-                        .map_err(|_| IggyError::InvalidCommand)
-                })
-                .transpose()
-        };
         match group {
-            MetadataChangeGroup::Streams => {
-                let from = key(0)?.map_or(0, |stream_id| stream_id + 1);
-                for (stream_id, stream) in streams.items.iter_from(from) {
-                    let Some(body) = stream_body(stream) else {
-                        continue;
-                    };
-                    if !self.push(group, &[stream_id], &WireMetadataCurrentItem::Stream(body)) {
-                        return Ok(false);
-                    }
-                }
-            }
+            MetadataChangeGroup::Streams => self.project_streams(group, last_key),
             MetadataChangeGroup::Topics | MetadataChangeGroup::Partitions => {
-                let (after_stream, after_topic) = (key(0)?, key(1)?);
-                for (stream_id, stream) in streams.items.iter_from(after_stream.unwrap_or(0)) {
-                    let from = after_topic
-                        .filter(|_| after_stream == Some(stream_id))
-                        .map_or(0, |topic_id| topic_id + 1);
-                    for (topic_id, topic) in stream.topics.iter_from(from) {
-                        let key = stream.topic_key(topic);
-                        let item = if group == MetadataChangeGroup::Topics {
-                            let Ok(name) = WireName::new(topic.name.as_ref()) else {
-                                continue;
-                            };
-                            WireMetadataCurrentItem::Topic(WireTopicItemBody {
-                                key,
-                                created_at: topic.created_at.as_micros(),
-                                name,
-                                options: change_options(OptionsScope::Topic, &topic.options),
-                            })
-                        } else {
-                            WireMetadataCurrentItem::Partitions(WirePartitionsItemBody {
-                                topic: key,
-                                partitions_count: topic.partitions.len() as u32,
-                            })
-                        };
-                        if !self.push(group, &[stream_id, topic_id], &item) {
-                            return Ok(false);
-                        }
-                    }
-                    if !self.examine(group, &[stream_id, PAST_EVERY_ID]) {
-                        return Ok(false);
-                    }
-                }
+                self.project_topics(group, last_key)
             }
             MetadataChangeGroup::ConsumerGroups | MetadataChangeGroup::ConsumerGroupMembers => {
-                let (after_stream, after_topic, after_group) = (key(0)?, key(1)?, key(2)?);
-                let (after_member, width) = if group == MetadataChangeGroup::ConsumerGroupMembers {
-                    (key(3)?, 4)
+                self.project_consumer_groups(group, last_key)
+            }
+            MetadataChangeGroup::Users => self.project_users(group, last_key),
+            MetadataChangeGroup::PersonalAccessTokens => self.project_tokens(group, last_key),
+            MetadataChangeGroup::Sessions => self.project_sessions(group, last_key),
+        }
+    }
+
+    /// Projects the streams after the stream id of `last_key`.
+    fn project_streams(
+        &mut self,
+        group: MetadataChangeGroup,
+        last_key: Option<&[u8]>,
+    ) -> Result<bool, IggyError> {
+        let streams = self.state.streams;
+        let from = resume_id(last_key, 0)?.map_or(0, |stream_id| stream_id + 1);
+        for (stream_id, stream) in streams.items.iter_from(from) {
+            let Some(body) = stream_body(stream) else {
+                continue;
+            };
+            if !self.push(group, &[stream_id], &WireMetadataCurrentItem::Stream(body)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Projects the topics or the partition counts after the stream and topic ids
+    /// of `last_key`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "create refuses a partition id at or above `MAX_PARTITIONS`, so a topic holds \
+                  at most that many partitions, which fits `u32`"
+    )]
+    fn project_topics(
+        &mut self,
+        group: MetadataChangeGroup,
+        last_key: Option<&[u8]>,
+    ) -> Result<bool, IggyError> {
+        let streams = self.state.streams;
+        let (after_stream, after_topic) = (resume_id(last_key, 0)?, resume_id(last_key, 1)?);
+        for (stream_id, stream) in streams.items.iter_from(after_stream.unwrap_or(0)) {
+            let from = after_topic
+                .filter(|_| after_stream == Some(stream_id))
+                .map_or(0, |topic_id| topic_id + 1);
+            for (topic_id, topic) in stream.topics.iter_from(from) {
+                let key = stream.topic_key(topic);
+                let item = if group == MetadataChangeGroup::Topics {
+                    let Ok(name) = WireName::new(topic.name.as_ref()) else {
+                        continue;
+                    };
+                    WireMetadataCurrentItem::Topic(WireTopicItemBody {
+                        key,
+                        created_at: topic.created_at.as_micros(),
+                        name,
+                        options: change_options(OptionsScope::Topic, &topic.options),
+                    })
                 } else {
-                    (None, 3)
+                    WireMetadataCurrentItem::Partitions(WirePartitionsItemBody {
+                        topic: key,
+                        partitions_count: topic.partitions.len() as u32,
+                    })
                 };
-                for (stream_id, stream) in streams.items.iter_from(after_stream.unwrap_or(0)) {
-                    let same_stream = after_stream == Some(stream_id);
-                    let topic_from = after_topic.filter(|_| same_stream).unwrap_or(0);
-                    for (topic_id, topic) in stream.topics.iter_from(topic_from) {
-                        let same_topic = same_stream && after_topic == Some(topic_id);
-                        // Members continue inside the group of the cursor, groups after it.
-                        let group_from = match after_group.filter(|_| same_topic) {
-                            None => Bound::Unbounded,
-                            Some(after) if group == MetadataChangeGroup::ConsumerGroupMembers => {
-                                Bound::Included(after as u64)
-                            }
-                            Some(after) => Bound::Excluded(after as u64),
+                if !self.push(group, &[stream_id, topic_id], &item) {
+                    return Ok(false);
+                }
+            }
+            if !self.examine(group, &[stream_id, PAST_EVERY_ID]) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Projects the consumer groups, or their members, after the ids of
+    /// `last_key`. Members continue inside the group of the key.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "partition ids stay below `MAX_PARTITIONS`, a member id is the lowest free key \
+                  of an `IdSlab` and passes `u32::MAX` only with more than 4 billion members held \
+                  at once, and a group id passes `u32::MAX` only after about 4 billion creates on \
+                  one topic, which `Topic::next_consumer_group_id` calls unreachable in practice"
+    )]
+    fn project_consumer_groups(
+        &mut self,
+        group: MetadataChangeGroup,
+        last_key: Option<&[u8]>,
+    ) -> Result<bool, IggyError> {
+        let streams = self.state.streams;
+        let (after_stream, after_topic, after_group) = (
+            resume_id(last_key, 0)?,
+            resume_id(last_key, 1)?,
+            resume_id(last_key, 2)?,
+        );
+        let (after_member, width) = if group == MetadataChangeGroup::ConsumerGroupMembers {
+            (resume_id(last_key, 3)?, 4)
+        } else {
+            (None, 3)
+        };
+        for (stream_id, stream) in streams.items.iter_from(after_stream.unwrap_or(0)) {
+            let same_stream = after_stream == Some(stream_id);
+            let topic_from = after_topic.filter(|_| same_stream).unwrap_or(0);
+            for (topic_id, topic) in stream.topics.iter_from(topic_from) {
+                let same_topic = same_stream && after_topic == Some(topic_id);
+                // Members continue inside the group of the cursor, groups after it.
+                let group_from = match after_group.filter(|_| same_topic) {
+                    None => Bound::Unbounded,
+                    Some(after) if group == MetadataChangeGroup::ConsumerGroupMembers => {
+                        Bound::Included(after as u64)
+                    }
+                    Some(after) => Bound::Excluded(after as u64),
+                };
+                for (&group_id, consumer_group) in
+                    topic.consumer_groups.range((group_from, Bound::Unbounded))
+                {
+                    let wire_group_id = group_id as u32;
+                    if group == MetadataChangeGroup::ConsumerGroups {
+                        let Ok(name) = WireName::new(consumer_group.name.as_ref()) else {
+                            continue;
                         };
-                        for (&group_id, consumer_group) in
-                            topic.consumer_groups.range((group_from, Bound::Unbounded))
-                        {
-                            let wire_group_id = group_id as u32;
-                            if group == MetadataChangeGroup::ConsumerGroups {
-                                let Ok(name) = WireName::new(consumer_group.name.as_ref()) else {
-                                    continue;
-                                };
-                                let item = WireMetadataCurrentItem::ConsumerGroup(
-                                    WireConsumerGroupItemBody {
-                                        topic: stream.topic_key(topic),
-                                        group_id: wire_group_id,
-                                        name,
-                                    },
-                                );
-                                if !self.push(
-                                    group,
-                                    &[stream_id, topic_id, group_id as usize],
-                                    &item,
-                                ) {
-                                    return Ok(false);
-                                }
-                                continue;
-                            }
-                            let member_from = after_member
-                                .filter(|_| same_topic && after_group == Some(group_id as usize))
-                                .map_or(0, |member_id| member_id + 1);
-                            for (member_id, member) in consumer_group.members.iter_from(member_from)
-                            {
-                                let mut partition_ids: Vec<u32> = member
-                                    .partitions
-                                    .iter()
-                                    .map(|&partition_id| partition_id as u32)
-                                    .collect();
-                                partition_ids.sort_unstable();
-                                let item = WireMetadataCurrentItem::ConsumerGroupMember(
-                                    WireMemberItemBody {
-                                        topic: stream.topic_key(topic),
-                                        group_id: wire_group_id,
-                                        member_id: member_id as u32,
-                                        client_id: member.client_id,
-                                        partition_ids,
-                                    },
-                                );
-                                if !self.push(
-                                    group,
-                                    &[stream_id, topic_id, group_id as usize, member_id],
-                                    &item,
-                                ) {
-                                    return Ok(false);
-                                }
-                            }
+                        let item =
+                            WireMetadataCurrentItem::ConsumerGroup(WireConsumerGroupItemBody {
+                                topic: stream.topic_key(topic),
+                                group_id: wire_group_id,
+                                name,
+                            });
+                        if !self.push(group, &[stream_id, topic_id, group_id as usize], &item) {
+                            return Ok(false);
                         }
-                        let past_topic = [stream_id, topic_id, PAST_EVERY_ID, PAST_EVERY_ID];
-                        if !self.examine(group, &past_topic[..width]) {
+                        continue;
+                    }
+                    let member_from = after_member
+                        .filter(|_| same_topic && after_group == Some(group_id as usize))
+                        .map_or(0, |member_id| member_id + 1);
+                    for (member_id, member) in consumer_group.members.iter_from(member_from) {
+                        let mut partition_ids: Vec<u32> = member
+                            .partitions
+                            .iter()
+                            .map(|&partition_id| partition_id as u32)
+                            .collect();
+                        partition_ids.sort_unstable();
+                        let item =
+                            WireMetadataCurrentItem::ConsumerGroupMember(WireMemberItemBody {
+                                topic: stream.topic_key(topic),
+                                group_id: wire_group_id,
+                                member_id: member_id as u32,
+                                client_id: member.client_id,
+                                partition_ids,
+                            });
+                        if !self.push(
+                            group,
+                            &[stream_id, topic_id, group_id as usize, member_id],
+                            &item,
+                        ) {
                             return Ok(false);
                         }
                     }
-                    let past_stream = [stream_id, PAST_EVERY_ID, PAST_EVERY_ID, PAST_EVERY_ID];
-                    if !self.examine(group, &past_stream[..width]) {
-                        return Ok(false);
-                    }
+                }
+                let past_topic = [stream_id, topic_id, PAST_EVERY_ID, PAST_EVERY_ID];
+                if !self.examine(group, &past_topic[..width]) {
+                    return Ok(false);
                 }
             }
-            MetadataChangeGroup::Users => {
-                let from = key(0)?.map_or(0, |user_id| user_id + 1);
-                for (user_id, user) in users.items.iter_from(from) {
-                    let Some(body) = user_body(user) else {
-                        continue;
-                    };
-                    if !self.push(group, &[user_id], &WireMetadataCurrentItem::User(body)) {
-                        return Ok(false);
-                    }
-                }
+            let past_stream = [stream_id, PAST_EVERY_ID, PAST_EVERY_ID, PAST_EVERY_ID];
+            if !self.examine(group, &past_stream[..width]) {
+                return Ok(false);
             }
-            MetadataChangeGroup::PersonalAccessTokens => {
-                let lower = match after {
-                    Some(key) => {
-                        let user_id = read_u32_le(key, 0).map_err(|_| IggyError::InvalidCommand)?;
-                        let (name, _) =
-                            WireName::decode(&key[4..]).map_err(|_| IggyError::InvalidCommand)?;
-                        Bound::Excluded((user_id, Arc::from(name.as_str())))
-                    }
-                    None => Bound::Unbounded,
-                };
-                for (user_id, name) in users
-                    .personal_access_token_name_index
-                    .range((lower, Bound::Unbounded))
-                    .map(|(key, _)| key)
-                {
-                    let (Some(user), Some(token), Ok(wire_name)) = (
-                        users.items.get(*user_id as usize),
-                        users
-                            .personal_access_tokens
-                            .get(user_id)
-                            .and_then(|tokens| tokens.get(name)),
-                        WireName::new(name.as_ref()),
-                    ) else {
-                        continue;
-                    };
-                    let mut key = BytesMut::with_capacity(4 + wire_name.encoded_size());
-                    key.put_u32_le(*user_id);
-                    wire_name.encode(&mut key);
-                    let item = WireMetadataCurrentItem::PersonalAccessToken(WireTokenBody {
-                        user: WireUserKey::from(user),
-                        name: wire_name,
-                        expiry: token.expiry_at.map_or(0, |expiry_at| expiry_at.as_micros()),
-                    });
-                    if !self.push_keyed(group, key.freeze(), &item) {
-                        return Ok(false);
-                    }
-                }
+        }
+        Ok(true)
+    }
+
+    /// Projects the users after the user id of `last_key`.
+    fn project_users(
+        &mut self,
+        group: MetadataChangeGroup,
+        last_key: Option<&[u8]>,
+    ) -> Result<bool, IggyError> {
+        let users = self.state.users;
+        let from = resume_id(last_key, 0)?.map_or(0, |user_id| user_id + 1);
+        for (user_id, user) in users.items.iter_from(from) {
+            let Some(body) = user_body(user) else {
+                continue;
+            };
+            if !self.push(group, &[user_id], &WireMetadataCurrentItem::User(body)) {
+                return Ok(false);
             }
-            MetadataChangeGroup::Sessions => {
-                let Some(table) = self.state.sessions else {
-                    return Ok(true);
-                };
-                let after = after
-                    .map(|key| read_u64_le(key, 0).map_err(|_| IggyError::InvalidCommand))
-                    .transpose()?;
-                // A heap pops only what the page takes, a full sort would order every session.
-                let mut sessions: BinaryHeap<Reverse<(u64, u128, u32)>> = table
-                    .active_sessions()
-                    .filter(|(_, _, epoch)| after.is_none_or(|after| *epoch > after))
-                    .map(|(client_id, user_id, epoch)| Reverse((epoch, client_id, user_id)))
-                    .collect();
-                while let Some(Reverse((epoch, client_id, user_id))) = sessions.pop() {
-                    let Some(user) = users.items.get(user_id as usize) else {
-                        continue;
-                    };
-                    let item = WireMetadataCurrentItem::Session(WireSessionBody {
-                        user: WireUserKey::from(user),
-                        client_id,
-                        session: epoch,
-                    });
-                    if !self.push_keyed(group, Bytes::copy_from_slice(&epoch.to_le_bytes()), &item)
-                    {
-                        return Ok(false);
-                    }
-                }
+        }
+        Ok(true)
+    }
+
+    /// Projects the personal access tokens after the user id and token name of
+    /// `last_key`.
+    fn project_tokens(
+        &mut self,
+        group: MetadataChangeGroup,
+        last_key: Option<&[u8]>,
+    ) -> Result<bool, IggyError> {
+        let users = self.state.users;
+        let lower = match last_key {
+            Some(key) => {
+                let user_id = read_u32_le(key, 0).map_err(|_| IggyError::InvalidCommand)?;
+                let (name, _) =
+                    WireName::decode(&key[4..]).map_err(|_| IggyError::InvalidCommand)?;
+                Bound::Excluded((user_id, Arc::from(name.as_str())))
+            }
+            None => Bound::Unbounded,
+        };
+        for (user_id, name) in users
+            .personal_access_token_name_index
+            .range((lower, Bound::Unbounded))
+            .map(|(key, _)| key)
+        {
+            let (Some(user), Some(token), Ok(wire_name)) = (
+                users.items.get(*user_id as usize),
+                users
+                    .personal_access_tokens
+                    .get(user_id)
+                    .and_then(|tokens| tokens.get(name)),
+                WireName::new(name.as_ref()),
+            ) else {
+                continue;
+            };
+            let mut key = BytesMut::with_capacity(4 + wire_name.encoded_size());
+            key.put_u32_le(*user_id);
+            wire_name.encode(&mut key);
+            let item = WireMetadataCurrentItem::PersonalAccessToken(WireTokenBody {
+                user: WireUserKey::from(user),
+                name: wire_name,
+                expiry: token.expiry_at.map_or(0, |expiry_at| expiry_at.as_micros()),
+            });
+            if !self.push_keyed(group, key.freeze(), &item) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Projects the active sessions after the session epoch of `last_key`, oldest
+    /// epoch first.
+    fn project_sessions(
+        &mut self,
+        group: MetadataChangeGroup,
+        last_key: Option<&[u8]>,
+    ) -> Result<bool, IggyError> {
+        let users = self.state.users;
+        let Some(table) = self.state.sessions else {
+            return Ok(true);
+        };
+        let after = last_key
+            .map(|key| read_u64_le(key, 0).map_err(|_| IggyError::InvalidCommand))
+            .transpose()?;
+        // A heap pops only what the page takes, a full sort would order every session.
+        let mut sessions: BinaryHeap<Reverse<(u64, u128, u32)>> = table
+            .active_sessions()
+            .filter(|(_, _, epoch)| after.is_none_or(|after| *epoch > after))
+            .map(|(client_id, user_id, epoch)| Reverse((epoch, client_id, user_id)))
+            .collect();
+        while let Some(Reverse((epoch, client_id, user_id))) = sessions.pop() {
+            let Some(user) = users.items.get(user_id as usize) else {
+                continue;
+            };
+            let item = WireMetadataCurrentItem::Session(WireSessionBody {
+                user: WireUserKey::from(user),
+                client_id,
+                session: epoch,
+            });
+            if !self.push_keyed(group, Bytes::copy_from_slice(&epoch.to_le_bytes()), &item) {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -448,8 +507,28 @@ impl Projection<'_> {
     }
 }
 
+/// The id at `index` of a key of little-endian `u32` ids, `None` without a key.
+///
+/// # Errors
+/// `InvalidCommand` for a key too short to hold that id.
+fn resume_id(last_key: Option<&[u8]>, index: usize) -> Result<Option<usize>, IggyError> {
+    last_key
+        .map(|key| {
+            read_u32_le(key, index * 4)
+                .map(|id| id as usize)
+                .map_err(|_| IggyError::InvalidCommand)
+        })
+        .transpose()
+}
+
 /// A key of little-endian `u32` ids.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "each id is `PAST_EVERY_ID`, which is `u32::MAX`, a stream or topic id below \
+              `MAX_STREAMS` or `MAX_TOPICS`, a user or member id, the lowest free key of an \
+              `IdSlab`, which passes `u32::MAX` only with more than 4 billion held at once, or a \
+              group id, which passes it only after about 4 billion creates on one topic"
+)]
 fn id_key(ids: &[usize]) -> Bytes {
     let mut key = BytesMut::with_capacity(ids.len() * 4);
     for id in ids {

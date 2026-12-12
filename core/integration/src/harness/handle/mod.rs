@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Handles of the processes and clients that a test starts: iggy-server,
+//! MCP server, connectors runtime and SDK clients.
+
 mod client;
 mod client_builder;
 pub mod common;

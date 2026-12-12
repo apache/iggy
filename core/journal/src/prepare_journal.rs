@@ -19,12 +19,15 @@
 //! indexes them by op in a fixed ring of slots. The open scans the file and
 //! verifies the checksums and the parent chain of every entry.
 
+mod scan_tail;
+
 use crate::file_storage::FileStorage;
 use crate::{Journal, JournalHandle};
 use compio::io::AsyncWriteAtExt;
 use futures::channel::oneshot;
 use futures::lock::{Mutex, OwnedMutexGuard};
 use iggy_binary_protocol::consensus::{CHECKSUM_UNSEALED, Command, PrepareHeader};
+use scan_tail::{TailHandling, repairable_tail_len};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::{DISK_USAGE, MESSAGE_ALIGN, Message, iobuf::Owned};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -124,7 +127,7 @@ fn scan_prepare_headers(
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error),
         }
-        let Some(header) = valid_entry_header(&mut scratch, &bytes) else {
+        let Ok(header) = decode_entry_header(&mut scratch, &bytes) else {
             break;
         };
         if u64::from(header.size) > file_len - position || !valid_header_checksum(&header) {
@@ -299,28 +302,7 @@ async fn truncate_or_fail(
     pos: u64,
     reason: &'static str,
 ) -> Result<(), JournalError> {
-    let file_len = storage.file_len();
-    let trailing = file_len.saturating_sub(pos);
-    if let Some(entry_pos) = find_complete_entry(storage, pos, file_len).await? {
-        return Err(JournalError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "mid-file WAL corruption at pos {pos}: {reason}; a complete entry \
-                 starts at pos {entry_pos} ({trailing} trailing bytes), so this is not \
-                 a torn tail; refusing to truncate and discard committed entries"
-            ),
-        )));
-    }
-    if trailing > MAX_ENTRY_SIZE {
-        return Err(JournalError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "mid-file WAL corruption at pos {pos}: {reason}; {trailing} bytes \
-                 follow (> MAX_ENTRY_SIZE {MAX_ENTRY_SIZE}), wider than one append can \
-                 tear; refusing to truncate and discard committed entries"
-            ),
-        )));
-    }
+    let trailing = repairable_tail_len(storage, pos, reason).await?;
     tracing::warn!(
         pos,
         trailing,
@@ -369,7 +351,7 @@ async fn find_complete_entry(
                 continue;
             }
             let candidate = &buf[offset..offset + HEADER_SIZE];
-            let Some(header) = valid_entry_header(&mut scratch, candidate) else {
+            let Ok(header) = decode_entry_header(&mut scratch, candidate) else {
                 continue;
             };
             let start = base + offset as u64;
@@ -385,13 +367,17 @@ async fn find_complete_entry(
 /// The structural checks `scan` applies before it trusts a header's `size`: a valid
 /// bit pattern, the `Prepare` command, and a size that spans at least the header and
 /// at most one entry.
-fn valid_entry_header(scratch: &mut Owned<16>, bytes: &[u8]) -> Option<PrepareHeader> {
+fn decode_entry_header(
+    scratch: &mut Owned<16>,
+    bytes: &[u8],
+) -> Result<PrepareHeader, &'static str> {
     scratch.as_mut_slice().copy_from_slice(bytes);
-    let header = *bytemuck::checked::try_from_bytes::<PrepareHeader>(scratch.as_slice()).ok()?;
+    let header = *bytemuck::checked::try_from_bytes::<PrepareHeader>(scratch.as_slice())
+        .map_err(|_| "corrupt header (invalid bit pattern)")?;
     if !valid_entry_size_and_command(&header) {
-        return None;
+        return Err("corrupt or non-prepare entry");
     }
-    Some(header)
+    Ok(header)
 }
 
 fn valid_entry_size_and_command(header: &PrepareHeader) -> bool {
@@ -635,13 +621,34 @@ impl PrepareJournal {
         }
         sweep_tmp_files(&[path.with_extension("wal.tmp")]).await;
         let storage = FileStorage::open(path).await?;
-        Self::scan(storage, snapshot_op, slot_count).await
+        Self::scan(storage, snapshot_op, slot_count, TailHandling::Repair).await
+    }
+
+    /// Validate the stored WAL and return its retained headers without repairing it.
+    ///
+    /// # Errors
+    /// Returns an error if the WAL cannot be read or has an invalid or torn entry.
+    pub async fn inspect(
+        path: &Path,
+        snapshot_op: u64,
+        slot_count: usize,
+    ) -> Result<Vec<PrepareHeader>, JournalError> {
+        if slot_count == 0 {
+            return Err(JournalError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal slot_count must be non-zero",
+            )));
+        }
+        let storage = FileStorage::open_read_only(path).await?;
+        let journal = Self::scan(storage, snapshot_op, slot_count, TailHandling::Refuse).await?;
+        Ok(journal.iter_headers_from(0))
     }
 
     async fn scan(
         storage: FileStorage,
         snapshot_op: u64,
         slot_count: usize,
+        tail: TailHandling,
     ) -> Result<Self, JournalError> {
         let file_len = storage.file_len();
         let mut headers: Vec<Option<PrepareHeader>> = vec![None; slot_count];
@@ -664,31 +671,20 @@ impl PrepareJournal {
         while pos + HEADER_SIZE as u64 <= file_len {
             // Read the 256-byte header
             header_buf = storage.read_at(pos, header_buf).await?;
-            aligned.as_mut_slice().copy_from_slice(&header_buf);
-            // `try_from_bytes`: corrupt discriminant on disk must NOT panic;
-            // route through the same truncate-here branch as command/size below.
-            // Copying into a 16-aligned scratch first keeps the
-            // `PrepareHeader` (u128 fields) load aligned for miri's
-            // strict-provenance / tree-borrows checks.
-            let Ok(header_ref) =
-                bytemuck::checked::try_from_bytes::<PrepareHeader>(aligned.as_slice())
-            else {
-                truncate_or_fail(&storage, pos, "corrupt header (invalid bit pattern)").await?;
-                break;
+            let header = match decode_entry_header(&mut aligned, &header_buf) {
+                Ok(header) => header,
+                Err(reason) => {
+                    tail.damaged(&storage, pos, reason).await?;
+                    break;
+                }
             };
-            let header: PrepareHeader = *header_ref;
-
-            // Validate: must be a Prepare command with sane size
-            if !valid_entry_size_and_command(&header) {
-                truncate_or_fail(&storage, pos, "corrupt or non-prepare entry").await?;
-                break;
-            }
 
             let entry_size = u64::from(header.size);
 
             // Check if the full entry fits
             if pos + entry_size > file_len {
-                truncate_or_fail(&storage, pos, "truncated entry at tail").await?;
+                tail.damaged(&storage, pos, "truncated entry at tail")
+                    .await?;
                 break;
             }
 
@@ -712,7 +708,8 @@ impl PrepareJournal {
                         pos, entry_size, file_len, &header,
                     ));
                 }
-                truncate_or_fail(&storage, pos, "prepare header checksum mismatch at tail").await?;
+                tail.damaged(&storage, pos, "prepare header checksum mismatch at tail")
+                    .await?;
                 break;
             }
 
@@ -732,7 +729,8 @@ impl PrepareJournal {
                         previous_checksum,
                     ));
                 }
-                truncate_or_fail(&storage, pos, "prepare parent chain break at tail").await?;
+                tail.damaged(&storage, pos, "prepare parent chain break at tail")
+                    .await?;
                 break;
             }
             chain_previous = Some((header.op, header.checksum));
@@ -758,7 +756,7 @@ impl PrepareJournal {
                             pos, entry_size, file_len, &header,
                         ));
                     }
-                    truncate_or_fail(&storage, pos, "prepare body checksum mismatch at tail")
+                    tail.damaged(&storage, pos, "prepare body checksum mismatch at tail")
                         .await?;
                     break;
                 }
@@ -779,7 +777,8 @@ impl PrepareJournal {
 
         // If there are leftover bytes less than a header, truncate them
         if pos < storage.file_len() {
-            truncate_or_fail(&storage, pos, "leftover bytes shorter than a header").await?;
+            tail.damaged(&storage, pos, "leftover bytes shorter than a header")
+                .await?;
         }
 
         Ok(Self {
@@ -2466,6 +2465,15 @@ mod tests {
             storage.fsync().await.unwrap();
         }
 
+        let bytes = std::fs::read(&path).unwrap();
+        let error = PrepareJournal::inspect(&path, 0, 4).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("A normal boot can repair this tail")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
         // The recovery repair path truncates back to the last good entry.
         {
             let storage = FileStorage::open(&path).await.unwrap();
@@ -2576,6 +2584,10 @@ mod tests {
         }
 
         let size_before = std::fs::metadata(&path).unwrap().len();
+        let bytes = std::fs::read(&path).unwrap();
+        let error = PrepareJournal::inspect(&path, 0, 4).await.unwrap_err();
+        assert!(error.to_string().contains("a complete entry starts at pos"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let error = PrepareJournal::open(&path, 0)
             .await
             .expect_err("damage with a complete entry behind it must refuse boot");

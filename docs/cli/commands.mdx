@@ -311,6 +311,9 @@ iggy cluster maintain 1
 iggy cluster promote-voters 3 4 --primary 0
 iggy cluster remove-voter 2 --primary 0
 
+# Use the revision reported by cluster members
+iggy cluster activate-release 1 2 --expected-revision 41
+
 # Cancel an admission, stop starting placement moves, or close maintenance
 iggy cluster cancel 42
 ```
@@ -328,6 +331,8 @@ To repeat a request whose reply was lost, repeat the original arguments with the
 Placement and voter changes print their request ID before sending, including with `--quiet`. If the reply is lost, repeat the same arguments with the printed `--request-id`. Use `cluster operation --request-id` to look up the result. Cancelling a placement lets moves already in progress finish.
 
 `cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeated `cancel` that the cluster applied before ends with `cancelled before`. A repeated `admit` ends with `before, now <state>`, the state of the operation read after the reply, such as `pending`, `bound`, `cancelled` or `expired`. `iggy cluster operation --request-id` finds the operation that a request started.
+
+To inspect release activation, run `iggy cluster operation --operation-id 42` with the returned operation ID. Before dispatch is authorized, `iggy cluster cancel 42 --expected-revision 42` cancels the intent if the current cluster revision is 42. To repeat a lost activation or cancellation, use the original arguments, including the printed request ID and expected revision.
 
 ## consumer-group
 

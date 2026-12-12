@@ -32,15 +32,16 @@ impl PartitionClient for HttpClient {
         topic_id: &Identifier,
         partitions_count: u32,
     ) -> Result<(), IggyError> {
-        self.post(
-            &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
-            &CreatePartitions {
-                stream_id: stream_id.clone(),
-                topic_id: topic_id.clone(),
-                partitions_count,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .post(
+                &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
+                &CreatePartitions {
+                    stream_id: stream_id.clone(),
+                    topic_id: topic_id.clone(),
+                    partitions_count,
+                },
+            )
+            .await?;
         self.send_contexts.invalidate_topic_discovery();
         Ok(())
     }
@@ -51,15 +52,16 @@ impl PartitionClient for HttpClient {
         topic_id: &Identifier,
         partitions_count: u32,
     ) -> Result<(), IggyError> {
-        self.delete_with_query(
-            &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
-            &DeletePartitions {
-                stream_id: stream_id.clone(),
-                topic_id: topic_id.clone(),
-                partitions_count,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .delete_with_query(
+                &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
+                &DeletePartitions {
+                    stream_id: stream_id.clone(),
+                    topic_id: topic_id.clone(),
+                    partitions_count,
+                },
+            )
+            .await?;
         self.send_contexts.invalidate_topic_discovery();
         Ok(())
     }

@@ -63,7 +63,7 @@ impl FromStr for GlobalPermission {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalPermissionsArg {
     pub(crate) permissions: GlobalPermissions,
 }

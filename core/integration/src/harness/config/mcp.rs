@@ -18,14 +18,20 @@
 use bon::Builder;
 use std::collections::HashMap;
 
+/// The settings of one `iggy-mcp` process, which serves MCP over HTTP.
 #[derive(Debug, Clone, Builder)]
 pub struct McpConfig {
+    /// The consumer name that the MCP server polls messages as. Default
+    /// `mcp`.
     #[builder(into, default = "mcp".to_string())]
     pub consumer_name: String,
+    /// The HTTP path of the MCP endpoint. Default `/mcp`.
     #[builder(into, default = "/mcp".to_string())]
     pub http_path: String,
+    /// Env vars of the process. They override the harness's own.
     #[builder(default)]
     pub extra_envs: HashMap<String, String>,
+    /// The MCP binary to run instead of the `iggy-mcp` that cargo built.
     #[builder(into)]
     pub executable_path: Option<String>,
 }

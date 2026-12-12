@@ -153,6 +153,21 @@ enum IdentityCheck {
     NoConditionalWrites(ObjectStoreError),
 }
 
+impl IdentityCheck {
+    /// The cluster that a foreign object names, `None` for every other
+    /// result and for bytes that no cluster wrote.
+    const fn foreign_uid(&self) -> Option<u128> {
+        match self {
+            Self::Foreign(found) => *found,
+            Self::Verified { .. }
+            | Self::Missing
+            | Self::Unreachable(_)
+            | Self::Refused(_)
+            | Self::NoConditionalWrites(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Verified,
@@ -308,32 +323,26 @@ impl<S: ObjectStore> IdentityChecker<S> {
             .recovery
             .as_ref()
             .map(OriginRecovery::retired_cluster_uid);
-        let found = match check {
-            IdentityCheck::Foreign(found) => found,
-            _ => None,
-        };
-        if may_recover(claimer, retired, found, metadata.is_caught_up_primary())
-            && self.recover(shard, cluster_uid).await
+        if may_recover(
+            claimer,
+            retired,
+            check.foreign_uid(),
+            metadata.is_caught_up_primary(),
+        ) && self.recover(shard, cluster_uid).await
         {
             check = self.check(cluster_uid, false).await;
         }
         // A node told to recover, or one whose metadata holds topics restored
         // from the cluster its store names, checks again soon: replica 0
         // claims the store once it restored them.
-        let awaits_recovery = match check {
-            IdentityCheck::Foreign(Some(found)) => {
-                retired == Some(found)
-                    || metadata
-                        .mux_stm
-                        .streams()
-                        .read(|inner| restores_from(inner, found))
-            }
-            _ => false,
-        };
-        self.unrestored_claim = match check {
-            IdentityCheck::Foreign(Some(found)) if !awaits_recovery => Some(found),
-            _ => None,
-        };
+        let awaits_recovery = check.foreign_uid().is_some_and(|found| {
+            retired == Some(found)
+                || metadata
+                    .mux_stm
+                    .streams()
+                    .read(|inner| restores_from(inner, found))
+        });
+        self.unrestored_claim = check.foreign_uid().filter(|_| !awaits_recovery);
         let verified = matches!(check, IdentityCheck::Verified { .. });
         let delay = self.record(
             check,
@@ -630,8 +639,12 @@ const fn may_claim(
 }
 
 impl TierHandlers {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor takes one handler per field of `TierHandlers`, so a params \
+                  struct would repeat the type field by field"
+    )]
+    pub(crate) fn new(
         uploader: Rc<dyn SegmentUploader>,
         deleter: Rc<dyn ObjectDeleter>,
         publisher: Rc<dyn ManifestPublisher>,
@@ -691,6 +704,12 @@ impl TierHandlers {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use std::future::{Future, pending, ready};
     use std::ops::Range;

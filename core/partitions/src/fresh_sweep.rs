@@ -109,6 +109,7 @@ pub struct FreshListCursor {
 /// One scope for a sweep to list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshListRequest {
+    /// The scope to list.
     pub scope: FreshListScope,
     /// Where the last sweep stopped, `None` to list from the first key.
     pub resume: Option<FreshListCursor>,
@@ -131,6 +132,7 @@ pub enum FreshListEnd {
 /// The objects of one scope that a listing found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshListedScope {
+    /// The scope listed.
     pub scope: FreshListScope,
     /// The object the listing went on after, `None` when it started at the
     /// first key.
@@ -138,6 +140,7 @@ pub struct FreshListedScope {
     /// The ids of the objects, in the order of their keys: by the shard
     /// that wrote them, then ascending.
     pub objects: Vec<u128>,
+    /// How the listing of the scope ended.
     pub end: FreshListEnd,
 }
 
@@ -165,6 +168,7 @@ impl FreshListedScope {
 /// The fresh objects of one replica that a sweep listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FreshListing {
+    /// What the listing of each scope found.
     pub scopes: Vec<FreshListedScope>,
     /// Bytes the listed objects hold together.
     pub bytes: u64,
@@ -220,8 +224,11 @@ pub struct FreshDeleted {
 pub type FreshDeleteOutcome = Result<FreshDeleted, TierJobCancelled>;
 
 /// The long-term floor of each placing partition of a replica, by its
-/// namespace and its incarnation, as a sweep found them. A proof row of a
-/// batch above the floor of its partition keeps its object.
+/// namespace and its incarnation, as a sweep found them.
+///
+/// It also holds the placing partitions that the replica does not hold. A
+/// proof row keeps its object when its batch is above the floor of its
+/// partition, or when its partition is one of those.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProofFloors {
     local: BTreeMap<(u64, u64), Option<u64>>,
@@ -232,12 +239,17 @@ impl ProofFloors {
     /// The partition of `namespace` and `created_revision` has its long-term
     /// floor at `floor`, `None` before its first long-term segment.
     pub fn insert(&mut self, namespace: IggyNamespace, created_revision: u64, floor: Option<u64>) {
-        self.local
+        let _: Option<Option<u64>> = self
+            .local
             .insert((namespace.inner(), created_revision), floor);
     }
 
+    /// Makes every proof row of the partition of `namespace` and
+    /// `created_revision` keep its object. This is for a placing partition
+    /// that this replica does not hold, because only its holders know its
+    /// floor.
     pub fn retain_remote(&mut self, namespace: IggyNamespace, created_revision: u64) {
-        self.remote.insert((namespace.inner(), created_revision));
+        let _: bool = self.remote.insert((namespace.inner(), created_revision));
     }
 
     /// Take the floors `other` found as well.
@@ -246,15 +258,17 @@ impl ProofFloors {
         self.remote.extend(other.remote);
     }
 
+    /// Whether it holds no floor and no partition that
+    /// [`Self::retain_remote`] kept.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.local.is_empty() && self.remote.is_empty()
     }
 
-    /// Whether `index` holds a proof row of a batch that no long-term
-    /// segment of a partition here holds yet. A row of a partition this
-    /// replica does not hold, or of another incarnation of it, keeps
-    /// nothing.
+    /// Whether `index` holds a proof row that keeps its object: a row of a
+    /// partition that [`Self::retain_remote`] kept, or of a batch that no
+    /// long-term segment of its partition holds yet. A row of any other
+    /// partition, or of another incarnation of one, keeps nothing.
     #[must_use]
     pub fn needs(&self, index: &FreshIndex) -> bool {
         index.directory().iter().any(|row| {
@@ -302,12 +316,14 @@ pub struct ExecutorFreshSweeper<E> {
 }
 
 impl<E> ExecutorFreshSweeper<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
     }
 
     /// The executor the jobs go through.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn executor(&self) -> &E {
         &self.executor
@@ -528,7 +544,7 @@ impl FreshSweep {
         for listed in &listing.scopes {
             match &listed.end {
                 FreshListEnd::Truncated(continuation) => {
-                    self.cursors.insert(
+                    let _: Option<FreshListCursor> = self.cursors.insert(
                         listed.scope,
                         FreshListCursor {
                             continuation: continuation.clone(),
@@ -539,7 +555,7 @@ impl FreshSweep {
                 // A scope that failed starts over: what the store gave for
                 // its next page may be what it refuses.
                 FreshListEnd::Complete | FreshListEnd::Failed => {
-                    self.cursors.remove(&listed.scope);
+                    let _: Option<FreshListCursor> = self.cursors.remove(&listed.scope);
                 }
             }
         }
@@ -564,7 +580,7 @@ impl FreshSweep {
         });
         let mut found_unnamed = 0;
         for id in objects.difference(in_use) {
-            self.unnamed.entry(*id).or_insert_with(|| {
+            let _: &mut IggyTimestamp = self.unnamed.entry(*id).or_insert_with(|| {
                 found_unnamed += 1;
                 now
             });
@@ -582,7 +598,7 @@ impl FreshSweep {
     /// Forget the objects a delete removed.
     pub fn forget(&mut self, deleted: &[u128]) {
         for id in deleted {
-            self.unnamed.remove(id);
+            let _: Option<IggyTimestamp> = self.unnamed.remove(id);
         }
     }
 
@@ -605,6 +621,7 @@ impl FreshSweep {
         self.unnamed.len()
     }
 
+    /// Whether the sweeps know of no such object.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.unnamed.is_empty()
@@ -724,6 +741,11 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use crate::PartitionsConfig;

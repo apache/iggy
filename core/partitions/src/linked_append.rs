@@ -54,16 +54,32 @@ use server_common::{MESSAGE_ALIGN, Message, SegmentStorage};
 /// Why a batch read from another cluster cannot be handed to a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LinkedBatchError {
+    /// The bytes are not one whole batch with valid checksums.
     #[error("the bytes are not one whole batch with valid checksums")]
     Malformed,
+    /// The batch belongs to another partition.
     #[error("the batch belongs to partition {batch} and not to partition {partition}")]
-    OtherPartition { batch: u64, partition: u64 },
+    OtherPartition {
+        /// The partition the batch names.
+        batch: u64,
+        /// The partition it was handed to.
+        partition: u64,
+    },
+    /// The batch holds no message.
     #[error("the batch holds no message")]
     Empty,
+    /// The batch is a part of a stored batch.
     #[error("the batch is a part of a stored batch: message {index} has offset delta {delta}")]
-    PartialBatch { index: u32, delta: u32 },
+    PartialBatch {
+        /// The position of the first message out of place.
+        index: u32,
+        /// The offset delta that message carries.
+        delta: u32,
+    },
+    /// The batch carries flags that only a server sets.
     #[error("the batch carries flags that only a server sets")]
     ServerFlags,
+    /// The batch is larger than a request.
     #[error("the batch is larger than a request")]
     TooLarge,
 }
@@ -72,17 +88,29 @@ pub enum LinkedBatchError {
 /// a retry of the same batch gets the same answer until the log moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LinkedAppendError {
+    /// No link feeds the log of this partition.
     #[error("no link feeds the log of this partition")]
     NotLinked,
+    /// The request is not a linked batch for this partition.
     #[error("the request is not a linked batch for this partition")]
     NotLinkedBatch,
     /// The log holds the first offsets of the batch already.
     #[error("the batch starts at offset {base_offset}, below the log's next offset {next_offset}")]
-    RepeatsOffsets { base_offset: u64, next_offset: u64 },
+    RepeatsOffsets {
+        /// The first offset of the batch.
+        base_offset: u64,
+        /// The offset the log takes next.
+        next_offset: u64,
+    },
     /// The log does not hold the offsets before the batch, and the caller
     /// did not let the log continue above them.
     #[error("the batch starts at offset {base_offset}, above the log's next offset {next_offset}")]
-    SkipsOffsets { base_offset: u64, next_offset: u64 },
+    SkipsOffsets {
+        /// The first offset of the batch.
+        base_offset: u64,
+        /// The offset the log takes next.
+        next_offset: u64,
+    },
 }
 
 /// What a partition does with a linked batch that starts above the log's
@@ -287,7 +315,6 @@ where
     ///
     /// # Panics
     /// As [`Self::on_request`].
-    #[allow(clippy::future_not_send)]
     pub async fn on_linked_request(
         &mut self,
         mut message: Message<RoutedRequestHeader>,
@@ -324,7 +351,7 @@ where
         let body = message
             .as_slice()
             .get(size_of::<RoutedRequestHeader>()..header.size as usize)?;
-        linked::linked_start(body)?;
+        let _: LinkedStart = linked::linked_start(body)?;
         // The checksums make the batch the one another cluster stored. A
         // backup checks them too, so a batch that fails them would stall the
         // group once this primary journaled it.

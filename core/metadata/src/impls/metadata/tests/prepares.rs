@@ -998,7 +998,6 @@ fn given_a_full_pipeline_when_listing_pending_headers_should_return_every_entry(
 }
 
 /// [`metadata_plane`] over `streams`, with a WAL, so a submit commits.
-#[allow(clippy::future_not_send)]
 async fn metadata_plane_with_journal(
     directory: &Path,
     streams: StreamsInner,

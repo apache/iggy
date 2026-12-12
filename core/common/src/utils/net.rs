@@ -31,6 +31,10 @@ use url::Url;
 /// - Bare IPv6 without brackets (e.g. `::1:8080`) — ambiguous due to colons
 /// - Missing port (e.g. `localhost`)
 /// - Invalid port (e.g. `localhost:abc`, `localhost:65536`)
+///
+/// # Errors
+///
+/// [`IggyError::InvalidIpAddress`] for a rejected format.
 pub fn validate_server_address(addr: &str) -> Result<(), IggyError> {
     if addr.starts_with('[') {
         // Bracketed IPv6: "[::1]:port"
@@ -47,7 +51,7 @@ pub fn validate_server_address(addr: &str) -> Result<(), IggyError> {
             ))?;
 
         // Validate IPv6 address
-        ipv6_str
+        let _: Ipv6Addr = ipv6_str
             .parse::<Ipv6Addr>()
             .map_err(|_| IggyError::InvalidIpAddress(ipv6_str.to_string(), port_str.to_string()))?;
 
@@ -134,6 +138,11 @@ fn is_valid_host(host: &str) -> bool {
 /// - Missing host or missing explicit port
 /// - URLs with additional components beyond `scheme://host:port`,
 ///   such as userinfo (`user:pass@`), path, query string, or fragment.
+///
+/// # Errors
+///
+/// [`IggyError::CannotParseUrl`] for text that is not a URL, and
+/// [`IggyError::InvalidApiUrl`] for any other rejected format.
 pub fn validate_api_url(addr: &str) -> Result<(), IggyError> {
     let api_url = Url::parse(addr).map_err(|_| IggyError::CannotParseUrl)?;
     match api_url.scheme() {

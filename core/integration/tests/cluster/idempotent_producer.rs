@@ -284,7 +284,7 @@ async fn given_an_idempotent_producer_when_its_chunk_comes_again_should_answer_t
     assert_eq!(poll_payloads(&client).await, ["a", "b"]);
 }
 
-pub(crate) async fn connect(harness: &TestHarness) -> IggyClient {
+pub async fn connect(harness: &TestHarness) -> IggyClient {
     harness
         .node(0)
         .tcp_client()
@@ -317,7 +317,7 @@ async fn reconnect(harness: &TestHarness) -> IggyClient {
 }
 
 /// One persisted partition that writes each commit to its segment.
-pub(crate) async fn create_topic(client: &IggyClient) {
+pub async fn create_topic(client: &IggyClient) {
     client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
         .await
@@ -339,11 +339,7 @@ pub(crate) async fn create_topic(client: &IggyClient) {
 }
 
 /// The offset of the batch's first message, as the reply confirms it.
-pub(crate) async fn send(
-    client: &IggyClient,
-    producer: BatchProducer,
-    payloads: &[&str],
-) -> Option<u64> {
+pub async fn send(client: &IggyClient, producer: BatchProducer, payloads: &[&str]) -> Option<u64> {
     try_send(client, producer, payloads)
         .await
         .expect("send a producer batch")
@@ -444,7 +440,7 @@ async fn partition_primary(client: &IggyClient) -> usize {
     )
 }
 
-pub(crate) async fn poll_payloads(client: &IggyClient) -> Vec<String> {
+pub async fn poll_payloads(client: &IggyClient) -> Vec<String> {
     client
         .poll_messages(
             &stream_id(),

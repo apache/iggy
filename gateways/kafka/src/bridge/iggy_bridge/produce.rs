@@ -63,7 +63,12 @@ const MAKE_ROOM_AFTER: Duration = Duration::from_secs(30);
 pub enum Producer {
     /// A producer id this gateway gave out, and the user who sends with it when SASL is on. One
     /// user's id never reaches another user's session.
-    Id { id: i64, user: Option<String> },
+    Id {
+        /// The Kafka producer id.
+        id: i64,
+        /// The username of the connection, `None` without SASL.
+        user: Option<String>,
+    },
     /// The Kafka connection, for a producer without such an id.
     Connection(u64),
 }
@@ -75,6 +80,7 @@ pub struct PartitionBatch {
     pub partition: u32,
     /// The id, epoch and first sequence of an idempotent Kafka producer.
     pub producer: Option<BatchProducer>,
+    /// The messages, in the order of the Kafka records.
     pub messages: Vec<IggyMessage>,
 }
 
@@ -161,17 +167,17 @@ impl ProducePool {
     /// Closes idle sessions every [`SWEEP_EVERY`], until the pool is dropped.
     pub(super) fn sweep_in_background(self: &Arc<Self>) {
         let pool = Arc::downgrade(self);
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let mut tick = interval(SWEEP_EVERY);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
+                let _: Instant = tick.tick().await;
                 let Some(pool) = pool.upgrade() else {
                     return;
                 };
                 pool.sweep();
             }
-        });
+        }));
     }
 
     /// The seat of `producer`.
@@ -222,7 +228,7 @@ impl ProducePool {
             seat: Arc::clone(&seat),
             used: now,
         };
-        seats.held.insert(producer, held);
+        let _: Option<Held> = seats.held.insert(producer, held);
         drop(guard);
         closed.into_iter().for_each(retire);
         seat
@@ -257,11 +263,11 @@ impl ProducePool {
         // Never closed, so this waits and does not fail.
         let slot = Arc::clone(&self.opens).acquire_owned().await;
         let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             // The caller may have stopped waiting.
-            let _ = sender.send(open.await);
+            let _: Option<()> = sender.send(open.await).ok();
             drop(slot);
-        });
+        }));
         receiver.await.ok()
     }
 
@@ -351,13 +357,13 @@ fn retire(session: Arc<ProduceSession>) {
     let Ok(runtime) = Handle::try_current() else {
         return;
     };
-    runtime.spawn(async move {
+    drop(runtime.spawn(async move {
         // A send that outlived its request still holds the turn. It ends first.
         let _turn = session.turn.acquire().await;
         if let Err(error) = session.client.close().await {
             tracing::debug!(%error, "failed to close a Produce session");
         }
-    });
+    }));
 }
 
 impl IggyBridge {
@@ -407,8 +413,8 @@ impl IggyBridge {
         self.produce_pool.in_doubt.load(Ordering::Relaxed)
     }
 
-    /// Appends `batch` to its partition of `target` on the session of `turn`, and returns the
-    /// base offset. Hands `turn` and `kept` back with it.
+    /// Appends `batch` to its partition of `target` on the session of `send_turn`, and returns
+    /// the base offset. Hands `send_turn` and `held` back with it.
     ///
     /// With a producer, the batch carries the Kafka producer's id, epoch and first sequence, and
     /// the partition writes it once. A resend of a batch it holds answers the first offset.
@@ -421,12 +427,12 @@ impl IggyBridge {
     /// The SDK stops the send by `deadline`, so no attempt of it starts after the request
     /// answered, and a client retry is the only copy of a send that never went out.
     ///
-    /// A send still running at `deadline` keeps `turn` and `kept`, and hands back `None` for
+    /// A send still running at `deadline` keeps `send_turn` and `held`, and hands back `None` for
     /// them. So the producer's later requests answer 7 meanwhile and cannot overtake it, and what
-    /// `kept` reserves for the messages stays reserved. Other producers send on.
+    /// `held` reserves for the messages stays reserved. Other producers send on.
     ///
-    /// Such a send drops the messages and `kept` when it ends, at `SLOT_LIMIT` at the latest. Cut
-    /// off there, it keeps `turn` until its connection is closed.
+    /// Such a send drops the messages and `held` when it ends, at `SLOT_LIMIT` at the latest. Cut
+    /// off there, it keeps `send_turn` until its connection is closed.
     ///
     /// # Errors
     ///
@@ -437,8 +443,8 @@ impl IggyBridge {
     /// `OperationUncertain` if it went out, so it may have landed, and its refusal if it did not.
     pub async fn send_records<K: Send + 'static>(
         &self,
-        turn: ProduceTurn,
-        kept: K,
+        send_turn: ProduceTurn,
+        held: K,
         target: &TopicTarget,
         batch: PartitionBatch,
         deadline: Instant,
@@ -448,16 +454,16 @@ impl IggyBridge {
             producer,
             mut messages,
         } = batch;
-        let session = Arc::clone(&turn.seat.session);
+        let session = Arc::clone(&send_turn.seat.session);
         let connect = self.produce_pool.client_of(&session, &self.config);
         let client = match timeout_at(deadline, connect).await {
             Ok(Ok(client)) => client,
-            Ok(Err(error)) => return (Err(error), Some((turn, kept))),
-            Err(_elapsed) => return (Err(BridgeError::Timeout), Some((turn, kept))),
+            Ok(Err(error)) => return (Err(error), Some((send_turn, held))),
+            Err(_elapsed) => return (Err(BridgeError::Timeout), Some((send_turn, held))),
         };
         // Decoding can run past the deadline. A send must not start late.
         if Instant::now() >= deadline {
-            return (Err(BridgeError::Timeout), Some((turn, kept)));
+            return (Err(BridgeError::Timeout), Some((send_turn, held)));
         }
         let (stream_id, topic_id) = (target.stream_id.clone(), target.topic_id.clone());
         // With less than the room left, the SDK keeps the whole deadline, and the send answers 7.
@@ -508,13 +514,13 @@ impl IggyBridge {
                 }
             };
             let send = with_binary_deadline(sdk_deadline, send);
-            within_slot_limit(&session, &client, kept, send).await
+            within_slot_limit(&session, &client, held, send).await
         };
         // The SDK cannot cancel a send. One that outlives this call keeps the turn in its task,
         // so the next one waits for it here instead of queueing its batch inside the SDK.
-        let finished = in_slot(turn, deadline, send).await;
+        let finished = in_slot(send_turn, deadline, send).await;
         if may_have_landed(finished.as_ref().map(|((response, _), _)| response)) {
-            self.produce_pool.in_doubt.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = self.produce_pool.in_doubt.fetch_add(1, Ordering::Relaxed);
         }
         let Some(((response, kept), turn)) = finished else {
             return (Err(BridgeError::Timeout), None);
@@ -555,6 +561,11 @@ async fn within_slot_limit<T, K>(
 
 /// The SDK does not replay a send after these, so it may have landed. `StaleClient` is not one:
 /// the SDK returns it only for a send that Iggy rejected, so it answers 6.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and only the three \
+              named ones mean that the send may have landed"
+)]
 const fn send_error(error: IggyError) -> BridgeError {
     match error {
         IggyError::Disconnected | IggyError::EmptyResponse | IggyError::TcpError => {
@@ -576,6 +587,12 @@ fn may_have_landed<T>(sent: Option<&Result<T, BridgeError>>) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::sync::Weak;
 

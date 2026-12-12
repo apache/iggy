@@ -15,14 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The partition of a poll and its current offset.
 #[derive(Debug, Clone, Copy)]
 pub struct IggyPollMetadata {
+    /// Partition that the poll read.
     pub partition_id: u32,
+    /// Current offset of the partition.
     pub current_offset: u64,
 }
 
 impl IggyPollMetadata {
-    pub fn new(partition_id: u32, current_offset: u64) -> Self {
+    /// Metadata with the given partition and offset.
+    #[must_use]
+    pub const fn new(partition_id: u32, current_offset: u64) -> Self {
         Self {
             partition_id,
             current_offset,

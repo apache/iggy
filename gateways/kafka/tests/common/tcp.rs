@@ -20,7 +20,11 @@
 //! Callers must also declare `#[path = "common/codec.rs"] mod codec;` at their own crate root -
 //! this file borrows that module via `super::codec` rather than redeclaring it, since `rustc`
 //! rejects loading the same file as two distinct modules in one crate.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use std::net::SocketAddr;
 use std::time::Duration;

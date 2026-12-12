@@ -50,13 +50,18 @@ pub struct PlacementContext {
     pub racks: Vec<Option<u32>>,
     /// Partitions each node leads, by node id.
     pub primaries: [u32; SLOTS],
-    pub metadata_primary: Option<u8>,
+    pub(crate) metadata_primary: Option<u8>,
 }
 
+/// What the placement coordinator does next for one placement operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementPlan {
+    /// The step to submit as the next report of the operation.
     Step(WirePlacementStep),
+    /// No step can run until this clears.
     Blocked(PlacementBlocker),
+    /// Nothing to do: the operation does not move groups now, or it has no
+    /// move left to start and none in flight.
     Idle,
     /// The walk stopped before it passed over every group, it resumes from
     /// its cursor.
@@ -70,18 +75,20 @@ pub struct PlacementWalk {
     cursor: Option<GroupPosition>,
 }
 
+/// What holds a placement operation or the stop of a node: the reason, and
+/// the group and the node it names, when it names one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacementBlocker {
-    pub reason: WireClusterBlocker,
-    pub group: Option<u64>,
-    pub node: Option<u8>,
+    reason: WireClusterBlocker,
+    group: Option<u64>,
+    node: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StopAssessment {
-    pub primaries: u32,
+struct StopAssessment {
+    primaries: u32,
     /// `None` when stopping the node keeps every group serving.
-    pub blocker: Option<PlacementBlocker>,
+    blocker: Option<PlacementBlocker>,
 }
 
 /// The step that brings `record` closer to done: a settle when one changes
@@ -176,7 +183,7 @@ pub fn plan_slice(
 /// failure budget, its spread over more than one rack where it had it, and
 /// a second copy.
 #[must_use]
-pub fn assess_stop(
+fn assess_stop(
     inner: &StreamsInner,
     node: u8,
     static_roster: u32,
@@ -305,16 +312,7 @@ pub fn placement_status(
         (_, _, None) => None,
     };
     let choices = if record.is_active() {
-        choices::CANCEL
-            | blocker.map_or(0, |blocker| match blocker.reason {
-                WireClusterBlocker::NoEligibleDestination
-                | WireClusterBlocker::UniqueRepairSource => choices::ADD_NODE,
-                WireClusterBlocker::FailureBudget
-                | WireClusterBlocker::UnavailableVoter
-                | WireClusterBlocker::RackLoss => choices::RESTORE_NODE | choices::WAIT,
-                WireClusterBlocker::ConfigurationEpochExhausted => 0,
-                _ => choices::WAIT,
-            })
+        choices::CANCEL | blocker.map_or(0, |blocker| blocker_choices(blocker.reason))
     } else {
         0
     };
@@ -347,6 +345,29 @@ pub fn placement_status(
     )
 }
 
+/// What an operator can do about `reason`, besides cancelling.
+const fn blocker_choices(reason: WireClusterBlocker) -> u8 {
+    match reason {
+        WireClusterBlocker::NoEligibleDestination | WireClusterBlocker::UniqueRepairSource => {
+            choices::ADD_NODE
+        }
+        WireClusterBlocker::FailureBudget
+        | WireClusterBlocker::UnavailableVoter
+        | WireClusterBlocker::RackLoss => choices::RESTORE_NODE | choices::WAIT,
+        WireClusterBlocker::ConfigurationEpochExhausted => 0,
+        WireClusterBlocker::None
+        | WireClusterBlocker::AwaitingJoiner
+        | WireClusterBlocker::Expired
+        | WireClusterBlocker::GroupBusy
+        | WireClusterBlocker::AwaitingMetadataMembership
+        | WireClusterBlocker::AwaitingMoves
+        | WireClusterBlocker::StorageUnknown
+        | WireClusterBlocker::HistoryFull
+        | WireClusterBlocker::PrimaryDuties
+        | WireClusterBlocker::StoreDuty => choices::WAIT,
+    }
+}
+
 /// One page of the groups `record` moves or still has to move, in namespace
 /// order after `after`, and where the next page starts.
 #[must_use]
@@ -367,12 +388,13 @@ pub fn placement_groups_page(
     {
         for group in inner.placement_groups(record.static_roster) {
             if group.members.contains(&node) {
-                groups
-                    .entry(group.namespace.inner())
-                    .or_insert(WireGroupMovement {
-                        phase: WireGroupMovePhase::Planned,
-                        ..WireGroupMovement::NONE
-                    });
+                let _: &mut WireGroupMovement =
+                    groups
+                        .entry(group.namespace.inner())
+                        .or_insert(WireGroupMovement {
+                            phase: WireGroupMovePhase::Planned,
+                            ..WireGroupMovement::NONE
+                        });
             }
         }
     }
@@ -415,7 +437,10 @@ pub fn group_movement(record: &MoveRecord) -> WireGroupMovement {
         missing_nodes: match record.phase {
             MovePhase::Staging => record.incoming_nodes() & !record.staged_nodes,
             _ if record.is_active() => target_nodes & !record.acked_nodes,
-            _ => 0,
+            MovePhase::CutCommitted { .. }
+            | MovePhase::Confirmed { .. }
+            | MovePhase::Completed
+            | MovePhase::Abandoned => 0,
         },
         released_nodes: record.released_nodes,
         store_blocker: record
@@ -426,6 +451,7 @@ pub fn group_movement(record: &MoveRecord) -> WireGroupMovement {
     }
 }
 
+/// Where the transition of the metadata voters stands, for a status page.
 #[must_use]
 pub fn metadata_transition_status(
     record: &MetadataTransitionRecord,
@@ -487,7 +513,7 @@ fn plan_move(
         match group_step(&group, from, candidates, context, &load) {
             Ok(step) => return PlacementPlan::Step(step),
             Err(blocker) => {
-                first_blocker.get_or_insert(blocker);
+                let _: &mut PlacementBlocker = first_blocker.get_or_insert(blocker);
             }
         }
     }
@@ -743,6 +769,12 @@ fn first_node(mask: u32) -> Option<u8> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use crate::stm::cluster::StoredConfiguration;
@@ -1069,7 +1101,9 @@ mod tests {
         ) {
             PlacementPlan::Step(WirePlacementStep::Move { namespace, .. }) => Some(namespace),
             PlacementPlan::Walking => None,
-            other => panic!("a step or a walk, got {other:?}"),
+            other @ (PlacementPlan::Step(_) | PlacementPlan::Blocked(_) | PlacementPlan::Idle) => {
+                panic!("a step or a walk, got {other:?}")
+            }
         };
         let mut walk = PlacementWalk::default();
         assert_eq!(slice(&inner, &mut walk), Some(namespace(0)));

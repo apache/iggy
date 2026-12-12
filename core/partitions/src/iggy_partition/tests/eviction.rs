@@ -512,7 +512,12 @@ async fn given_a_tiered_receiver_when_an_install_backs_up_should_charge_the_copy
                 outcome.unwrap();
                 break;
             }
-            _ => panic!("unexpected install continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
     assert_eq!(backups, 1);

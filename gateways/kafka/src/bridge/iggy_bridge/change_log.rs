@@ -79,10 +79,10 @@ pub struct TopicShape {
     /// The op of Iggy's metadata log that created the Iggy topic. A topic created again under the
     /// name gets another.
     pub incarnation: u64,
-    pub partitions: u32,
+    pub(crate) partitions: u32,
     /// Iggy's numeric ids of the stream and the topic, which permission grants name.
     pub stream_id: u32,
-    pub topic_id: u32,
+    pub(crate) topic_id: u32,
     /// Whether the topic is geo, which a shadow topic of another datacenter's geo topic reads as.
     /// Another datacenter can move the offsets of its groups, so only Iggy holds them.
     pub geo: bool,
@@ -91,7 +91,7 @@ pub struct TopicShape {
 /// A Kafka topic that the change log shows deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedTopic {
-    pub name: String,
+    pub(crate) name: String,
     /// See [`TopicShape::incarnation`].
     pub incarnation: u64,
 }
@@ -165,6 +165,8 @@ struct UserEntry {
 }
 
 impl PermissionBoard {
+    /// The current revision. It moves with each change that the board takes, so a connection that
+    /// keeps the revision of its login asks [`Self::changed_since`] only after a change.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
@@ -404,7 +406,7 @@ impl Users {
         if let Some(entry) = self.by_key.get_mut(&user) {
             entry.revoked = revision;
         }
-        self.revoked_names.insert(username.to_owned(), revision);
+        let _: Option<u64> = self.revoked_names.insert(username.to_owned(), revision);
     }
 
     fn set(&mut self, user: UserKey, username: &str, access: UserAccess, revision: u64) {
@@ -417,13 +419,13 @@ impl Users {
         });
         if entry.username != username {
             let renamed = mem::replace(&mut entry.username, username.to_owned());
-            self.revoked_names.insert(renamed, revision);
+            let _: Option<u64> = self.revoked_names.insert(renamed, revision);
         }
         entry.changed = revision;
         entry.access = access;
         if revokes {
             entry.revoked = revision;
-            self.revoked_names.insert(username.to_owned(), revision);
+            let _: Option<u64> = self.revoked_names.insert(username.to_owned(), revision);
         }
     }
 }
@@ -696,7 +698,8 @@ impl Follower {
     fn publish(&self, mirror: &Mirror, changed: Changed) {
         if changed.topics {
             self.shadows.show_change_log(mirror.shadows());
-            self.shapes
+            let _: Arc<HashMap<String, TopicShape>> = self
+                .shapes
                 .send_replace(Arc::new(mirror.kafka_topic_shapes(&self.mapping)));
         }
         if changed.groups {
@@ -711,7 +714,7 @@ impl Follower {
     fn report(&self, deleted: Vec<DeletedTopic>) {
         for topic in deleted {
             // Fails only without a receiver, and then no one keeps offsets to drop.
-            let _ = self.deletions.send(topic);
+            let _: Option<usize> = self.deletions.send(topic).ok();
         }
     }
 }
@@ -927,7 +930,15 @@ impl Mirror {
                 permissions.end_sessions(user_key!(user), &user.username);
                 Changed::default()
             }
-            _ => Changed::default(),
+            MetadataChange::ConsumerGroupMemberJoined(_)
+            | MetadataChange::ConsumerGroupMemberLeft(_)
+            | MetadataChange::ConsumerGroupPartitionHandedOver(_)
+            | MetadataChange::PersonalAccessTokenCreated(_)
+            | MetadataChange::PersonalAccessTokenDeleted(_)
+            | MetadataChange::SessionRegistered(_)
+            | MetadataChange::SessionClosed(_)
+            | MetadataChange::Unknown { .. }
+            | MetadataChange::UnknownJson { .. } => Changed::default(),
         }
     }
 
@@ -953,15 +964,19 @@ impl Mirror {
                 self.set_partitions(topic_key!(partitions), partitions.partitions_count);
             }
             MetadataCurrentItem::ConsumerGroup(group) => {
-                self.put_group(group_key!(group), &group.name);
+                let _: bool = self.put_group(group_key!(group), &group.name);
             }
             MetadataCurrentItem::User(user) => {
-                users.insert(
+                let _: Option<(String, UserAccess)> = users.insert(
                     user_key!(user),
                     (user.username.clone(), UserAccess::of(user)),
                 );
             }
-            _ => {}
+            MetadataCurrentItem::ConsumerGroupMember(_)
+            | MetadataCurrentItem::PersonalAccessToken(_)
+            | MetadataCurrentItem::Session(_)
+            | MetadataCurrentItem::Unknown { .. }
+            | MetadataCurrentItem::UnknownJson { .. } => {}
         }
     }
 
@@ -1098,7 +1113,7 @@ impl Mirror {
             Some((_, origin)) => known_origin = origin.take(),
             None => {}
         }
-        self.streams.insert(
+        let _: Option<StreamEntry> = self.streams.insert(
             stream_id,
             StreamEntry {
                 created_op,
@@ -1119,7 +1134,7 @@ impl Mirror {
             .get(&stream_id)
             .is_some_and(|stream| stream.created_op == created_op)
         {
-            self.streams.remove(&stream_id);
+            let _: Option<StreamEntry> = self.streams.remove(&stream_id);
         }
         self.topics
             .retain(|_, topic| !topic.key.in_stream(stream_id, created_op));
@@ -1127,9 +1142,15 @@ impl Mirror {
             .retain(|key, _| !key.topic.in_stream(stream_id, created_op));
     }
 
-    /// As [`Self::put_stream`], by the op that created the topic. Without `partitions`, the topic
-    /// keeps the count it had, and without `geo`, whether it was geo.
-    fn put_topic(&mut self, key: TopicKey, name: &str, partitions: Option<u32>, geo: Option<bool>) {
+    /// As [`Self::put_stream`], by the op that created the topic. Without `given_partitions`, the
+    /// topic keeps the count it had, and without `given_geo`, whether it was geo.
+    fn put_topic(
+        &mut self,
+        key: TopicKey,
+        name: &str,
+        given_partitions: Option<u32>,
+        given_geo: Option<bool>,
+    ) {
         let slot = (key.stream_id, key.topic_id);
         let (mut known_partitions, mut known_geo) = (0, false);
         match self
@@ -1142,13 +1163,13 @@ impl Mirror {
             Some((_, partitions, geo)) => (known_partitions, known_geo) = (partitions, geo),
             None => {}
         }
-        self.topics.insert(
+        let _: Option<TopicEntry> = self.topics.insert(
             slot,
             TopicEntry {
                 key,
                 name: name.to_owned(),
-                partitions: partitions.unwrap_or(known_partitions),
-                geo: geo.unwrap_or(known_geo),
+                partitions: given_partitions.unwrap_or(known_partitions),
+                geo: given_geo.unwrap_or(known_geo),
             },
         );
     }
@@ -1168,7 +1189,7 @@ impl Mirror {
     fn drop_topic(&mut self, key: TopicKey) {
         let slot = (key.stream_id, key.topic_id);
         if self.topics.get(&slot).is_some_and(|topic| topic.key == key) {
-            self.topics.remove(&slot);
+            let _: Option<TopicEntry> = self.topics.remove(&slot);
         }
         self.groups.retain(|group, _| group.topic != key);
     }
@@ -1178,7 +1199,7 @@ impl Mirror {
         let Some(group) = kafka_group_of(name) else {
             return false;
         };
-        self.groups.insert(key, group);
+        let _: Option<String> = self.groups.insert(key, group);
         true
     }
 }
@@ -1213,6 +1234,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::collections::VecDeque;
 
@@ -2350,7 +2375,9 @@ mod tests {
                 let answer = lock(&log.answers).pop_front().unwrap_or_else(|| {
                     let at = match &query.start {
                         MetadataChangeStart::After(at) => Some(*at),
-                        _ => None,
+                        MetadataChangeStart::Earliest
+                        | MetadataChangeStart::Latest
+                        | MetadataChangeStart::Current(_) => None,
                     };
                     Ok(page(MetadataChangeStatus::Ok, at))
                 });

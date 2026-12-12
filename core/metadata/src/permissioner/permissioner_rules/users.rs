@@ -18,32 +18,61 @@
 use crate::permissioner::Permissioner;
 use iggy_common::IggyError;
 
-#[allow(clippy::missing_errors_doc)]
 impl Permissioner {
+    /// Checks that `user_id` may read a user.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` has neither the global `read_users` nor the
+    /// global `manage_users` grant.
     pub fn get_user(&self, user_id: u32) -> Result<(), IggyError> {
         self.read_users(user_id)
     }
 
+    /// Checks that `user_id` may list the users.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` has neither the global `read_users` nor the
+    /// global `manage_users` grant.
     pub fn get_users(&self, user_id: u32) -> Result<(), IggyError> {
         self.read_users(user_id)
     }
 
+    /// Checks that `user_id` may create a user.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` lacks the global `manage_users` grant.
     pub fn create_user(&self, user_id: u32) -> Result<(), IggyError> {
         self.manager_users(user_id)
     }
 
+    /// Checks that `user_id` may delete a user.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` lacks the global `manage_users` grant.
     pub fn delete_user(&self, user_id: u32) -> Result<(), IggyError> {
         self.manager_users(user_id)
     }
 
+    /// Checks that `user_id` may update a user.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` lacks the global `manage_users` grant.
     pub fn update_user(&self, user_id: u32) -> Result<(), IggyError> {
         self.manager_users(user_id)
     }
 
+    /// Checks that `user_id` may change the permissions of a user.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` lacks the global `manage_users` grant.
     pub fn update_permissions(&self, user_id: u32) -> Result<(), IggyError> {
         self.manager_users(user_id)
     }
 
+    /// Checks that `user_id` may change the password of a user.
+    ///
+    /// # Errors
+    /// `IggyError::Unauthorized` when `user_id` lacks the global `manage_users` grant.
     pub fn change_password(&self, user_id: u32) -> Result<(), IggyError> {
         self.manager_users(user_id)
     }

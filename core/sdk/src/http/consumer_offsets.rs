@@ -43,16 +43,17 @@ impl ConsumerOffsetClient for HttpClient {
             checkpoint.partition_id(),
             Some(checkpoint.context()),
         ))?;
-        self.put(
-            &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
-            &StoreConsumerOffset {
-                consumer: consumer.clone(),
-                partition_id: Some(checkpoint.partition_id()),
-                offset: checkpoint.offset(),
-                context: checkpoint.context().non_zero(),
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
+                &StoreConsumerOffset {
+                    consumer: consumer.clone(),
+                    partition_id: Some(checkpoint.partition_id()),
+                    offset: checkpoint.offset(),
+                    context: checkpoint.context().non_zero(),
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -70,16 +71,17 @@ impl ConsumerOffsetClient for HttpClient {
             partition_id.unwrap_or(DEFAULT_PARTITION_ID),
             None,
         ))?;
-        self.put(
-            &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
-            &StoreConsumerOffset {
-                consumer: consumer.clone(),
-                partition_id,
-                offset,
-                context: None,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
+                &StoreConsumerOffset {
+                    consumer: consumer.clone(),
+                    partition_id,
+                    offset,
+                    context: None,
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -132,14 +134,15 @@ impl ConsumerOffsetClient for HttpClient {
             get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
             encode_segment(&consumer.id.as_cow_str())
         );
-        self.delete_with_query(
-            &path,
-            &DeleteConsumerOffset {
-                consumer_kind: consumer.kind,
-                partition_id,
-            },
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .delete_with_query(
+                &path,
+                &DeleteConsumerOffset {
+                    consumer_kind: consumer.kind,
+                    partition_id,
+                },
+            )
+            .await?;
         Ok(())
     }
 

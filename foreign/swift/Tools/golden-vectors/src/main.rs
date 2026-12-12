@@ -95,6 +95,7 @@ use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionRespons
 use iggy_binary_protocol::responses::users::{
     IdentityResponse, LoginRegisterResponse, UserDetailsResponse, UserResponse,
 };
+use iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
 use iggy_binary_protocol::{
     AckLevel, ClientVersionInfo, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, WireConsumer,
     WireIdentifier, WireName, WirePartitioning, WirePollingStrategy,
@@ -215,7 +216,7 @@ fn update_resource(target: ResourceTarget, patch: OptionsPatch) -> UpdateResourc
 
 fn version_info() -> ClientVersionInfo {
     ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version: PLACEMENT_STATUS_PROTOCOL,
         sdk_name: name("swift-sdk"),
         sdk_version: name(swift_sdk_version()),
     }

@@ -212,7 +212,7 @@ async fn given_rewrap_when_persisting_should_store_identical_metadata_on_every_r
     let data_paths: Vec<_> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
     harness.stop().await.unwrap();
@@ -228,7 +228,7 @@ async fn seed(harness: &TestHarness) {
     let data_paths: Vec<_> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
 }

@@ -433,7 +433,7 @@ async fn given_pending_poll_when_owner_reply_times_out_should_report_unknown_acc
 #[compio::test]
 async fn given_relayed_write_when_owner_drops_reply_should_answer_not_committed() {
     let bus = SpyBus::default();
-    let owner_inbox = relay_partition_write(&bus).await;
+    let owner_inbox = Box::pin(relay_partition_write(&bus)).await;
     let ShardFrame::Lifecycle(LifecycleFrame::PartitionSubmit { reply, .. }) =
         owner_inbox.try_recv().unwrap()
     else {
@@ -452,7 +452,7 @@ async fn given_relayed_write_when_owner_reply_expires_should_answer_not_committe
     let bus = SpyBus::default();
     bus.instant_timers.set(true);
     // Held, so the reply sender stays alive and only the budget can expire.
-    let _owner_inbox = relay_partition_write(&bus).await;
+    let _owner_inbox = Box::pin(relay_partition_write(&bus)).await;
 
     assert_relayed_not_committed(&bus).await;
     let budget = *bus
@@ -490,10 +490,12 @@ async fn relay_partition_write(bus: &SpyBus) -> Receiver<ShardFrame> {
             RELAYED_REQUEST,
             &[],
         ),
-        VSR_CLIENT,
-        SESSION,
-        ClientOrigin::capture(&shard.bus, RELAYED_TRANSPORT),
-        Some(DEFAULT_ROOT_USER_ID),
+        PartitionRequester {
+            vsr_client_id: VSR_CLIENT,
+            bound_session: SESSION,
+            origin: ClientOrigin::capture(&shard.bus, RELAYED_TRANSPORT),
+            acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+        },
         None,
         Some(namespace.inner()),
         None,

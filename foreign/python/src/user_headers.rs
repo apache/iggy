@@ -39,14 +39,14 @@ struct HeaderIdentity {
 }
 
 impl HeaderIdentity {
-    fn raw(value: Vec<u8>) -> Self {
+    const fn raw(value: Vec<u8>) -> Self {
         Self {
             kind: HeaderKind::Raw.as_code(),
             value,
         }
     }
 
-    fn string(value: Vec<u8>) -> Self {
+    const fn string(value: Vec<u8>) -> Self {
         Self {
             kind: HeaderKind::String.as_code(),
             value,
@@ -270,7 +270,7 @@ macro_rules! header_type_impl {
             #[pymethods]
             impl $py_ty {
                 pub fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
-                    Ok(py_hash(header_identity_hash(self.identity(py)?)))
+                    Ok(py_hash(header_identity_hash(&self.identity(py)?)))
                 }
 
                 pub fn __richcmp__(
@@ -558,7 +558,7 @@ macro_rules! header_type_impl {
 header_type_impl!(HeaderKey);
 header_type_impl!(HeaderValue);
 
-pub(crate) fn py_user_headers_to_rust(
+pub fn py_user_headers_to_rust(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustUserHeaders> {
@@ -584,17 +584,17 @@ pub(crate) fn py_user_headers_to_rust(
 /// The option catalog reports each key's default as a typed value, and options
 /// ride the user-headers codec, so they hand back the same type rather than a
 /// second one that means the same thing.
-pub(crate) fn rust_header_value_to_py<'a>(
+pub fn rust_header_value_to_py<'a>(
     py: Python<'a>,
     value: &RustHeaderValue,
 ) -> PyResult<Bound<'a, HeaderValue>> {
     Bound::<HeaderValue>::try_from(RustHeaderValueRef { py, value })
 }
 
-pub(crate) fn rust_user_headers_to_py<'a>(
-    py: Python<'a>,
+pub fn rust_user_headers_to_py(
+    py: Python<'_>,
     headers: RustUserHeaders,
-) -> PyResult<Bound<'a, UserHeaders>> {
+) -> PyResult<Bound<'_, UserHeaders>> {
     let result = Bound::new(py, UserHeaders)?;
     let mapping = result.as_any();
     for (key, value) in headers {
@@ -630,9 +630,9 @@ impl UserHeaders {
     ) -> PyResult<Self> {
         if let Some(mapping) = mapping {
             let py = mapping.py();
-            py_user_headers_to_rust(py, mapping)?;
+            let _: RustUserHeaders = py_user_headers_to_rust(py, mapping)?;
         }
-        Ok(UserHeaders)
+        Ok(Self)
     }
 
     fn __setitem__(
@@ -641,8 +641,8 @@ impl UserHeaders {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let py = key.py();
-        py_header_field_to_rust::<HeaderKey>(py, key)?;
-        py_header_field_to_rust::<HeaderValue>(py, value)?;
+        let _: RustHeaderKey = py_header_field_to_rust::<HeaderKey>(py, key)?;
+        let _: RustHeaderValue = py_header_field_to_rust::<HeaderValue>(py, value)?;
         slf.as_any().cast::<PyDict>()?.set_item(key, value)?;
         Ok(())
     }
@@ -760,6 +760,11 @@ fn int_to_rust_header_field<T>(obj: &Bound<'_, PyAny>) -> PyResult<HeaderField<T
     ))
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::float_cmp,
+    reason = "use float32 only when the value round-trips exactly"
+)]
 fn float_to_rust_header_field<T>(value: f64) -> PyResult<HeaderField<T>> {
     if !value.is_finite() {
         return Err(PyValueError::new_err(
@@ -790,17 +795,26 @@ fn checked_float64<T>(value: f64) -> PyResult<HeaderField<T>> {
     Ok(value.into())
 }
 
-fn header_identity_hash(identity: HeaderIdentity) -> u64 {
+fn header_identity_hash(identity: &HeaderIdentity) -> u64 {
     let mut hasher = DefaultHasher::new();
     identity.hash(&mut hasher);
     hasher.finish()
 }
 
-fn py_hash(hash: u64) -> isize {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "Python hashes are signed machine words and reserve -1"
+)]
+const fn py_hash(hash: u64) -> isize {
     let hash = hash as isize;
     if hash == -1 { -2 } else { hash }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes the conversion error by value"
+)]
 fn to_value_error(error: impl ToString) -> PyErr {
     PyValueError::new_err(error.to_string())
 }

@@ -37,6 +37,10 @@ use server_common::Message;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` other than a token create or delete passes through unchanged"
+)]
 pub fn maybe_rewrite_pat_request(
     sessions: &Rc<RefCell<SessionManager>>,
     transport_client_id: u128,
@@ -65,6 +69,10 @@ pub fn maybe_rewrite_pat_request(
 /// The `max_tokens_per_user` cap is not checked here: the metadata primary
 /// checks it after its dedup, so a retry of a create that already committed
 /// gets the outcome of that create and not a cap denial.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "every `Operation` other than a token create or delete passes through unchanged"
+)]
 pub fn rewrite_pat_request_for_user(
     user_id: u32,
     request: Message<RoutedRequestHeader>,

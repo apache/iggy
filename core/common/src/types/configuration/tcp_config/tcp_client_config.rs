@@ -29,7 +29,7 @@ pub struct TcpClientConfig {
     /// Whether to use TLS when connecting to the server.
     pub tls_enabled: bool,
     /// The domain to use for TLS when connecting to the server.
-    /// If empty, automatically extracts the hostname/IP from server_address.
+    /// If empty, automatically extracts the hostname/IP from `server_address`.
     pub tls_domain: String,
     /// The path to the CA file for TLS.
     pub tls_ca_file: Option<String>,
@@ -48,11 +48,12 @@ pub struct TcpClientConfig {
 }
 
 impl Default for TcpClientConfig {
-    fn default() -> TcpClientConfig {
-        TcpClientConfig {
+    #[expect(clippy::unwrap_used, reason = "\"5s\" parses to a non-zero duration")]
+    fn default() -> Self {
+        Self {
             server_address: "127.0.0.1:8090".to_string(),
             tls_enabled: false,
-            tls_domain: "".to_string(),
+            tls_domain: String::new(),
             tls_ca_file: None,
             tls_validate_certificate: true,
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
@@ -66,7 +67,7 @@ impl Default for TcpClientConfig {
 
 impl From<ConnectionString<TcpConnectionStringOptions>> for TcpClientConfig {
     fn from(connection_string: ConnectionString<TcpConnectionStringOptions>) -> Self {
-        TcpClientConfig {
+        Self {
             server_address: connection_string.server_address().into(),
             auto_login: connection_string.auto_login().to_owned(),
             pending_operations: connection_string.options().pending_operations(),

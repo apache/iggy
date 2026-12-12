@@ -44,8 +44,8 @@ impl TryFrom<PhpIdentifier> for Identifier {
 
     fn try_from(value: PhpIdentifier) -> Result<Self, Self::Error> {
         match value {
-            PhpIdentifier::String(value) => Identifier::named(&value),
-            PhpIdentifier::Int(value) => Identifier::numeric(value),
+            PhpIdentifier::String(value) => Self::named(&value),
+            PhpIdentifier::Int(value) => Self::numeric(value),
         }
         .map_err(to_php_exception)
     }

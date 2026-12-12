@@ -37,7 +37,7 @@ struct TestContextCreateCmd {
 }
 
 impl TestContextCreateCmd {
-    fn new(
+    const fn new(
         test_iggy_context: TestIggyContext,
         new_context_name: String,
         transport: Option<String>,
@@ -142,13 +142,12 @@ pub async fn should_create_minimal_context() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "create", "--help"],
-            format!(
-                r#"Create a new context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "create", "--help"],
+        format!(
+            r#"Create a new context
 
 Creates a new named context in the contexts configuration file.
 After creating a context, use `iggy context use <name>` to activate it.
@@ -199,21 +198,20 @@ Options:
   -h, --help
 {CLAP_INDENT}Print help (see a summary with '-h')
 "#,
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["context", "create", "-h"],
             format!(
-                r#"Create a new context
+                r"Create a new context
 
 {USAGE_PREFIX} context create [OPTIONS] <CONTEXT_NAME>
 
@@ -231,8 +229,8 @@ Options:
   -t, --token <TOKEN>                              Iggy server personal access token
   -n, --token-name <TOKEN_NAME>                    Iggy server personal access token name
   -h, --help                                       Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

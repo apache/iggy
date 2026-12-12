@@ -31,7 +31,8 @@ impl ShardMetrics {
     /// shard leads committed that no long-term segment holds yet, as the
     /// partition's last rewrite pass found. Zero when none waits.
     pub fn set_long_term_rewrite_lag(&self, messages: u64) {
-        self.partition_long_term_rewrite_lag_messages
+        let _: i64 = self
+            .partition_long_term_rewrite_lag_messages
             .set(i64::try_from(messages).unwrap_or(i64::MAX));
     }
 
@@ -48,7 +49,8 @@ impl ShardMetrics {
     /// such an object, so a count that stays above zero is storage that only
     /// a later replace or trim over its offsets frees.
     pub fn set_long_term_unannounced_objects(&self, objects: usize) {
-        self.partition_long_term_unannounced_objects
+        let _: i64 = self
+            .partition_long_term_unannounced_objects
             .set(i64::try_from(objects).unwrap_or(i64::MAX));
     }
 
@@ -62,8 +64,9 @@ impl ShardMetrics {
     /// A merge of long-term segments committed on a partition this shard
     /// leads, and put one segment in the place of `replaced`.
     pub fn record_long_term_merge(&self, replaced: usize) {
-        self.partition_long_term_merges_total.inc();
-        self.partition_long_term_merged_segments_total
+        let _: u64 = self.partition_long_term_merges_total.inc();
+        let _: u64 = self
+            .partition_long_term_merged_segments_total
             .inc_by(replaced as u64);
     }
 
@@ -82,7 +85,8 @@ impl ShardMetrics {
     /// of one partition this shard leads holds. A log takes no segment
     /// beyond its limit, so this is how far the fullest one is from it.
     pub fn set_long_term_segments(&self, segments: usize) {
-        self.partition_long_term_segments
+        let _: i64 = self
+            .partition_long_term_segments
             .set(i64::try_from(segments).unwrap_or(i64::MAX));
     }
 
@@ -97,7 +101,8 @@ impl ShardMetrics {
     /// any more that wait to be deleted, summed over the partitions this
     /// shard leads.
     pub fn set_long_term_dead_objects(&self, objects: usize) {
-        self.partition_long_term_dead_objects
+        let _: i64 = self
+            .partition_long_term_dead_objects
             .set(i64::try_from(objects).unwrap_or(i64::MAX));
     }
 
@@ -110,7 +115,7 @@ impl ShardMetrics {
 
     /// A partition this shard leads sent a trim of its long-term log.
     pub fn record_long_term_trim(&self) {
-        self.partition_long_term_trims_total.inc();
+        let _: u64 = self.partition_long_term_trims_total.inc();
     }
 
     /// Test-only read, mirroring the siblings.
@@ -123,7 +128,8 @@ impl ShardMetrics {
     /// A delete removed `objects` long-term objects of a partition this
     /// shard leads from the store.
     pub fn record_long_term_objects_deleted(&self, objects: usize) {
-        self.partition_long_term_deleted_objects_total
+        let _: u64 = self
+            .partition_long_term_deleted_objects_total
             .inc_by(objects as u64);
     }
 
@@ -138,7 +144,8 @@ impl ShardMetrics {
     /// partition this shard leads committed that no long-term segment holds
     /// yet, as far as its replica counted them.
     pub fn set_long_term_backlog(&self, bytes: u64) {
-        self.partition_long_term_backlog_bytes
+        let _: i64 = self
+            .partition_long_term_backlog_bytes
             .set(i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
@@ -177,7 +184,7 @@ impl ShardMetrics {
     /// A send to a partition past its long-term backlog limit waits before
     /// the shard takes it.
     pub(crate) fn record_long_term_delayed_send(&self) {
-        self.partition_long_term_delayed_sends_total.inc();
+        let _: u64 = self.partition_long_term_delayed_sends_total.inc();
     }
 
     /// Test-only read: the largest backlog and the delayed sends.
@@ -190,8 +197,9 @@ impl ShardMetrics {
         )
     }
 
+    /// Count one retirement debt that this node paid as a partition primary.
     pub fn record_retirement_debt_paid(&self) {
-        self.retirement_debts_paid_total.inc();
+        let _: u64 = self.retirement_debts_paid_total.inc();
     }
 
     /// Test-only read, mirroring the siblings.
@@ -214,7 +222,7 @@ impl ShardMetrics {
     /// have written a dead topic's op into the topic that replaced it, so a
     /// non-zero value is a caught correctness anomaly, not routine churn.
     pub fn record_partition_frame_rejected_stale(&self) {
-        self.partition_frames_rejected_stale_total.inc();
+        let _: u64 = self.partition_frames_rejected_stale_total.inc();
     }
 
     /// Bumped when a parked frame carries an epoch AHEAD of the one its
@@ -224,7 +232,7 @@ impl ShardMetrics {
     /// caught correctness anomaly; this direction is an expected race and would
     /// fire the alert on ordinary delete + recreate churn. Both still reject.
     pub fn record_partition_frame_rejected_ahead(&self) {
-        self.partition_frames_rejected_ahead_total.inc();
+        let _: u64 = self.partition_frames_rejected_ahead_total.inc();
     }
 
     /// Bumped when a partition control frame is dropped because it addresses
@@ -261,7 +269,7 @@ impl ShardMetrics {
     /// create. Ordinary after a create, where the incarnation mismatch and
     /// the unknown namespace are not.
     pub fn record_partition_frame_dropped_unbuilt(&self) {
-        self.partition_frames_dropped_unbuilt_total.inc();
+        let _: u64 = self.partition_frames_dropped_unbuilt_total.inc();
     }
 
     /// Snapshot of `partition_frames_dropped_unbuilt_total`. Test/simulator
@@ -279,7 +287,7 @@ impl ShardMetrics {
     /// answered entry by entry, each as a read of its own. Every other read
     /// is refused as `TransientNotAccepted`.
     pub fn record_partition_held_read_expired(&self) {
-        self.partition_held_reads_expired_total.inc();
+        let _: u64 = self.partition_held_reads_expired_total.inc();
     }
 
     /// Snapshot of `partition_held_reads_expired_total`. Test/simulator
@@ -295,7 +303,7 @@ impl ShardMetrics {
     /// its cap allows. A lookup of a partition that is not built then gets
     /// `NotFound`, the answer that the hold exists to avoid.
     pub fn record_partition_held_read_refused(&self) {
-        self.partition_held_reads_refused_total.inc();
+        let _: u64 = self.partition_held_reads_refused_total.inc();
     }
 
     /// Snapshot of `partition_held_reads_refused_total`. Test-only accessor.
@@ -308,7 +316,8 @@ impl ShardMetrics {
     /// Republished by every pump tick: the reads held on this shard as the
     /// shard cap counts them, each read of an offset batch on its own.
     pub fn set_partition_held_reads(&self, held: usize) {
-        self.partition_held_reads
+        let _: i64 = self
+            .partition_held_reads
             .set(i64::try_from(held).unwrap_or(i64::MAX));
     }
 
@@ -357,28 +366,6 @@ impl ShardMetrics {
             .sum()
     }
 
-    /// Snapshot of `partitions_materialised_total`. Test-only accessor;
-    /// production scrape goes through the prometheus registry.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partitions_materialised_value(&self) -> u64 {
-        self.partitions_materialised_total.get()
-    }
-
-    /// Snapshot of `partitions_removed_total`. Test-only accessor.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partitions_removed_value(&self) -> u64 {
-        self.partitions_removed_total.get()
-    }
-
-    /// Snapshot of `partitions_reconcile_failures_total`. Test-only accessor.
-    #[cfg(test)]
-    #[must_use]
-    pub fn partitions_reconcile_failures_value(&self) -> u64 {
-        self.partitions_reconcile_failures_total.get()
-    }
-
     /// Bumped for every partition request answered with
     /// `TransientNotAccepted` rather than served - a namespace mid-teardown, an
     /// unverified incarnation, a shed park buffer, or a build this shard gave up
@@ -388,7 +375,7 @@ impl ShardMetrics {
     /// what distinguishes "answered and retried" from the silent sheds it
     /// replaced.
     pub fn record_partition_request_denied_transient(&self) {
-        self.partition_requests_denied_transient_total.inc();
+        let _: u64 = self.partition_requests_denied_transient_total.inc();
     }
 
     /// Snapshot of `partition_requests_denied_transient_total`. Test/simulator
@@ -424,7 +411,7 @@ impl ShardMetrics {
     /// counter, and its own level-triggered driver in `tick_metadata`. See
     /// [`Self::record_metadata_prepare_gap_drops`].
     pub fn record_partition_prepare_gap_drops(&self, drops: u64) {
-        self.partition_prepare_gap_drops_total.inc_by(drops);
+        let _: u64 = self.partition_prepare_gap_drops_total.inc_by(drops);
     }
 
     /// Snapshot of `partition_prepare_gap_drops_total`. Test/simulator accessor.
@@ -449,7 +436,7 @@ impl ShardMetrics {
     /// asserts it stays at zero on runs with no injected loss, while a gap drop
     /// is a protocol-ordering drop the tick repairs.
     pub fn record_metadata_prepare_gap_drops(&self, drops: u64) {
-        self.metadata_prepare_gap_drops_total.inc_by(drops);
+        let _: u64 = self.metadata_prepare_gap_drops_total.inc_by(drops);
     }
 
     /// Snapshot of `metadata_prepare_gap_drops_total`. Test/simulator accessor.
@@ -467,7 +454,8 @@ impl ShardMetrics {
     /// needs an operator. Shard-scoped for the reason given at
     /// [`Self::record_partition_prepare_gap_drops`].
     pub fn record_partition_applied_log_contradictions(&self, views: u64) {
-        self.partition_applied_log_contradictions_total
+        let _: u64 = self
+            .partition_applied_log_contradictions_total
             .inc_by(views);
     }
 
@@ -482,7 +470,7 @@ impl ShardMetrics {
     /// The metadata sibling of
     /// [`Self::record_partition_applied_log_contradictions`].
     pub fn record_metadata_applied_log_contradictions(&self, views: u64) {
-        self.metadata_applied_log_contradictions_total.inc_by(views);
+        let _: u64 = self.metadata_applied_log_contradictions_total.inc_by(views);
     }
 
     /// Snapshot of `metadata_applied_log_contradictions_total`. Test/simulator
@@ -500,14 +488,6 @@ impl ShardMetrics {
     #[must_use]
     pub fn partition_frames_rejected_stale_value(&self) -> u64 {
         self.partition_frames_rejected_stale_total.get()
-    }
-
-    /// Snapshot of `partition_frames_rejected_ahead_total`. Test/simulator
-    /// accessor.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_frames_rejected_ahead_value(&self) -> u64 {
-        self.partition_frames_rejected_ahead_total.get()
     }
 
     /// Snapshot of one `frame_drops_total{variant, reason}` pair, or 0 when the

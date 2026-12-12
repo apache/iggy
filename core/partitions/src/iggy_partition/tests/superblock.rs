@@ -271,7 +271,14 @@ async fn quarantine_finishes_after_a_failed_pending_or_running_superblock_write(
                     break;
                 }
                 crate::PartitionIoStep::Progress | crate::PartitionIoStep::Pending => {}
-                _ => panic!("unexpected quarantine continuation"),
+                crate::PartitionIoStep::WireActions(_)
+                | crate::PartitionIoStep::Transition(_)
+                | crate::PartitionIoStep::PrimaryTransfer(_)
+                | crate::PartitionIoStep::ViewApplied { .. }
+                | crate::PartitionIoStep::TransferReady
+                | crate::PartitionIoStep::InstallFinished { .. } => {
+                    panic!("unexpected quarantine continuation")
+                }
             }
         }
         assert!(finished);

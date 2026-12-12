@@ -97,7 +97,5 @@ tokio = { workspace = true, features = [
     "test-util",
 ] }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = "deny"
-nursery = "warn"
+[lints]
+workspace = true

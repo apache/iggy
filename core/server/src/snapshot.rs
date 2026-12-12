@@ -83,7 +83,8 @@ pub async fn collect(
     };
 
     let (result_sender, result_receiver) = oneshot::channel();
-    thread::Builder::new()
+    // The collector runs detached and hands its result over the channel.
+    let collector = thread::Builder::new()
         .name("iggy-snapshot".to_string())
         .spawn(move || {
             // Held for the whole collection: the guard releases the single-flight
@@ -94,11 +95,13 @@ pub async fn collect(
             let _in_progress = in_progress;
             // A dropped receiver means the requester disconnected while
             // collecting; there is nobody left to deliver to.
-            let _ = result_sender.send(collect_blocking(
-                &server_config,
-                compression,
-                &snapshot_types,
-            ));
+            let _: Option<()> = result_sender
+                .send(collect_blocking(
+                    &server_config,
+                    compression,
+                    &snapshot_types,
+                ))
+                .ok();
         })
         // On spawn failure the closure is dropped, dropping `in_progress` and
         // releasing the flag, so a failed spawn cannot wedge it set.
@@ -106,6 +109,7 @@ pub async fn collect(
             error!(%error, "failed to spawn snapshot collector thread");
             IggyError::SnapshotFileCompletionFailed
         })?;
+    drop(collector);
     result_receiver
         .await
         .map_err(|_| IggyError::SnapshotFileCompletionFailed)?

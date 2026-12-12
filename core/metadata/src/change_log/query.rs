@@ -245,7 +245,7 @@ impl<'a> LogView<'a> {
         until: Option<u64>,
         limit: usize,
     ) -> ScannedPage<'a> {
-        let mut heads: Vec<(&'a Ring, usize)> = self
+        let mut ring_heads: Vec<(&'a Ring, usize)> = self
             .rings()
             .map(|ring| {
                 let entries = ring.entries();
@@ -274,7 +274,7 @@ impl<'a> LogView<'a> {
         };
         let mut examined = 0;
         let mut bytes = 0;
-        while let Some((head, entry)) = next_entry(&heads) {
+        while let Some((head, entry)) = next_entry(&ring_heads) {
             let record = self
                 .groups
                 .contains(MetadataChangeGroup::from(entry.group()))
@@ -288,7 +288,7 @@ impl<'a> LogView<'a> {
                 break;
             }
             examined += 1;
-            heads[head].1 += 1;
+            ring_heads[head].1 += 1;
             page.last_examined = Some(entry);
             if let Some(record) = record {
                 bytes += size;
@@ -315,6 +315,10 @@ impl From<&ChangeEntry> for WireMetadataChangeRecord {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::change_log::AppliedChange;

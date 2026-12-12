@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
+
 use super::*;
 
 use consensus::{
@@ -737,7 +746,6 @@ async fn given_an_ineligible_prefix_when_publishing_should_report_the_live_group
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_reopened_pending_create_when_rebuilding_pipeline_should_restore_placement_reservations()
  {
     type PlacementMetadata = IggyMetadata<

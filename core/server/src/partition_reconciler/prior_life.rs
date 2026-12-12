@@ -17,7 +17,8 @@
 
 use super::ReconcilerCtx;
 use crate::partition_helpers::{
-    ChainRecovery, GroupPlacement, LoadedPartition, StorageDates, load_partition_or_fence,
+    ChainRecovery, GroupPlacement, LoadedPartition, PartitionLoad, StorageDates,
+    load_partition_or_fence,
 };
 use crate::server_error::ServerError;
 use crate::store_identity::own_cluster_uid;
@@ -160,27 +161,15 @@ fn chain_reads(waits: &AHashMap<IggyNamespace, ChainWait>) -> usize {
 /// # Errors
 /// [`ServerError::PartitionChainMissing`] while the partition waits for the
 /// store, and any error of the load.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn load_prior_life(
-    ctx: &ReconcilerCtx,
-    dates: StorageDates,
-    ns: IggyNamespace,
-    partition_stats: &Arc<PartitionStats>,
-    partition_metadata: &Partition,
-    placement: &GroupPlacement,
-    topic_runtime: TopicRuntimeOptions,
-    partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
+    load: PriorLife<'_>,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
-    let load = PriorLife {
-        dates,
+    let PriorLife {
         ctx,
         ns,
-        partition_stats,
         partition_metadata,
-        placement,
-        topic_runtime,
-        partitions,
-    };
+        ..
+    } = load;
     let missing = |request: StoreViewRequest| ServerError::PartitionChainMissing {
         stream_id: ns.stream_id(),
         topic_id: ns.topic_id(),
@@ -204,10 +193,13 @@ pub(super) async fn load_prior_life(
         Some(ChainWait::Queued(request)) => request,
         Some(reading @ ChainWait::Reading { .. }) => {
             let request = reading.request().clone();
-            ctx.put_chain_wait(ns, reading);
+            let _: bool = ctx.put_chain_wait(ns, reading);
             return Err(missing(request));
         }
-        Some(ChainWait::Read { request, outcome }) => {
+        Some(ChainWait::Read {
+            request: read_request,
+            outcome,
+        }) => {
             let view = match *outcome {
                 Ok(Ok(view)) => view,
                 Ok(Err(error)) => {
@@ -218,17 +210,17 @@ pub(super) async fn load_prior_life(
                         "the object store did not answer the read that rebuilds a lost segment \
                          chain; it is read again"
                     );
-                    ctx.put_chain_wait(ns, ChainWait::Queued(request.clone()));
-                    return Err(missing(request));
+                    let _: bool = ctx.put_chain_wait(ns, ChainWait::Queued(read_request.clone()));
+                    return Err(missing(read_request));
                 }
                 Err(TierJobCancelled) => {
-                    ctx.put_chain_wait(ns, ChainWait::Queued(request.clone()));
-                    return Err(missing(request));
+                    let _: bool = ctx.put_chain_wait(ns, ChainWait::Queued(read_request.clone()));
+                    return Err(missing(read_request));
                 }
             };
             let loaded = load.load(Some(&view)).await;
             if let Err(ServerError::PartitionChainMissing { request, .. }) = &loaded {
-                ctx.put_chain_wait(ns, ChainWait::Queued((**request).clone()));
+                let _: bool = ctx.put_chain_wait(ns, ChainWait::Queued((**request).clone()));
                 return loaded.map(|(partition, _)| partition);
             }
             return count_chain_recovery(ctx, loaded);
@@ -238,11 +230,15 @@ pub(super) async fn load_prior_life(
     Err(missing(request))
 }
 
-/// Start the read of what `request` asks of the store for the partition
+/// Start the read of what `view_request` asks of the store for the partition
 /// `ns`, in a task that wakes the reconciler when it ends. The read waits
 /// queued while the node does not pass its store identity check yet, or
 /// while [`CHAIN_STORE_READS`] others run.
-pub(super) fn start_chain_read(ctx: &ReconcilerCtx, ns: IggyNamespace, request: StoreViewRequest) {
+pub(super) fn start_chain_read(
+    ctx: &ReconcilerCtx,
+    ns: IggyNamespace,
+    view_request: StoreViewRequest,
+) {
     let Some(reader) = ctx.shard.store_view_reader() else {
         debug!(
             shard = ctx.shard.id,
@@ -250,21 +246,21 @@ pub(super) fn start_chain_read(ctx: &ReconcilerCtx, ns: IggyNamespace, request: 
             "the node does not pass its store identity check yet; the rebuild of the segment \
              chain waits"
         );
-        ctx.put_chain_wait(ns, ChainWait::Queued(request));
+        let _: bool = ctx.put_chain_wait(ns, ChainWait::Queued(view_request));
         return;
     };
     if chain_reads(&ctx.chain_rebuilds.borrow()) >= CHAIN_STORE_READS {
-        ctx.put_chain_wait(ns, ChainWait::Queued(request));
+        let _: bool = ctx.put_chain_wait(ns, ChainWait::Queued(view_request));
         return;
     }
     let read = ctx.next_chain_read.get();
     ctx.next_chain_read.set(read.wrapping_add(1));
     let scope = TierScope::new();
-    let outcome = reader.read(request.clone(), scope.token());
-    ctx.put_chain_wait(
+    let outcome = reader.read(view_request.clone(), scope.token());
+    let _: bool = ctx.put_chain_wait(
         ns,
         ChainWait::Reading {
-            request,
+            request: view_request,
             read,
             _scope: scope,
         },
@@ -290,35 +286,37 @@ pub(super) fn start_chain_read(ctx: &ReconcilerCtx, ns: IggyNamespace, request: 
                 .is_some()
         };
         if finished {
-            shard.dispatch_metadata_commit_tick();
+            let _: bool = shard.dispatch_metadata_commit_tick();
         }
     });
 }
 
 /// What [`load_prior_life`] loads a partition with.
-struct PriorLife<'a> {
-    dates: StorageDates,
-    ctx: &'a ReconcilerCtx,
-    ns: IggyNamespace,
-    partition_stats: &'a Arc<PartitionStats>,
-    partition_metadata: &'a Partition,
-    placement: &'a GroupPlacement,
-    topic_runtime: TopicRuntimeOptions,
-    partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
+pub(super) struct PriorLife<'a> {
+    pub(super) dates: StorageDates,
+    pub(super) ctx: &'a ReconcilerCtx,
+    pub(super) ns: IggyNamespace,
+    pub(super) partition_stats: &'a Arc<PartitionStats>,
+    pub(super) partition_metadata: &'a Partition,
+    pub(super) placement: &'a GroupPlacement,
+    pub(super) topic_runtime: TopicRuntimeOptions,
+    pub(super) partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
 }
 
 impl PriorLife<'_> {
     async fn load(&self, store_view: Option<&StoreView>) -> Result<LoadedPartition, ServerError> {
         let ctx = self.ctx;
         Box::pin(load_partition_or_fence(
-            ctx.config.as_ref(),
-            self.dates,
-            self.ns,
-            Arc::clone(self.partition_stats),
-            self.partition_metadata,
-            self.topic_runtime,
-            ctx.cluster_id,
-            ctx.self_replica_id,
+            PartitionLoad {
+                config: ctx.config.as_ref(),
+                dates: self.dates,
+                namespace: self.ns,
+                partition_stats: Arc::clone(self.partition_stats),
+                partition_metadata: self.partition_metadata,
+                topic_runtime: self.topic_runtime,
+                cluster_id: ctx.cluster_id,
+                self_replica_id: ctx.self_replica_id,
+            },
             *self.placement,
             Rc::clone(&ctx.shard.bus),
             self.partitions,

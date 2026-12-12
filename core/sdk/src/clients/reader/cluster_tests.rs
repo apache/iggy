@@ -17,6 +17,13 @@
 
 //! End-to-end tests of the reader on fake replicas.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+
 use std::iter::{once, repeat_n};
 use std::sync::Arc;
 use std::task::{Context, Waker};
@@ -259,7 +266,7 @@ impl ServerOffset {
         lookup_answer(PARTITION, self.stored)
     }
 
-    fn store(&self, offset: u64) -> Answer {
+    fn store(offset: u64) -> Answer {
         if offset < PARTITION_END {
             Answer::Commit(COMMIT_OP)
         } else {

@@ -169,12 +169,14 @@ enum Waiter {
 impl Waiter {
     /// Tells the caller that the refresher cannot run, because of `reason`.
     fn cannot_run(self, reason: String, failure: impl FnOnce(String) -> CredentialError) {
+        // A send fails only when the caller stopped waiting, and then nobody
+        // is left to hear the reason.
         match self {
             Self::FirstFetch(first) => {
-                let _ = first.send(Err(failure(reason)));
+                let _: Option<()> = first.send(Err(failure(reason))).ok();
             }
             Self::Started(started) => {
-                let _ = started.send(Err(reason));
+                let _: Option<()> = started.send(Err(reason)).ok();
             }
         }
     }
@@ -213,7 +215,9 @@ async fn run(refresh: impl Refresh, waiter: Waiter) {
     let first = match waiter {
         Waiter::FirstFetch(first) => Some(first),
         Waiter::Started(started) => {
-            let _ = started.send(Ok(()));
+            // A send fails only when the caller stopped waiting, and the
+            // refresher keeps fetching either way.
+            let _: Option<()> = started.send(Ok(())).ok();
             None
         }
     };
@@ -240,7 +244,9 @@ pub async fn keep_fresh<R: Refresh>(
             Ok(expires_at) => {
                 retry = delays.first;
                 if let Some(first) = first.take() {
-                    let _ = first.send(Ok(expires_at));
+                    // A send fails only after the caller stopped waiting for
+                    // the first fetch, and the refresher keeps going.
+                    let _: Option<()> = first.send(Ok(expires_at)).ok();
                 } else {
                     info!(
                         source,
@@ -257,7 +263,9 @@ pub async fn keep_fresh<R: Refresh>(
             Err(failure) => {
                 let transient = failure.is_transient();
                 if let Some(first) = first.take() {
-                    let _ = first.send(Err(failure));
+                    // A send fails only after the caller stopped waiting for
+                    // the first fetch. The failure decides the rest either way.
+                    let _: Option<()> = first.send(Err(failure)).ok();
                     if !transient {
                         return;
                     }
@@ -287,6 +295,11 @@ mod tests {
     /// so its thread ends before its first fetch.
     struct NoService;
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the endpoint of the stub is no URL, so its thread ends before the first fetch, \
+                  and the stub fetch has nothing to await"
+    )]
     impl Refresh for NoService {
         fn subject(&self) -> &'static str {
             "geo peer \"dc-b\""

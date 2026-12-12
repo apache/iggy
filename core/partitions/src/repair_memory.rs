@@ -159,6 +159,7 @@ impl JournalBytes {
 /// Where a [`RepairRingBudget`] stands, for the shard's gauges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairRingUsage {
+    /// The budget's limit.
     pub budget_bytes: usize,
     /// What the repair rings charge.
     pub charged_bytes: usize,
@@ -170,6 +171,8 @@ pub struct RepairRingUsage {
     pub relief_bytes: usize,
     /// Committed resident bytes whose flush does not come in time.
     pub relief_excluded_bytes: usize,
+    /// The charged bytes that no shed takes: the newest entry of each ring
+    /// and the command at each commit point.
     pub floor_bytes: usize,
 }
 
@@ -188,10 +191,12 @@ pub struct RepairRingShed {
     pub checkpoints_asked: usize,
     /// Checkpointed commands released. Repair no longer serves them.
     pub commands_released: usize,
+    /// Where the budget stands after the shed.
     pub usage: RepairRingUsage,
 }
 
 impl RepairRingBudget {
+    /// A budget of `bytes_max` bytes, with nothing charged.
     #[must_use]
     pub const fn new(bytes_max: usize) -> Self {
         Self {
@@ -216,6 +221,7 @@ impl RepairRingBudget {
         }
     }
 
+    /// Where the budget stands now.
     #[must_use]
     pub const fn usage(&self) -> RepairRingUsage {
         let used = self.used.get();
@@ -275,7 +281,7 @@ impl RepairRingBudget {
     }
 
     pub(crate) fn pop_grown(&self) {
-        self.grown.borrow_mut().pop_front();
+        let _: Option<RingTicket> = self.grown.borrow_mut().pop_front();
     }
 
     pub(crate) fn oldest_released(&self) -> Option<RingTicket> {
@@ -283,7 +289,7 @@ impl RepairRingBudget {
     }
 
     pub(crate) fn pop_released(&self) {
-        self.released.borrow_mut().pop_front();
+        let _: Option<RingTicket> = self.released.borrow_mut().pop_front();
     }
 
     pub(crate) fn pop_relief_waiting(&self) -> Option<RingTicket> {
@@ -574,6 +580,7 @@ pub struct RepairMemoryBudget {
 }
 
 impl RepairMemoryBudget {
+    /// A budget of `bytes_max` bytes, with nothing reserved.
     #[must_use]
     pub const fn new(bytes_max: usize) -> Self {
         Self {
@@ -634,7 +641,7 @@ impl RepairMemoryReservation {
             return;
         }
         self.bytes -= bytes;
-        self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
+        let _: usize = self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     pub(crate) const fn exhausted(&self) -> bool {
@@ -654,6 +661,10 @@ impl Drop for RepairMemoryReservation {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use std::sync::Barrier;

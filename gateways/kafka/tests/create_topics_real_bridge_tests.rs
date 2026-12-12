@@ -27,6 +27,17 @@
 //! ["broker"]`, which gives request `Decodable` and response `Encodable` (what a broker needs)
 //! but not the reverse - the same reason every other wire-level test in this suite hand-builds
 //! request bytes and hand-decodes response bytes via `common/codec.rs`.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use std::sync::Arc;
 

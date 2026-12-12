@@ -106,7 +106,7 @@ impl FreshProofs {
             .front()
             .is_some_and(|row| row.base_offset < self.proven_floor || end_of(row) <= long_term_end)
         {
-            self.rows.pop_front();
+            let _: Option<FreshProofRow> = self.rows.pop_front();
         }
     }
 
@@ -141,16 +141,13 @@ impl FreshProofs {
     }
 
     /// One past the last offset of the newest row taken.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn next_offset(&self) -> Option<u64> {
         self.next_offset
     }
 
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
+    /// Whether no row is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()

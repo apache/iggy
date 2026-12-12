@@ -841,7 +841,6 @@ pub(super) fn transfer_with_tail(snapshot_op: u64, tail: u64) -> (Vec<u8>, Clien
 /// No checkpoint runs below the frontier of a transferred client table, so
 /// the journal must hold every op from the floor of the install up to it.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_the_install() {
     const SLOTS: usize = 4;
     const SNAPSHOT_OP: u64 = 1;
@@ -987,7 +986,6 @@ async fn given_a_transfer_tail_when_it_exceeds_the_journal_slots_should_refuse_t
 /// bodies as committed. The install discards that suffix and keeps the
 /// boundary header only when the adopted peer log confirms its checksum.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_state_transfer_when_installing_should_keep_only_a_verified_boundary() {
     for peer_matches in [None, Some(false), Some(true)] {
         const CLIENT: u128 = 9;
@@ -1206,7 +1204,6 @@ async fn given_a_source_superblock_write_when_entering_a_late_view_should_persis
 
 /// What a restart from `image` decides about its WAL, and the WAL head left
 /// after that decision.
-#[allow(clippy::future_not_send)]
 async fn restarted_history(image: &Path) -> (HistoryRecovery, Option<u64>) {
     let recovered = recover::<crate::MuxStateMachine<()>>(
         image,
@@ -2303,8 +2300,12 @@ async fn failed_journal_append_hands_the_op_back_instead_of_leaving_a_phantom() 
         consensus.pipeline_is_empty(),
         "the undurable prepare must not stay live in the pipeline"
     );
-    #[allow(clippy::cast_possible_truncation)]
-    let journaled = md.journal.as_ref().unwrap().handle().header(op as usize);
+    let journaled = md
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(usize::try_from(op).unwrap());
     assert!(
         journaled.is_none(),
         "the append failed, so the WAL must hold nothing at that op"

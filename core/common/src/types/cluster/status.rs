@@ -21,7 +21,7 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumString};
 
 /// Current status of a node
 #[derive(
-    Debug, Serialize, Deserialize, PartialEq, Clone, Copy, AsRefStr, StrumDisplay, EnumString,
+    Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, AsRefStr, StrumDisplay, EnumString,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -46,11 +46,11 @@ impl TryFrom<u8> for ClusterNodeStatus {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            v if v == ClusterNodeStatus::Healthy as u8 => Ok(ClusterNodeStatus::Healthy),
-            v if v == ClusterNodeStatus::Starting as u8 => Ok(ClusterNodeStatus::Starting),
-            v if v == ClusterNodeStatus::Stopping as u8 => Ok(ClusterNodeStatus::Stopping),
-            v if v == ClusterNodeStatus::Unreachable as u8 => Ok(ClusterNodeStatus::Unreachable),
-            v if v == ClusterNodeStatus::Maintenance as u8 => Ok(ClusterNodeStatus::Maintenance),
+            v if v == Self::Healthy as u8 => Ok(Self::Healthy),
+            v if v == Self::Starting as u8 => Ok(Self::Starting),
+            v if v == Self::Stopping as u8 => Ok(Self::Stopping),
+            v if v == Self::Unreachable as u8 => Ok(Self::Unreachable),
+            v if v == Self::Maintenance as u8 => Ok(Self::Maintenance),
             _ => Err(IggyError::InvalidCommand),
         }
     }

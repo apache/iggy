@@ -30,18 +30,25 @@ pub struct ClusterMembers {
     pub cluster_id: u128,
     /// The revision a membership change names as its expected revision.
     pub revision: u64,
+    /// Who observed the nodes, in which metadata view, and when.
     pub observation: ClusterObservation,
     /// The operation in progress, if any.
     pub active_operation: Option<u64>,
+    /// One page of the nodes, in node id order.
     pub members: Page<ClusterMember>,
 }
 
 /// Who made the observations of a read, in which view, and when.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterObservation {
+    /// The node that made the observations.
     pub observer: ClusterNodeId,
+    /// Metadata role of the observer. Only the primary holds fresh peer
+    /// evidence.
     pub observer_role: ClusterObserverRole,
+    /// Metadata view in which the observer made the observations.
     pub metadata_view: u32,
+    /// Configuration epoch of the metadata group as the observer knows it.
     pub configuration_epoch: u64,
     /// Realtime of the observer, for display only.
     pub served_at: IggyTimestamp,
@@ -50,29 +57,45 @@ pub struct ClusterObservation {
 /// One node of the cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMember {
+    /// The node's slot.
     pub node_id: ClusterNodeId,
+    /// Addresses of the node.
     pub endpoint: ClusterNodeEndpoint,
+    /// Rack of the node, `None` when it has none.
     pub rack: Option<String>,
+    /// The membership the node is meant to have.
     pub intent: ClusterMemberIntent,
+    /// The membership the metadata group committed for the node.
     pub committed_role: ClusterCommittedRole,
+    /// The disk bound to the slot, zero for a static slot that no disk is
+    /// bound to yet.
     pub storage_incarnation: StorageIncarnation,
+    /// What the observer saw of the node.
     pub observation: MemberObservation,
 }
 
 /// The addresses of a cluster node. A port of 0 is not served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterNodeEndpoint {
+    /// Node name, 1 to 255 bytes.
     pub name: String,
     /// The replica plane address, a literal IP.
     pub ip: String,
+    /// TCP port for clients.
     pub tcp: u16,
+    /// QUIC port for clients.
     pub quic: u16,
+    /// HTTP port for clients.
     pub http: u16,
+    /// WebSocket port for clients.
     pub websocket: u16,
+    /// Replica plane port.
     pub replica: u16,
 }
 
 impl ClusterNodeEndpoint {
+    /// The replica plane address, `None` when `ip` is no literal IP or the
+    /// replica port is 0. An IPv4-mapped IPv6 address becomes IPv4.
     #[must_use]
     pub fn replica_endpoint(&self) -> Option<SocketAddr> {
         let ip = self.ip.parse::<IpAddr>().ok()?.to_canonical();
@@ -83,7 +106,11 @@ impl ClusterNodeEndpoint {
 /// What the observer saw of one node in the metadata view of the read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberObservation {
+    /// Whether the observer heard from the node in its current view.
     pub reachability: ClusterReachability,
+    /// The node is reachable and answered a recent probe of the metadata
+    /// primary as ready to take partition primaries. Only the metadata
+    /// primary reports `true`.
     pub ready: bool,
     /// How long ago the node last answered, `None` without an answer in that view.
     pub answer_age: Option<IggyDuration>,
@@ -94,7 +121,9 @@ pub struct MemberObservation {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ClusterMemberIntent {
+    /// A voting member of the metadata group.
     Voter,
+    /// A member that receives the metadata log but does not vote.
     Learner,
 }
 
@@ -103,8 +132,11 @@ pub enum ClusterMemberIntent {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ClusterCommittedRole {
+    /// Not a committed member.
     None,
+    /// Committed as a voter.
     Voter,
+    /// Committed as a learner.
     Learner,
 }
 
@@ -113,8 +145,11 @@ pub enum ClusterCommittedRole {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ClusterReachability {
+    /// No fresh evidence of the node in the observed metadata view.
     Unknown,
+    /// Fresh evidence of the node in the observed metadata view.
     Reachable,
+    /// The observer cannot reach the node.
     Unreachable,
 }
 
@@ -123,9 +158,13 @@ pub enum ClusterReachability {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum ClusterObserverRole {
+    /// The observer reports no metadata role.
     Unknown,
+    /// The metadata primary, the only observer with fresh peer evidence.
     Primary,
+    /// A metadata backup. It reports every node but itself as unknown.
     Backup,
+    /// A learner. It reports every node but itself as unknown.
     Learner,
 }
 

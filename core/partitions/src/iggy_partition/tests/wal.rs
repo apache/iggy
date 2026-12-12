@@ -224,7 +224,17 @@ async fn given_an_unacknowledged_no_wal_tail_when_installing_should_allow_repair
         })
         .find_map(|action| match action {
             VsrAction::SendStartViewChange { view, .. } => Some(view),
-            _ => None,
+            VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
         })
         .expect("the receiver may elect after unanswered probes");
     let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())

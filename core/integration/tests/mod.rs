@@ -15,6 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Integration tests of Iggy. Each module is one suite, and its tests run
+//! real `iggy-server`, `iggy-mcp` and `iggy` CLI processes through the
+//! harness of this crate.
+
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does not assert on, reuses names for each step and holds guards until its last check"
+)]
+#![expect(
+    clippy::future_not_send,
+    reason = "object store futures stay on the compio thread that runs them, and the geo producer shares `Cell` counters between the branches of one `join!`. The tests await these futures and spawn none of them"
+)]
+
 mod bench;
 // Drives the `iggy` CLI binary against a running server. Single-node and the
 // default 3-node cluster both pass.

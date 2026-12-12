@@ -138,16 +138,17 @@ async fn execute_using_messages_key_key(
 }
 
 async fn poll_messages(client: &IggyClient) -> u32 {
+    const MAX_RETRIES: u32 = 5;
+
     let mut poller = GroupPoller::new(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
     let mut total_read_messages_count = 0;
     let mut last_entity_id: Option<u32> = None;
-    const MAX_RETRIES: u32 = 5;
     let mut total_retries = 0;
 
     for _ in 1..=PARTITIONS_COUNT * MESSAGES_COUNT {
         let mut retries = 0;
         let polled_messages = loop {
-            let polled = poller
+            let page = poller
                 .poll(
                     client,
                     &Identifier::named(STREAM_NAME).unwrap(),
@@ -159,9 +160,8 @@ async fn poll_messages(client: &IggyClient) -> u32 {
                 .unwrap();
 
             // Accept any result after max retries to avoid infinite loop
-            if !polled.messages.is_empty() || retries >= MAX_RETRIES || total_retries >= MAX_RETRIES
-            {
-                break polled;
+            if !page.messages.is_empty() || retries >= MAX_RETRIES || total_retries >= MAX_RETRIES {
+                break page;
             }
 
             retries += 1;
@@ -185,9 +185,7 @@ async fn poll_messages(client: &IggyClient) -> u32 {
         if let Some(last) = last_entity_id {
             assert!(
                 entity_id > last,
-                "Messages out of order: {} should be > {}",
-                entity_id,
-                last
+                "Messages out of order: {entity_id} should be > {last}"
             );
         }
         last_entity_id = Some(entity_id);
@@ -250,15 +248,16 @@ async fn execute_using_none_key(
 }
 
 async fn validate_message_polling(client: &IggyClient) {
+    const MAX_RETRIES: u32 = 5;
+
     let mut poller = GroupPoller::new(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
     let mut partition_id: Option<u32> = None;
-    const MAX_RETRIES: u32 = 5;
     let mut total_retries = 0;
 
     for i in 1..=MESSAGES_COUNT {
         let mut retries = 0;
         let polled_messages = loop {
-            let polled = poller
+            let page = poller
                 .poll(
                     client,
                     &Identifier::named(STREAM_NAME).unwrap(),
@@ -269,9 +268,8 @@ async fn validate_message_polling(client: &IggyClient) {
                 .await
                 .unwrap();
 
-            if !polled.messages.is_empty() || retries >= MAX_RETRIES || total_retries >= MAX_RETRIES
-            {
-                break polled;
+            if !page.messages.is_empty() || retries >= MAX_RETRIES || total_retries >= MAX_RETRIES {
+                break page;
             }
 
             retries += 1;
@@ -290,7 +288,7 @@ async fn validate_message_polling(client: &IggyClient) {
             total_retries
         );
         let message = &polled_messages.messages[0];
-        let offset = (i - 1) as u64;
+        let offset = u64::from(i - 1);
         assert_eq!(message.header.offset, offset);
 
         let payload = from_utf8(&message.payload).unwrap();
@@ -301,13 +299,12 @@ async fn validate_message_polling(client: &IggyClient) {
 
         // For balanced partitioning: entity_id = partition_id + offset * PARTITIONS_COUNT
         let p = partition_id.unwrap();
-        let expected_entity_id = p + (offset as u32) * PARTITIONS_COUNT;
+        let expected_entity_id = p + u32::try_from(offset).unwrap() * PARTITIONS_COUNT;
         let expected_payload = create_extended_message_payload(p, expected_entity_id);
 
         assert_eq!(
             payload, expected_payload,
-            "Payload mismatch at offset {}: expected '{}', got '{}'",
-            offset, expected_payload, payload
+            "Payload mismatch at offset {offset}: expected '{expected_payload}', got '{payload}'"
         );
     }
 
@@ -321,7 +318,7 @@ async fn validate_message_polling(client: &IggyClient) {
         )
         .await
         .unwrap();
-    assert!(polled_messages.messages.is_empty())
+    assert_eq!(polled_messages.messages, [] as [IggyMessage; 0]);
 }
 
 fn single_committed_message() -> PollOptions {

@@ -107,9 +107,9 @@ pub enum ChainLoss {
 /// account for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainLost {
-    pub from: u64,
-    pub to: u64,
-    pub reason: ChainLostReason,
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) reason: ChainLostReason,
 }
 
 /// Why a range below the local front is not accounted for.
@@ -121,42 +121,89 @@ pub enum ChainLostReason {
     /// disk makes it a gap.
     MissingObject,
     /// The object of the segment starting at `start` has no `.index`.
-    MissingIndex { start: u64 },
+    MissingIndex {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The `.index` of the segment starting at `start` is empty or not a
     /// whole number of entries.
-    IndexSize { start: u64, size: u64 },
+    IndexSize {
+        /// The first offset of the segment.
+        start: u64,
+        /// The bytes the listing reports for the `.index`.
+        size: u64,
+    },
     /// The metadata of the `.log` object starting at `start` does not decode.
-    UnreadableMetadata { start: u64 },
+    UnreadableMetadata {
+        /// The first offset in the object's key.
+        start: u64,
+    },
     /// The `.log` object keyed `start` records another first offset.
-    MisplacedObject { start: u64, recorded: u64 },
+    MisplacedObject {
+        /// The first offset in the object's key.
+        start: u64,
+        /// The first offset the object's metadata records.
+        recorded: u64,
+    },
     /// The `.log` object starting at `start` is not the size its metadata
     /// records.
     SizeMismatch {
+        /// The first offset of the segment.
         start: u64,
+        /// The bytes the listing reports for the object.
         listed: u64,
+        /// The bytes the object's metadata records.
         recorded: u64,
     },
     /// The `.log` object starting at `start` holds no bytes.
-    EmptyObject { start: u64 },
+    EmptyObject {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The object starting at `start` reaches the segment that the WAL
     /// checkpoint names, which recovery keeps on disk.
-    AtCheckpoint { start: u64, checkpoint_start: u64 },
+    AtCheckpoint {
+        /// The first offset of the object's segment.
+        start: u64,
+        /// The first offset of the segment the WAL checkpoint names.
+        checkpoint_start: u64,
+    },
     /// The range reaches past the tiered floor, so no advance confirmed it.
-    AboveFloor { floor: Option<u64> },
+    AboveFloor {
+        /// The tiered floor, `None` before the first advance.
+        floor: Option<u64>,
+    },
     /// The object starting at `start` reaches the local front.
-    OverlapsFront { start: u64, end: u64 },
+    OverlapsFront {
+        /// The first offset of the object's segment.
+        start: u64,
+        /// The last offset the object's metadata records.
+        end: u64,
+    },
     /// Neither the store nor the manifest gives the CRC32C of the object
     /// starting at `start`.
-    NoChecksum { start: u64 },
+    NoChecksum {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The manifest records the segment starting at `start` differently.
-    ManifestDisagrees { start: u64 },
+    ManifestDisagrees {
+        /// The first offset of the segment.
+        start: u64,
+    },
     /// The manifest lists a segment starting at `start` that the walk passed.
-    ManifestSkipped { start: u64 },
+    ManifestSkipped {
+        /// The first offset of the segment the manifest lists.
+        start: u64,
+    },
     /// The manifest names another partition or incarnation.
     ForeignManifest,
     /// An `.index` or `.anchor` starting at `start` stays on disk for a
     /// segment the walk did not find.
-    StrayFile { start: u64 },
+    StrayFile {
+        /// The start offset in the file's name.
+        start: u64,
+    },
 }
 
 impl fmt::Display for ChainLostReason {
@@ -269,6 +316,8 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
 /// What a rebuild asks of the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreViewRequest {
+    /// The object prefix of the incarnation, which names every object the
+    /// walk reads.
     pub prefix: ObjectPrefix,
     /// The first offset retention kept, where the walk starts.
     pub from: u64,
@@ -298,16 +347,21 @@ pub struct StoreView {
     pub listed: BTreeMap<u64, ListedSegment>,
     /// What a HEAD found of each `.log` object the walk may take, by start.
     pub logs: BTreeMap<u64, StoredLog>,
+    /// What the read of the incarnation's manifest found.
     pub manifest: ManifestRead,
 }
 
 /// What a HEAD found of a listed `.log` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredLog {
+    /// The HEAD found the object.
     Found {
+        /// The bytes of the object, as the HEAD reports them.
         size: u64,
         /// What the store computed, `None` when it keeps no CRC32C.
         crc32c: Option<u32>,
+        /// The segment metadata the object carries, or why it does not
+        /// decode.
         metadata: Result<SegmentMetadata, SegmentMetadataError>,
     },
     /// Deleted between the listing and the HEAD.
@@ -320,18 +374,23 @@ pub enum StoredLog {
 /// What a rebuild read of the incarnation's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestRead {
+    /// The store holds no manifest of the incarnation.
     Absent,
+    /// The manifest, decoded.
     Read(PartitionManifest),
     /// Larger than [`MANIFEST_CROSS_CHECK_BYTES_MAX`], so not decoded.
     TooLarge {
+        /// The bytes of the manifest.
         size: u64,
     },
+    /// The manifest's bytes do not decode.
     Undecodable(ManifestError),
 }
 
 /// Local facts the walk needs beside [`LocalFront`].
 #[derive(Debug, Clone, Copy)]
 pub struct RebuildInput<'a> {
+    /// What the partition knows of its own front.
     pub local: LocalFront<'a>,
     /// The incarnation every rebuilt record names.
     pub created_revision: u64,
@@ -357,7 +416,12 @@ pub enum RebuildFailure {
     Lost(ChainLost),
     /// The HEAD of the object starting at `start`, which the walk needs,
     /// failed, so the view says nothing of it yet.
-    Unread { start: u64, error: String },
+    Unread {
+        /// The first offset of the object.
+        start: u64,
+        /// The error of the HEAD, as text.
+        error: String,
+    },
 }
 
 impl From<ChainLost> for RebuildFailure {
@@ -369,11 +433,18 @@ impl From<ChainLost> for RebuildFailure {
 /// The chain a rebuild writes, and what it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebuiltFront {
+    /// The records of the chain, in file order: the trim point when there is
+    /// one, a remote record for each segment the walk took, then an advance
+    /// for each local sealed segment that the store holds as it ends.
     pub records: Vec<ChainRecord>,
     /// The segments the chain holds only remotely.
     pub remote_segments: usize,
     /// The local segments the chain lets the replica confirm again.
     pub confirmed_local: usize,
+    /// The trim point the records open with. It is the offset before the
+    /// first segment the walk took, or before the local front when it took
+    /// none, if that segment starts above the first offset retention kept.
+    /// Else it is the committed watermark, and `None` while that is 0.
     pub trim_point: Option<u64>,
 }
 
@@ -499,6 +570,8 @@ pub struct ExecutorStoreViewReader<E> {
 }
 
 impl<E> ExecutorStoreViewReader<E> {
+    /// A reader that runs its jobs on `executor` and keys the objects it
+    /// reads by `layout`.
     #[must_use]
     pub fn new(executor: E, layout: KeyLayout) -> Self {
         Self {
@@ -987,7 +1060,7 @@ impl Walk<'_> {
                     ChainLostReason::ManifestDisagrees { start },
                 ));
             }
-            object.crc32c.get_or_insert(segment.crc32c);
+            let _: &mut u32 = object.crc32c.get_or_insert(segment.crc32c);
         }
         Ok(())
     }

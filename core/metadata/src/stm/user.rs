@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The replicated users: accounts, their grants and personal access tokens,
+//! with the indexes that logins, permission checks and pages read.
+
 use crate::change_log::{AppliedChange, change_actor, user_body};
 use crate::permissioner::{GrantsByCreation, Permissioner};
 use crate::stm::id_slab::IdSlab;
@@ -56,7 +59,7 @@ use iggy_common::defaults::{DEFAULT_ROOT_USER_ID, MAX_USERNAME_LENGTH, MIN_USERN
 use iggy_common::wire_conversions::{permissions_to_wire, resource_options_from_wire};
 use iggy_common::{
     GlobalPermissions, IggyError, IggyExpiry, IggyTimestamp, OptionsScope, Permissions,
-    PersonalAccessToken, ResourceOptions, StreamPermissions, UserId, UserStatus,
+    PersonalAccessToken, ResourceOptions, StreamPermissions, TopicPermissions, UserId, UserStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,18 +78,26 @@ pub const ROOT_USER_ACCESS_REVISION: u64 = 1;
 // User Entity
 // ============================================================================
 
+/// One account, as the replicated state holds it.
 #[derive(Debug, Clone)]
 pub struct User {
+    /// The user id, which is also its key in [`UsersInner::items`].
     pub id: UserId,
+    /// The unique username, the key of the username index.
     pub username: Arc<str>,
+    /// The stored password hash, which a login verifies against.
     pub password_hash: Arc<str>,
+    /// Whether the account may sign in.
     pub status: UserStatus,
+    /// The prepare timestamp of the create.
     pub created_at: IggyTimestamp,
     /// Op of account creation, the last password change or the last activation change.
     /// Account proofs must match this revision. A raw personal access token proves
     /// its own creation op and survives a password change.
     pub access_revision: u64,
+    /// The grants, `None` for an account without any.
     pub permissions: Option<Arc<Permissions>>,
+    /// The resource options of the account.
     pub options: ResourceOptions,
 }
 
@@ -105,38 +116,18 @@ impl Default for User {
     }
 }
 
-impl User {
-    #[must_use]
-    pub const fn new(
-        username: Arc<str>,
-        password_hash: Arc<str>,
-        status: UserStatus,
-        created_at: IggyTimestamp,
-        permissions: Option<Arc<Permissions>>,
-    ) -> Self {
-        Self {
-            id: 0,
-            username,
-            password_hash,
-            status,
-            created_at,
-            access_revision: 0,
-            permissions,
-            options: ResourceOptions::new(),
-        }
-    }
-}
-
 define_state! {
     Users {
         pub(crate) index: AHashMap<Arc<str>, UserId>,
+        /// The accounts by user id.
         pub items: IdSlab<User>,
+        /// The live personal access tokens of each user, by token name.
         pub personal_access_tokens: AHashMap<UserId, AHashMap<Arc<str>, PersonalAccessToken>>,
         // SAFETY: deterministic-apply invariant. `AHashMap` iteration order
         // differs across replicas (random seed), so this map MUST only be
         // touched via single-key `.get` / `.insert` / `.remove`. Never
         // iterate. Reach for `BTreeMap` the first time iteration is needed.
-        // Maps a token hash to its owner, its name and the op that created it.
+        /// Maps a token hash to its owner, its name and the op that created it.
         pub personal_access_token_index: AHashMap<Arc<str>, (UserId, Arc<str>, u64)>,
         // Expiry-ordered index of expiring PATs: `(expiry_micros, user_id,
         // name)`. Never-expiring tokens are absent. Unlike the sibling
@@ -193,6 +184,8 @@ collect_handlers! {
 }
 
 impl UsersInner {
+    /// Whether `credential` still proves `user_id` at `now`, see
+    /// [`Self::credential_deadline_at`].
     #[must_use]
     pub fn accepts_credential_at(
         &self,
@@ -225,6 +218,10 @@ impl UsersInner {
         self.token_deadline_at(user_id, credential.token_id, now)
     }
 
+    /// The deadline in microseconds of the token `user_id` created at op
+    /// `token_id`: the maximum for `token_id` 0, which names no token, and
+    /// `None` for a token that is gone, owned by another user or expired at
+    /// `now`.
     #[must_use]
     pub fn token_deadline_at(
         &self,
@@ -445,15 +442,17 @@ impl UsersInner {
         // Removals commute, so the per-replica iteration order of `tokens`
         // cannot make replicas diverge.
         for pat in tokens.values() {
-            self.personal_access_token_index.remove(&pat.token);
+            let _: Option<(UserId, Arc<str>, u64)> =
+                self.personal_access_token_index.remove(&pat.token);
             if let Some(token_id) = self
                 .personal_access_token_name_index
                 .remove(&(user_id, Arc::clone(&pat.name)))
             {
-                self.personal_access_token_id_index.remove(&token_id);
+                let _: Option<(UserId, Arc<str>)> =
+                    self.personal_access_token_id_index.remove(&token_id);
             }
             if let Some(expiry_at) = pat.expiry_at {
-                self.personal_access_token_expiry_index.remove(&(
+                let _: bool = self.personal_access_token_expiry_index.remove(&(
                     expiry_at.as_micros(),
                     user_id,
                     Arc::clone(&pat.name),
@@ -464,6 +463,7 @@ impl UsersInner {
 }
 
 impl Users {
+    /// Runs `f` on the users as last published.
     #[must_use]
     pub fn read<F, R>(&self, f: F) -> R
     where
@@ -537,6 +537,11 @@ impl Users {
     /// Panics if `username` is not a valid wire-format username or its length is
     /// outside `MIN_USERNAME_LENGTH..=MAX_USERNAME_LENGTH`.
     #[cfg(any(test, feature = "simulator"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "a fixture stops the test or the simulator run at a bad username or at a \
+                  reader-only handle"
+    )]
     pub fn ensure_root_user(&self, username: &str, password_hash: &str) {
         if self.read(|users| !users.items.is_empty()) {
             return;
@@ -599,12 +604,18 @@ impl Users {
 /// Fixed-width 64-byte hex hash on the wire (SHA-256 of the raw token).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePersonalAccessTokenRequest {
+    /// The authenticated user, who owns the new token.
     pub user_id: UserId,
+    /// The token name, unique among the tokens of the user.
     pub name: WireName,
+    /// The expiry the client asked for, read as an [`IggyExpiry`]: a duration
+    /// in microseconds, 0 for the server default, `u64::MAX` for never.
     pub expiry: u64,
+    /// The hex hash of the raw token, minted by the primary.
     pub token_hash: [u8; PAT_TOKEN_HASH_BYTES],
 }
 
+/// The length of the hex token hash in a create request.
 pub const PAT_TOKEN_HASH_BYTES: usize = 64;
 
 impl WireEncode for CreatePersonalAccessTokenRequest {
@@ -652,7 +663,9 @@ impl WireDecode for CreatePersonalAccessTokenRequest {
 /// Replicated delete-PAT command enriched with the authenticated user id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletePersonalAccessTokenRequest {
+    /// The authenticated user, who owns the token.
     pub user_id: UserId,
+    /// The name of the token to delete.
     pub name: WireName,
     /// `true` for a cleaner-originated delete: apply removes the token only if
     /// the stored token is still expired as of the prepare timestamp, so a
@@ -710,9 +723,14 @@ impl WireDecode for DeletePersonalAccessTokenRequest {
 /// `[user_id:WireIdentifier][access_revision:u64][keep_session:u8][password_hash_len:u8][password_hash:N]`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangePasswordRequest {
+    /// The target: the numeric id the primary verified, or the identifier as
+    /// sent when it did not resolve there.
     pub user_id: WireIdentifier,
+    /// The access revision of the target that the primary read with its hash.
     pub access_revision: u64,
+    /// Keep the session of the requesting client open after the change.
     pub keep_session: bool,
+    /// The hash of the new password, empty for a refusal.
     pub password_hash: String,
 }
 
@@ -729,7 +747,12 @@ impl WireEncode for ChangePasswordRequest {
             u8::try_from(self.password_hash.len()).is_ok(),
             "password hash exceeds u8 length prefix"
         );
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the wire format gives the hash a one byte length, the primary writes the \
+                      PHC string of `crypto::hash_password` with `Argon2::default` parameters \
+                      or an empty refusal, and the debug assert above checks that it fits"
+        )]
         buf.put_u8(self.password_hash.len() as u8);
         buf.put_slice(self.password_hash.as_bytes());
     }
@@ -768,7 +791,11 @@ impl WireDecode for ChangePasswordRequest {
 
 impl StateHandler for CreateUserRequest {
     type State = UsersInner;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`IdSlab::insert` takes the lowest free key, so a user id passes `u32::MAX` \
+                  only with more than 4 billion users held at once"
+    )]
     fn apply(&self, state: &mut UsersInner, timestamp: IggyTimestamp) -> ApplyReply {
         let options = match state.validate_create_user(self) {
             Ok(options) => options,
@@ -784,7 +811,7 @@ impl StateHandler for CreateUserRequest {
             .as_ref()
             .map(|p| Arc::new(Permissions::from(p.clone())));
 
-        let user = User {
+        let new_user = User {
             id: 0,
             username: username_arc.clone(),
             password_hash: Arc::from(self.password.as_str()),
@@ -795,16 +822,16 @@ impl StateHandler for CreateUserRequest {
             options,
         };
 
-        let id = state.items.insert(user);
+        let id = state.items.insert(new_user);
         if let Some(user) = state.items.get_mut(id) {
             user.id = id as UserId;
         }
-        state.created_index.insert((timestamp.as_micros(), id));
+        let _: bool = state.created_index.insert((timestamp.as_micros(), id));
 
-        state.index.insert(username_arc, id as UserId);
+        let _: Option<UserId> = state.index.insert(username_arc, id as UserId);
         // A reused ID must not inherit token-index entries from its previous holder.
         state.remove_personal_access_tokens(id as UserId);
-        state
+        let _: Option<AHashMap<Arc<str>, PersonalAccessToken>> = state
             .personal_access_tokens
             .insert(id as UserId, AHashMap::default());
 
@@ -847,12 +874,16 @@ impl StateHandler for CreateUserRequest {
 
 impl StateHandler for UpdateUserResolvedRequest {
     type State = UsersInner;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`resolve_user_id` widens a `u32` id or an index entry, so the resolved id \
+                  casts back to `u32` without loss"
+    )]
     fn apply(&self, state: &mut UsersInner, _timestamp: IggyTimestamp) -> ApplyReply {
         let Some(user_id) = state.resolve_user_id(&self.user_id) else {
             return ApplyReply::err(UpdateUserResult::UserNotFound);
         };
-        let Some(user) = state.items.get(user_id) else {
+        let Some(current) = state.items.get(user_id) else {
             return ApplyReply::err(UpdateUserResult::UserNotFound);
         };
 
@@ -883,26 +914,29 @@ impl StateHandler for UpdateUserResolvedRequest {
         let Ok(new_status) = self.status.map(UserStatus::from_code).transpose() else {
             return ApplyReply::err(UpdateUserResult::InvalidUserStatus);
         };
-        let options =
-            match patched_options(&user.options, &self.explicit_options, &self.derived_options) {
-                Ok(options) => options,
-                Err(PatchError::InvalidValue) => {
-                    return ApplyReply::err(UpdateUserResult::InvalidOptionValue);
-                }
-                Err(PatchError::TooLarge) => {
-                    return ApplyReply::err(UpdateUserResult::OptionsBlockTooLarge);
-                }
-            };
-        let before = user_body(user);
-        let was_active = user.status == UserStatus::Active;
+        let options = match patched_options(
+            &current.options,
+            &self.explicit_options,
+            &self.derived_options,
+        ) {
+            Ok(options) => options,
+            Err(PatchError::InvalidValue) => {
+                return ApplyReply::err(UpdateUserResult::InvalidOptionValue);
+            }
+            Err(PatchError::TooLarge) => {
+                return ApplyReply::err(UpdateUserResult::OptionsBlockTooLarge);
+            }
+        };
+        let before = user_body(current);
+        let was_active = current.status == UserStatus::Active;
 
         let Some(user) = state.items.get_mut(user_id) else {
             return ApplyReply::err(UpdateUserResult::UserNotFound);
         };
         if let Some(new_username) = new_username {
-            state.index.remove(&user.username);
+            let _: Option<UserId> = state.index.remove(&user.username);
             user.username = new_username.clone();
-            state.index.insert(new_username, user_id as UserId);
+            let _: Option<UserId> = state.index.insert(new_username, user_id as UserId);
         }
         if let Some(new_status) = new_status {
             user.status = new_status;
@@ -955,7 +989,11 @@ impl StateHandler for UpdateUserResolvedRequest {
 
 impl StateHandler for DeleteUserRequest {
     type State = UsersInner;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`resolve_user_id` widens a `u32` id or an index entry, so the resolved id \
+                  casts back to `u32` without loss"
+    )]
     fn apply(&self, state: &mut UsersInner, _timestamp: IggyTimestamp) -> ApplyReply {
         let Some(user_id) = state.resolve_user_id(&self.user_id) else {
             return ApplyReply::err(DeleteUserResult::UserNotFound);
@@ -985,11 +1023,12 @@ impl StateHandler for DeleteUserRequest {
                 )
             }));
             let removed = state.items.remove(user_id);
-            state
+            let _: bool = state
                 .created_index
                 .remove(&(removed.created_at.as_micros(), user_id));
-            state.index.remove(&username);
-            state.grants_by_creation.remove(&(user_id as UserId));
+            let _: Option<UserId> = state.index.remove(&username);
+            let _: Option<Arc<GrantsByCreation>> =
+                state.grants_by_creation.remove(&(user_id as UserId));
             state.remove_personal_access_tokens(user_id as UserId);
             state
                 .permissioner
@@ -1055,14 +1094,19 @@ impl StateHandler for ChangePasswordRequest {
 
 impl StateHandler for UpdatePermissionsRequest {
     type State = UsersInner;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`permissions_target` returns an id of `resolve_user_id`, which widens a \
+                  `u32` id or an index entry, so it casts back to `u32` without loss"
+    )]
     fn apply(&self, state: &mut UsersInner, _timestamp: IggyTimestamp) -> ApplyReply {
         let user_id = match state.permissions_target(&self.user_id) {
             Ok(user_id) => user_id,
             Err(result) => return ApplyReply::err(result),
         };
 
-        state.grants_by_creation.remove(&(user_id as UserId));
+        let _: Option<Arc<GrantsByCreation>> =
+            state.grants_by_creation.remove(&(user_id as UserId));
         let mut changes = Vec::new();
         if let Some(user) = state.items.get_mut(user_id) {
             let before = user.permissions.as_deref().map(permissions_to_wire);
@@ -1097,6 +1141,11 @@ impl StateHandler for UpdatePermissionsRequest {
     }
 }
 
+/// Server-originated request that stores the read-grant index of the user that
+/// the command before it created or changed.
+///
+/// Never decoded from the wire: `Users::apply_with_read_grants` applies it in
+/// one publication right after that command.
 #[derive(Debug, Clone)]
 pub struct IndexReadGrantsRequest {
     pub(crate) user_id: WireIdentifier,
@@ -1106,6 +1155,12 @@ pub struct IndexReadGrantsRequest {
 impl StateHandler for IndexReadGrantsRequest {
     type State = UsersInner;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "only `apply_with_read_grants` builds this command, and it applies it in one \
+                  batch right after a user command, whose dispatch stored its reply in \
+                  `last_result`"
+    )]
     fn apply(&self, state: &mut UsersInner, _timestamp: IggyTimestamp) -> ApplyReply {
         let reply = state
             .last_result
@@ -1114,7 +1169,7 @@ impl StateHandler for IndexReadGrantsRequest {
         if reply.code == 0
             && let Some(id) = state.resolve_user_id(&self.user_id)
         {
-            state
+            let _: Option<Arc<GrantsByCreation>> = state
                 .grants_by_creation
                 .insert(state.items[id].id, Arc::clone(&self.index));
         }
@@ -1128,7 +1183,7 @@ impl StateHandler for IndexReadGrantsRequest {
 /// delete, so every replica and WAL replay remove the same grants.
 #[derive(Debug, Clone)]
 pub struct RemoveGrantsRequest {
-    pub deleted: DeletedResource,
+    pub(crate) deleted: DeletedResource,
     /// The actor of the delete, which the pruning records repeat.
     pub actor_user_id: Option<u32>,
 }
@@ -1149,11 +1204,12 @@ impl StateHandler for RemoveGrantsRequest {
             match self.deleted {
                 DeletedResource::Stream(stream_id) => {
                     let key = (user.id, stream_id);
-                    permissioner.users_streams_permissions.remove(&key);
-                    permissioner
+                    let _: Option<StreamPermissions> =
+                        permissioner.users_streams_permissions.remove(&key);
+                    let _: bool = permissioner
                         .users_that_can_poll_messages_from_specific_streams
                         .remove(&key);
-                    permissioner
+                    let _: bool = permissioner
                         .users_that_can_send_messages_to_specific_streams
                         .remove(&key);
                 }
@@ -1166,7 +1222,7 @@ impl StateHandler for RemoveGrantsRequest {
                         .get_mut(&(user.id, stream_id))
                         && let Some(topics) = &mut stream.topics
                     {
-                        topics.remove(&topic_id);
+                        let _: Option<TopicPermissions> = topics.remove(&topic_id);
                         if topics.is_empty() {
                             stream.topics = None;
                         }
@@ -1200,10 +1256,10 @@ impl StateHandler for RemoveGrantsRequest {
 /// emptied map becomes `None`, the shape a wire decode of an empty list gives.
 fn without_grant(permissions: &Permissions, deleted: DeletedResource) -> Option<Permissions> {
     let (DeletedResource::Stream(stream_id) | DeletedResource::Topic { stream_id, .. }) = deleted;
-    let stream = permissions.streams.as_ref()?.get(&stream_id)?;
+    let granted = permissions.streams.as_ref()?.get(&stream_id)?;
     // Most users hold no grant on the deleted resource: check before cloning.
     if let DeletedResource::Topic { topic_id, .. } = deleted
-        && !stream.topics.as_ref()?.contains_key(&topic_id)
+        && !granted.topics.as_ref()?.contains_key(&topic_id)
     {
         return None;
     }
@@ -1211,12 +1267,12 @@ fn without_grant(permissions: &Permissions, deleted: DeletedResource) -> Option<
     let streams = pruned.streams.as_mut()?;
     match deleted {
         DeletedResource::Stream(_) => {
-            streams.remove(&stream_id);
+            let _: Option<StreamPermissions> = streams.remove(&stream_id);
         }
         DeletedResource::Topic { topic_id, .. } => {
             let stream = streams.get_mut(&stream_id)?;
             let topics = stream.topics.as_mut()?;
-            topics.remove(&topic_id)?;
+            let _: TopicPermissions = topics.remove(&topic_id)?;
             if topics.is_empty() {
                 stream.topics = None;
             }
@@ -1231,7 +1287,12 @@ fn without_grant(permissions: &Permissions, deleted: DeletedResource) -> Option<
 /// The permissioner is a denormalized index of `User.permissions`, so it is
 /// built from the users alone and cannot drift from them. Slab iteration is
 /// ascending by key, so the build is deterministic.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "every key comes from `IdSlab::insert` or from a snapshot of such a slab, and \
+              `IdSlab::insert` takes the lowest free key, so a key passes `u32::MAX` only with \
+              more than 4 billion users held at once"
+)]
 fn permissioner_of(items: &IdSlab<User>) -> Permissioner {
     let mut permissioner = Permissioner::new();
     for (user_id, user) in items {
@@ -1259,6 +1320,12 @@ fn permissioner_of(items: &IdSlab<User>) -> Permissioner {
 /// refuses it instead.
 impl StateHandler for CreatePersonalAccessTokenRequest {
     type State = UsersInner;
+    #[expect(
+        clippy::expect_used,
+        reason = "the primary writes this hash as 64 hex characters in `mint_pat_raw_and_hash`, \
+                  and the TCP and HTTP rewrite chains both put that form in place of a client \
+                  create before consensus"
+    )]
     fn apply(&self, state: &mut UsersInner, timestamp: IggyTimestamp) -> ApplyReply {
         let expiry = IggyExpiry::from(self.expiry);
         let user_tokens = state
@@ -1291,22 +1358,22 @@ impl StateHandler for CreatePersonalAccessTokenRequest {
         // re-allocating the name per consumer.
         let name: Arc<str> = Arc::clone(&pat.name);
         let token_hash = Arc::clone(&pat.token);
-        user_tokens.insert(Arc::clone(&name), pat);
+        let _: Option<PersonalAccessToken> = user_tokens.insert(Arc::clone(&name), pat);
         if let Some(expiry_at) = expiry_at {
-            state.personal_access_token_expiry_index.insert((
+            let _: bool = state.personal_access_token_expiry_index.insert((
                 expiry_at.as_micros(),
                 self.user_id,
                 Arc::clone(&name),
             ));
         }
         let token_id = state.apply_context.metadata_op;
-        state
+        let _: Option<u64> = state
             .personal_access_token_name_index
             .insert((self.user_id, Arc::clone(&name)), token_id);
-        state
+        let _: Option<(UserId, Arc<str>)> = state
             .personal_access_token_id_index
             .insert(token_id, (self.user_id, Arc::clone(&name)));
-        state
+        let _: Option<(UserId, Arc<str>, u64)> = state
             .personal_access_token_index
             .insert(token_hash, (self.user_id, name, token_id));
         let changes = state
@@ -1358,15 +1425,17 @@ impl StateHandler for DeletePersonalAccessTokenRequest {
         }
         match user_tokens.remove(&name_arc) {
             Some(pat) => {
-                state.personal_access_token_index.remove(&pat.token);
+                let _: Option<(UserId, Arc<str>, u64)> =
+                    state.personal_access_token_index.remove(&pat.token);
                 let token_id = state
                     .personal_access_token_name_index
                     .remove(&(self.user_id, Arc::clone(&name_arc)));
                 if let Some(token_id) = token_id {
-                    state.personal_access_token_id_index.remove(&token_id);
+                    let _: Option<(UserId, Arc<str>)> =
+                        state.personal_access_token_id_index.remove(&token_id);
                 }
                 if let Some(expiry_at) = pat.expiry_at {
-                    state.personal_access_token_expiry_index.remove(&(
+                    let _: bool = state.personal_access_token_expiry_index.remove(&(
                         expiry_at.as_micros(),
                         self.user_id,
                         name_arc,
@@ -1410,13 +1479,22 @@ impl StateHandler for DeletePersonalAccessTokenRequest {
 /// User snapshot representation for serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSnapshot {
+    /// See [`User::id`].
     pub id: UserId,
+    /// See [`User::username`].
     pub username: String,
+    /// See [`User::password_hash`].
     pub password_hash: String,
+    /// See [`User::status`].
     pub status: UserStatus,
+    /// See [`User::created_at`].
     pub created_at: IggyTimestamp,
+    /// See [`User::access_revision`].
     pub access_revision: u64,
+    /// See [`User::permissions`].
     pub permissions: Option<Permissions>,
+    /// See [`User::options`]. A snapshot without the field reads as no
+    /// options.
     #[serde(default)]
     pub options: ResourceOptions,
 }
@@ -1424,22 +1502,35 @@ pub struct UserSnapshot {
 /// Personal access token snapshot representation for serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersonalAccessTokenSnapshot {
+    /// The owner of the token.
     pub user_id: UserId,
+    /// The token name.
     pub name: String,
+    /// The hash of the raw token. The raw token is never stored.
     pub token: String,
+    /// When the token expires, `None` for never.
     pub expiry_at: Option<IggyTimestamp>,
     /// The op that created the token.
     pub id: u64,
 }
 
 /// Permissioner snapshot representation for serialization.
+///
+/// Every list is written empty and kept only for the positional msgpack layout.
+/// A restore rebuilds the permissioner from the users.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionerSnapshot {
+    /// The global grants of each user.
     pub users_permissions: Vec<(UserId, GlobalPermissions)>,
+    /// The stream grants of each user.
     pub users_streams_permissions: Vec<((UserId, usize), StreamPermissions)>,
+    /// The users that may poll every stream.
     pub users_that_can_poll_messages_from_all_streams: Vec<UserId>,
+    /// The users that may send to every stream.
     pub users_that_can_send_messages_to_all_streams: Vec<UserId>,
+    /// The users that may poll one stream, with that stream.
     pub users_that_can_poll_messages_from_specific_streams: Vec<(UserId, usize)>,
+    /// The users that may send to one stream, with that stream.
     pub users_that_can_send_messages_to_specific_streams: Vec<(UserId, usize)>,
 }
 
@@ -1451,8 +1542,11 @@ pub struct PermissionerSnapshot {
 /// any to an unordered map breaks the checkpoint checksum cross-check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsersSnapshot {
+    /// The users by slab key, ascending.
     pub items: Vec<(usize, UserSnapshot)>,
+    /// The tokens of each user, ascending by owner, then by name.
     pub personal_access_tokens: Vec<(UserId, Vec<(String, PersonalAccessTokenSnapshot)>)>,
+    /// Always empty, see [`PermissionerSnapshot`].
     pub permissioner: PermissionerSnapshot,
     #[serde(skip)]
     pub(crate) grants_by_creation: AHashMap<UserId, Arc<GrantsByCreation>>,
@@ -1473,9 +1567,10 @@ impl UsersSnapshot {
         let mut stream_times = AHashMap::new();
         let mut topic_times = AHashMap::new();
         for (id, stream) in &streams.items {
-            stream_times.insert(*id, stream.created_at.as_micros());
+            let _: Option<u64> = stream_times.insert(*id, stream.created_at.as_micros());
             for (topic_id, topic) in &stream.topics {
-                topic_times.insert((*id, *topic_id), topic.created_at.as_micros());
+                let _: Option<u64> =
+                    topic_times.insert((*id, *topic_id), topic.created_at.as_micros());
             }
         }
         for (_, user) in &self.items {
@@ -1487,7 +1582,8 @@ impl UsersSnapshot {
                     |id| stream_times.get(&id).copied(),
                     |id, topic| topic_times.get(&(id, topic)).copied(),
                 );
-                self.grants_by_creation.insert(user.id, Arc::new(ordered));
+                let _: Option<Arc<GrantsByCreation>> =
+                    self.grants_by_creation.insert(user.id, Arc::new(ordered));
             }
         }
         self
@@ -1677,7 +1773,12 @@ impl UsersInner {
     /// wrapper construction ([`Snapshotable::from_snapshot`]) and the
     /// in-place restore command (state transfer), which absorbs it on both
     /// left-right buffers.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a snapshot holds the keys of the `IdSlab` that wrote it, and \
+                  `IdSlab::insert` takes the lowest free key, so a key passes `u32::MAX` only \
+                  with more than 4 billion users held at once"
+    )]
     pub(crate) fn inner_from_snapshot(snapshot: UsersSnapshot) -> Self {
         let mut index: AHashMap<Arc<str>, UserId> = AHashMap::new();
         let mut user_entries: Vec<(usize, User)> = Vec::new();
@@ -1695,7 +1796,7 @@ impl UsersInner {
                 options: user_snap.options,
             };
 
-            index.insert(username, slab_key as UserId);
+            let _: Option<UserId> = index.insert(username, slab_key as UserId);
             user_entries.push((slab_key, user));
         }
 
@@ -1721,21 +1822,24 @@ impl UsersInner {
                     pat_snap.expiry_at,
                 );
                 if let Some(expiry_at) = pat.expiry_at {
-                    personal_access_token_expiry_index.insert((
+                    let _: bool = personal_access_token_expiry_index.insert((
                         expiry_at.as_micros(),
                         user_id,
                         Arc::clone(&name),
                     ));
                 }
-                personal_access_token_index.insert(
+                let _: Option<(UserId, Arc<str>, u64)> = personal_access_token_index.insert(
                     Arc::clone(&pat.token),
                     (user_id, Arc::clone(&name), pat_snap.id),
                 );
-                personal_access_token_name_index.insert((user_id, Arc::clone(&name)), pat_snap.id);
-                personal_access_token_id_index.insert(pat_snap.id, (user_id, Arc::clone(&name)));
-                token_map.insert(name, pat);
+                let _: Option<u64> = personal_access_token_name_index
+                    .insert((user_id, Arc::clone(&name)), pat_snap.id);
+                let _: Option<(UserId, Arc<str>)> = personal_access_token_id_index
+                    .insert(pat_snap.id, (user_id, Arc::clone(&name)));
+                let _: Option<PersonalAccessToken> = token_map.insert(name, pat);
             }
-            personal_access_tokens.insert(user_id, token_map);
+            let _: Option<AHashMap<Arc<str>, PersonalAccessToken>> =
+                personal_access_tokens.insert(user_id, token_map);
         }
 
         // Rebuild the permissioner from the restored users rather than the
@@ -1774,4 +1878,10 @@ impl FillSnapshot<MetadataCapture> for Users {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests;

@@ -149,34 +149,26 @@ impl SimGeo {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn bucket(&self) -> &SimBucket {
-        &self.bucket
-    }
-
-    #[must_use]
-    pub const fn layout(&self) -> &KeyLayout {
+    pub(crate) const fn layout(&self) -> &KeyLayout {
         &self.layout
-    }
-
-    #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.geo.origin
     }
 }
 
 impl Simulator {
     /// Give every replica of this cluster geo topics with `geo`'s origin,
     /// bucket and peers. A replica that restarts gets them again.
-    pub fn enable_geo(&mut self, geo: SimGeo) {
+    pub(crate) fn enable_geo(&mut self, geo: SimGeo) {
         self.geo = Some(geo);
         for replica in 0..self.replica_count {
             self.wire_geo(replica);
         }
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn geo(&self) -> Option<&SimGeo> {
+    pub(crate) const fn geo(&self) -> Option<&SimGeo> {
         self.geo.as_ref()
     }
 

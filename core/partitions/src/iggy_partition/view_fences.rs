@@ -260,30 +260,30 @@ where
     /// I/O lane, or left for the next proof while other history work holds the
     /// lane, and the entries stay resident until the lane runs it.
     pub async fn prove_view_window(&mut self) -> Option<ViewWindowVerdict> {
-        let fence = self.view_fence.as_deref().copied()?;
+        let window = self.view_fence.as_deref().copied()?;
         let floor = self.fence_floor();
-        if fence.through <= floor {
+        if window.through <= floor {
             self.view_fence = None;
             self.persist_repaired_prefix();
             return Some(ViewWindowVerdict::Proven);
         }
-        let anchor = fence.anchor?;
+        let anchor = window.anchor?;
         // A commit floor raised past the hole (a repair floor, an install) took
         // it out of the window.
-        if let Some(hole) = fence.hole.filter(|hole| *hole > floor)
+        if let Some(hole) = window.hole.filter(|hole| *hole > floor)
             && !self.holds_view_entry(hole)
         {
             return Some(ViewWindowVerdict::Hole { op: hole });
         }
         let journal = &self.log.journal().inner;
-        let verdict = view_window_verdict(floor, fence.through, anchor.parent, |op| {
+        let verdict = view_window_verdict(floor, window.through, anchor.parent, |op| {
             journal.repair_header(op)
         });
         match verdict {
             ViewWindowVerdict::Proven => {
                 // The WAL flush below reads the last append per op; a duplicate
                 // whose last append is not the entry just proven breaks there.
-                if let Some(op) = (floor + 1..=fence.through).find_map(|op| {
+                if let Some(op) = (floor + 1..=window.through).find_map(|op| {
                     let header = journal.repair_header(op)?;
                     let flushed = journal.repair_entry(op)?;
                     let flushed = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -298,7 +298,7 @@ where
                 debug!(
                     target: "partitions::iggy_partition",
                     namespace_raw = self.namespace().inner(),
-                    through = fence.through,
+                    through = window.through,
                     "the adopted view's log proves the held partition entries"
                 );
                 self.view_fence = None;
@@ -308,10 +308,10 @@ where
                     self.consensus.set_last_prepare_checksum(header.checksum);
                 }
                 self.persist_repaired_prefix();
-                self.queue_acks_withheld_by_fence(fence.through, head);
+                self.queue_acks_withheld_by_fence(window.through, head);
             }
             ViewWindowVerdict::Hole { op } => {
-                if fence.hole != Some(op) {
+                if window.hole != Some(op) {
                     debug!(
                         target: "partitions::iggy_partition",
                         namespace_raw = self.namespace().inner(),
@@ -395,7 +395,7 @@ where
             if let Some(header) = self.log.journal().inner.repair_header(op)
                 && header.view == view
             {
-                pending.insert(op, header);
+                let _: Option<PrepareHeader> = pending.insert(op, header);
             }
         }
         drop(pending);
@@ -467,7 +467,7 @@ where
                 .await
                 .map_err(|_| IggyError::CannotSyncFile)?;
         }
-        self.remove_resident_range(ops).await?;
+        let _: usize = self.remove_resident_range(ops).await?;
         Ok(())
     }
 

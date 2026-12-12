@@ -91,9 +91,11 @@ GET_CLUSTER_OPERATION = 701               # non-replicated
 MANAGE_CLUSTER = 702                      # operation 152
 ```
 
-With protocol 0.12.3, command 701 returns admission status. Its observation is followed directly by the page of 37-byte group records. Any other operation, or an admission state or blocker that layout cannot carry, is refused with `ReplyNeedsNewerProtocol` (99), so the client must read it with protocol 0.12.4. With protocol 0.12.4, the response includes placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset.
+Protocol 0.12.3 returns admission status for command 701. Its observation is followed directly by the page of 37-byte group records. Other operations and admission states or blockers that this layout cannot carry return `ReplyNeedsNewerProtocol` (99).
 
-An absent blocker uses node 255, reason 0 and offset 0. Reason 1 identifies an unverified root and uses offset 0. Reason 2 identifies an unreadable retained segment. Replica operation 79 kind 6 reports the move ID and its expected revision, followed by the reporter's node, reason and offset. A healthy report uses reason 0 and offset 0.
+Protocol 0.12.4 adds placement and metadata status flags and appends the first store blocker to each group movement as a node byte, a reason byte and a little-endian 64-bit segment start offset. Release activation status requires protocol 0.12.5. Earlier clients receive `ReplyNeedsNewerProtocol` (99) when they read a release activation.
+
+An absent store blocker uses node 255, reason 0 and offset 0. Reason 1 identifies an unverified root and uses offset 0. Reason 2 identifies an unreadable retained segment. Replica operation 79 kind 6 reports the move ID and its expected revision, followed by the reporter's node, reason and offset. A healthy report uses reason 0 and offset 0.
 
 Codes 14, 35, 102, 103, 104, 107, 123, 124, 204, 205, 304 and 305 are retired. They are not alternate names for current commands. Use UpdateResource for resource patches and topic durability for persistence requirements.
 
@@ -596,9 +598,25 @@ movement (61 bytes):
 
 Node masks use bit N for node N. An optional node uses 255 for absence. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
 
+Protocol 0.12.5 inserts the activation block immediately before the group page, after the placement and metadata blocks. Operation kind 18 always includes it. Every other kind omits it. The kind determines presence, so there is no activation presence byte.
+
+```text
+activation (73 bytes plus 42 if a blocker is present):
+  [source_level:4][target_level:4][groups_total:8][groups_crossed:8]
+  [used_entries:8][reserved_entries:8][remaining_entries:8]
+  [used_bytes:8][reserved_bytes:8][remaining_bytes:8][has_blocker:1]
+  [activation_blocker if has_blocker is 1]
+activation_blocker (42 bytes):
+  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][node_id:1][storage_incarnation:16]
+```
+
+Blocker reason 1 means the coordinator is waiting for authenticated readiness from the named disk. Reason 2 means the group is waiting for that disk to report a durable crossing. A zero `has_blocker` ends the block. The group counts cover the frozen inventory. A group counts as crossed once every participant has reported its durable checkpoint. The entry and byte fields describe activation history capacity, with upper bounds for used and reserved bytes.
+
+For activation group records, `namespace` and `created_revision` identify the frozen group and its incarnation. Each record appends `[barrier_op:8][crossed:1]` after movement. The barrier op is zero until recorded. The crossing flag becomes 1 when every participant has reported its durable checkpoint. The ordinary progress fields describe the latest partition report for that incarnation. Without a report, `commit` and `view` are zero, `stale` is 1 and `age_us` is `u64::MAX`.
+
 | Field | Codes |
 | --- | --- |
-| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership |
+| Operation kind | 1 Admission, 8 PartitionMove, 9 Evacuation, 10 Redistribution, 11 Replacement, 12 Maintenance, 16 MetadataMembership, 18 ReleaseActivation |
 | Operation state | 1 Pending, 2 Bound, 3 Cancelled, 4 Expired, 8 InProgress, 9 Completed, 10 Abandoned |
 | Blocker | 0 None, 1 AwaitingJoiner, 2 Expired, 8 NoEligibleDestination, 9 FailureBudget, 10 GroupBusy, 11 AwaitingMetadataMembership, 12 AwaitingMoves, 13 StorageUnknown, 14 HistoryFull, 15 PrimaryDuties, 16 UnavailableVoter, 17 RackLoss, 18 UniqueRepairSource, 19 StoreDuty, 20 ConfigurationEpochExhausted |
 | Placement phase | 1 AwaitingMetadataMembership, 2 Moving, 3 Completed, 4 Cancelled, 5 Maintaining |
@@ -620,10 +638,15 @@ ReplaceNode (10):    [node: u8][spare: u8]
 MaintainNode (11):   [node: u8]
 PromoteMetadataVoters (16): [count: u8][node: u8] x count [primary_node: u8]
 RemoveMetadataVoter (17): [node: u8][primary_node: u8]
+ActivateRelease (18): [source_level: u32][target_level: u32]
 reply:               [operation_id: u64][revision: u64][node_id: u8][existing: u8]
 ```
 
 Trailing bytes and other action kinds are refused with `InvalidCommand`. The metadata primary commits the request as operation 77, `ManageClusterResolved`, which leads the client body with the static roster it knows, and the reply carries operation 77.
+
+For `ActivateRelease`, supply the active source level and its next supported level, currently 1 and 2. Unauthenticated replica links return `ClusterActivationRequiresAuth` (15053). A new request for a supported transition whose source differs from the active level returns `ClusterActivationLevelMismatch` (15054). Retrying the original request with its original expected revision returns the original operation.
+
+Cancellation after dispatch authorization returns `ClusterActivationCancellationClosed` (15055). Activating with tiered or placed data and no store root claim returns `ClusterStoreAuthorityUnknown` (15056).
 
 A joining node's disk binds through operation 78, `BindClusterNode`, which only the seed that verified the node's grant proposes. The internal bind body carries the operation ID (u64) and disk identity (u128). When the seed authenticated a replica TLS client certificate, the bind appends its 32-byte SHA-256 digest.
 

@@ -41,11 +41,15 @@ use std::time::Duration;
 /// otherwise when they do or when `wait` ends, whichever comes first.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    /// The consumer whose position applies to this read.
     pub consumer: WireConsumer,
+    /// The stream holding the topic on the peer.
     pub stream_id: WireIdentifier,
+    /// The topic shared by all targets.
     pub topic_id: WireIdentifier,
     /// Zero answers with what the targets hold now.
     pub wait: Duration,
+    /// The message count that ends the wait early.
     pub min_count: u32,
     /// Caps the messages of the whole reply.
     pub count: u32,
@@ -56,13 +60,16 @@ pub struct FetchRequest {
     /// The peer answers only from metadata that applied this operation. The
     /// link raises it to the newest metadata reply it has seen.
     pub metadata_op: u64,
+    /// The partitions to read, in reply order.
     pub targets: Vec<FetchTarget>,
 }
 
 /// One partition of a [`FetchRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchTarget {
+    /// The partition number within the requested topic.
     pub partition_id: u32,
+    /// How the peer selects the first message.
     pub start: FetchStart,
     /// Caps the bytes of the records of this partition, at most the
     /// `max_bytes` of the request.
@@ -75,8 +82,10 @@ pub struct FetchTarget {
     pub owner_generation: u64,
 }
 
+/// Where the peer starts a partition read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchStart {
+    /// Start at the given offset.
     Offset(u64),
     /// The message after the stored offset of the consumer.
     Next,
@@ -94,6 +103,7 @@ pub enum FetchStart {
 /// of the targets of the request.
 #[derive(Debug)]
 pub struct FetchedPartition {
+    /// The partition number within the requested topic.
     pub partition_id: u32,
     /// `Err` when this partition was not read. The other fields are then
     /// zero and `batches` is empty.
@@ -103,9 +113,11 @@ pub struct FetchedPartition {
     pub current_offset: u64,
     /// Where the next fetch of this partition starts.
     pub next_offset: u64,
+    /// The number of messages in the returned batch records.
     pub messages_count: u32,
     /// The history the peer read, to pin in the next request.
     pub context: PartitionContext,
+    /// Batch records in offset order, including any pieces cut by the read limits.
     pub batches: Vec<FetchedBatch>,
 }
 
@@ -186,6 +198,7 @@ impl FetchedBatch {
         })
     }
 
+    /// The header as received from the peer, including the original batch base offset.
     #[must_use]
     pub const fn header(&self) -> &BatchHeader {
         &self.header

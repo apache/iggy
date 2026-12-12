@@ -336,7 +336,9 @@ async fn spawn_node(
     }
     let (sender, frames) = async_channel::unbounded();
     let on_message: MessageHandler = Rc::new(move |replica, message| {
-        sender.try_send((replica, message.header().command)).ok();
+        sender
+            .try_send((replica.replica, message.header().command))
+            .ok();
     });
     let (listener, addr) = bind(loopback()).await.expect("bind the replica port");
     let token = bus.token();

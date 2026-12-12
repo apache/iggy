@@ -26,8 +26,8 @@ use futures::task::{ArcWake, AtomicWaker, waker};
 use futures::{FutureExt, Stream, StreamExt};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    Checkpoint, IdKind, Identifier, IggyError, IggyMessage, NamedPageQuery, PageQuery,
-    PollingStrategy, StreamClient, TopicClient, TopicType,
+    Checkpoint, ConsumerGroupClientState, IdKind, Identifier, IggyError, IggyMessage,
+    NamedPageQuery, PageQuery, PollingStrategy, StreamClient, TopicClient, TopicType,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::error::Error;
@@ -96,16 +96,19 @@ impl GeoOrigin {
     /// The origin of the datacenter that wrote the message: the `shadow_origin` of its shadow
     /// stream. `None` for the topic in this cluster, because a client cannot read the origin of
     /// the cluster it is connected to.
+    #[must_use]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
     /// Whether the message comes from the topic in this cluster.
+    #[must_use]
     pub const fn is_local(&self) -> bool {
         self.name.is_none()
     }
 
     /// Whether the message comes from a shadow topic.
+    #[must_use]
     pub const fn is_shadow(&self) -> bool {
         self.name.is_some()
     }
@@ -176,7 +179,7 @@ impl GeoReadError {
         }
     }
 
-    fn of_consumer(error: IggyError) -> Self {
+    const fn of_consumer(error: IggyError) -> Self {
         Self {
             origin: None,
             stream: None,
@@ -361,12 +364,12 @@ impl IggyGeoConsumer {
     }
 
     /// Returns the identifier of the stream of the topic in this cluster.
-    pub fn stream(&self) -> &Identifier {
+    pub const fn stream(&self) -> &Identifier {
         &self.stream
     }
 
     /// Returns the identifier of the topic in this cluster.
-    pub fn topic(&self) -> &Identifier {
+    pub const fn topic(&self) -> &Identifier {
         &self.topic
     }
 
@@ -560,7 +563,7 @@ impl IggyGeoConsumer {
     fn take_for_shutdown(&mut self) -> BoxFuture<'static, Result<(), IggyError>> {
         let starting = match std::mem::replace(&mut self.phase, Phase::Closed) {
             Phase::Starting(starting) => Some(starting),
-            _ => None,
+            Phase::New | Phase::Listing | Phase::Ready | Phase::Closing(_) | Phase::Closed => None,
         };
         // Searches and checks only list and look up, so they hold no consumer.
         self.search = None;
@@ -631,7 +634,7 @@ impl IggyGeoConsumer {
     /// one: its offsets may not have been stored, and its group may still hold the member.
     fn poll_closing(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(closed)) = self.closing.poll_next_unpin(cx) {
-            self.removing.remove(&closed.stream);
+            let _: bool = self.removing.remove(&closed.stream);
             if let Err(error) = closed.result {
                 warn!(
                     "Geo consumer: {} failed to shut down the consumer of the gone shadow stream: {} of origin: {}. {error}",
@@ -714,7 +717,7 @@ impl IggyGeoConsumer {
                 self.refused
                     .retain(|stream, _| listing.listed.contains(stream));
                 for stream in listing.gone {
-                    self.missing.remove(&stream);
+                    let _: Option<GeoReadError> = self.missing.remove(&stream);
                     self.drop_shadow(&stream);
                 }
                 let names = self.refresh_names(listing.names);
@@ -731,7 +734,7 @@ impl IggyGeoConsumer {
                     }
                 }
                 for shadow in listing.new {
-                    self.joining.insert(shadow.name.clone());
+                    let _: bool = self.joining.insert(shadow.name.clone());
                     self.joins
                         .push(join(Arc::clone(&self.catalog), shadow, names.topic.clone()).boxed());
                 }
@@ -767,10 +770,10 @@ impl IggyGeoConsumer {
     /// Applies each join that ended, so a shadow topic is read as soon as its consumer joins.
     fn poll_joins(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some((shadow, joined))) = self.joins.poll_next_unpin(cx) {
-            self.joining.remove(&shadow.name);
+            let _: bool = self.joining.remove(&shadow.name);
             match joined {
                 Joined::Opened(consumer) => {
-                    self.refused.remove(&shadow.name);
+                    let _: Option<Refused> = self.refused.remove(&shadow.name);
                     info!(
                         "Geo consumer: {} reads the shadow stream: {} of origin: {}.",
                         self.name, shadow.name, shadow.origin
@@ -787,7 +790,7 @@ impl IggyGeoConsumer {
     /// and reports the error of its consumer when it is not.
     fn poll_checks(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some((stream, holds_topic))) = self.checks.poll_next_unpin(cx) {
-            self.checking.remove(&stream);
+            let _: bool = self.checking.remove(&stream);
             let Some(error) = self.missing.remove(&stream) else {
                 continue;
             };
@@ -837,7 +840,7 @@ impl IggyGeoConsumer {
             "Geo consumer: {} stops reading the shadow stream: {} of origin: {}, which no longer holds the topic.",
             self.name, log.stream, log.origin
         );
-        self.removing.insert(log.stream.clone());
+        let _: bool = self.removing.insert(log.stream.clone());
         self.closing
             .push(shut_down(log.origin, log.stream, log.consumer).boxed());
     }
@@ -846,7 +849,7 @@ impl IggyGeoConsumer {
     /// that yields goes to the end of the turn order.
     fn poll_logs(
         &mut self,
-        cx: &mut Context<'_>,
+        cx: &Context<'_>,
     ) -> Poll<Option<Result<GeoReceivedMessage, GeoReadError>>> {
         self.ready.task.register(cx.waker());
         let mut retried = Vec::new();
@@ -881,7 +884,8 @@ impl IggyGeoConsumer {
                             "Geo consumer: {} checks the shadow stream: {} after its next search. {error}",
                             self.name, log.stream
                         );
-                        self.missing.insert(log.stream.clone(), error);
+                        let _: Option<GeoReadError> =
+                            self.missing.insert(log.stream.clone(), error);
                         if retried.contains(&key) {
                             deferred.push(key);
                         } else {
@@ -894,10 +898,10 @@ impl IggyGeoConsumer {
                     break Poll::Ready(Some(Err(error)));
                 }
                 Poll::Ready(None) => {
-                    let log = self.remove_log(index);
+                    let ended = self.remove_log(index);
                     debug!(
                         "Geo consumer: {} stops reading the stream: {}, whose consumer ended.",
-                        self.name, log.stream
+                        self.name, ended.stream
                     );
                 }
             }
@@ -1146,7 +1150,7 @@ pub(crate) trait LogCatalog: Send + Sync {
 
 impl LogConsumer for IggyConsumer {
     fn reader_id(&self) -> u64 {
-        IggyConsumer::reader_id(self)
+        Self::reader_id(self)
     }
 
     fn committer(&self) -> Committer {
@@ -1154,7 +1158,7 @@ impl LogConsumer for IggyConsumer {
     }
 
     fn mark(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
-        IggyConsumer::mark(self, checkpoint)
+        Self::mark(self, checkpoint)
     }
 
     fn seek(
@@ -1162,15 +1166,15 @@ impl LogConsumer for IggyConsumer {
         partition: u32,
         start: PollingStrategy,
     ) -> BoxFuture<'_, Result<(), IggyError>> {
-        IggyConsumer::seek(self, partition, start).boxed()
+        Self::seek(self, partition, start).boxed()
     }
 
     fn count_uncounted(&mut self) {
-        IggyConsumer::count_uncounted(self);
+        Self::count_uncounted(self);
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), IggyError>> {
-        IggyConsumer::shutdown(self).boxed()
+        Self::shutdown(self).boxed()
     }
 }
 
@@ -1207,7 +1211,8 @@ impl LogCatalog for ClientCatalog {
     fn check_transport(&self) -> BoxFuture<'static, Result<(), IggyError>> {
         let client = self.consumer.client();
         async move {
-            client.read().await.deferred_group_state().await?;
+            let _: Arc<ConsumerGroupClientState> =
+                client.read().await.deferred_group_state().await?;
             Ok(())
         }
         .boxed()
@@ -1313,6 +1318,10 @@ impl LogCatalog for ClientCatalog {
         .boxed()
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the consumer moves into the returned box, so nothing drops here"
+    )]
     fn open_shadow(
         &self,
         stream: &str,
@@ -1425,6 +1434,11 @@ impl ListingCache {
 
 /// Lists every stream whose name starts as a shadow stream's does, and keeps the ones that the
 /// server marks as shadow streams.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "every page of the listing reads through this client guard, and a read guard \
+              blocks only a caller that takes the write side of the shared client lock"
+)]
 async fn list_shadow_streams(
     client: IggyRwLock<ClientWrapper>,
 ) -> Result<Vec<ShadowStream>, IggyError> {
@@ -1543,9 +1557,9 @@ async fn close(
             "Failed to shut down the consumer of stream: {stream} of origin: {origin} of geo consumer: {name}. {error}"
         );
         if origin.is_local() {
-            local_failure.get_or_insert(error);
+            let _: &mut IggyError = local_failure.get_or_insert(error);
         } else {
-            failure.get_or_insert(error);
+            let _: &mut IggyError = failure.get_or_insert(error);
         }
     }
     local_failure.or(failure).map_or(Ok(()), Err)
@@ -1573,8 +1587,8 @@ async fn search(
     skipped: BTreeSet<String>,
 ) -> Result<Listing, IggyError> {
     let names = catalog.names().await?;
-    let listed = catalog.shadow_streams().await?;
-    let shadows: Vec<ShadowStream> = listed
+    let found = catalog.shadow_streams().await?;
+    let shadows: Vec<ShadowStream> = found
         .iter()
         .filter(|shadow| shadow.name == shadow_stream_name(&shadow.origin, &names.stream))
         .cloned()
@@ -1638,7 +1652,7 @@ fn shadow_stream_name(origin: &str, stream: &str) -> String {
 }
 
 /// Whether `error` says that the stream or the topic of a log does not exist.
-fn names_missing_log(error: &IggyError) -> bool {
+const fn names_missing_log(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::StreamIdNotFound(..)

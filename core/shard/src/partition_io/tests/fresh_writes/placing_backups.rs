@@ -20,7 +20,6 @@ use super::*;
 /// A replica of the headless group that places its batches and holds a
 /// committed message above its long-term floor, on a shard whose writer ends
 /// no rewrite.
-#[allow(clippy::future_not_send)]
 async fn placing_headless(replica: u8) -> HeadlessReplica {
     let replica = Box::pin(HeadlessReplica::journaled(replica, namespace(), &[], None)).await;
     place_partition(&replica.owner, namespace());
@@ -38,7 +37,6 @@ async fn placing_headless(replica: u8) -> HeadlessReplica {
 }
 
 /// Step `replica` until `done`.
-#[allow(clippy::future_not_send)]
 async fn stepped(replica: &HeadlessReplica, what: &str, done: impl Fn() -> bool) {
     let mut scratch = Vec::new();
     let stepping = async {

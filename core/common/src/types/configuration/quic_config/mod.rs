@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod quic_client_config;
-pub(crate) mod quic_client_config_builder;
-pub(crate) mod quic_client_reconnection_config;
-pub(crate) mod quic_connection_string_options;
+pub mod quic_client_config;
+pub mod quic_client_config_builder;
+pub mod quic_client_reconnection_config;
+pub mod quic_connection_string_options;

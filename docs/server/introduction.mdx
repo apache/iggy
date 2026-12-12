@@ -32,6 +32,7 @@ One `iggy-server` binary serves both the single-node and the clustered deploymen
 | `--fresh` | Delete the data directory before starting. **This wipes all data** on that node. |
 | `--with-default-root-credentials` | Set the root credentials to `iggy`/`iggy` on first start, unless `IGGY_ROOT_USERNAME`/`IGGY_ROOT_PASSWORD` are already set. Development only. |
 | `--replica-id <N>` | Select this node's entry in `cluster.nodes`. Required when `cluster.enabled = true`. See [Clustering](/docs/clustering/vsr). |
+| `--storage-preflight` | Check a stopped replica's metadata checkpoint, referenced segments, WAL and disk identity, report available space and verify the filesystem store claim when configured. The command exits without modifying storage. See [Upgrading](/docs/server/upgrading). |
 | `--lost-voter <N>` | Rejoin a restarted voter without voter `N`, whose disk is lost for good. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter). |
 
 Configuration comes from the TOML file named by `IGGY_CONFIG_PATH`, or `core/server/config.toml` relative to the working directory. If that file is missing, the server uses the defaults embedded in the binary. Any key can be overridden with an `IGGY_`-prefixed environment variable, and a `.env` file in the working directory or its parents (or the file named by `IGGY_ENV_PATH`) is loaded at startup. See [Configuration](/docs/server/configuration) for the full reference.

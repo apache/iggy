@@ -33,15 +33,15 @@ use iggy_common::IggyError;
 const INDEX_BITS: u32 = 20;
 
 /// Ids one session hands out.
-pub(crate) const IDS_PER_SESSION: u64 = 1 << INDEX_BITS;
+pub const IDS_PER_SESSION: u64 = 1 << INDEX_BITS;
 
 /// The first session number that no longer fits beside the index in a
 /// non-negative 64-bit id.
-pub(crate) const SESSION_LIMIT: u64 = 1 << (i64::BITS - 1 - INDEX_BITS);
+pub const SESSION_LIMIT: u64 = 1 << (i64::BITS - 1 - INDEX_BITS);
 
 /// The id range of the current session and the next index in it.
 #[derive(Debug, Default)]
-pub(crate) struct ProducerIds {
+pub struct ProducerIds {
     session: u64,
     next_index: u64,
 }
@@ -51,7 +51,7 @@ impl ProducerIds {
     ///
     /// A new session starts its own range, and the ids of an earlier one stay
     /// valid because no other client gets its number.
-    pub(crate) fn next(&mut self, session: u64) -> Result<u64, IggyError> {
+    pub(crate) const fn next(&mut self, session: u64) -> Result<u64, IggyError> {
         if session == 0 {
             return Err(IggyError::Unauthenticated);
         }

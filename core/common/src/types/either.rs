@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// A value of one of two types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Either<L, R> {
+    /// A value of the first type.
     Left(L),
+    /// A value of the second type.
     Right(R),
 }

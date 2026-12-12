@@ -170,6 +170,42 @@ pub enum ReportClusterTransitionRequest {
         /// Placement action chosen by the coordinator.
         step: WirePlacementStep,
     },
+    /// Authorize dispatch for exactly one frozen release activation inventory.
+    AuthorizeActivation {
+        /// Metadata op that created the activation.
+        generation: u64,
+        /// Digest of the ordered inventory checked before dispatch.
+        inventory_digest: [u8; 32],
+    },
+    /// A participant persisted a group's release activation crossing.
+    ActivationCrossed {
+        /// Metadata op that created the activation.
+        generation: u64,
+        /// Namespace, including the metadata namespace.
+        namespace: u64,
+        /// Group creation revision.
+        incarnation: u64,
+        /// Configuration under which the barrier was ordered.
+        configuration_epoch: u64,
+        /// Node reporting its own durable crossing.
+        node: u8,
+        /// Storage incarnation that persisted the crossing.
+        disk: u128,
+        /// Committed operation of the barrier.
+        barrier_op: u64,
+        /// Checksum of the original barrier prepare.
+        barrier_checksum: u128,
+    },
+    /// Publish the activated behavior after all groups durably crossed.
+    FinishActivation {
+        /// Metadata op that created the activation.
+        generation: u64,
+    },
+    /// Order the metadata group's barrier after dispatch authorization.
+    OrderMetadataActivationBarrier {
+        /// Metadata op that created the activation.
+        generation: u64,
+    },
 }
 
 /// How a store duty of a node changed.
@@ -255,6 +291,9 @@ const METADATA_CUT_SIZE: usize = 8 + 8 + 16 + 4;
 const METADATA_CONFIRMED_SIZE: usize = 8 + 8 + 8;
 const PARTITION_STORE_CHECKED_SIZE: usize = 8 + 8 + 1 + 1 + 8;
 const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
+const AUTHORIZE_ACTIVATION_SIZE: usize = 8 + 32;
+const ACTIVATION_CROSSED_SIZE: usize = 8 * 5 + 1 + 16 * 2;
+const FINISH_ACTIVATION_SIZE: usize = 8;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -272,6 +311,12 @@ impl ReportClusterTransitionRequest {
             Self::MetadataConfirmed { .. } => WireClusterTransitionKind::MetadataConfirmed,
             Self::AdvancePlacement { .. } => WireClusterTransitionKind::AdvancePlacement,
             Self::StoreDuty { .. } => WireClusterTransitionKind::StoreDuty,
+            Self::AuthorizeActivation { .. } => WireClusterTransitionKind::AuthorizeActivation,
+            Self::ActivationCrossed { .. } => WireClusterTransitionKind::ActivationCrossed,
+            Self::FinishActivation { .. } => WireClusterTransitionKind::FinishActivation,
+            Self::OrderMetadataActivationBarrier { .. } => {
+                WireClusterTransitionKind::OrderMetadataActivationBarrier
+            }
         }
     }
 
@@ -291,6 +336,7 @@ impl ReportClusterTransitionRequest {
                     | METADATA_CONFIRMED_SIZE
                     | PARTITION_STORE_CHECKED_SIZE
                     | STORE_DUTY_SIZE
+                    | ACTIVATION_CROSSED_SIZE
             )
         )
     }
@@ -325,6 +371,10 @@ impl ReportClusterTransitionRequest {
             | Self::MetadataConfirmed { .. }
             | Self::StoreDuty { .. }
             | Self::PartitionStoreChecked { .. }
+            | Self::AuthorizeActivation { .. }
+            | Self::ActivationCrossed { .. }
+            | Self::FinishActivation { .. }
+            | Self::OrderMetadataActivationBarrier { .. }
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -357,6 +407,11 @@ impl ReportClusterTransitionRequest {
             Self::MetadataCut { .. } => METADATA_CUT_SIZE,
             Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
             Self::StoreDuty { .. } => STORE_DUTY_SIZE,
+            Self::AuthorizeActivation { .. } => AUTHORIZE_ACTIVATION_SIZE,
+            Self::ActivationCrossed { .. } => ACTIVATION_CROSSED_SIZE,
+            Self::FinishActivation { .. } | Self::OrderMetadataActivationBarrier { .. } => {
+                FINISH_ACTIVATION_SIZE
+            }
         }
     }
 }
@@ -413,6 +468,10 @@ impl WireEncode for ReportClusterTransitionRequest {
         KIND_SIZE + self.step_size()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The wire discriminants are enumerated together to preserve the existing encodings"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(self.kind().as_u8());
         if let Some((operation, namespace, incarnation, epoch)) = self.move_header() {
@@ -505,6 +564,36 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u64_le(expected_revision);
                 encode_placement_step(step, buf);
             }
+            Self::AuthorizeActivation {
+                generation,
+                inventory_digest,
+            } => {
+                buf.put_u64_le(generation);
+                buf.put_slice(&inventory_digest);
+            }
+            Self::ActivationCrossed {
+                generation,
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                disk,
+                barrier_op,
+                barrier_checksum,
+            } => {
+                buf.put_u64_le(generation);
+                buf.put_u64_le(namespace);
+                buf.put_u64_le(incarnation);
+                buf.put_u64_le(configuration_epoch);
+                buf.put_u8(node);
+                buf.put_u128_le(disk);
+                buf.put_u64_le(barrier_op);
+                buf.put_u128_le(barrier_checksum);
+            }
+            Self::FinishActivation { generation }
+            | Self::OrderMetadataActivationBarrier { generation } => {
+                buf.put_u64_le(generation);
+            }
         }
     }
 }
@@ -553,6 +642,10 @@ fn encode_placement_step(step: WirePlacementStep, buf: &mut BytesMut) {
 }
 
 impl WireDecode for ReportClusterTransitionRequest {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The wire discriminants are decoded in one exhaustive table"
+    )]
     fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
         let code = read_u8(buf, 0)?;
         let kind = WireClusterTransitionKind::from_code(code).map_err(|_| {
@@ -628,6 +721,35 @@ impl WireDecode for ReportClusterTransitionRequest {
                 expected_revision: read_u64_le(buf, at + 8)?,
                 step: decode_placement_step(buf, at + 16)?,
             },
+            WireClusterTransitionKind::AuthorizeActivation => Self::AuthorizeActivation {
+                generation: read_u64_le(buf, at)?,
+                inventory_digest: buf
+                    .get(at + 8..at + 40)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| WireError::UnexpectedEof {
+                        offset: at + 8,
+                        need: 32,
+                        have: buf.len().saturating_sub(at + 8),
+                    })?,
+            },
+            WireClusterTransitionKind::ActivationCrossed => Self::ActivationCrossed {
+                generation: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                incarnation: read_u64_le(buf, at + 16)?,
+                configuration_epoch: read_u64_le(buf, at + 24)?,
+                node: check_node_id(read_u8(buf, at + 32)?, at + 32)?,
+                disk: read_u128_le(buf, at + 33)?,
+                barrier_op: read_u64_le(buf, at + 49)?,
+                barrier_checksum: read_u128_le(buf, at + 57)?,
+            },
+            WireClusterTransitionKind::FinishActivation => Self::FinishActivation {
+                generation: read_u64_le(buf, at)?,
+            },
+            WireClusterTransitionKind::OrderMetadataActivationBarrier => {
+                Self::OrderMetadataActivationBarrier {
+                    generation: read_u64_le(buf, at)?,
+                }
+            }
         };
         let end = KIND_SIZE + report.step_size();
         if buf.len() != end {
@@ -734,6 +856,51 @@ mod tests {
         ]
     }
 
+    fn activation_reports() -> [ReportClusterTransitionRequest; 4] {
+        [
+            ReportClusterTransitionRequest::AuthorizeActivation {
+                generation: 0x0102,
+                inventory_digest: [0xab; 32],
+            },
+            ReportClusterTransitionRequest::OrderMetadataActivationBarrier { generation: 0x0102 },
+            ReportClusterTransitionRequest::ActivationCrossed {
+                generation: 0x0102,
+                namespace: 0x0304,
+                incarnation: 6,
+                configuration_epoch: 7,
+                node: 31,
+                disk: u128::MAX - 1,
+                barrier_op: 8,
+                barrier_checksum: u128::MAX - 2,
+            },
+            ReportClusterTransitionRequest::FinishActivation { generation: 0x0102 },
+        ]
+    }
+
+    #[test]
+    fn given_release_activation_reports_when_encoding_should_pin_the_barrier_identity() {
+        let reports = activation_reports();
+        let authorization = reports[0].to_bytes();
+        let mut expected = vec![25, 2, 1, 0, 0, 0, 0, 0, 0];
+        expected.extend_from_slice(&[0xab; 32]);
+        assert_eq!(&authorization[..], expected);
+
+        assert_eq!(&reports[1].to_bytes()[..], &[28, 2, 1, 0, 0, 0, 0, 0, 0]);
+        let mut crossing = reports[2].to_bytes().to_vec();
+        assert_eq!(crossing[0], 26);
+        assert_eq!(&crossing[1..9], &[2, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&crossing[9..17], &[4, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&crossing[17..25], &6u64.to_le_bytes());
+        assert_eq!(&crossing[25..33], &7u64.to_le_bytes());
+        assert_eq!(crossing[33], 31);
+        assert_eq!(&crossing[34..50], &(u128::MAX - 1).to_le_bytes());
+        assert_eq!(&crossing[50..58], &8u64.to_le_bytes());
+        assert_eq!(&crossing[58..74], &(u128::MAX - 2).to_le_bytes());
+        crossing[33] = 32;
+        assert!(ReportClusterTransitionRequest::decode_from(&crossing).is_err());
+        assert_eq!(&reports[3].to_bytes()[..], &[27, 2, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
     #[test]
     fn given_a_move_store_report_when_decoding_should_validate_its_reporter_and_blocker() {
         let report = ReportClusterTransitionRequest::PartitionStoreChecked {
@@ -815,7 +982,7 @@ mod tests {
 
     #[test]
     fn given_each_report_when_round_tripping_should_keep_it() {
-        for report in reports() {
+        for report in reports().into_iter().chain(activation_reports()) {
             let bytes = report.to_bytes();
             assert_eq!(bytes.len(), report.encoded_size());
             assert_eq!(
@@ -827,7 +994,7 @@ mod tests {
 
     #[test]
     fn given_a_truncated_or_padded_report_when_decoding_should_refuse() {
-        for report in reports() {
+        for report in reports().into_iter().chain(activation_reports()) {
             let mut bytes = report.to_bytes().to_vec();
             for length in 0..bytes.len() {
                 assert!(

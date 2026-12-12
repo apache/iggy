@@ -29,7 +29,8 @@ use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actio
 use crate::{MAX_PARKED_BYTES, MAX_PARKED_VOTES, ParkedVote, parked_footprint};
 use consensus::{
     BackupPrefix, CommitOutcome, Consensus, MetadataHandle, PartitionsHandle, PlaneKind,
-    ReplicaSet, ReplicationStats, Sequencer, Status, VsrConsensus, unmounted_storage_view_reply,
+    ReplicaSet, ReplicationProgress, ReplicationStats, Sequencer, Status, VsrConsensus,
+    unmounted_storage_view_reply,
 };
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusHeader,
@@ -39,6 +40,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
@@ -50,7 +52,6 @@ where
 {
     /// Handle each entry of a Commit batch alone. A bad entry does not stop
     /// the other entries.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_commit(&self, msg: &Message<CommitHeader>)
     where
         B: MessageBus + 'static,
@@ -71,7 +72,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send)]
     async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
     where
         B: MessageBus + 'static,
@@ -116,7 +116,7 @@ where
                     // `commit_max` still advanced inside `handle_commit`, so
                     // the post-install repair targets the right frontier.
                     if !consensus.is_transferring() {
-                        planes.0.commit_journal().await;
+                        let _: CommitWalkStop = planes.0.commit_journal().await;
                         // A heartbeat is the only signal a behind-but-same-view
                         // replica gets that the frontier moved: it advances
                         // `commit_max`, but the walk above cannot cross a gap in
@@ -195,7 +195,8 @@ where
                     // the primary compacted past the gap, repair answers
                     // RangeEvicted and the refusal path converts to
                     // transfer.
-                    self.maybe_request_partition_repair(partition, header.replica)
+                    let _: bool = self
+                        .maybe_request_partition_repair(partition, header.replica)
                         .await;
                 }
             }
@@ -284,7 +285,6 @@ where
     /// `[message_bus] max_message_size` allows: the receiving transport closes
     /// the replica link on a larger frame. Each group then records whether its
     /// send reached a connected link.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn flush_commit_outbox(&self)
     where
         B: MessageBus,
@@ -301,8 +301,8 @@ where
         );
         let frame_entries =
             commit_batch::entries_per_frame::<CommitEntry>(self.bus_max_message_size.get());
-        for (peer, queued) in batches.peers {
-            for frame in queued.chunks(frame_entries) {
+        for (peer, peer_queue) in batches.peers {
+            for frame in peer_queue.chunks(frame_entries) {
                 let entries: Vec<CommitEntry> = frame.iter().map(|queued| queued.entry).collect();
                 let Some(message) =
                     commit_batch::encode_commit_batch(batches.cluster, batches.sender, &entries)
@@ -338,7 +338,6 @@ where
     /// Send each peer node its queued replies, in as few frames as
     /// `[message_bus] max_message_size` allows. A frame that fails to send is
     /// dropped: the next Commit from the primary brings a new reply.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn flush_reply_outbox(&self)
     where
         B: MessageBus,
@@ -373,7 +372,6 @@ where
     /// current primary answers with a `StartView`; a probe from the replica
     /// that IS the current primary-by-index makes backups elect immediately
     /// (the consensus handler decides; everyone else stays silent).
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_request_start_view(&self, msg: &Message<RequestStartViewHeader>)
     where
         B: MessageBus,
@@ -409,10 +407,10 @@ where
         ) {
             return;
         }
-        let consensus = partition.consensus();
-        let serving_primary = consensus.is_primary()
-            && consensus.is_normal()
-            && consensus.log_view() == consensus.view()
+        let probed = partition.consensus();
+        let serving_primary = probed.is_primary()
+            && probed.is_normal()
+            && probed.log_view() == probed.view()
             && !partition.read_history_is_changing();
         if partition.history_is_busy() && !serving_primary {
             partition.defer_view_transition(MessageBag::RequestStartView(msg.clone()));
@@ -433,7 +431,6 @@ where
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire_actions).await;
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn on_prepare_progress(&self, msg: &Message<PrepareProgressHeader>)
     where
         B: MessageBus,
@@ -455,7 +452,7 @@ where
             && consensus.group() == header.group
         {
             if header.kind == PrepareProgressHeader::REPLY {
-                let _ = consensus.handle_prepare_progress(&header);
+                let _: Option<ReplicationProgress> = consensus.handle_prepare_progress(&header);
                 return;
             }
             let ready = consensus.is_normal()
@@ -525,12 +522,14 @@ where
                 reply.received_op = prefix.received_op;
                 reply.seal();
             });
-        let _ = consensus
+        // A lost reply is not sent again here: the primary keeps its
+        // checkpoint and sends the probe again with the same nonce.
+        let _: Option<()> = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
-            .await;
+            .await
+            .ok();
     }
 
-    #[allow(clippy::future_not_send)]
     async fn on_storage_view(&self, header: &PrepareProgressHeader)
     where
         B: MessageBus,
@@ -559,9 +558,12 @@ where
             }
         }
         if let Some(reply) = reply {
-            let _ = consensus
+            // A lost reply is not sent again here: the next probe of the peer
+            // draws a new one.
+            let _: Option<()> = consensus
                 .send_to_member(header.replica, reply.into_generic().into_frozen())
-                .await;
+                .await
+                .ok();
         }
         if header.kind == PrepareProgressHeader::RECOVERY_REPLY {
             self.replay_parked_vote(consensus, header.replica).await;
@@ -615,7 +617,7 @@ where
                     return;
                 }
                 self.parked_vote_bytes.set(bytes);
-                parked.insert(
+                let _: Option<ParkedVote> = parked.insert(
                     key,
                     ParkedVote {
                         parked_at: self.ticks(),
@@ -629,7 +631,6 @@ where
 
     /// Seat the vote parked for `member` once the boot it was stamped with is
     /// registered, without waiting for the sender's retransmit.
-    #[allow(clippy::future_not_send)]
     pub(super) async fn replay_parked_vote(&self, consensus: &VsrConsensus<B>, member: u8)
     where
         B: MessageBus,
@@ -647,7 +648,7 @@ where
                 return;
             };
             let group = consensus.group();
-            let vote = parked.remove(&(group, member, incarnation));
+            let confirmed_vote = parked.remove(&(group, member, incarnation));
             let freed: usize = parked
                 .extract_if((group, member, 0)..=(group, member, u128::MAX), |_, _| true)
                 .map(|(_, vote)| vote.footprint())
@@ -655,9 +656,9 @@ where
             self.parked_vote_bytes.set(
                 self.parked_vote_bytes.get()
                     - freed
-                    - vote.as_ref().map_or(0, ParkedVote::footprint),
+                    - confirmed_vote.as_ref().map_or(0, ParkedVote::footprint),
             );
-            vote
+            confirmed_vote
         };
         if let Some(vote) = vote
             && vote.installed_at == consensus.installed_at()
@@ -666,7 +667,6 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn answer_storage_view_unmounted(
         &self,
         probe: &PrepareProgressHeader,
@@ -688,11 +688,14 @@ where
             self.bus.retired_nodes()
         };
         if let Some(reply) = unmounted_storage_view_reply(probe, member, view, retired) {
-            let _ = self
+            // A lost reply is not sent again here: the next probe of the peer
+            // draws a new one.
+            let _: Option<()> = self
                 .partition_consensus
                 .bus
                 .send_to_replica(prober, reply.into_generic().into_frozen())
-                .await;
+                .await
+                .ok();
         }
     }
 
@@ -726,7 +729,6 @@ where
             .flatten()
     }
 
-    #[allow(clippy::future_not_send)]
     pub(super) async fn drive_replication(&self, namespaces: &[IggyNamespace])
     where
         B: MessageBus,
@@ -787,6 +789,11 @@ where
             return;
         };
         self.replication_replay_cursor.set(Some((group, replica)));
+        #[expect(
+            clippy::expect_used,
+            reason = "the frame is one `RequestPreparesHeader`, which a const assert of \
+                      `iggy_binary_protocol` pins at `HEADER_SIZE` (256 bytes)"
+        )]
         let request = {
             let Some(consensus) = self.replication_consensus(group) else {
                 return;
@@ -823,7 +830,6 @@ where
 
     /// Serve the oldest request whose disk read landed, against the state of
     /// now, as the pump serves any request.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn serve_landed_read(&self)
     where
         B: MessageBus,
@@ -866,7 +872,6 @@ where
 
     /// Serve landed reads, as the pump does, until no read runs or waits.
     #[cfg(test)]
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn settle_served_reads(&self)
     where
         B: MessageBus,

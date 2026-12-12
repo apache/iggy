@@ -127,7 +127,7 @@ impl PartitionReader {
         if (128 - offset % 128) % 128 >= u64::from(batch.count) {
             return;
         }
-        let residence_us = queued_at.elapsed().as_micros() as u64;
+        let residence_us = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         let (waiting_replies, queued_messages, queued_binary_record_bytes) =
             self.config.queue_probe.waiting(self.split_size);
         tracing::trace!(

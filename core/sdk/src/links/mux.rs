@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -67,7 +67,7 @@ struct QueuedFrame {
 /// A connection that carries many requests at once. Dropping the link stops
 /// its tasks, which closes the connection.
 #[derive(Debug)]
-pub(crate) struct MuxLink {
+pub struct MuxLink {
     shared: Arc<MuxShared>,
     queue: mpsc::Sender<QueuedFrame>,
     tasks: LinkTasks,
@@ -113,7 +113,8 @@ impl Awaiting {
     fn answer(self, result: Result<Reply, IggyError>) {
         match self {
             Self::Caller(waiter) => {
-                let _ = waiter.send(result);
+                // An error means that the caller left, and no one takes the reply.
+                let _: Option<()> = waiter.send(result).ok();
             }
             Self::Cancelled(late) => late(result),
         }
@@ -189,6 +190,11 @@ impl MuxLink {
     /// `NotConnected` means the frame never reached the queue, so the request
     /// can go again. `Disconnected` or an eviction reason means it did, and no
     /// reply came.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the write permit stays held until the frame is queued, and then passes to the \
+                  writer"
+    )]
     pub(crate) async fn send(
         &self,
         frame: Frame,
@@ -253,26 +259,26 @@ impl MuxLink {
         entry.late = late.filter(|_| cancellation.is_some());
         entry.cancellation = cancellation;
         let committing = entry.late.is_some();
-        let Some(reply) = entry.reply.as_mut() else {
+        let Some(pending_reply) = entry.reply.as_mut() else {
             return Err(IggyError::Disconnected);
         };
-        let cancellation = &mut entry.cancellation;
+        let pending_cancellation = &mut entry.cancellation;
         let replied = timeout_at(deadline, async {
             if committing {
                 tokio::select! {
                     biased;
-                    replied = &mut *reply => return replied,
+                    replied = &mut *pending_reply => return replied,
                     () = committing_cancelled() => {}
                 }
                 // The server answers the request once more, which settles it.
-                if let Some((permit, frame)) = cancellation.take() {
-                    permit.send(QueuedFrame {
-                        frame,
+                if let Some((permit, cancel_frame)) = pending_cancellation.take() {
+                    let _: mpsc::Sender<QueuedFrame> = permit.send(QueuedFrame {
+                        frame: cancel_frame,
                         uses_write_permit: false,
                     });
                 }
             }
-            reply.await
+            pending_reply.await
         })
         .await;
         // The caller takes the reply, or ends at its deadline without one.
@@ -299,8 +305,8 @@ impl MuxLink {
     /// Returns when the link closes, for any reason.
     pub(crate) async fn closed(&self) {
         let mut closed = self.shared.closed.subscribe();
-        // The sender lives as long as the link.
-        let _ = closed.wait_for(|closed| *closed).await;
+        // The sender lives as long as the link, so an error also means that the link closed.
+        let _: Option<watch::Ref<'_, bool>> = closed.wait_for(|closed| *closed).await.ok();
     }
 
     /// Ends the connection the way its protocol expects: a FIN for TCP, a
@@ -314,7 +320,9 @@ impl MuxLink {
         } = self;
         shared.close(&IggyError::Disconnected);
         drop(queue);
-        let _ = timeout(SHUTDOWN_TIMEOUT, &mut tasks.writer).await;
+        // A writer that does not end in time aborts when `tasks` drops.
+        let _: Option<Result<(), JoinError>> =
+            timeout(SHUTDOWN_TIMEOUT, &mut tasks.writer).await.ok();
     }
 
     fn start<Writer, Reader>(
@@ -374,7 +382,8 @@ impl MuxShared {
                 Err(IggyError::NotConnected)
             }
             Entry::Vacant(entry) => {
-                entry.insert((Awaiting::Caller(waiter), limit));
+                let _: &mut (Awaiting, Option<usize>) =
+                    entry.insert((Awaiting::Caller(waiter), limit));
                 Ok(PendingEntry {
                     shared: self,
                     request,
@@ -442,17 +451,22 @@ impl MuxShared {
 
     /// Gives a reply to the request that waits for it. An error closes the link,
     /// so an eviction interrupts every request sharing that connection.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a client takes only a reply or an eviction, and every other `Command` is invalid here"
+    )]
     fn dispatch(&self, reply: Reply) -> Result<(), IggyError> {
         match peek_command(&reply.header) {
             Command::Reply => {
                 let request = reply_request_id(&reply.header);
                 let waiter = self.lock_pending().waiters.remove(&request);
-                match waiter {
-                    Some((waiter, _)) => waiter.answer(Ok(reply)),
-                    None => trace!(
+                if let Some((waiter, _)) = waiter {
+                    waiter.answer(Ok(reply));
+                } else {
+                    trace!(
                         "Dropped a reply to request {request} from {}, which nothing waits for.",
                         self.peer
-                    ),
+                    );
                 }
                 Ok(())
             }
@@ -483,7 +497,7 @@ impl MuxShared {
         };
         self.permits.close();
         self.write_permits.close();
-        self.closed.send_replace(true);
+        let _: bool = self.closed.send_replace(true);
         for (waiter, _) in waiters.into_values() {
             waiter.answer(Err(reason.clone()));
         }
@@ -515,6 +529,10 @@ impl MuxShared {
 }
 
 impl Drop for PendingEntry<'_> {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the waiter leaves the map and its cancelled form goes back in under one lock"
+    )]
     fn drop(&mut self) {
         let late = self.late.take();
         let (abandoned, late) = {
@@ -523,7 +541,7 @@ impl Drop for PendingEntry<'_> {
                 // The cancel follows, and the server answers it once.
                 Some((_, limit)) if late.is_some() && pending.open => {
                     if let Some(late) = late {
-                        pending
+                        let _: Option<(Awaiting, Option<usize>)> = pending
                             .waiters
                             .insert(self.request, (Awaiting::Cancelled(late), limit));
                     }
@@ -540,9 +558,9 @@ impl Drop for PendingEntry<'_> {
             match reply.try_recv() {
                 Ok(result) => late(result),
                 Err(oneshot::error::TryRecvError::Empty) => {
-                    tokio::spawn(async move {
+                    drop(tokio::spawn(async move {
                         late(reply.await.unwrap_or(Err(IggyError::Disconnected)));
-                    });
+                    }));
                 }
                 Err(oneshot::error::TryRecvError::Closed) => late(Err(IggyError::Disconnected)),
             }
@@ -550,7 +568,7 @@ impl Drop for PendingEntry<'_> {
         if abandoned && let Some((permit, frame)) = self.cancellation.take() {
             // Reserved before sending the poll, so cancellation cannot lose a
             // race with queue backpressure and always follows the original frame.
-            permit.send(QueuedFrame {
+            let _: mpsc::Sender<QueuedFrame> = permit.send(QueuedFrame {
                 frame,
                 uses_write_permit: false,
             });
@@ -589,7 +607,8 @@ async fn write_tcp<W: AsyncWrite + Unpin>(
             return;
         }
     }
-    let _ = writer.shutdown().await;
+    // The link ends either way, so a failed shutdown changes nothing.
+    let _: Option<()> = writer.shutdown().await.ok();
 }
 
 async fn read_tcp<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<MuxShared>) {
@@ -616,7 +635,7 @@ async fn read_tcp_reply<R: AsyncRead + Unpin>(
     shared: &MuxShared,
 ) -> io::Result<Reply> {
     let mut header = [0; HEADER_SIZE];
-    reader.read_exact(&mut header).await?;
+    let _: usize = reader.read_exact(&mut header).await?;
     let (size, read) = shared
         .frame_size(&header)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
@@ -678,7 +697,8 @@ async fn write_websocket<S: AsyncRead + AsyncWrite + Unpin>(
         code: CloseCode::Normal,
         reason: WEBSOCKET_CLOSE_REASON.into(),
     };
-    let _ = sink.send(Message::Close(Some(close))).await;
+    // The link ends either way, so a failed close message changes nothing.
+    let _: Option<()> = sink.send(Message::Close(Some(close))).await.ok();
 }
 
 async fn read_websocket<S: AsyncRead + AsyncWrite + Unpin>(
@@ -714,6 +734,13 @@ async fn read_websocket<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::links::test_support::{
@@ -812,7 +839,7 @@ mod tests {
             match self {
                 Self::Tcp(stream) => stream.write_all(&frame).await.unwrap(),
                 Self::WebSocket(stream) => {
-                    stream.send(Message::Binary(frame.into())).await.unwrap()
+                    stream.send(Message::Binary(frame.into())).await.unwrap();
                 }
             }
         }
@@ -975,14 +1002,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn given_aborted_polls_and_full_queue_when_writer_resumes_should_preserve_order_and_drain()
-     {
-        for websocket in [false, true] {
+    /// A link whose writer stops before its first frame. The writer hands its queue of frames
+    /// over and writes them once `resume` gives the queue back.
+    struct PausedLink {
+        link: MuxLink,
+        peer: Peer,
+        frames: mpsc::Receiver<QueuedFrame>,
+        resume: oneshot::Sender<mpsc::Receiver<QueuedFrame>>,
+    }
+
+    impl PausedLink {
+        async fn start(websocket: bool) -> Self {
             let (client, server) = duplex(DUPLEX_CAPACITY);
             let (resume, paused) = oneshot::channel();
             let (queued, queue) = oneshot::channel();
-            let (link, mut peer) = if websocket {
+            let (link, peer) = if websocket {
                 let (client, server) = tokio::join!(
                     client_async("ws://localhost/", client),
                     accept_async(server)
@@ -1016,6 +1050,68 @@ mod tests {
                 )
             };
             let frames = queue.await.unwrap();
+            Self {
+                link,
+                peer,
+                frames,
+                resume,
+            }
+        }
+    }
+
+    /// Reads the cancel of each poll in `pending_cancels`, then checks that a new request on
+    /// `link` still gets its reply.
+    async fn assert_cancels_then_traffic(
+        link: &MuxLink,
+        peer: &mut Peer,
+        pending_cancels: &mut BTreeSet<u64>,
+        deadline: Instant,
+    ) {
+        timeout(TEST_BUDGET, async {
+            for _ in 0..MAX_PENDING_PER_LINK {
+                let (header, body) = peer.read_request().await;
+                assert_eq!(
+                    header.reserved,
+                    iggy_binary_protocol::codes::CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes()
+                );
+                assert!(
+                    pending_cancels.remove(&header.request),
+                    "cancel must match an earlier poll exactly once"
+                );
+                assert!(body.is_empty());
+            }
+            let answer = async {
+                let (header, _) = peer.read_request().await;
+                peer.write(reply(header.request, b"after cancellation"))
+                    .await;
+            };
+            let (result, ()) = tokio::join!(
+                send(
+                    link,
+                    request(
+                        (LINK_WRITE_QUEUE + MAX_PENDING_PER_LINK + 1) as u64,
+                        BOUND_SESSION
+                    ),
+                    deadline
+                ),
+                answer,
+            );
+            assert_eq!(result.unwrap().body[..], *b"after cancellation");
+        })
+        .await
+        .expect("all cancellations and subsequent traffic must reach the peer");
+    }
+
+    #[tokio::test]
+    async fn given_aborted_polls_and_full_queue_when_writer_resumes_should_preserve_order_and_drain()
+     {
+        for websocket in [false, true] {
+            let PausedLink {
+                link,
+                mut peer,
+                frames,
+                resume,
+            } = PausedLink::start(websocket).await;
             let deadline = Instant::now() + TEST_BUDGET;
             let poll = |id| {
                 let mut frame = request(id, BOUND_SESSION);
@@ -1095,39 +1191,7 @@ mod tests {
             }
             drop(waiting);
 
-            timeout(TEST_BUDGET, async {
-                for _ in 0..MAX_PENDING_PER_LINK {
-                    let (header, body) = peer.read_request().await;
-                    assert_eq!(
-                        header.reserved,
-                        iggy_binary_protocol::codes::CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes()
-                    );
-                    assert!(
-                        pending_cancels.remove(&header.request),
-                        "cancel must match an earlier poll exactly once"
-                    );
-                    assert!(body.is_empty());
-                }
-                let answer = async {
-                    let (header, _) = peer.read_request().await;
-                    peer.write(reply(header.request, b"after cancellation"))
-                        .await;
-                };
-                let (result, ()) = tokio::join!(
-                    send(
-                        &link,
-                        request(
-                            (LINK_WRITE_QUEUE + MAX_PENDING_PER_LINK + 1) as u64,
-                            BOUND_SESSION
-                        ),
-                        deadline
-                    ),
-                    answer,
-                );
-                assert_eq!(result.unwrap().body[..], *b"after cancellation");
-            })
-            .await
-            .expect("all cancellations and subsequent traffic must reach the peer");
+            assert_cancels_then_traffic(&link, &mut peer, &mut pending_cancels, deadline).await;
             assert_eq!(
                 link.shared.write_permits.available_permits(),
                 LINK_WRITE_QUEUE

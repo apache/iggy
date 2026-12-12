@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The Kafka side of the gateway: request dispatch, the handler of each API, and the wire types
+//! that `iggy_kafka_wire` shares.
+
 pub mod api;
 pub mod auto_topic_creation;
 pub mod handlers;

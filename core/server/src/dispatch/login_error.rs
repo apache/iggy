@@ -57,7 +57,14 @@ impl LoginRegisterError {
             Self::Binding(IggyError::Unauthenticated) => {
                 Self::Binding(IggyError::TransientNotCommitted)
             }
-            error => error,
+            error @ (Self::InvalidCredentials
+            | Self::UserNotFound
+            | Self::InvalidToken
+            | Self::UserInactive
+            | Self::Binding(_)
+            | Self::Transient(_)
+            | Self::ExternalAuthUnavailable
+            | Self::CredentialChanged) => error,
         }
     }
 
@@ -78,7 +85,10 @@ impl LoginRegisterError {
                 IggyError::TransientNotAccepted | IggyError::TransientNotCommitted
             ),
             Self::ExternalAuthUnavailable | Self::CredentialChanged => false,
-            _ => true,
+            Self::InvalidCredentials
+            | Self::UserNotFound
+            | Self::InvalidToken
+            | Self::UserInactive => true,
         }
     }
 }

@@ -910,13 +910,24 @@ fn given_tokens_left_at_a_freed_id_when_create_user_reuses_it_should_drop_their_
     assert!(users.personal_access_token_expiry_index.is_empty());
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn given_shared_grants_when_removing_resource_should_preserve_other_permissions() {
-    const DELETED_STREAM: usize = 4;
-    const KEPT_STREAM: usize = 5;
-    const TOPIC: usize = 2;
+const DELETED_STREAM: usize = 4;
+const KEPT_STREAM: usize = 5;
+const TOPIC: usize = 2;
 
+/// The users of the shared grant test, after root.
+struct SharedGrantUsers {
+    /// Grants on both streams and on `TOPIC` in each.
+    alice: UserId,
+    /// The same grants as `alice`.
+    bob: UserId,
+    /// Global poll and send grants only.
+    global_user: UserId,
+    /// A poll grant on `DELETED_STREAM` only.
+    stream_only: UserId,
+}
+
+#[test]
+fn given_shared_grants_when_removing_resource_should_preserve_other_permissions() {
     for deleted in [
         DeletedResource::Stream(DELETED_STREAM),
         DeletedResource::Topic {
@@ -925,63 +936,11 @@ fn given_shared_grants_when_removing_resource_should_preserve_other_permissions(
         },
     ] {
         let mut inner = UsersInner::new();
-        create_user_with(&mut inner, "iggy", None);
-        let permissions = WirePermissions {
-            global: empty_global(),
-            streams: [DELETED_STREAM, KEPT_STREAM]
-                .into_iter()
-                .map(|stream_id| WireStreamPermissions {
-                    stream_id: u32::try_from(stream_id).unwrap(),
-                    manage_stream: false,
-                    read_stream: stream_id == KEPT_STREAM,
-                    manage_topics: false,
-                    read_topics: false,
-                    poll_messages: true,
-                    send_messages: true,
-                    topics: vec![WireTopicPermissions {
-                        topic_id: u32::try_from(TOPIC).unwrap(),
-                        manage_topic: false,
-                        read_topic: true,
-                        poll_messages: false,
-                        send_messages: false,
-                    }],
-                })
-                .collect(),
-        };
-        let alice = create_user_with(&mut inner, "alice", Some(permissions.clone()));
-        let bob = create_user_with(&mut inner, "bob", Some(permissions));
-        let mut global = empty_global();
-        global.poll_messages = true;
-        global.send_messages = true;
-        let global_user = create_user_with(
-            &mut inner,
-            "global",
-            Some(WirePermissions {
-                global,
-                streams: Vec::new(),
-            }),
-        );
-        let stream_only = create_user_with(
-            &mut inner,
-            "stream-only",
-            Some(WirePermissions {
-                global: empty_global(),
-                streams: vec![WireStreamPermissions {
-                    stream_id: u32::try_from(DELETED_STREAM).unwrap(),
-                    manage_stream: false,
-                    read_stream: false,
-                    manage_topics: false,
-                    read_topics: false,
-                    poll_messages: true,
-                    send_messages: false,
-                    topics: Vec::new(),
-                }],
-            }),
-        );
+        let ids = create_shared_grant_users(&mut inner);
         let stream_only_record = |inner: &UsersInner| {
             inner
                 .items
-                .get(stream_only as usize)
+                .get(ids.stream_only as usize)
                 .and_then(|user| user.permissions.clone())
                 .unwrap()
         };
@@ -1002,58 +961,130 @@ fn given_shared_grants_when_removing_resource_should_preserve_other_permissions(
         let users: Users = inner.into();
         let restored = Users::from_snapshot(users.to_snapshot()).unwrap();
         for users in [&users, &restored] {
-            let () = users.read(|inner| {
-                let permissioner = &inner.permissioner;
-                assert_eq!(
-                    permissioner
-                        .poll_messages(stream_only, DELETED_STREAM, TOPIC)
-                        .is_ok(),
-                    keeps_stream
-                );
-                for user_id in [alice, bob] {
-                    assert!(
-                        permissioner
-                            .get_topic(user_id, DELETED_STREAM, TOPIC)
-                            .is_err()
-                    );
-                    assert_eq!(
-                        permissioner
-                            .poll_messages(user_id, DELETED_STREAM, TOPIC)
-                            .is_ok(),
-                        keeps_stream
-                    );
-                    assert_eq!(
-                        permissioner
-                            .append_messages(user_id, DELETED_STREAM, TOPIC)
-                            .is_ok(),
-                        keeps_stream
-                    );
-                    assert!(permissioner.get_stream(user_id, KEPT_STREAM).is_ok());
-                    assert!(permissioner.get_topic(user_id, KEPT_STREAM, TOPIC).is_ok());
-                    assert!(
-                        permissioner
-                            .poll_messages(user_id, KEPT_STREAM, TOPIC)
-                            .is_ok()
-                    );
-                    assert!(
-                        permissioner
-                            .append_messages(user_id, KEPT_STREAM, TOPIC)
-                            .is_ok()
-                    );
-                }
-                assert!(
-                    permissioner
-                        .poll_messages(global_user, DELETED_STREAM, TOPIC)
-                        .is_ok()
-                );
-                assert!(
-                    permissioner
-                        .append_messages(global_user, DELETED_STREAM, TOPIC)
-                        .is_ok()
-                );
-            });
+            assert_grants_after_removal(users, &ids, keeps_stream);
         }
     }
+}
+
+fn create_shared_grant_users(inner: &mut UsersInner) -> SharedGrantUsers {
+    create_user_with(inner, "iggy", None);
+    let permissions = WirePermissions {
+        global: empty_global(),
+        streams: [DELETED_STREAM, KEPT_STREAM]
+            .into_iter()
+            .map(|stream_id| WireStreamPermissions {
+                stream_id: u32::try_from(stream_id).unwrap(),
+                manage_stream: false,
+                read_stream: stream_id == KEPT_STREAM,
+                manage_topics: false,
+                read_topics: false,
+                poll_messages: true,
+                send_messages: true,
+                topics: vec![WireTopicPermissions {
+                    topic_id: u32::try_from(TOPIC).unwrap(),
+                    manage_topic: false,
+                    read_topic: true,
+                    poll_messages: false,
+                    send_messages: false,
+                }],
+            })
+            .collect(),
+    };
+    let alice = create_user_with(inner, "alice", Some(permissions.clone()));
+    let bob = create_user_with(inner, "bob", Some(permissions));
+    let mut global = empty_global();
+    global.poll_messages = true;
+    global.send_messages = true;
+    let global_user = create_user_with(
+        inner,
+        "global",
+        Some(WirePermissions {
+            global,
+            streams: Vec::new(),
+        }),
+    );
+    let stream_only = create_user_with(
+        inner,
+        "stream-only",
+        Some(WirePermissions {
+            global: empty_global(),
+            streams: vec![WireStreamPermissions {
+                stream_id: u32::try_from(DELETED_STREAM).unwrap(),
+                manage_stream: false,
+                read_stream: false,
+                manage_topics: false,
+                read_topics: false,
+                poll_messages: true,
+                send_messages: false,
+                topics: Vec::new(),
+            }],
+        }),
+    );
+    SharedGrantUsers {
+        alice,
+        bob,
+        global_user,
+        stream_only,
+    }
+}
+
+fn assert_grants_after_removal(users: &Users, ids: &SharedGrantUsers, keeps_stream: bool) {
+    let SharedGrantUsers {
+        alice,
+        bob,
+        global_user,
+        stream_only,
+    } = *ids;
+    let () = users.read(|inner| {
+        let permissioner = &inner.permissioner;
+        assert_eq!(
+            permissioner
+                .poll_messages(stream_only, DELETED_STREAM, TOPIC)
+                .is_ok(),
+            keeps_stream
+        );
+        for user_id in [alice, bob] {
+            assert!(
+                permissioner
+                    .get_topic(user_id, DELETED_STREAM, TOPIC)
+                    .is_err()
+            );
+            assert_eq!(
+                permissioner
+                    .poll_messages(user_id, DELETED_STREAM, TOPIC)
+                    .is_ok(),
+                keeps_stream
+            );
+            assert_eq!(
+                permissioner
+                    .append_messages(user_id, DELETED_STREAM, TOPIC)
+                    .is_ok(),
+                keeps_stream
+            );
+            assert!(permissioner.get_stream(user_id, KEPT_STREAM).is_ok());
+            assert!(permissioner.get_topic(user_id, KEPT_STREAM, TOPIC).is_ok());
+            assert!(
+                permissioner
+                    .poll_messages(user_id, KEPT_STREAM, TOPIC)
+                    .is_ok()
+            );
+            assert!(
+                permissioner
+                    .append_messages(user_id, KEPT_STREAM, TOPIC)
+                    .is_ok()
+            );
+        }
+        assert!(
+            permissioner
+                .poll_messages(global_user, DELETED_STREAM, TOPIC)
+                .is_ok()
+        );
+        assert!(
+            permissioner
+                .append_messages(global_user, DELETED_STREAM, TOPIC)
+                .is_ok()
+        );
+    });
 }
 
 #[test]

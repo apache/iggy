@@ -130,7 +130,6 @@ async fn given_a_transfer_installed_above_the_adopted_head_when_the_view_log_is_
 /// for it. Before the vote, the replica adopts the `ADOPTED_VIEW` `StartView`,
 /// installs a peer's state transfer at `transfer`, and then stops hearing the
 /// primary of `ADOPTED_VIEW`, which is down.
-#[allow(clippy::future_not_send)]
 async fn vote_after_install(transfer: u64) -> (VsrAction, Message<DoViewChangeHeader>) {
     let bus = IggyMessageBus::new(0);
     let sent = Rc::new(RefCell::new(Vec::new()));
@@ -177,7 +176,6 @@ async fn vote_after_install(transfer: u64) -> (VsrAction, Message<DoViewChangeHe
 
 /// The lagging replica on `bus`, after it adopts the `ADOPTED_VIEW` `StartView`
 /// and then installs a peer's state transfer at `transfer`.
-#[allow(clippy::future_not_send)]
 async fn lagging_after_install(
     bus: IggyMessageBus,
     transfer: u64,

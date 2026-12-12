@@ -55,7 +55,7 @@ use crate::protocol::handlers::{
     unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_CONFIGS,
     min_version: 1,
     max_version: 4,
@@ -63,6 +63,8 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 
 const ONLY_TOPIC_AND_BROKER_RESOURCES: &str = "only topic and broker resources are supported";
 
+/// Answers one `DescribeConfigs` request: the settings of each named topic, or the fixed set of
+/// this broker.
 pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> HandleOutcome {
     if !is_supported_version(API_KEY_DESCRIBE_CONFIGS, api_version) {
         return unsupported_version_response(API_KEY_DESCRIBE_CONFIGS, api_version, |version| {
@@ -377,6 +379,10 @@ fn resource_error(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use super::*;
     use crate::bridge::TopicDefaults;

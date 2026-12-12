@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use super::*;
 use crate::RepairMemoryBudget;
 use bytes::Bytes;
@@ -468,6 +474,11 @@ async fn given_released_headers_when_bodies_pass_the_byte_cap_should_keep_both_w
 /// Each release makes room in the header window first, so a full window
 /// never grows its allocation past its cap.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_more_releases_than_the_header_cap_when_trimming_should_keep_the_deque_within_it() {
     const BATCH: u64 = 1024;
     let headers_max = EVICTED_HEADERS_MAX;
@@ -547,6 +558,11 @@ fn ring_body_bytes() -> usize {
 /// The budget counts the heap a ring holds. A body counts for its whole
 /// allocation, and a released body for one header slot.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_a_ring_when_charged_should_count_allocations_and_header_slots() {
     const OPS: u64 = 4;
     let (journal, budget) = charged_ring(OPS).await;
@@ -566,6 +582,11 @@ async fn given_a_ring_when_charged_should_count_allocations_and_header_slots() {
 /// A ring that drops its headers returns their slots, so the heap it
 /// holds falls with its charge.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_released_headers_when_dropped_should_return_their_slots() {
     const OPS: u64 = 64;
     let (journal, budget) = charged_ring(OPS).await;
@@ -723,6 +744,11 @@ async fn given_marks_appends_and_copies_when_counting_relief_should_match_the_co
 /// A drop takes exactly the entries its target needs, because the deque
 /// returns the slots of the headers that leave.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_a_drop_target_when_dropping_headers_should_take_no_more_than_it_needs() {
     const OPS: u64 = 64;
     const HEADERS_TO_DROP: usize = 3;
@@ -819,6 +845,11 @@ async fn given_a_command_at_the_commit_point_when_the_commit_point_moves_should_
 /// body. Once a newer op enters the ring, the shed can release that body.
 /// Without the record, the body stays until the entry drops.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_a_restored_checkpoint_prepare_when_a_newer_op_arrives_should_release_its_body_only_with_its_record()
  {
     for (body, released) in [
@@ -870,6 +901,11 @@ async fn given_a_restored_checkpoint_prepare_when_a_newer_op_arrives_should_rele
 
 /// Retention deletes a segment, and the ring forgets the entries in it.
 #[compio::test]
+#[expect(
+    unsafe_code,
+    reason = "the test reads a private cell of the journal after the journal calls that change it, \
+              and makes no such call while the reference lives"
+)]
 async fn given_released_entries_when_their_segment_goes_should_return_their_charge() {
     const OPS: u64 = 64;
     const DELETED_THROUGH: u64 = 60;
@@ -1469,7 +1505,10 @@ async fn given_no_repair_retention_when_releasing_should_drop_every_checkpointed
 /// A completed suffix repair asks about the window above its target,
 /// which is empty, while commands are still held.
 #[compio::test]
-#[allow(clippy::reversed_empty_ranges)]
+#[expect(
+    clippy::reversed_empty_ranges,
+    reason = "the test passes a reversed range on purpose: it must find no op"
+)]
 async fn given_held_commands_when_the_repair_window_is_empty_should_report_it_complete() {
     let journal =
         journal_with(&[build_message_prepare(1, 0, 1, 8), build_command_prepare(2)]).await;
@@ -1564,6 +1603,11 @@ struct ResidentView {
     out_of_order: bool,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the view reads private cells of the journal and calls only journal methods that read \
+              them while the references live"
+)]
 fn resident_view(
     journal: &PartitionJournal<PartitionJournalMemStorage>,
     top_op: u64,

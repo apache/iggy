@@ -32,24 +32,24 @@ use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::{Shadow, Toggle};
 
 #[derive(Debug, Clone)]
-pub struct Input {
+pub(crate) struct Input {
     /// Index of the fixture topic in the shadow.
     pub fixture: usize,
-    pub stream: String,
-    pub topic: String,
-    pub toggle: Toggle,
+    pub(crate) stream: String,
+    pub(crate) topic: String,
+    pub(crate) toggle: Toggle,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     /// The topic is now what the toggle asked for.
     Reached,
     Refused,
 }
 
-pub const OUTCOMES: &[Outcome] = &[Outcome::Reached];
+pub(crate) const OUTCOMES: &[Outcome] = &[Outcome::Reached];
 
-pub fn sample(
+pub(crate) fn sample(
     shadow: &mut Shadow,
     outcome: Outcome,
     prng: &mut Xoshiro256PlusPlus,
@@ -71,7 +71,7 @@ pub fn sample(
 }
 
 #[must_use]
-pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
+pub(crate) fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequestHeader> {
     match input.toggle {
         Toggle::Delete => client.delete_topic(&input.stream, &input.topic),
         Toggle::Create { partitions_count } => {
@@ -86,7 +86,7 @@ pub fn build_message(client: &SimClient, input: &Input) -> Message<RoutedRequest
 /// the first toggle committed. Each code belongs to one half, and `on_reply`
 /// rejects a code the half does not declare.
 #[must_use]
-pub const fn classify_reply(code: u32) -> Outcome {
+pub(crate) const fn classify_reply(code: u32) -> Outcome {
     if code == 0 || already_reached(code) {
         Outcome::Reached
     } else {
@@ -107,6 +107,6 @@ pub const fn already_reached(code: u32) -> bool {
 /// The fixture moves in [`Shadow::finish_fixture_toggle`] instead, which needs
 /// the metadata op of the reply and also hears of uncommitted ends.
 #[must_use]
-pub const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
+pub(crate) const fn predicted_effect(_input: &Input, _outcome: Outcome) -> Effect {
     Effect::None
 }

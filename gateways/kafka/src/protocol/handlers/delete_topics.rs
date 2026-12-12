@@ -70,6 +70,10 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// rather than the distinct one `CreateTopics` charges.
 const MAX_BRIDGE_BACKED_TOPICS: usize = 100;
 
+/// Answers one `DeleteTopics` request: deletes the Iggy topic of each named topic.
+///
+/// A `principal` without Iggy's `manage_topics` is refused every topic. `None`, on a listener that
+/// authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -209,7 +213,7 @@ fn find_duplicate_names(topic_names: &[TopicName]) -> HashSet<TopicName> {
     let mut duplicates = HashSet::new();
     for name in topic_names {
         if !seen.insert(name.clone()) {
-            duplicates.insert(name.clone());
+            let _: bool = duplicates.insert(name.clone());
         }
     }
     duplicates
@@ -368,7 +372,19 @@ fn bridge_error_result(
                 .with_error_code(error_code)
                 .with_error_message(Some(StrBytes::from(err.to_string())))
         }
-        other => {
+        other @ (BridgeError::InvalidConfig(_)
+        | BridgeError::Iggy(_)
+        | BridgeError::Timeout
+        | BridgeError::SendLost(_)
+        | BridgeError::PartitionOutOfRange { .. }
+        | BridgeError::PartitionLoading { .. }
+        | BridgeError::PartitionCountMismatch { .. }
+        | BridgeError::InvalidPartitionCount { .. }
+        | BridgeError::ShadowTopic { .. }
+        | BridgeError::ShadowsLoading { .. }
+        | BridgeError::InvalidClusterId { .. }
+        | BridgeError::ClusterIdCall { .. }
+        | BridgeError::CoordinatorLogCall { .. }) => {
             tracing::error!(kafka_topic, %other, "DeleteTopics failed against the Iggy bridge");
             result
                 .with_error_code(error_code)

@@ -15,5 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// `ClientWrapper`, which sends each call to the client of its transport.
 pub mod client_wrapper;
+/// The transport and the server address of a client.
 pub mod connection_info;

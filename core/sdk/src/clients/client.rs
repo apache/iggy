@@ -243,7 +243,6 @@ const SESSION_CONTROL_CODES: [u32; 5] = [
 /// [`PendingOperationsConfig`]: crate::prelude::PendingOperationsConfig
 /// [`abandon_operation`]: crate::prelude::Client::abandon_operation
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct IggyClient {
     pub(crate) client: IggyRwLock<ClientWrapper>,
     partitioner: Option<Arc<dyn Partitioner>>,
@@ -262,7 +261,7 @@ struct Heartbeat {
 
 impl Default for IggyClient {
     fn default() -> Self {
-        IggyClient::new(ClientWrapper::Tcp(TcpClient::default()))
+        Self::new(ClientWrapper::Tcp(TcpClient::default()))
     }
 }
 
@@ -271,6 +270,7 @@ impl IggyClient {
     ///
     /// The returned builder is not ready to be [`IggyClientBuilder::build()`].
     /// It sill needs to configure a mode of transport.
+    #[must_use]
     pub fn builder() -> IggyClientBuilder {
         IggyClientBuilder::new()
     }
@@ -500,7 +500,7 @@ impl IggyClient {
     /// [`ClientWrapper`]: crate::prelude::ClientWrapper
     pub fn new(client: ClientWrapper) -> Self {
         let client = IggyRwLock::new(client);
-        IggyClient {
+        Self {
             client,
             partitioner: None,
             encryptor: None,
@@ -528,16 +528,16 @@ impl IggyClient {
     /// [`create`]: IggyClient::create
     pub fn from_connection_string(connection_string: &str) -> Result<Self, IggyError> {
         match ConnectionStringUtils::parse_protocol(connection_string)? {
-            TransportProtocol::Tcp => Ok(IggyClient::new(ClientWrapper::Tcp(
+            TransportProtocol::Tcp => Ok(Self::new(ClientWrapper::Tcp(
                 TcpClient::from_connection_string(connection_string)?,
             ))),
-            TransportProtocol::Quic => Ok(IggyClient::new(ClientWrapper::Quic(
+            TransportProtocol::Quic => Ok(Self::new(ClientWrapper::Quic(
                 QuicClient::from_connection_string(connection_string)?,
             ))),
-            TransportProtocol::Http => Ok(IggyClient::new(ClientWrapper::Http(
+            TransportProtocol::Http => Ok(Self::new(ClientWrapper::Http(
                 HttpClient::from_connection_string(connection_string)?,
             ))),
-            TransportProtocol::WebSocket => Ok(IggyClient::new(ClientWrapper::WebSocket(
+            TransportProtocol::WebSocket => Ok(Self::new(ClientWrapper::WebSocket(
                 WebSocketClient::from_connection_string(connection_string)?,
             ))),
         }
@@ -612,7 +612,7 @@ impl IggyClient {
         }
 
         let client = IggyRwLock::new(client);
-        IggyClient {
+        Self {
             client,
             partitioner,
             encryptor,
@@ -998,6 +998,11 @@ impl IggyClient {
     /// The deadline covers client-lock acquisition, routing, admission and retries.
     /// An earlier enclosing operation deadline still applies. Routing, cancellation
     /// and error handling follow [`Self::send_binary_request`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send_binary_request`], where `deadline`, or an earlier
+    /// enclosing one, is the deadline of the call.
     pub async fn send_binary_request_with_deadline(
         &self,
         code: u32,
@@ -1081,6 +1086,11 @@ impl IggyClient {
     /// The deadline covers client-lock acquisition, connection setup and the reply.
     /// An earlier enclosing operation deadline still applies. The command restrictions
     /// and error handling follow [`Self::send_binary_request_to_replica`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::send_binary_request_to_replica`], where `deadline`, or an
+    /// earlier enclosing one, is the deadline of the call.
     pub async fn send_binary_request_to_replica_with_deadline(
         &self,
         code: u32,
@@ -1205,7 +1215,7 @@ impl IggyClient {
                     }
                     Ok(false) => {}
                 }
-                sleep_until(next_tick).await
+                sleep_until(next_tick).await;
             }
         }));
     }
@@ -1221,7 +1231,7 @@ impl IggyClient {
     fn heartbeat(&self) -> MutexGuard<'_, Heartbeat> {
         self.heartbeat
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1246,7 +1256,8 @@ impl Client for IggyClient {
         // transport tears down. Only `connect` starts the heartbeat again.
         if !is_http && let Some(handle) = self.stop_heartbeat() {
             handle.abort();
-            let _ = handle.await;
+            // The result only tells how the task ended, and it has ended either way.
+            let _: Option<()> = handle.await.ok();
         }
         self.client.read().await.disconnect().await
     }
@@ -1278,6 +1289,11 @@ impl Client for IggyClient {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::links::fake_cluster::{

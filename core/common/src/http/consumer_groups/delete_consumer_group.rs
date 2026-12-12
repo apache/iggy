@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 /// - `stream_id` - unique stream ID (numeric or name).
 /// - `topic_id` - unique topic ID (numeric or name).
 /// - `group_id` - unique consumer group ID (numeric or name).
-#[derive(Debug, Serialize, Deserialize, PartialEq, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Default, Clone)]
 pub struct DeleteConsumerGroup {
     /// Unique stream ID (numeric or name).
     #[serde(skip)]

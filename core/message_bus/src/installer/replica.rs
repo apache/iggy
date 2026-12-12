@@ -711,7 +711,7 @@ fn spawn_replica_dispatch(
         });
 
         replica_dispatch_loop(
-            peer_id,
+            link,
             in_rx,
             &on_message,
             &bus_token_dispatch,
@@ -763,13 +763,14 @@ fn spawn_replica_dispatch(
 /// this loop without waiting for the transport to drop its
 /// `Sender<Message>`.
 async fn replica_dispatch_loop(
-    replica_id: u8,
+    link: ReplicaLinkId,
     in_rx: Receiver<Message<GenericHeader>>,
     on_message: &MessageHandler,
     token: &ShutdownToken,
     conn_token: &ShutdownToken,
     aborted: &Cell<bool>,
 ) {
+    let replica_id = link.replica;
     loop {
         futures::select! {
             () = token.wait().fuse() => {
@@ -788,7 +789,7 @@ async fn replica_dispatch_loop(
                 if aborted.get() {
                     return;
                 }
-                on_message(replica_id, msg);
+                on_message(link, msg);
             }
         }
     }

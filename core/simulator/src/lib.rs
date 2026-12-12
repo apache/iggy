@@ -15,18 +15,42 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod bucket;
+//! Deterministic simulator of an Iggy cluster.
+//!
+//! [`Simulator`] runs the real shards of every replica on one deterministic
+//! executor, over a simulated network, storage and clock. One seed fixes every
+//! draw, so a run replays exactly. The `workload-fuzz` binary drives seeded
+//! workloads with faults through it, and the test modules of this crate use it
+//! as their cluster.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "the simulator polls all its futures on the thread that drives it, through the \
+              deterministic executor, `block_on` or `now_or_never`, and they hold `Rc`, `Cell` \
+              and `RefCell` state that never crosses threads"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
+mod bucket;
 pub mod bus;
 pub mod client;
-pub mod deps;
-pub mod executor;
-pub mod geo;
+mod deps;
+mod executor;
+mod geo;
 pub mod geo_fuzz;
 pub mod geo_world;
 pub mod network;
 pub mod packet;
-pub mod ready_queue;
-pub mod replica;
+mod ready_queue;
+mod replica;
 pub mod seeds;
 pub mod storage;
 pub mod workload;
@@ -66,7 +90,7 @@ use partitions::{
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use rand_xoshiro::rand_core::SeedableRng;
-use replica::{Replica, SIM_INBOX_CAPACITY, new_shard};
+use replica::{Replica, SIM_INBOX_CAPACITY, ShardParams, new_shard};
 use seeds::SimSeeds;
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP, PartitionLocation, ShardId};
@@ -96,7 +120,7 @@ const SETUP_TOTAL_STEPS: u32 = 4_000;
 
 /// One simulated replica: shards plus the executor bookkeeping to crash it. One
 /// entry per shard in `shards` / `pump_tasks`.
-pub struct SimReplica {
+pub(crate) struct SimReplica {
     /// Fixture metadata this replica observed before any WAL replay. Runtime
     /// allocations must be recovered from their logged commands instead.
     seeded_namespaces: RefCell<BTreeMap<IggyNamespace, (u32, Durability)>>,
@@ -292,19 +316,26 @@ impl CommitPrefixHole {
     }
 }
 
+/// A simulated cluster and its clients.
+///
+/// Every replica runs its real shards as tasks of one deterministic executor.
+/// [`Self::step`] advances the whole cluster by one tick and returns the
+/// client replies of that tick.
 pub struct Simulator {
     /// All replicas, indexed by replica id. Always fully populated; crashed replicas
     /// stay alive but are skipped during dispatch.
-    pub replicas: Vec<SimReplica>,
+    pub(crate) replicas: Vec<SimReplica>,
     /// Per-replica outbox, indexed by replica id. Shared with consensus via
     /// [`SharedSimOutbox`](bus::SharedSimOutbox).
     pub outboxes: Vec<Rc<SimOutbox>>,
     /// Currently-crashed replica ids. Dispatch and outbox drain skip these.
     pub crashed: HashSet<u8>,
+    /// The links between replicas and clients. It carries every packet and
+    /// injects the network faults: loss, partitions and clogs.
     pub network: Network,
-    pub replica_count: u8,
+    pub(crate) replica_count: u8,
     initial_voters: u8,
-    pub client_ids: Vec<u128>,
+    pub(crate) client_ids: Vec<u128>,
     /// Drives every shard pump. Scheduling picks and virtual time both derive from
     /// the seed, so the schedule replays with it.
     executor: DetExecutor,
@@ -356,6 +387,19 @@ pub struct Simulator {
     static_disk_voters: u8,
     // The liveness fence directory survives replica restarts and is removed last.
     system_directory: Option<tempfile::TempDir>,
+}
+
+/// What [`Simulator::build_inner`] builds a cluster from.
+struct BuildParams<'a, C> {
+    replica_count: usize,
+    shards_per_replica: u16,
+    clients: C,
+    network_options: PacketSimulatorOptions,
+    shell: bool,
+    data_dir_root: Option<&'a std::path::Path>,
+    seed_root: bool,
+    repair_ring_bytes_max: Option<usize>,
+    fenced_bootstrap: bool,
 }
 
 impl Simulator {
@@ -441,28 +485,27 @@ impl Simulator {
         shell: bool,
         data_dir_root: &std::path::Path,
     ) -> Self {
-        Self::build_inner(
+        Self::build_inner(BuildParams {
             replica_count,
-            1,
+            shards_per_replica: 1,
             clients,
             network_options,
             shell,
-            Some(data_dir_root),
-            true,
-            None,
-            false,
-        )
+            data_dir_root: Some(data_dir_root),
+            seed_root: true,
+            repair_ring_bytes_max: None,
+            fenced_bootstrap: false,
+        })
     }
 
     /// Bound every replica's metadata journal to `slots`, so filling it forces a
-    /// checkpoint. See [`deps::SimJournal::set_slot_count`].
+    /// checkpoint. See `deps::SimJournal::set_slot_count`.
     pub fn set_metadata_journal_slots(&self, slots: usize) {
         for replica in &self.replicas {
             replica.metadata_journal.set_slot_count(slots);
         }
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn build(
         replica_count: usize,
         shards_per_replica: u16,
@@ -470,34 +513,31 @@ impl Simulator {
         network_options: PacketSimulatorOptions,
         shell: bool,
     ) -> Self {
-        Self::build_inner(
+        Self::build_inner(BuildParams {
             replica_count,
             shards_per_replica,
             clients,
             network_options,
             shell,
-            None,
-            true,
-            None,
-            false,
-        )
+            data_dir_root: None,
+            seed_root: true,
+            repair_ring_bytes_max: None,
+            fenced_bootstrap: false,
+        })
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::too_many_arguments,
-        clippy::too_many_lines
-    )]
     fn build_inner(
-        replica_count: usize,
-        shards_per_replica: u16,
-        clients: impl Iterator<Item = u128>,
-        network_options: PacketSimulatorOptions,
-        shell: bool,
-        data_dir_root: Option<&std::path::Path>,
-        seed_root: bool,
-        repair_ring_bytes_max: Option<usize>,
-        fenced_bootstrap: bool,
+        BuildParams {
+            replica_count,
+            shards_per_replica,
+            clients,
+            network_options,
+            shell,
+            data_dir_root,
+            seed_root,
+            repair_ring_bytes_max,
+            fenced_bootstrap,
+        }: BuildParams<'_, impl Iterator<Item = u128>>,
     ) -> Self {
         assert!(
             shards_per_replica >= 1,
@@ -622,31 +662,31 @@ impl Simulator {
                 None
             };
             let shard_journal = (shard_idx == 0).then(|| Rc::clone(&replica.metadata_journal));
-            let (shard, writer_bundle, liveness_stops) = new_shard(
-                id,
+            let (shard, writer_bundle, liveness_stops) = new_shard(ShardParams {
+                replica_id: id,
                 shard_idx,
-                format!("replica-{id}-shard-{shard_idx}"),
-                &outbox,
-                self.initial_voters,
-                senders.clone(),
+                name: format!("replica-{id}-shard-{shard_idx}"),
+                bus: &outbox,
+                replica_count: self.initial_voters,
+                senders: senders.clone(),
                 inbox,
                 reply_inbox,
-                consensus_clock.clone(),
-                self.shell,
-                self.seed_root,
-                metadata_bundle.clone(),
-                shard_superblock,
-                shard_journal,
-                None, // fresh boot: no recovered VSR state
-                replica.metadata_incarnation,
-                fenced_bootstrap,
-                (shard_idx == 0).then(|| replica.data_dir.clone()).flatten(),
-                &replica.system_path,
+                clock: consensus_clock.clone(),
+                shell: self.shell,
+                seed_root: self.seed_root,
+                reader_bundle: metadata_bundle.clone(),
+                superblock: shard_superblock,
+                metadata_journal: shard_journal,
+                recovered_state: None, // fresh boot: no recovered VSR state
+                incarnation: replica.metadata_incarnation,
+                fence_storage: fenced_bootstrap,
+                data_dir: (shard_idx == 0).then(|| replica.data_dir.clone()).flatten(),
+                system_path: &replica.system_path,
                 // Fresh boot: `init_partition` seeds later, before any workload.
-                &[],
-                Arc::clone(&metadata_applied_frontier),
-                self.repair_ring_bytes_max,
-            );
+                seed_namespaces: &[],
+                applied_frontier: Arc::clone(&metadata_applied_frontier),
+                repair_ring_bytes_max: self.repair_ring_bytes_max,
+            });
             replica.stop_txs.extend(liveness_stops);
             if shard_idx == 0 {
                 metadata_bundle = Some(
@@ -736,7 +776,11 @@ impl Simulator {
     // `IggyPartition::with_in_memory_storage` and rely on the writer-less
     // persist branch in `IggyPartition`; give them first-class in-memory
     // segment storage so that branch can be deleted.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it numbers \
+                  each replica with the u8 `replica_count`, so every index fits a u8"
+    )]
     pub fn init_partition(&mut self, namespace: IggyNamespace) {
         let Some(created_view) = self.partition_created_view(namespace) else {
             return;
@@ -807,7 +851,11 @@ impl Simulator {
     /// does for the partition plane. Pair the two for the same namespace on the
     /// dispatch-shell poll path.
     ///
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it numbers \
+                  each replica with the u8 `replica_count`, so every index fits a u8"
+    )]
     pub fn seed_stream_topic_partition(&mut self, namespace: IggyNamespace) {
         let Some(created_view) = self.partition_created_view(namespace) else {
             return;
@@ -869,7 +917,7 @@ impl Simulator {
     /// Log `client` in against the deterministic root user through the dispatch
     /// shell: the real `on_client_request` path verifies the seeded root credentials
     /// and runs the consensus `Register`, then this binds the assigned session.
-    /// Needs the shell on and the root user seeded (see [`new_shard`]); targets the
+    /// Needs the shell on and the root user seeded (see `new_shard`); targets the
     /// primary, as [`Self::register_client_with_primary`] does.
     ///
     /// # Panics
@@ -1091,7 +1139,6 @@ impl Simulator {
     ///
     /// # Panics
     /// As [`Self::step`].
-    #[allow(clippy::cast_possible_truncation)]
     pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
         // Ahead of this step's own traffic, so a driver sees replies in delivery
         // order rather than the order a handshake happened to interrupt.
@@ -1175,6 +1222,11 @@ impl Simulator {
         self.run_pumps();
 
         // Phase 2: Drain each replica's outbox into the network.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it \
+                      numbers each replica with the u8 `replica_count`, so every index fits a u8"
+        )]
         for (i, outbox) in self.outboxes.iter().enumerate() {
             let envelopes = outbox.drain();
             if self.crashed.contains(&(i as u8)) {
@@ -1318,7 +1370,11 @@ impl Simulator {
     ///
     /// Crashed replicas are skipped: their pump tasks are aborted, so a stranded
     /// frame has no drainer and is expected.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`start_replica` is the only push to `replicas` and `outboxes`, and it numbers \
+                  each replica with the u8 `replica_count`, so every index fits a u8"
+    )]
     fn assert_inboxes_drained(&self) {
         for (replica_id, replica) in self.replicas.iter().enumerate() {
             if self.crashed.contains(&(replica_id as u8)) {
@@ -1666,7 +1722,6 @@ impl Simulator {
     ///
     /// # Panics
     /// If no reply arrives within `SETUP_TOTAL_STEPS`.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn register_client_via(&mut self, client: &SimClient, target: u8) {
         let msg = client.register().into_generic();
         let reply = self.await_setup_reply(
@@ -1788,7 +1843,8 @@ impl Simulator {
     ///
     /// # Panics
     /// If the replica is running or has no store for this namespace.
-    pub fn replica_restart_with_partition_store(
+    #[cfg(test)]
+    pub(crate) fn replica_restart_with_partition_store(
         &mut self,
         replica_index: u8,
         namespace: IggyNamespace,
@@ -1872,7 +1928,6 @@ impl Simulator {
         self.restart_replica(replica_index, &[], true, false);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn restart_replica(
         &mut self,
         replica_index: u8,
@@ -1936,90 +1991,19 @@ impl Simulator {
             .copied()
             .collect();
 
-        // Durable VSR state from the retained superblock, before the rebuild, as
-        // production reads it in `restore_metadata_consensus`.
-        let recovered_state = superblock
-            .read_latest_sync()
-            .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
-
         // Carried like the WAL and superblocks: the rebuilt replica has to find the
         // snapshot its previous incarnation persisted.
         let replica_data_dir = self.replicas[idx].data_dir.clone();
         let system_path = self.replicas[idx].system_path.clone();
 
-        let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
-        let outbox = Rc::clone(&self.outboxes[idx]);
-        let (senders, mut inboxes, mut reply_inboxes) =
-            shard::shard_mesh_channels(shards_per_replica, SIM_INBOX_CAPACITY, SIM_INBOX_CAPACITY);
-
-        let mut shards = Vec::with_capacity(usize::from(shards_per_replica));
-        let mut stop_txs = Vec::with_capacity(usize::from(shards_per_replica));
-        let mut pump_tasks = Vec::with_capacity(usize::from(shards_per_replica));
-        let mut metadata_bundle: Option<replica::SimMetadataBundle> = None;
-        let mut metadata_applied_frontier = metadata::AppliedFrontier::default();
-        if self.replica_count > 1 {
-            metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
-                outbox.monotonic_now(),
-                configs::server::ServerConfig::default()
-                    .cluster
-                    .commit_busy_heartbeat_timeout
-                    .get_duration(),
-            );
-        }
-        let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
-        for shard_idx in 0..shards_per_replica {
-            let inbox = inboxes[usize::from(shard_idx)]
-                .take()
-                .expect("mesh yields exactly one inbox per shard");
-            let reply_inbox = reply_inboxes[usize::from(shard_idx)]
-                .take()
-                .expect("mesh yields exactly one reply inbox per shard");
-            let shard_superblock = if shard_idx == 0 {
-                Some(superblock.clone())
-            } else {
-                None
-            };
-            let shard_journal = (shard_idx == 0).then(|| Rc::clone(&metadata_journal));
-            let (shard, writer_bundle, liveness_stops) = new_shard(
-                replica_index,
-                shard_idx,
-                format!("replica-{replica_index}-shard-{shard_idx}"),
-                &outbox,
-                self.initial_voters,
-                senders.clone(),
-                inbox,
-                reply_inbox,
-                consensus_clock.clone(),
-                self.shell,
-                self.seed_root,
-                metadata_bundle.clone(),
-                shard_superblock,
-                shard_journal,
-                recovered_state.as_ref(),
-                metadata_incarnation,
-                true,
-                (shard_idx == 0).then(|| replica_data_dir.clone()).flatten(),
-                &system_path,
-                &seed_namespaces,
-                Arc::clone(&metadata_applied_frontier),
-                self.repair_ring_bytes_max,
-            );
-            stop_txs.extend(liveness_stops);
-            if shard_idx == 0 {
-                metadata_bundle =
-                    Some(writer_bundle.expect("shard 0 returns the metadata factory bundle"));
-            }
-            let (stop_tx, stop_rx) = shard::channel::<()>(1);
-            let pump_shard = Rc::clone(&shard);
-            let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
-            pump_tasks.push(self.executor.spawn(async move {
-                pump_shard
-                    .run_message_pump(stop_rx, pump_shutdown_flag)
-                    .await;
-            }));
-            stop_txs.push(stop_tx);
-            shards.push(shard);
-        }
+        let (shards, stop_txs, pump_tasks) = self.restart_shards(
+            replica_index,
+            shards_per_replica,
+            &superblock,
+            &metadata_journal,
+            metadata_incarnation,
+            &seed_namespaces,
+        );
 
         // Replacing the replica drops the old shards, losing all volatile consensus
         // state as a real restart does. The harness-owned superblock carries over.
@@ -2056,6 +2040,123 @@ impl Simulator {
             stranded_copies: RefCell::default(),
         };
 
+        self.rejoin_replica(replica_index, materialized_namespaces, metadata_lost);
+    }
+
+    /// Build the shards of a restarted replica on a fresh mesh, each with its
+    /// message pump. Runs while the crashed shards still stand, so their drop
+    /// comes after, when the caller replaces the replica. The new shards keep
+    /// the data directory and the system path of the crashed replica.
+    ///
+    /// # Panics
+    /// If the mesh does not yield one inbox per shard, or if shard 0 returns no
+    /// metadata bundle.
+    fn restart_shards(
+        &mut self,
+        replica_index: u8,
+        shards_per_replica: u16,
+        superblock: &Rc<SimSuperblock>,
+        metadata_journal: &Rc<SimJournal<MemStorage>>,
+        metadata_incarnation: u128,
+        seed_namespaces: &[(IggyNamespace, u32, Durability)],
+    ) -> (Vec<Rc<Replica>>, Vec<shard::Sender<()>>, Vec<TaskId>) {
+        let idx = usize::from(replica_index);
+        // Durable VSR state from the retained superblock, before the rebuild, as
+        // production reads it in `restore_metadata_consensus`.
+        let recovered_state = superblock
+            .read_latest_sync()
+            .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
+
+        let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
+        let outbox = Rc::clone(&self.outboxes[idx]);
+        let (senders, mut inboxes, mut reply_inboxes) =
+            shard::shard_mesh_channels(shards_per_replica, SIM_INBOX_CAPACITY, SIM_INBOX_CAPACITY);
+
+        let mut shards = Vec::with_capacity(usize::from(shards_per_replica));
+        let mut stop_txs = Vec::with_capacity(usize::from(shards_per_replica));
+        let mut pump_tasks = Vec::with_capacity(usize::from(shards_per_replica));
+        let mut metadata_bundle: Option<replica::SimMetadataBundle> = None;
+        let mut metadata_applied_frontier = metadata::AppliedFrontier::default();
+        if self.replica_count > 1 {
+            metadata_applied_frontier = metadata_applied_frontier.with_partition_freshness(
+                outbox.monotonic_now(),
+                configs::server::ServerConfig::default()
+                    .cluster
+                    .commit_busy_heartbeat_timeout
+                    .get_duration(),
+            );
+        }
+        let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
+        for shard_idx in 0..shards_per_replica {
+            let inbox = inboxes[usize::from(shard_idx)]
+                .take()
+                .expect("mesh yields exactly one inbox per shard");
+            let reply_inbox = reply_inboxes[usize::from(shard_idx)]
+                .take()
+                .expect("mesh yields exactly one reply inbox per shard");
+            let shard_superblock = if shard_idx == 0 {
+                Some(superblock.clone())
+            } else {
+                None
+            };
+            let shard_journal = (shard_idx == 0).then(|| Rc::clone(metadata_journal));
+            let (shard, writer_bundle, liveness_stops) = new_shard(ShardParams {
+                replica_id: replica_index,
+                shard_idx,
+                name: format!("replica-{replica_index}-shard-{shard_idx}"),
+                bus: &outbox,
+                replica_count: self.initial_voters,
+                senders: senders.clone(),
+                inbox,
+                reply_inbox,
+                clock: consensus_clock.clone(),
+                shell: self.shell,
+                seed_root: self.seed_root,
+                reader_bundle: metadata_bundle.clone(),
+                superblock: shard_superblock,
+                metadata_journal: shard_journal,
+                recovered_state: recovered_state.as_ref(),
+                incarnation: metadata_incarnation,
+                fence_storage: true,
+                data_dir: (shard_idx == 0)
+                    .then(|| self.replicas[idx].data_dir.clone())
+                    .flatten(),
+                system_path: &self.replicas[idx].system_path,
+                seed_namespaces,
+                applied_frontier: Arc::clone(&metadata_applied_frontier),
+                repair_ring_bytes_max: self.repair_ring_bytes_max,
+            });
+            stop_txs.extend(liveness_stops);
+            if shard_idx == 0 {
+                metadata_bundle =
+                    Some(writer_bundle.expect("shard 0 returns the metadata factory bundle"));
+            }
+            let (stop_tx, stop_rx) = shard::channel::<()>(1);
+            let pump_shard = Rc::clone(&shard);
+            let pump_shutdown_flag = Arc::new(AtomicBool::new(false));
+            pump_tasks.push(self.executor.spawn(async move {
+                pump_shard
+                    .run_message_pump(stop_rx, pump_shutdown_flag)
+                    .await;
+            }));
+            stop_txs.push(stop_tx);
+            shards.push(shard);
+        }
+        (shards, stop_txs, pump_tasks)
+    }
+
+    /// Bring a rebuilt replica back: re-materialise the groups it had, wire its
+    /// geo store, record a lost metadata store, and reconnect it.
+    ///
+    /// # Panics
+    /// If `metadata_lost` and shard 0 of the replica runs no metadata consensus.
+    fn rejoin_replica(
+        &mut self,
+        replica_index: u8,
+        materialized_namespaces: BTreeSet<IggyNamespace>,
+        metadata_lost: bool,
+    ) {
+        let idx = usize::from(replica_index);
         // Re-materialise every group this replica had before the crash, as a
         // rebooted server re-opens every partition directory it owns. This is what
         // makes the carried-forward superblock load-bearing: the group recovers its
@@ -2142,7 +2243,6 @@ impl Simulator {
     ///
     /// # Panics
     /// If `replica_idx` is out of bounds or the owner replies for a different read type.
-    #[allow(clippy::future_not_send)]
     pub fn poll_messages(
         &self,
         replica_idx: usize,
@@ -2496,7 +2596,6 @@ impl Simulator {
 ///
 /// Returns whether it materialised the group, which it declines while the
 /// replica's metadata names no incarnation for it, or one older than its store.
-#[allow(clippy::too_many_lines)]
 /// The disk of simulated node `replica`, kept across restarts as a disk is.
 fn disk_incarnation(replica: u8) -> StorageIncarnation {
     StorageIncarnation::from(u128::from(replica) + 1)
@@ -2964,6 +3063,11 @@ fn geo_partitions(inner: &metadata::stm::stream::StreamsInner) -> Vec<IggyNamesp
 /// holds until the replica's view is durable, or `None` for any other message.
 /// `PrepareOk` names no incarnation, so it is left out. A `StartViewChange` is
 /// left out too, because a replica votes for a view before it enters it.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only `Prepare`, `Commit`, `DoViewChange` and `StartView` carry a view that the gate \
+              holds, and every other of the 37 commands of `Command` passes"
+)]
 fn view_scoped_partition_frame(
     message: &Message<GenericHeader>,
 ) -> Option<(IggyNamespace, u64, u32)> {

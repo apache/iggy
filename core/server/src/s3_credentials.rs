@@ -222,7 +222,7 @@ fn peer_base_credentials(
         origin: peer.origin.clone(),
         reason,
     };
-    let source = peer_source(peer, node_region, env).ok_or_else(|| {
+    let base_source = peer_source(peer, node_region, env).ok_or_else(|| {
         refuse(
             "the s3 peer has no credentials. Set its access_key_id and secret_access_key, run \
              with web identity (AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN), or unset \
@@ -230,12 +230,12 @@ fn peer_base_credentials(
                 .to_owned(),
         )
     })?;
-    if let CredentialSource::Static(keys) = &source {
+    if let CredentialSource::Static(keys) = &base_source {
         let fixed = SharedCredentials::fixed(keys.clone());
-        return Ok((source, fixed));
+        return Ok((base_source, fixed));
     }
     let key = RoleKey {
-        source,
+        source: base_source,
         assumed: None,
     };
     if let Some(shared) = roles.of(&key) {
@@ -414,6 +414,14 @@ impl Refresh for S3Refresh {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -704,9 +712,12 @@ mod tests {
         RoleCredentials::default()
     }
 
-    /// For a peer that must not get a refresher. It takes the refresher as
-    /// the starter does.
-    #[allow(clippy::needless_pass_by_value)]
+    /// For a peer that must not get a refresher.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the helper stands in for the refresher starter, whose type takes the refresher \
+                  by value"
+    )]
     fn no_refresher(refresh: S3Refresh) -> Result<(), ServerError> {
         panic!("a refresher started for {}", refresh.subject());
     }

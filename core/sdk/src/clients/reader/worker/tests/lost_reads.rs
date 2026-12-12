@@ -491,7 +491,7 @@ async fn given_a_standalone_reader_without_readiness_groups_when_scheduled_shoul
             polled_partitions.len()
         );
         assert!(worker.apply(assigned(&worker, SESSION, VERSION, PARTITIONS)));
-        assert!(worker.groups.is_empty());
+        assert_eq!(worker.groups, Vec::<Vec<u32>>::new());
         worker.schedule();
         worker.schedule();
         assert_eq!(

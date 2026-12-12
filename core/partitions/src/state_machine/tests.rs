@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
+
 use consensus::{LocalPipeline, PIPELINE_PREPARE_QUEUE_MAX, PIPELINE_REQUEST_QUEUE_MAX, Sequencer};
 use iggy_binary_protocol::{Operation, RoutedRequestHeader};
 use iggy_common::IggyError;
@@ -333,6 +338,7 @@ async fn given_machines_past_the_snapshot_bound_when_capturing_should_refuse_che
     partition
         .register_state_machine(Box::new(OversizedMachine))
         .unwrap();
+    assert!(!partition.release_activation_checkpoint_fits());
 
     let error = partition
         .encode_retry_checkpoint(0)

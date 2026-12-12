@@ -20,8 +20,8 @@ use crate::sharding::METADATA_GROUP;
 use aligned_vec::{AVec, ConstAlign};
 use futures::channel::oneshot;
 use iggy_binary_protocol::{
-    Command, CommitHeader, CommitReplyHeader, ConsensusError, ConsensusHeader,
-    ConsumerSessionHeartbeatHeader, DoViewChangeHeader, ForwardCompletionHeader,
+    ActivationReadinessHeader, Command, CommitHeader, CommitReplyHeader, ConsensusError,
+    ConsensusHeader, ConsumerSessionHeartbeatHeader, DoViewChangeHeader, ForwardCompletionHeader,
     ForwardLogoutHeader, ForwardLogoutResultHeader, ForwardRegisterHeader,
     ForwardRegisterResultHeader, GenericHeader, HEADER_SIZE, Operation, PrepareHeader,
     PrepareOkHeader, PrepareProgressHeader, PrimaryRebalanceHeader, RepairPrepareHeader,
@@ -844,6 +844,8 @@ pub enum MessageBag {
     SegmentDelete(Message<SegmentDeleteHeader>),
     /// A backup relays a partition completion to the metadata primary without a reply.
     ForwardCompletion(Message<ForwardCompletionHeader>),
+    /// A link-local release activation challenge or reply.
+    ActivationReadiness(Message<ActivationReadinessHeader>),
 }
 
 // `whichever` writes the methods marked `#[dispatch]`: one `match` that makes
@@ -866,6 +868,7 @@ impl MessageBag {
             | Command::ForwardLogoutResult
             | Command::ConsumerSessionHeartbeat
             | Command::SessionRetirementProgress
+            | Command::ActivationReadiness
             | Command::ForwardCompletion
             | Command::PrimaryRebalance
             | Command::SegmentDelete => true,
@@ -986,6 +989,7 @@ impl MessageBag {
                 (message.header().operation(), METADATA_GROUP)
             }
             Self::ForwardLogoutResult(message) => (message.header().operation(), METADATA_GROUP),
+            Self::ActivationReadiness(_) => (Operation::Reserved, METADATA_GROUP),
             Self::ForwardCompletion(message) => (message.header().operation(), METADATA_GROUP),
             Self::PrimaryRebalance(message) => (message.header().operation(), METADATA_GROUP),
             Self::SegmentDelete(message) => (message.header().operation(), METADATA_GROUP),
@@ -1041,6 +1045,7 @@ impl MessageBag {
             | Self::ForwardLogout(_)
             | Self::ConsumerSessionHeartbeat(_)
             | Self::ForwardLogoutResult(_)
+            | Self::ActivationReadiness(_)
             | Self::ForwardCompletion(_)
             | Self::PrimaryRebalance(_)
             | Self::SegmentDelete(_) => return None,
@@ -1214,6 +1219,9 @@ where
                     value.try_into_typed::<ConsumerSessionHeartbeatHeader>()?,
                 ))
             }
+            Command::ActivationReadiness => Ok(Self::ActivationReadiness(
+                value.try_into_typed::<ActivationReadinessHeader>()?,
+            )),
             Command::ForwardCompletion => Ok(Self::ForwardCompletion(
                 value.try_into_typed::<ForwardCompletionHeader>()?,
             )),

@@ -39,7 +39,7 @@
 use iggy::prelude::*;
 use integration::harness::disk;
 use integration::iggy_harness;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const STREAM_NAME: &str = "di-stream";
 const TOPIC_NAME: &str = "di-topic";
@@ -120,7 +120,7 @@ async fn should_persist_byte_identical_data_across_cluster_replicas(harness: &mu
     // headers never reappear), so it stops persisting from then on. The
     // connections are returned and held open until after the cluster stops: a
     // mid-test disconnect storm would trip an unrelated metadata Logout race.
-    let _burst_clients =
+    let burst_clients =
         send_concurrent_burst(harness.tcp_root_clients(BURST_CLIENTS).await.unwrap()).await;
 
     // Phase 3: a long sequential run AFTER the burst. Each batch is its own
@@ -155,7 +155,7 @@ async fn should_persist_byte_identical_data_across_cluster_replicas(harness: &mu
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     assert_eq!(
         data_paths.len(),
@@ -173,7 +173,7 @@ async fn should_persist_byte_identical_data_across_cluster_replicas(harness: &mu
     // burst connections are still held; dropping them only after stop avoids the
     // concurrent in-process Logout race on the metadata plane.
     harness.stop().await.unwrap();
-    drop(_burst_clients);
+    drop(burst_clients);
 
     disk::assert_replica_data_identical(&data_paths, true);
 }
@@ -230,7 +230,7 @@ async fn given_three_nodes_with_server_encryption_when_persisting_should_store_i
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     assert_eq!(data_paths.len(), CLUSTER_NODES);
     disk::wait_for_log_convergence(&data_paths).await;
@@ -240,7 +240,9 @@ async fn given_three_nodes_with_server_encryption_when_persisting_should_store_i
     for data_path in &data_paths {
         let files = disk::collect_comparable_files(data_path, true);
         assert!(
-            files.keys().any(|path| path.ends_with(".log")),
+            files.keys().any(|path| Path::new(path)
+                .extension()
+                .is_some_and(|extension| extension == "log")),
             "{} holds no segment log",
             data_path.display()
         );
@@ -319,7 +321,7 @@ async fn given_three_nodes_with_custom_keys_when_persisting_should_store_identic
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
     harness.stop().await.unwrap();

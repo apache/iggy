@@ -70,5 +70,5 @@ mockall = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

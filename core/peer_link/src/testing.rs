@@ -321,7 +321,11 @@ async fn serve<S: AsyncRead + AsyncWrite>(mut stream: S, state: Rc<State>, conne
                 eviction[client..client + 16].copy_from_slice(&request.header.client.to_le_bytes());
                 eviction
             }
-            answer => reply_frame(&request, answer),
+            Answer::Payload(_)
+            | Answer::Committed(..)
+            | Answer::Status(_)
+            | Answer::Rejected(_)
+            | Answer::Raw(_) => reply_frame(&request, answer),
         };
         if stream.write_all(frame).await.0.is_err() || stream.flush().await.is_err() {
             return;

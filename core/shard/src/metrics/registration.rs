@@ -24,7 +24,6 @@ impl ShardMetrics {
     /// `[http.metrics]` scrape encodes it. Names are registered without the
     /// `_total` suffix; the prometheus text exposition appends it for
     /// counters.
-    #[allow(clippy::too_many_lines)]
     pub fn register(&self, registry: &mut Registry) {
         registry.register(
             "client_sockets_delegated",
@@ -42,6 +41,41 @@ impl ShardMetrics {
         self.deferred_polls.register(registry);
         self.link_pulls.register(registry);
         self.link_holds.register(registry);
+        self.register_partition_io(registry);
+
+        registry.register(
+            "frame_drops",
+            "frames shed instead of delivered, by frame class and refusal reason",
+            self.frame_drops.total.clone(),
+        );
+        self.register_reconciles(registry);
+        self.register_chain_and_verify(registry);
+        self.register_partition_states(registry);
+        self.register_fresh_objects(registry);
+        self.register_orphans(registry);
+        self.register_long_term(registry);
+        registry.register(
+            "retirement_debts_paid",
+            "retirement debts this node paid as a partition primary",
+            self.retirement_debts_paid_total.clone(),
+        );
+        self.register_partition_frames(registry);
+        self.register_replication(registry);
+        self.register_client_requests(registry);
+        self.register_fresh_uploads(registry);
+        registry.register(
+            "pump_tick_lateness_seconds",
+            "how late each consensus tick of the message pump ran after its timer was due",
+            self.pump_tick_lateness.clone(),
+        );
+        self.register_remote_reads(registry);
+        self.register_object_store(registry);
+        self.register_geo_manifests(registry);
+        self.register_geo_copies(registry);
+        self.register_geo_positions(registry);
+    }
+
+    fn register_partition_io(&self, registry: &mut Registry) {
         registry.register(
             "partition_io_capacity",
             "configured partition file-job slots per shard",
@@ -87,12 +121,9 @@ impl ShardMetrics {
             "partition file jobs that exceeded their completion deadline",
             self.partition_io_timeouts.clone(),
         );
+    }
 
-        registry.register(
-            "frame_drops",
-            "frames shed instead of delivered, by frame class and refusal reason",
-            self.frame_drops.total.clone(),
-        );
+    fn register_reconciles(&self, registry: &mut Registry) {
         registry.register(
             "partitions_materialised",
             "partitions materialised by the reconciliation loop",
@@ -129,6 +160,9 @@ impl ShardMetrics {
              history diverged",
             self.partition_applied_divergences_total.clone(),
         );
+    }
+
+    fn register_chain_and_verify(&self, registry: &mut Registry) {
         registry.register(
             "partition_chain_rebuilds",
             "tiered partitions whose lost segment chain was rebuilt from the object store",
@@ -174,6 +208,9 @@ impl ShardMetrics {
              from the partition's record",
             self.partition_stored_segments_diverged.clone(),
         );
+    }
+
+    fn register_partition_states(&self, registry: &mut Registry) {
         registry.register(
             "partitions_untrusted_log",
             "partitions electing on a log that may lack acknowledged ops; a view starts only \
@@ -233,6 +270,9 @@ impl ShardMetrics {
              over the tiered partitions this shard leads",
             self.partition_segment_upload_lag_seconds.clone(),
         );
+    }
+
+    fn register_fresh_objects(&self, registry: &mut Registry) {
         registry.register(
             "fresh_objects",
             "fresh objects of this replica that its last sweep listed; fewer than the store \
@@ -284,6 +324,9 @@ impl ShardMetrics {
             "fresh objects this replica deleted",
             self.fresh_objects_deleted_total.clone(),
         );
+    }
+
+    fn register_orphans(&self, registry: &mut Registry) {
         registry.register(
             "orphan_sweeps",
             "sweeps of the object store root that listed every key of it for the objects of \
@@ -315,6 +358,9 @@ impl ShardMetrics {
              the store identity object was not the claim they expected",
             self.orphan_identity_skips_total.clone(),
         );
+    }
+
+    fn register_long_term(&self, registry: &mut Registry) {
         registry.register(
             "partition_long_term_rewrite_lag_messages",
             "most messages one partition this shard leads committed that no long-term \
@@ -374,11 +420,9 @@ impl ShardMetrics {
              tiered_storage.long_term_backlog_limit",
             self.partition_long_term_delayed_sends_total.clone(),
         );
-        registry.register(
-            "retirement_debts_paid",
-            "retirement debts this node paid as a partition primary",
-            self.retirement_debts_paid_total.clone(),
-        );
+    }
+
+    fn register_partition_frames(&self, registry: &mut Registry) {
         registry.register(
             "partition_frames_rejected_stale",
             "parked frames rejected for a dead incarnation; non-zero is a caught anomaly",
@@ -426,6 +470,9 @@ impl ShardMetrics {
             "replicated prepares dropped out of order by a backup's gap check",
             self.partition_prepare_gap_drops_total.clone(),
         );
+    }
+
+    fn register_replication(&self, registry: &mut Registry) {
         registry.register(
             "replica_socket_reads",
             "completed socket reads on this shard's plaintext replica links",
@@ -502,6 +549,9 @@ impl ShardMetrics {
              metadata op in time",
             self.partition_request_frontier_refusals_total.clone(),
         );
+    }
+
+    fn register_client_requests(&self, registry: &mut Registry) {
         registry.register(
             "client_requests_denied_queue_full",
             "client requests denied retryable because that client's request queue was full",
@@ -531,6 +581,9 @@ impl ShardMetrics {
              ready to the end of that wait",
             self.readiness_push_to_fire.clone(),
         );
+    }
+
+    fn register_fresh_uploads(&self, registry: &mut Registry) {
         registry.register(
             "fresh_uploads",
             "fresh objects this shard stored for the partitions that place their batches",
@@ -611,11 +664,9 @@ impl ShardMetrics {
              object to carry it",
             self.fresh_proof_lag_seconds.clone(),
         );
-        registry.register(
-            "pump_tick_lateness_seconds",
-            "how late each consensus tick of the message pump ran after its timer was due",
-            self.pump_tick_lateness.clone(),
-        );
+    }
+
+    fn register_remote_reads(&self, registry: &mut Registry) {
         registry.register(
             "remote_read_block_hits",
             "blocks of objects in the object store that polls took from the read cache",
@@ -677,6 +728,9 @@ impl ShardMetrics {
              limit",
             self.remote_read_limit_evictions_total.clone(),
         );
+    }
+
+    fn register_object_store(&self, registry: &mut Registry) {
         registry.register(
             "object_store_identity_verified",
             "1 while this node passes the store identity check of tiered storage, so it runs uploads and object deletes",
@@ -688,6 +742,9 @@ impl ShardMetrics {
             self.object_store_unreachable.clone(),
         );
         self.tier_store.register(registry);
+    }
+
+    fn register_geo_manifests(&self, registry: &mut Registry) {
         registry.register(
             "geo_peer_identity_verified",
             "1 while this node reads the geo peer: a check verified the cluster that owns its root",
@@ -758,6 +815,9 @@ impl ShardMetrics {
             "How long the furthest behind shadow partition on this shard has been behind the geo peer's manifest",
             self.geo_shadow_manifest_lag_seconds.clone(),
         );
+    }
+
+    fn register_geo_copies(&self, registry: &mut Registry) {
         registry.register(
             "geo_peer_copied_segments",
             "Segments of the geo peer that the copies here stored in this cluster's own store",
@@ -808,6 +868,9 @@ impl ShardMetrics {
             "Segments that the shadow partitions here list and their copies do not hold yet",
             self.geo_peer_copy_behind_segments.clone(),
         );
+    }
+
+    fn register_geo_positions(&self, registry: &mut Registry) {
         registry.register(
             "geo_peer_position_requests",
             "Listings and reads of the geo peer's consumer group positions that this shard sent to its store",

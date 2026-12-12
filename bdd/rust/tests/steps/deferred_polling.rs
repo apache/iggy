@@ -84,7 +84,6 @@ pub async fn given_stream_with_topic(
     world.last_stream_name = Some(stream.name);
     world.last_topic_id = Some(topic.id);
     world.last_topic_name = Some(topic.name);
-    world.last_topic_partitions = Some(partitions);
 }
 
 #[when(

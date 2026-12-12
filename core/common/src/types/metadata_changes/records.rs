@@ -30,12 +30,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::str::FromStr;
 
-/// Public options of a resource after a change, as the read routes return
-/// them, or a marker for stored critical state this build cannot read. A
-/// mirror keeps its previous values for an unreadable resource.
-#[derive(Debug, Clone, PartialEq)]
+/// Public options of a resource after a change.
+///
+/// They are the options as the read routes return them, or a marker for
+/// stored critical state this build cannot read. A mirror keeps its previous
+/// values for an unreadable resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataOptions {
+    /// Options that this build can read.
     Readable(ResourceOptions),
+    /// The stored options hold critical state that this build cannot read.
     Unreadable,
 }
 
@@ -51,7 +55,9 @@ pub struct MetadataRawJson(Box<RawValue>);
 /// and the body fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetadataChangeRecord {
+    /// Metadata op that produced the record.
     pub op: u64,
+    /// Index of the record among the records of `op`, from 0.
     pub ordinal: u32,
     /// Prepare checksum of `op`.
     pub checksum: u128,
@@ -59,43 +65,71 @@ pub struct MetadataChangeRecord {
     pub timestamp: u64,
     /// The acting user, absent for server actions.
     pub actor_user_id: Option<u32>,
+    /// The typed body, which also gives the group and kind.
     pub change: MetadataChange,
 }
 
 /// The typed body of a change record.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataChange {
+    /// A stream was created.
     StreamCreated(MetadataStreamChange),
+    /// A stream's name or options changed.
     StreamUpdated(MetadataStreamChange),
+    /// A stream was deleted.
     StreamDeleted(MetadataStreamDeleted),
+    /// A topic was created.
     TopicCreated(MetadataTopicChange),
+    /// A topic's name or options changed.
     TopicUpdated(MetadataTopicChange),
+    /// A topic was deleted.
     TopicDeleted(MetadataTopicDeleted),
+    /// Partitions were added to or removed from a topic.
     PartitionsChanged(MetadataPartitionsChanged),
+    /// A consumer group was created.
     ConsumerGroupCreated(MetadataConsumerGroupCreated),
+    /// A consumer group was deleted.
     ConsumerGroupDeleted(MetadataConsumerGroupDeleted),
+    /// A client joined a consumer group.
     ConsumerGroupMemberJoined(MetadataMemberJoined),
+    /// A member left a consumer group.
     ConsumerGroupMemberLeft(MetadataMemberLeft),
+    /// A consumer group partition moved to another member or to none.
     ConsumerGroupPartitionHandedOver(MetadataPartitionHandedOver),
+    /// A user was created.
     UserCreated(MetadataUserChange),
+    /// A user's name, status, permissions or options changed.
     UserUpdated(MetadataUserChange),
+    /// A user was deleted.
     UserDeleted(MetadataUserIdentity),
+    /// A user's password changed. The record holds no password.
     UserPasswordChanged(MetadataUserIdentity),
+    /// A user's permission set changed.
     UserPermissionsUpdated(MetadataUserPermissionsUpdated),
+    /// A personal access token was created.
     PersonalAccessTokenCreated(MetadataTokenChange),
+    /// A personal access token was removed.
     PersonalAccessTokenDeleted(MetadataTokenDeleted),
+    /// A login registered a client session.
     SessionRegistered(MetadataSession),
+    /// A client session was closed.
     SessionClosed(MetadataSessionClosed),
     /// A binary record of a group or kind this build does not know.
     Unknown {
+        /// Group code of the record.
         group: u8,
+        /// Kind code of the record.
         kind: u8,
+        /// The body in the layout of `kind`, as received.
         body: Bytes,
     },
     /// A JSON record of a group or kind this build does not know, kept whole.
     UnknownJson {
+        /// Value of the record's `group` field.
         group: String,
+        /// Value of the record's `kind` field.
         kind: String,
+        /// The whole record object.
         body: MetadataRawJson,
     },
 }
@@ -103,84 +137,130 @@ pub enum MetadataChange {
 /// One current state item.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataCurrentItem {
+    /// A stream as it is now.
     Stream(MetadataStreamChange),
+    /// A topic as it is now, without its partition count.
     Topic(MetadataTopicItem),
+    /// The partition count of a topic.
     Partitions(MetadataPartitionsItem),
+    /// A consumer group.
     ConsumerGroup(MetadataConsumerGroupItem),
+    /// A consumer group member with its assigned partitions.
     ConsumerGroupMember(MetadataMemberItem),
+    /// A user as it is now.
     User(MetadataUserChange),
+    /// A personal access token.
     PersonalAccessToken(MetadataTokenChange),
+    /// A registered client session.
     Session(MetadataSession),
     /// A binary item of a group this build does not know.
     Unknown {
+        /// Group code of the item.
         group: u8,
+        /// The body in the layout of `group`, as received.
         body: Bytes,
     },
     /// A JSON item of a group this build does not know, kept whole.
     UnknownJson {
+        /// Value of the item's `group` field.
         group: String,
+        /// The whole item object.
         body: MetadataRawJson,
     },
 }
 
 /// A stream after a create or update, and a `streams` item.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "StreamChangeJson", try_from = "StreamChangeJson")]
 pub struct MetadataStreamChange {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Creation time of the stream in microseconds.
     pub created_at: u64,
+    /// Stream name after the change, or the current name in an item.
     pub name: String,
+    /// Public options of the stream.
     pub options: MetadataOptions,
 }
 
 /// A removed stream. `requested_op` is the op of a deferred delete's request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataStreamDeleted {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Creation time of the stream in microseconds.
     pub created_at: u64,
+    /// Name of the stream when it was deleted.
     pub name: String,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_op: Option<u64>,
 }
 
 /// A topic after a create or update.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "TopicChangeJson", try_from = "TopicChangeJson")]
 pub struct MetadataTopicChange {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Topic name after the change.
     pub name: String,
+    /// Partitions of the topic after the change.
     pub partitions_count: u32,
+    /// Public options of the topic.
     pub options: MetadataOptions,
 }
 
 /// A `topics` item. Partition counts travel as `partitions` items.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "TopicItemJson", try_from = "TopicItemJson")]
 pub struct MetadataTopicItem {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Current topic name.
     pub name: String,
+    /// Public options of the topic.
     pub options: MetadataOptions,
 }
 
 /// A removed topic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataTopicDeleted {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Creation time of the topic in microseconds.
     pub created_at: u64,
+    /// Name of the topic when it was deleted.
     pub name: String,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_op: Option<u64>,
 }
@@ -189,12 +269,20 @@ pub struct MetadataTopicDeleted {
 /// ascending, and is empty on create.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataPartitionsChanged {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Partitions of the topic after the change.
     pub partitions_count: u32,
+    /// Ids of the removed partitions, strictly ascending. Empty when partitions were added.
     pub removed_partition_ids: Vec<u32>,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_op: Option<u64>,
 }
@@ -202,35 +290,56 @@ pub struct MetadataPartitionsChanged {
 /// A `partitions` item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataPartitionsItem {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Current partition count of the topic.
     pub partitions_count: u32,
 }
 
 /// A created consumer group with the topic's resulting group count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataConsumerGroupCreated {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Name of the consumer group, unique within the topic.
     pub name: String,
+    /// Consumer groups of the topic after the change.
     pub consumer_groups_count: u32,
 }
 
 /// A removed consumer group with the topic's resulting group count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataConsumerGroupDeleted {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Name of the consumer group, unique within the topic.
     pub name: String,
+    /// Consumer groups of the topic after the change.
     pub consumer_groups_count: u32,
+    /// Metadata op of the delete request when this record completes a deferred delete, else
+    /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_op: Option<u64>,
 }
@@ -238,11 +347,17 @@ pub struct MetadataConsumerGroupDeleted {
 /// A `consumer_groups` item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataConsumerGroupItem {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Name of the consumer group, unique within the topic.
     pub name: String,
 }
 
@@ -250,30 +365,48 @@ pub struct MetadataConsumerGroupItem {
 /// handover installs them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataMemberJoined {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Member id within the group.
     pub member_id: u32,
+    /// Consensus client id of the member.
     #[serde(with = "hex_u128")]
     pub client_id: u128,
+    /// Members of the group after the change.
     pub members_count: u32,
+    /// Partitions assigned to the member, strictly ascending.
     pub partition_ids: Vec<u32>,
 }
 
 /// A member that left the group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataMemberLeft {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Member id within the group.
     pub member_id: u32,
+    /// Consensus client id of the member.
     #[serde(with = "hex_u128")]
     pub client_id: u128,
+    /// Members of the group after the change.
     pub members_count: u32,
+    /// Why the member was removed.
     pub reason: MetadataMemberLeftReason,
 }
 
@@ -281,12 +414,19 @@ pub struct MetadataMemberLeft {
 /// member left.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataPartitionHandedOver {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Partition that changed owner.
     pub partition_id: u32,
+    /// Member that owns the partition now, `None` when the last member left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_id: Option<u32>,
 }
@@ -294,44 +434,66 @@ pub struct MetadataPartitionHandedOver {
 /// A `consumer_group_members` item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataMemberItem {
+    /// Numeric stream id. A deleted stream's id can be reused.
     pub stream_id: u32,
+    /// Metadata op that created the stream. It tells apart streams that reused one id.
     pub stream_created_op: u64,
+    /// Numeric topic id within the stream. A deleted topic's id can be reused.
     pub topic_id: u32,
+    /// Metadata op that created the topic. It tells apart topics that reused one id.
     pub topic_created_op: u64,
+    /// Numeric consumer group id within the topic.
     pub group_id: u32,
+    /// Member id within the group.
     pub member_id: u32,
+    /// Consensus client id of the member.
     #[serde(with = "hex_u128")]
     pub client_id: u128,
+    /// Partitions assigned to the member, strictly ascending.
     pub partition_ids: Vec<u32>,
 }
 
 /// A user after a create or update, and a `users` item.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "UserChangeJson", try_from = "UserChangeJson")]
 pub struct MetadataUserChange {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Username after the change, or the current one in an item.
     pub username: String,
+    /// Account status. An inactive user cannot log in.
     pub status: UserStatus,
+    /// Permission set, `None` when the user has none.
     pub permissions: Option<Permissions>,
+    /// Public options of the user.
     pub options: MetadataOptions,
 }
 
 /// A deleted user, or one whose password changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataUserIdentity {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Username when the change happened.
     pub username: String,
 }
 
 /// A user's public permission set after a change.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataUserPermissionsUpdated {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Username when the change happened.
     pub username: String,
+    /// The new permission set, `None` when the user has none.
     pub permissions: Option<Permissions>,
+    /// Why the set changed.
     pub reason: MetadataPermissionsUpdatedReason,
 }
 
@@ -339,9 +501,13 @@ pub struct MetadataUserPermissionsUpdated {
 /// `expiry` in microseconds is absent for a token that never expires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataTokenChange {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Token name, unique among the tokens of its user.
     pub name: String,
+    /// Expiry timestamp in microseconds, `None` for a token that never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry: Option<u64>,
 }
@@ -349,30 +515,43 @@ pub struct MetadataTokenChange {
 /// A removed personal access token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataTokenDeleted {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Token name, unique among the tokens of its user.
     pub name: String,
+    /// Why the token was removed.
     pub reason: MetadataTokenDeletedReason,
 }
 
 /// A registered session, and a `sessions` item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataSession {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Consensus client id of the session.
     #[serde(with = "hex_u128")]
     pub client_id: u128,
+    /// Session epoch, the commit op of the `Register` that created the session.
     pub session: u64,
 }
 
 /// A closed session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataSessionClosed {
+    /// Numeric user id. A deleted user's id can be reused.
     pub user_id: u32,
+    /// Creation time of the user in microseconds. It tells apart users that reused one id.
     pub user_created_at: u64,
+    /// Consensus client id of the session.
     #[serde(with = "hex_u128")]
     pub client_id: u128,
+    /// Session epoch, the commit op of the `Register` that created the session.
     pub session: u64,
+    /// Why the session was closed.
     pub reason: MetadataSessionClosedReason,
 }
 
@@ -533,7 +712,7 @@ struct RecordEnvelopeJson {
 }
 
 #[derive(Serialize)]
-struct RecordJson<'a, B: Serialize> {
+struct RecordJson<'a, B> {
     op: u64,
     ordinal: u32,
     #[serde(with = "hex_u128")]
@@ -569,7 +748,7 @@ struct ItemEnvelopeJson {
 }
 
 #[derive(Serialize)]
-struct ItemJson<'a, B: Serialize> {
+struct ItemJson<'a, B> {
     group: &'a str,
     #[serde(flatten)]
     body: &'a B,
@@ -582,7 +761,7 @@ struct UnknownItemJson {
 }
 
 impl MetadataChangeRecord {
-    fn envelope<'a, B: Serialize>(
+    const fn envelope<'a, B: Serialize>(
         &self,
         group: &'a str,
         kind: &'a str,
@@ -969,6 +1148,11 @@ impl TryFrom<UserChangeJson> for MetadataUserChange {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::{GlobalPermissions, HeaderKey, HeaderValue, OptionValue, StreamPermissions};

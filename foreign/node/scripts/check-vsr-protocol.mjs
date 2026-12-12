@@ -317,8 +317,8 @@ for (const [name, value] of rustOperations)
   );
 
 const protocolVersion =
-  rustProtocolVersion.match(/pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version\(([0-9]+), ([0-9]+), ([0-9]+)\);/);
-assert.ok(protocolVersion, 'binary protocol wire version is missing');
+  rustProtocolVersion.match(/pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version\(([0-9]+), ([0-9]+), ([0-9]+)\);/);
+assert.ok(protocolVersion, 'placement status protocol version is missing');
 const nodePackedVersion = nodeRegister.match(
   /export const IGGY_PROTOCOL_VERSION =\s*\(([0-9]+) << 20\) \| \(([0-9]+) << 10\) \| ([0-9]+);/
 );
@@ -326,7 +326,7 @@ assert.ok(nodePackedVersion, 'Node packed protocol version source changed');
 assert.deepEqual(
   [Number(nodePackedVersion[1]), Number(nodePackedVersion[2]), Number(nodePackedVersion[3])],
   [Number(protocolVersion[1]), Number(protocolVersion[2]), Number(protocolVersion[3])],
-  'Node protocol major.minor.patch differs from the Rust wire version'
+  'Node protocol major.minor.patch differs from the Rust placement status protocol'
 );
 
 console.log('Node VSR protocol mirror matches Rust sources');

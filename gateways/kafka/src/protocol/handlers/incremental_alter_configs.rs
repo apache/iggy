@@ -55,7 +55,7 @@ use crate::protocol::handlers::{
     unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_INCREMENTAL_ALTER_CONFIGS,
     min_version: 0,
     max_version: 1,
@@ -66,6 +66,11 @@ const API_NAME: &str = "IncrementalAlterConfigs";
 /// Kafka's own text for a topic that more than one resource of the request names.
 const DUPLICATE_RESOURCE: &str = "Each resource must appear at most once.";
 
+/// Answers one `IncrementalAlterConfigs` request: applies each operation to the stored settings of
+/// the named topic.
+///
+/// A `principal` without Iggy's `manage_topics` is refused every resource. `None`, on a listener
+/// that authenticates no one, is not checked.
 pub async fn handle(
     state: &GatewayState,
     principal: Option<&AuthenticatedPrincipal>,
@@ -286,7 +291,7 @@ async fn alter_one(
         return resource_error(resource, code, message);
     }
 
-    let topic = match cache.lookup(bridge, name, deadline, API_NAME).await {
+    let snapshot = match cache.lookup(bridge, name, deadline, API_NAME).await {
         TopicLoad::Found(topic) => *topic,
         TopicLoad::Missing => {
             return resource_error(resource, ERROR_UNKNOWN_TOPIC_OR_PARTITION, None);
@@ -300,7 +305,7 @@ async fn alter_one(
         }
     };
 
-    let update = match plan_incremental(&ops, &topic, &alter.context) {
+    let update = match plan_incremental(&ops, &snapshot, &alter.context) {
         Ok(update) => update,
         Err(fault) => {
             return resource_error(

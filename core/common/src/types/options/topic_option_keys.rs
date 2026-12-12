@@ -29,6 +29,8 @@ pub const MAX_TOPIC_SIZE: &str = "max_topic_size";
 pub const SEGMENT_SIZE: &str = "segment_size";
 /// Message completion policy: `String`, either `replicated` or `persisted`.
 pub const DURABILITY: &str = "durability";
+/// Completion policy of explicit consumer offset stores and deletes:
+/// `String`, either `replicated` or `persisted`.
 pub const CONSUMER_OFFSET_DURABILITY: &str = "consumer_offset_durability";
 /// Immutable partition-set policy: `String`, either `mutable` or `fixed`.
 pub const PARTITION_RESIZE_POLICY: &str = "partition_resize_policy";
@@ -40,9 +42,10 @@ pub const MESSAGES_REQUIRED_TO_SAVE: &str = "messages_required_to_save";
 /// whichever threshold trips first flushes.
 pub const SIZE_OF_MESSAGES_REQUIRED_TO_SAVE: &str = "size_of_messages_required_to_save";
 /// Reserve the segment's bytes up front on a filesystem that supports it:
-/// `Bool`, or the strings `true` / `false`. Pairs with
-/// [`SEGMENT_SIZE`] -- preallocation reserves exactly that much, so
-/// the two only make sense decided together.
+/// `Bool`, or the strings `true` / `false`.
+///
+/// Pairs with [`SEGMENT_SIZE`] -- preallocation reserves exactly that much,
+/// so the two only make sense decided together.
 pub const PREALLOCATE_SEGMENTS: &str = "preallocate_segments";
 /// Nodes that store each partition: `Uint32`, create-only. Bounded by
 /// [`super::MAX_REPLICATION_FACTOR`] and the cluster's node count.
@@ -58,7 +61,9 @@ pub const TIERED_STORAGE: &str = "tiered_storage";
 /// long-term segments hold. At most a finite `message_expiry`.
 pub const LOCAL_RETENTION_AGE: &str = "local_retention_age";
 /// Topic-wide cap on the uploaded segments a tiered topic keeps on local
-/// disk, and on the segments a geo topic in `geo` or `geo_tiered` keeps
+/// disk.
+///
+/// It also caps the segments that a geo topic in `geo` or `geo_tiered` keeps
 /// there once its long-term segments hold them. At most a finite
 /// `max_topic_size`.
 pub const LOCAL_RETENTION_SIZE: &str = "local_retention_size";
@@ -70,8 +75,9 @@ pub const TOPIC_TYPE: &str = "topic_type";
 /// [`super::GeoMode`].
 pub const GEO_MODE: &str = "geo_mode";
 /// The longest time a send to a geo topic waits for its upload to start:
-/// `Uint64` micros or a humantime string, at most
-/// [`super::FRESH_UPLOAD_INTERVAL_MAX`]. Overrides `[tiered_storage]
+/// `Uint64` micros or a humantime string.
+///
+/// At most [`super::FRESH_UPLOAD_INTERVAL_MAX`]. Overrides `[tiered_storage]
 /// fresh_upload_interval`. This and the five durations below are only
 /// on a geo topic, where an update can change them but not reset them.
 pub const FRESH_UPLOAD_INTERVAL: &str = "fresh_upload_interval";
@@ -90,14 +96,17 @@ pub const POSITIONS_RESUME_TIMEOUT: &str = "positions_resume_timeout";
 /// partition, at least [`super::LONG_TERM_REWRITE_MAX_INTERVAL_MIN`].
 pub const LONG_TERM_REWRITE_MAX_INTERVAL: &str = "long_term_rewrite_max_interval";
 /// The bytes of what the topic's reads fetch from the object store that
-/// the nodes keep in memory, divided between its partitions: `Uint64` or
-/// a byte-size string, zero for none, otherwise at least
+/// the nodes keep in memory, divided between its partitions.
+///
+/// `Uint64` or a byte-size string, zero for none, otherwise at least
 /// [`super::TOPIC_READ_CACHE_SIZE_MIN`]. Overrides `[tiered_storage]
 /// read_cache_size`. On every topic type, where an update can change it
 /// but not reset it.
 pub const READ_CACHE_SIZE: &str = "read_cache_size";
 /// The most bytes that readahead fetches in front of a sequential reader
-/// of the topic, zero for none, otherwise at least
-/// [`super::TOPIC_READ_AHEAD_MIN`]. Overrides `[tiered_storage]
-/// read_ahead`, and changes as [`READ_CACHE_SIZE`] does.
+/// of the topic.
+///
+/// Zero for none, otherwise at least [`super::TOPIC_READ_AHEAD_MIN`].
+/// Overrides `[tiered_storage] read_ahead`, and changes as
+/// [`READ_CACHE_SIZE`] does.
 pub const READ_AHEAD: &str = "read_ahead";

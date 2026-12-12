@@ -82,6 +82,11 @@ impl Sharding for BalancedSharding {
 pub struct OrderedSharding;
 
 impl Sharding for OrderedSharding {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the hash only picks a shard, and the low bits that a 32-bit target keeps spread \
+                  the destinations as well"
+    )]
     fn pick_shard(
         &self,
         num_shards: usize,
@@ -145,6 +150,7 @@ impl ShardMessageWithPermit {
     /// Wraps `msg` with its previously acquired byte-budget permit.
     ///
     /// `bytes_permit` is `None` when the dispatcher's byte budget is unbounded.
+    #[must_use]
     pub fn new(msg: ShardMessage, bytes_permit: Option<OwnedSemaphorePermit>) -> Self {
         let size_bytes = msg.get_size_bytes().as_bytes_u64();
         Self {
@@ -204,6 +210,15 @@ pub struct Shard {
 
 impl Shard {
     /// Spawns the worker task described in the [`Shard`] type documentation.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the buffer collects sends across the turns of the worker loop, so it lives \
+                  until the loop ends"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "dispatch refuses a batch whose size does not fit a u32 before it queues the batch"
+    )]
     pub fn new(
         core: Arc<impl ProducerCoreBackend>,
         config: Arc<BackgroundConfig>,
@@ -261,7 +276,7 @@ impl Shard {
                             Err(_) => break,
                         }
                     }
-                    _ = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
+                    () = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
                         Self::flush_buffer(&core, &slots_permit, &mut buffer, &mut buffer_bytes, &err_sender).await;
                     }
                     _ = stop_rx.recv() => {
@@ -292,7 +307,7 @@ impl Shard {
                 && last
                     .size_bytes
                     .checked_add(message.size_bytes)
-                    .is_some_and(|size_bytes| size_bytes <= u32::MAX as u64)
+                    .is_some_and(|size_bytes| u32::try_from(size_bytes).is_ok())
             {
                 last.merge(message);
                 continue;
@@ -347,7 +362,9 @@ impl Shard {
                         messages: failed.clone(),
                         committed: committed.clone(),
                     };
-                    let _ = err_sender.send_async(ctx).await;
+                    // A send fails only when the error task is gone, and then no callback is
+                    // left to report to.
+                    let _: Option<()> = err_sender.send_async(ctx).await.ok();
                 } else {
                     error!("Background send failed. {error}");
                 }
@@ -379,6 +396,11 @@ impl Shard {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::significant_drop_tightening,
+    reason = "test code discards the results that it does not assert on and holds guards until its last check"
+)]
 mod tests {
     use super::*;
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};
@@ -491,7 +513,7 @@ mod tests {
             },
             None,
         );
-        first.size_bytes = u32::MAX as u64;
+        first.size_bytes = u64::from(u32::MAX);
         let mut second = ShardMessageWithPermit::new(
             ShardMessage {
                 stream,

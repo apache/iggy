@@ -349,7 +349,6 @@ const RENAMED_OP: u64 = CATALOG_OP + 1;
 /// A caught-up primary whose last root write failed after its rename. The
 /// root on disk is at [`RENAMED_OP`], and the record stays at
 /// [`CATALOG_OP`].
-#[allow(clippy::future_not_send)]
 async fn source_with_a_renamed_root() -> (tempfile::TempDir, ConsensusMetadata) {
     let (directory, source) = offering_replica();
     commit_catalog(&source.mux_stm);
@@ -561,7 +560,6 @@ const OFFER_TOO_LARGE: &str = "a state transfer offer holds more bytes than a re
 /// What `source` offers once its reference lists one made-up file for each
 /// of `payload_lens`, under the root that it records. No such file is on
 /// disk.
-#[allow(clippy::future_not_send)]
 async fn offer_of_listed_payloads(
     source: &ConsensusMetadata,
     payload_lens: &[u64],

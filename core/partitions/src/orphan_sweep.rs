@@ -150,6 +150,7 @@ impl ListedIncarnation {
 /// What a listing of the root found, by incarnation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootListing {
+    /// What the listing found of each incarnation, by its prefix.
     pub incarnations: BTreeMap<ObjectPrefix, ListedIncarnation>,
     /// The geo topic incarnations that have an object.
     pub topics: BTreeSet<TopicKey>,
@@ -165,7 +166,7 @@ impl RootListing {
             RootKey::Segment(prefix) | RootKey::Manifest(prefix) => (prefix, false),
             RootKey::LongTerm(prefix) => (prefix, true),
             RootKey::Topic(topic) => {
-                self.topics.insert(topic);
+                let _: bool = self.topics.insert(topic);
                 return;
             }
             RootKey::Meta => return,
@@ -180,7 +181,8 @@ impl RootListing {
             long_term,
             newest: object.last_modified,
         };
-        self.incarnations
+        let _: &mut ListedIncarnation = self
+            .incarnations
             .entry(prefix)
             .and_modify(|incarnation| incarnation.merge(&listed))
             .or_insert(listed);
@@ -189,7 +191,8 @@ impl RootListing {
     /// Take what another part of the same listing found.
     pub fn merge(&mut self, other: Self) {
         for (prefix, listed) in other.incarnations {
-            self.incarnations
+            let _: &mut ListedIncarnation = self
+                .incarnations
                 .entry(prefix)
                 .and_modify(|incarnation| incarnation.merge(&listed))
                 .or_insert(listed);
@@ -203,7 +206,10 @@ impl RootListing {
 /// goes on, `None` once the listing reached the last key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootPages {
+    /// What the job's part of the root holds.
     pub listing: RootListing,
+    /// The key the next job lists after, `None` once the listing reached the
+    /// last key.
     pub next: Option<String>,
 }
 
@@ -212,8 +218,11 @@ pub struct RootPages {
 /// cluster claimed the root, or took it over in a recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimStamp {
+    /// The uid of the cluster that the identity object names.
     pub cluster_uid: u128,
+    /// The etag of the identity object.
     pub etag: String,
+    /// When the store committed the identity object.
     pub claimed_at: SystemTime,
 }
 
@@ -282,10 +291,11 @@ impl SweepFindings {
         for (prefix, listed) in &listing.incarnations {
             match verdict(prefix, listed, &listing.topics, revision, &holds) {
                 Verdict::Orphan => {
-                    findings.orphans.insert(*prefix, *listed);
+                    let _: Option<ListedIncarnation> = findings.orphans.insert(*prefix, *listed);
                 }
                 Verdict::BeforeClaim => {
-                    findings.before_claim.insert(*prefix, listed.before_claim);
+                    let _: Option<usize> =
+                        findings.before_claim.insert(*prefix, listed.before_claim);
                 }
                 Verdict::Live | Verdict::AfterSnapshot | Verdict::Geo => {}
             }
@@ -306,6 +316,7 @@ impl SweepFindings {
 pub struct SweepStamp {
     /// The view of the metadata primary that ran the sweep.
     pub view: u32,
+    /// The claim of the root that the sweep read.
     pub claim: ClaimStamp,
 }
 
@@ -378,11 +389,13 @@ impl OrphanCandidates {
         *self = Self::default();
     }
 
+    /// Orphans that the last full sweep found.
     #[must_use]
     pub fn len(&self) -> usize {
         self.found.len()
     }
 
+    /// Whether the last full sweep found no orphan.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.found.is_empty()

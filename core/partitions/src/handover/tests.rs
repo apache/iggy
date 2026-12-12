@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use std::time::{Duration, Instant};
 
 use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, target_view_after};

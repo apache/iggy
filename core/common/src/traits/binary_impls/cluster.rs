@@ -18,11 +18,13 @@
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::cluster_metadata_from_wire;
 use crate::{
-    AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterIdentity,
-    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
-    EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition, PageQuery,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient,
+    ClusterIdentity, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation,
+    ClusterOperationSelector, EvacuateClusterNode, IggyError, MaintainClusterNode,
+    MoveClusterPartition, PageQuery, PromoteMetadataVoters, RedistributeClusterNodes,
+    RemoveMetadataVoter, ReplaceClusterNode,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -70,11 +72,12 @@ impl<B: BinaryClient> ClusterClient for B {
     async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let origin = WireName::new(origin).map_err(|_| IggyError::InvalidFormat)?;
-        self.send_raw_with_response(
-            RETIRE_GEO_ORIGIN_CODE,
-            RetireGeoOriginRequest { origin }.to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                RETIRE_GEO_ORIGIN_CODE,
+                RetireGeoOriginRequest { origin }.to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -171,6 +174,14 @@ impl<B: BinaryClient> ClusterClient for B {
     async fn promote_metadata_voters(
         &self,
         request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(request)).await
+    }
+
+    async fn activate_release(
+        &self,
+        request: &ActivateRelease,
     ) -> Result<ClusterMutation, IggyError> {
         fail_if_not_authenticated(self).await?;
         manage_cluster(self, &ManageClusterRequest::from(request)).await

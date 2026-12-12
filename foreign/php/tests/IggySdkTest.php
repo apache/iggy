@@ -148,6 +148,9 @@ final class IggySdkTest extends TestCase
             assert_same($streamName, $stream->name);
             assert_true($stream->id >= 0, 'expected non-negative stream id');
             self::assertEquals($stream, $created);
+
+            $client->deleteStream($streamName);
+            assert_null($client->getStream($streamName));
         } finally {
             cleanup_stream($client, $streamName);
         }

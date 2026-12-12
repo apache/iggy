@@ -97,11 +97,12 @@ impl TopicClient for HttpClient {
         topic_id: &Identifier,
         options: &TopicUpdateOptions,
     ) -> Result<(), IggyError> {
-        self.put(
-            &get_details_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
-            &options.to_update_body()?,
-        )
-        .await?;
+        let _: reqwest::Response = self
+            .put(
+                &get_details_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
+                &options.to_update_body()?,
+            )
+            .await?;
         Ok(())
     }
 
@@ -110,11 +111,12 @@ impl TopicClient for HttpClient {
         stream_id: &Identifier,
         topic_id: &Identifier,
     ) -> Result<(), IggyError> {
-        self.delete(&get_details_path(
-            &stream_id.as_cow_str(),
-            &topic_id.as_cow_str(),
-        ))
-        .await?;
+        let _: reqwest::Response = self
+            .delete(&get_details_path(
+                &stream_id.as_cow_str(),
+                &topic_id.as_cow_str(),
+            ))
+            .await?;
         self.send_contexts.invalidate_topic_discovery();
         Ok(())
     }

@@ -62,6 +62,7 @@ use iggy_common::{
 };
 use route_cache::RouteCache;
 use std::future::pending;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
@@ -70,8 +71,8 @@ use tracing::debug;
 
 mod route_cache;
 
-pub(crate) const MAX_DEFERRED_REQUESTS: usize = 64;
-pub(crate) const MAX_DEFERRED_REQUESTS_PER_CONSUMER: usize = 32;
+pub const MAX_DEFERRED_REQUESTS: usize = 64;
+pub const MAX_DEFERRED_REQUESTS_PER_CONSUMER: usize = 32;
 /// Route lookups in flight while [`OperationDriver::readiness_groups`] groups
 /// the partitions of a wait. After a move, each stale partition needs one, so
 /// a primary that held 333 of 1000 partitions on 3 nodes costs 21 round trips
@@ -83,14 +84,14 @@ tokio::task_local! {
     pub(crate) static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
 }
 
-pub(crate) use route_cache::PartitionKey;
+pub use route_cache::PartitionKey;
 
-pub(crate) use iggy_common::{
+pub use iggy_common::{
     binary_operation_deadline as operation_deadline, with_binary_deadline as with_deadline,
 };
 
 /// Readiness fanout and fetches share the consumer's wire admission limit.
-pub(crate) struct DeferredLease<'a> {
+pub struct DeferredLease<'a> {
     _client: SemaphorePermit<'a>,
     _consumer: Option<OwnedSemaphorePermit>,
 }
@@ -127,7 +128,7 @@ impl<'a> DeferredLease<'a> {
 
 /// Where a binary client sends one request.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RequestTarget<'a> {
+pub enum RequestTarget<'a> {
     Metadata,
     Partition(PartitionTarget<'a>),
     /// The replica the caller chose.
@@ -136,7 +137,7 @@ pub(crate) enum RequestTarget<'a> {
 
 /// A partition request as its caller spelled the partition.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PartitionTarget<'a> {
+pub struct PartitionTarget<'a> {
     pub(crate) stream_id: &'a Identifier,
     pub(crate) topic_id: &'a Identifier,
     pub(crate) partition_id: u32,
@@ -147,7 +148,7 @@ pub(crate) struct PartitionTarget<'a> {
 
 /// Sends the requests of one client over its replica links.
 #[derive(Debug)]
-pub(crate) struct OperationDriver {
+pub struct OperationDriver {
     session: Arc<SessionOwner>,
     links: ReplicaLinks,
     routes: Mutex<RouteCache>,
@@ -165,11 +166,11 @@ impl OperationDriver {
         }
     }
 
-    pub(crate) fn links(&self) -> &ReplicaLinks {
+    pub(crate) const fn links(&self) -> &ReplicaLinks {
         &self.links
     }
 
-    pub(crate) fn session(&self) -> &Arc<SessionOwner> {
+    pub(crate) const fn session(&self) -> &Arc<SessionOwner> {
         &self.session
     }
 
@@ -331,9 +332,9 @@ impl OperationDriver {
                 .push(partition_id);
         }
         let mut groups = Vec::with_capacity(endpoints.len());
-        for partitions in endpoints.into_values() {
+        for replica_partitions in endpoints.into_values() {
             groups.extend(
-                partitions
+                replica_partitions
                     .chunks(MAX_PARTITIONS_PER_REQUEST as usize)
                     .map(<[u32]>::to_vec),
             );
@@ -675,6 +676,10 @@ impl OperationDriver {
 
     /// One attempt of `call`, from the choice of its replica to its reply.
     /// The call started in the session epoch `started`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lane ticket moves into the call, which holds it until the call ends"
+    )]
     async fn attempt(&self, call: &mut Call, started: SessionEpoch) -> Result<Bytes, Next> {
         match self.stopped() {
             Some(IggyError::ClientShutdown) => return Err(Next::Fail(IggyError::ClientShutdown)),
@@ -749,63 +754,12 @@ impl OperationDriver {
             .await;
         let sent = *ticket.sent_flag();
         let result = match result {
-            Ok(reply) => match decode_reply_for(&request, &reply.header, reply.body) {
-                Ok(outcome) => {
-                    if request.operation == Operation::NonReplicated
-                        && self.session.epoch().lineage != started.lineage
-                    {
-                        if call.fetch.is_some()
-                            && let Ok(body) = &outcome.result
-                        {
-                            // Caller isolation still rejects the call, but a received
-                            // table proves which progress lanes can reopen.
-                            call.accept_fetch_reply(body).map_err(Next::Fail)?;
-                        } else {
-                            // Progress polls can move a cursor without a replayable receipt.
-                            call.uncertain |= call.committing()
-                                && outcome.result.as_ref().is_err_and(fetch_error_is_uncertain);
-                            call.uncertain |= call.progress_poll
-                                && matches!(
-                                    &outcome.result,
-                                    Ok(_) | Err(IggyError::TransientNotCommitted)
-                                );
-                        }
-                        return Err(Next::Fail(IggyError::Unauthenticated));
-                    }
-                    self.session.observe_metadata_reply(&reply.header);
-                    call.reply_commit = reply_commit(&reply.header);
-                    let bound = self.session.epoch().bound;
-                    close_if_detached(&hop.link, &outcome.result, bound);
-                    if outcome.committed && call.uncertain {
-                        return match outcome.result {
-                            Ok(body) => self.signed_in(call, &hop, body).await,
-                            Err(error) => Err(Next::Committed(error)),
-                        };
-                    }
-                    if bound
-                        && request.operation == Operation::NonReplicated
-                        && !call.committing_fetch()
-                        && !is_sign_in(call.code)
-                        && outcome.result == Err(IggyError::Unauthenticated)
-                    {
-                        // A detached link refused the read before admission.
-                        Err(IggyError::TransientNotAccepted)
-                    } else if call.uncertain
-                        && !matches!(
-                            request.operation,
-                            Operation::NonReplicated | Operation::Register | Operation::Logout
-                        )
-                        && outcome.result.is_ok()
-                    {
-                        Err(IggyError::TransientNotCommitted)
-                    } else {
-                        outcome.result
-                    }
-                }
-                Err(_) => {
-                    hop.link.close();
-                    Err(IggyError::Disconnected)
-                }
+            Ok(reply) => match self
+                .reply_result(call, &hop, &request, reply, started.lineage)
+                .await
+            {
+                ControlFlow::Break(done) => return done,
+                ControlFlow::Continue(reply_result) => reply_result,
             },
             // A detached link can still belong to a live session. Its next bind
             // decides whether the frozen request can be replayed safely.
@@ -825,13 +779,85 @@ impl OperationDriver {
         self.settle(call, &hop, result, sent).await
     }
 
+    /// The result of the reply to an attempt that started in `lineage`. `Break` ends the
+    /// attempt with its value, `Continue` goes on to [`Self::settle`].
+    async fn reply_result(
+        &self,
+        call: &mut Call,
+        hop: &Hop,
+        request: &RequestHeader,
+        reply: Reply,
+        lineage: u64,
+    ) -> ControlFlow<Result<Bytes, Next>, Result<Bytes, IggyError>> {
+        let Ok(outcome) = decode_reply_for(request, &reply.header, reply.body) else {
+            hop.link.close();
+            return ControlFlow::Continue(Err(IggyError::Disconnected));
+        };
+        if request.operation == Operation::NonReplicated && self.session.epoch().lineage != lineage
+        {
+            if call.fetch.is_some()
+                && let Ok(body) = &outcome.result
+            {
+                // Caller isolation still rejects the call, but a received
+                // table proves which progress lanes can reopen.
+                if let Err(error) = call.accept_fetch_reply(body) {
+                    return ControlFlow::Break(Err(Next::Fail(error)));
+                }
+            } else {
+                // Progress polls can move a cursor without a replayable receipt.
+                call.uncertain |= call.committing()
+                    && outcome.result.as_ref().is_err_and(fetch_error_is_uncertain);
+                call.uncertain |= call.progress_poll
+                    && matches!(
+                        &outcome.result,
+                        Ok(_) | Err(IggyError::TransientNotCommitted)
+                    );
+            }
+            return ControlFlow::Break(Err(Next::Fail(IggyError::Unauthenticated)));
+        }
+        self.session.observe_metadata_reply(&reply.header);
+        call.reply_commit = reply_commit(&reply.header);
+        let bound = self.session.epoch().bound;
+        close_if_detached(&hop.link, &outcome.result, bound);
+        if outcome.committed && call.uncertain {
+            return ControlFlow::Break(match outcome.result {
+                Ok(body) => self.signed_in(call, hop, body).await,
+                Err(error) => Err(Next::Committed(error)),
+            });
+        }
+        ControlFlow::Continue(
+            if bound
+                && request.operation == Operation::NonReplicated
+                && !call.committing_fetch()
+                && !is_sign_in(call.code)
+                && outcome.result == Err(IggyError::Unauthenticated)
+            {
+                // A detached link refused the read before admission.
+                Err(IggyError::TransientNotAccepted)
+            } else if call.uncertain
+                && !matches!(
+                    request.operation,
+                    Operation::NonReplicated | Operation::Register | Operation::Logout
+                )
+                && outcome.result.is_ok()
+            {
+                Err(IggyError::TransientNotCommitted)
+            } else {
+                outcome.result
+            },
+        )
+    }
+
     /// The error of a call on a client without a link or a retrying slot.
     /// Only a keepalive or a connect brings it back, so the call fails now.
     fn stopped(&self) -> Option<IggyError> {
         match self.links.state() {
             ClientState::Shutdown => Some(IggyError::ClientShutdown),
             ClientState::Disconnected => Some(IggyError::NotConnected),
-            _ => None,
+            ClientState::Connecting
+            | ClientState::Connected
+            | ClientState::Authenticating
+            | ClientState::Authenticated => None,
         }
     }
 
@@ -863,8 +889,8 @@ impl OperationDriver {
         {
             return Err(Next::Fail(IggyError::Unauthenticated));
         }
-        let mut epoch = self.session.subscribe_epoch();
-        let ready = epoch.wait_for(|epoch| {
+        let mut epochs = self.session.subscribe_epoch();
+        let ready = epochs.wait_for(|epoch| {
             epoch.lineage != started.lineage
                 || epoch.bound
                 || (requires_session && !epoch.sign_in_owed)
@@ -991,18 +1017,20 @@ impl OperationDriver {
                 // its own, so a committing poll enters its lane as a fetch
                 // target does. A fetch that commits nothing guards only the
                 // stored offsets that its `Next` targets read.
-                let partitions: Vec<_> = match &call.fetch {
-                    Some(request) => request
-                        .targets
-                        .iter()
-                        .filter(|target| {
-                            request.auto_commit
-                                || target.strategy.kind == WirePollingStrategy::next().kind
-                        })
-                        .map(|target| (target.partition_id, target.incarnation))
-                        .collect(),
-                    None => vec![(call.partition_id(), context.incarnation)],
-                };
+                let partitions: Vec<_> = call.fetch.as_ref().map_or_else(
+                    || vec![(call.partition_id(), context.incarnation)],
+                    |request| {
+                        request
+                            .targets
+                            .iter()
+                            .filter(|target| {
+                                request.auto_commit
+                                    || target.strategy.kind == WirePollingStrategy::next().kind
+                            })
+                            .map(|target| (target.partition_id, target.incarnation))
+                            .collect()
+                    },
+                );
                 self.session
                     .enter_progress_lanes(&partitions, call.deadline)
                     .await
@@ -1076,7 +1104,7 @@ impl OperationDriver {
                     .failed(&route, partition.key.partition_id, route.primary_replica);
                 if !self.links.has_replica(route.primary_replica) {
                     if let Ok(link) = self.links.link(Target::MetadataPrimary) {
-                        self.read_roster(&link, call.deadline).await;
+                        let _: bool = self.read_roster(&link, call.deadline).await;
                     } else {
                         self.find_metadata_primary(call.deadline).await;
                     }
@@ -1118,6 +1146,10 @@ impl OperationDriver {
 
     /// Reads the outcome of one attempt. `sent` tells that this or an
     /// earlier attempt can have taken effect.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "IggyError has hundreds of variants, and each one not named here fails the call"
+    )]
     async fn settle(
         &self,
         call: &mut Call,
@@ -1233,12 +1265,10 @@ impl OperationDriver {
             code if is_sign_in(code) => {
                 let registered = LoginRegisterResponse::decode_from(&body)
                     .map_err(|_| Next::Fail(IggyError::InvalidFormat))?;
-                let declared = call
-                    .payload
-                    .first_chunk::<4>()
-                    .copied()
-                    .map(u32::from_le_bytes)
-                    .unwrap_or(iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN);
+                let declared = call.payload.first_chunk::<4>().copied().map_or(
+                    iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
+                    u32::from_le_bytes,
+                );
                 self.links
                     .bind_registered(&hop.link, fence, &registered, declared)
                     .await
@@ -1269,7 +1299,7 @@ impl OperationDriver {
         } else if matches!(failure, Failure::LostLink) {
             self.find_metadata_primary(call.deadline).await;
         } else {
-            self.read_roster(&hop.link, call.deadline).await;
+            let _: bool = self.read_roster(&hop.link, call.deadline).await;
         }
     }
 
@@ -1307,6 +1337,11 @@ impl OperationDriver {
     /// Marks the routes of refused fetch sections as [`Self::settle`] marks
     /// the route of a refused call. `NotPrimary` sections make the next
     /// readiness groups look their routes up again.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "IggyError has hundreds of variants, and a section refused with one not named \
+                  here leaves its route as it is"
+    )]
     fn refused_sections(&self, call: &Call, body: &[u8]) {
         let (Some(partition), Some(_)) = (&call.partition, &call.fetch) else {
             return;
@@ -1435,7 +1470,8 @@ impl OperationDriver {
             match answer {
                 Ok(answer) if answer.incarnation == 0 => {}
                 Ok(answer) => {
-                    if let Some(route) = self.routes().merge(key, answer, fence) {
+                    let merged = self.routes().merge(key, answer, fence);
+                    if let Some(route) = merged {
                         return Ok(route);
                     }
                 }
@@ -1467,6 +1503,10 @@ impl OperationDriver {
     }
 
     /// One read on `link` in `lineage`, without a retry.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the ticket stays held until the reply is read, the same as the ticket of a call"
+    )]
     async fn read(
         &self,
         link: &Link,
@@ -1498,7 +1538,7 @@ impl OperationDriver {
             .find(|replica| Some(*replica) != primary);
         if let Some(link) = other.and_then(|replica| self.links.link(Target::Replica(replica)).ok())
         {
-            self.read_roster(&link, deadline).await;
+            let _: bool = self.read_roster(&link, deadline).await;
         }
     }
 
@@ -1521,6 +1561,10 @@ impl OperationDriver {
 }
 
 /// One call and what its attempts saw so far.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent fact about the call, which its attempts set one by one"
+)]
 struct Call {
     code: u32,
     payload: Bytes,
@@ -1563,7 +1607,7 @@ struct CallReply {
 
 /// Whether a committing fetch that failed with `error` can have taken effect. The HTTP client
 /// applies the same list to the error id of a deferred poll reply.
-pub(crate) fn fetch_error_is_uncertain(error: &IggyError) -> bool {
+pub const fn fetch_error_is_uncertain(error: &IggyError) -> bool {
     !CommitErrorScope::Request.proves_nothing_stored(error)
 }
 
@@ -1580,7 +1624,6 @@ fn late_uncertain(
         .result
     {
         Err(error) if fetch_error_is_uncertain(&error) => None,
-        Err(_) => Some(Vec::new()),
         Ok(body) if fetch => FetchMessagesSectionIterator::new(&body)
             .ok()
             .map(|sections| {
@@ -1594,11 +1637,11 @@ fn late_uncertain(
                     .map(|section| section.header.partition_id)
                     .collect()
             }),
-        Ok(_) => Some(Vec::new()),
+        Ok(_) | Err(_) => Some(Vec::new()),
     }
 }
 
-fn fetch_section_is_uncertain(error: &IggyError) -> bool {
+const fn fetch_section_is_uncertain(error: &IggyError) -> bool {
     !CommitErrorScope::Section.proves_nothing_stored(error)
 }
 
@@ -1623,14 +1666,14 @@ struct Hop {
 }
 
 /// Cancellation discards only the session owned by this explicit attempt.
-pub(crate) struct ExplicitSignIn<'a> {
+pub struct ExplicitSignIn<'a> {
     driver: &'a OperationDriver,
     lineage: BinaryOperationLineage,
     complete: bool,
 }
 
 impl ExplicitSignIn<'_> {
-    pub(crate) fn lineage(&self) -> BinaryOperationLineage {
+    pub(crate) const fn lineage(&self) -> BinaryOperationLineage {
         self.lineage
     }
 
@@ -1809,24 +1852,21 @@ impl Call {
                 error
             })
         })?;
-        let mut frame = match &self.frame {
-            Some(frame) => {
-                if !ticket.revalidate(lineage).map_err(Next::Fail)? {
-                    return Err(Next::Again);
-                }
-                frame.clone()
+        let mut frame = if let Some(frame) = &self.frame {
+            if !ticket.revalidate(lineage).map_err(Next::Fail)? {
+                return Err(Next::Again);
             }
-            None => {
-                let partition = self
-                    .partition
-                    .as_ref()
-                    .map(|partition| partition.key.clone());
-                let frame = ticket
-                    .freeze_in(lineage, self.code, self.payload.clone(), context, partition)
-                    .map_err(Next::Fail)?;
-                self.frame = Some(frame.clone());
-                frame
-            }
+            frame.clone()
+        } else {
+            let partition = self
+                .partition
+                .as_ref()
+                .map(|partition| partition.key.clone());
+            let frame = ticket
+                .freeze_in(lineage, self.code, self.payload.clone(), context, partition)
+                .map_err(Next::Fail)?;
+            self.frame = Some(frame.clone());
+            frame
         };
         if let Some(payload) = payload {
             // Non-replicated reads have no replay receipt; their budgets can shrink
@@ -1837,11 +1877,11 @@ impl Call {
     }
 
     fn deferred_payload(&self) -> Result<Option<Bytes>, IggyError> {
-        let remaining = |wait_us: u64, request_timeout_us: u64| {
+        let remaining = |requested_wait_us: u64, requested_timeout_us: u64| {
             let now = Instant::now();
             let mut options = DeferredPollOptions {
-                max_wait: wait_us.into(),
-                request_timeout: request_timeout_us.into(),
+                max_wait: requested_wait_us.into(),
+                request_timeout: requested_timeout_us.into(),
                 ..DeferredPollOptions::default()
             }
             .remaining(now.saturating_duration_since(self.started))?;
@@ -1908,7 +1948,7 @@ impl Call {
     /// Between attempts, the ticket counts the frame as sent only while an
     /// attempt can have taken effect. So a call dropped during a pause
     /// retains only such a frame.
-    fn settle_sent(&mut self) {
+    const fn settle_sent(&mut self) {
         let uncertain = self.uncertain;
         if let Some(ticket) = &mut self.ticket {
             *ticket.sent_flag() = uncertain;
@@ -1997,7 +2037,7 @@ fn patched_username(options: &WireOptions) -> Option<&str> {
         .and_then(|entry| std::str::from_utf8(entry.value).ok())
 }
 
-fn is_sign_in(code: u32) -> bool {
+const fn is_sign_in(code: u32) -> bool {
     matches!(code, LOGIN_REGISTER_CODE | LOGIN_REGISTER_WITH_PAT_CODE)
 }
 
@@ -2005,7 +2045,7 @@ fn is_sign_in(code: u32) -> bool {
 /// a request of `code`: a poll, an offset write or an offset lookup. The
 /// server refuses incarnation 0 in their header. A fetch names a history per
 /// target instead, and a send keeps the context of its caller.
-fn takes_route_incarnation(code: u32) -> bool {
+const fn takes_route_incarnation(code: u32) -> bool {
     matches!(
         code,
         POLL_MESSAGES_CODE
@@ -2018,7 +2058,7 @@ fn takes_route_incarnation(code: u32) -> bool {
 
 /// Whether another replica, or the same one later, can answer a lookup that
 /// failed with `error`.
-fn retries_lookup(error: &IggyError) -> bool {
+const fn retries_lookup(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::TransientNotAccepted | IggyError::NotPrimary
@@ -2044,7 +2084,7 @@ fn fit_fetch_reply(request: &mut FetchMessagesRequest, limit: usize) -> Result<(
 
 /// Whether `error` tells that the metadata of the replica has no such
 /// stream, topic or partition.
-fn is_namespace_miss(error: &IggyError) -> bool {
+const fn is_namespace_miss(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::StreamIdNotFound(_)

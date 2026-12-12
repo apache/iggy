@@ -54,12 +54,14 @@ async fn serve_web_asset(Path(wildcard): Path<String>) -> impl IntoResponse {
         return serve_file("index.html");
     }
 
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .body(Body::from("Not Found"))
-        .unwrap()
+    not_found()
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "the status is a constant and `mime_guess` names a type of its static table or \
+              `application/octet-stream`, all visible ASCII, so the `Content-Type` value is valid"
+)]
 fn try_serve_file(path: &str) -> Option<Response<Body>> {
     let asset = WebAssets::get_file(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
@@ -74,10 +76,11 @@ fn try_serve_file(path: &str) -> Option<Response<Body>> {
 }
 
 fn serve_file(path: &str) -> Response<Body> {
-    try_serve_file(path).unwrap_or_else(|| {
-        Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("Not Found"))
-            .unwrap()
-    })
+    try_serve_file(path).unwrap_or_else(not_found)
+}
+
+fn not_found() -> Response<Body> {
+    let mut response = Response::new(Body::from("Not Found"));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
 }

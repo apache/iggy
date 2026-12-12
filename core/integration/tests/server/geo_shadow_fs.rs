@@ -292,35 +292,8 @@ async fn given_a_geo_topic_with_its_own_read_cache_when_followed_and_updated_sho
         "the shadow topic took the read cache of the geo topic"
     );
     let shadow_topic = Identifier::numeric(topic_id).expect("the topic id");
-    let client_update = follower
-        .update_topic(
-            &named(SHADOW_STREAM),
-            &shadow_topic,
-            &TopicUpdateOptions {
-                read_cache: TopicReadCache {
-                    size: Some(IggyByteSize::from(64 * MIB)),
-                    read_ahead: None,
-                },
-                ..TopicUpdateOptions::default()
-            },
-        )
-        .await;
-    assert_eq!(
-        client_update.map_err(|error| error.as_code()),
-        Err(IggyError::ShadowStreamReadOnly.as_code())
-    );
-    let expected: Vec<(u64, Vec<u8>)> = (0..FIRST_SENDS)
-        .map(|index| (index, payload(index)))
-        .collect();
-    let deadline = Instant::now() + FOLLOW_DEADLINE;
-    while read_from_start(&follower, &named(SHADOW_STREAM), &shadow_topic).await != expected {
-        assert!(Instant::now() < deadline, "dc-b never served every message");
-        sleep(POLL_INTERVAL).await;
-    }
-    assert_eq!(
-        read_from_start(&follower, &named(SHADOW_STREAM), &shadow_topic).await,
-        expected
-    );
+    assert_shadow_update_refused(&follower, &shadow_topic).await;
+    let expected = await_every_first_send(&follower, &shadow_topic).await;
     let http = HttpClient::login_root(&dc_b).await;
     let without_cache = settled_read_cache_counts(&http, METRICS_DEADLINE, |_| true).await;
     assert_eq!(
@@ -388,6 +361,48 @@ async fn given_a_geo_topic_with_its_own_read_cache_when_followed_and_updated_sho
         "the second pass with the inherited cache read the peer's bucket: {first:?}, then \
          {second:?}"
     );
+}
+
+/// A shadow topic refuses an update from a client.
+async fn assert_shadow_update_refused(follower: &IggyClient, shadow_topic: &Identifier) {
+    let client_update = follower
+        .update_topic(
+            &named(SHADOW_STREAM),
+            shadow_topic,
+            &TopicUpdateOptions {
+                read_cache: TopicReadCache {
+                    size: Some(IggyByteSize::from(64 * MIB)),
+                    read_ahead: None,
+                },
+                ..TopicUpdateOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        client_update.map_err(|error| error.as_code()),
+        Err(IggyError::ShadowStreamReadOnly.as_code())
+    );
+}
+
+/// Waits until the shadow topic serves every message of the first sends, and
+/// returns them.
+async fn await_every_first_send(
+    follower: &IggyClient,
+    shadow_topic: &Identifier,
+) -> Vec<(u64, Vec<u8>)> {
+    let expected: Vec<(u64, Vec<u8>)> = (0..FIRST_SENDS)
+        .map(|index| (index, payload(index)))
+        .collect();
+    let deadline = Instant::now() + FOLLOW_DEADLINE;
+    while read_from_start(follower, &named(SHADOW_STREAM), shadow_topic).await != expected {
+        assert!(Instant::now() < deadline, "dc-b never served every message");
+        sleep(POLL_INTERVAL).await;
+    }
+    assert_eq!(
+        read_from_start(follower, &named(SHADOW_STREAM), shadow_topic).await,
+        expected
+    );
+    expected
 }
 
 #[tokio::test]
@@ -491,7 +506,7 @@ async fn given_a_followed_peer_when_its_store_holds_a_regressing_manifest_should
 }
 
 /// The single node of `dc-a`, whose store is the `fs` root `store`.
-pub(crate) fn origin_cluster(store: &Path) -> TestHarness {
+pub fn origin_cluster(store: &Path) -> TestHarness {
     let extra_envs = HashMap::from([
         ("IGGY_GEO_ORIGIN".to_owned(), "dc-a".to_owned()),
         ("IGGY_TIERED_STORAGE_BACKEND".to_owned(), "fs".to_owned()),
@@ -508,7 +523,7 @@ pub(crate) fn origin_cluster(store: &Path) -> TestHarness {
 }
 
 /// `nodes` nodes of `dc-b`, which reads `dc-a` from the `fs` root `store`.
-pub(crate) fn follower_cluster(store: &Path, nodes: usize) -> TestHarness {
+pub fn follower_cluster(store: &Path, nodes: usize) -> TestHarness {
     let extra_envs = HashMap::from([
         ("IGGY_GEO_ORIGIN".to_owned(), "dc-b".to_owned()),
         ("IGGY_GEO_TOMBSTONE_GRACE".to_owned(), "2s".to_owned()),
@@ -584,7 +599,7 @@ async fn create_topics(origin: &IggyClient) -> u32 {
 
 /// Waits until `dc-b` serves the shadow topic `topic_id`, and returns its
 /// shadow stream.
-pub(crate) async fn wait_for_shadow_topic(follower: &IggyClient, topic_id: u32) -> StreamDetails {
+pub async fn wait_for_shadow_topic(follower: &IggyClient, topic_id: u32) -> StreamDetails {
     let deadline = Instant::now() + ADOPT_DEADLINE;
     loop {
         if let Some(stream) = follower
@@ -779,7 +794,7 @@ async fn assert_local_topics_work(follower: &IggyClient) {
         )
         .await
         .expect("poll a topic of dc-b");
-    assert!(!polled.messages.is_empty());
+    assert_ne!(polled.messages, [] as [IggyMessage; 0]);
 }
 
 /// Waits until `/metrics` counts `expected` stale shadow topics of `dc-a`.
@@ -869,7 +884,7 @@ async fn serves_shadow_topic(client: &IggyClient, stream_id: u32, topic_id: u32)
 
 /// Creates the stream `orders` in `dc-a` with a geo topic of `partitions`
 /// partitions, and returns the topic's id.
-pub(crate) async fn create_geo_topic(origin: &IggyClient, partitions: u32) -> u32 {
+pub async fn create_geo_topic(origin: &IggyClient, partitions: u32) -> u32 {
     create_geo_topic_with(
         origin,
         TopicCreateOptions {
@@ -924,7 +939,7 @@ fn payload(index: u64) -> Vec<u8> {
 }
 
 /// Sends one message for each index to partition 0 of the geo topic.
-pub(crate) async fn send_to_origin(origin: &IggyClient, indexes: std::ops::Range<u64>) {
+pub async fn send_to_origin(origin: &IggyClient, indexes: std::ops::Range<u64>) {
     for index in indexes {
         let mut messages = [IggyMessage::builder()
             .payload(payload(index).into())
@@ -944,7 +959,7 @@ pub(crate) async fn send_to_origin(origin: &IggyClient, indexes: std::ops::Range
 
 /// Polls the next messages of `consumer` from partition 0 of the shadow
 /// topic, committing its offset, until `count` arrived.
-pub(crate) async fn read_next(
+pub async fn read_next(
     follower: &IggyClient,
     topic_id: u32,
     consumer: &Consumer,
@@ -988,14 +1003,14 @@ pub(crate) async fn read_next(
 }
 
 /// Every message of partition 0 from its first offset.
-pub(crate) async fn read_from_start(
+pub async fn read_from_start(
     client: &IggyClient,
     stream: &Identifier,
     topic: &Identifier,
 ) -> Vec<(u64, Vec<u8>)> {
     let mut read = Vec::new();
     loop {
-        let polled = match client
+        let Ok(polled) = client
             .poll_messages(
                 stream,
                 topic,
@@ -1008,9 +1023,8 @@ pub(crate) async fn read_from_start(
                 },
             )
             .await
-        {
-            Ok(polled) => polled,
-            Err(_) => return read,
+        else {
+            return read;
         };
         if polled.messages.is_empty() {
             return read;
@@ -1062,7 +1076,7 @@ async fn wait_for_manifest_with_segments(store: &Path) -> (String, PartitionMani
 /// The key and the content of the one manifest of stream 0 in the `fs`
 /// store at `store`. The provider runs on compio, not on the harness's
 /// runtime.
-pub(crate) async fn read_manifest(store: &Path) -> Option<(String, PartitionManifest)> {
+pub async fn read_manifest(store: &Path) -> Option<(String, PartitionManifest)> {
     let path = store.to_owned();
     tokio::task::spawn_blocking(move || {
         compio::runtime::Runtime::new()

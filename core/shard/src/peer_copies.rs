@@ -127,20 +127,22 @@ pub const SERVER_SIDE_COPY_RETRY: Duration = Duration::from_mins(15);
 /// A shadow partition whose copy a shard keeps, as shard 0 hands it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCopyTarget {
+    /// The shadow partition in this cluster.
     pub namespace: IggyNamespace,
     /// Its incarnation in this cluster.
     pub created_revision: u64,
+    /// The origin name of the peer whose log the partition follows.
     pub origin: String,
 }
 
 /// What a copy pass hands back to the pump.
 #[derive(Debug)]
 pub struct FinishedPeerCopy {
-    pub namespace: IggyNamespace,
-    pub created_revision: u64,
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) created_revision: u64,
     /// Which pass of the partition this was.
     pub pass: u64,
-    pub outcome: CopyPassOutcome,
+    pub(crate) outcome: CopyPassOutcome,
 }
 
 /// What this shard knows of the copies of the shadow partitions whose
@@ -368,6 +370,8 @@ pub struct ExecutorPeerCopyStore<E> {
 }
 
 impl<E> ExecutorPeerCopyStore<E> {
+    /// A copy store whose jobs run on `executor`, the tier service of this
+    /// node's own store, under the root that `layout` describes.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -460,12 +464,12 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
             let mut keys = Vec::new();
             let mut next: Option<String> = None;
             loop {
-                let request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
+                let job_request = TierJobRequest::new(TierJobClass::Housekeeping, token.clone());
                 let page_prefix = prefix.to_owned();
                 let continuation = next.clone();
                 let page = self
                     .executor
-                    .submit(request, move |store| async move {
+                    .submit(job_request, move |store| async move {
                         let first = ListRequest::new(&page_prefix);
                         let request = continuation
                             .as_deref()
@@ -634,10 +638,13 @@ where
         let Some(sender) = self.senders.get(usize::from(shard)) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::PeerCopyPass {
-            now,
-            targets,
-        }));
+        // Shard 0 hands the passes out again every `manifest_poll_interval`.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::PeerCopyPass {
+                now,
+                targets,
+            }))
+            .ok();
     }
 
     /// Take the shadow partitions whose copy this shard keeps: start a pass
@@ -654,7 +661,7 @@ where
             .map(|target| (target.namespace, target))
             .collect();
         let peers = self.peer_stores();
-        let mut started = Vec::new();
+        let mut started_copies = Vec::new();
         {
             let partitions = self.plane.partitions();
             let mut copies = self.peer_copies.partitions.borrow_mut();
@@ -663,7 +670,8 @@ where
                     target.created_revision == copy.created_revision && target.origin == copy.origin
                 });
                 if !kept {
-                    partitions.set_peer_copy(namespace, copy.created_revision, None, &[]);
+                    let _: bool =
+                        partitions.set_peer_copy(namespace, copy.created_revision, None, &[]);
                     self.note_peer_copy_behind(&copy.origin, copy.waiting.len(), 0);
                 }
                 kept
@@ -680,7 +688,7 @@ where
                     .is_some_and(crate::peers::PeerStore::keeps_copy);
                 if !primary || !keeps_copy {
                     if let Some(copy) = copies.remove(&target.namespace) {
-                        partitions.set_peer_copy(
+                        let _: bool = partitions.set_peer_copy(
                             &target.namespace,
                             copy.created_revision,
                             None,
@@ -693,10 +701,10 @@ where
                 let copy = copies
                     .entry(target.namespace)
                     .or_insert_with(|| CopiedPartition::of(target));
-                started.extend(self.next_peer_copy(target.namespace, copy, now, true));
+                started_copies.extend(self.next_peer_copy(target.namespace, copy, now, true));
             }
         }
-        for started in started {
+        for started in started_copies {
             self.spawn_peer_copy(started);
         }
     }
@@ -763,9 +771,9 @@ where
             Duration::ZERO
         };
         let behind_before = copy.waiting.len();
-        let exposed = copy.observe(&wanted, now.as_micros(), bound);
+        let newly_exposed = copy.observe(&wanted, now.as_micros(), bound);
         self.note_peer_copy_behind(&copy.origin, behind_before, copy.waiting.len());
-        for (start_offset, end_offset) in exposed {
+        for (start_offset, end_offset) in newly_exposed {
             self.metrics.record_peer_copy_exposed(&copy.origin);
             tracing::warn!(
                 shard = self.id,
@@ -785,15 +793,34 @@ where
                 "no pass read the removal marker of the copy in time; the shadow partition \
                  reads the peer's store until a pass reads the copy again"
             );
-            partitions.set_peer_copy(&namespace, copy.created_revision, None, &[]);
+            let _: bool = partitions.set_peer_copy(&namespace, copy.created_revision, None, &[]);
         }
         if let Some(installed) = copy.installed.as_ref() {
             let exposed: Vec<(u64, u64)> = copy.exposed.iter().copied().collect();
-            partitions.set_peer_copy(&namespace, copy.created_revision, Some(installed), &exposed);
+            let _: bool = partitions.set_peer_copy(
+                &namespace,
+                copy.created_revision,
+                Some(installed),
+                &exposed,
+            );
         }
         if !start {
             return None;
         }
+        self.start_peer_copy(namespace, copy, wanted, committed, now)
+    }
+
+    /// The pass to start on `copy` at `now`, toward `wanted` from
+    /// `committed`, if one may start: none runs, and the node may write to
+    /// its store. With a pass running, the next one starts once it ends.
+    fn start_peer_copy(
+        &self,
+        namespace: IggyNamespace,
+        copy: &mut CopiedPartition,
+        wanted: PartitionManifest,
+        committed: Option<PartitionManifest>,
+        now: IggyTimestamp,
+    ) -> Option<StartedCopy> {
         if copy.running.is_some() {
             copy.again = true;
             return None;
@@ -871,13 +898,13 @@ where
         // its own executor.
         self.bus.spawn(async move {
             let outcome = pass.run(&*store, objects, &token).await;
-            let finished = Box::new(FinishedPeerCopy {
+            let finished_copy = Box::new(FinishedPeerCopy {
                 namespace,
                 created_revision,
                 pass: pass_id,
                 outcome,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyFinished(finished));
+            let frame = ShardFrame::lifecycle(LifecycleFrame::PeerCopyFinished(finished_copy));
             // The partition starts no other pass until it sees this result,
             // so a refused frame must not lose it.
             if let Err(
@@ -935,7 +962,7 @@ where
             }
             if outcome.removing {
                 copy.installed = None;
-                self.plane.partitions().set_peer_copy(
+                let _: bool = self.plane.partitions().set_peer_copy(
                     &finished.namespace,
                     copy.created_revision,
                     None,
@@ -1000,7 +1027,7 @@ where
         }
         let mut behind = self.peer_copies.behind.borrow_mut();
         if !behind.contains_key(origin) {
-            behind.insert(origin.to_owned(), 0);
+            let _: Option<usize> = behind.insert(origin.to_owned(), 0);
         }
         if let Some(total) = behind.get_mut(origin) {
             *total = total.saturating_sub(before).saturating_add(after);

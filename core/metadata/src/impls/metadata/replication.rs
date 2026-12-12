@@ -40,7 +40,7 @@ use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest,
 };
 use iggy_binary_protocol::{
-    Command, Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode,
+    Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
 };
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use iggy_common::{
@@ -71,13 +71,25 @@ where
             Error = iggy_common::IggyError,
         >,
 {
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only the primary on shard 0 prepares client requests, and shard 0 always owns \
+                  the metadata consensus"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "the routed request header was validated on receipt, so its bytes cast back"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "every client `Operation` of the protocol not named here projects unchanged"
+    )]
     pub(super) fn prepare_request(
         &self,
         mut message: Message<RoutedRequestHeader>,
     ) -> Result<Message<PrepareHeader>, iggy_common::IggyError> {
         let consensus = self.consensus.as_ref().unwrap();
-        let operation = message.header().operation;
+        let request_operation = message.header().operation;
         let client_id = message.header().client;
         // `TruncatePartition` is server-originated (the owning shard resolves a
         // client `DeleteSegments` count to a concrete offset) but replicated AS
@@ -86,7 +98,9 @@ where
         // maps to it, so a client cannot construct one directly -- hence the
         // `is_client_allowed` gate excludes it; admit it explicitly. The default
         // match arm below projects it through unchanged.
-        if !operation.is_client_allowed() && operation != Operation::TruncatePartition {
+        if !request_operation.is_client_allowed()
+            && request_operation != Operation::TruncatePartition
+        {
             return Err(IggyError::InvalidCommand);
         }
 
@@ -107,7 +121,7 @@ where
         // it ends here, on the primary, from the live entry or its fence, so
         // every replica drops the same fence; an unmatched session stamps 0
         // and the apply leaves the fences alone.
-        if operation == Operation::Logout {
+        if request_operation == Operation::Logout {
             let request_header = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(
                 &mut message.as_mut_slice()[..size_of::<RoutedRequestHeader>()],
             )
@@ -119,7 +133,7 @@ where
                 .unwrap_or(0);
         }
         if let Some(acting_user_id) =
-            resolve_acting_user_id(operation, client_id, &self.client_table)?
+            resolve_acting_user_id(request_operation, client_id, &self.client_table)?
         {
             let request_header = bytemuck::checked::from_bytes_mut::<RoutedRequestHeader>(
                 &mut message.as_mut_slice()[..size_of::<RoutedRequestHeader>()],
@@ -141,171 +155,27 @@ where
         // authz gate. The default arm projects the mutated buffer directly and
         // is order-independent.
         let header = *message.header();
-        let body = &message.as_slice()[size_of::<RoutedRequestHeader>()..header.size as usize];
+        let request_body =
+            &message.as_slice()[size_of::<RoutedRequestHeader>()..header.size as usize];
 
         let prepare = match header.operation {
-            Operation::CreateTopic => {
-                let mut request = WireCreateTopicRequest::decode_from(body)
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                // Resolve every absent catalog key to its catalog default here,
-                // at primary admission, so the replicated payload carries
-                // concrete values and every replica commits the same state
-                // whatever its build. Resolved defaults ride a separate derived
-                // block, preserving per-key provenance for `GetTopic`.
-                let mut admitted = admit(
-                    OptionsScope::Topic,
-                    OptionOperation::Create,
-                    &request.options,
-                    &[],
-                    &OptionAdmissionContext::default(),
-                )?;
-                // A node that does not understand a critical key must refuse
-                // the topic rather than serve it without that key's effect. A
-                // geo topic writes in a mode even when the request names none,
-                // so its mode is critical either way.
-                let geo = TopicCreateOptions::from_resource_options(&admitted.explicit).is_geo();
-                let critical: Vec<OptionKey> = admitted
-                    .explicit
-                    .keys()
-                    .filter_map(|key| OptionKey::try_from(key).ok())
-                    .filter(|key| key.descriptor().critical)
-                    .chain(geo.then_some(OptionKey::GeoMode))
-                    .collect();
-                if !critical.is_empty() {
-                    admitted.explicit.insert(
-                        HeaderKey::from(OptionKey::CriticalKeys),
-                        OptionValue::explicit(critical_keys_marker(&critical)?),
-                    );
-                }
-                // Re-encode the admitted block rather than forwarding the
-                // client's bytes. Admission drops a zero sentinel, so the
-                // resolved value goes in the derived block, but apply merges
-                // with explicit winning, so a forwarded literal `0` would land
-                // back on top as the stored effective value. Re-encoding also
-                // canonicalizes kinds (a `"128MiB"` string becomes `Uint64`).
-                request.options =
-                    resource_options_to_wire(&admitted.explicit, OptionsProvenance::All)?;
-                let mut derived = derived_defaults(OptionsScope::Topic, &admitted.explicit)?;
-                let replication_factor = resolve_replication_factor(
-                    TopicCreateOptions::from_resource_options(&admitted.explicit)
-                        .replication_factor,
-                    self.default_replication_factor(consensus.replica_count()),
-                    consensus.replica_count(),
-                    &mut derived,
-                )?;
-                let mut stored = derived.clone();
-                stored.extend(admitted.explicit.clone());
-                let resolved = TopicResolvedOptions::from(&stored);
-                let resolved_segment_size = resolved.runtime.effective_segment_size();
-                // Backstop for the transport-side typed checks: an explicit
-                // segment size outside its bounds, or a topic cap below one
-                // segment, must never enter the WAL.
-                if let Some(segment_size) =
-                    TopicCreateOptions::from_resource_options(&admitted.explicit).segment_size
-                {
-                    validate_topic_segment_size(
-                        segment_size.as_bytes_u64(),
-                        iggy_common::MAX_TOPIC_SEGMENT_SIZE,
-                    )?;
-                }
-                if resolved.max_topic_size.as_bytes_u64() < resolved_segment_size.as_bytes_u64() {
-                    return Err(IggyError::InvalidOptionValue(
-                        topic_option_keys::MAX_TOPIC_SIZE.to_string(),
-                    ));
-                }
-                validate_segment_max_age(resolved.runtime)?;
-                validate_geo_topic(&admitted.explicit)?;
-                admit_geo_topic(&admitted.explicit, self.geo_topic_admission()).inspect_err(
-                    |error| {
-                        if *error == IggyError::InvalidConfiguration {
-                            warn!(
-                                "refusing a geo topic in the geo_link mode: this cluster has no \
-                                 [geo] origin, and no peer can link a topic without it"
-                            );
-                        }
-                    },
-                )?;
-                admit_tiered_storage(&admitted.explicit, self.tiered_storage_cluster_ready())?;
-                validate_local_retention(&stored)?;
-                validate_read_cache(&stored)?;
-                let derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
-                let partitions = self.assign_partitions(
-                    consensus.view(),
-                    request.partitions_count,
-                    Some(replication_factor),
-                )?;
-                let body = PersistedCreateTopicRequest {
-                    request,
-                    derived_options,
-                    partitions,
-                }
-                .to_bytes();
-                Ok(build_prepare_message(
-                    consensus,
-                    &header,
-                    Operation::CreateTopicWithAssignments,
-                    &body,
-                ))
-            }
+            Operation::CreateTopic => self.project_create_topic(consensus, &header, request_body),
             Operation::CreatePartitions => {
-                let request = WireCreatePartitionsRequest::decode_from(body)
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                // Parent-existence is validated at apply, returning
-                // `CreatePartitionsResult::{Stream,Topic}NotFound`. A preflight
-                // read here would decide against possibly-uncommitted state and
-                // drop without a reply (TOCTOU + wedge). See the metadata
-                // validation design doc. The replication factor comes from the
-                // committed topic: a missing topic gets no member list, and
-                // apply answers it with `TopicNotFound`.
-                let replication_factor =
-                    self.committed_replication_factor(&request.stream_id, &request.topic_id)?;
-                let partitions = self.assign_partitions(
-                    consensus.view(),
-                    request.partitions_count,
-                    replication_factor,
-                )?;
-                let body = PersistedCreatePartitionsRequest {
-                    request,
-                    partitions,
-                }
-                .to_bytes();
-                Ok(build_prepare_message(
-                    consensus,
-                    &header,
-                    Operation::CreatePartitionsWithAssignments,
-                    &body,
-                ))
+                self.project_create_partitions(consensus, &header, request_body)
             }
             Operation::CreateStream => {
-                let request = WireCreateStreamRequest::decode_from(body)
-                    .map_err(|_| IggyError::InvalidCommand)?;
-                let options = resource_options_from_wire(&request.options, true)?;
-                // Apply refuses a plaintext key too, but only after every replica journaled it.
-                if let Some(secret) = options
-                    .keys()
-                    .filter_map(|key| OptionKey::try_from(key).ok())
-                    .find(|key| key.descriptor().visibility == OptionVisibility::Secret)
-                {
-                    return Err(IggyError::InvalidOptionValue(secret.to_string()));
-                }
-                // An edge whose keys no peer holds wraps only under its own, and
-                // data committed under such a wrap opens nowhere else.
-                if let Some(set) = stream_wrap_set(&options)?
-                    && self.stream_key_context.open(&set).is_err()
-                {
-                    return Err(IggyError::StreamEncryptionUnavailable);
-                }
+                self.admit_create_stream(request_body)?;
                 Ok(message.project(consensus))
             }
             Operation::UpdateResource => {
-                let request = UpdateResourceRequest::decode_from(body)
+                let request = UpdateResourceRequest::decode_from(request_body)
                     .map_err(|_| IggyError::InvalidCommand)?;
                 let (operation, body) =
                     resolve_update_resource(&request, self.tiered_storage_cluster_ready())?;
                 Ok(build_prepare_message(consensus, &header, operation, &body))
             }
             Operation::ManageCluster => {
-                let request = ManageClusterRequest::decode_from(body)
+                let request = ManageClusterRequest::decode_from(request_body)
                     .map_err(|_| IggyError::InvalidCommand)?;
                 if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
                     (self.pinned_slots.get(), &request.action)
@@ -349,10 +219,182 @@ where
             prepare,
             consensus.retry_capacity(&self.client_table.borrow()),
         );
-        self.placement
+        let _: Option<u64> = self
+            .placement
             .borrow_mut()
             .remember(&prepare, consensus.replica_count())?;
         Ok(prepare)
+    }
+
+    /// Project a `CreateTopic` request into a `CreateTopicWithAssignments`
+    /// prepare, for [`Self::prepare_request`]: admit its options, resolve
+    /// every absent option to its default and assign its partitions.
+    fn project_create_topic(
+        &self,
+        consensus: &VsrConsensus<B, P>,
+        header: &RoutedRequestHeader,
+        request_body: &[u8],
+    ) -> Result<Message<PrepareHeader>, IggyError> {
+        let mut request = WireCreateTopicRequest::decode_from(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        // Resolve every absent catalog key to its catalog default here,
+        // at primary admission, so the replicated payload carries
+        // concrete values and every replica commits the same state
+        // whatever its build. Resolved defaults ride a separate derived
+        // block, preserving per-key provenance for `GetTopic`.
+        let mut admitted = admit(
+            OptionsScope::Topic,
+            OptionOperation::Create,
+            &request.options,
+            &[],
+            &OptionAdmissionContext::default(),
+        )?;
+        // A node that does not understand a critical key must refuse
+        // the topic rather than serve it without that key's effect. A
+        // geo topic writes in a mode even when the request names none,
+        // so its mode is critical either way.
+        let geo = TopicCreateOptions::from_resource_options(&admitted.explicit).is_geo();
+        let critical: Vec<OptionKey> = admitted
+            .explicit
+            .keys()
+            .filter_map(|key| OptionKey::try_from(key).ok())
+            .filter(|key| key.descriptor().critical)
+            .chain(geo.then_some(OptionKey::GeoMode))
+            .collect();
+        if !critical.is_empty() {
+            let _: Option<OptionValue> = admitted.explicit.insert(
+                HeaderKey::from(OptionKey::CriticalKeys),
+                OptionValue::explicit(critical_keys_marker(&critical)?),
+            );
+        }
+        // Re-encode the admitted block rather than forwarding the
+        // client's bytes. Admission drops a zero sentinel, so the
+        // resolved value goes in the derived block, but apply merges
+        // with explicit winning, so a forwarded literal `0` would land
+        // back on top as the stored effective value. Re-encoding also
+        // canonicalizes kinds (a `"128MiB"` string becomes `Uint64`).
+        request.options = resource_options_to_wire(&admitted.explicit, OptionsProvenance::All)?;
+        let mut derived = derived_defaults(OptionsScope::Topic, &admitted.explicit)?;
+        let replication_factor = resolve_replication_factor(
+            TopicCreateOptions::from_resource_options(&admitted.explicit).replication_factor,
+            self.default_replication_factor(consensus.replica_count()),
+            consensus.replica_count(),
+            &mut derived,
+        )?;
+        let mut stored = derived.clone();
+        stored.extend(admitted.explicit.clone());
+        let resolved = TopicResolvedOptions::from(&stored);
+        let resolved_segment_size = resolved.runtime.effective_segment_size();
+        // Backstop for the transport-side typed checks: an explicit
+        // segment size outside its bounds, or a topic cap below one
+        // segment, must never enter the WAL.
+        if let Some(segment_size) =
+            TopicCreateOptions::from_resource_options(&admitted.explicit).segment_size
+        {
+            validate_topic_segment_size(
+                segment_size.as_bytes_u64(),
+                iggy_common::MAX_TOPIC_SEGMENT_SIZE,
+            )?;
+        }
+        if resolved.max_topic_size.as_bytes_u64() < resolved_segment_size.as_bytes_u64() {
+            return Err(IggyError::InvalidOptionValue(
+                topic_option_keys::MAX_TOPIC_SIZE.to_string(),
+            ));
+        }
+        validate_segment_max_age(resolved.runtime)?;
+        validate_geo_topic(&admitted.explicit)?;
+        admit_geo_topic(&admitted.explicit, self.geo_topic_admission()).inspect_err(|error| {
+            if *error == IggyError::InvalidConfiguration {
+                warn!(
+                    "refusing a geo topic in the geo_link mode: this cluster has no \
+                     [geo] origin, and no peer can link a topic without it"
+                );
+            }
+        })?;
+        admit_tiered_storage(&admitted.explicit, self.tiered_storage_cluster_ready())?;
+        validate_local_retention(&stored)?;
+        validate_read_cache(&stored)?;
+        let derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
+        let partitions = self.assign_partitions(
+            consensus.view(),
+            request.partitions_count,
+            Some(replication_factor),
+        )?;
+        let body = PersistedCreateTopicRequest {
+            request,
+            derived_options,
+            partitions,
+        }
+        .to_bytes();
+        Ok(build_prepare_message(
+            consensus,
+            header,
+            Operation::CreateTopicWithAssignments,
+            &body,
+        ))
+    }
+
+    /// Project a `CreatePartitions` request into a
+    /// `CreatePartitionsWithAssignments` prepare, for
+    /// [`Self::prepare_request`].
+    fn project_create_partitions(
+        &self,
+        consensus: &VsrConsensus<B, P>,
+        header: &RoutedRequestHeader,
+        request_body: &[u8],
+    ) -> Result<Message<PrepareHeader>, IggyError> {
+        let request = WireCreatePartitionsRequest::decode_from(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        // Parent-existence is validated at apply, returning
+        // `CreatePartitionsResult::{Stream,Topic}NotFound`. A preflight
+        // read here would decide against possibly-uncommitted state and
+        // drop without a reply (TOCTOU + wedge). See the metadata
+        // validation design doc. The replication factor comes from the
+        // committed topic: a missing topic gets no member list, and
+        // apply answers it with `TopicNotFound`.
+        let replication_factor =
+            self.committed_replication_factor(&request.stream_id, &request.topic_id)?;
+        let partitions = self.assign_partitions(
+            consensus.view(),
+            request.partitions_count,
+            replication_factor,
+        )?;
+        let body = PersistedCreatePartitionsRequest {
+            request,
+            partitions,
+        }
+        .to_bytes();
+        Ok(build_prepare_message(
+            consensus,
+            header,
+            Operation::CreatePartitionsWithAssignments,
+            &body,
+        ))
+    }
+
+    /// Refuse a `CreateStream` request that names a secret option in plain
+    /// text, or a key set that no peer can open, for
+    /// [`Self::prepare_request`].
+    fn admit_create_stream(&self, request_body: &[u8]) -> Result<(), IggyError> {
+        let request = WireCreateStreamRequest::decode_from(request_body)
+            .map_err(|_| IggyError::InvalidCommand)?;
+        let options = resource_options_from_wire(&request.options, true)?;
+        // Apply refuses a plaintext key too, but only after every replica journaled it.
+        if let Some(secret) = options
+            .keys()
+            .filter_map(|key| OptionKey::try_from(key).ok())
+            .find(|key| key.descriptor().visibility == OptionVisibility::Secret)
+        {
+            return Err(IggyError::InvalidOptionValue(secret.to_string()));
+        }
+        // An edge whose keys no peer holds wraps only under its own, and
+        // data committed under such a wrap opens nowhere else.
+        if let Some(set) = stream_wrap_set(&options)?
+            && self.stream_key_context.open(&set).is_err()
+        {
+            return Err(IggyError::StreamEncryptionUnavailable);
+        }
+        Ok(())
     }
 
     /// Replicate a prepare message to the backups.
@@ -364,14 +406,22 @@ where
     /// before invoking this helper (VSR tail-ahead-of-head). Sending
     /// an un-persisted prepare would leave backup WALs with an op
     /// this replica's journal does not hold.
-    #[allow(clippy::future_not_send)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only the primary on shard 0 replicates, and shard 0 always owns the metadata \
+                  consensus and journal"
+    )]
     pub(super) async fn replicate(&self, message: &Message<PrepareHeader>) {
         let consensus = self.consensus.as_ref().unwrap();
         let journal = self.journal.as_ref().unwrap();
 
         let header = *message.header();
 
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`Journal::header` takes the op as a usize, which holds every op on the \
+                      64-bit targets the server builds for"
+        )]
         let op = header.op as usize;
         assert_eq!(header.command, Command::Prepare);
         assert!(
@@ -405,8 +455,20 @@ where
     ///
     /// Returns why the walk stopped; callers that only drive the walk ignore
     /// it.
-    #[allow(clippy::cast_possible_truncation, clippy::missing_panics_doc)]
-    #[allow(clippy::future_not_send)]
+    ///
+    /// # Panics
+    /// On a shard without the metadata consensus or journal: only shard 0
+    /// owns them, and only shard 0 walks the commits.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`Journal::header` takes the op as a usize, which holds every op on the \
+                  64-bit targets the server builds for"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only shard 0 walks the commits, and shard 0 always owns the metadata \
+                  consensus and journal"
+    )]
     pub async fn commit_journal(&self) -> CommitWalkStop {
         let consensus = self.consensus.as_ref().unwrap();
         if consensus.view_log_unproven() {
@@ -473,7 +535,8 @@ where
             //
             // The replay table follows the snapshot while the transferred table
             // retains newer protection for client admission.
-            self.apply_prepare(prepare);
+            // A backup ships no reply; the primary does.
+            let _: Message<ReplyHeader> = self.apply_prepare(prepare);
             consensus.advance_commit_min(op);
             self.start_checkpoint_job_if_due(consensus, journal);
             self.advance_applied_frontier(op);
@@ -482,6 +545,16 @@ where
         CommitWalkStop::CaughtUp
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the primary encoded the body of a journaled prepare, and the checksum check on \
+                  receipt proved it unchanged, so it decodes"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the three `Operation`s named here assign consensus groups, and every \
+                  other operation of the protocol leaves the allocator as it is"
+    )]
     pub(super) fn observe_prepare_runtime_state(&self, prepare: &Message<PrepareHeader>) {
         let header = prepare.header();
         let body = &prepare.as_slice()[size_of::<PrepareHeader>()..header.size as usize];
@@ -523,7 +596,15 @@ where
                     | ShadowTopicRequest::RestoreTopic { create, .. } => &create.partitions,
                     ShadowTopicRequest::AddPartitions { create, .. }
                     | ShadowTopicRequest::RestorePartitions { create, .. } => &create.partitions,
-                    _ => return,
+                    ShadowTopicRequest::CreateStream { .. }
+                    | ShadowTopicRequest::RenameStream { .. }
+                    | ShadowTopicRequest::RemoveStream { .. }
+                    | ShadowTopicRequest::DetachTopic { .. }
+                    | ShadowTopicRequest::RemoveTopic { .. }
+                    | ShadowTopicRequest::RestoreStream { .. }
+                    | ShadowTopicRequest::SetReadCache { .. }
+                    | ShadowTopicRequest::FollowSuccessor { .. }
+                    | ShadowTopicRequest::SetGeoMode { .. } => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions
                     .iter()
@@ -537,7 +618,16 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`Journal::header` takes the op as a usize, which holds every op on the \
+                  64-bit targets the server builds for"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "only shard 0 acks metadata prepares, and shard 0 always owns the metadata \
+                  consensus and journal"
+    )]
     pub(super) async fn send_prepare_ok(&self, header: &PrepareHeader) {
         let consensus = self.consensus.as_ref().unwrap();
         // Durable-before-send: a PrepareOk implies this replica's (view, log_view), so
@@ -558,7 +648,8 @@ where
             .handle()
             .header(header.op as usize)
             .is_some_and(|stored| stored.checksum == header.checksum);
-        send_prepare_ok_common(consensus, header, persisted).await;
+        // A withheld ack is driven again by the retransmit of the primary.
+        let _: bool = send_prepare_ok_common(consensus, header, persisted).await;
     }
 
     /// The header of the prepare this replica applied at `op`, while the journal

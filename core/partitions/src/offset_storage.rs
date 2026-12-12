@@ -118,10 +118,10 @@ impl<F> RetainedOffsetFiles<F> {
     pub(crate) fn take(&self, path: &str) -> Option<RetainedOffsetFile<F>> {
         let mut files = self.files.borrow_mut();
         let entry = files.get_mut(path)?;
-        let OffsetFileEntry::Cached(retained) = entry else {
+        let OffsetFileEntry::Cached(cached) = entry else {
             return None;
         };
-        let placeholder = OffsetFileEntry::CheckedOut(Rc::downgrade(&retained.permit));
+        let placeholder = OffsetFileEntry::CheckedOut(Rc::downgrade(&cached.permit));
         match std::mem::replace(entry, placeholder) {
             OffsetFileEntry::Cached(retained) => Some(retained),
             OffsetFileEntry::CheckedOut(_) => unreachable!("checked cached entry"),
@@ -144,21 +144,24 @@ impl<F> RetainedOffsetFiles<F> {
         if self.count.get() >= OFFSET_FILES_PER_PARTITION_MAX {
             return None;
         }
-        let permit = OffsetFilePermit::acquire(Rc::clone(&self.count))?;
+        let acquired = OffsetFilePermit::acquire(Rc::clone(&self.count))?;
         self.retire(path);
         let mut files = self.files.borrow_mut();
         files.retain(|_, entry| {
             !matches!(entry, OffsetFileEntry::CheckedOut(permit) if permit.strong_count() == 0)
         });
-        files.insert(
+        let _: Option<OffsetFileEntry<F>> = files.insert(
             path.to_owned(),
-            OffsetFileEntry::CheckedOut(Rc::downgrade(&permit)),
+            OffsetFileEntry::CheckedOut(Rc::downgrade(&acquired)),
         );
-        Some(permit)
+        Some(acquired)
     }
 
-    pub(crate) fn put(&self, path: &str, file: F, permit: Rc<OffsetFilePermit>) {
-        let retained = RetainedOffsetFile { file, permit };
+    pub(crate) fn put(&self, path: &str, file: F, checkout_permit: Rc<OffsetFilePermit>) {
+        let retained = RetainedOffsetFile {
+            file,
+            permit: checkout_permit,
+        };
         if retained.permit.valid.get() {
             let mut files = self.files.borrow_mut();
             if let Some(entry) = files.get_mut(path)
@@ -222,7 +225,7 @@ impl<F> RetainedOffsetFiles<F> {
 
 impl OffsetFilePermit {
     fn acquire(partition_count: Rc<Cell<usize>>) -> Option<Rc<Self>> {
-        RETAINED_OFFSET_FILES
+        let _: usize = RETAINED_OFFSET_FILES
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < *OFFSET_FILE_LIMIT).then_some(count + 1)
             })
@@ -239,7 +242,7 @@ impl Drop for OffsetFilePermit {
     fn drop(&mut self) {
         self.partition_count
             .set(self.partition_count.get().wrapping_sub(1));
-        RETAINED_OFFSET_FILES.fetch_sub(1, Ordering::Relaxed);
+        let _: usize = RETAINED_OFFSET_FILES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -248,15 +251,23 @@ impl Drop for OffsetFilePermit {
 pub enum OffsetRecord {
     /// A usable offset. `checksummed` is false for a bare offset predating the
     /// checksum, read as-is and upgraded by the next write.
-    Value { offset: u64, checksummed: bool },
+    Value {
+        /// The offset the file holds.
+        offset: u64,
+        /// Whether a checksum stored beside the offset matched it.
+        checksummed: bool,
+    },
     /// Shorter than the value: a crash between the truncate and the write of an
     /// in-place update, the default path while `consumer_offset_persisted`
     /// is off.
     Torn,
     /// The checksum does not describe the value stored beside it.
     Corrupt {
+        /// The offset the file holds.
         offset: u64,
+        /// The checksum computed over the stored offset.
         expected: u64,
+        /// The checksum stored in the file.
         found: u64,
     },
 }
@@ -455,7 +466,9 @@ pub(crate) async fn commit_offset_replacement(path: &str) -> Result<(), IggyErro
 }
 
 pub(crate) async fn discard_offset_replacement(path: &str) {
-    let _ = remove_file(replacement_path(path)).await;
+    // A replacement left behind is stale at the next boot, and the boot scan
+    // of the offsets directory removes every replacement it finds.
+    let _: Option<()> = remove_file(replacement_path(path)).await.ok();
 }
 
 async fn replace_file<S: DurableStorage, const N: usize>(
@@ -470,7 +483,8 @@ async fn replace_file<S: DurableStorage, const N: usize>(
         .await
         .is_err()
     {
-        let _ = storage.remove_file(Path::new(&temporary)).await;
+        // The failed rename is the error to report. A failed cleanup adds nothing to it.
+        let _: Option<()> = storage.remove_file(Path::new(&temporary)).await.ok();
         return Err(IggyError::CannotWriteToFile);
     }
 
@@ -503,12 +517,14 @@ async fn write_replacement<S: DurableStorage, const N: usize>(
     let written = file.write(0, record.to_vec()).await;
     drop(charge);
     if written.is_err() {
-        let _ = storage.remove_file(Path::new(&temporary)).await;
+        // The failed write is the error to report. A failed cleanup adds nothing to it.
+        let _: Option<()> = storage.remove_file(Path::new(&temporary)).await.ok();
         return Err(IggyError::CannotWriteToFile);
     }
 
     if persisted && file.sync().await.is_err() {
-        let _ = storage.remove_file(Path::new(&temporary)).await;
+        // The failed sync is the error to report. A failed cleanup adds nothing to it.
+        let _: Option<()> = storage.remove_file(Path::new(&temporary)).await.ok();
         return Err(IggyError::CannotWriteToFile);
     }
     drop(file);
@@ -520,23 +536,28 @@ fn replacement_path(path: &str) -> String {
 }
 
 #[must_use]
-pub fn offset_replacement_id(name: &str) -> Option<u32> {
+pub(crate) fn offset_replacement_id(name: &str) -> Option<u32> {
     name.strip_suffix(OFFSET_REPLACEMENT_SUFFIX)?.parse().ok()
 }
 
+/// The value a consumer offset file holds after a fold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PersistedOffset {
+pub(crate) struct PersistedOffset {
+    /// The offset the file holds once the fold is written.
     pub offset: u64,
+    /// Whether the file must be written to hold `offset`.
     pub written: bool,
 }
 
-/// Monotone counterpart of [`persist_offset`] for a server auto-commit op.
+/// Fold a server auto-commit offset into its file without writing, the read
+/// half of a monotone counterpart of [`persist_offset`].
 ///
-/// Folds `max(current_on_disk, offset)` and returns the value now on disk, skipping
-/// the write when the file already holds it. Disk-tier polls replicate their
-/// auto-committed offsets in IO-completion order, so a committed op can carry a lower
-/// offset than an earlier one, and a plain overwrite would leave the file rewound for
-/// a restart to reload and re-deliver. The on-disk value is committed-only, so the
+/// Returns `max(current_on_disk, committed_offset)`, and whether the file must be
+/// written to hold it: a file that already holds it skips the write.
+///
+/// Disk-tier polls replicate their auto-committed offsets in IO-completion order,
+/// so a committed op can carry a lower offset than an earlier one, and a plain
+/// overwrite would leave the file rewound for a restart to reload and re-deliver. The on-disk value is committed-only, so the
 /// fold is identical on every replica applying the same op order.
 ///
 /// The read makes this the cold-key path only: once the caller's persisted-offset
@@ -550,24 +571,11 @@ pub struct PersistedOffset {
 /// file aborts every boot. Redelivery is within at-least-once.
 ///
 /// # Errors
-/// [`IggyError`] when the file cannot be read or written.
-pub async fn persist_offset_max(
-    path: &str,
-    offset: u64,
-    persisted: bool,
-) -> Result<PersistedOffset, IggyError> {
-    let result = read_offset_max(path, offset).await?;
-    if result.written {
-        persist_offset(path, result.offset, persisted).await?;
-    }
-    Ok(result)
-}
-
-/// Read the committed maximum without replacing its file.
-///
-/// # Errors
 /// Returns an error if the existing offset cannot be read.
-pub async fn read_offset_max(path: &str, offset: u64) -> Result<PersistedOffset, IggyError> {
+pub(crate) async fn read_offset_max(
+    path: &str,
+    committed_offset: u64,
+) -> Result<PersistedOffset, IggyError> {
     let on_disk = match read_offset_record(path).await? {
         Some(OffsetRecord::Value { offset, .. }) => Some(offset),
         Some(OffsetRecord::Corrupt {
@@ -580,7 +588,7 @@ pub async fn read_offset_max(path: &str, offset: u64) -> Result<PersistedOffset,
                 stored,
                 expected,
                 found,
-                fold_to = offset,
+                fold_to = committed_offset,
                 "consumer offset file failed its checksum; overwriting it with the committed \
                  offset. This consumer may see redelivery."
             );
@@ -588,7 +596,7 @@ pub async fn read_offset_max(path: &str, offset: u64) -> Result<PersistedOffset,
         }
         Some(OffsetRecord::Torn) | None => None,
     };
-    let effective = on_disk.map_or(offset, |current| current.max(offset));
+    let effective = on_disk.map_or(committed_offset, |current| current.max(committed_offset));
     let written = on_disk != Some(effective);
     Ok(PersistedOffset {
         offset: effective,
@@ -678,7 +686,7 @@ pub(crate) async fn persist_emptied_marker_with_storage<S: DurableStorage>(
     emptied_at: u64,
 ) -> Result<(), IggyError> {
     if emptied_at == 0 {
-        delete_persisted_offset_with_storage(storage, path).await?;
+        let _: bool = delete_persisted_offset_with_storage(storage, path).await?;
     } else {
         replace_file(storage, path, encode_offset_record(emptied_at), true).await?;
     }
@@ -690,6 +698,12 @@ pub(crate) async fn persist_emptied_marker_with_storage<S: DurableStorage>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 
@@ -985,31 +999,32 @@ mod tests {
     }
 
     #[compio::test]
-    async fn persist_offset_max_recovers_torn_file() {
+    async fn read_offset_max_folds_a_torn_file_as_absent() {
         let dir = unique_temp_dir();
         let path = dir.join("42").to_string_lossy().into_owned();
         std::fs::write(&path, [0xABu8; 5]).expect("write torn file");
 
-        persist_offset_max(&path, 7, false)
+        let folded = read_offset_max(&path, 7)
             .await
             .expect("torn file folds as absent");
-        let read = read_offset_record(&path).await.expect("repaired file");
         assert_eq!(
-            read,
-            Some(OffsetRecord::Value {
+            folded,
+            PersistedOffset {
                 offset: 7,
-                checksummed: true
-            })
+                written: true
+            },
+            "a torn file must be rewritten with the committed offset"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The crash-loop guard: a fold against a failed-checksum file must repair it,
-    /// not fail the commit. The caller aborts the shard on a failed commit, and the
-    /// key is cold on every boot, so the abort would repeat.
+    /// The crash-loop guard: a fold against a failed-checksum file must ask for
+    /// the write that repairs it, not fail the commit. The caller aborts the
+    /// shard on a failed commit, and the key is cold on every boot, so the abort
+    /// would repeat.
     #[compio::test]
-    async fn persist_offset_max_overwrites_a_corrupt_file_instead_of_failing() {
+    async fn read_offset_max_folds_a_corrupt_file_as_absent_instead_of_failing() {
         let dir = unique_temp_dir();
         let path = dir.join("42").to_string_lossy().into_owned();
 
@@ -1018,22 +1033,16 @@ mod tests {
         bytes[0] ^= 0x01;
         std::fs::write(&path, &bytes).expect("corrupt the file");
 
-        let folded = persist_offset_max(&path, 7, false)
+        let folded = read_offset_max(&path, 7)
             .await
             .expect("a corrupt file must not fail the commit");
         assert_eq!(
             folded.offset, 7,
             "the untrusted stored value must not win the fold"
         );
-
-        let read = read_offset_record(&path).await.expect("repaired file");
-        assert_eq!(
-            read,
-            Some(OffsetRecord::Value {
-                offset: 7,
-                checksummed: true
-            }),
-            "the corrupt file must be repaired in place, not left to trip the next commit"
+        assert!(
+            folded.written,
+            "the corrupt file must be rewritten, not left to trip the next commit"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

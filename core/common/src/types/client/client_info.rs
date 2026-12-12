@@ -52,7 +52,7 @@ pub struct ClientInfoDetails {
     pub client_id: u32,
     /// The unique identifier of the user. This field is optional, as the client might be connected but not authenticated yet.
     pub user_id: Option<u32>,
-    // The remote address of the client.
+    /// The remote address of the client.
     pub address: String,
     /// The transport protocol used by the client.
     pub transport: String,

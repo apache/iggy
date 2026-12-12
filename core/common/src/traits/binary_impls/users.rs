@@ -22,6 +22,7 @@ use crate::{
     Permissions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
     UserUpdateOptions,
 };
+use bytes::Bytes;
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
 use iggy_binary_protocol::codes::{
@@ -109,11 +110,12 @@ impl<B: BinaryClient> UserClient for B {
     async fn delete_user(&self, user_id: &Identifier) -> Result<(), IggyError> {
         fail_if_not_authenticated(self).await?;
         let wire_id = identifier_to_wire(user_id)?;
-        self.send_raw_with_response(
-            DELETE_USER_CODE,
-            DeleteUserRequest { user_id: wire_id }.to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                DELETE_USER_CODE,
+                DeleteUserRequest { user_id: wire_id }.to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -138,15 +140,16 @@ impl<B: BinaryClient> UserClient for B {
         fail_if_not_authenticated(self).await?;
         let wire_id = identifier_to_wire(user_id)?;
         let wire_perms = permissions.as_ref().map(permissions_to_wire);
-        self.send_raw_with_response(
-            UPDATE_PERMISSIONS_CODE,
-            UpdatePermissionsRequest {
-                user_id: wire_id,
-                permissions: wire_perms,
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                UPDATE_PERMISSIONS_CODE,
+                UpdatePermissionsRequest {
+                    user_id: wire_id,
+                    permissions: wire_perms,
+                }
+                .to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -160,16 +163,17 @@ impl<B: BinaryClient> UserClient for B {
         super::validate_password(current_password)?;
         super::validate_password(new_password)?;
         let wire_id = identifier_to_wire(user_id)?;
-        self.send_raw_with_response(
-            CHANGE_PASSWORD_CODE,
-            ChangePasswordRequest {
-                user_id: wire_id,
-                current_password: current_password.to_string(),
-                new_password: new_password.to_string(),
-            }
-            .to_bytes(),
-        )
-        .await?;
+        let _: Bytes = self
+            .send_raw_with_response(
+                CHANGE_PASSWORD_CODE,
+                ChangePasswordRequest {
+                    user_id: wire_id,
+                    current_password: current_password.to_string(),
+                    new_password: new_password.to_string(),
+                }
+                .to_bytes(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -195,7 +199,7 @@ pub(super) async fn logout<B: BinaryClient>(client: &B, signing_in: bool) -> Res
     if !signing_in {
         fail_if_not_authenticated(client).await?;
     }
-    client
+    let _: Bytes = client
         .send_raw_with_response(LOGOUT_USER_CODE, LogoutUserRequest.to_bytes())
         .await?;
     client.finish_sign_out(signing_in).await
@@ -240,7 +244,7 @@ mod tests {
                 OptionKey::Status.to_string()
             ))
         );
-        assert!(client.sent_codes().is_empty());
+        assert_eq!(client.sent_codes(), Vec::<u32>::new());
     }
 
     #[tokio::test]
@@ -289,19 +293,18 @@ mod tests {
             self.sent.lock().expect("lock").clone()
         }
 
-        fn record(&self, code: u32) -> Result<Bytes, IggyError> {
+        fn record(&self, code: u32) -> Bytes {
             self.sent.lock().expect("lock").push(code);
             self.scopes
                 .lock()
                 .expect("lock")
                 .push((binary_operation_lineage(), binary_deadline_in_force()));
-            self.sign_in_lineage.fetch_add(1, Ordering::SeqCst);
-            Ok(self
-                .replies
+            let _: u64 = self.sign_in_lineage.fetch_add(1, Ordering::SeqCst);
+            self.replies
                 .lock()
                 .expect("lock")
                 .pop_front()
-                .unwrap_or_default())
+                .unwrap_or_default()
         }
     }
 
@@ -328,7 +331,7 @@ mod tests {
             _payload: Bytes,
             _context: PartitionContext,
         ) -> Result<Bytes, IggyError> {
-            self.record(code)
+            Ok(self.record(code))
         }
 
         async fn send_offset_write_with_response(
@@ -337,7 +340,7 @@ mod tests {
             _payload: Bytes,
             _context: Option<PartitionContext>,
         ) -> Result<Bytes, IggyError> {
-            self.record(code)
+            Ok(self.record(code))
         }
 
         async fn send_poll_with_response(

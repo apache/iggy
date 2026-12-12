@@ -424,6 +424,10 @@ struct Refusing {
     crc32c: std::cell::Cell<Option<u32>>,
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the store refuses every call at once and never waits"
+)]
 impl ObjectStore for Refusing {
     async fn put(
         &self,

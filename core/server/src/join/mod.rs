@@ -18,8 +18,9 @@
 mod authority;
 mod record;
 
-pub use authority::ServerJoinAuthority;
-pub use record::{JOIN_RECORD_FILE, JoinRecord};
+pub(crate) use authority::ServerJoinAuthority;
+pub(crate) use record::JOIN_RECORD_FILE;
+pub use record::JoinRecord;
 
 use crate::STORAGE_FORMAT;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
@@ -51,86 +52,161 @@ const MAX_RETRY: Duration = Duration::from_secs(5);
 /// Why a node could not join, or cannot run after joining.
 #[derive(Debug, Error)]
 pub enum JoinError {
+    /// This disk holds a join record, but the config does not run the node
+    /// as a joiner.
     #[error(
         "the stored admission of node {slot} requires cluster.enabled = true, cluster.join.enabled = true and a slot outside cluster.nodes"
     )]
-    AdmittedNodeRequiresLearner { slot: u8 },
+    AdmittedNodeRequiresLearner {
+        /// The slot that the stored record admitted.
+        slot: u8,
+    },
+    /// `cluster.nodes` differs from the voters that the stored join record
+    /// keeps.
     #[error(
         "cluster.nodes does not match the voter IDs and replica endpoints that join.record keeps for admission operation {operation_id}. To refresh the voter endpoints, stop the learner, move join.record aside, keep storage.identity, and rejoin with the original operation and secret"
     )]
-    VoterRosterMismatch { operation_id: u64 },
+    VoterRosterMismatch {
+        /// The admission operation that the record keeps.
+        operation_id: u64,
+    },
+    /// `cluster.nodes` differs from the voters that the accepting seed
+    /// confirmed, or the formation that the record keeps does not decode.
     #[error(
         "cluster.nodes does not match the voter IDs and replica endpoints the seed confirmed for admission operation {operation_id}. No join record was written. Set cluster.nodes to the cluster's voters, keep storage.identity, and start again with the same operation and secret"
     )]
-    SeedVoterMismatch { operation_id: u64 },
+    SeedVoterMismatch {
+        /// The admission operation that the seed accepted or the record keeps.
+        operation_id: u64,
+    },
+    /// The accepting seed listed the slot of this node among the other
+    /// members.
     #[error(
         "the seed that accepted admission operation {operation_id} lists node {slot} among the other members. No join record was written"
     )]
-    SeedListsJoiner { operation_id: u64, slot: u8 },
+    SeedListsJoiner {
+        /// The admission operation that the seed accepted.
+        operation_id: u64,
+        /// The slot of this node.
+        slot: u8,
+    },
+    /// A joiner runs without `--replica-id`.
     #[error("a joining node needs --replica-id set to the slot its admission operation reserved")]
     MissingReplicaId,
+    /// A node without a join record has no `cluster.join.secret` to join with.
     #[error("cluster.join.secret is required to join as node {slot}")]
-    MissingSecret { slot: u8 },
+    MissingSecret {
+        /// The slot from `--replica-id`.
+        slot: u8,
+    },
+    /// `cluster.join.secret` does not parse as a join secret.
     #[error("cluster.join.secret is not a join secret: {0}")]
     Secret(#[source] IggyError),
+    /// The join endpoint, the seeds or the replica credentials are invalid,
+    /// or the formation that the join record keeps fails validation.
     #[error("invalid cluster.join configuration")]
     Config(#[source] ConfigurationError),
+    /// The storage identity of this disk cannot be read, checked or minted.
     #[error(transparent)]
     StorageIdentity(#[from] StorageIdentityError),
+    /// Reading or writing the join record failed.
     #[error("cannot read or write the join record at {path}: {source}")]
     Record {
+        /// The join record file.
         path: PathBuf,
+        /// What the operating system reported.
         #[source]
         source: io::Error,
     },
+    /// The join record has a length out of range, or does not decode or
+    /// verify.
     #[error("the join record at {path} does not verify. Boot is refused and the record is kept")]
-    RecordCorrupt { path: PathBuf },
+    RecordCorrupt {
+        /// The join record file, kept as it is.
+        path: PathBuf,
+    },
+    /// The join record names another cluster, slot or storage incarnation
+    /// than this node and its disk.
     #[error("the join record at {path} names {field} {found}, this node has {expected}")]
     RecordMismatch {
+        /// The join record file.
         path: PathBuf,
+        /// The name of the value that differs.
         field: &'static str,
+        /// The value of this node or disk, or `missing` when the disk has no
+        /// storage identity.
         expected: String,
+        /// The value in the join record.
         found: String,
     },
+    /// A seed refused the admission in an answer that its MAC covers.
     #[error("seed {seed} refused admission operation {operation_id}: {refusal}")]
     Refused {
+        /// The seed that refused.
         seed: SocketAddr,
+        /// The admission operation of the request.
         operation_id: u64,
+        /// Why the seed refused.
         refusal: JoinRefusal,
     },
+    /// The admission operation reserved another slot than `--replica-id`.
     #[error(
         "admission operation {operation_id} reserved slot {admitted}, but this node runs with --replica-id {configured}. Start the node with --replica-id {admitted}. If the operation is pending, first remove {identity}, which was created for slot {configured}. If it is bound, it is bound to this disk, and only the identity this disk was bound with can join, since a new one is refused"
     )]
     SlotMismatch {
+        /// The admission operation of the request.
         operation_id: u64,
+        /// The slot from `--replica-id`.
         configured: u8,
+        /// The slot that the operation reserved.
         admitted: u8,
+        /// The storage identity file that this disk holds for the configured
+        /// slot.
         identity: PathBuf,
     },
+    /// `cluster.join.endpoint` differs from the replica endpoint that the node
+    /// was admitted at.
     #[error(
         "node {slot} was admitted at replica endpoint {recorded}, but cluster.join.endpoint is {configured}. An admitted node cannot change its endpoint, so set cluster.join.endpoint to {recorded}"
     )]
     EndpointChanged {
+        /// The slot of this node.
         slot: u8,
+        /// The replica endpoint in the join record.
         recorded: SocketAddr,
+        /// The replica endpoint from `cluster.join.endpoint`.
         configured: SocketAddr,
     },
+    /// A joiner reached boot without a join record, so no seed admitted it.
     #[error(
         "node {slot} is not in cluster.nodes and has no join record at {path}, so it was never admitted"
     )]
-    NotAdmitted { slot: u8, path: PathBuf },
+    NotAdmitted {
+        /// The slot of this node.
+        slot: u8,
+        /// Where the join record was looked for.
+        path: PathBuf,
+    },
+    /// The metadata group configuration or the learner set of this node
+    /// cannot be built from its admission.
     #[error("admitted node {slot} cannot construct the metadata learner set: {source}")]
     LearnerSet {
+        /// The slot of this node.
         slot: u8,
+        /// Why the configuration or the learner set is invalid.
         #[source]
         source: consensus::ConfigurationError,
     },
+    /// The restored metadata group does not take this node as a learner.
     #[error("admitted node {slot} cannot be a learner of the metadata group: {source}")]
     Learner {
+        /// The slot of this node.
         slot: u8,
+        /// Why the group refused the learner.
         #[source]
         source: ConfigurationInstallError,
     },
+    /// The replica TLS client for the join handshake cannot be built.
     #[error("cannot build the replica TLS client for joining: {0}")]
     Tls(#[source] io::Error),
 }
@@ -150,7 +226,6 @@ struct JoinSchedule {
 /// # Errors
 ///
 /// See [`JoinError`]. Nothing is written for a refused admission.
-#[allow(clippy::future_not_send)]
 pub async fn join_cluster(
     config: &ServerConfig,
     replica_id: Option<u8>,
@@ -172,7 +247,6 @@ pub fn joins(config: &ServerConfig, replica_id: Option<u8>) -> bool {
         && replica_id.is_none_or(|slot| !cluster.nodes.iter().any(|node| node.replica_id == slot))
 }
 
-#[allow(clippy::future_not_send)]
 async fn join_with(
     config: &ServerConfig,
     replica_id: Option<u8>,
@@ -180,12 +254,7 @@ async fn join_with(
 ) -> Result<Option<JoinRecord>, JoinError> {
     let directory = PathBuf::from(config.get_system_path());
     let stored = JoinRecord::load(&directory)?;
-    let dynamic = stored
-        .as_ref()
-        .is_some_and(|record| record.configuration.is_some() && Some(record.slot) == replica_id);
-    if !(joins(config, replica_id)
-        || dynamic && config.cluster.enabled && config.cluster.join.enabled)
-    {
+    if !configured_joiner(config, replica_id, stored.as_ref()) {
         return match stored {
             Some(record) => Err(JoinError::AdmittedNodeRequiresLearner { slot: record.slot }),
             None => Ok(None),
@@ -263,9 +332,45 @@ async fn join_with(
     Ok(Some(record))
 }
 
+pub(crate) async fn inspect_join_record(
+    config: &ServerConfig,
+    replica_id: Option<u8>,
+) -> Result<Option<JoinRecord>, JoinError> {
+    let directory = PathBuf::from(config.get_system_path());
+    let stored = JoinRecord::load(&directory)?;
+    if !configured_joiner(config, replica_id, stored.as_ref()) {
+        return match stored {
+            Some(record) => Err(JoinError::AdmittedNodeRequiresLearner { slot: record.slot }),
+            None => Ok(None),
+        };
+    }
+    let slot = replica_id.ok_or(JoinError::MissingReplicaId)?;
+    let record = stored.ok_or_else(|| JoinError::NotAdmitted {
+        slot,
+        path: directory.join(JOIN_RECORD_FILE),
+    })?;
+    let endpoint = config
+        .cluster
+        .join
+        .endpoint_address()
+        .map_err(JoinError::Config)?;
+    boot_from_record(config, &directory, record, slot, endpoint)
+        .await
+        .map(Some)
+}
+
+fn configured_joiner(
+    config: &ServerConfig,
+    replica_id: Option<u8>,
+    stored: Option<&JoinRecord>,
+) -> bool {
+    let dynamic = stored
+        .is_some_and(|record| record.configuration.is_some() && Some(record.slot) == replica_id);
+    joins(config, replica_id) || dynamic && config.cluster.enabled && config.cluster.join.enabled
+}
+
 /// Check the stored `record` of node `slot` against this disk and config, so
 /// an admitted node restarts without asking a seed.
-#[allow(clippy::future_not_send)]
 async fn boot_from_record(
     config: &ServerConfig,
     directory: &Path,
@@ -312,7 +417,6 @@ async fn boot_from_record(
 /// or refuses in an answer its MAC covers. A handshake reject, a bad seed MAC,
 /// a timeout and an acceptance of another slot or endpoint count against that
 /// seed alone, since nothing authenticates them or the seed broke the protocol.
-#[allow(clippy::future_not_send)]
 async fn admit(
     seeds: &[SocketAddr],
     ctx: &JoinerCtx,

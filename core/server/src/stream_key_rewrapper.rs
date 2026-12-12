@@ -166,7 +166,7 @@ impl Rewrapper {
                         ),
                     }
                 }
-                stuck.insert(incarnation);
+                let _: bool = stuck.insert(incarnation);
             }
             if entries.is_empty() {
                 continue;
@@ -282,6 +282,12 @@ fn planned_entry(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{

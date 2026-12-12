@@ -942,19 +942,19 @@ fn default_prefix() -> String {
 }
 
 /// A day: a peer that is down for less still sees the tombstone.
-fn default_tombstone_grace() -> IggyDuration {
+const fn default_tombstone_grace() -> IggyDuration {
     IggyDuration::new_from_secs(24 * 3600)
 }
 
 /// Five seconds: a shadow partition stays a few seconds behind its peer, and
 /// a listing of each peer stream every few seconds costs little.
-fn default_manifest_poll_interval() -> IggyDuration {
+const fn default_manifest_poll_interval() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
 /// A second: a group that moves to another datacenter re-reads about this
 /// much, and an object of a few groups each second costs little.
-fn default_positions_publish_interval() -> IggyDuration {
+const fn default_positions_publish_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
@@ -963,31 +963,31 @@ fn default_positions_publish_interval() -> IggyDuration {
 /// node's whole object of that log. Five times the fresh upload interval,
 /// as an object of positions carries no messages: at most 20 puts a second
 /// for each log a node leads, while it takes commits.
-fn default_consumer_offset_upload_interval() -> IggyDuration {
+const fn default_consumer_offset_upload_interval() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(50))
 }
 
 /// Ten seconds: a partition with little load stores one small long-term
 /// segment and one manifest every 10 s, and its shadow topics stay seconds
 /// behind.
-fn default_long_term_rewrite_max_interval() -> IggyDuration {
+const fn default_long_term_rewrite_max_interval() -> IggyDuration {
     IggyDuration::new_from_secs(10)
 }
 
 /// A second, as the publishing: a listing of each peer's positions a second.
-fn default_positions_poll_interval() -> IggyDuration {
+const fn default_positions_poll_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
 /// Ten seconds: a few listings of each peer, and a short wait when a peer
 /// does not answer.
-fn default_positions_resume_timeout() -> IggyDuration {
+const fn default_positions_resume_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(10)
 }
 
 /// Five seconds: an idle link reads each origin node about once in this
 /// time, and a read stays far inside the link's `request_timeout`.
-fn default_link_read_wait() -> IggyDuration {
+const fn default_link_read_wait() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
@@ -1016,11 +1016,11 @@ const fn default_link_reads_in_flight() -> u32 {
 
 /// A second, as `positions_publish_interval`: the origin holds about a
 /// second more than the shadow lacks.
-fn default_link_position_interval() -> IggyDuration {
+const fn default_link_position_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
-fn default_link_hold_max_age() -> IggyDuration {
+const fn default_link_hold_max_age() -> IggyDuration {
     IggyDuration::new_from_secs(7 * 24 * 60 * 60)
 }
 

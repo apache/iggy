@@ -35,7 +35,7 @@ struct TestContextDeleteCmd {
 }
 
 impl TestContextDeleteCmd {
-    fn new(test_iggy_context: TestIggyContext, context_to_delete: String) -> Self {
+    const fn new(test_iggy_context: TestIggyContext, context_to_delete: String) -> Self {
         Self {
             test_iggy_context,
             context_to_delete,
@@ -121,7 +121,7 @@ struct TestContextDeleteActiveCmd {
 }
 
 impl TestContextDeleteActiveCmd {
-    fn new(test_iggy_context: TestIggyContext, context_to_delete: String) -> Self {
+    const fn new(test_iggy_context: TestIggyContext, context_to_delete: String) -> Self {
         Self {
             test_iggy_context,
             context_to_delete,
@@ -168,13 +168,12 @@ impl IggyCmdTestCase for TestContextDeleteActiveCmd {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "delete", "--help"],
-            format!(
-                r#"Delete an existing context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "delete", "--help"],
+        format!(
+            r"Delete an existing context
 
 Removes a named context from the contexts configuration file.
 The 'default' context cannot be deleted. If the deleted context
@@ -192,22 +191,20 @@ Arguments:
 Options:
   -h, --help
 {CLAP_INDENT}Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "delete", "-h"],
-            format!(
-                r#"Delete an existing context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "delete", "-h"],
+        format!(
+            r"Delete an existing context
 
 {USAGE_PREFIX} context delete <CONTEXT_NAME>
 
@@ -216,8 +213,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

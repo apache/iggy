@@ -38,6 +38,7 @@
 #                           are fixed, so two runs on one machine need two addresses, such as
 #                           127.0.0.2.
 #   CONFORMANCE_AGENT       a command that starts an agent, instead of the built one of <sdk>
+#   CONFORMANCE_GO_BUILD_FLAGS  flags of the go build of the Go agent, such as -race in CI
 #   PHP, PHP_CONFIG         the php and the php-config of the PHP that runs the PHP agent (default
 #                           php and php-config)
 #   CONFORMANCE_CLUSTER_PROXY_HOST  the host that the cluster advertises, where the
@@ -278,7 +279,8 @@ else
     rust)
       AGENT=rust ;;
     go)
-      (cd conformance/agents/go && go build -o "$WORK_DIR/iggy-agent-go" .)
+      # shellcheck disable=SC2086 # The flags are separate words.
+      (cd conformance/agents/go && go build ${CONFORMANCE_GO_BUILD_FLAGS:-} -o "$WORK_DIR/iggy-agent-go" .)
       AGENT=$(shell_quote "$WORK_DIR/iggy-agent-go") ;;
     python)
       # The first sync builds the SDK from foreign/python, which takes minutes.

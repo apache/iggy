@@ -48,14 +48,16 @@ async fn loading_after_retention_plants_the_empty_chain_at_the_checkpoint_when_t
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            runtime,
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -95,17 +97,19 @@ async fn loading_after_retention_plants_the_empty_chain_at_the_checkpoint_when_t
     drop(store);
     let partitions = solo_partitions(&config);
     let partition = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: runtime,
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-        runtime,
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
@@ -158,14 +162,16 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
                 .await
                 .expect("storage dates"),
             &solo_partitions_config(&config),
-            namespace,
-            Arc::new(PartitionStats::default()),
-            0,
-            0,
-            0,
-            runtime,
-            CLUSTER,
-            REPLICA,
+            FreshPartition {
+                namespace,
+                stats: Arc::new(PartitionStats::default()),
+                created_revision: 0,
+                created_op: 0,
+                created_at_us: 0,
+                runtime_options: runtime,
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
             ReplicaSet::all(REPLICAS),
             0,
             Rc::new(IggyMessageBus::new(0)),
@@ -211,17 +217,19 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
 
     let partitions = solo_partitions(&config);
     let partition = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: runtime,
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-        runtime,
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
@@ -241,17 +249,19 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
     drop(journal);
 
     let reloaded = Box::pin(load_partition(
-        &config,
-        StorageDates::read(&config.get_system_path())
-            .await
-            .expect("storage dates"),
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            topic_runtime: runtime,
+            cluster_id: CLUSTER,
+            self_replica_id: REPLICA,
+        },
         partitions.config(),
-        namespace,
-        Arc::new(PartitionStats::default()),
-        &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-        runtime,
-        CLUSTER,
-        REPLICA,
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,

@@ -15,29 +15,39 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod client;
-pub mod cluster;
-pub mod consumer;
-pub mod consumer_group;
-pub mod durability;
-pub mod error;
-pub mod identifier;
-pub mod message_iterator;
-pub mod metadata_changes;
-pub mod options;
-pub mod page;
-pub mod pending_poll;
-pub mod permissions;
-pub mod poll_options;
-pub mod reader;
-pub mod receive_message;
-pub mod runtime;
-pub mod send_message;
-pub mod sensitive_parameters;
-pub mod stream;
-pub mod topic;
-pub mod user;
-pub mod user_header;
+//! PHP extension for the Apache Iggy client.
+
+#![cfg_attr(
+    debug_assertions,
+    expect(
+        missing_docs,
+        reason = "ext-php-rs generates a public stub descriptor in debug builds"
+    )
+)]
+
+mod client;
+mod cluster;
+mod consumer;
+mod consumer_group;
+mod durability;
+mod error;
+mod identifier;
+mod message_iterator;
+mod metadata_changes;
+mod options;
+mod page;
+mod pending_poll;
+mod permissions;
+mod poll_options;
+mod reader;
+mod receive_message;
+mod runtime;
+mod send_message;
+mod sensitive_parameters;
+mod stream;
+mod topic;
+mod user;
+mod user_header;
 
 use ext_php_rs::prelude::*;
 
@@ -78,6 +88,7 @@ use crate::topic::{Partition, Topic, TopicDetails};
 use crate::user::{IdentityInfo, UserInfo, UserInfoDetails};
 use crate::user_header::UserHeader;
 
+/// Registers the extension classes and request startup hook with PHP.
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
     module

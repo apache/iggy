@@ -51,7 +51,6 @@ ENV RUSTUP_HOME=/usr/local/rustup
 ENV PATH=/usr/local/cargo/bin:$PATH
 ENV PHP=/usr/bin/php8.3
 ENV PHP_CONFIG=/usr/bin/php-config8.3
-ENV BDD_FEATURE_FILE=/workspace/bdd/scenarios/basic_messaging.feature
 
 RUN rustup component add llvm-tools-preview \
     && cargo install cargo-php --locked --version 0.2.1 \

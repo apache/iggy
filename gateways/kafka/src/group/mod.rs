@@ -107,7 +107,11 @@ const DEFAULT_DELETION_HOLD: Duration = Duration::from_secs(25);
 /// subscription plus one assignment per member): ~1.3 GiB at the defaults below.
 #[derive(Debug, Clone)]
 pub struct GroupCoordinatorConfig {
+    /// The shortest session timeout that a `JoinGroup` may ask for. A shorter one gets
+    /// `INVALID_SESSION_TIMEOUT` (26).
     pub min_session_timeout: Duration,
+    /// The longest session timeout that a `JoinGroup` may ask for. A longer one gets
+    /// `INVALID_SESSION_TIMEOUT` (26).
     pub max_session_timeout: Duration,
     /// Ceiling on what a member's `rebalance_timeout` may contribute to a barrier deadline.
     ///
@@ -118,7 +122,11 @@ pub struct GroupCoordinatorConfig {
     pub max_rebalance_timeout: Duration,
     /// How long a brand-new group waits for more members before completing its first join.
     pub initial_rebalance_delay: Duration,
+    /// Cap on the groups kept at once. A `JoinGroup` that would create one more, once expired groups
+    /// are reclaimed, gets `COORDINATOR_NOT_AVAILABLE` (15).
     pub max_groups: usize,
+    /// Cap on the members and pending members of one group, Kafka's `group.max.size`. A `JoinGroup`
+    /// past it gets `GROUP_MAX_SIZE_REACHED` (81).
     pub max_members_per_group: usize,
     /// Cap across every group, checked before a new member id is handed out.
     pub max_total_members: usize,
@@ -156,27 +164,27 @@ impl Default for GroupCoordinatorConfig {
 /// A group as the coordinator log keeps it: the state of a generation that completed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSnapshot {
-    pub generation_id: i32,
-    pub protocol_type: String,
-    pub protocol_name: Option<String>,
-    pub leader: Option<String>,
-    pub members: Vec<MemberSnapshot>,
+    pub(crate) generation_id: i32,
+    pub(crate) protocol_type: String,
+    pub(crate) protocol_name: Option<String>,
+    pub(crate) leader: Option<String>,
+    pub(crate) members: Vec<MemberSnapshot>,
 }
 
 /// One member of a [`GroupSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberSnapshot {
-    pub member_id: String,
-    pub group_instance_id: Option<String>,
+    pub(crate) member_id: String,
+    pub(crate) group_instance_id: Option<String>,
     /// The `client_id` and `client_host` of the member's last join, as `DescribeGroups` reports
     /// them.
     pub client_id: String,
-    pub client_host: String,
-    pub session_timeout_ms: u32,
-    pub rebalance_timeout_ms: u32,
+    pub(crate) client_host: String,
+    pub(crate) session_timeout_ms: u32,
+    pub(crate) rebalance_timeout_ms: u32,
     /// The member's subscription for the selected protocol.
     pub metadata: Bytes,
-    pub assignment: Bytes,
+    pub(crate) assignment: Bytes,
 }
 
 /// Where the groups live when several gateways share them.
@@ -203,16 +211,16 @@ pub trait GroupHome: Send + Sync {
 /// One `JoinGroup` request, normalized across wire versions.
 #[derive(Debug, Clone)]
 pub struct JoinRequest {
-    pub group_id: StrBytes,
-    pub session_timeout: Duration,
-    pub rebalance_timeout: Duration,
-    pub member_id: StrBytes,
-    pub group_instance_id: Option<StrBytes>,
+    pub(crate) group_id: StrBytes,
+    pub(crate) session_timeout: Duration,
+    pub(crate) rebalance_timeout: Duration,
+    pub(crate) member_id: StrBytes,
+    pub(crate) group_instance_id: Option<StrBytes>,
     /// The `client_id` of the connection's request headers, and its peer address in Kafka's
     /// `client_host` form. Empty when the request did not come through a connection.
     pub client_id: StrBytes,
-    pub client_host: StrBytes,
-    pub protocol_type: StrBytes,
+    pub(crate) client_host: StrBytes,
+    pub(crate) protocol_type: StrBytes,
     /// `(name, metadata)` in request order; the order is this member's preference vote.
     pub protocols: Vec<(StrBytes, Bytes)>,
     /// KIP-394: from v4 a member must claim an id the coordinator handed it first.
@@ -262,14 +270,19 @@ impl From<(i16, &JoinGroupRequest)> for JoinRequest {
 /// One `SyncGroup` request, normalized across wire versions.
 #[derive(Debug, Clone)]
 pub struct SyncRequest {
+    /// The group the member syncs with.
     pub group_id: StrBytes,
+    /// The generation that the member's `JoinGroup` answer gave.
     pub generation_id: i32,
+    /// The member id that the coordinator gave the member.
     pub member_id: StrBytes,
     /// Present from v3; validated against the instance's current holder.
     pub group_instance_id: Option<StrBytes>,
     /// Present from v5 only; validated against the group when set.
     pub protocol_type: Option<StrBytes>,
+    /// Present from v5 only: the assignor the member expects, validated against the group when set.
     pub protocol_name: Option<StrBytes>,
+    /// The leader's assignment of each member, by member id. Empty from a follower.
     pub assignments: Vec<(StrBytes, Bytes)>,
 }
 
@@ -300,19 +313,19 @@ impl From<&SyncGroupRequest> for SyncRequest {
 /// One member as the group leader sees it in its `JoinGroup` response.
 #[derive(Debug, Clone)]
 pub struct JoinedMember {
-    pub member_id: StrBytes,
-    pub group_instance_id: Option<StrBytes>,
-    pub metadata: Bytes,
+    pub(crate) member_id: StrBytes,
+    pub(crate) group_instance_id: Option<StrBytes>,
+    pub(crate) metadata: Bytes,
 }
 
 /// Everything a `JoinGroup` response carries, before the handler shapes it for a wire version.
 #[derive(Debug, Clone)]
 pub struct JoinResult {
-    pub error: i16,
-    pub generation_id: i32,
-    pub protocol_type: Option<StrBytes>,
-    pub protocol_name: Option<StrBytes>,
-    pub leader: StrBytes,
+    pub(crate) error: i16,
+    pub(crate) generation_id: i32,
+    pub(crate) protocol_type: Option<StrBytes>,
+    pub(crate) protocol_name: Option<StrBytes>,
+    pub(crate) leader: StrBytes,
     /// The id the member must use next. Set on `MEMBER_ID_REQUIRED` too.
     pub member_id: StrBytes,
     /// Non-empty only for the leader.
@@ -324,7 +337,7 @@ pub struct JoinResult {
 
 impl JoinResult {
     #[must_use]
-    pub const fn error(error: i16, member_id: StrBytes) -> Self {
+    pub(crate) const fn error(error: i16, member_id: StrBytes) -> Self {
         Self {
             error,
             generation_id: -1,
@@ -341,15 +354,16 @@ impl JoinResult {
 /// Everything a `SyncGroup` response carries.
 #[derive(Debug, Clone)]
 pub struct SyncResult {
+    /// The Kafka error code of the answer, 0 on success.
     pub error: i16,
-    pub protocol_type: Option<StrBytes>,
-    pub protocol_name: Option<StrBytes>,
-    pub assignment: Bytes,
+    pub(crate) protocol_type: Option<StrBytes>,
+    pub(crate) protocol_name: Option<StrBytes>,
+    pub(crate) assignment: Bytes,
 }
 
 impl SyncResult {
     #[must_use]
-    pub const fn error(error: i16) -> Self {
+    pub(crate) const fn error(error: i16) -> Self {
         Self {
             error,
             protocol_type: None,
@@ -362,7 +376,7 @@ impl SyncResult {
 /// One `LeaveGroup` request, normalized across wire versions.
 #[derive(Debug, Clone)]
 pub struct LeaveRequest {
-    pub group_id: StrBytes,
+    pub(crate) group_id: StrBytes,
     /// Request order, which is also the order the v3+ response answers in.
     pub members: Vec<LeavingMember>,
 }
@@ -372,7 +386,7 @@ pub struct LeaveRequest {
 pub struct LeavingMember {
     /// Empty when a v3+ request leaves by `group_instance_id` alone.
     pub member_id: StrBytes,
-    pub group_instance_id: Option<StrBytes>,
+    pub(crate) group_instance_id: Option<StrBytes>,
 }
 
 impl From<(i16, &LeaveGroupRequest)> for LeaveRequest {
@@ -410,7 +424,7 @@ pub struct LeaveResult {
 
 impl LeaveResult {
     #[must_use]
-    pub const fn error(error: i16) -> Self {
+    pub(crate) const fn error(error: i16) -> Self {
         Self {
             error,
             members: Vec::new(),
@@ -435,21 +449,21 @@ impl LeaveResult {
 /// One member as `DescribeGroups` reports it.
 #[derive(Debug, Clone)]
 pub struct MemberDescription {
-    pub member_id: StrBytes,
-    pub group_instance_id: Option<StrBytes>,
-    pub client_id: StrBytes,
-    pub client_host: StrBytes,
+    pub(crate) member_id: StrBytes,
+    pub(crate) group_instance_id: Option<StrBytes>,
+    pub(crate) client_id: StrBytes,
+    pub(crate) client_host: StrBytes,
     /// Subscription metadata for the group's selected protocol. Empty until a protocol is chosen.
     pub metadata: Bytes,
-    pub assignment: Bytes,
+    pub(crate) assignment: Bytes,
 }
 
 /// One group as `ListGroups` reports it. Member blobs stay on the coordinator.
 #[derive(Debug, Clone)]
 pub struct GroupListing {
-    pub group_id: StrBytes,
-    pub protocol_type: StrBytes,
-    pub state: &'static str,
+    pub(crate) group_id: StrBytes,
+    pub(crate) protocol_type: StrBytes,
+    pub(crate) state: &'static str,
 }
 
 impl GroupListing {
@@ -468,17 +482,17 @@ impl GroupListing {
 /// One group the coordinator currently holds, as `DescribeGroups` reports it.
 #[derive(Debug, Clone)]
 pub struct GroupDescription {
-    pub group_id: StrBytes,
+    pub(crate) group_id: StrBytes,
     /// `ERROR_NONE`, or `ERROR_UNKNOWN_SERVER_ERROR` when this group does not fit the response.
     /// A non-zero code is encoded as an empty group: the other fields are not put on the wire.
     pub error: i16,
     /// One of the `GROUP_STATE_*` strings.
     pub state: &'static str,
-    pub protocol_type: StrBytes,
+    pub(crate) protocol_type: StrBytes,
     /// Selected protocol name. `None` until the group is `Stable`, and `None` when the group is
     /// described without member metadata.
     pub protocol_name: Option<StrBytes>,
-    pub members: Vec<MemberDescription>,
+    pub(crate) members: Vec<MemberDescription>,
 }
 
 impl GroupDescription {
@@ -534,7 +548,7 @@ pub enum Subscribed {
 
 impl Subscribed {
     #[must_use]
-    pub fn contains(&self, topic: &str) -> bool {
+    pub(crate) fn contains(&self, topic: &str) -> bool {
         match self {
             Self::Topics(topics) => topics.contains(topic),
             Self::All => true,
@@ -545,9 +559,9 @@ impl Subscribed {
 /// The answer for one `LeavingMember`.
 #[derive(Debug, Clone)]
 pub struct LeftMember {
-    pub member_id: StrBytes,
-    pub group_instance_id: Option<StrBytes>,
-    pub error: i16,
+    pub(crate) member_id: StrBytes,
+    pub(crate) group_instance_id: Option<StrBytes>,
+    pub(crate) error: i16,
 }
 
 impl From<(&LeavingMember, i16)> for LeftMember {
@@ -563,11 +577,11 @@ impl From<(&LeavingMember, i16)> for LeftMember {
 /// Who an `OffsetCommit` says it is.
 #[derive(Debug, Clone)]
 pub struct CommitRequest {
-    pub group_id: StrBytes,
+    pub(crate) group_id: StrBytes,
     /// Negative for a commit made outside the group protocol, as admin tools send.
     pub generation_id: i32,
-    pub member_id: StrBytes,
-    pub group_instance_id: Option<StrBytes>,
+    pub(crate) member_id: StrBytes,
+    pub(crate) group_instance_id: Option<StrBytes>,
 }
 
 impl From<&OffsetCommitRequest> for CommitRequest {
@@ -584,8 +598,8 @@ impl From<&OffsetCommitRequest> for CommitRequest {
 /// One member of one group. Holds copies, so it pins no frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMember {
-    pub group_id: StrBytes,
-    pub member_id: StrBytes,
+    pub(crate) group_id: StrBytes,
+    pub(crate) member_id: StrBytes,
 }
 
 impl From<&HeartbeatRequest> for GroupMember {
@@ -619,6 +633,8 @@ pub struct GroupCoordinator {
 }
 
 impl GroupCoordinator {
+    /// A coordinator with no groups, which serves every group alone until [`Self::set_home`]. When
+    /// `shutdown` is cancelled, parked waiters get their answer instead of waiting for a rebalance.
     #[must_use]
     pub fn new(config: GroupCoordinatorConfig, shutdown: CancellationToken) -> Self {
         Self {
@@ -634,7 +650,8 @@ impl GroupCoordinator {
     /// coordinates every group and keeps them in memory alone. Set once: a later call changes
     /// nothing.
     pub fn set_home(&self, home: Arc<dyn GroupHome>) {
-        let _ = self.home.set(home);
+        // Set once: a home set before stays, and the one passed here is dropped.
+        let _: Option<()> = self.home.set(home).ok();
     }
 
     /// `Ok` when this gateway coordinates `group_id` now.
@@ -1042,6 +1059,10 @@ fn millis_to_duration(millis: i32) -> Duration {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use kafka_protocol::messages::GroupId;
     use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;

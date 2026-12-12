@@ -19,6 +19,16 @@
 //! `KafkaGateway` under test elsewhere in this suite. `#3533` acceptance criteria this file
 //! exercises directly: `ensure_stream_and_topic` idempotent on repeated calls, and the bridge
 //! module invoked from a real (non-unit) test rather than only compiled.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 use iggy::prelude::StreamCreateOptions;
 use std::collections::HashMap;
@@ -327,18 +337,17 @@ async fn ensure_stream_and_topic_rejects_a_second_call_with_a_different_partitio
         .expect_err(
             "a different partition count against an existing topic must not silently succeed",
         );
-    match err {
-        BridgeError::PartitionCountMismatch {
-            topic,
-            existing,
-            requested,
-        } => {
-            assert_eq!(topic, "orders", "must report the Kafka-side name");
-            assert_eq!(existing, 3);
-            assert_eq!(requested, 5);
-        }
-        other => panic!("expected PartitionCountMismatch, got {other:?}"),
-    }
+    let BridgeError::PartitionCountMismatch {
+        topic,
+        existing,
+        requested,
+    } = err
+    else {
+        panic!("expected PartitionCountMismatch, got {err:?}");
+    };
+    assert_eq!(topic, "orders", "must report the Kafka-side name");
+    assert_eq!(existing, 3);
+    assert_eq!(requested, 5);
 }
 
 /// Regression test for coverage: every other test uses an empty `TopicMapping` (`HashMap::new()`),
@@ -1011,12 +1020,10 @@ async fn ensure_stream_and_topic_rejects_zero_partitions() {
         err.to_kafka_error_code(),
         iggy_gateway_kafka::protocol::api::ERROR_INVALID_PARTITIONS
     );
-    match err {
-        BridgeError::InvalidPartitionCount { kafka_topic } => {
-            assert_eq!(kafka_topic, "orders");
-        }
-        other => panic!("expected InvalidPartitionCount, got {other:?}"),
-    }
+    let BridgeError::InvalidPartitionCount { kafka_topic } = err else {
+        panic!("expected InvalidPartitionCount, got {err:?}");
+    };
+    assert_eq!(kafka_topic, "orders");
 
     // No stream must have been created either - rejected before ensure_stream runs.
     let raw = raw_client(&server).await;

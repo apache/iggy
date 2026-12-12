@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::consumer_group::lease::Unprovable;
 use crate::dispatch::test_support::{
@@ -1092,6 +1099,7 @@ async fn given_retirement_budget_expires_during_finalization_when_logging_in_sho
 #[compio::test]
 async fn given_failed_partition_when_retiring_should_allow_new_sessions() {
     let (directory, shard) = shard_with_members(1).await;
+    shard.bus.frozen_timers.set(true);
     let metadata = shard.plane.metadata();
     let namespace = server_common::sharding::IggyNamespace::new(0, 0, 0);
     let created_revision = metadata
@@ -1150,6 +1158,7 @@ async fn given_failed_partition_when_retiring_should_allow_new_sessions() {
 #[compio::test]
 async fn given_failed_fence_write_when_retiring_should_retain_session_until_retry() {
     let (directory, shard) = shard_with_members(1).await;
+    shard.bus.frozen_timers.set(true);
     let system_path = directory.path().to_str().unwrap();
     let metadata = shard.plane.metadata();
     assert!(
@@ -1186,6 +1195,12 @@ async fn given_failed_fence_write_when_retiring_should_retain_session_until_retr
         retire_sessions(&shard, &tracker, &receiver, &shutdown, TIMEOUT, system_path),
     )
     .await;
+    assert_eq!(
+        crate::partition_helpers::partition_retirement_fence(system_path, namespace)
+            .await
+            .unwrap(),
+        Some(created_revision)
+    );
     assert_eq!(metadata.client_table.borrow().count(), 0);
 }
 

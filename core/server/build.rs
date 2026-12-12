@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Build script: stubs `libm.a` for musl targets, checks the web UI assets
+//! when the `iggy-web` feature embeds them, and emits the vergen build
+//! metadata in CI builds.
+
 use std::path::PathBuf;
 use std::{env, error};
 use vergen_git2::{Build, Cargo, Emitter, Git2, Rustc, Sysinfo};
@@ -23,7 +27,7 @@ const WEB_ASSETS_PATH: &str = "web/build/static";
 const WEB_INDEX_FILE: &str = "web/build/static/index.html";
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-    stub_libm_for_musl();
+    stub_libm_for_musl()?;
     verify_web_assets_if_enabled();
     emit_vergen_instructions()?;
     Ok(())
@@ -37,23 +41,34 @@ fn main() -> Result<(), Box<dyn error::Error>> {
 // link fails. Drop an empty `libm.a` stub on the search path so `-lm`
 // resolves to nothing and `cbrt` is satisfied later by musl's own
 // `libc`. No effect on non-musl targets.
-fn stub_libm_for_musl() {
+#[expect(
+    clippy::expect_used,
+    reason = "cargo sets OUT_DIR for every build script"
+)]
+fn stub_libm_for_musl() -> Result<(), Box<dyn error::Error>> {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
-        return;
+        return Ok(());
     }
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by cargo for build scripts");
     let stub = PathBuf::from(&out_dir).join("libm.a");
 
     // `!<arch>\n` is the canonical header of an empty `ar` archive.
-    std::fs::write(&stub, b"!<arch>\n").expect("write empty libm.a stub");
+    std::fs::write(&stub, b"!<arch>\n")
+        .map_err(|error| format!("write empty libm.a stub: {error}"))?;
 
     println!("cargo:rustc-link-search=native={out_dir}");
+    Ok(())
 }
 
 /// Returns the workspace root (iggy/), two levels up from core/server.
+#[expect(
+    clippy::expect_used,
+    reason = "cargo sets CARGO_MANIFEST_DIR for every build script, and this crate's \
+              manifest sits at core/server, two levels below the workspace root"
+)]
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+    PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"))
         .parent()
         .and_then(|p| p.parent())
         .expect("server crate must be at core/server within workspace")
@@ -77,7 +92,7 @@ fn emit_vergen_instructions() -> Result<(), Box<dyn error::Error>> {
     let configs_path = workspace_root()
         .join("core/configs")
         .canonicalize()
-        .unwrap_or_else(|e| panic!("Failed to canonicalize configs path: {e}"));
+        .map_err(|error| format!("Failed to canonicalize configs path: {error}"))?;
 
     println!("cargo:rerun-if-changed={}", configs_path.display());
     Ok(())

@@ -390,7 +390,8 @@ impl ReadCache {
             partitions.is_empty()
         };
         if released {
-            self.held.borrow_mut().objects.remove(&object_id);
+            let _: Option<BTreeMap<IggyNamespace, Option<u64>>> =
+                self.held.borrow_mut().objects.remove(&object_id);
             self.release_fresh(object_id);
         }
     }
@@ -427,12 +428,12 @@ impl ReadCache {
             .is_held(&CacheKey::Whole(ObjectId::own_fresh(object_id)))
     }
 
-    /// Hold the fresh object of `key`, which the partitions `partitions`
-    /// read until their long-term floors pass it.
+    /// Hold the fresh object `fresh_id` of `key`, which the partitions
+    /// `partitions` read until their long-term floors pass it.
     fn hold_fresh(
         &self,
         key: CacheKey,
-        object_id: u128,
+        fresh_id: u128,
         bytes: Bytes,
         partitions: impl IntoIterator<Item = IggyNamespace>,
     ) {
@@ -454,8 +455,8 @@ impl ReadCache {
             }
         }
         if cache.is_held(&key) {
-            held.objects.insert(
-                object_id,
+            let _: Option<BTreeMap<IggyNamespace, Option<u64>>> = held.objects.insert(
+                fresh_id,
                 partitions
                     .into_iter()
                     .map(|namespace| (namespace, None))
@@ -574,7 +575,7 @@ impl ReadCache {
                 // Readahead may have fetched it meanwhile, and then the read
                 // that this GET was for is its first.
                 if kind == FetchKind::Ahead || matches!(cache.read(&key), Lookup::Miss) {
-                    carried.remove(&key);
+                    let _: bool = carried.remove(&key);
                     cache.insert_owned(key, bytes.clone(), bytes.len(), admission, owner);
                 }
             }
@@ -855,9 +856,9 @@ impl RemoteBlocks {
     }
 
     /// Keep what a reader just behind a rewrite reads next of the long-term
-    /// segment the rewrite stored: its whole `index`, and the end of its
-    /// `log`, as much as waits for a reader in the part of the cache that
-    /// readahead takes beside the index. `source` reads the segment's
+    /// segment the rewrite stored: its whole index `index_bytes`, and the end
+    /// of its `log`, as much as waits for a reader in the part of the cache
+    /// that readahead takes beside the index. `source` reads the segment's
     /// `.log`.
     ///
     /// They count towards the limit of the segment's partition, as of its
@@ -873,7 +874,7 @@ impl RemoteBlocks {
         &self,
         source: &RemoteRange,
         log: &[u8],
-        index: &[u8],
+        index_bytes: &[u8],
         settings: &PartitionReadSettings,
         share: &mut RewriteShare,
     ) {
@@ -894,20 +895,20 @@ impl RemoteBlocks {
             ..object
         };
         let block_bytes = self.cache.block_bytes;
-        let room = {
+        let owner_room = {
             let cache = self.cache.cache.borrow();
             let budget = cache.budget();
             cache
                 .limit(&owner)
                 .map_or(budget, |limit| limit.min(budget))
         };
-        if (room as u64) < LIMIT_BLOCKS_MIN.saturating_mul(block_bytes) {
+        if (owner_room as u64) < LIMIT_BLOCKS_MIN.saturating_mul(block_bytes) {
             return;
         }
-        let share_bytes = (room / AHEAD_SHARE) as u64;
+        let share_bytes = (owner_room / AHEAD_SHARE) as u64;
         // The index waits in the same share, and the oldest of it goes first.
         // Alone past the share, it would wait there all the same.
-        let Some(tail_room) = share_bytes.checked_sub(index.len() as u64) else {
+        let Some(tail_room) = share_bytes.checked_sub(index_bytes.len() as u64) else {
             return;
         };
         let first = (log.len() as u64)
@@ -936,7 +937,7 @@ impl RemoteBlocks {
                 rest = after;
             }
             let key = CacheKey::Block { object, index };
-            self.cache.carried.borrow_mut().insert(key);
+            let _: bool = self.cache.carried.borrow_mut().insert(key);
             self.cache.cache.borrow_mut().insert_owned(
                 key,
                 copy.freeze(),
@@ -952,15 +953,15 @@ impl RemoteBlocks {
         let mut carried = self.cache.carried.borrow_mut();
         if !left && same_identity {
             let index_key = CacheKey::Whole(index_object);
-            carried.insert(index_key);
+            let _: bool = carried.insert(index_key);
             cache.insert_owned(
                 index_key,
-                Bytes::copy_from_slice(index),
-                index.len(),
+                Bytes::copy_from_slice(index_bytes),
+                index_bytes.len(),
                 Admission::Ahead,
                 owner,
             );
-            carried_bytes += index.len();
+            carried_bytes += index_bytes.len();
         }
         // Only what the cache still holds may be read as handed over.
         carried.retain(|key| cache.holds(key));
@@ -1029,7 +1030,7 @@ impl RemoteBlocks {
             window,
         });
         let waits = self.fetch_missing(&reading, object, key_of, first, &found);
-        self.read_ahead(&reading, object, key_of, last, window, next, poll_offset);
+        self.read_ahead(&reading, (object, key_of), last, window, next, poll_offset);
         for (slot, fetch) in waits {
             found[slot] = Some(fetch.block(first + slot as u64).await?);
         }
@@ -1122,13 +1123,11 @@ impl RemoteBlocks {
 
     /// Fetch the `window` blocks after block `last` of `object` that no
     /// cache or GET holds, and past its end the first ones of `next`, for a
-    /// poll that reads `poll_offset` next.
-    #[allow(clippy::too_many_arguments)]
+    /// poll that reads `poll_offset` next. Each object comes with its key.
     fn read_ahead(
         &self,
         reading: &Reading,
-        object: ObjectId,
-        key_of: &dyn Fn() -> String,
+        (object, key_of): (ObjectId, &dyn Fn() -> String),
         last: u64,
         window: u64,
         next: Option<(ObjectId, &dyn Fn() -> String)>,
@@ -1209,7 +1208,7 @@ impl RemoteBlocks {
             if read_cache.ahead_fetches.get() >= read_cache.ahead_fetches_max {
                 return;
             }
-            self.start_fetch(
+            let _: RunFetch = self.start_fetch(
                 FetchKind::Ahead,
                 reading,
                 object,
@@ -1230,10 +1229,10 @@ impl RemoteBlocks {
         key_of: &dyn Fn() -> String,
         fetched: Fetched,
     ) -> RunFetch {
-        let (done, outcome) = oneshot::channel();
+        let (done, awaited) = oneshot::channel();
         let fetch = RunFetch {
             first: fetched.first(),
-            fetched: outcome.shared(),
+            fetched: awaited.shared(),
         };
         let objects = match kind {
             FetchKind::Demand => Rc::clone(&self.demand),
@@ -1253,7 +1252,7 @@ impl RemoteBlocks {
             async move {
                 let outcome = flight.fetch(&key).await;
                 // Every read that waited may have reached its deadline.
-                let _ = done.send(outcome);
+                let _: Option<()> = done.send(outcome).ok();
             }
             .boxed_local(),
         );
@@ -1286,10 +1285,10 @@ impl HeldFresh {
             if before >= end_offset {
                 return;
             }
-            self.by_end.remove(&(namespace, before, object_id));
+            let _: bool = self.by_end.remove(&(namespace, before, object_id));
         }
         *last = Some(end_offset);
-        self.by_end.insert((namespace, end_offset, object_id));
+        let _: bool = self.by_end.insert((namespace, end_offset, object_id));
     }
 
     /// Drop `namespace` from the objects whose batches of it end at or below
@@ -1302,12 +1301,13 @@ impl HeldFresh {
             .collect();
         let mut released = Vec::new();
         for row in passed {
-            self.by_end.remove(&row);
+            let _: bool = self.by_end.remove(&row);
             let (_, _, object_id) = row;
             if let Some(partitions) = self.objects.get_mut(&object_id) {
-                partitions.remove(&namespace);
+                let _: Option<Option<u64>> = partitions.remove(&namespace);
                 if partitions.is_empty() {
-                    self.objects.remove(&object_id);
+                    let _: Option<BTreeMap<IggyNamespace, Option<u64>>> =
+                        self.objects.remove(&object_id);
                     released.push(object_id);
                 }
             }
@@ -1321,14 +1321,14 @@ impl HeldFresh {
         let mut released = Vec::new();
         for (object_id, partitions) in &mut self.objects {
             if let Some(Some(end_offset)) = partitions.remove(&namespace) {
-                self.by_end.remove(&(namespace, end_offset, *object_id));
+                let _: bool = self.by_end.remove(&(namespace, end_offset, *object_id));
             }
             if partitions.is_empty() {
                 released.push(*object_id);
             }
         }
         for object_id in &released {
-            self.objects.remove(object_id);
+            let _: Option<BTreeMap<IggyNamespace, Option<u64>>> = self.objects.remove(object_id);
         }
         released
     }
@@ -1339,7 +1339,7 @@ impl HeldFresh {
         };
         for (namespace, end_offset) in partitions {
             if let Some(end_offset) = end_offset {
-                self.by_end.remove(&(namespace, end_offset, object_id));
+                let _: bool = self.by_end.remove(&(namespace, end_offset, object_id));
             }
         }
     }
@@ -1653,13 +1653,13 @@ impl Drop for Flight {
             FetchKind::Demand => {
                 let mut fetching = self.cache.fetching.borrow_mut();
                 for key in keys {
-                    fetching.remove(&key);
+                    let _: Option<RunFetch> = fetching.remove(&key);
                 }
             }
             FetchKind::Ahead => {
                 let mut fetching_ahead = self.cache.fetching_ahead.borrow_mut();
                 for key in keys {
-                    fetching_ahead.remove(&key);
+                    let _: bool = fetching_ahead.remove(&key);
                 }
                 self.cache
                     .ahead_fetches
@@ -1734,10 +1734,10 @@ impl Readers {
         if let Some(at) = self.expected.iter().position(|recorded| {
             recorded.object == expectation.object && recorded.read == expectation.read
         }) {
-            self.expected.remove(at);
+            let _: Option<Expectation> = self.expected.remove(at);
         }
         if self.expected.len() >= READERS_MAX {
-            self.expected.pop_front();
+            let _: Option<Expectation> = self.expected.pop_front();
         }
         self.expected.push_back(expectation);
     }
@@ -1794,20 +1794,20 @@ fn slice_of(bytes: &Bytes, at: u64, range: &Range<u64>) -> Option<Bytes> {
     (start <= end && end <= bytes.len()).then(|| bytes.slice(start..end))
 }
 
-/// `bytes` as the cache holds them, and the memory they take, or `None`
-/// for bytes longer than `limit`, which the cache would refuse, so they are
-/// not copied first.
+/// `buffer` as the cache holds it, and the memory it takes, or `None` for
+/// a buffer longer than `limit`, which the cache would refuse, so it is not
+/// copied first.
 ///
 /// A buffer that grew by doubling takes up to twice its length. One with no
 /// other owner is kept as it is while its capacity is within `limit`, so
 /// holding it copies nothing. Any other buffer is copied to its length: one
 /// that is shared can take more memory than this owner can measure.
-fn held_within(bytes: Bytes, limit: usize) -> Option<(Bytes, usize)> {
-    if bytes.len() > limit {
+fn held_within(buffer: Bytes, limit: usize) -> Option<(Bytes, usize)> {
+    if buffer.len() > limit {
         return None;
     }
     let exact = |bytes: &[u8]| (Bytes::copy_from_slice(bytes), bytes.len());
-    Some(match bytes.try_into_mut() {
+    Some(match buffer.try_into_mut() {
         Ok(unique) if unique.capacity() <= limit => {
             let held = unique.capacity();
             (unique.freeze(), held)

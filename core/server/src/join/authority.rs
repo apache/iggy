@@ -63,7 +63,7 @@ impl Assessment {
             Self::Bind | Self::Refuse(_) if !caught_up_primary => {
                 Self::Refuse(JoinRefusal::Unavailable)
             }
-            assessment => assessment,
+            assessment @ (Self::Accept { .. } | Self::Bind | Self::Refuse(_)) => assessment,
         }
     }
 }
@@ -98,7 +98,7 @@ impl ServerJoinAuthority {
                 .metadata()
                 .submit_bind_node_in_process(operation_id, storage_incarnation, certificate)
                 .await;
-            binds_in_flight.borrow_mut().remove(&operation_id);
+            let _: bool = binds_in_flight.borrow_mut().remove(&operation_id);
             match outcome {
                 Ok(NodeBinding::Bound(binding)) => info!(
                     operation_id,
@@ -122,7 +122,11 @@ impl ServerJoinAuthority {
 }
 
 impl JoinAuthority for ServerJoinAuthority {
-    fn decide(&self, request: &JoinRequest, certificate: Option<[u8; 32]>) -> JoinDecision {
+    fn decide(
+        &self,
+        request: &JoinRequest,
+        presented_certificate: Option<[u8; 32]>,
+    ) -> JoinDecision {
         let Some(shard) = self.shard.upgrade() else {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         };
@@ -133,16 +137,18 @@ impl JoinAuthority for ServerJoinAuthority {
         }
         let streams = metadata.mux_stm.streams();
         let record = streams.admission(request.operation_id);
-        if record
-            .as_ref()
-            .is_some_and(|entry| entry.certificate.is_some() && entry.certificate != certificate)
-        {
+        if record.as_ref().is_some_and(|entry| {
+            entry.certificate.is_some() && entry.certificate != presented_certificate
+        }) {
             return JoinDecision::Refused(JoinRefusal::Consumed);
         }
         match assess(record.as_ref(), request, self.cluster_id, now_us)
             .at_seed(metadata.is_caught_up_primary())
         {
-            Assessment::Accept { slot, endpoint } => streams.read(|inner| {
+            Assessment::Accept {
+                slot: accepted_slot,
+                endpoint,
+            } => streams.read(|inner| {
                 let certificate = |slot: u8| {
                     shard
                         .bus
@@ -159,7 +165,7 @@ impl JoinAuthority for ServerJoinAuthority {
                     &inner.cluster,
                     &self.static_members,
                     self.formation.as_deref(),
-                    slot,
+                    accepted_slot,
                     endpoint,
                     certificate,
                 )
@@ -170,7 +176,7 @@ impl JoinAuthority for ServerJoinAuthority {
             }),
             Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
             Assessment::Bind => {
-                self.submit_bind(Rc::clone(&shard), request, certificate);
+                self.submit_bind(Rc::clone(&shard), request, presented_certificate);
                 JoinDecision::Pending
             }
         }
@@ -238,13 +244,13 @@ fn assess(
     }
 }
 
-/// The acceptance of `slot`: the directory revision and every other member
-/// with its disk and replica endpoint.
+/// The acceptance of `joiner_slot`: the directory revision and every other
+/// member with its disk and replica endpoint.
 fn acceptance(
     state: &ClusterState,
     static_members: &[DirectoryMember],
     formation: Option<&[u8]>,
-    slot: u8,
+    joiner_slot: u8,
     endpoint: SocketAddr,
     certificate: impl Fn(u8) -> Option<[u8; 32]>,
 ) -> Option<JoinAcceptance> {
@@ -257,7 +263,7 @@ fn acceptance(
     });
     let mut members: Vec<DirectoryMember> = admitted
         .chain(static_members.iter().copied())
-        .filter(|member| member.slot != slot)
+        .filter(|member| member.slot != joiner_slot)
         .collect();
     members.sort_by_key(|member| member.slot);
     members.dedup_by_key(|member| member.slot);
@@ -293,7 +299,7 @@ fn acceptance(
     };
     Some(JoinAcceptance {
         configuration,
-        slot,
+        slot: joiner_slot,
         endpoint,
         directory_revision: state.revision,
         members,

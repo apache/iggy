@@ -95,16 +95,25 @@ pub enum ObjectDeleteWork {
     },
     /// Delete the `.index` and then the `.log` of the segments that start
     /// at these offsets.
-    Delete { start_offsets: Vec<u64> },
+    Delete {
+        /// The first offset of each segment to delete.
+        start_offsets: Vec<u64>,
+    },
     /// Delete every segment object and the manifest of the incarnation,
     /// which a committed delete removed.
     DeleteIncarnation,
     /// List the objects of the incarnation's long-term segments, and sort
     /// them by what the long-term `log` names.
-    SweepLongTerm { log: LongTermNames },
+    SweepLongTerm {
+        /// What the long-term log names, by the offsets of each object.
+        log: LongTermNames,
+    },
     /// Delete the `.index` and then the `.log` of the long-term segments
     /// with these first and last offsets.
-    DeleteLongTerm { segments: Vec<(u64, u64)> },
+    DeleteLongTerm {
+        /// The first and the last offset of each segment to delete.
+        segments: Vec<(u64, u64)>,
+    },
     /// Run one turn of the delete of an incarnation that the orphan sweep
     /// found, from where the turns before it stopped, once the store still
     /// holds what the guard records.
@@ -116,7 +125,9 @@ pub enum ObjectDeleteWork {
 pub struct ObjectDeleteJob {
     /// The partition's own number for the job, which its result carries back.
     pub id: u64,
+    /// The prefix of the partition incarnation's objects.
     pub prefix: ObjectPrefix,
+    /// What the job deletes or lists.
     pub work: ObjectDeleteWork,
 }
 
@@ -126,7 +137,10 @@ pub enum ObjectDeleteDone {
     /// What a sweep listed and read, or why it stopped.
     Swept(Result<SweptObjects, ObjectStoreError>),
     /// The first offsets of the segments that still have an object.
-    Deleted { failed: Vec<u64> },
+    Deleted {
+        /// The first offset of each segment that still has an object.
+        failed: Vec<u64>,
+    },
     /// How many objects of a deleted incarnation are still to delete, or why
     /// its listing stopped.
     IncarnationDeleted(Result<usize, ObjectStoreError>),
@@ -134,7 +148,11 @@ pub enum ObjectDeleteDone {
     LongTermSwept(Result<SweptLongTerm, ObjectStoreError>),
     /// The first and the last offset of the long-term segments that still
     /// have an object.
-    LongTermDeleted { failed: Vec<(u64, u64)> },
+    LongTermDeleted {
+        /// The first and the last offset of each segment that still has an
+        /// object.
+        failed: Vec<(u64, u64)>,
+    },
     /// What a turn of the delete of an orphan did, or why it stopped.
     OrphanDeleted(Result<OrphanDelete, ObjectStoreError>),
 }
@@ -191,7 +209,7 @@ pub trait ObjectDeleter {
         after: Option<String>,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, UploadSweepOutcome> {
-        let _ = (older_than, after, scope);
+        let _: (Duration, Option<String>, TierScopeToken) = (older_than, after, scope);
         Box::pin(std::future::ready(Ok(Ok(SweptUploads::default()))))
     }
 }
@@ -210,6 +228,7 @@ pub struct ExecutorDeleter<E> {
 }
 
 impl<E> ExecutorDeleter<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -484,7 +503,7 @@ pub async fn sweep_segments<S: ObjectStore>(
         };
         match SegmentMetadata::try_from(&held.metadata) {
             Ok(metadata) if metadata.start_offset == start_offset => {
-                end_offsets.insert(start_offset, metadata.end_offset);
+                let _: Option<u64> = end_offsets.insert(start_offset, metadata.end_offset);
             }
             Ok(metadata) => warn!(
                 key,
@@ -544,15 +563,15 @@ pub async fn delete_incarnation<S: ObjectStore>(
 ) -> Result<usize, ObjectStoreError> {
     let listed = list_incarnation(store, layout, prefix).await?;
     let start_offsets: Vec<u64> = listed.segments.into_keys().collect();
-    let mut calls = start_offsets.chunks(SEGMENTS_PER_DELETE_CALL);
+    let mut segment_calls = start_offsets.chunks(SEGMENTS_PER_DELETE_CALL);
     let mut segments_left = 0;
-    for call in calls.by_ref() {
+    for call in segment_calls.by_ref() {
         segments_left = delete_segments(store, layout, prefix, call).await.len();
         if segments_left > 0 {
             break;
         }
     }
-    segments_left += calls.map(<[u64]>::len).sum::<usize>();
+    segments_left += segment_calls.map(<[u64]>::len).sum::<usize>();
     let long_term: Vec<(u64, u64)> = listed.long_term.into_iter().collect();
     let mut calls = long_term.chunks(SEGMENTS_PER_DELETE_CALL);
     if segments_left == 0 {
@@ -588,8 +607,8 @@ pub struct IncarnationObjects {
 /// start. `None` for an object it does not list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ListedSegment {
-    pub log_size: Option<u64>,
-    pub index_size: Option<u64>,
+    pub(crate) log_size: Option<u64>,
+    pub(crate) index_size: Option<u64>,
 }
 
 /// The segment objects the store lists for `prefix`, of both kinds of key.
@@ -620,7 +639,7 @@ pub async fn list_incarnation<S: ObjectStore>(
             } else if let Some(key) = layout.parse_long_term_key(&object.key)
                 && key.prefix == *prefix
             {
-                listed.long_term.insert((key.start_offset, key.end_offset));
+                let _: bool = listed.long_term.insert((key.start_offset, key.end_offset));
             }
         }
         continuation = page.next;
@@ -777,7 +796,7 @@ impl RetiredSegments {
 
     /// Queue a segment a sweep found, unless it waits already.
     pub fn retire_swept(&mut self, start_offset: u64, end_offset: u64, retired_at: IggyTimestamp) {
-        self.by_start.entry(start_offset).or_insert(RetiredSegment {
+        let _: &mut RetiredSegment = self.by_start.entry(start_offset).or_insert(RetiredSegment {
             end_offset,
             retired_at: retired_at.as_micros(),
         });
@@ -811,7 +830,7 @@ impl RetiredSegments {
         let failed: HashSet<u64> = failed.iter().copied().collect();
         for (start_offset, retired) in sent {
             if !failed.contains(start_offset) && self.by_start.get(start_offset) == Some(retired) {
-                self.by_start.remove(start_offset);
+                let _: Option<RetiredSegment> = self.by_start.remove(start_offset);
             }
         }
     }
@@ -856,7 +875,10 @@ pub struct DeletedIncarnations {
 pub enum IncarnationSettled {
     /// Every object of the incarnation is gone, and it left the queue.
     /// `orphan` when the orphan sweep had queued it.
-    Deleted { orphan: bool },
+    Deleted {
+        /// Whether the orphan sweep had queued it.
+        orphan: bool,
+    },
     /// The delete did not finish, and runs again after
     /// [`INCARNATION_DELETE_RETRY`].
     Retried,
@@ -881,8 +903,8 @@ impl DeletedIncarnations {
             return false;
         }
         let due_at = now.as_micros().saturating_add(micros(RETIRED_OBJECT_GRACE));
-        self.due_at.insert(prefix, due_at);
-        self.by_due.insert((due_at, prefix));
+        let _: Option<u64> = self.due_at.insert(prefix, due_at);
+        let _: bool = self.by_due.insert((due_at, prefix));
         true
     }
 
@@ -905,9 +927,10 @@ impl DeletedIncarnations {
             return false;
         }
         let due_at = now.as_micros();
-        self.due_at.insert(prefix, due_at);
-        self.by_due.insert((due_at, prefix));
-        self.orphans
+        let _: Option<u64> = self.due_at.insert(prefix, due_at);
+        let _: bool = self.by_due.insert((due_at, prefix));
+        let _: Option<(OrphanGuard, OrphanProgress)> = self
+            .orphans
             .insert(prefix, (guard, OrphanProgress::default()));
         true
     }
@@ -1066,11 +1089,13 @@ impl DeletedIncarnations {
         self.orphans.contains_key(prefix)
     }
 
+    /// Incarnations that wait for their delete, orphans included.
     #[must_use]
     pub fn len(&self) -> usize {
         self.due_at.len()
     }
 
+    /// Whether no incarnation waits for its delete.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.due_at.is_empty()
@@ -1084,9 +1109,9 @@ impl DeletedIncarnations {
 
     fn forget(&mut self, prefix: &ObjectPrefix) {
         if let Some(due_at) = self.due_at.remove(prefix) {
-            self.by_due.remove(&(due_at, *prefix));
+            let _: bool = self.by_due.remove(&(due_at, *prefix));
         }
-        self.orphans.remove(prefix);
+        let _: Option<(OrphanGuard, OrphanProgress)> = self.orphans.remove(prefix);
     }
 
     /// Move the entry of `prefix` to `due_at`. An orphan keeps its guard and
@@ -1095,9 +1120,9 @@ impl DeletedIncarnations {
         let Some(queued_at) = self.due_at.get_mut(&prefix) else {
             return;
         };
-        self.by_due.remove(&(*queued_at, prefix));
+        let _: bool = self.by_due.remove(&(*queued_at, prefix));
         *queued_at = due_at;
-        self.by_due.insert((due_at, prefix));
+        let _: bool = self.by_due.insert((due_at, prefix));
         if let Some((_, held)) = self.orphans.get_mut(&prefix) {
             *held = progress;
         }

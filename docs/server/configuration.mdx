@@ -67,13 +67,14 @@ Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING
 
 ## Command-line flags
 
-`iggy-server` accepts these five startup options, plus `--help` (`-h`) and `--version` (`-V`):
+`iggy-server` accepts these six startup options, plus `--help` (`-h`) and `--version` (`-V`):
 
 | Flag | Description |
 |------|-------------|
 | `--fresh`, `-f` | Delete the configured data directory (`local_data` by default, see `IGGY_PATH`) before boot and start on empty state. In cluster mode this wipes **this replica only**. It rejoins and refills by state transfer from the others. Wiping a quorum at the same time can destroy committed data. Do not put `--fresh` in a service unit: it would re-transfer the whole dataset on every restart. |
 | `--with-default-root-credentials` | Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to `iggy` unless they are already present in the environment. These values initialize the root user only at first creation. Development only. |
 | `--replica-id <N>` | Identify this node within `cluster.nodes`. Required when `cluster.enabled = true`. The value must match exactly one `replica_id` in the roster, unless `cluster.join.enabled = true`: then a value no roster entry lists names the slot this node's admission reserved. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster). |
+| `--storage-preflight` | Check a stopped replica's metadata checkpoint, referenced segments, WAL and disk identity, report available space and verify the filesystem store claim when configured. The command exits without modifying storage. See [Upgrading](/docs/server/upgrading). |
 | `--lost-voter <N>` | Retire voter `N`, whose disk will not return, so this restarted voter rejoins without it. Repeat it for each lost voter. Every other live voter must agree and refuses that node until it restarts with an empty data directory. An operation that only the lost voters and lost writes of this node held is gone. Do not put `--lost-voter` in a service unit. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter). |
 | `--list-config-env-vars` | Print the supported configuration environment-variable names and templates, then exit without starting the server. See [Environment variables](#environment-variables). |
 

@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,11 +33,12 @@ use iggy_object_store::{
 use peer_link::FetchedPartition;
 
 use super::bucket::{BucketReadError, read_manifest, read_segment};
-use super::catch_up::{behind_by_more_than_a_read, index_position, take_batches};
-use super::tests::{piece_of, record};
-use super::{
-    CatchUp, CatchUpRead, HandoverGap, PeerBucket, PullState, SegmentRead, SegmentStart, TakeError,
+use super::catch_up::{
+    CatchUp, CatchUpRead, SegmentRead, SegmentStart, TakeError, behind_by_more_than_a_read,
+    index_position, take_batches,
 };
+use super::tests::{piece_of, record};
+use super::{HandoverGap, PeerBucket, PullState};
 use crate::peers::{PeerIdentity, PeerStatus, SharedPeerStatus};
 
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -84,7 +91,9 @@ fn three_segments() -> Vec<ManifestSegment> {
 fn segment_read(read: CatchUpRead) -> SegmentRead {
     match read {
         CatchUpRead::Segment(read) => read,
-        other => panic!("expected a read of a segment, got {other:?}"),
+        other @ (CatchUpRead::Link | CatchUpRead::Manifest) => {
+            panic!("expected a read of a segment, got {other:?}")
+        }
     }
 }
 

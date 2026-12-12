@@ -26,32 +26,52 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+/// File name of the metadata bootstrap record, in the data directory
+/// (`path` of the server config).
 pub const METADATA_BOOTSTRAP_FILE: &str = "metadata.bootstrap";
 const METADATA_BOOTSTRAP_TEMPORARY_FILE: &str = "metadata.bootstrap.tmp";
 
+/// Why the metadata bootstrap record or the formation record could not be
+/// read or written.
 #[derive(Debug, Error)]
 pub enum MetadataBootstrapFileError {
+    /// The file system refused a read, a write or the publish of the record,
+    /// or the formation record could not be encoded.
     #[error("cannot read or write the metadata bootstrap record at {path}: {source}")]
     Io {
+        /// The record file.
         path: PathBuf,
+        /// The error of the failed operation.
         #[source]
         source: std::io::Error,
     },
+    /// A record is present but does not verify, or belongs to another
+    /// cluster, node or format version. Boot stops and the file stays.
     #[error(
         "the metadata bootstrap record at {path} cannot be used: {reason}. Boot is refused, as this node could vote in a metadata group it left. Restore the file from a backup of this node"
     )]
     Refused {
+        /// The record file.
         path: PathBuf,
+        /// What the check found wrong with the stored bytes.
         reason: MetadataBootstrapError,
     },
+    /// The new record would move the stored one back to an earlier
+    /// operation, phase or directory revision, or names another source,
+    /// target or primary under the same operation id.
     #[error(
         "the metadata bootstrap record at {path} holds operation {stored_operation} in phase {stored_phase}, which a record of operation {operation} in phase {phase} would roll back"
     )]
     Regressed {
+        /// The record file.
         path: PathBuf,
+        /// Operation id of the record on disk.
         stored_operation: u64,
+        /// Phase name of the record on disk.
         stored_phase: &'static str,
+        /// Operation id of the refused record.
         operation: u64,
+        /// Phase name of the refused record.
         phase: &'static str,
     },
 }
@@ -330,6 +350,12 @@ const fn phase_rank(phase: BootstrapPhase) -> u8 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use consensus::{BootstrapEndpoint, ConfigurationEpoch, GroupConfiguration, ReplicaSet};
@@ -634,7 +660,10 @@ mod tests {
                 fields.values_mut().for_each(add_dropped_node_field);
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(add_dropped_node_field),
-            _ => {}
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
         }
     }
 }

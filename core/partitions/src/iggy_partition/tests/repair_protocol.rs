@@ -334,7 +334,14 @@ async fn given_a_dispatcher_when_the_proof_breaks_should_defer_the_drop_to_the_l
                     .await
                     .unwrap();
             }
-            _ => panic!("unexpected partition I/O continuation"),
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
         }
     }
     assert!(applied, "the lane never ran the truncation");

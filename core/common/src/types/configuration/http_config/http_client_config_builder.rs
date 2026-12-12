@@ -19,7 +19,7 @@ use crate::{HttpClientConfig, IggyError, NonZeroIggyDuration, utils::net::valida
 
 /// The builder for the `HttpClientConfig` configuration.
 /// Allows configuring the HTTP client with custom settings or using defaults:
-/// - `api_url`: Default is "http://127.0.0.1:3000"
+/// - `api_url`: Default is "<http://127.0.0.1:3000>"
 /// - `retries`: Default is 3.
 /// - `heartbeat_interval`: Default is 5 seconds.
 #[derive(Debug, Default)]
@@ -29,35 +29,45 @@ pub struct HttpClientConfigBuilder {
 
 impl HttpClientConfigBuilder {
     /// Create a new `HttpClientConfigBuilder` with default settings.
+    #[must_use]
     pub fn new() -> Self {
-        HttpClientConfigBuilder::default()
+        Self::default()
     }
 
     /// Sets the API URL for the HTTP client.
+    #[must_use]
     pub fn with_api_url(mut self, url: String) -> Self {
         self.config.api_url = url;
         self
     }
 
     /// Sets the number of retries for the HTTP client.
-    pub fn with_retries(mut self, retries: u32) -> Self {
+    #[must_use]
+    pub const fn with_retries(mut self, retries: u32) -> Self {
         self.config.retries = retries;
         self
     }
 
     /// Sets the interval between the heartbeats sent to the server.
-    pub fn with_heartbeat_interval(mut self, interval: NonZeroIggyDuration) -> Self {
+    #[must_use]
+    pub const fn with_heartbeat_interval(mut self, interval: NonZeroIggyDuration) -> Self {
         self.config.heartbeat_interval = interval;
         self
     }
 
     /// Sets the JWT for A2A authentication.
+    #[must_use]
     pub fn with_jwt(mut self, token: String) -> Self {
         self.config.jwt = Some(token);
         self
     }
 
-    /// Builds the `HttpClientConfig` instance.
+    /// Builds the `HttpClientConfig` instance, with the API URL trimmed.
+    ///
+    /// # Errors
+    ///
+    /// `IggyError::CannotParseUrl` or `IggyError::InvalidApiUrl` when the API
+    /// URL is not `http://host:port` or `https://host:port`.
     pub fn build(mut self) -> Result<HttpClientConfig, IggyError> {
         self.config.api_url = self.config.api_url.trim().to_owned();
         validate_api_url(&self.config.api_url)?;

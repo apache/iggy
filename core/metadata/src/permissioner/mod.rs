@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod permissioner_rules;
+mod permissioner_rules;
 
 use std::collections::BTreeMap;
 
@@ -25,12 +25,16 @@ use crate::stm::walk::{Directed, range_after};
 use ahash::{AHashMap, AHashSet};
 use iggy_common::{GlobalPermissions, Permissions, StreamPermissions, TopicPermissions, UserId};
 
+/// The grants of one user that the read gates check: its global grants and
+/// its grants on one stream.
 pub struct ReadGrants<'a> {
     global: Option<&'a GlobalPermissions>,
     stream: Option<&'a StreamPermissions>,
 }
 
 impl<'a> ReadGrants<'a> {
+    /// The global grants of `permissions`, and its grants on `stream_id` when
+    /// that is set and granted.
     #[must_use]
     pub fn for_stream(permissions: Option<&'a Permissions>, stream_id: Option<usize>) -> Self {
         Self {
@@ -73,6 +77,8 @@ impl<'a> ReadGrants<'a> {
         )
     }
 
+    /// Whether the grants read the stream: the global `read_streams` or
+    /// `manage_streams`, or the stream `read_stream` or `manage_stream`.
     #[must_use]
     pub fn reads_stream(&self) -> bool {
         self.global
@@ -82,6 +88,8 @@ impl<'a> ReadGrants<'a> {
                 .is_some_and(|stream| stream.read_stream || stream.manage_stream)
     }
 
+    /// Whether the global grants read every topic of every stream:
+    /// `read_streams`, `manage_streams`, `manage_topics` or `read_topics`.
     #[must_use]
     pub fn reads_topics_globally(&self) -> bool {
         self.global.is_some_and(|global| {
@@ -92,6 +100,9 @@ impl<'a> ReadGrants<'a> {
         })
     }
 
+    /// Whether the grants read the topic `topic_id` of the stream: they read
+    /// every topic of it, or the topic grant has `read_topic` or
+    /// `manage_topic`.
     #[must_use]
     pub fn reads_topic(&self, topic_id: usize) -> bool {
         self.reads_every_topic()
@@ -127,6 +138,9 @@ impl<'a> ReadGrants<'a> {
         )
     }
 
+    /// Whether the grants read every topic of the stream: they read every
+    /// topic globally, or the stream grant has `manage_stream`, `read_stream`,
+    /// `manage_topics` or `read_topics`.
     #[must_use]
     pub fn reads_every_topic(&self) -> bool {
         self.reads_topics_globally()
@@ -143,13 +157,21 @@ impl<'a> ReadGrants<'a> {
     }
 }
 
+/// The streams and topics that stream and topic grants read, in creation
+/// order, for the listings of a user whose grants do not read everything.
 #[derive(Debug, Default, Clone)]
 pub struct GrantsByCreation {
+    /// `(created_at, stream_id)` of each stream that a stream grant reads,
+    /// ascending. Empty when a global grant reads every stream.
     pub streams: Vec<(u64, usize)>,
+    /// By stream id, `(created_at, topic_id)` of each topic that a topic grant
+    /// reads, ascending. A stream whose grants read every topic has no entry.
     pub topics: BTreeMap<usize, Vec<(u64, usize)>>,
 }
 
 impl GrantsByCreation {
+    /// The grants of `permissions`, ordered by the creation times in
+    /// `streams`. A grant on a stream or topic that does not exist is left out.
     #[must_use]
     pub fn from_catalog(permissions: &Permissions, streams: &StreamsInner) -> Self {
         Self::from_grants(
@@ -193,7 +215,7 @@ impl GrantsByCreation {
                     .collect();
                 if !keys.is_empty() {
                     keys.sort_unstable();
-                    ordered.topics.insert(stream_id, keys);
+                    let _: Option<Vec<(u64, usize)>> = ordered.topics.insert(stream_id, keys);
                 }
             }
         }
@@ -204,7 +226,7 @@ impl GrantsByCreation {
         match deleted {
             DeletedResource::Stream(id) => {
                 self.streams.retain(|key| key.1 != id);
-                self.topics.remove(&id);
+                let _: Option<Vec<(u64, usize)>> = self.topics.remove(&id);
             }
             DeletedResource::Topic {
                 stream_id,
@@ -213,7 +235,7 @@ impl GrantsByCreation {
                 if let Some(keys) = self.topics.get_mut(&stream_id) {
                     keys.retain(|key| key.1 != topic_id);
                     if keys.is_empty() {
-                        self.topics.remove(&stream_id);
+                        let _: Option<Vec<(u64, usize)>> = self.topics.remove(&stream_id);
                     }
                 }
             }
@@ -221,57 +243,74 @@ impl GrantsByCreation {
     }
 }
 
+/// The grants of every user, indexed for the permission checks of the
+/// server. The users state machine keeps it in step with the users.
 #[derive(Debug, Default, Clone)]
 pub struct Permissioner {
+    /// The global grants of each user.
     pub users_permissions: AHashMap<UserId, GlobalPermissions>,
+    /// The grants of each user on each stream it has a stream grant on.
     pub users_streams_permissions: AHashMap<(UserId, usize), StreamPermissions>,
+    /// The users with the global `poll_messages` grant.
     pub users_that_can_poll_messages_from_all_streams: AHashSet<UserId>,
+    /// The users with the global `send_messages` grant.
     pub users_that_can_send_messages_to_all_streams: AHashSet<UserId>,
+    /// The `(user, stream)` pairs with the stream `poll_messages` grant.
     pub users_that_can_poll_messages_from_specific_streams: AHashSet<(UserId, usize)>,
+    /// The `(user, stream)` pairs with the stream `send_messages` grant.
     pub users_that_can_send_messages_to_specific_streams: AHashSet<(UserId, usize)>,
 }
 
 impl Permissioner {
+    /// A permissioner that holds no grant, so every check refuses.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Indexes the grants of `permissions` for `user_id`, a user with no
+    /// grants indexed yet. `None` indexes nothing.
     pub fn init_permissions_for_user(&mut self, user_id: UserId, permissions: Option<Permissions>) {
         let Some(permissions) = permissions else {
             return;
         };
         if permissions.global.poll_messages {
-            self.users_that_can_poll_messages_from_all_streams
+            let _: bool = self
+                .users_that_can_poll_messages_from_all_streams
                 .insert(user_id);
         }
 
         if permissions.global.send_messages {
-            self.users_that_can_send_messages_to_all_streams
+            let _: bool = self
+                .users_that_can_send_messages_to_all_streams
                 .insert(user_id);
         }
 
-        self.users_permissions.insert(user_id, permissions.global);
+        let _: Option<GlobalPermissions> =
+            self.users_permissions.insert(user_id, permissions.global);
         let Some(streams) = permissions.streams else {
             return;
         };
         for (stream_id, stream) in streams {
             if stream.poll_messages {
-                self.users_that_can_poll_messages_from_specific_streams
+                let _: bool = self
+                    .users_that_can_poll_messages_from_specific_streams
                     .insert((user_id, stream_id));
             }
 
             if stream.send_messages {
-                self.users_that_can_send_messages_to_specific_streams
+                let _: bool = self
+                    .users_that_can_send_messages_to_specific_streams
                     .insert((user_id, stream_id));
             }
 
-            self.users_streams_permissions
+            let _: Option<StreamPermissions> = self
+                .users_streams_permissions
                 .insert((user_id, stream_id), stream);
         }
     }
 
-    pub fn update_permissions_for_user(
+    pub(crate) fn update_permissions_for_user(
         &mut self,
         user_id: UserId,
         permissions: Option<Permissions>,
@@ -280,11 +319,13 @@ impl Permissioner {
         self.init_permissions_for_user(user_id, permissions);
     }
 
-    pub fn delete_permissions_for_user(&mut self, user_id: UserId) {
-        self.users_permissions.remove(&user_id);
-        self.users_that_can_poll_messages_from_all_streams
+    pub(crate) fn delete_permissions_for_user(&mut self, user_id: UserId) {
+        let _: Option<GlobalPermissions> = self.users_permissions.remove(&user_id);
+        let _: bool = self
+            .users_that_can_poll_messages_from_all_streams
             .remove(&user_id);
-        self.users_that_can_send_messages_to_all_streams
+        let _: bool = self
+            .users_that_can_send_messages_to_all_streams
             .remove(&user_id);
         self.users_streams_permissions
             .retain(|(id, _), _| *id != user_id);
@@ -303,6 +344,10 @@ impl Permissioner {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use iggy_common::IggyError;

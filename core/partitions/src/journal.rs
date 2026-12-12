@@ -117,6 +117,7 @@ pub struct RepairedWindowShape {
 pub struct BodyPosition {
     /// Start offset of the segment, which names its log file.
     pub segment_start: u64,
+    /// Byte offset of the body in that log file.
     pub position: u64,
 }
 
@@ -150,6 +151,7 @@ pub const EVICTED_HEADER_BYTES: u64 = size_of::<EvictedHeader>() as u64;
 const _: () = assert!(EVICTED_HEADER_BYTES == 288);
 
 impl EvictedHeader {
+    /// The header of the released prepare.
     #[must_use]
     pub const fn header(&self) -> &PrepareHeader {
         &self.header
@@ -220,6 +222,8 @@ pub struct ReleasedRead {
 }
 
 impl ReleasedRead {
+    /// A read of `released`, with the log file that `log` names now for
+    /// each segment that holds one of them.
     #[must_use]
     pub fn new<J: Debug + Journal>(log: &SegmentedLog<J>, released: Vec<EvictedHeader>) -> Self {
         let mut files: Vec<(u64, Option<String>)> = Vec::new();
@@ -330,7 +334,7 @@ impl ReleasedBodies {
             .front()
             .is_some_and(|(front, _)| front.header.op < evicted.header.op)
         {
-            self.read.pop_front();
+            let _: Option<(EvictedHeader, JournalBuffer)> = self.read.pop_front();
         }
         if !self
             .read
@@ -407,7 +411,7 @@ struct RepairTail {
 impl RepairTail {
     /// [`Self::prune`] after a lease moved or ended.
     fn release_below_leases(&mut self) {
-        self.prune();
+        let _: Option<u64> = self.prune();
         if let Some(charge) = &self.ring_charge {
             charge.queue_grown();
         }
@@ -444,7 +448,7 @@ impl RepairTail {
             .first_entry()
             .filter(|entry| *entry.key() < from_op)
         {
-            entry.remove();
+            let _: EvictedHeader = entry.remove();
             if let Some(memory) = &mut self.memory {
                 memory.release(std::mem::size_of::<(u64, EvictedHeader)>());
             }
@@ -490,7 +494,7 @@ impl RepairTail {
             memory.release(Self::body_memory_bytes(&body));
         }
         if self.reserve(std::mem::size_of::<(u64, EvictedHeader)>()) {
-            self.headers.insert(op, *entry);
+            let _: Option<EvictedHeader> = self.headers.insert(op, *entry);
         }
     }
 
@@ -504,7 +508,7 @@ impl RepairTail {
         if let Some(header) = entry.evicted_header() {
             self.keep_header(&header, from_op);
         } else if self.reserve(Self::body_memory_bytes(&entry.prepare)) {
-            self.bodies.insert(op, entry.prepare);
+            let _: Option<JournalBuffer> = self.bodies.insert(op, entry.prepare);
         }
     }
 
@@ -754,6 +758,10 @@ fn resident_memory_bytes(entry: &JournalBuffer) -> usize {
     JournalBuffer::allocation_size(capacity).unwrap_or(capacity) + RESIDENT_ENTRY_INDEX_BYTES
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the storage is an in-memory deque, so a read or a write completes without waiting"
+)]
 impl Storage for PartitionJournalMemStorage {
     type Buffer = JournalBuffer;
 
@@ -913,6 +921,13 @@ where
     storage: S,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`entries` is an `UnsafeCell`, so the storage is not `Sync` and only the shard \
+              thread that owns its journal reaches it; each method here takes one reference \
+              to the deque, ends it before returning, awaits nothing and calls nothing that \
+              reaches `entries` again"
+)]
 impl PartitionJournalMemStorage {
     /// Synchronous mirror of [`Storage::read_at`] for the poll path. Mem
     /// storage never hits the reactor (it copies from an in-memory `VecDeque`),
@@ -972,6 +987,15 @@ impl PartitionJournalMemStorage {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the cells are `UnsafeCell`s, so the journal is not `Sync` and only the shard \
+              thread that owns its partition reaches them, and no method here awaits; each \
+              reference into a cell ends before its method returns, no `&mut` into a cell is \
+              live while a nested call makes another reference into that cell (the helpers \
+              get the ring and the header deque as arguments), and `inner` is only ever \
+              borrowed shared"
+)]
 impl PartitionJournal<PartitionJournalMemStorage> {
     /// Drop EVERYTHING this journal holds: resident entries, the
     /// op/offset/timestamp indexes, and the evicted repair ring.
@@ -987,7 +1011,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     pub fn clear_all(&self) {
         {
             let inner = unsafe { &*self.inner.get() };
-            let _ = inner.storage.drain();
+            let _: Vec<JournalBuffer> = inner.storage.drain();
         }
         self.clear_resident_indexes();
         self.clear_evicted();
@@ -1025,7 +1049,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             valid: Cell::new(true),
         });
         let mut retained = self.repair_tail.borrow_mut();
-        retained.prune();
+        let _: Option<u64> = retained.prune();
         if retained.memory.is_none() {
             retained.memory = Some(memory);
         }
@@ -1213,7 +1237,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         let mut bytes = RingBytes::default();
         bytes.add(&entry);
         self.evicted_ring_bytes.set(bytes);
-        ring.insert(op, entry);
+        let _: Option<RingEntry> = ring.insert(op, entry);
         self.sync_ring_charge(false);
     }
 
@@ -1229,7 +1253,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         // Without repair retention nothing serves a released command, so every
         // checkpointed one goes, as the evicted data entries do.
         if !self.repair_retention.get() {
-            commands.release_checkpointed(checkpoint_op, 0, 0);
+            let _: bool = commands.release_checkpointed(checkpoint_op, 0, 0);
         }
         let over = commands.release_checkpointed(
             checkpoint_op,
@@ -1269,7 +1293,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         let bytes_max = commands
             .bytes()
             .saturating_sub(u64::try_from(excess).unwrap_or(u64::MAX));
-        commands.release_checkpointed(checkpoint_op, usize::MAX, bytes_max);
+        let _: bool = commands.release_checkpointed(checkpoint_op, usize::MAX, bytes_max);
         let released = before - commands.len();
         drop(commands);
         if released > 0 {
@@ -1401,7 +1425,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         {
             let headers = unsafe { &*self.headers.get() };
             for header in headers.iter().filter(|header| ops.contains(&header.op)) {
-                found.insert(header.op, *header);
+                let _: Option<PrepareHeader> = found.insert(header.op, *header);
             }
         }
         let ring = unsafe { &*self.evicted_ring.get() };
@@ -1413,7 +1437,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                 continue;
             };
             if let Ok(header) = bytemuck::checked::try_from_bytes::<PrepareHeader>(header_bytes) {
-                found.insert(*op, *header);
+                let _: Option<PrepareHeader> = found.insert(*op, *header);
             }
         }
         for (op, entry) in self.repair_tail.borrow().bodies.range(ops.clone()) {
@@ -1424,11 +1448,11 @@ impl PartitionJournal<PartitionJournalMemStorage> {
                 continue;
             };
             if let Ok(header) = bytemuck::checked::try_from_bytes::<PrepareHeader>(bytes) {
-                found.insert(*op, *header);
+                let _: Option<PrepareHeader> = found.insert(*op, *header);
             }
         }
         for (op, header) in self.commands.borrow().headers(ops) {
-            found.entry(op).or_insert(header);
+            let _: &mut PrepareHeader = found.entry(op).or_insert(header);
         }
         found
     }
@@ -1587,7 +1611,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             .front()
             .is_some_and(|evicted| evicted.header.op <= op)
         {
-            headers.pop_front();
+            let _: Option<EvictedHeader> = headers.pop_front();
         }
         shrink_headers(headers);
         self.evicted_ring_bytes.set(bytes);
@@ -1673,6 +1697,12 @@ impl PartitionJournal<PartitionJournalMemStorage> {
 
     /// Inspect resident allocations without pinning extra payload references.
     /// The closure cannot retain the borrowed entry deque across owner mutations.
+    #[expect(
+        unsafe_code,
+        reason = "the shared borrow of `entries` lives while `inspect` runs, and every caller \
+                  (materialization planning and capture, the segment roll and flush checks) \
+                  passes a closure that only reads the deque and calls no journal method"
+    )]
     pub(crate) fn with_entries<R>(&self, inspect: impl FnOnce(&VecDeque<JournalBuffer>) -> R) -> R {
         let inner = unsafe { &*self.inner.get() };
         let entries = unsafe { &*inner.storage.entries.get() };
@@ -1756,6 +1786,13 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// shapes rebuild the retained tail instead, because a popped entry would
     /// leave a stale index behind: a journal out of op order, and a prefix op
     /// that has another copy in the retained tail.
+    #[expect(
+        unsafe_code,
+        reason = "the `&mut` to the ring lives while `locate` runs, and every caller passes a \
+                  closure that reads only the segment references of the partition's \
+                  persistence or its own data, never this journal; the ring's last use comes \
+                  before `trim_evicted_ring` borrows it again"
+    )]
     pub fn evict_prefix_located(&self, count: usize, locate: impl Fn(u64) -> Option<BodyPosition>) {
         let evicted = if self.out_of_order.get() || self.retains_copy_of_prefix(count) {
             self.rebuild_without_prefix(count)
@@ -1831,12 +1868,12 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             };
             self.front_position.set(self.front_position.get() + 1);
             let op = header.op;
-            op_to_storage_offset.remove(&op);
+            let _: Option<usize> = op_to_storage_offset.remove(&op);
             if op <= self.relief_through.get() && header.operation == Operation::SendMessages {
                 self.relief
                     .set(self.relief.get() - resident_memory_bytes(&entry));
             }
-            first_header_by_op.remove(&op);
+            let _: Option<usize> = first_header_by_op.remove(&op);
             if header.operation != Operation::SendMessages {
                 self.resident_control_ops
                     .set(self.resident_control_ops.get() - 1);
@@ -1844,9 +1881,9 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             if let Some(meta) = RetainedBatchMeta::of(&header, &entry) {
                 // A later batch at the same offset keeps the key.
                 if offset_to_op.get(&meta.base_offset) == Some(&op) {
-                    offset_to_op.remove(&meta.base_offset);
+                    let _: Option<u64> = offset_to_op.remove(&meta.base_offset);
                 }
-                timestamp_to_op.remove(&(meta.base_timestamp, op));
+                let _: Option<u64> = timestamp_to_op.remove(&(meta.base_timestamp, op));
                 self.resident_messages
                     .set(self.resident_messages.get() - u64::from(meta.message_count));
                 self.resident_message_size
@@ -2074,17 +2111,27 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     /// is infallible, so the push never runs ahead of a failed write. A future
     /// fallible `Storage` MUST roll the header push back on a write error (or
     /// write before pushing the header) or the zip desyncs.
-    fn append_sync(&self, entry: JournalBuffer) {
-        let header_bytes = &entry[..PREPARE_HEADER_SIZE];
+    fn append_sync(&self, prepare: JournalBuffer) {
+        let header_bytes = &prepare[..PREPARE_HEADER_SIZE];
+        #[expect(
+            clippy::expect_used,
+            reason = "the one product append from outside this journal, \
+                      `IggyPartition::journal_append`, passes the bytes of a \
+                      `Message<PrepareHeader>`. A parsed frame passed this cast, an unchecked \
+                      one owes it by the `# Safety` contract of `from_backing_unchecked`, and a \
+                      `Message::new` frame starts zeroed, a valid `PrepareHeader` because \
+                      `Command` and `Operation` have `Reserved = 0`. The re-appends here replay \
+                      entries that passed this cast once"
+        )]
         let header = *bytemuck::checked::try_from_bytes::<PrepareHeader>(header_bytes)
             .expect("partition journal append expects a valid prepare header");
         if header.operation == Operation::StateMachineCommand {
-            self.commands.borrow_mut().insert(header.op, entry);
+            self.commands.borrow_mut().insert(header.op, prepare);
             self.sync_ring_charge(false);
             return;
         }
         let op = header.op;
-        let meta = RetainedBatchMeta::of(&header, &entry);
+        let meta = RetainedBatchMeta::of(&header, &prepare);
 
         {
             let headers = unsafe { &mut *self.headers.get() };
@@ -2093,7 +2140,8 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             }
             if !headers.is_empty() {
                 let position = self.front_position.get() + headers.len();
-                self.first_header_by_op
+                let _: &mut usize = self
+                    .first_header_by_op
                     .borrow_mut()
                     .entry(op)
                     .or_insert(position);
@@ -2104,7 +2152,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         let storage_offset = {
             let inner = unsafe { &*self.inner.get() };
             let storage_offset = inner.storage.current_offset();
-            inner.storage.write_at_sync(entry);
+            let _: usize = inner.storage.write_at_sync(prepare);
             storage_offset
         };
 
@@ -2130,14 +2178,14 @@ impl PartitionJournal<PartitionJournalMemStorage> {
 
         if let Some(meta) = meta {
             let offset_to_op = unsafe { &mut *self.offset_to_op.get() };
-            offset_to_op.insert(meta.base_offset, op);
+            let _: Option<u64> = offset_to_op.insert(meta.base_offset, op);
 
             // Keyed on `base_timestamp`, the broker append time stamped into
             // replies: the seek hint must live on the same clock as
             // `select_batch_slice`'s filter or timestamp polls seek to the
             // wrong resident entry.
             let timestamp_to_op = unsafe { &mut *self.timestamp_to_op.get() };
-            timestamp_to_op.insert((meta.base_timestamp, op), op);
+            let _: Option<u64> = timestamp_to_op.insert((meta.base_timestamp, op), op);
 
             self.resident_messages
                 .set(self.resident_messages.get() + u64::from(meta.message_count));
@@ -2199,6 +2247,13 @@ impl PartitionJournal<PartitionJournalMemStorage> {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the cells are `UnsafeCell`s, so the journal is not `Sync` and only the shard \
+              thread that owns its partition reaches them; each reference into a cell ends \
+              before its method returns, and no method here makes a second reference into a \
+              cell while it holds a `&mut` into it"
+)]
 impl<S> PartitionJournal<S>
 where
     S: Storage<Buffer = JournalBuffer>,
@@ -2431,7 +2486,11 @@ where
         // bit -- `expected` is bounded by `headers.len()`, so the 8x over a real
         // bitset buys simpler indexing at a size the caller already holds in
         // headers.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the check above bounds `expected` by `headers.len() + commands.len()`, a \
+                      `usize`"
+        )]
         let expected_len = expected as usize;
         let mut present = vec![false; expected_len];
         let mut covered = 0usize;
@@ -2441,7 +2500,11 @@ where
             .filter(|op| *op > floor && *op <= to_op)
             .chain(commands.ops(floor.saturating_add(1)..=to_op));
         for op in in_window {
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "both sources keep `op` in `floor + 1..=to_op`, so the slot is below \
+                          `expected_len`"
+            )]
             let slot = (op - floor - 1) as usize;
             if !present[slot] {
                 present[slot] = true;
@@ -2535,6 +2598,13 @@ where
         }
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the borrow of `op_to_storage_offset` ends before the `.await`; the one held \
+                  across it is shared and of `inner`, which no method borrows mutably, and the \
+                  only storage of a journal, `PartitionJournalMemStorage`, answers `read_at` \
+                  without suspending"
+    )]
     async fn bytes_by_op(&self, op: u64) -> Option<JournalBuffer> {
         let storage_offset = {
             let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
@@ -2561,6 +2631,12 @@ where
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the cells are `UnsafeCell`s, so the journal is not `Sync` and only the shard \
+              thread that owns its partition reaches them; `last_op` and `remove_range` end \
+              each reference before they return and await nothing while one is live"
+)]
 impl Journal for PartitionJournal<PartitionJournalMemStorage> {
     type Header = PrepareHeader;
     type Entry = JournalBuffer;
@@ -2577,11 +2653,26 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
 
     fn set_snapshot_op(&self, _op: u64) {}
 
+    #[expect(
+        unsafe_code,
+        reason = "this makes a `&mut` to `headers` and returns a shared reference into it, so \
+                  it is sound only while no other reference into `headers` is live and the \
+                  caller changes no header before its last use; a search of the workspace \
+                  finds no caller on a partition journal apart from the `JournalState` \
+                  forwarding in `log.rs`"
+    )]
     fn header(&self, idx: usize) -> Option<Self::HeaderRef<'_>> {
         let headers = unsafe { &mut *self.headers.get() };
         headers.get(idx)
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the returned reference points into `headers`, so it is sound only while the \
+                  caller changes no header before its last use; a search of the workspace finds \
+                  no caller on a partition journal apart from the `JournalState` forwarding in \
+                  `log.rs`"
+    )]
     fn previous_header(&self, header: &Self::Header) -> Option<Self::HeaderRef<'_>> {
         if header.op == 0 {
             return None;
@@ -2592,6 +2683,10 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
         headers.iter().find(|candidate| candidate.op == prev_op)
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal is memory-only, so an append completes without waiting"
+    )]
     async fn append(&self, entry: Self::Entry) -> io::Result<()> {
         self.debug_assert_ring_charge();
         self.append_sync(entry);
@@ -2613,6 +2708,10 @@ impl Journal for PartitionJournal<PartitionJournalMemStorage> {
     }
 
     /// Removed entries must stay refillable and cannot enter the committed repair ring.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the journal is memory-only, so a removal completes without waiting"
+    )]
     async fn remove_range(&self, ops: std::ops::RangeInclusive<u64>) -> io::Result<usize> {
         if *ops.start() == 0 {
             return Err(io::Error::new(
@@ -2707,7 +2806,7 @@ pub fn select_batch_slice(
             continue;
         }
 
-        start.get_or_insert(record.start);
+        let _: &mut usize = start.get_or_insert(record.start);
         end = record.end;
         matched += 1;
         last_matching_offset = Some(offset);
@@ -2734,6 +2833,13 @@ pub fn select_batch_slice(
 /// partial selection emits a rewritten header (clamped length/count/checksum)
 /// plus a body slice. A linked batch always gets a header of its own, without
 /// the linked bits.
+#[expect(
+    clippy::expect_used,
+    reason = "`u64` holds every `usize` on the targets Rust supports, whose pointers are 64 \
+              bits at most. Both callers pass the batch that `select_batch_slice` walked, \
+              whose selection runs from a record's start to a record's end, and the record \
+              iterator checks both against this blob"
+)]
 pub fn push_selected_batch_fragments(
     fragments: &mut PollFragments<4096>,
     last_matching_offset: &mut Option<u64>,

@@ -20,18 +20,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use consensus::PartitionsHandle;
+use consensus::{PartitionsHandle, VsrAction};
 use futures::future::poll_fn;
 use journal::local_gate::OwnedLocalGateGuard;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::{
-    CapturedPartitionIo, PartitionIncarnation, PartitionIoIdentity, PartitionIoResources,
-    PartitionIoResult,
+    CapturedPartitionIo, IggyPartition, PartitionIncarnation, PartitionIoIdentity, PartitionIoPlan,
+    PartitionIoResources, PartitionIoResult,
 };
 use prometheus_client::metrics::counter::Counter;
 use server_common::sharding::IggyNamespace;
@@ -40,6 +41,7 @@ use thiserror::Error;
 
 use crate::IggyShard;
 
+/// The file job slots of a shard that is built without partition I/O limits.
 pub const DEFAULT_PARTITION_IO_CAPACITY: usize = 16;
 const CONTINUATIONS_PER_RETRY: usize = 16;
 
@@ -53,14 +55,24 @@ pub struct PartitionIoLimits {
 /// A capacity or allocation ceiling that cannot safely service partition file jobs.
 #[derive(Debug, Error)]
 pub enum PartitionIoLimitsError {
+    /// The slot count is 0 or above [`PARTITION_IO_CAPACITY_MAX`].
     #[error("sharding.partition_io_capacity must be in 1..={PARTITION_IO_CAPACITY_MAX}; got {0}")]
     Capacity(usize),
+    /// The charge of the largest legal file job, or a configured byte limit,
+    /// does not fit addressable memory.
     #[error("partition I/O allocation charge exceeds addressable memory")]
     Overflow,
+    /// The byte limit is below the charge of the largest legal file job, or
+    /// above `isize::MAX`.
     #[error(
         "sharding.partition_io_bytes_max must be at least {minimum} and fit addressable memory; got {value}"
     )]
-    Bytes { value: usize, minimum: usize },
+    Bytes {
+        /// The byte limit that was given.
+        value: usize,
+        /// The charge of the largest legal file job, in bytes.
+        minimum: usize,
+    },
 }
 
 impl PartitionIoLimits {
@@ -88,6 +100,8 @@ impl PartitionIoLimits {
         })
     }
 
+    /// The most bytes that the reserved file jobs of one shard charge
+    /// together.
     #[must_use]
     pub const fn bytes_max(self) -> usize {
         self.bytes_max
@@ -157,7 +171,7 @@ impl<SB> PartitionIoSlot<SB> {
         }
         counters.active.set(counters.active.get() - 1);
         counters.quarantined.set(counters.quarantined.get() + 1);
-        counters.fenced.inc();
+        let _: u64 = counters.fenced.inc();
         true
     }
 }
@@ -258,7 +272,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
     pub(crate) fn retry(&self, namespace: IggyNamespace, incarnation: PartitionIncarnation) {
         let owner = (namespace, incarnation);
         if self.ready.present.borrow_mut().insert(owner) {
-            self.ready.retry_present.borrow_mut().insert(owner);
+            let _: bool = self.ready.retry_present.borrow_mut().insert(owner);
             self.ready.retries.borrow_mut().push_back(owner);
         }
     }
@@ -266,15 +280,17 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
     pub(crate) fn pop_ready(&self, namespace: IggyNamespace, incarnation: PartitionIncarnation) {
         let mut queue = self.ready.queue.borrow_mut();
         if queue.front() == Some(&(namespace, incarnation)) {
-            queue.pop_front();
+            let _: Option<(IggyNamespace, PartitionIncarnation)> = queue.pop_front();
         } else {
             queue.retain(|queued| *queued != (namespace, incarnation));
         }
-        self.ready
+        let _: bool = self
+            .ready
             .present
             .borrow_mut()
             .remove(&(namespace, incarnation));
-        self.ready
+        let _: bool = self
+            .ready
             .retry_present
             .borrow_mut()
             .remove(&(namespace, incarnation));
@@ -284,7 +300,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
         drop(queue);
         let mut waiting = self.ready.waiting.borrow_mut();
         if waiting.front() == Some(&(namespace, incarnation)) {
-            waiting.pop_front();
+            let _: Option<(IggyNamespace, PartitionIncarnation)> = waiting.pop_front();
             self.ready.waiting_ready.set(false);
             drop(waiting);
             self.wake_capacity_waiter();
@@ -294,7 +310,8 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
     fn wait_for_capacity(&self, namespace: IggyNamespace, incarnation: PartitionIncarnation) {
         let owner = (namespace, incarnation);
         debug_assert_eq!(self.ready.queue.borrow().front(), Some(&owner));
-        self.ready.queue.borrow_mut().pop_front();
+        let _: Option<(IggyNamespace, PartitionIncarnation)> =
+            self.ready.queue.borrow_mut().pop_front();
         self.ready
             .continuations
             .set(self.ready.continuations.get().saturating_add(1));
@@ -395,6 +412,11 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
     ) where
         SB: 'static,
     {
+        #[expect(
+            clippy::expect_used,
+            reason = "the index comes from `try_reserve`, which found or placed a slot there, and \
+                      no slot is released between the two calls"
+        )]
         let slot = Rc::clone(
             self.slots.borrow()[index]
                 .as_ref()
@@ -448,7 +470,6 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
         });
     }
 
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn recv(&self) -> PartitionIoToken {
         poll_fn(|context| {
             self.register_waker(context.waker());
@@ -483,7 +504,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
         if let Some(guard) = slot.gate.borrow_mut().take() {
             guard.release();
         }
-        slot.resources.borrow_mut().take();
+        let _: Option<PartitionIoResources<SB>> = slot.resources.borrow_mut().take();
         if let Some(quiescence) = slot.quiescence.borrow_mut().take() {
             quiescence.settle(token.identity);
         }
@@ -494,10 +515,9 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
 
     pub(crate) fn release(&self, index: usize) {
         let mut slots = self.slots.borrow_mut();
-        if slots[index].as_ref().is_some_and(|slot| {
-            matches!(slot.state.get(), SlotState::Reserved | SlotState::Settled)
-        }) {
-            let slot = slots[index].take().expect("settled slot exists");
+        if let Some(slot) = slots[index]
+            .take_if(|slot| matches!(slot.state.get(), SlotState::Reserved | SlotState::Settled))
+        {
             self.charged.set(self.charged.get() - slot.charge);
             self.wake_capacity_waiter();
         }
@@ -554,7 +574,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
                     "partition file job timed out; fencing its owner"
                 );
                 if slot.interrupt(&self.interrupted, &self.counters) {
-                    self.counters.timeouts.inc();
+                    let _: u64 = self.counters.timeouts.inc();
                 }
             }
         }
@@ -584,7 +604,7 @@ impl<SB: SuperblockStore> PartitionIoLane<SB> {
 
     pub(crate) fn close(&self) {
         self.closed.set(true);
-        self.ready.waker.borrow_mut().take();
+        let _: Option<Waker> = self.ready.waker.borrow_mut().take();
     }
 
     pub(crate) fn record_metrics(&self, metrics: &crate::metrics::ShardMetrics) {
@@ -640,7 +660,6 @@ where
     }
 
     /// Bounded completion and continuation service after each ordinary pump event.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(crate) async fn service_partition_io(&self) {
         if let Some(token) = self.partition_io.try_recv() {
             self.accept_partition_io_completion(token);
@@ -697,37 +716,11 @@ where
                 self.partition_io.reschedule(namespace, incarnation);
             }
             partitions::PartitionIoStep::QuarantineFinished(outcome) => {
-                self.partition_io.pop_ready(namespace, incarnation);
-                match outcome {
-                    Ok(directory) => {
-                        tracing::warn!(
-                            namespace_raw = namespace.inner(),
-                            ?directory,
-                            "fenced partition writers settled and quarantine completed"
-                        );
-                        self.enqueue_reconcile_op(crate::ReconcileOp::ConfirmRemove { namespace });
-                        self.signal_reconcile_wake();
-                    }
-                    Err(error) => {
-                        tracing::error!(namespace_raw = namespace.inner(), %error, "quarantine failed; retaining tombstone and files");
-                    }
-                }
+                self.on_partition_quarantine_finished(namespace, incarnation, outcome);
             }
             partitions::PartitionIoStep::ViewApplied { actions, peer } => {
-                let pending = partition.consensus().pending_view_log();
-                crate::reconcile_partition_view_divergence(self.id, partition, pending.as_ref())
+                self.on_partition_view_applied(namespace, incarnation, partition, actions, peer)
                     .await;
-                if let Some(peer) = peer {
-                    if partition.consensus().view_log_unproven() {
-                        self.maybe_request_partition_repair(partition, peer).await;
-                    } else {
-                        self.finish_partition_view_adoption(namespace, peer, actions)
-                            .await;
-                    }
-                } else {
-                    self.advance_pending_partition_view(namespace).await;
-                }
-                self.partition_io.continue_ready(namespace, incarnation);
             }
             partitions::PartitionIoStep::Transition(message) => {
                 self.on_message(message).await;
@@ -744,39 +737,108 @@ where
                 self.partition_io.pop_ready(namespace, incarnation);
             }
             partitions::PartitionIoStep::Ready(plan) => {
-                let Some(index) =
-                    self.partition_io
-                        .try_reserve(namespace, incarnation, plan.allocation_charge)
-                else {
-                    self.partition_io.wait_for_capacity(namespace, incarnation);
+                if self
+                    .dispatch_partition_io_plan(namespace, incarnation, partition, plan)
+                    .is_break()
+                {
                     return;
-                };
-                self.partition_io.pop_ready(namespace, incarnation);
-                match partition.capture_io(plan, partitions.config()) {
-                    Ok(Some(captured)) => {
-                        if matches!(
-                            plan.continuation,
-                            partitions::PartitionIoContinuation::Retention
-                                | partitions::PartitionIoContinuation::Eviction
-                                | partitions::PartitionIoContinuation::Install
-                        ) {
-                            self.drop_partition_transfer_state(namespace, partition);
-                        }
-                        self.partition_io.dispatch(index, captured, &self.bus);
-                    }
-                    Ok(None) => {
-                        self.partition_io.release(index);
-                        self.partition_io.reschedule(namespace, incarnation);
-                    }
-                    Err(error) => {
-                        self.partition_io.release(index);
-                        tracing::error!(namespace_raw = namespace.inner(), %error, "partition I/O capture failed");
-                        partition.reject_io_capture(plan.continuation, error);
-                    }
                 }
             }
         }
         self.cooperate().await;
+    }
+
+    /// Ask the reconciler to drop a partition whose quarantine ended, or log
+    /// why the quarantine failed.
+    fn on_partition_quarantine_finished(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: PartitionIncarnation,
+        outcome: std::io::Result<Option<String>>,
+    ) {
+        self.partition_io.pop_ready(namespace, incarnation);
+        match outcome {
+            Ok(directory) => {
+                tracing::warn!(
+                    namespace_raw = namespace.inner(),
+                    ?directory,
+                    "fenced partition writers settled and quarantine completed"
+                );
+                self.enqueue_reconcile_op(crate::ReconcileOp::ConfirmRemove { namespace });
+                let _: bool = self.signal_reconcile_wake();
+            }
+            Err(error) => {
+                tracing::error!(namespace_raw = namespace.inner(), %error, "quarantine failed; retaining tombstone and files");
+            }
+        }
+    }
+
+    /// Go on with a partition whose deferred view truncation cut its log:
+    /// adopt the view of `peer`, or advance its own pending view when `peer`
+    /// is `None`.
+    async fn on_partition_view_applied(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: PartitionIncarnation,
+        partition: &mut IggyPartition<B, SB>,
+        actions: Vec<VsrAction>,
+        peer: Option<u8>,
+    ) {
+        let pending = partition.consensus().pending_view_log();
+        crate::reconcile_partition_view_divergence(self.id, partition, pending.as_ref()).await;
+        if let Some(peer) = peer {
+            if partition.consensus().view_log_unproven() {
+                let _: bool = self.maybe_request_partition_repair(partition, peer).await;
+            } else {
+                self.finish_partition_view_adoption(namespace, peer, actions)
+                    .await;
+            }
+        } else {
+            self.advance_pending_partition_view(namespace).await;
+        }
+        self.partition_io.continue_ready(namespace, incarnation);
+    }
+
+    /// Reserve a slot for `plan` and start its file job. `Break` when the lane
+    /// has no room for it: the partition then waits for capacity.
+    fn dispatch_partition_io_plan(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: PartitionIncarnation,
+        partition: &mut IggyPartition<B, SB>,
+        plan: PartitionIoPlan,
+    ) -> ControlFlow<()> {
+        let Some(index) =
+            self.partition_io
+                .try_reserve(namespace, incarnation, plan.allocation_charge)
+        else {
+            self.partition_io.wait_for_capacity(namespace, incarnation);
+            return ControlFlow::Break(());
+        };
+        self.partition_io.pop_ready(namespace, incarnation);
+        match partition.capture_io(plan, self.plane.partitions().config()) {
+            Ok(Some(captured)) => {
+                if matches!(
+                    plan.continuation,
+                    partitions::PartitionIoContinuation::Retention
+                        | partitions::PartitionIoContinuation::Eviction
+                        | partitions::PartitionIoContinuation::Install
+                ) {
+                    self.drop_partition_transfer_state(namespace, partition);
+                }
+                self.partition_io.dispatch(index, captured, &self.bus);
+            }
+            Ok(None) => {
+                self.partition_io.release(index);
+                self.partition_io.reschedule(namespace, incarnation);
+            }
+            Err(error) => {
+                self.partition_io.release(index);
+                tracing::error!(namespace_raw = namespace.inner(), %error, "partition I/O capture failed");
+                partition.reject_io_capture(plan.continuation, error);
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -788,7 +850,7 @@ struct InterruptionMarker<SB> {
 
 impl<SB> Drop for InterruptionMarker<SB> {
     fn drop(&mut self) {
-        self.slot.interrupt(&self.interrupted, &self.counters);
+        let _: bool = self.slot.interrupt(&self.interrupted, &self.counters);
     }
 }
 

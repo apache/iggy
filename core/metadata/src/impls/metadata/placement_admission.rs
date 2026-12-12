@@ -145,7 +145,6 @@ where
 
     /// Reconstruct at most one missing reservation per metadata tick. Admission
     /// stays synchronous and refuses creates until every canonical summary exists.
-    #[allow(clippy::future_not_send)]
     pub async fn refresh_placement(&self) {
         let (Some(consensus), Some(journal)) = (self.consensus.as_ref(), self.journal.as_ref())
         else {
@@ -204,6 +203,11 @@ where
     /// committed state, and an op in flight can create the target, grant the
     /// permission or free the name before the create applies, so while any op
     /// is in flight such a create is refused as transient instead.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two creates of `Operation` add partitions, and every other operation \
+                  of the protocol passes"
+    )]
     pub(super) fn admit_partitions(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -369,6 +373,10 @@ where
         })
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`pending_placement_headers` refuses a shard without consensus before this unwrap"
+    )]
     pub(super) fn placement_counts(&self) -> Result<PlacementCounts, IggyError> {
         let headers = self.pending_placement_headers()?;
         let consensus = self.consensus.as_ref().unwrap();

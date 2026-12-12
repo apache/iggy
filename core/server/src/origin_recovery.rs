@@ -72,7 +72,7 @@ use iggy_common::{
 };
 use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutMode, PutOptions, RecoveredCutover, RecoveryRead,
+    PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome, RecoveredCutover, RecoveryRead,
     RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
     TopicObjectError, TopicRead, TopicState, UserMetadata,
 };
@@ -1077,7 +1077,7 @@ async fn store_report<S: ObjectStore>(
         crc32c: None,
         ..PutOptions::default()
     };
-    store
+    let _: PutOutcome = store
         .put(
             &layout.recovery_report_key(retired_cluster_uid),
             PutBody::from_bytes(bytes),
@@ -1364,6 +1364,11 @@ fn log_report(report: &RecoveryReport, key: &str) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code reuses names and discards results it does not assert on"
+)]
 mod tests {
     use super::*;
     use futures::executor::block_on;
@@ -1773,7 +1778,19 @@ mod tests {
                     steps.push(("partitions", target.topic_id));
                     create.partitions = assign(create.request.partitions_count, &mut next_group);
                 }
-                other => panic!("a restore of a topic: {other:?}"),
+                other @ (ShadowTopicRequest::CreateStream { .. }
+                | ShadowTopicRequest::RenameStream { .. }
+                | ShadowTopicRequest::RemoveStream { .. }
+                | ShadowTopicRequest::AdoptTopic { .. }
+                | ShadowTopicRequest::DetachTopic { .. }
+                | ShadowTopicRequest::RemoveTopic { .. }
+                | ShadowTopicRequest::RestoreStream { .. }
+                | ShadowTopicRequest::SetReadCache { .. }
+                | ShadowTopicRequest::FollowSuccessor { .. }
+                | ShadowTopicRequest::SetGeoMode { .. }
+                | ShadowTopicRequest::AddPartitions { .. }) => {
+                    panic!("a restore of a topic: {other:?}")
+                }
             }
             let reply = request.apply(&mut inner, IggyTimestamp::from(2));
             assert_eq!(reply.code, 0, "{request:?}");

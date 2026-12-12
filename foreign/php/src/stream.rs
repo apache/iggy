@@ -47,7 +47,7 @@ impl From<RustStreamDetails> for StreamDetails {
 #[php_impl]
 impl StreamDetails {
     #[php(getter)]
-    pub fn id(&self) -> u32 {
+    pub const fn id(&self) -> u32 {
         self.inner.id
     }
 
@@ -59,21 +59,21 @@ impl StreamDetails {
 
     #[php(getter)]
     pub fn name(&self) -> String {
-        self.inner.name.to_string()
+        self.inner.name.clone()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn size_bytes(&self) -> u64 {
+    pub const fn size_bytes(&self) -> u64 {
         self.inner.size.as_bytes_u64()
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn messages_count(&self) -> u64 {
+    pub const fn messages_count(&self) -> u64 {
         self.inner.messages_count
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topics_count(&self) -> u32 {
+    pub const fn topics_count(&self) -> u32 {
         self.inner.topics_count
     }
 

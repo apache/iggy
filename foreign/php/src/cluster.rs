@@ -143,7 +143,7 @@ impl ClusterNode {
     /// The id that `Client::sendBinaryRequestToReplica()` takes. The position of the node in
     /// the list is not an id.
     #[php(getter, change_case = "snake_case")]
-    pub fn replica_id(&self) -> u8 {
+    pub const fn replica_id(&self) -> u8 {
         self.inner.replica_id
     }
 
@@ -192,22 +192,22 @@ impl From<RustTransportEndpoints> for TransportEndpoints {
 #[php_impl]
 impl TransportEndpoints {
     #[php(getter)]
-    pub fn tcp(&self) -> u16 {
+    pub const fn tcp(&self) -> u16 {
         self.inner.tcp
     }
 
     #[php(getter)]
-    pub fn quic(&self) -> u16 {
+    pub const fn quic(&self) -> u16 {
         self.inner.quic
     }
 
     #[php(getter)]
-    pub fn http(&self) -> u16 {
+    pub const fn http(&self) -> u16 {
         self.inner.http
     }
 
     #[php(getter)]
-    pub fn websocket(&self) -> u16 {
+    pub const fn websocket(&self) -> u16 {
         self.inner.websocket
     }
 }

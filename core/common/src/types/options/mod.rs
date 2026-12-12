@@ -135,16 +135,18 @@ impl OptionValue {
         }
     }
 
+    /// An entry that the client sent.
     #[must_use]
-    pub fn explicit(value: HeaderValue) -> Self {
+    pub const fn explicit(value: HeaderValue) -> Self {
         Self {
             value,
             explicit: true,
         }
     }
 
+    /// An entry that admission filled from a default.
     #[must_use]
-    pub fn derived(value: HeaderValue) -> Self {
+    pub const fn derived(value: HeaderValue) -> Self {
         Self {
             value,
             explicit: false,
@@ -188,6 +190,7 @@ pub const DEFAULT_PREALLOCATE_SEGMENTS: bool = false;
 pub const DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE: u64 = 1024 * 1024;
 /// `IggyExpiry::NeverExpire`: segments roll by size alone.
 pub const DEFAULT_SEGMENT_MAX_AGE: u64 = u64::MAX;
+/// Tiered storage is opt-in: a topic keeps its segments on local disk.
 pub const DEFAULT_TIERED_STORAGE: bool = false;
 /// One day, in microseconds.
 pub const DEFAULT_LOCAL_RETENTION_AGE: u64 = 24 * 60 * 60 * 1_000_000;
@@ -208,7 +211,9 @@ pub const FRESH_UPLOAD_INTERVAL_MAX: Duration = Duration::from_secs(10);
 pub const CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX: Duration = Duration::from_secs(1);
 
 /// The shortest `long_term_rewrite_max_interval`, of the server and of a geo
-/// topic. It is the shortest wait between two rewrites of a partition, as its
+/// topic.
+///
+/// It is the shortest wait between two rewrites of a partition, as its
 /// manifest is stored at most once a second and a rewrite more often publishes
 /// nothing sooner.
 pub const LONG_TERM_REWRITE_MAX_INTERVAL_MIN: Duration = Duration::from_secs(1);
@@ -228,10 +233,11 @@ pub const READ_AHEAD_CACHE_SHARE: u64 = 8;
 pub const READ_AHEAD_BLOCKS_MIN: u64 = 2;
 
 /// The smallest `read_cache_size` of a topic other than zero: the smallest
-/// read cache a node with the smallest blocks may have. A topic cannot know
-/// the block size of each node, so a node with larger blocks keeps nothing
-/// for a partition whose share is under [`READ_AHEAD_CACHE_SHARE`] of its
-/// blocks.
+/// read cache a node with the smallest blocks may have.
+///
+/// A topic cannot know the block size of each node, so a node with larger
+/// blocks keeps nothing for a partition whose share is under
+/// [`READ_AHEAD_CACHE_SHARE`] of its blocks.
 pub const TOPIC_READ_CACHE_SIZE_MIN: u64 = READ_AHEAD_CACHE_SHARE * READ_CACHE_BLOCK_SIZE_MIN;
 
 /// The smallest `read_ahead` of a topic other than zero, the first readahead
@@ -257,10 +263,12 @@ pub const MAX_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE: u64 = 1024 * 1024 * 1024;
 /// costs at least its header on disk.
 pub const MAX_MESSAGES_REQUIRED_TO_SAVE: u32 = 16 * 1024 * 1024;
 
-/// Smallest per-topic segment size. Segments far below the shipped default
-/// explode the per-partition segment count, which state transfer bounds via
-/// its manifest entry cap; a partition that crosses it becomes unservable
-/// for transfer, so the floor is enforced at admission.
+/// Smallest per-topic segment size.
+///
+/// Segments far below the shipped default explode the per-partition segment
+/// count, which state transfer bounds via its manifest entry cap; a partition
+/// that crosses it becomes unservable for transfer, so the floor is enforced
+/// at admission.
 pub const MIN_TOPIC_SEGMENT_SIZE: u64 = 1024 * 1024;
 
 /// Largest per-topic `segment_size` a node admits.
@@ -326,8 +334,10 @@ pub fn validate_segment_max_age(runtime: TopicRuntimeOptions) -> Result<(), Iggy
 }
 
 /// Refuse a local retention that keeps more on disk than the topic keeps at
-/// all. Only a value the client sent is refused: a default yields to the
-/// topic's own retention when [`TopicResolvedOptions`] resolves it.
+/// all.
+///
+/// Only a value the client sent is refused: a default yields to the topic's
+/// own retention when [`TopicResolvedOptions`] resolves it.
 ///
 /// `stored` is the topic's whole map, explicit and derived entries alike.
 ///
@@ -363,9 +373,11 @@ pub fn validate_local_retention(stored: &ResourceOptions) -> Result<(), IggyErro
 }
 
 /// Refuse a topic's readahead that does not fit the part of its read cache
-/// that holds what readahead fetched. Only a pair the topic sets is judged: a
-/// node's own settings passed its config checks, and a topic that sets one
-/// key cannot know the other on each node.
+/// that holds what readahead fetched.
+///
+/// Only a pair the topic sets is judged: a node's own settings passed its
+/// config checks, and a topic that sets one key cannot know the other on each
+/// node.
 ///
 /// `stored` is the topic's whole map, as the topic would store it.
 ///
@@ -388,8 +400,10 @@ pub fn validate_read_cache(stored: &ResourceOptions) -> Result<(), IggyError> {
 }
 
 /// Admit a request that turns tiered storage on only in a cluster whose every
-/// member can tier topics. A tiered topic's partitions can land on any member,
-/// and one that cannot reach the object store would keep its copy untiered.
+/// member can tier topics.
+///
+/// A tiered topic's partitions can land on any member, and one that cannot
+/// reach the object store would keep its copy untiered.
 ///
 /// `explicit` holds the keys the request sets. `cluster_ready` is the metadata
 /// primary's verdict on the whole cluster, so only the primary can rule here.
@@ -460,8 +474,10 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
 }
 
 /// What the metadata primary knows of its cluster when it admits the create
-/// of a geo topic. Every node of a cluster runs the same `[tiered_storage]`
-/// and `[geo]` sections, so the primary's own answer stands for all of them.
+/// of a geo topic.
+///
+/// Every node of a cluster runs the same `[tiered_storage]` and `[geo]`
+/// sections, so the primary's own answer stands for all of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeoTopicAdmission {
     /// Whether every member of the cluster can tier topics: each passed the
@@ -510,9 +526,11 @@ pub fn admit_geo_topic(
 }
 
 /// Refuse an update that changes the mode of a topic other than as
-/// [`GeoMode::may_switch_to`] allows, given the topic's `stored` options and
-/// the `patched` ones the update would leave. A switch leaves the durability
-/// alone: every geo mode runs [`GeoMode::DURABILITY`].
+/// [`GeoMode::may_switch_to`] allows.
+///
+/// `stored` holds the topic's options and `patched` the ones the update would
+/// leave. A switch leaves the durability alone: every geo mode runs
+/// [`GeoMode::DURABILITY`].
 ///
 /// The rule reads the two maps alone, so the edge and the apply of the
 /// update give the same verdict.
@@ -565,7 +583,7 @@ pub fn admit_geo_link_origin(
 
 /// Microseconds, with both sentinels as no limit: a resolved value is never
 /// `ServerDefault`, and an unresolved one bounds nothing.
-fn expiry_micros(expiry: IggyExpiry) -> u64 {
+const fn expiry_micros(expiry: IggyExpiry) -> u64 {
     match expiry {
         IggyExpiry::ExpireDuration(duration) => duration.as_micros(),
         IggyExpiry::ServerDefault | IggyExpiry::NeverExpire => u64::MAX,
@@ -573,7 +591,7 @@ fn expiry_micros(expiry: IggyExpiry) -> u64 {
 }
 
 /// Bytes, with both sentinels as no limit, as [`expiry_micros`] does.
-fn size_bytes(size: MaxTopicSize) -> u64 {
+const fn size_bytes(size: MaxTopicSize) -> u64 {
     match size {
         MaxTopicSize::Custom(size) => size.as_bytes_u64(),
         MaxTopicSize::ServerDefault | MaxTopicSize::Unlimited => u64::MAX,
@@ -621,14 +639,18 @@ pub fn erase_buffer(buffer: Bytes) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionsScope {
+    /// The options of a topic.
     Topic,
+    /// The options of a stream.
     Stream,
+    /// The options of a user.
     User,
 }
 
 impl OptionsScope {
+    /// The scope's code on the wire: 1 topic, 2 stream, 3 user.
     #[must_use]
-    pub fn as_code(&self) -> u8 {
+    pub const fn as_code(&self) -> u8 {
         match self {
             Self::Topic => 1,
             Self::Stream => 2,
@@ -639,7 +661,7 @@ impl OptionsScope {
     /// # Errors
     ///
     /// Returns `IggyError::InvalidCommand` for an unknown scope code.
-    pub fn from_code(code: u8) -> Result<Self, IggyError> {
+    pub const fn from_code(code: u8) -> Result<Self, IggyError> {
         match code {
             1 => Ok(Self::Topic),
             2 => Ok(Self::Stream),
@@ -674,6 +696,10 @@ impl FromStr for OptionsScope {
 
 /// One entry of a resource's option catalog, as served by `DescribeOptions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one flag of a DescribeOptions entry"
+)]
 pub struct OptionSpec {
     /// Option key accepted by the create command.
     pub key: String,
@@ -720,6 +746,10 @@ pub struct OptionSpec {
 /// there - see the note on that variant.
 const ERROR_KEY_PREVIEW_LEN: usize = 64;
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "a glob re-export in lib.rs would make the item public"
+)]
 pub(crate) fn key_preview(key: &str) -> String {
     key.chars().take(ERROR_KEY_PREVIEW_LEN).collect()
 }
@@ -730,6 +760,10 @@ pub(crate) fn key_preview(key: &str) -> String {
 ///
 /// `UnsupportedOptionKey` for a name no option can have, and for a list longer
 /// than the wire carries, naming one of its names outside the catalog.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "a glob re-export in lib.rs would make the item public"
+)]
 pub(crate) fn wire_reset_names<'a>(
     names: impl Iterator<Item = &'a str>,
 ) -> Result<WireResetKeys, IggyError> {
@@ -773,7 +807,9 @@ fn raw_options_map(raw: &BTreeMap<String, String>) -> Result<ResourceOptions, Ig
             });
         match entry {
             Ok((header_key, header_value)) => {
-                options.insert(header_key, OptionValue::explicit(header_value));
+                // Distinct strings make distinct keys, so nothing is replaced.
+                let _: Option<OptionValue> =
+                    options.insert(header_key, OptionValue::explicit(header_value));
             }
             Err(error) => {
                 // A raw value may be a secret, the stream key among them.
@@ -789,12 +825,14 @@ fn raw_options_map(raw: &BTreeMap<String, String>) -> Result<ResourceOptions, Ig
 /// to their defaults. Every other key keeps its stored value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionsPatch {
+    /// The keys to set, with their new values.
     pub set: WireOptions,
+    /// The keys to reset to their defaults.
     pub reset: WireResetKeys,
 }
 
 /// The options a `CreateStream` may carry.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct StreamCreateOptions {
     /// The stream's own data encryption key. `None` follows the server
     /// encryption setting. The server stores the key wrapped and never
@@ -807,7 +845,7 @@ pub struct StreamCreateOptions {
 
 /// The options an update may change on a stream. Absent keys keep their
 /// stored values.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamUpdateOptions {
     /// `None` keeps the stream's name.
     pub name: Option<String>,
@@ -821,11 +859,13 @@ pub struct StreamUpdateOptions {
     pub raw: BTreeMap<String, String>,
 }
 
-/// The options an update may change on a topic. Absent keys keep their stored
-/// values. Create-only settings (compression, `segment_size`, durability,
-/// flush thresholds, preallocation, resize policy) have no field here, so a
-/// caller cannot send one only to learn at the server that it was refused.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The options an update may change on a topic.
+///
+/// Absent keys keep their stored values. Create-only settings (compression,
+/// `segment_size`, durability, flush thresholds, preallocation, resize policy)
+/// have no field here, so a caller cannot send one only to learn at the server
+/// that it was refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopicUpdateOptions {
     /// `None` keeps the topic's name.
     pub name: Option<String>,
@@ -866,7 +906,7 @@ pub struct TopicUpdateOptions {
 
 /// The options a `CreateUser` may carry. No user key exists yet, the type
 /// exists so the first one costs a field, not a signature change.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserCreateOptions {
     /// Keys sent as `String` values, for keys newer than this build.
     pub raw: BTreeMap<String, String>,
@@ -874,7 +914,7 @@ pub struct UserCreateOptions {
 
 /// The options an update may change on a user. Absent keys keep their stored
 /// values.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserUpdateOptions {
     /// `None` keeps the username.
     pub username: Option<String>,
@@ -891,9 +931,11 @@ pub struct UserUpdateOptions {
 }
 
 /// The durations of a geo topic that override the server settings of the same
-/// name on each node. Each is `None` when the topic sets none, and the node
-/// then applies its own setting. They pace work that each node does for the
-/// topic, so they never reach other datacenters, and a shadow topic has none.
+/// name on each node.
+///
+/// Each is `None` when the topic sets none, and the node then applies its own
+/// setting. They pace work that each node does for the topic, so they never
+/// reach other datacenters, and a shadow topic has none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeoTopicDurations {
     /// The longest time a send waits for the upload of its fresh object to
@@ -930,6 +972,10 @@ impl GeoTopicDurations {
     /// The duration that `key` names, `None` when it is unset or `key` is no
     /// duration of a geo topic.
     #[must_use]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only geo duration keys have a slot in this type"
+    )]
     pub const fn get(&self, key: OptionKey) -> Option<IggyDuration> {
         match key {
             OptionKey::FreshUploadInterval => self.fresh_upload_interval,
@@ -943,6 +989,10 @@ impl GeoTopicDurations {
     }
 
     /// Set the duration that `key` names. Any other key changes nothing.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only geo duration keys have a slot in this type"
+    )]
     pub const fn set(&mut self, key: OptionKey, duration: IggyDuration) {
         let slot = match key {
             OptionKey::FreshUploadInterval => &mut self.fresh_upload_interval,
@@ -997,10 +1047,7 @@ impl GeoTopicDurations {
     fn insert_into(&self, options: &mut ResourceOptions) -> Result<(), IggyError> {
         for key in Self::KEYS {
             if let Some(duration) = self.get(key) {
-                options.insert(
-                    HeaderKey::from(key),
-                    OptionValue::explicit(duration.encode()?),
-                );
+                insert_explicit(options, key, duration.encode()?);
             }
         }
         Ok(())
@@ -1008,10 +1055,11 @@ impl GeoTopicDurations {
 }
 
 /// What a topic sets for the reads of its data that nodes fetch from the
-/// object store, over the server settings of the same name on each node. Each
-/// is `None` when the topic sets none, and the node then applies its own
+/// object store, over the server settings of the same name on each node.
+///
+/// Each is `None` when the topic sets none, and the node then applies its own
 /// setting. Zero is a value: it turns the setting off for the topic.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TopicReadCache {
     /// The bytes of what reads fetched that the nodes keep in memory for the
     /// topic, divided between its partitions. Each partition's share is a
@@ -1030,6 +1078,10 @@ impl TopicReadCache {
     /// The setting that `key` names, `None` when it is unset or `key` is no
     /// read cache setting.
     #[must_use]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only read cache keys have a slot in this type"
+    )]
     pub const fn get(&self, key: OptionKey) -> Option<IggyByteSize> {
         match key {
             OptionKey::ReadCacheSize => self.size,
@@ -1039,6 +1091,10 @@ impl TopicReadCache {
     }
 
     /// Set the setting that `key` names. Any other key changes nothing.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only read cache keys have a slot in this type"
+    )]
     pub const fn set(&mut self, key: OptionKey, bytes: IggyByteSize) {
         let slot = match key {
             OptionKey::ReadCacheSize => &mut self.size,
@@ -1066,7 +1122,7 @@ impl TopicReadCache {
     fn insert_into(&self, options: &mut ResourceOptions) -> Result<(), IggyError> {
         for key in Self::KEYS {
             if let Some(bytes) = self.get(key) {
-                options.insert(HeaderKey::from(key), OptionValue::explicit(bytes.encode()?));
+                insert_explicit(options, key, bytes.encode()?);
             }
         }
         Ok(())
@@ -1111,18 +1167,26 @@ pub enum StreamEncryption {
 
 /// A topic's effective settings, every one resolved: the stored value, or the
 /// catalog default for a key the map does not hold.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopicResolvedOptions {
+    /// The algorithm that the topic reports. The server stores it and does
+    /// not apply it to messages.
     pub compression_algorithm: CompressionAlgorithm,
+    /// How long the topic keeps a message.
     pub message_expiry: IggyExpiry,
+    /// The cap on the sealed segments of the whole topic.
     pub max_topic_size: MaxTopicSize,
+    /// Which partition changes the topic allows. Always `GrowOnly` on a geo
+    /// topic.
     pub partition_resize_policy: PartitionResizePolicy,
+    /// Whether sealed segments move to the object store.
     pub tiered_storage: bool,
     /// Never above `message_expiry`: a tiered topic cannot keep a segment on
     /// disk longer than it keeps the segment at all.
     pub local_retention_age: IggyExpiry,
     /// Never above `max_topic_size`, as `local_retention_age` is bounded.
     pub local_retention_size: MaxTopicSize,
+    /// Normal or geo, fixed at creation.
     pub topic_type: TopicType,
     /// `Some` exactly when `topic_type` is geo.
     pub geo_mode: Option<GeoMode>,
@@ -1181,12 +1245,7 @@ impl StreamCreateOptions {
         let mut options = raw_options_map(&self.raw)?;
         if let Some(key) = &self.encryption_key {
             match HeaderValue::try_from(key.as_bytes().as_slice()) {
-                Ok(value) => {
-                    options.insert(
-                        HeaderKey::from(OptionKey::EncryptionKey),
-                        OptionValue::explicit(value),
-                    );
-                }
+                Ok(value) => insert_explicit(&mut options, OptionKey::EncryptionKey, value),
                 Err(error) => {
                     erase_options(options);
                     return Err(error);
@@ -1208,7 +1267,7 @@ impl StreamUpdateOptions {
     pub fn to_patch(&self) -> Result<OptionsPatch, IggyError> {
         options_patch(
             OptionsScope::Stream,
-            self.to_option_map()?,
+            &self.to_option_map()?,
             &self.reset,
             &self.raw_reset,
             !self.raw.is_empty(),
@@ -1224,7 +1283,7 @@ impl StreamUpdateOptions {
     pub fn to_update_body(&self) -> Result<OptionsUpdate, IggyError> {
         update_body(
             OptionsScope::Stream,
-            self.to_option_map()?,
+            &self.to_option_map()?,
             &self.reset,
             &self.raw_reset,
             !self.raw.is_empty(),
@@ -1252,7 +1311,7 @@ impl TopicUpdateOptions {
     pub fn to_patch(&self) -> Result<OptionsPatch, IggyError> {
         options_patch(
             OptionsScope::Topic,
-            self.to_option_map()?,
+            &self.to_option_map()?,
             &self.reset,
             &self.raw_reset,
             !self.raw.is_empty(),
@@ -1267,7 +1326,7 @@ impl TopicUpdateOptions {
     pub fn to_update_body(&self) -> Result<OptionsUpdate, IggyError> {
         update_body(
             OptionsScope::Topic,
-            self.to_option_map()?,
+            &self.to_option_map()?,
             &self.reset,
             &self.raw_reset,
             !self.raw.is_empty(),
@@ -1282,47 +1341,49 @@ impl TopicUpdateOptions {
         if let Some(message_expiry) = self.message_expiry
             && message_expiry != IggyExpiry::ServerDefault
         {
-            options.insert(
-                HeaderKey::from(OptionKey::MessageExpiry),
-                OptionValue::explicit(message_expiry.encode()?),
+            insert_explicit(
+                &mut options,
+                OptionKey::MessageExpiry,
+                message_expiry.encode()?,
             );
         }
         if let Some(max_topic_size) = self.max_topic_size
             && max_topic_size != MaxTopicSize::ServerDefault
         {
-            options.insert(
-                HeaderKey::from(OptionKey::MaxTopicSize),
-                OptionValue::explicit(max_topic_size.encode()?),
+            insert_explicit(
+                &mut options,
+                OptionKey::MaxTopicSize,
+                max_topic_size.encode()?,
             );
         }
         if let Some(tiered_storage) = self.tiered_storage {
-            options.insert(
-                HeaderKey::from(OptionKey::TieredStorage),
-                OptionValue::explicit(tiered_storage.encode()?),
+            insert_explicit(
+                &mut options,
+                OptionKey::TieredStorage,
+                tiered_storage.encode()?,
             );
         }
         if let Some(local_retention_age) = self.local_retention_age
             && local_retention_age != IggyExpiry::ServerDefault
         {
-            options.insert(
-                HeaderKey::from(OptionKey::LocalRetentionAge),
-                OptionValue::explicit(local_retention_age.encode()?),
+            insert_explicit(
+                &mut options,
+                OptionKey::LocalRetentionAge,
+                local_retention_age.encode()?,
             );
         }
         if let Some(local_retention_size) = self.local_retention_size
             && local_retention_size != MaxTopicSize::ServerDefault
         {
-            options.insert(
-                HeaderKey::from(OptionKey::LocalRetentionSize),
-                OptionValue::explicit(local_retention_size.encode()?),
+            insert_explicit(
+                &mut options,
+                OptionKey::LocalRetentionSize,
+                local_retention_size.encode()?,
             );
         }
         self.geo_durations.insert_into(&mut options)?;
         if let Some(geo_mode) = self.geo_mode {
-            options.insert(
-                HeaderKey::from(OptionKey::GeoMode),
-                OptionValue::explicit(geo_mode.encode()?),
-            );
+            insert_explicit(&mut options, OptionKey::GeoMode, geo_mode.encode()?);
         }
         self.read_cache.insert_into(&mut options)?;
         Ok(options)
@@ -1363,7 +1424,7 @@ impl UserUpdateOptions {
     pub fn to_patch(&self) -> Result<OptionsPatch, IggyError> {
         options_patch(
             OptionsScope::User,
-            self.to_option_map()?,
+            &self.to_option_map()?,
             &self.reset,
             &self.raw_reset,
             !self.raw.is_empty(),
@@ -1378,7 +1439,7 @@ impl UserUpdateOptions {
     pub fn to_update_body(&self) -> Result<OptionsUpdate, IggyError> {
         update_body(
             OptionsScope::User,
-            self.to_option_map()?,
+            &self.to_option_map()?,
             &self.reset,
             &self.raw_reset,
             !self.raw.is_empty(),
@@ -1391,10 +1452,7 @@ impl UserUpdateOptions {
             insert_text(&mut options, OptionKey::Username, username);
         }
         if let Some(status) = self.status {
-            options.insert(
-                HeaderKey::from(OptionKey::Status),
-                OptionValue::explicit(status.encode()?),
-            );
+            insert_explicit(&mut options, OptionKey::Status, status.encode()?);
         }
         Ok(options)
     }
@@ -1501,33 +1559,39 @@ impl Debug for StreamCreateOptions {
 /// column's own error after every check that comes before it.
 fn insert_text(options: &mut ResourceOptions, key: OptionKey, text: &str) {
     let value = HeaderValue::try_from(text).unwrap_or_else(|_| HeaderValue::from(false));
-    options.insert(HeaderKey::from(key), OptionValue::explicit(value));
+    insert_explicit(options, key, value);
+}
+
+/// Insert a value that the client set. An options type inserts its typed
+/// fields after its raw entries, so a typed value replaces a raw one.
+fn insert_explicit(options: &mut ResourceOptions, key: OptionKey, value: HeaderValue) {
+    let _: Option<OptionValue> = options.insert(HeaderKey::from(key), OptionValue::explicit(value));
 }
 
 /// Validate a patch for `scope` and encode its set and reset parts.
 fn options_patch(
     scope: OptionsScope,
-    set: ResourceOptions,
+    set: &ResourceOptions,
     reset: &BTreeSet<OptionKey>,
     raw_reset: &BTreeSet<String>,
     has_raw_set: bool,
 ) -> Result<OptionsPatch, IggyError> {
-    let reset = validate_patch(scope, &set, reset, raw_reset, has_raw_set)?;
+    let reset = validate_patch(scope, set, reset, raw_reset, has_raw_set)?;
     Ok(OptionsPatch {
-        set: crate::wire_conversions::resource_options_to_wire(&set, OptionsProvenance::All)?,
+        set: crate::wire_conversions::resource_options_to_wire(set, OptionsProvenance::All)?,
         reset: wire_reset_names(reset.iter().map(String::as_str))?,
     })
 }
 
 fn update_body(
     scope: OptionsScope,
-    set: ResourceOptions,
+    set: &ResourceOptions,
     reset: &BTreeSet<OptionKey>,
     raw_reset: &BTreeSet<String>,
     has_raw_set: bool,
 ) -> Result<OptionsUpdate, IggyError> {
-    let reset = validate_patch(scope, &set, reset, raw_reset, has_raw_set)?;
-    let set = option_input_map(&set)?;
+    let reset = validate_patch(scope, set, reset, raw_reset, has_raw_set)?;
+    let set = option_input_map(set)?;
     if set.contains_key(RESET_FIELD) {
         return Err(IggyError::UnsupportedOptionKey(RESET_FIELD.to_owned()));
     }
@@ -1566,7 +1630,8 @@ fn validate_patch(
         return Ok(names);
     }
     let block = crate::wire_conversions::resource_options_to_wire(set, OptionsProvenance::All)?;
-    admit(
+    // Only the verdict counts: the server admits the patch again.
+    let _: AdmittedOptions = admit(
         scope,
         OptionOperation::Update,
         &block,
@@ -1591,17 +1656,34 @@ fn option_input_map(
 }
 
 /// A topic's resolved runtime knobs, as carried from the metadata plane to
-/// each of its partitions. An unset segment size uses `DEFAULT_SEGMENT_SIZE`;
-/// other unset fields keep their shard defaults. Topics without an options
-/// block (simulator, unit tests) have no resolved values to carry.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// each of its partitions.
+///
+/// An unset segment size uses `DEFAULT_SEGMENT_SIZE`; other unset fields keep
+/// their shard defaults. Topics without an options block (simulator, unit
+/// tests) have no resolved values to carry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one independent runtime knob"
+)]
 pub struct TopicRuntimeOptions {
+    /// Size at which a segment is sealed. `None` is [`DEFAULT_SEGMENT_SIZE`].
     pub segment_size: Option<IggyByteSize>,
+    /// When a send of a message completes.
     pub durability: Durability,
+    /// When an explicit consumer offset store or delete completes.
     pub consumer_offset_durability: Durability,
+    /// Flush the journal once it holds this many messages. `None` keeps the
+    /// shard default.
     pub messages_required_to_save: Option<u32>,
+    /// Flush the journal once it holds this many bytes. `None` keeps the
+    /// shard default.
     pub size_of_messages_required_to_save: Option<IggyByteSize>,
+    /// Whether a segment reserves its disk space when it opens. `None` keeps
+    /// the shard default.
     pub preallocate_segments: Option<bool>,
+    /// Age past a segment's first batch at which a batch starts the next
+    /// segment. See [`Self::effective_segment_max_age`].
     pub segment_max_age: Option<IggyExpiry>,
     /// Whether each partition of the topic keeps a chain file. Always true
     /// for a geo topic in the `geo_link` mode and for the shadow of one,
@@ -1660,6 +1742,7 @@ impl TopicRuntimeOptions {
         self.long_term_log || self.places_batches
     }
 
+    /// The segment size, or [`DEFAULT_SEGMENT_SIZE`] when the topic sets none.
     #[must_use]
     pub fn effective_segment_size(self) -> IggyByteSize {
         self.segment_size
@@ -1669,7 +1752,7 @@ impl TopicRuntimeOptions {
     /// Microseconds past a segment's first batch at which a batch starts the
     /// next segment, or `None` when segments roll by size alone.
     #[must_use]
-    pub fn effective_segment_max_age(self) -> Option<u64> {
+    pub const fn effective_segment_max_age(self) -> Option<u64> {
         match self.segment_max_age {
             Some(IggyExpiry::ExpireDuration(age)) => Some(age.as_micros()),
             Some(IggyExpiry::ServerDefault | IggyExpiry::NeverExpire) | None => None,
@@ -1719,7 +1802,7 @@ impl From<&TopicCreateOptions> for TopicRuntimeOptions {
 /// The two durability fields instead default independently to `Replicated`
 /// and are sent explicitly. Provenance describes the wire request, not whether
 /// application code assigned a field after constructing its default value.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopicCreateOptions {
     /// Partitions to allocate. NOT an option key: it fills the `CreateTopic`
     /// command's own fixed field, because it is an argument to the operation
@@ -1728,8 +1811,13 @@ pub struct TopicCreateOptions {
     /// `CreatePartitions`). Carried here so callers pass one bundle.
     /// `None` means [`DEFAULT_PARTITIONS_COUNT`].
     pub partitions_count: Option<u32>,
+    /// Compression algorithm that the topic reports. The server stores it and
+    /// does not apply it to messages. `None` resolves to the default.
     pub compression_algorithm: Option<CompressionAlgorithm>,
+    /// How long the topic keeps a message. `None` resolves to never expire.
     pub message_expiry: Option<IggyExpiry>,
+    /// Cap on the sealed segments of the whole topic, split across its
+    /// partitions. `None` resolves to unlimited.
     pub max_topic_size: Option<MaxTopicSize>,
     /// Per-topic segment size. `None` resolves to 1 GiB at admission.
     /// `0` is normalized to `None`.
@@ -1829,17 +1917,21 @@ impl TopicCreateOptions {
             .is_some_and(GeoMode::fixes_tiered_storage)
     }
 
+    /// Encode the present keys as [`Self::to_wire`] does, but leave out each
+    /// durability key for which `is_supplied` returns false, as a client that
+    /// omits that key sends the block.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::to_option_map`].
     pub fn to_explicit_wire(
         &self,
         is_supplied: impl Fn(&str) -> bool,
     ) -> Result<WireOptions, IggyError> {
         let mut options = self.to_option_map()?;
-        for key in [
-            topic_option_keys::DURABILITY,
-            topic_option_keys::CONSUMER_OFFSET_DURABILITY,
-        ] {
-            if !is_supplied(key) {
-                options.remove(&HeaderKey::from_str(key).expect("catalog key is valid"));
+        for key in Durability::KEYS {
+            if !is_supplied(<&str>::from(key)) {
+                let _: Option<OptionValue> = options.remove(&HeaderKey::from(key));
             }
         }
         crate::wire_conversions::resource_options_to_wire(&options, OptionsProvenance::All)
@@ -1876,7 +1968,7 @@ impl TopicCreateOptions {
         for entry in options {
             let key = String::from_utf8_lossy(entry.key);
             // Discarding the error is the skip: see `absorb_strict`.
-            let _ = parsed.absorb_strict(&entry, &key);
+            let _: Option<()> = parsed.absorb_strict(&entry, &key).ok();
         }
         parsed
     }
@@ -2051,128 +2143,73 @@ impl TopicCreateOptions {
     pub fn to_option_map(&self) -> Result<ResourceOptions, IggyError> {
         let mut options = raw_options_map(&self.raw)?;
         if let Some(policy) = self.partition_resize_policy {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::PARTITION_RESIZE_POLICY)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from_str(policy.as_ref())?),
+            insert_explicit(
+                &mut options,
+                OptionKey::PartitionResizePolicy,
+                policy.encode()?,
             );
         }
-        if let Some(compression_algorithm) = self.compression_algorithm {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::COMPRESSION_ALGORITHM)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(
-                    HeaderValue::try_from(compression_algorithm.to_string().as_str())
-                        .expect("compression name fits a header value"),
-                ),
-            );
+        if let Some(algorithm) = self.compression_algorithm {
+            let value = algorithm.encode()?;
+            insert_explicit(&mut options, OptionKey::CompressionAlgorithm, value);
         }
-        if let Some(message_expiry) = self.message_expiry {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::MESSAGE_EXPIRY)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(u64::from(message_expiry))),
-            );
+        if let Some(expiry) = self.message_expiry {
+            insert_explicit(&mut options, OptionKey::MessageExpiry, expiry.encode()?);
         }
-        if let Some(max_topic_size) = self.max_topic_size {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::MAX_TOPIC_SIZE)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(u64::from(max_topic_size))),
-            );
+        if let Some(size) = self.max_topic_size {
+            insert_explicit(&mut options, OptionKey::MaxTopicSize, size.encode()?);
         }
-        if let Some(segment_size) = self.segment_size {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::SEGMENT_SIZE)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(segment_size.as_bytes_u64())),
-            );
+        if let Some(size) = self.segment_size {
+            insert_explicit(&mut options, OptionKey::SegmentSize, size.encode()?);
         }
-        for (key, policy) in [
-            (topic_option_keys::DURABILITY, self.durability),
-            (
-                topic_option_keys::CONSUMER_OFFSET_DURABILITY,
-                self.consumer_offset_durability,
-            ),
-        ] {
-            let policy = self.raw.get(key).map_or(Ok(policy), |raw| {
+        for (key, policy) in Durability::KEYS
+            .into_iter()
+            .zip([self.durability, self.consumer_offset_durability])
+        {
+            let name = <&str>::from(key);
+            let policy = self.raw.get(name).map_or(Ok(policy), |raw| {
                 let raw = raw
                     .parse::<Durability>()
-                    .map_err(|_| IggyError::InvalidOptionValue(key.to_owned()))?;
+                    .map_err(|_| IggyError::InvalidOptionValue(name.to_owned()))?;
                 if policy.is_persisted() && raw != policy {
-                    return Err(IggyError::InvalidOptionValue(key.to_owned()));
+                    return Err(IggyError::InvalidOptionValue(name.to_owned()));
                 }
                 Ok(raw)
             })?;
-            options.insert(
-                HeaderKey::from_str(key).expect("catalog key is valid"),
-                OptionValue::explicit(HeaderValue::from_str(policy.as_ref())?),
-            );
+            insert_explicit(&mut options, key, policy.encode()?);
         }
-        if let Some(messages_required_to_save) = self.messages_required_to_save {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::MESSAGES_REQUIRED_TO_SAVE)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(messages_required_to_save)),
-            );
+        if let Some(messages) = self.messages_required_to_save {
+            let value = messages.encode()?;
+            insert_explicit(&mut options, OptionKey::MessagesRequiredToSave, value);
         }
-        if let Some(size_of_messages) = self.size_of_messages_required_to_save {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::SIZE_OF_MESSAGES_REQUIRED_TO_SAVE)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(size_of_messages.as_bytes_u64())),
-            );
+        if let Some(size) = self.size_of_messages_required_to_save {
+            let value = size.encode()?;
+            insert_explicit(&mut options, OptionKey::SizeOfMessagesRequiredToSave, value);
         }
-        if let Some(preallocate_segments) = self.preallocate_segments {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::PREALLOCATE_SEGMENTS)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(preallocate_segments)),
-            );
+        if let Some(preallocate) = self.preallocate_segments {
+            let value = preallocate.encode()?;
+            insert_explicit(&mut options, OptionKey::PreallocateSegments, value);
         }
-        if let Some(replication_factor) = self.replication_factor {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::REPLICATION_FACTOR)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(replication_factor)),
-            );
+        if let Some(factor) = self.replication_factor {
+            insert_explicit(&mut options, OptionKey::ReplicationFactor, factor.encode()?);
         }
-        if let Some(segment_max_age) = self.segment_max_age {
-            options.insert(
-                HeaderKey::from_str(topic_option_keys::SEGMENT_MAX_AGE)
-                    .expect("catalog key is a valid header key"),
-                OptionValue::explicit(HeaderValue::from(u64::from(segment_max_age))),
-            );
+        if let Some(age) = self.segment_max_age {
+            insert_explicit(&mut options, OptionKey::SegmentMaxAge, age.encode()?);
         }
-        if let Some(tiered_storage) = self.tiered_storage {
-            options.insert(
-                HeaderKey::from(OptionKey::TieredStorage),
-                OptionValue::explicit(HeaderValue::from(tiered_storage)),
-            );
+        if let Some(tiered) = self.tiered_storage {
+            insert_explicit(&mut options, OptionKey::TieredStorage, tiered.encode()?);
         }
-        if let Some(local_retention_age) = self.local_retention_age {
-            options.insert(
-                HeaderKey::from(OptionKey::LocalRetentionAge),
-                OptionValue::explicit(HeaderValue::from(u64::from(local_retention_age))),
-            );
+        if let Some(age) = self.local_retention_age {
+            insert_explicit(&mut options, OptionKey::LocalRetentionAge, age.encode()?);
         }
-        if let Some(local_retention_size) = self.local_retention_size {
-            options.insert(
-                HeaderKey::from(OptionKey::LocalRetentionSize),
-                OptionValue::explicit(HeaderValue::from(u64::from(local_retention_size))),
-            );
+        if let Some(size) = self.local_retention_size {
+            insert_explicit(&mut options, OptionKey::LocalRetentionSize, size.encode()?);
         }
         if let Some(topic_type) = self.topic_type {
-            options.insert(
-                HeaderKey::from(OptionKey::TopicType),
-                OptionValue::explicit(topic_type.encode()?),
-            );
+            insert_explicit(&mut options, OptionKey::TopicType, topic_type.encode()?);
         }
         if let Some(geo_mode) = self.geo_mode {
-            options.insert(
-                HeaderKey::from(OptionKey::GeoMode),
-                OptionValue::explicit(geo_mode.encode()?),
-            );
+            insert_explicit(&mut options, OptionKey::GeoMode, geo_mode.encode()?);
         }
         self.geo_durations.insert_into(&mut options)?;
         self.read_cache.insert_into(&mut options)?;
@@ -2213,11 +2250,16 @@ impl TopicCreateOptions {
                 value: option.value.as_bytes(),
             };
             // Discarding the error is the skip: see `absorb_strict`.
-            let _ = parsed.absorb_strict(&entry, &key);
+            let _: Option<()> = parsed.absorb_strict(&entry, &key).ok();
         }
         parsed
     }
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests;

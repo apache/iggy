@@ -241,7 +241,11 @@ fn read_keys(calls: &[StoreCall]) -> Vec<&str> {
         .iter()
         .map(|call| match call {
             StoreCall::GetRange { key, .. } => key.as_str(),
-            other => panic!("the follower sent {other:?}"),
+            other @ (StoreCall::Put { .. }
+            | StoreCall::Head { .. }
+            | StoreCall::Delete { .. }
+            | StoreCall::List { .. }
+            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
         })
         .collect()
 }

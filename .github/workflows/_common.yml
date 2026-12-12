@@ -242,6 +242,18 @@ jobs:
           chmod +x taplo
           sudo mv taplo /usr/local/bin/
 
+      - name: Check standalone Rust binding lints
+        shell: python
+        run: |
+          import tomllib
+          from pathlib import Path
+
+          expected = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["lints"]
+          for binding in ("cpp", "php", "python"):
+              manifest = Path("foreign", binding, "Cargo.toml")
+              if tomllib.loads(manifest.read_text()).get("lints") != expected:
+                  raise SystemExit(f"{manifest}: lints differ from workspace.lints")
+
       - name: Check TOML formatting
         run: ./scripts/ci/taplo.sh --check --ci
 

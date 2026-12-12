@@ -22,11 +22,13 @@ use super::*;
 // =============================================================================
 
 pub(super) async fn test_message_permissions(harness: &TestHarness, root_client: &IggyClient) {
+    const POLL_USER: &str = "poll-messages-user";
+    const BOTH_USER: &str = "poll-send-user";
+
     let stream_id = Identifier::named(STREAM_1).unwrap();
     let topic_id = Identifier::named(TOPIC_1).unwrap();
 
     // User with poll_messages only
-    const POLL_USER: &str = "poll-messages-user";
     create_test_user(
         root_client,
         POLL_USER,
@@ -82,61 +84,9 @@ pub(super) async fn test_message_permissions(harness: &TestHarness, root_client:
     delete_test_user(root_client, POLL_USER).await;
 
     // User with send_messages only
-    const SEND_USER: &str = "send-messages-user";
-    create_test_user(
-        root_client,
-        SEND_USER,
-        Some(Permissions {
-            global: GlobalPermissions {
-                send_messages: true,
-                ..Default::default()
-            },
-            streams: None,
-        }),
-    )
-    .await;
-
-    let client = login_user(harness, SEND_USER).await;
-
-    // Can send messages
-    let mut msgs = test_messages();
-    client
-        .send_messages(
-            &stream_id,
-            &topic_id,
-            &Partitioning::partition_id(0),
-            &mut msgs,
-        )
-        .await
-        .expect("send_messages: send_messages should work");
-
-    assert_unauthorized(
-        client.get_topic(&stream_id, &topic_id).await,
-        "send_messages: get_topic",
-    );
-
-    // Cannot poll messages
-    assert_unauthorized(
-        client
-            .poll_messages(
-                &stream_id,
-                &topic_id,
-                0,
-                &Consumer::default(),
-                &PollingStrategy::offset(0),
-                PollOptions {
-                    count: 1,
-                    ..PollOptions::default()
-                },
-            )
-            .await,
-        "send_messages: poll_messages",
-    );
-
-    delete_test_user(root_client, SEND_USER).await;
+    assert_send_only_user(harness, root_client, &stream_id, &topic_id).await;
 
     // User with both poll and send
-    const BOTH_USER: &str = "poll-send-user";
     create_test_user(
         root_client,
         BOTH_USER,
@@ -182,6 +132,67 @@ pub(super) async fn test_message_permissions(harness: &TestHarness, root_client:
     delete_test_user(root_client, BOTH_USER).await;
 }
 
+async fn assert_send_only_user(
+    harness: &TestHarness,
+    root_client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+) {
+    const SEND_USER: &str = "send-messages-user";
+
+    create_test_user(
+        root_client,
+        SEND_USER,
+        Some(Permissions {
+            global: GlobalPermissions {
+                send_messages: true,
+                ..Default::default()
+            },
+            streams: None,
+        }),
+    )
+    .await;
+
+    let client = login_user(harness, SEND_USER).await;
+
+    // Can send messages
+    let mut msgs = test_messages();
+    client
+        .send_messages(
+            stream_id,
+            topic_id,
+            &Partitioning::partition_id(0),
+            &mut msgs,
+        )
+        .await
+        .expect("send_messages: send_messages should work");
+
+    assert_unauthorized(
+        client.get_topic(stream_id, topic_id).await,
+        "send_messages: get_topic",
+    );
+
+    // Cannot poll messages
+    assert_unauthorized(
+        client
+            .poll_messages(
+                stream_id,
+                topic_id,
+                0,
+                &Consumer::default(),
+                &PollingStrategy::offset(0),
+                PollOptions {
+                    count: 1,
+                    ..PollOptions::default()
+                },
+            )
+            .await,
+        "send_messages: poll_messages",
+    );
+
+    delete_test_user(root_client, SEND_USER).await;
+}
+
 // =============================================================================
 // Test: Stream-specific permissions
 // =============================================================================
@@ -190,6 +201,8 @@ pub(super) async fn test_stream_specific_permissions(
     harness: &TestHarness,
     root_client: &IggyClient,
 ) {
+    const USER: &str = "stream-specific-user";
+
     let stream1_id = Identifier::named(STREAM_1).unwrap();
     let stream2_id = Identifier::named(STREAM_2).unwrap();
     let topic_id = Identifier::named(TOPIC_1).unwrap();
@@ -203,7 +216,6 @@ pub(super) async fn test_stream_specific_permissions(
         .expect("stream 1 should exist");
 
     // User with permissions only for stream 1
-    const USER: &str = "stream-specific-user";
     create_test_user(
         root_client,
         USER,
@@ -267,17 +279,33 @@ pub(super) async fn test_stream_specific_permissions(
         .expect("stream-specific: poll_messages 1 should work");
 
     // Cannot access stream 2
+    assert_other_stream_denied(&client, &stream2_id, &topic_id).await;
+    // The stream list holds only the stream it may read
+    assert_eq!(
+        listed_streams(&client).await,
+        [STREAM_1],
+        "stream-specific: get_streams"
+    );
+
+    delete_test_user(root_client, USER).await;
+}
+
+async fn assert_other_stream_denied(
+    client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+) {
     assert_unauthorized(
-        client.get_stream(&stream2_id).await,
+        client.get_stream(stream_id).await,
         "stream-specific: get_stream 2",
     );
     assert_eq!(
-        listed_topics(&client, &stream2_id).await,
+        listed_topics(client, stream_id).await,
         NOTHING,
         "stream-specific: get_topics 2"
     );
     assert_unauthorized(
-        client.get_topic(&stream2_id, &topic_id).await,
+        client.get_topic(stream_id, topic_id).await,
         "stream-specific: get_topic 2",
     );
 
@@ -285,8 +313,8 @@ pub(super) async fn test_stream_specific_permissions(
     assert_unauthorized(
         client
             .send_messages(
-                &stream2_id,
-                &topic_id,
+                stream_id,
+                topic_id,
                 &Partitioning::partition_id(0),
                 &mut msgs,
             )
@@ -296,8 +324,8 @@ pub(super) async fn test_stream_specific_permissions(
     assert_unauthorized(
         client
             .poll_messages(
-                &stream2_id,
-                &topic_id,
+                stream_id,
+                topic_id,
                 0,
                 &Consumer::default(),
                 &PollingStrategy::offset(0),
@@ -309,15 +337,6 @@ pub(super) async fn test_stream_specific_permissions(
             .await,
         "stream-specific: poll_messages 2",
     );
-
-    // The stream list holds only the stream it may read
-    assert_eq!(
-        listed_streams(&client).await,
-        [STREAM_1],
-        "stream-specific: get_streams"
-    );
-
-    delete_test_user(root_client, USER).await;
 }
 
 // =============================================================================
@@ -328,6 +347,8 @@ pub(super) async fn test_topic_specific_permissions(
     harness: &TestHarness,
     root_client: &IggyClient,
 ) {
+    const USER: &str = "topic-specific-user";
+
     let stream_id = Identifier::named(STREAM_1).unwrap();
     let topic1_id = Identifier::named(TOPIC_1).unwrap();
     let topic2_id = Identifier::named(TOPIC_2).unwrap();
@@ -351,7 +372,6 @@ pub(super) async fn test_topic_specific_permissions(
         .expect("topic 1 should exist");
 
     // User with permissions only for topic 1 in stream 1
-    const USER: &str = "topic-specific-user";
     create_test_user(
         root_client,
         USER,
@@ -412,8 +432,24 @@ pub(super) async fn test_topic_specific_permissions(
         .expect("topic-specific: poll_messages 1 should work");
 
     // Cannot access topic 2
+    assert_other_topic_denied(&client, &stream_id, &topic2_id).await;
+    // The topic list holds only the topic it may read
+    assert_eq!(
+        listed_topics(&client, &stream_id).await,
+        [TOPIC_1],
+        "topic-specific: get_topics"
+    );
+
+    delete_test_user(root_client, USER).await;
+}
+
+async fn assert_other_topic_denied(
+    client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+) {
     assert_unauthorized(
-        client.get_topic(&stream_id, &topic2_id).await,
+        client.get_topic(stream_id, topic_id).await,
         "topic-specific: get_topic 2",
     );
 
@@ -421,8 +457,8 @@ pub(super) async fn test_topic_specific_permissions(
     assert_unauthorized(
         client
             .send_messages(
-                &stream_id,
-                &topic2_id,
+                stream_id,
+                topic_id,
                 &Partitioning::partition_id(0),
                 &mut msgs,
             )
@@ -432,8 +468,8 @@ pub(super) async fn test_topic_specific_permissions(
     assert_unauthorized(
         client
             .poll_messages(
-                &stream_id,
-                &topic2_id,
+                stream_id,
+                topic_id,
                 0,
                 &Consumer::default(),
                 &PollingStrategy::offset(0),
@@ -445,13 +481,4 @@ pub(super) async fn test_topic_specific_permissions(
             .await,
         "topic-specific: poll_messages 2",
     );
-
-    // The topic list holds only the topic it may read
-    assert_eq!(
-        listed_topics(&client, &stream_id).await,
-        [TOPIC_1],
-        "topic-specific: get_topics"
-    );
-
-    delete_test_user(root_client, USER).await;
 }

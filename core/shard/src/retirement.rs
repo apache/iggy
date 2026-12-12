@@ -28,11 +28,16 @@ use strum::Display;
 /// yet, as node bitmasks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetirementChanges {
+    /// The nodes to add to the retired set, one bit per node id (see
+    /// [`node_bit`]).
     pub retire: u32,
+    /// The nodes to take out of the retired set: they restarted with an
+    /// empty metadata store.
     pub restore: u32,
 }
 
 impl RetirementChanges {
+    /// Whether there is nothing to persist.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.retire == 0 && self.restore == 0
@@ -46,7 +51,7 @@ impl RetirementChanges {
     }
 
     #[must_use]
-    pub const fn merge(self, other: Self) -> Self {
+    pub(crate) const fn merge(self, other: Self) -> Self {
         Self {
             retire: self.retire | other.retire,
             restore: self.restore | other.restore,
@@ -287,7 +292,10 @@ mod tests {
     /// A bus whose replica links are all down.
     struct LinksDown;
 
-    #[allow(clippy::future_not_send, clippy::unused_async_trait_impl)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the bus drops every frame, so its sends have nothing to await"
+    )]
     impl MessageBus for LinksDown {
         async fn send_to_client(
             &self,

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// The longest join grant an admission may carry, in microseconds: one week
+/// past the time the admission is prepared. The metadata group refuses a
+/// later `expires_at`.
 pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
 
 mod identity;
@@ -39,13 +42,14 @@ pub use metadata::ClusterMetadata;
 pub use node::ClusterNode;
 pub use node_id::ClusterNodeId;
 pub use operation::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterGroupMovePhase, ClusterGroupMovement,
-    ClusterGroupProgress, ClusterMetadataTransition, ClusterMutation, ClusterNodeStop,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
-    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
-    ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode, MaintainClusterNode,
-    MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters, RedistributeClusterNodes,
-    RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, AdmitClusterNode, CancelClusterAdmission, ClusterActivationBlocker,
+    ClusterActivationBlockerReason, ClusterActivationStatus, ClusterGroupActivation,
+    ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress, ClusterMetadataTransition,
+    ClusterMutation, ClusterNodeStop, ClusterOperation, ClusterOperationBlocker,
+    ClusterOperationChoice, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
+    ClusterPlacementPhase, ClusterPlacementStatus, ClusterRequestId, ClusterStoreBlocker,
+    EvacuateClusterNode, MaintainClusterNode, MoveClusterPartition, PartitionStoreBlocker,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
 pub use role::ClusterNodeRole;
 pub use status::ClusterNodeStatus;

@@ -115,6 +115,7 @@ impl From<[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantSecret {
 }
 
 impl JoinGrantVerifier {
+    /// The verifier bytes, as the wire carries them.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; JOIN_GRANT_VERIFIER_SIZE] {
         &self.0

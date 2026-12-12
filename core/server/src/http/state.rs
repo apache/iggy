@@ -429,7 +429,7 @@ impl HttpInner {
         expiry: u64,
     ) -> Result<Rc<HttpSession>, AuthError> {
         loop {
-            ensure_active_user(&self.shard, user_id, &credential)?;
+            let _: u64 = ensure_active_user(&self.shard, user_id, &credential)?;
             let now = self.shard.bus.realtime_micros();
             if let Some(session) = self.live_session(key, now) {
                 return Ok(session);
@@ -464,7 +464,9 @@ impl HttpInner {
                     // Another first-request is registering this credential.
                     // Park until it finishes (its guard wakes us on drop),
                     // then loop to re-check the table for what it installed.
-                    let _ = waiter.await;
+                    // The leader never sends: its guard drops the sender, so
+                    // the wait always ends in `Canceled`.
+                    let _: Option<()> = waiter.await.ok();
                 }
                 BarrierEntry::Lead(_guard) => {
                     // The guard reserves local capacity across Register and
@@ -472,7 +474,8 @@ impl HttpInner {
                     let fresh = self
                         .register_session(key.to_owned(), user_id, credential, expiry)
                         .await?;
-                    self.sessions
+                    let _: Option<Rc<HttpSession>> = self
+                        .sessions
                         .borrow_mut()
                         .insert(key.to_owned(), Rc::clone(&fresh));
                     return Ok(fresh);
@@ -665,7 +668,7 @@ impl HttpInner {
         // `client_seq`, so an HTTP session id can never collide with a TCP
         // virtual client's and the shard-0 tag (top 16 bits == 0) is preserved.
         let client_id = coordinator.mint_shard_zero_client_id();
-        self.metrics.session_registers.inc();
+        let _: u64 = self.metrics.session_registers.inc();
         // Shared Register entry point; on shard 0 (always, for HTTP) it runs
         // `submit_register_in_process` directly on the metadata owner.
         //
@@ -787,7 +790,8 @@ impl HttpInner {
     /// registry entry. Runs outside the `sessions` borrow.
     fn teardown_reply_targets(&self, torn: Vec<(u128, InstanceToken)>) {
         for (client_id, token) in torn {
-            self.shard
+            let _: bool = self
+                .shard
                 .bus
                 .clients()
                 .remove_if_token_matches(client_id, token);
@@ -854,7 +858,7 @@ pub(in crate::http) fn insert_view_header(state: &HttpInner, mut response: Respo
     if let Some(consensus) = state.shard.plane.metadata().consensus.as_ref() {
         // Fill-if-absent: a relayed response already carries the serving
         // primary's view, which must not be overwritten with this follower's.
-        response
+        let _: &mut HeaderValue = response
             .headers_mut()
             .entry(VIEW_HEADER)
             .or_insert(HeaderValue::from(consensus.view()));
@@ -862,12 +866,13 @@ pub(in crate::http) fn insert_view_header(state: &HttpInner, mut response: Respo
     // Same fill-if-absent rule, and for the same reason: the relay needs the
     // op the SERVING node had applied, not this one's (see
     // [`APPLIED_OP_HEADER`]).
-    response
-        .headers_mut()
-        .entry(APPLIED_OP_HEADER)
-        .or_insert(HeaderValue::from(
-            state.shard.plane.metadata().applied_frontier().get(),
-        ));
+    let _: &mut HeaderValue =
+        response
+            .headers_mut()
+            .entry(APPLIED_OP_HEADER)
+            .or_insert(HeaderValue::from(
+                state.shard.plane.metadata().applied_frontier().get(),
+            ));
     response
 }
 
@@ -893,6 +898,10 @@ pub(in crate::http) fn ensure_active_user(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::{MetadataWatermarks, register_submit_auth_error, validate_provisioned_account};
     use crate::external_auth::AccountRejection;

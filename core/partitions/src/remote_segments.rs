@@ -56,9 +56,10 @@ use crate::index_files::{DiskIndexFiles, IndexFiles};
 use crate::io::PartitionIoQuiescence;
 use crate::poll_plan::DiskFault;
 use crate::read_runtime::{CompioRuntime, ReadRuntime};
+#[cfg(any(test, feature = "simulator"))]
+use crate::remote_blocks::RemoteReadMetrics;
 use crate::remote_blocks::{
-    OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks,
-    RemoteReadMetrics, StoreSlot,
+    OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
@@ -239,12 +240,12 @@ impl<E> ExecutorObjects<E> {
 /// through the same plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRange {
-    pub key: SegmentKey,
+    pub(crate) key: SegmentKey,
     /// The segment's last offset when the keys of its objects name it after
     /// the first one, as the manifest of the cluster that stored them says.
     /// `None` for objects keyed by the first offset alone.
     pub keyed_end_offset: Option<u64>,
-    pub range: Range<u64>,
+    pub(crate) range: Range<u64>,
 }
 
 impl RemoteRange {
@@ -265,6 +266,7 @@ impl RemoteRange {
         self.range.end - self.range.start
     }
 
+    /// Whether the range holds no segment data.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.range.end == self.range.start
@@ -559,6 +561,7 @@ impl RemoteSegments {
 
     /// What the cache that these reads go through did since the last take,
     /// `None` without one.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn take_read_metrics(&self) -> Option<RemoteReadMetrics> {
         self.blocks
@@ -859,8 +862,8 @@ impl RemoteSegments {
         )
     }
 
-    /// Exactly `len` bytes of the segment in `source`, from byte `position`
-    /// of the segment, for the partition that reads it with `settings` and a
+    /// Exactly `len` bytes of `segment`, from byte `position` of the
+    /// segment, for the partition that reads it with `settings` and a
     /// poll that reads `poll_offset` next when it knows that offset. `next`
     /// is the segment the reader goes on to, if it is in the same store,
     /// which readahead may run on into.
@@ -869,25 +872,25 @@ impl RemoteSegments {
     /// a missing object, a refusal, or fewer bytes than the segment holds.
     pub(crate) async fn read(
         &self,
-        source: &RemoteRange,
+        segment: &RemoteRange,
         position: u64,
         len: usize,
         next: Option<&RemoteRange>,
         poll_offset: Option<u64>,
         settings: &PartitionReadSettings,
     ) -> Result<Frozen<4096>, DiskFault> {
-        let start = source.range.start + position;
+        let start = segment.range.start + position;
         let end = start + len as u64;
-        if end > source.range.end {
+        if end > segment.range.end {
             return Err(DiskFault::Tiered);
         }
-        if let Some((blocks, reading)) = self.reading(source.key.prefix, settings)? {
+        if let Some((blocks, reading)) = self.reading(segment.key.prefix, settings)? {
             let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
             return blocks
-                .read_segment(reading, source, &key_of, start..end, next, poll_offset)
+                .read_segment(reading, segment, &key_of, start..end, next, poll_offset)
                 .await;
         }
-        let key = self.object_key(source, source.key.object);
+        let key = self.object_key(segment, segment.key.object);
         let object = self
             .objects
             .get_range(&key, start..end)
@@ -1008,18 +1011,20 @@ impl RemoteSegments {
         let files = self.index_files();
         if written.is_err() {
             // Best effort: the staging sweeps remove what this leaves behind.
-            let _ = files.remove(&staging).await;
+            let _: Option<()> = files.remove(&staging).await.ok();
             return written;
         }
         if !fetch.may_publish() {
-            let _ = files.remove(&staging).await;
+            // As above, the staging sweeps remove what this leaves behind.
+            let _: Option<()> = files.remove(&staging).await.ok();
             return Err(DiskFault::Retryable);
         }
         let renamed = files.rename(&staging, index_path).await;
         if renamed.is_ok() && fetch.segment_retired() {
             // Retention unlinked the segment's files while the rename was in
-            // flight, and may have looked for this one before it existed.
-            let _ = files.remove(index_path).await;
+            // flight, and may have looked for this one before it existed. The
+            // fetch is retryable whether the remove succeeds or not.
+            let _: Option<()> = files.remove(index_path).await.ok();
             return Err(DiskFault::Retryable);
         }
         let renamed = match renamed {
@@ -1445,7 +1450,7 @@ impl IndexFetch {
                 // Teardown may go on as soon as the waiters hear of the end.
                 drop(task);
                 // Every poll that waited may have reached its deadline.
-                let _ = done.send(result);
+                let _: Option<()> = done.send(result).ok();
             }
             .boxed_local(),
         );
@@ -1487,6 +1492,11 @@ impl Drop for IndexFetch {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::Bytes;

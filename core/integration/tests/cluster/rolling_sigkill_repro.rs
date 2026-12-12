@@ -207,26 +207,22 @@ async fn produce(
                 ),
             )
             .await;
-            match attempt {
-                Ok(Ok(_)) => {
-                    let latency = u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    counters
-                        .max_latency_ms
-                        .fetch_max(latency, Ordering::Relaxed);
-                    acked
-                        .lock()
-                        .await
-                        .entry(partition)
-                        .or_default()
-                        .extend(payloads);
-                    break;
-                }
-                _ => {
-                    counters.send_errors.fetch_add(1, Ordering::Relaxed);
-                    client = None;
-                    sleep(Duration::from_millis(250)).await;
-                }
+            if let Ok(Ok(_)) = attempt {
+                let latency = u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                counters
+                    .max_latency_ms
+                    .fetch_max(latency, Ordering::Relaxed);
+                acked
+                    .lock()
+                    .await
+                    .entry(partition)
+                    .or_default()
+                    .extend(payloads);
+                break;
             }
+            counters.send_errors.fetch_add(1, Ordering::Relaxed);
+            client = None;
+            sleep(Duration::from_millis(250)).await;
         }
         sequence += 1;
         sleep(SEND_INTERVAL).await;

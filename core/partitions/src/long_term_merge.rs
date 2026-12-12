@@ -145,6 +145,7 @@ impl MergeLimits {
 pub struct MergeRun {
     /// Where the first segment is in the log.
     pub first: usize,
+    /// How many segments the merge replaces.
     pub count: usize,
     /// The first offset of the first segment.
     pub start_offset: u64,
@@ -265,16 +266,19 @@ impl MergeRun {
 
 /// One merge, as the partition's owner captured it.
 pub struct SegmentMerge {
+    /// The prefix of the partition incarnation's objects.
     pub prefix: ObjectPrefix,
     /// The segments to merge as the long-term log lists them, in offset
     /// order.
     pub sources: Vec<ManifestSegment>,
+    /// The partition's directory, where the merge writes its files.
     pub partition_dir: String,
     /// The class the merge runs in: [`TierJobClass::Housekeeping`], or
     /// [`TierJobClass::Upload`] for a log near its limit.
     pub class: TierJobClass,
 }
 
+/// Why a merge stored no segment.
 #[derive(Debug, thiserror::Error)]
 pub enum MergeError {
     /// The store does not hold the bytes the long-term log committed for
@@ -282,17 +286,25 @@ pub enum MergeError {
     #[error(
         "the object of the long-term segment at offset {start_offset} is not what was committed"
     )]
-    SourceDiverged { start_offset: u64 },
+    SourceDiverged {
+        /// The first offset of the segment.
+        start_offset: u64,
+    },
+    /// The store failed a read of a source.
     #[error("cannot read a segment to merge: {0}")]
     Store(ObjectStoreError),
     /// The bytes of the sources together are not one segment.
     #[error("the merged segment from offset {start_offset} is not a segment: {reason}")]
     Malformed {
+        /// The first offset of the merged segment.
         start_offset: u64,
+        /// What is wrong with it.
         reason: &'static str,
     },
+    /// A file of the merge could not be written or read.
     #[error("cannot write the merged segment: {0}")]
     Io(#[from] io::Error),
+    /// The merged segment could not be stored.
     #[error(transparent)]
     Upload(UploadError),
 }
@@ -324,6 +336,7 @@ pub struct ExecutorLongTermMerger<E> {
 }
 
 impl<E> ExecutorLongTermMerger<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -369,8 +382,8 @@ impl SegmentMerge {
             .store(store, layout, start_offset, &log_path, &index_path)
             .await;
         // Left behind, the files are swept at the next boot.
-        let _ = compio::fs::remove_file(&log_path).await;
-        let _ = compio::fs::remove_file(&index_path).await;
+        let _: Option<()> = compio::fs::remove_file(&log_path).await.ok();
+        let _: Option<()> = compio::fs::remove_file(&index_path).await.ok();
         stored
     }
 
@@ -378,12 +391,12 @@ impl SegmentMerge {
         &self,
         store: &S,
         layout: &KeyLayout,
-        start_offset: u64,
+        first_offset: u64,
         log_path: &str,
         index_path: &str,
     ) -> Result<ManifestSegment, MergeError> {
         let malformed = |reason| MergeError::Malformed {
-            start_offset,
+            start_offset: first_offset,
             reason,
         };
         let key = |start_offset, end_offset, object| {
@@ -405,7 +418,7 @@ impl SegmentMerge {
 
         // The index comes from the bytes of the file and from nothing else,
         // so it is the one a rewrite of the same offsets builds.
-        let mut walk = LogWalk::new(start_offset);
+        let mut walk = LogWalk::new(first_offset);
         hash_segment_range(log_path, 0, size, &mut walk, None).await?;
         let walked = walk.finish().map_err(malformed)?;
         let merged = concatenated(&self.sources, walked.hashes.blake3)
@@ -615,7 +628,10 @@ pub enum MergeSettled {
     Waiting(ManifestSegment),
     /// The long-term log lists the segment in the place of `replaced`
     /// others.
-    Committed { replaced: usize },
+    Committed {
+        /// How many segments the merged one replaced.
+        replaced: usize,
+    },
     /// A trim removed a segment the merged one starts or ends with, so no
     /// command can list it, and its object waits for its delete.
     Retired,
@@ -741,11 +757,11 @@ where
         }
         let partition_dir = self.partition_dir()?;
         let near_limit = self.long_term_log_near_limit();
-        let lane = self.long_term_merges_of_this_view();
+        let view_lane = self.long_term_merges_of_this_view();
         if pass == MergePass::Scan || near_limit {
-            lane.resting = None;
+            view_lane.resting = None;
         }
-        if lane.running.is_some() || lane.stored.is_some() {
+        if view_lane.running.is_some() || view_lane.stored.is_some() {
             return None;
         }
         let run = match self.registered_merge() {
@@ -827,7 +843,7 @@ where
                 Some(merged)
             }
             Ok(Err(MergeError::SourceDiverged { start_offset })) => {
-                lane.quarantined.insert(start_offset);
+                let _: bool = lane.quarantined.insert(start_offset);
                 lane.registration = None;
                 error!(
                     namespace_raw,
@@ -937,7 +953,9 @@ where
                 .registration(start_offset, end_offset)
                 .is_some_and(|held| held.registered_at >= registration.registered_at),
             LongTermObject::Unannounced if !log.registrations_full() => false,
-            _ => return Registered::Gone,
+            LongTermObject::Listed | LongTermObject::Unannounced | LongTermObject::Dead => {
+                return Registered::Gone;
+            }
         };
         if !held {
             return Registered::Pending(registration);
@@ -1283,7 +1301,7 @@ mod tests {
     /// Copy an object of `bytes` that the log committed as `source`.
     async fn copied(bytes: &[u8], source: &ManifestSegment) -> Result<Vec<u8>, MergeError> {
         let store = iggy_object_store::MemoryStore::new();
-        store
+        let _: iggy_object_store::PutOutcome = store
             .put(
                 "source",
                 iggy_object_store::PutBody::from_bytes(bytes.to_vec()),

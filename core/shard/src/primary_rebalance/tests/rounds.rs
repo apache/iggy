@@ -247,7 +247,6 @@ struct HeldSuperblock {
     entered: Cell<bool>,
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for HeldSuperblock {
     async fn write(&self, _payload: &[u8]) -> std::io::Result<()> {
         self.entered.set(true);
@@ -260,6 +259,10 @@ impl SuperblockStore for HeldSuperblock {
 }
 
 #[test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the test loops over three commands, and the catch-all arm builds the `Commit` frame"
+)]
 fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_authority() {
     let partition_group = IggyNamespace::new(1, 1, 0).inner();
     let cases = [

@@ -33,7 +33,8 @@ pub fn notify_ready() {
 /// Tell systemd the service has begun shutting down (`STOPPING=1`), which
 /// also stops the watchdog timer from counting against a long drain.
 pub fn notify_stopping() {
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    // Best effort: the shutdown goes on whether or not systemd got the notice.
+    let _: Option<()> = sd_notify::notify(&[sd_notify::NotifyState::Stopping]).ok();
 }
 
 /// Surface a dirty shutdown in `systemctl status` / journald.
@@ -50,7 +51,9 @@ pub fn notify_shutdown_failure(error: &ServerError) {
     } else {
         "shard threads failed during shutdown"
     };
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Status(status)]);
+    // Best effort: the exit code reports the failure whether or not systemd
+    // got the status line.
+    let _: Option<()> = sd_notify::notify(&[sd_notify::NotifyState::Status(status)]).ok();
 }
 
 /// Start the `WATCHDOG=1` keep-alive. Does nothing unless the unit set

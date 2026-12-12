@@ -39,14 +39,14 @@ impl ShardMetrics {
     /// loop materialises a newly committed namespace via
     /// `build_partition_fresh`.
     pub fn record_partition_materialised(&self) {
-        self.partitions_materialised_total.inc();
+        let _: u64 = self.partitions_materialised_total.inc();
     }
 
     /// Bumped on the owning shard each time the partition reconciliation
     /// loop drops an `IggyPartition` whose namespace left the committed
     /// metadata.
     pub fn record_partition_removed(&self) {
-        self.partitions_removed_total.inc();
+        let _: u64 = self.partitions_removed_total.inc();
     }
 
     /// Bumped when the pump discards a duplicate `InsertOwned` for a namespace
@@ -56,7 +56,7 @@ impl ShardMetrics {
     /// incarnation's path and folded its initial segment into the shared stats
     /// before the pump caught it.
     pub fn record_duplicate_partition_build_discarded(&self) {
-        self.partitions_duplicate_builds_discarded_total.inc();
+        let _: u64 = self.partitions_duplicate_builds_discarded_total.inc();
     }
 
     /// Bumped each time `build_partition_fresh` or
@@ -64,7 +64,7 @@ impl ShardMetrics {
     /// next tick, but a sustained climb surfaces a stuck partition (disk
     /// full, permission denied, ENOENT on a path it cannot recreate, etc.).
     pub fn record_partition_reconcile_failure(&self) {
-        self.partitions_reconcile_failures_total.inc();
+        let _: u64 = self.partitions_reconcile_failures_total.inc();
     }
 
     /// Bumped when the reconciler's repair changes a partition that no
@@ -72,7 +72,7 @@ impl ShardMetrics {
     /// change sources should make this unreachable, so a non-zero value is a
     /// caught correctness anomaly that only the repair fixed.
     pub fn record_partition_reconcile_repair(&self) {
-        self.partitions_reconcile_repairs_total.inc();
+        let _: u64 = self.partitions_reconcile_repairs_total.inc();
     }
 
     /// Test-only read, mirroring the siblings; the production scrape goes
@@ -92,15 +92,7 @@ impl ShardMetrics {
     /// hours produces no signal of its own. This counter plus the escalating
     /// log level at the refusal site is that signal.
     pub fn record_partition_transfer_refusal(&self) {
-        self.partition_transfer_refusals_total.inc();
-    }
-
-    /// Test-only read, mirroring the siblings; the production scrape goes
-    /// through the prometheus registry.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn partition_transfer_refusals_value(&self) -> u64 {
-        self.partition_transfer_refusals_total.get()
+        let _: u64 = self.partition_transfer_refusals_total.inc();
     }
 
     /// Bumped when a view this replica adopts contradicts a partition op it
@@ -110,7 +102,7 @@ impl ShardMetrics {
     /// the resync keeps the node serving, but the local copy it quarantined
     /// into `.fenced.N` holds an op the group did not keep.
     pub fn record_partition_applied_divergence(&self) {
-        self.partition_applied_divergences_total.inc();
+        let _: u64 = self.partition_applied_divergences_total.inc();
     }
 
     /// Test-only read, mirroring the siblings.
@@ -123,20 +115,21 @@ impl ShardMetrics {
     /// Bumped when a tiered partition whose segment chain was gone gets it
     /// back from the object store and loads over it.
     pub fn record_chain_rebuild(&self) {
-        self.partition_chain_rebuilds_total.inc();
+        let _: u64 = self.partition_chain_rebuilds_total.inc();
     }
 
     /// Bumped when a tiered partition whose segment chain is gone is refused,
     /// because neither its disk nor the object store accounts for every
     /// offset below its local log.
     pub fn record_chain_rebuild_refusal(&self) {
-        self.partition_chain_rebuild_refusals_total.inc();
+        let _: u64 = self.partition_chain_rebuild_refusals_total.inc();
     }
 
     /// Republished whenever the set changes: the partitions on this shard
     /// whose segment chain is gone and that wait for the object store.
     pub fn set_partitions_awaiting_chain_rebuild(&self, waiting: usize) {
-        self.partitions_awaiting_chain_rebuild
+        let _: i64 = self
+            .partitions_awaiting_chain_rebuild
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
     }
 
@@ -144,19 +137,20 @@ impl ShardMetrics {
     /// asked for the last of them, whether or not the store answered for
     /// each.
     pub fn record_segment_verify_pass(&self) {
-        self.partition_segment_verify_passes_total.inc();
+        let _: u64 = self.partition_segment_verify_passes_total.inc();
     }
 
     /// Bumped by the segments a verify job compared with the store's answers.
     pub fn record_stored_segments_verified(&self, segments: usize) {
-        self.partition_stored_segments_verified_total
+        let _: u64 = self
+            .partition_stored_segments_verified_total
             .inc_by(u64::try_from(segments).unwrap_or(u64::MAX));
     }
 
     /// Bumped by each verify job that the store left a HEAD of without an
     /// answer.
     pub fn record_segment_verify_unanswered(&self) {
-        self.partition_segment_verify_unanswered_total.inc();
+        let _: u64 = self.partition_segment_verify_unanswered_total.inc();
     }
 
     /// Republished by every partition sweep: how many of this shard's
@@ -164,7 +158,8 @@ impl ShardMetrics {
     /// waiting for a trusted quorum or every replica to report before they
     /// serve again.
     pub fn set_partitions_untrusted_log(&self, count: usize) {
-        self.partitions_untrusted_log
+        let _: i64 = self
+            .partitions_untrusted_log
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
@@ -176,18 +171,20 @@ impl ShardMetrics {
     }
 
     pub(crate) fn set_partitions_merge_deadlocked(&self, count: usize) {
-        self.partitions_merge_deadlocked
+        let _: i64 = self
+            .partitions_merge_deadlocked
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
     /// Each sweep counts local partitions recovering storage after a restart or state transfer.
     pub fn set_partitions_storage_recovering(&self, count: usize) {
-        self.partitions_storage_recovering
+        let _: i64 = self
+            .partitions_storage_recovering
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
     pub(crate) fn record_recovering_partition_mount(&self) {
-        self.partitions_storage_recovering.inc();
+        let _: i64 = self.partitions_storage_recovering.inc();
     }
 
     /// Test-only read, mirroring the siblings.
@@ -200,7 +197,8 @@ impl ShardMetrics {
     /// Partitions this shard stores but has yet to load. `mark_unbuilt` sets the gauge at boot.
     /// Reconciler passes republish it after the storage proof.
     pub fn set_partitions_awaiting_load(&self, count: Option<usize>) {
-        self.partitions_awaiting_load
+        let _: i64 = self
+            .partitions_awaiting_load
             .set(count.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));
     }
 
@@ -214,9 +212,11 @@ impl ShardMetrics {
     /// Republished by every partition sweep: the partitions of this shard in
     /// view change, and the backups whose heartbeat vote the sweep held back.
     pub fn set_partition_view_changes(&self, inflight: usize, votes_held: usize) {
-        self.partitions_in_view_change
+        let _: i64 = self
+            .partitions_in_view_change
             .set(i64::try_from(inflight).unwrap_or(i64::MAX));
-        self.partition_view_change_votes_held
+        let _: i64 = self
+            .partition_view_change_votes_held
             .set(i64::try_from(votes_held).unwrap_or(i64::MAX));
     }
 
@@ -236,16 +236,19 @@ impl ShardMetrics {
     /// in sync to commit. The metadata primary's first shard adds the
     /// partitions whose primary is down among too many members to commit.
     pub fn set_partition_replication(&self, under_replicated: usize, below_write_quorum: usize) {
-        self.partitions_under_replicated
+        let _: i64 = self
+            .partitions_under_replicated
             .set(i64::try_from(under_replicated).unwrap_or(i64::MAX));
-        self.partitions_below_write_quorum
+        let _: i64 = self
+            .partitions_below_write_quorum
             .set(i64::try_from(below_write_quorum).unwrap_or(i64::MAX));
     }
 
     /// Republished with the replication gauges: partitions on this shard that
     /// refuse sessions until a retirement debt payment commits.
     pub fn set_partitions_owing_retirement(&self, owing: usize) {
-        self.partitions_owing_retirement
+        let _: i64 = self
+            .partitions_owing_retirement
             .set(i64::try_from(owing).unwrap_or(i64::MAX));
     }
 
@@ -260,7 +263,8 @@ impl ShardMetrics {
     /// segment that waits for its upload, over the tiered partitions this
     /// shard leads. Zero when none waits.
     pub fn set_segment_upload_lag(&self, lag: Duration) {
-        self.partition_segment_upload_lag_seconds
+        let _: i64 = self
+            .partition_segment_upload_lag_seconds
             .set(i64::try_from(lag.as_secs()).unwrap_or(i64::MAX));
     }
 
@@ -275,13 +279,17 @@ impl ShardMetrics {
     /// this replica the store holds, their bytes, the age of the oldest, and
     /// how many of them nothing names.
     pub fn set_fresh_objects(&self, objects: usize, bytes: u64, oldest: Duration, unnamed: usize) {
-        self.fresh_objects
+        let _: i64 = self
+            .fresh_objects
             .set(i64::try_from(objects).unwrap_or(i64::MAX));
-        self.fresh_object_bytes
+        let _: i64 = self
+            .fresh_object_bytes
             .set(i64::try_from(bytes).unwrap_or(i64::MAX));
-        self.fresh_object_oldest_age_seconds
+        let _: i64 = self
+            .fresh_object_oldest_age_seconds
             .set(i64::try_from(oldest.as_secs()).unwrap_or(i64::MAX));
-        self.fresh_objects_unnamed
+        let _: i64 = self
+            .fresh_objects_unnamed
             .set(i64::try_from(unnamed).unwrap_or(i64::MAX));
     }
 
@@ -290,11 +298,14 @@ impl ShardMetrics {
     /// objects past their grace period it left in the store, and how many
     /// it kept for the proof rows they hold.
     pub fn set_fresh_sweep_backlog(&self, truncated: usize, due: usize, proving: usize) {
-        self.fresh_listings_truncated
+        let _: i64 = self
+            .fresh_listings_truncated
             .set(i64::try_from(truncated).unwrap_or(i64::MAX));
-        self.fresh_objects_due
+        let _: i64 = self
+            .fresh_objects_due
             .set(i64::try_from(due).unwrap_or(i64::MAX));
-        self.fresh_objects_proving
+        let _: i64 = self
+            .fresh_objects_proving
             .set(i64::try_from(proving).unwrap_or(i64::MAX));
     }
 
@@ -310,7 +321,7 @@ impl ShardMetrics {
     /// answers of the shards: whether one could not tell which objects it
     /// needs, so the sweep deleted nothing.
     pub fn set_fresh_sweeps_held(&self, held: bool) {
-        self.fresh_sweeps_held.set(i64::from(held));
+        let _: i64 = self.fresh_sweeps_held.set(i64::from(held));
     }
 
     /// Test-only read, mirroring the siblings.
@@ -338,8 +349,8 @@ impl ShardMetrics {
         )
     }
 
-    pub fn record_fresh_objects_deleted(&self, objects: usize) {
-        self.fresh_objects_deleted_total.inc_by(objects as u64);
+    pub(crate) fn record_fresh_objects_deleted(&self, objects: usize) {
+        let _: u64 = self.fresh_objects_deleted_total.inc_by(objects as u64);
     }
 
     /// Test-only read, mirroring the siblings.
@@ -359,7 +370,7 @@ impl ShardMetrics {
     /// Bumped by every sweep of the root for orphan incarnations that listed
     /// the whole root.
     pub fn record_orphan_sweep(&self) {
-        self.orphan_sweeps_total.inc();
+        let _: u64 = self.orphan_sweeps_total.inc();
     }
 
     /// Republished by every sweep of the root that listed all of it, and
@@ -367,22 +378,24 @@ impl ShardMetrics {
     /// objects no newer than this cluster's claim of the root of the
     /// incarnations it leaves for an operator.
     pub fn set_orphan_findings(&self, orphans: usize, objects_before_claim: usize) {
-        self.orphan_incarnations
+        let _: i64 = self
+            .orphan_incarnations
             .set(i64::try_from(orphans).unwrap_or(i64::MAX));
-        self.orphan_objects_before_claim
+        let _: i64 = self
+            .orphan_objects_before_claim
             .set(i64::try_from(objects_before_claim).unwrap_or(i64::MAX));
     }
 
     /// Bumped when the delete of an orphan incarnation left nothing of it.
     pub fn record_orphan_incarnation_deleted(&self) {
-        self.orphan_incarnations_deleted_total.inc();
+        let _: u64 = self.orphan_incarnations_deleted_total.inc();
     }
 
     /// Bumped when a sweep of the root, or the delete of an orphan, found
     /// the store identity object other than the claim it expected, and
     /// deleted nothing.
     pub fn record_orphan_identity_skip(&self) {
-        self.orphan_identity_skips_total.inc();
+        let _: u64 = self.orphan_identity_skips_total.inc();
     }
 
     /// Test-only read, mirroring the siblings: the full sweeps, the orphans

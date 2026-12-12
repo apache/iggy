@@ -55,7 +55,7 @@ pub struct StampedSlab<T> {
 
 impl<T> StampedSlab<T> {
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             slab: IdSlab::new(),
             written_at: Vec::new(),
@@ -69,6 +69,7 @@ impl<T> StampedSlab<T> {
         self.slab.len()
     }
 
+    /// Whether no key is occupied.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.slab.is_empty()
@@ -167,6 +168,10 @@ impl<'a, T> IntoIterator for &'a StampedSlab<T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

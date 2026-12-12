@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -55,7 +61,6 @@ use crate::{
 /// The closed reply channel must prevent admission so a later Next can return
 /// the unseen messages. Timeout racing with admission is a separate case.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_auto_commit_poll_when_completion_arrives_after_timeout_should_return_unseen_messages_on_next()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -214,7 +219,6 @@ async fn given_auto_commit_poll_when_completion_arrives_after_timeout_should_ret
 /// bytes are evicted and spawned futures are captured without execution. This
 /// proves dispatch ordering; the partition tests separately cover real disk I/O.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_reserved_completion_capacity_when_disk_polls_arrive_should_reject_until_owner_dequeues()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -783,7 +787,9 @@ async fn given_held_poll_handed_back_when_another_incarnation_is_built_before_it
             ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
                 read, reply, hold, ..
             }) => Some((read, reply, hold)),
-            _ => None,
+            ShardFrame::Consensus { .. }
+            | ShardFrame::Replica { .. }
+            | ShardFrame::Lifecycle(_) => None,
         })
         .expect("the build hands the held poll back to the inbox");
     assert_eq!(
@@ -2142,7 +2148,6 @@ fn frontier_without_fresh_metadata(bus: &PollTestBus) -> AppliedFrontier {
 }
 
 /// Sends a `Primary` read to the pump handler of `owner`.
-#[allow(clippy::future_not_send)]
 async fn read_primary(
     owner: &PollTestShard,
     namespace: IggyNamespace,
@@ -2261,7 +2266,6 @@ type PollTestShard = IggyShard<PollTestBus, (), (), PollTestMetadata, PapayaShar
 /// Commit four messages at offsets 0 through 3 while retaining their bytes in
 /// the resident journal. The regression controls completion acceptance, so
 /// setup needs neither disk files nor a running shard pump.
-#[allow(clippy::future_not_send)]
 async fn owner_with_messages(bus: &PollTestBus, namespace: IggyNamespace) -> PollTestShard {
     let shard_id = ShardId::new(0);
     let (partition, config) = partition_with_messages(bus, namespace, &["x"; 4]).await;
@@ -2294,7 +2298,6 @@ pub struct PollTestBus {
     pub(crate) spawned_tasks: Rc<RefCell<Vec<CapturedTask>>>,
 }
 
-#[allow(clippy::future_not_send)]
 impl MessageBus for PollTestBus {
     fn monotonic_micros(&self) -> u64 {
         self.now.get()
