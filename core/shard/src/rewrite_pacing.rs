@@ -46,7 +46,7 @@
 use partitions::{PlannedSegment, RewriteBudget, RewriteError};
 use server_common::sharding::IggyNamespace;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -110,6 +110,18 @@ pub fn backlog_delay(backlog: u64, limit: u64) -> Option<Duration> {
     ))
 }
 
+/// Whether a send that goes to its partition with its messages is refused
+/// for a backlog of `backlog` bytes past `limit`.
+///
+/// From twice the limit on, where [`backlog_delay`] stops growing. Only the
+/// rewrite takes those messages off the local disk, so a delay alone would
+/// let the disk fill while the store does not answer. Never for a limit of
+/// zero.
+#[must_use]
+pub const fn backlog_refuses(backlog: u64, limit: u64) -> bool {
+    limit > 0 && backlog > limit.saturating_mul(2)
+}
+
 /// A send to a shard's partition that went straight to it, counted among
 /// the sends that wait on the shard until it is dropped.
 #[derive(Debug)]
@@ -136,7 +148,7 @@ pub type RewriteKey = (IggyNamespace, u64);
 /// pump's next tick to hand to the partition.
 #[derive(Debug)]
 pub struct BacklogCount {
-    pub key: RewriteKey,
+    pub(crate) key: RewriteKey,
     /// The number the partition gave the walk.
     pub walk: u64,
     /// The bytes, `None` when the walk could not read the log.
@@ -147,21 +159,23 @@ pub struct BacklogCount {
 /// pump's next tick to hand to the partition.
 #[derive(Debug)]
 pub struct FinishedPlan {
-    pub key: RewriteKey,
+    pub(crate) key: RewriteKey,
     /// The number the partition gave the plan.
     pub id: u64,
-    pub outcome: Result<PlannedSegment, RewriteError>,
+    pub(crate) outcome: Result<PlannedSegment, RewriteError>,
 }
 
 /// What a rewrite pass over a partition ended as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewriteResult {
-    /// It stored a segment of this many bytes, of the `cap` a segment holds
-    /// at most. `reached_commit` is false for a segment that ended before
-    /// the commit point its rewrite started at.
+    /// It stored a segment.
     Stored {
+        /// The size of the stored segment, in bytes.
         bytes: u64,
+        /// The most bytes a segment holds.
         cap: u64,
+        /// False for a segment that ended before the commit point its
+        /// rewrite started at.
         reached_commit: bool,
     },
     /// Nothing was there to rewrite, or this replica is not the primary.
@@ -199,7 +213,9 @@ struct Pace {
 /// The waits of the partitions of one shard.
 #[derive(Debug)]
 pub struct RewritePacing {
-    partitions: HashMap<RewriteKey, Pace>,
+    /// In key order, so the passes over them run in the same order on every
+    /// run of the same input, as the simulator's replay needs.
+    partitions: BTreeMap<RewriteKey, Pace>,
     /// The longest wait, never below [`REWRITE_INTERVAL_MIN`].
     max_interval_micros: u64,
     /// The backlog past which the sends to a partition are delayed, zero
@@ -228,7 +244,7 @@ pub struct RewritePacing {
 impl Default for RewritePacing {
     fn default() -> Self {
         Self {
-            partitions: HashMap::new(),
+            partitions: BTreeMap::new(),
             max_interval_micros: micros(REWRITE_INTERVAL_MAX),
             backlog_limit: LONG_TERM_BACKLOG_LIMIT,
             backlog_counts: Rc::default(),
@@ -516,7 +532,7 @@ impl RewritePacing {
 
     /// Drop `key`: its partition is gone, or the shard cannot rewrite now.
     pub fn forget(&mut self, key: &RewriteKey) {
-        self.partitions.remove(key);
+        let _: Option<Pace> = self.partitions.remove(key);
     }
 
     /// The most messages one partition here committed that no long-term
@@ -1002,6 +1018,21 @@ mod tests {
             backlog_delay(u64::MAX, u64::MAX - 1),
             Some(BACKLOG_DELAY_MIN)
         );
+    }
+
+    #[test]
+    fn given_a_backlog_when_asking_whether_a_direct_send_is_refused_should_refuse_only_past_twice_the_limit()
+     {
+        let limit = 1_000_000;
+
+        assert!(!backlog_refuses(limit, limit));
+        assert!(!backlog_refuses(2 * limit, limit));
+        assert!(backlog_refuses(2 * limit + 1, limit));
+        assert!(
+            !backlog_refuses(u64::MAX, u64::MAX / 2 + 1),
+            "twice it saturates"
+        );
+        assert!(!backlog_refuses(u64::MAX, 0), "zero turns the refusal off");
     }
 
     #[test]

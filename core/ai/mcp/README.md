@@ -110,18 +110,20 @@ Each tool checks these MCP permissions before forwarding the request. The broker
 
 | Permission | Tools |
 | --- | --- |
-| `read` | `ping`, `get_cluster_metadata`, `get_stream`, `get_streams`, `get_topic`, `get_topics`, `get_partitions`, `poll_messages`, `get_stats`, `get_me`, `get_client`, `get_clients`, `snapshot`, `get_consumer_group`, `get_consumer_groups`, `get_consumer_offset`, `get_personal_access_tokens`, `get_user`, `get_users` |
+| `read` | `ping`, `get_cluster_metadata`, `get_stream`, `get_streams`, `get_topic`, `get_topics`, `get_partitions`, `poll_messages`, `get_stats`, `get_me`, `get_client`, `get_clients`, `snapshot`, `get_consumer_group`, `get_consumer_groups`, `get_consumer_offset`, `store_consumer_offset`, `delete_consumer_offset`, `get_personal_access_tokens`, `get_user`, `get_users` |
 | `create` | `create_stream`, `create_topic`, `create_partitions`, `send_messages`, `create_consumer_group`, `create_personal_access_token`, `create_user` |
-| `update` | `update_stream`, `update_topic`, `store_consumer_offset`, `update_user`, `update_permissions`, `change_password` |
-| `delete` | `delete_stream`, `delete_topic`, `delete_partitions`, `delete_segments`, `delete_consumer_group`, `delete_consumer_offset`, `delete_personal_access_token`, `delete_user` |
+| `update` | `update_stream`, `update_topic`, `update_user`, `update_permissions`, `change_password` |
+| `delete` | `delete_stream`, `delete_topic`, `delete_partitions`, `delete_segments`, `delete_consumer_group`, `delete_personal_access_token`, `delete_user` |
 
-`poll_messages` additionally requires `update` when `auto_commit = true` or `strategy = "next"`. The `next` strategy enables auto-commit even when `auto_commit` is omitted or false. For read-only polling, use `offset`, `first`, `last`, or `timestamp` with auto-commit disabled.
+`poll_messages` stores the consumer offset when `auto_commit = true` or `strategy = "next"`. The `next` strategy enables auto-commit even when `auto_commit` is omitted or false. The tool annotations mark `poll_messages` as destructive, so a client can ask before each poll. See [Tool annotations](https://iggy.apache.org/docs/ai/mcp#tool-annotations).
+
+The offset tools and auto-committing `poll_messages` need only `read`, like the broker, which asks only for poll permission. They act on the server's own consumer (`iggy.consumer`, default `iggy-mcp`), so an agent can only move that consumer's offsets. Don't give `iggy.consumer` the same name or ID as an application's consumer: with `read` alone, the MCP server can move that application's offsets. A numeric value is a consumer ID, so `7` and `007` share offsets.
 
 The administration tools `get_personal_access_tokens`, `create_personal_access_token`, `delete_personal_access_token`, `get_users`, `get_user`, `create_user`, `update_user`, `delete_user`, `update_permissions`, `change_password` and `snapshot` also require `admin`, which is off by default. They let an agent mint credentials, lock out users or read server diagnostics, so enable `admin` only for a server whose agents administer Iggy.
 
 `get_streams`, `get_topics`, `get_consumer_groups` and `get_users` return the whole list as an array. The array follows `order` and `descending` and holds only the items that match `name`. With `limit` or `cursor`, they return one page as `{items, next}` instead. To read the next page, call the tool again with `next` as `cursor` and the same other parameters. The last page has no `next`. `get_partitions` always returns one page and takes the same page parameters except `name`.
 
-`send_messages` takes UTF-8 payloads, and `poll_messages` returns payloads base64 encoded. A batch with an invalid message, such as an empty payload, is refused and nothing is sent.
+`send_messages` takes UTF-8 payloads, and `poll_messages` returns payloads base64 encoded. An empty string is a valid payload. The HTTP transport refuses a request over 4 MiB with status 413, and nothing is sent. The stdio transport drops a line over 16 MiB and sends no reply.
 
 ## Recovering uncertain writes
 
@@ -141,8 +143,9 @@ uncertain, the operation remains available for another resolve.
 `abandon_operation` explicitly releases local recovery state. It does not undo
 the write or establish whether it committed. Retrying the business action after
 abandoning it can duplicate an earlier effect. Both tools take
-`{"operation_id": "123"}` and require at least one of the `create`, `update`, or
-`delete` MCP permissions. A process restart loses this local recovery state.
+`{"operation_id": "123"}` and require at least one of the `read`, `create`,
+`update` or `delete` MCP permissions; `admin` alone is not enough. A process
+restart loses this local recovery state.
 
 A poll with auto-commit (`auto_commit = true` or `strategy = "next"`) stores the
 consumer offset, so a lost reply leaves it uncertain too. Its error carries

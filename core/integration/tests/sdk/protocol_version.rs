@@ -107,7 +107,7 @@ async fn assert_login_evicted(
         command: Command::Request,
         operation: Operation::Register,
         size: u32::try_from(HEADER_SIZE + body.len()).unwrap(),
-        client: 0xC0FFEE,
+        client: 0x00C0_FFEE,
         session: 0,
         request: 0,
         ..Default::default()

@@ -33,9 +33,14 @@ use bytes::{BufMut, BytesMut};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginRegisterResponse {
+    /// Id of the authenticated user.
     pub user_id: u32,
+    /// Session epoch, the commit op of the `Register` that created the session.
     pub session: u64,
+    /// Wire version of the server, packed by
+    /// [`pack_protocol_version`](crate::version::pack_protocol_version).
     pub server_protocol_version: u32,
+    /// Build version of the server, as text.
     pub server_version: WireName,
 }
 

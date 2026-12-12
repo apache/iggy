@@ -15,15 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Release activation state, frozen participants and barrier receipts.
+pub mod activation;
 pub mod authz;
+pub mod cluster;
 pub mod consumer_group;
 pub mod id_slab;
 pub mod lifecycle;
 pub mod mux;
 pub mod partition_directory;
+pub mod placement_operation;
 pub mod result;
+pub mod segment;
 pub mod shadow;
 pub mod snapshot;
+pub mod stamped_slab;
+pub mod store_duties;
 pub mod stream;
 pub mod user;
 pub mod walk;
@@ -40,10 +47,19 @@ pub use left_right::ReadHandleFactory as LeftRightFactory;
 /// The Streams revision is an incarnation counter and cannot replace `metadata_op`.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct ApplyContext {
+    /// The op of the committed prepare: its position in the metadata log.
     pub metadata_op: u64,
+    /// Checksum of the committed prepare, used to identify a metadata barrier.
+    #[serde(skip)]
+    pub prepare_checksum: u128,
+    /// The client that sent the request, copied from the prepare.
     pub client_id: u128,
+    /// The Register commit of the client's session. Zero for a registration
+    /// and for an operation that the server sent.
     pub session: u64,
+    /// The request number of the client, copied from the prepare.
     pub request: u64,
+    /// The acting user, copied from the prepare.
     pub user_id: u32,
 }
 
@@ -51,6 +67,7 @@ impl From<&PrepareHeader> for ApplyContext {
     fn from(header: &PrepareHeader) -> Self {
         Self {
             metadata_op: header.op,
+            prepare_checksum: header.checksum,
             client_id: header.client,
             session: header.session,
             request: header.request,
@@ -59,7 +76,7 @@ impl From<&PrepareHeader> for ApplyContext {
     }
 }
 
-pub struct WriteCell<T, O>
+pub(crate) struct WriteCell<T, O>
 where
     T: Absorb<O>,
 {
@@ -99,6 +116,17 @@ where
     /// Panics if the inner `UnsafeCell` pointer is null (should never happen
     /// unless the writer was not properly initialized).
     pub fn apply_all(&self, cmds: impl IntoIterator<Item = O>) {
+        #[expect(
+            unsafe_code,
+            reason = "`UnsafeCell` makes a `WriteCell` `!Sync`, so no two threads call this at \
+                      once, and no call re-enters it while the handle lives: a handler gets \
+                      only the state, and every caller passes an array or `iter::once`, never \
+                      an iterator that applies to the same state"
+        )]
+        #[expect(
+            clippy::expect_used,
+            reason = "`UnsafeCell::get` points at the owned handle, so it is never null"
+        )]
         let hdl = unsafe {
             self.inner
                 .get()
@@ -106,7 +134,7 @@ where
                 .expect("[apply]: called on uninit writer")
         };
         hdl.extend(cmds);
-        hdl.publish();
+        let _: &mut WriteHandle<T, O> = hdl.publish();
     }
 }
 
@@ -115,12 +143,21 @@ where
 /// - `Ok(Either::Left(cmd))` if applicable
 /// - `Ok(Either::Right(input))` to pass ownership back
 /// - `Err(error)` for malformed payload/parse errors
-#[allow(clippy::missing_errors_doc)]
 pub trait Command {
+    /// The command that an input of this state parses into.
     type Cmd;
+    /// The type-erased input, a committed prepare.
     type Input;
+    /// The error of an input of this state that does not parse.
     type Error;
 
+    /// Parse `input` into a command of this state, or hand it back when it
+    /// names an operation of another state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `input` names an operation of this state and its
+    /// body does not decode.
     fn parse(input: Self::Input) -> Result<Either<Self::Cmd, Self::Input>, Self::Error>;
 }
 
@@ -137,7 +174,10 @@ pub trait Command {
 /// `code` must be a pure function of `(state, command)`, never of clocks or
 /// allocator reads.
 pub trait StateHandler {
+    /// The state that the command changes.
     type State;
+    /// Apply this command to `state` and return its reply. `timestamp` is the
+    /// stamp of the primary, as the trait doc says.
     fn apply(
         &self,
         state: &mut Self::State,
@@ -145,13 +185,15 @@ pub trait StateHandler {
     ) -> result::ApplyReply;
 }
 
+/// The left-right pair of one state machine on one thread: the read handle,
+/// and the write handle on the owning shard. A reader built by
+/// [`Self::from_factory`] holds no write handle.
 #[derive(Debug)]
 pub struct LeftRight<T, C>
 where
     T: Absorb<C>,
 {
     write: Option<WriteCell<T, C>>,
-    #[allow(unused)]
     read: Arc<ReadHandle<T>>,
 }
 
@@ -160,7 +202,14 @@ where
     T: Absorb<C>,
 {
     /// # Panics
-    /// Panics if the read handle has been dropped (should never happen in normal operation).
+    /// Panics when the write handle of this state was dropped, as
+    /// `ReadHandle::enter` returns `None` then.
+    #[expect(
+        clippy::expect_used,
+        reason = "`enter` fails only once the write handle of this state is dropped. A writer \
+                  holds its own, and the server keeps the writer of shard 0 until the reader \
+                  shards exit (`PeerExitWait`) or the shutdown deadline passes"
+    )]
     pub fn read<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -187,7 +236,10 @@ where
     /// Takes the factory by value so the constructor reads as ownership
     /// transfer from the owning shard to the peer-shard reader.
     #[must_use]
-    #[allow(clippy::needless_pass_by_value)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the factory moves from the owning shard to this reader, as the doc says"
+    )]
     pub fn from_factory(factory: ReadHandleFactory<T>) -> Self {
         Self {
             write: None,
@@ -199,7 +251,7 @@ where
 /// Error returned by [`LeftRight::try_apply`] when invoked on a
 /// reader-only instance built via [`LeftRight::from_factory`].
 ///
-/// A reader-only [`LeftRight`] holds no [`WriteCell`] (`write` is `None`)
+/// A reader-only [`LeftRight`] holds no `WriteCell` (`write` is `None`)
 /// because peer shards rebuild their state machine from a
 /// [`ReadHandleFactory`] minted on the owning shard. Hitting this error
 /// means the routing layer dispatched a write to a non-owner shard,
@@ -257,7 +309,8 @@ where
         Ok(())
     }
 
-    /// Apply `cmds` in order with one publish, see [`WriteCell::apply_all`].
+    /// Apply `cmds` in order with one publish, so readers see all of them or
+    /// none.
     ///
     /// # Errors
     ///
@@ -274,23 +327,43 @@ where
 }
 
 /// Public interface for state handlers.
-#[allow(clippy::missing_errors_doc)]
 pub trait State {
+    /// The reply of an applied command.
     type Output;
+    /// The type-erased input, a committed prepare.
     type Input;
+    /// The error of an input of this state that it cannot apply.
     type Error;
 
+    /// Apply `input` when it names an operation of this state, or hand it
+    /// back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the body of an input of this state does not
+    /// decode, and when this instance only reads.
     fn apply(&self, input: Self::Input) -> Result<Either<Self::Output, Self::Input>, Self::Error>;
 }
 
-#[allow(clippy::missing_errors_doc)]
+/// A state machine that applies committed prepares: one state, or a mux of
+/// several.
 pub trait StateMachine {
+    /// The type-erased input, a committed prepare.
     type Input;
+    /// The reply of an applied input.
     type Output;
+    /// The error of an input that its state cannot apply.
     type Error;
+    /// Apply `input` to the state that owns its operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of that state, see [`State::apply`].
     fn update(&self, input: Self::Input) -> Result<Self::Output, Self::Error>;
 }
 
+/// Hands out the consensus group ids of new partitions, each above every id
+/// that it saw committed or handed out.
 #[derive(Debug)]
 pub struct ConsensusGroupAllocator {
     highest: Cell<u64>,
@@ -298,18 +371,20 @@ pub struct ConsensusGroupAllocator {
 
 impl ConsensusGroupAllocator {
     #[must_use]
-    pub const fn new(initial_highest: u64) -> Self {
+    pub(crate) const fn new(initial_highest: u64) -> Self {
         Self {
             highest: Cell::new(initial_highest),
         }
     }
 
+    /// The highest id that the allocator saw or handed out.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub const fn highest(&self) -> u64 {
         self.highest.get()
     }
 
-    pub fn observe(&self, assigned: u64) {
+    pub(crate) fn observe(&self, assigned: u64) {
         if assigned > self.highest.get() {
             self.highest.set(assigned);
         }
@@ -319,6 +394,13 @@ impl ConsensusGroupAllocator {
     ///
     /// # Panics
     /// Panics if allocating `count` more group IDs would overflow `u64`.
+    #[expect(
+        clippy::expect_used,
+        reason = "this is the only product code that makes a consensus group id, one above \
+                  the highest id that the allocator saw or that committed state holds, so \
+                  `u64` runs out only after 2^64 partition creates or on an id that no \
+                  allocator made"
+    )]
     pub fn allocate_many(&self, count: usize) -> Vec<u64> {
         let mut allocated = Vec::with_capacity(count);
         let mut current = self.highest.get();
@@ -352,13 +434,15 @@ impl ConsensusGroupAllocator {
 macro_rules! define_state {
     (
         $state:ident {
-            $($field_vis:vis $field_name:ident : $field_type:ty),* $(,)?
+            $($(#[$field_meta:meta])* $field_vis:vis $field_name:ident : $field_type:ty),* $(,)?
         }
     ) => {
         paste::paste! {
+            #[doc = "The data of the `" $state "` state machine. Left-right keeps two copies of it, and each command applies to both."]
             #[derive(Debug, Clone, Default)]
             pub struct [<$state Inner>] {
                 $(
+                    $(#[$field_meta])*
                     $field_vis $field_name: $field_type,
                 )*
                 pub(crate) installed_snapshot_op: u64,
@@ -367,11 +451,13 @@ macro_rules! define_state {
             }
 
             impl [<$state Inner>] {
+                /// An empty state, the same as its `Default`.
                 pub fn new() -> Self {
                     Self::default()
                 }
             }
 
+            #[doc = "The `" $state "` state machine over a left-right pair of `" $state "Inner`. A writer applies commands, and a reader built with `from_factory` only reads."]
             #[derive(Debug)]
             pub struct $state {
                 inner: $crate::stm::LeftRight<[<$state Inner>], [<$state Command>]>,
@@ -467,12 +553,15 @@ macro_rules! collect_handlers {
         $(internal { $($internal:ident),* $(,)? })?
     ) => {
         paste::paste! {
+            #[doc = "A command of the `" $state "` state machine. Each variant but `RestoreSnapshot` holds its request, the timestamp that the apply records and the context of the committed op."]
             #[derive(Debug, Clone)]
             pub enum [<$state Command>] {
                 $(
+                    #[doc = "The committed `" $operation "` operation."]
                     $operation([<$operation Request>], ::iggy_common::IggyTimestamp, $crate::stm::ApplyContext),
                 )*
                 $($(
+                    #[doc = "The internal `" $internal "` command, which a replica builds and applies itself. No prepare parses into it."]
                     $internal([<$internal Request>], ::iggy_common::IggyTimestamp, $crate::stm::ApplyContext),
                 )*)?
                 /// Replace the whole state from a snapshot section, in place.
@@ -480,7 +569,7 @@ macro_rules! collect_handlers {
                 /// `RestoreSnapshotInPlace`); absorbed on both left-right
                 /// buffers like any op, which is what makes an in-place
                 /// restore sound under the double-apply contract.
-                RestoreSnapshot([<$state Snapshot>], u64),
+                RestoreSnapshot(Box<[<$state Snapshot>]>, u64),
             }
 
             impl $crate::stm::Command for [<$state Inner>] {
@@ -534,7 +623,7 @@ macro_rules! collect_handlers {
                             },
                         )*)?
                         [<$state Command>]::RestoreSnapshot(snapshot, op) => {
-                            self.restore_in_place(snapshot.clone());
+                            self.restore_in_place(snapshot.as_ref().clone());
                             self.installed_snapshot_op = *op;
                             $crate::stm::result::ApplyReply::default()
                         },
@@ -704,5 +793,28 @@ mod tests {
             "readers must see no command of the batch before all of them apply"
         );
         assert_eq!(lr.read(|probe| probe.applied), 3);
+    }
+
+    #[test]
+    fn given_a_writer_and_a_reader_when_formatting_should_show_which_holds_the_write_handle() {
+        let writer: LeftRight<Counter, CounterCmd> = Counter::default().into();
+        let reader = LeftRight::<Counter, CounterCmd>::from_factory(writer.factory());
+
+        assert!(format!("{writer:?}").contains("WriteCell"), "{writer:?}");
+        assert!(!format!("{reader:?}").contains("WriteCell"), "{reader:?}");
+        let refusal = reader.try_apply(CounterCmd::Inc).unwrap_err().to_string();
+        assert!(refusal.contains("reader-only"), "{refusal}");
+    }
+
+    #[test]
+    fn given_observed_ids_when_allocating_should_hand_out_only_ids_above_every_one_seen() {
+        let allocator = ConsensusGroupAllocator::new(5);
+        assert_eq!(allocator.highest(), 5);
+
+        allocator.observe(7);
+        allocator.observe(6);
+        assert_eq!(allocator.highest(), 7, "a lower id must not lower the mark");
+        assert_eq!(allocator.allocate_many(2), [8, 9]);
+        assert_eq!(allocator.highest(), 9);
     }
 }

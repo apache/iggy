@@ -49,8 +49,7 @@ impl UserStatusTest {
 impl From<UserStatusTest> for UserStatus {
     fn from(value: UserStatusTest) -> Self {
         match value {
-            UserStatusTest::Default => Self::Active,
-            UserStatusTest::Active => Self::Active,
+            UserStatusTest::Default | UserStatusTest::Active => Self::Active,
             UserStatusTest::Inactive => Self::Inactive,
         }
     }
@@ -64,7 +63,7 @@ struct TestUserCreateCmd {
 }
 
 impl TestUserCreateCmd {
-    fn new(
+    const fn new(
         username: String,
         password: String,
         status: UserStatusTest,
@@ -268,13 +267,13 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["user", "create", "--help"],
             format!(
-                r#"Create user with given username and password
+                r"Create user with given username and password
 
 Examples
  iggy user create testuser pass#1%X!
@@ -353,22 +352,22 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["user", "create", "-h"],
             format!(
-                r#"Create user with given username and password
+                r"Create user with given username and password
 
 {USAGE_PREFIX} user create [OPTIONS] <USERNAME> <PASSWORD>
 
@@ -381,8 +380,8 @@ Options:
   -g, --global-permissions <GLOBAL_PERMISSIONS>  Set global permissions for created user
   -s, --stream-permissions <STREAM_PERMISSIONS>  Set stream permissions for created user
   -h, --help                                     Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

@@ -26,7 +26,7 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    HeaderKind, HeaderValue, IggyError, OptionKey, OptionSpec as RustOptionSpec,
+    HeaderField, HeaderKind, IggyError, OptionKey, OptionSpec as RustOptionSpec,
     OptionsScope as RustOptionsScope, ResourceOptions,
 };
 
@@ -266,31 +266,31 @@ impl OptionSpec {
 
     /// An update may set the key.
     #[php(getter)]
-    pub fn updatable(&self) -> bool {
+    pub const fn updatable(&self) -> bool {
         self.inner.updatable
     }
 
     /// An update may reset the key to its default.
     #[php(getter)]
-    pub fn resettable(&self) -> bool {
+    pub const fn resettable(&self) -> bool {
         self.inner.resettable
     }
 
     /// Accepted on create, never returned by a read.
     #[php(getter)]
-    pub fn secret(&self) -> bool {
+    pub const fn secret(&self) -> bool {
         self.inner.secret
     }
 
     /// Computed by the server and returned on reads, never accepted.
     #[php(getter, change_case = "snake_case")]
-    pub fn read_only(&self) -> bool {
+    pub const fn read_only(&self) -> bool {
         self.inner.read_only
     }
 
     /// A node that does not understand the key must not serve the resource.
     #[php(getter)]
-    pub fn critical(&self) -> bool {
+    pub const fn critical(&self) -> bool {
         self.inner.critical
     }
 
@@ -310,7 +310,7 @@ impl OptionSpec {
 ///
 /// A name listed twice, typed or raw, is refused as `InvalidCommand`, as server admission
 /// refuses a repeated reset name.
-pub(crate) fn reset_names<K: Into<OptionKey>>(
+pub fn reset_names<K: Into<OptionKey>>(
     typed: Vec<K>,
     raw: Option<Vec<String>>,
 ) -> PhpResult<(BTreeSet<OptionKey>, BTreeSet<String>)> {
@@ -328,7 +328,7 @@ pub(crate) fn reset_names<K: Into<OptionKey>>(
         if !names.insert(name.clone()) {
             return Err(to_php_exception(IggyError::InvalidCommand));
         }
-        raw_reset.insert(name);
+        let _: bool = raw_reset.insert(name);
     }
     Ok((reset, raw_reset))
 }
@@ -337,10 +337,7 @@ pub(crate) fn reset_names<K: Into<OptionKey>>(
 ///
 /// Integers that do not fit a PHP int, and 128-bit integers, are decimal strings. Raw values
 /// are binary strings.
-pub(crate) fn options_array(
-    options: &ResourceOptions,
-    explicit: bool,
-) -> PhpResult<ZBox<ZendHashTable>> {
+pub fn options_array(options: &ResourceOptions, explicit: bool) -> PhpResult<ZBox<ZendHashTable>> {
     let mut array = ZendHashTable::new();
     for (key, option) in options
         .iter()
@@ -348,22 +345,37 @@ pub(crate) fn options_array(
     {
         let name = key.as_str().map_err(to_php_exception)?;
         array
-            .insert(name, option_scalar(&option.value)?)
+            .insert(name, scalar(&option.value)?)
+            .map_err(to_php_exception)?;
+    }
+    Ok(array)
+}
+
+/// The kind of each option as a PHP array of option name to the text of `OptionSpec::$kind`, which
+/// the scalars of [`options_array`] do not tell.
+pub fn option_kinds(options: &ResourceOptions) -> PhpResult<ZBox<ZendHashTable>> {
+    let mut array = ZendHashTable::new();
+    for (key, option) in options {
+        let name = key.as_str().map_err(to_php_exception)?;
+        array
+            .insert(name, option.value.kind().to_string())
             .map_err(to_php_exception)?;
     }
     Ok(array)
 }
 
 /// An unsigned 64-bit value as an int, or as a decimal string above `PHP_INT_MAX`.
-pub(crate) fn unsigned_scalar(number: u64) -> PhpResult<Zval> {
-    match i64::try_from(number) {
-        Ok(number) => number.into_zval(false),
-        Err(_) => number.to_string().into_zval(false),
-    }
-    .map_err(to_php_exception)
+pub fn unsigned_scalar(number: u64) -> PhpResult<Zval> {
+    i64::try_from(number)
+        .map_or_else(
+            |_| number.to_string().into_zval(false),
+            |number| number.into_zval(false),
+        )
+        .map_err(to_php_exception)
 }
 
-fn option_scalar(value: &HeaderValue) -> PhpResult<Zval> {
+/// An option value, or the key or the value of a user header, as a PHP scalar.
+pub fn scalar<T>(value: &HeaderField<T>) -> PhpResult<Zval> {
     let zval = match value.kind() {
         HeaderKind::Raw => Binary::new(value.as_bytes().to_vec()).into_zval(false),
         HeaderKind::String => value.as_str().map_err(to_php_exception)?.into_zval(false),

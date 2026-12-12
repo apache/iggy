@@ -1,0 +1,484 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::{
+    IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
+    pending_headers, resolve_acting_user_id, validate_partitions_limit,
+};
+use crate::impls::placement::PlacementCounts;
+use crate::placement_plan::PlacementContext;
+use crate::stm::StateMachine;
+use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
+use crate::stm::user::CreatePersonalAccessTokenRequest;
+use consensus::{
+    Pipeline, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary,
+    verify_prepare_integrity,
+};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
+use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
+use iggy_binary_protocol::{
+    Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
+};
+use iggy_common::{GeoTopicAdmission, IggyError};
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::MessageBus;
+use server_common::Message;
+use server_common::sharding::IggyNamespace;
+use std::collections::BTreeMap;
+use std::mem::size_of;
+use tracing::warn;
+
+impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+    SB: SuperblockStore,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: StreamsFrontend
+        + StateMachine<
+            Input = Message<PrepareHeader>,
+            Output = crate::stm::result::ApplyReply,
+            Error = iggy_common::IggyError,
+        >,
+{
+    /// Merge locally published normal views without treating missing reports as
+    /// failures. Incarnation checks keep deleted namespaces from transferring load.
+    pub fn observe_partition_views(&self, reports: &[PartitionPlacementView]) {
+        self.placement
+            .borrow_mut()
+            .observe(self.mux_stm.streams(), reports);
+    }
+
+    /// Initial placement uses readiness only within the metadata view that observed it.
+    /// An empty slice clears the evidence when the coordinator loses authority.
+    pub fn observe_replica_readiness(&self, eligible: &[bool]) {
+        if let Some(consensus) = self.consensus.as_ref() {
+            self.placement
+                .borrow_mut()
+                .observe_replicas(consensus.view(), eligible);
+        }
+    }
+
+    /// Whether every member of the cluster can tier topics, as the metadata
+    /// primary's probes last found. The verdict holds only within the metadata
+    /// view that observed it, so one from before a view change admits nothing.
+    /// `false` clears it when the coordinator loses authority.
+    pub fn observe_tiered_storage_readiness(&self, cluster_ready: bool) {
+        self.tiered_storage_ready_view.set(
+            self.consensus
+                .as_ref()
+                .filter(|_| cluster_ready)
+                .map(|consensus| (consensus.view(), self.mux_stm.streams().cluster_revision())),
+        );
+    }
+
+    /// Whether a request may turn tiered storage on: the last verdict was that
+    /// every member is ready, and it was reached in the current metadata view.
+    #[must_use]
+    pub fn tiered_storage_cluster_ready(&self) -> bool {
+        self.consensus.as_ref().is_some_and(|consensus| {
+            self.tiered_storage_ready_view.get()
+                == Some((consensus.view(), self.mux_stm.streams().cluster_revision()))
+        })
+    }
+
+    /// What this node knows of its cluster for the create of a geo topic:
+    /// whether every member can tier topics in the current metadata view,
+    /// and whether the cluster has an origin.
+    #[must_use]
+    pub fn geo_topic_admission(&self) -> GeoTopicAdmission {
+        GeoTopicAdmission {
+            cluster_ready: self.tiered_storage_cluster_ready(),
+            has_origin: self.geo_origin_configured.get(),
+        }
+    }
+
+    /// Suggest one count-balancing move only after normal failover has settled.
+    /// `after` rotates candidates so a recovering target cannot starve other groups.
+    /// Each move in `inflight` counts as done, so a caller plans a round of
+    /// moves by adding each suggestion to `inflight` before the next call.
+    pub fn primary_rebalance_candidate(
+        &self,
+        eligible: &[bool],
+        after: Option<IggyNamespace>,
+        inflight: &BTreeMap<IggyNamespace, PartitionPrimaryTransfer>,
+    ) -> Option<PartitionPrimaryTransfer> {
+        self.placement.borrow_mut().primary_rebalance_candidate(
+            self.mux_stm.streams(),
+            self.consensus.as_ref()?.replica_count(),
+            eligible,
+            after,
+            inflight,
+        )
+    }
+
+    /// Return an observed normal view only for the current, unblocked incarnation.
+    pub fn partition_placement_view(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+    ) -> Option<PartitionPlacementView> {
+        self.placement.borrow().partition_placement_view(
+            self.mux_stm.streams(),
+            namespace,
+            created_revision,
+        )
+    }
+
+    /// Reconstruct at most one missing reservation per metadata tick. Admission
+    /// stays synchronous and refuses creates until every canonical summary exists.
+    pub async fn refresh_placement(&self) {
+        let (Some(consensus), Some(journal)) = (self.consensus.as_ref(), self.journal.as_ref())
+        else {
+            return;
+        };
+        let Ok(headers) = self.pending_placement_headers() else {
+            return;
+        };
+        let Some(header) = headers
+            .into_iter()
+            .find(|header| !self.placement.borrow().contains(header))
+        else {
+            return;
+        };
+        let view = consensus.view();
+        let Some(prepare) = journal.handle().entry(&header).await else {
+            return;
+        };
+        if prepare.header().op != header.op
+            || prepare.header().checksum != header.checksum
+            || verify_prepare_integrity(prepare.header(), prepare.as_slice()).is_err()
+            || consensus.view() != view
+            || !is_caught_up_primary(consensus)
+            || header.op <= consensus.commit_min()
+            || !consensus.pipeline_holds_entry(header.op, header.checksum)
+        {
+            return;
+        }
+        if let Ok(Some(highest_group_id)) = self
+            .placement
+            .borrow_mut()
+            .remember(&prepare, consensus.replica_count())
+        {
+            self.allocator.observe(highest_group_id);
+        }
+    }
+
+    /// `[metadata] partitions_max` admission for a `CreateTopic` or
+    /// `CreatePartitions`. Other operations pass.
+    ///
+    /// The apply must not branch on node config, so the primary checks the cap
+    /// in `prepare_request`, right before the create enters the prepare
+    /// pipeline with no await between. It counts the committed partitions and
+    /// those of every create in that pipeline, so creates admitted before any
+    /// of them commits cannot take the node past the cap. A create leaves the
+    /// count when it leaves the pipeline: it commits, the apply refuses it, or
+    /// a view change drops it. A create parked in the request queue is checked
+    /// when it is promoted. The apply can still refuse a create in flight, so a
+    /// create that fits the committed partitions alone is refused as transient,
+    /// and only one past the cap on committed partitions gets the cap's error.
+    ///
+    /// A body that does not decode passes here, and `prepare_request` evicts
+    /// the session for it. A create that the gated apply refuses, for a
+    /// missing target, a missing grant or a topic name already in use, also
+    /// passes, so it gets that error and not the cap's. That verdict reads the
+    /// committed state, and an op in flight can create the target, grant the
+    /// permission or free the name before the create applies, so while any op
+    /// is in flight such a create is refused as transient instead.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two creates of `Operation` add partitions, and every other operation \
+                  of the protocol passes"
+    )]
+    pub(super) fn admit_partitions(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+    ) -> Result<(), IggyError> {
+        let partitions_max = self.partitions_max.get();
+        if partitions_max == 0 {
+            return Ok(());
+        }
+        let header = message.header();
+        let body = &message.as_slice()[size_of::<RoutedRequestHeader>()..header.size as usize];
+        let (requested, stream_id, create) = match header.operation {
+            Operation::CreateTopic => match WireCreateTopicRequest::decode_from(body) {
+                Ok(request) => (
+                    request.partitions_count,
+                    request.stream_id,
+                    PartitionsCreate::Topic { name: request.name },
+                ),
+                Err(_) => return Ok(()),
+            },
+            Operation::CreatePartitions => match WireCreatePartitionsRequest::decode_from(body) {
+                Ok(request) => (
+                    request.partitions_count,
+                    request.stream_id,
+                    PartitionsCreate::Partitions {
+                        topic_id: request.topic_id,
+                    },
+                ),
+                Err(_) => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let committed = u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
+        let pending = self.pending_partitions()?;
+        let admitted =
+            validate_partitions_limit(partitions_max, requested, committed.saturating_add(pending));
+        if admitted.is_err() {
+            let applies =
+                resolve_acting_user_id(header.operation, header.client, &self.client_table)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|user_id| {
+                        admits_partitions_create(
+                            self.mux_stm.users(),
+                            self.mux_stm.streams(),
+                            user_id,
+                            &stream_id,
+                            &create,
+                        )
+                    });
+            if !applies {
+                // Any pending metadata may change validity. Conservatively defer
+                // even unrelated work; steady traffic can leave this request at
+                // 58 until its deadline. A valid create gets the cap error only
+                // when the committed partitions alone exceed the cap.
+                let consensus = self
+                    .consensus
+                    .as_ref()
+                    .ok_or(IggyError::TransientNotAccepted)?;
+                if consensus.sequencer().current_sequence() > consensus.commit_min() {
+                    return Err(IggyError::TransientNotAccepted);
+                }
+                return Ok(());
+            }
+            if validate_partitions_limit(partitions_max, requested, committed).is_ok() {
+                return Err(IggyError::TransientNotAccepted);
+            }
+            warn!(
+                target: "metadata::impls::metadata",
+                operation = ?header.operation,
+                partitions_max,
+                committed,
+                pending,
+                requested,
+                "refused a create that would take the node past metadata.partitions_max"
+            );
+        }
+        admitted
+    }
+
+    /// `[personal_access_token] max_tokens_per_user` admission for a
+    /// `CreatePersonalAccessToken`. Other operations pass, so a user at the
+    /// cap can still delete a token to free a slot.
+    ///
+    /// Checked where and how [`Self::admit_partitions`] checks its cap: the
+    /// user's committed tokens plus the user's creates in the prepare
+    /// pipeline. A pipeline entry keeps only its header, so a create in flight
+    /// counts for its acting user. Every transport rewrites the body for the
+    /// session's user, and `prepare_request` stamps that same user into the
+    /// header. The apply can still refuse a create in flight, for a taken name
+    /// or an expiry already past, so a create that fits the committed tokens
+    /// alone is refused as transient. It runs before the apply, so a create
+    /// past the cap on committed tokens reports the cap even when its name is
+    /// taken, as the legacy server did.
+    ///
+    /// The PAT rewrite of every transport encodes the body, so the decode
+    /// cannot fail for a client request.
+    pub(super) fn admit_personal_access_token(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+    ) -> Result<(), IggyError> {
+        let max_tokens_per_user = self.max_tokens_per_user.get();
+        if max_tokens_per_user == 0
+            || message.header().operation != Operation::CreatePersonalAccessToken
+        {
+            return Ok(());
+        }
+        let Ok(request) = CreatePersonalAccessTokenRequest::decode_from(message.body()) else {
+            return Ok(());
+        };
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let pending = pending_headers(consensus, |header| {
+            header.operation == Operation::CreatePersonalAccessToken
+                && header.user_id == request.user_id
+        })?
+        .len();
+        let committed = self
+            .mux_stm
+            .users()
+            .read(|users| users.pat_count_of(request.user_id));
+        if committed.saturating_add(pending) >= max_tokens_per_user as usize {
+            if committed < max_tokens_per_user as usize {
+                return Err(IggyError::TransientNotAccepted);
+            }
+            return Err(IggyError::PersonalAccessTokensLimitReached(
+                request.user_id,
+                max_tokens_per_user,
+            ));
+        }
+        Ok(())
+    }
+
+    /// What the placement coordinator plans with: the nodes of `available`,
+    /// the rack of every node, the partitions each leads at its observed
+    /// view and the node the metadata view names primary. `None` without a
+    /// consensus.
+    #[must_use]
+    pub fn placement_context(&self, available: u32) -> Option<PlacementContext> {
+        let consensus = self.consensus.as_ref()?;
+        let streams = self.mux_stm.streams();
+        let counts = self
+            .placement
+            .borrow_mut()
+            .committed_counts(streams, consensus.replica_count());
+        let mut primaries = [0; CLUSTER_NODE_SLOTS as usize];
+        for (slot, count) in primaries.iter_mut().zip(&counts.primaries) {
+            *slot = u32::try_from(*count).unwrap_or(u32::MAX);
+        }
+        let racks = streams.read(|inner| {
+            self.placement.borrow().racks_with(
+                inner.cluster.bound_nodes().filter_map(|admission| {
+                    Some((admission.slot.get(), admission.rack.as_deref()?))
+                }),
+            )
+        });
+        Some(PlacementContext {
+            available,
+            racks,
+            primaries,
+            metadata_primary: Some(consensus.primary_node(consensus.view())),
+        })
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`pending_placement_headers` refuses a shard without consensus before this unwrap"
+    )]
+    pub(super) fn placement_counts(&self) -> Result<PlacementCounts, IggyError> {
+        let headers = self.pending_placement_headers()?;
+        let consensus = self.consensus.as_ref().unwrap();
+        let mut placement = self.placement.borrow_mut();
+        let mut counts =
+            placement.committed_counts(self.mux_stm.streams(), consensus.replica_count());
+        for header in headers {
+            placement.add_reservation(&header, &mut counts)?;
+        }
+        Ok(counts)
+    }
+
+    /// The assignments of `partitions_count` new partitions: a consensus
+    /// group of its own for each, and members for `replication_factor`, or
+    /// every node without one. Partition ids count from 0, and apply places
+    /// them after the partitions the topic holds.
+    pub(super) fn assign_partitions(
+        &self,
+        view: u32,
+        partitions_count: u32,
+        replication_factor: Option<u8>,
+    ) -> Result<Vec<CreatedPartitionAssignment>, IggyError> {
+        let mut counts = self.placement_counts()?;
+        self.allocator
+            .allocate_many(partitions_count as usize)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, consensus_group_id)| {
+                let (members, initial_view) =
+                    self.placement
+                        .borrow()
+                        .select(&mut counts, view, replication_factor)?;
+                Ok(CreatedPartitionAssignment {
+                    partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,
+                    consensus_group_id,
+                    initial_view,
+                    members,
+                })
+            })
+            .collect()
+    }
+
+    /// The committed topic's replication factor. `None` for a topic created
+    /// before replication factors, or one that does not exist. A topic not
+    /// committed yet refuses transiently while a create waits in the pipeline:
+    /// that create may be the one named, and its factor is unknown until it
+    /// commits.
+    pub(super) fn committed_replication_factor(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+    ) -> Result<Option<u8>, IggyError> {
+        let committed = self.mux_stm.streams().read(|inner| {
+            let stream = inner.resolve_stream_id(stream_id)?;
+            let topic = inner.resolve_topic_id(stream, topic_id)?;
+            let topic = inner.items.get(stream)?.topics.get(topic)?;
+            Some(topic.effective_replication_factor(inner.cluster.static_roster_size()))
+        });
+        let Some(factor) = committed else {
+            let creating_topic = self
+                .pending_placement_headers()?
+                .iter()
+                .any(|header| header.operation == Operation::CreateTopicWithAssignments);
+            return if creating_topic {
+                Err(IggyError::TransientNotAccepted)
+            } else {
+                Ok(None)
+            };
+        };
+        factor
+            .map(|factor| u8::try_from(factor).map_err(|_| IggyError::InvalidReplicationFactor))
+            .transpose()
+    }
+
+    /// Partitions the creates in the prepare pipeline add when they commit.
+    pub(super) fn pending_partitions(&self) -> Result<u64, IggyError> {
+        let headers = self.pending_placement_headers()?;
+        let placement = self.placement.borrow();
+        headers
+            .iter()
+            .map(|header| placement.reserved_partitions(header))
+            .sum()
+    }
+
+    fn pending_placement_headers(&self) -> Result<Vec<PrepareHeader>, IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        if !is_caught_up_primary(consensus) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        self.placement.borrow_mut().prune(|op, checksum| {
+            op > consensus.commit_min() && consensus.pipeline_holds_entry(op, checksum)
+        });
+        pending_headers(consensus, |header| {
+            matches!(
+                header.operation,
+                Operation::CreateTopicWithAssignments
+                    | Operation::CreatePartitionsWithAssignments
+                    | Operation::ShadowTopic
+            )
+        })
+    }
+}

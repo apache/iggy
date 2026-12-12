@@ -26,6 +26,19 @@
 //! If the binding ever regresses to nothing (or to a value the relay
 //! can reproduce), this test fails by observing a successful install.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::let_underscore_must_use,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -101,7 +114,7 @@ async fn tls_relay_mitm_is_rejected_by_channel_binding() {
     start_connector(
         &bus0,
         0,
-        vec![(1, relay_addr)],
+        vec![(1, relay_addr.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -133,7 +146,6 @@ async fn tls_relay_mitm_is_rejected_by_channel_binding() {
 /// on, terminate TLS on both legs, and shuttle plaintext between them
 /// until either leg closes. Bumps `relayed` once both legs are
 /// established (the attack reached the PSK layer).
-#[allow(clippy::future_not_send)]
 async fn run_relay(
     listener: TcpListener,
     target: SocketAddr,

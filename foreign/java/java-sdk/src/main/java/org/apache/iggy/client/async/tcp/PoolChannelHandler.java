@@ -20,6 +20,8 @@
 package org.apache.iggy.client.async.tcp;
 
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.pool.AbstractChannelPoolHandler;
 import io.netty.handler.flush.FlushConsolidationHandler;
@@ -29,6 +31,7 @@ import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.client.async.tcp.vsr.VsrFrameDecoder;
 import org.apache.iggy.client.async.tcp.vsr.VsrResponseHandler;
 
+import java.net.InetSocketAddress;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -42,6 +45,7 @@ final class PoolChannelHandler extends AbstractChannelPoolHandler {
     private final int maxVsrFrameSize;
     private final IntConsumer onEviction;
     private final Consumer<Channel> onChannelCreated;
+    private final Consumer<InetSocketAddress> onConnected;
 
     @SuppressWarnings("checkstyle:ParameterNumber")
     PoolChannelHandler(
@@ -53,7 +57,8 @@ final class PoolChannelHandler extends AbstractChannelPoolHandler {
             ConsensusSession consensusSession,
             int maxVsrFrameSize,
             IntConsumer onEviction,
-            Consumer<Channel> onChannelCreated) {
+            Consumer<Channel> onChannelCreated,
+            Consumer<InetSocketAddress> onConnected) {
         this.host = host;
         this.port = port;
         this.enableTls = enableTls;
@@ -63,12 +68,24 @@ final class PoolChannelHandler extends AbstractChannelPoolHandler {
         this.maxVsrFrameSize = maxVsrFrameSize;
         this.onEviction = onEviction;
         this.onChannelCreated = onChannelCreated;
+        this.onConnected = onConnected;
     }
 
     @Override
     public void channelCreated(Channel ch) {
         onChannelCreated.accept(ch);
         ChannelPipeline pipeline = ch.pipeline();
+        // A name with an address for each node reaches any of them, so only
+        // the address of the connected socket tells the node.
+        pipeline.addLast("reachedAddress", new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelActive(ChannelHandlerContext ctx) {
+                if (ctx.channel().remoteAddress() instanceof InetSocketAddress address) {
+                    onConnected.accept(address);
+                }
+                ctx.fireChannelActive();
+            }
+        });
         if (enableTls) {
             SslHandler ssl = sslContext.newHandler(ch.alloc(), host, port);
             // A peer that accepts TCP and then never answers the

@@ -209,7 +209,6 @@ impl TcpTlsTransportConn {
 }
 
 impl TransportConn for TcpTlsTransportConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let label = ctx.label;
         let peer = ctx.peer.clone();
@@ -253,7 +252,6 @@ impl TransportConn for TcpTlsTransportConn {
 
 /// Perform the role-specific rustls handshake on `stream` and return
 /// the encrypted [`TlsStream`].
-#[allow(clippy::future_not_send)]
 async fn handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
     match role {
         TlsRole::Server(cfg) => TlsAcceptor::from(cfg).accept(stream).await,
@@ -317,6 +315,11 @@ impl SharedAcc {
     /// count > 1). Calling `reserve_exact` while a slice is in flight
     /// would invalidate the kernel-visible pointer and is a programming
     /// bug.
+    #[expect(
+        unsafe_code,
+        reason = "a strong count of 1 means no other clone can see the buffer, so the `&mut` \
+                  is unique"
+    )]
     fn reserve_exact_inner(&mut self, additional: usize) {
         debug_assert_eq!(
             Rc::strong_count(&self.inner),
@@ -326,7 +329,8 @@ impl SharedAcc {
         // SAFETY: refcount == 1 means no other clone can observe the
         // buffer; the &mut we synthesize is therefore unique.
         let owned = unsafe { &mut *self.inner.get() };
-        let _ = IoBufMut::reserve_exact(owned, additional);
+        // `Owned::reserve_exact` always returns `Ok`.
+        let _: Option<()> = IoBufMut::reserve_exact(owned, additional).ok();
     }
 
     /// Consume the wrapper and recover the underlying `Owned`.
@@ -334,6 +338,11 @@ impl SharedAcc {
     /// # Panics
     ///
     /// Panics if there are outstanding clones (Rc strong count > 1).
+    #[expect(
+        clippy::panic,
+        reason = "a clone alive here means a read future outlived the pump, which breaks the \
+                  exclusive access the type relies on"
+    )]
     fn into_owned(self) -> Owned<MESSAGE_ALIGN> {
         let Ok(cell) = Rc::try_unwrap(self.inner) else {
             panic!("SharedAcc::into_owned called with outstanding clones")
@@ -342,6 +351,10 @@ impl SharedAcc {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "per the contract of `SharedAcc`, no clone derives a `&mut` while this `&` is live"
+)]
 impl IoBuf for SharedAcc {
     fn as_init(&self) -> &[u8] {
         // SAFETY: per type-level soundness contract, no concurrent &mut
@@ -350,6 +363,10 @@ impl IoBuf for SharedAcc {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "per the contract of `SharedAcc`, one clone at a time calls `as_uninit`"
+)]
 impl IoBufMut for SharedAcc {
     fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         // SAFETY: per type-level soundness contract.
@@ -357,6 +374,11 @@ impl IoBufMut for SharedAcc {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the caller of `set_len` guarantees that `len` bytes are initialized, and one \
+              clone at a time writes, per the contract of `SharedAcc`"
+)]
 impl SetLen for SharedAcc {
     unsafe fn set_len(&mut self, len: usize) {
         // SAFETY: SetLen contract requires `len` initialized; propagated
@@ -426,7 +448,6 @@ enum PumpAction {
 /// only thing that drops with the cancelled future is the slice handle
 /// (an `Rc` clone) plus a fresh per-iteration scratch allocation - none
 /// of which carry committed bytes.
-#[allow(clippy::future_not_send)]
 async fn read_step(
     state: &mut TlsPumpState,
     tls: &mut TlsStream<TcpStream>,
@@ -517,7 +538,6 @@ async fn read_step(
 /// `next_item` API, so a cancellation mid-frame loses the partial frame.
 /// That limitation is a separate concern from the TLS pump's safety
 /// invariants and is tracked under `transports/ws.rs`.
-#[allow(clippy::future_not_send)]
 async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
     let ActorContext {
         in_tx,
@@ -577,10 +597,11 @@ async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
                     .iter_mut()
                     .filter_map(BusMessage::take_write_receipt)
                     .collect();
-                // `drain(..)` consumes the batch in FIFO order while
-                // preserving the Vec's allocation for the next
-                // iteration; `into_iter()` would move the buffer out.
-                #[allow(clippy::iter_with_drain)]
+                #[expect(
+                    clippy::iter_with_drain,
+                    reason = "`drain(..)` consumes the batch in FIFO order and keeps its allocation \
+                              for the next round; `into_iter` would move the buffer out"
+                )]
                 for fragment in batch.drain(..).flat_map(BusMessage::into_fragments) {
                     let len = fragment.buf_len();
                     let compio::BufResult(result, _) = tls.write_all(fragment).await;
@@ -634,7 +655,6 @@ async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
 /// be stretched beyond `close_grace`. On timeout we drop the stream
 /// regardless; the OS sends RST and the peer sees an unclean close,
 /// an accepted degraded close.
-#[allow(clippy::future_not_send)]
 async fn drive_close(
     tls: &mut TlsStream<TcpStream>,
     close_grace: Duration,
@@ -661,17 +681,31 @@ async fn drive_close(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::framing;
     use crate::lifecycle::Shutdown;
+    use crate::transports::batch_test_support::{
+        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+    };
     use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
     use async_channel::{Receiver, Sender, bounded};
+    use compio::io::compat::AsyncStream;
     use compio::net::TcpListener;
+    use futures::{AsyncReadExt as _, AsyncWriteExt as _};
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use rustls::RootCertStore;
+    use server_common::tracing_capture::logged_events_while;
     use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
     use std::net::SocketAddr;
+    use std::os::fd::AsRawFd;
+    use std::pin::Pin;
     use std::sync::OnceLock;
 
     fn ensure_provider() {
@@ -718,7 +752,6 @@ mod tests {
         )
     }
 
-    #[allow(clippy::future_not_send)]
     async fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let server_addr: SocketAddr = listener.local_addr().expect("local_addr");
@@ -729,7 +762,7 @@ mod tests {
         (client_res.expect("connect"), server)
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut GenericHeader| {
@@ -739,17 +772,15 @@ mod tests {
             .into_frozen()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(total_size)
             .transmute_header(|_, h: &mut GenericHeader| {
                 h.command = command;
-                h.size = total_size as u32;
+                h.size = u32::try_from(total_size).expect("test frame size fits u32");
             })
             .into_frozen()
     }
 
-    #[allow(clippy::future_not_send)]
     fn drive(
         conn: TcpTlsTransportConn,
     ) -> (
@@ -776,7 +807,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn loopback_round_trip_with_self_signed_cert() {
         let (server_config, cert_chain) = server_cfg();
         let client_config = client_cfg_trusting(&cert_chain);
@@ -816,8 +846,87 @@ mod tests {
         let _ = compio::time::timeout(Duration::from_secs(5), client_handle).await;
     }
 
+    const WAIT: Duration = Duration::from_secs(5);
+    /// Long enough for the server to read one record before the next one
+    /// arrives.
+    const SPLIT_PAUSE: Duration = Duration::from_millis(50);
+
+    /// A raw futures-rustls client, so the test controls every record it
+    /// writes, and a session the server ends without `close_notify` reads
+    /// as an error instead of the end of the stream.
+    async fn raw_client(
+        stream: TcpStream,
+        server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
+    ) -> futures_rustls::client::TlsStream<Pin<Box<AsyncStream<TcpStream>>>> {
+        futures_rustls::TlsConnector::from(client_cfg_trusting(server_cert_chain))
+            .connect(
+                "localhost".try_into().expect("server name"),
+                Box::pin(AsyncStream::new(stream)),
+            )
+            .await
+            .expect("client handshake")
+    }
+
     #[compio::test]
-    #[allow(clippy::future_not_send)]
+    async fn given_header_split_before_its_size_field_when_read_should_deliver_the_frame() {
+        let (server_config, cert_chain) = server_cfg();
+        let (client_stream, server_stream) = connected_pair().await;
+        let (_server_out, server_in, server_shutdown, server_handle) = drive(
+            TcpTlsTransportConn::new_server(server_stream, server_config),
+        );
+        let mut client = raw_client(client_stream, &cert_chain).await;
+
+        let frame = header_only(Command::Request);
+        let records: [&[u8]; 2] = frame.as_slice().split_at(1).into();
+        for record in records {
+            client.write_all(record).await.expect("client write");
+            client.flush().await.expect("client flush");
+            compio::time::sleep(SPLIT_PAUSE).await;
+        }
+
+        let received = compio::time::timeout(WAIT, server_in.recv())
+            .await
+            .expect("server recv in time")
+            .expect("server frame");
+        assert_eq!(received.header().command, Command::Request);
+        server_shutdown.trigger();
+        let _ = compio::time::timeout(WAIT, server_handle).await;
+    }
+
+    #[compio::test]
+    async fn given_server_conn_when_shut_down_should_end_the_tls_session_cleanly() {
+        let (server_config, cert_chain) = server_cfg();
+        let (client_stream, server_stream) = connected_pair().await;
+        let (_server_out, server_in, server_shutdown, server_handle) = drive(
+            TcpTlsTransportConn::new_server(server_stream, server_config),
+        );
+        let mut client = raw_client(client_stream, &cert_chain).await;
+        // A frame through proves the server left its handshake, which a
+        // shutdown abandons without a close.
+        client
+            .write_all(header_only(Command::Request).as_slice())
+            .await
+            .expect("client write");
+        client.flush().await.expect("client flush");
+        compio::time::timeout(WAIT, server_in.recv())
+            .await
+            .expect("server recv in time")
+            .expect("server frame");
+
+        server_shutdown.trigger();
+        compio::time::timeout(WAIT, server_handle)
+            .await
+            .expect("server exits in time")
+            .expect("server task does not panic");
+
+        let mut byte = [0u8; 1];
+        let read = compio::time::timeout(WAIT, client.read(&mut byte))
+            .await
+            .expect("client read in time");
+        assert_eq!(read.expect("a close_notify, not a truncated session"), 0);
+    }
+
+    #[compio::test]
     async fn wrong_cert_handshake_fails_cleanly() {
         let (server_config, _cert_chain) = server_cfg();
         let client_config = client_cfg_with_empty_roots();
@@ -847,7 +956,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn large_frame_round_trip_through_tls() {
         const BODY_SIZE: usize = 1024 * 1024;
         let total = HEADER_SIZE + BODY_SIZE;
@@ -882,7 +990,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn from_established_via_futures_rustls_exporter_route() {
         // Tripwire for the replica plane's channel-binding path: it
         // handshakes with futures-rustls directly (the only way to reach
@@ -893,7 +1000,6 @@ mod tests {
         // breaks this test at compile time; a bump that breaks exporter
         // symmetry fails the assertions.
         use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
-        use compio::io::compat::AsyncStream;
 
         let (server_config, cert_chain) = server_cfg();
         let client_config = client_cfg_trusting(&cert_chain);
@@ -969,6 +1075,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test is the only holder of the buffer, and it marks as initialized \
+                  only the 4 bytes that it wrote"
+    )]
     fn shared_acc_into_owned_after_handle_dropped() {
         let mut acc = SharedAcc::new(Owned::<MESSAGE_ALIGN>::with_capacity(8));
         // Write some bytes through one of the IoBufMut impls and then
@@ -996,6 +1107,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "a strong count of 1 gives the test exclusive access to the buffer"
+    )]
     fn shared_acc_reserve_exact_grows_underlying() {
         let mut acc = SharedAcc::new(Owned::<MESSAGE_ALIGN>::with_capacity(HEADER_SIZE));
         // Request enough headroom that the AVec must grow past the
@@ -1011,6 +1126,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the test is the only holder of the buffer, and it marks as initialized \
+                  only the header bytes that it wrote"
+    )]
     fn tls_pump_state_take_complete_frame_resets_phase() {
         let mut state = TlsPumpState::new();
         // Pretend we filled HEADER_SIZE worth of header.
@@ -1027,5 +1147,29 @@ mod tests {
         assert_eq!(owned.as_slice().len(), HEADER_SIZE);
         assert!(!state.have_header);
         assert_eq!(state.target_len, HEADER_SIZE);
+    }
+
+    #[compio::test]
+    async fn given_more_queued_frames_than_max_batch_when_a_write_fails_should_report_one_full_batch()
+     {
+        let (server_config, cert_chain) = server_cfg();
+        let client_role = TlsRole::Client {
+            config: client_cfg_trusting(&cert_chain),
+            server_name: "localhost".try_into().expect("server name"),
+        };
+        let (client_stream, server_stream) = connected_pair().await;
+        let server_fd = server_stream.as_raw_fd();
+        let (client_tls, server_tls) = futures::join!(
+            handshake(client_role, client_stream),
+            handshake(TlsRole::Server(server_config), server_stream),
+        );
+        let _client_tls = client_tls.expect("client handshake");
+        let mut server_tls = server_tls.expect("server handshake");
+        shut_down_writes(server_fd);
+
+        let ((), events) =
+            logged_events_while(run_pump(&mut server_tls, context_with_queued_frames())).await;
+
+        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
     }
 }

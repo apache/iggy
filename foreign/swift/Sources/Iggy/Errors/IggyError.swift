@@ -41,7 +41,10 @@ public struct IggyError: Error, Sendable, Hashable, CustomStringConvertible {
     public let rawCode: UInt32
     /// Extra detail about the failure, when any was available.
     public let context: String?
-    /// A client-local recovery handle, never a replayable fetch receipt.
+    /// The operation with an unknown outcome, named by the request number of
+    /// its frame, as in the other SDKs. Pass it to
+    /// ``IggyClient/resolveOperation(_:timeout:)`` or
+    /// ``IggyClient/abandonOperation(_:)``.
     public let operationID: UInt128Value?
     /// The partition whose progress is blocked by `operationID`, when known.
     public let partitionID: UInt32?

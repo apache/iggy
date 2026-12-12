@@ -18,11 +18,15 @@
 package tests_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -305,9 +309,7 @@ func TestE2E_MetadataRequestsAcceptCounterGapsFromRawRequests(t *testing.T) {
 
 	for range 5 {
 		_, err := connected.SendBinaryRequest(ctx, vendorCode, nil)
-		// The server may not implement the code. What matters is that the
-		// exchange leaves the session usable for the metadata command below.
-		_ = err
+		require.ErrorIs(t, err, ierror.ErrInvalidCommand)
 	}
 
 	streamId, topicId := scratchTopic(t, connected, 1)
@@ -384,11 +386,37 @@ func TestE2E_ConsumerOffsetAckLevelsOverTheRawPath(t *testing.T) {
 func TestE2E_FetchesASnapshot(t *testing.T) {
 	connected := connect(t)
 
-	// [compression = Stored][types count = 1][type = FilesystemOverview]
-	snapshot, err := connected.SendBinaryRequest(
-		context.Background(), getSnapshotCode, []byte{1, 1, 1})
-	require.NoError(t, err)
-	assert.NotEmpty(t, snapshot, "the snapshot archive is not empty")
+	testSection := []iggcon.SystemSnapshotType{iggcon.SystemSnapshotTypeTest}
+	for _, test := range []struct {
+		name        string
+		compression iggcon.SnapshotCompression
+		types       []iggcon.SystemSnapshotType
+	}{
+		{"stored", iggcon.SnapshotCompressionStored, testSection},
+		{"deflated", iggcon.SnapshotCompressionDeflated, testSection},
+		{"no sections", iggcon.SnapshotCompressionStored, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			snapshot, err := connected.Snapshot(ctx, test.compression, test.types)
+			require.NoError(t, err)
+			require.NotEmpty(t, snapshot)
+
+			archive, err := zip.NewReader(bytes.NewReader(snapshot), int64(len(snapshot)))
+			require.NoError(t, err)
+			if len(test.types) == 0 {
+				assert.Empty(t, archive.File)
+				return
+			}
+			entry, err := archive.Open("test.txt")
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, entry.Close()) })
+			content, err := io.ReadAll(entry)
+			require.NoError(t, err)
+			assert.Equal(t, "test", strings.TrimSpace(string(content)))
+		})
+	}
 }
 
 func TestE2E_AutoLoginSignsInOnConnect(t *testing.T) {
@@ -432,6 +460,12 @@ func TestE2E_LogoutEndsTheSession(t *testing.T) {
 	require.NoError(t, err)
 	_, err = connected.GetStreams(ctx)
 	require.NoError(t, err)
+}
+
+func TestE2E_CloseOfASignedInClientReturnsNoError(t *testing.T) {
+	connected := connect(t)
+
+	require.NoError(t, connected.Close())
 }
 
 func TestE2E_TLSRoundTrip(t *testing.T) {

@@ -42,12 +42,15 @@
 //! message-pump `CleanTopicMessages` path.
 
 use crate::shell::ServerShard;
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{Consensus, MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, RoutedRequestHeader};
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, MaxTopicSize};
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::stream::Streams;
 use partitions::{LONG_TERM_SEGMENT_BYTES, LocalEnvelope};
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::Receiver;
+use shard::{PartitionSubmitTicket, Receiver};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -146,7 +149,8 @@ pub fn stage_owned_partitions(
         let max_bytes = budget.map(|budget| budget.max_bytes);
         if let Some(created_revision) = long_term {
             let retention = (message_expiry, max_bytes);
-            stage_long_term_passes(shard, namespace, created_revision, now, retention);
+            let local = long_term_local_envelope(streams, namespace, partition_count);
+            stage_long_term_passes(shard, namespace, created_revision, now, retention, local);
         }
 
         if let Some((age, size)) =
@@ -213,6 +217,7 @@ pub fn stage_owned_partitions(
         // The long-term passes hold the retention of a partition that
         // places its batches.
         if long_term.is_none() {
+            stage_active_segment_roll(shard, namespace, now, message_expiry);
             shard.request_clean_partition(namespace, now, message_expiry, max_bytes);
         }
     }
@@ -245,10 +250,10 @@ fn stage_retired_peer(shard: &ServerShard, namespace: IggyNamespace, now: IggyTi
 }
 
 /// The incarnation of the partition of `namespace` when it is on this shard
-/// and places its batches, which is what its long-term passes are staged
-/// for.
+/// and keeps the long-term log, which is what its long-term passes are
+/// staged for.
 fn placing_incarnation(shard: &ServerShard, namespace: IggyNamespace) -> Option<u64> {
-    if !shard.plane.partitions().places_batches(&namespace) {
+    if !shard.plane.partitions().keeps_long_term_log(&namespace) {
         return None;
     }
     shard
@@ -283,7 +288,8 @@ fn report_floored_budget(
 /// (its expiry and the partition's byte budget), publishes what it stored,
 /// and deletes the objects of the segments its long-term log stopped listing.
 /// A replica that is not the partition's primary only follows the trim: it
-/// removes its own segments of placed batches below it.
+/// removes its own segments below it, and those below the long-term floor
+/// that left `local`.
 ///
 /// The retention pass is staged whatever the policy, so a replica follows a
 /// trim that committed before the policy was taken away.
@@ -293,13 +299,44 @@ fn stage_long_term_passes(
     created_revision: u64,
     now: IggyTimestamp,
     retention: (IggyExpiry, Option<u64>),
+    local: Option<LocalEnvelope>,
 ) {
-    let (message_expiry, max_bytes) = retention;
     shard.request_rewrite_segments(namespace, created_revision);
-    shard.request_retain_long_term(namespace, created_revision, now, message_expiry, max_bytes);
+    if let Some(local) = local {
+        shard.request_retain_long_term_within(namespace, created_revision, now, retention, local);
+    } else {
+        let (message_expiry, max_bytes) = retention;
+        shard.request_retain_long_term(namespace, created_revision, now, message_expiry, max_bytes);
+    }
     shard.request_publish_manifest(namespace, created_revision, now);
     // The long-term log alone bounds these deletes, so no watermark.
     shard.request_delete_objects(namespace, created_revision, now, 0);
+}
+
+/// What one partition of a topic that keeps the long-term log keeps on local
+/// disk of its segments at or below the long-term floor: the topic's
+/// `local_retention_age` and its share of `local_retention_size`. `None`
+/// when the topic keeps them all.
+fn long_term_local_envelope(
+    streams: &Streams,
+    namespace: IggyNamespace,
+    partition_count: usize,
+) -> Option<LocalEnvelope> {
+    let (age, size) = streams.read(|inner| {
+        let resolved = &inner
+            .items
+            .get(namespace.stream_id())?
+            .topics
+            .get(namespace.topic_id())?
+            .resolved;
+        Some((resolved.local_retention_age, resolved.local_retention_size))
+    })?;
+    let envelope = local_envelope(age, size, partition_count);
+    let keeps_all = matches!(
+        envelope.age,
+        IggyExpiry::NeverExpire | IggyExpiry::ServerDefault
+    ) && envelope.size.is_none();
+    (!keeps_all).then_some(envelope)
 }
 
 /// What one partition of a tiered topic keeps on local disk. The topic's
@@ -313,6 +350,73 @@ fn local_envelope(age: IggyExpiry, size: MaxTopicSize, partition_count: usize) -
         MaxTopicSize::Unlimited | MaxTopicSize::ServerDefault => None,
     };
     LocalEnvelope { age, size }
+}
+
+fn should_roll_active_segment(
+    shard: &Rc<ServerShard>,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    message_expiry: IggyExpiry,
+) -> Option<u64> {
+    shard
+        .plane
+        .partitions()
+        .with_partition(&namespace, |partition| {
+            (partition.consensus().is_primary()
+                && partition.consensus().is_normal()
+                && partition.retention_roll_needed(now, message_expiry)
+                && !partition.roll_segment_pending())
+            .then_some(partition.created_revision())
+        })
+        .flatten()
+}
+
+fn stage_active_segment_roll(
+    shard: &Rc<ServerShard>,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    message_expiry: IggyExpiry,
+) {
+    let Some(incarnation) = should_roll_active_segment(shard, namespace, now, message_expiry)
+    else {
+        return;
+    };
+    let metadata_op = shard.plane.metadata().applied_frontier().get();
+    // The pending-state check prevents another auto-commit roll from being
+    // staged before this one is consumed.
+    let request = roll_segment_request(namespace, metadata_op, incarnation, metadata_op);
+    // A refused submit stages no roll, so the next cleaner pass checks the
+    // roll again.
+    let _: Option<PartitionSubmitTicket> = shard.partition_submit(namespace, request).ok();
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "`HEADER_SIZE` is the 256 bytes of a consensus header"
+)]
+fn roll_segment_request(
+    namespace: IggyNamespace,
+    metadata_op: u64,
+    incarnation: u64,
+    request_id: u64,
+) -> Message<RoutedRequestHeader> {
+    let size = HEADER_SIZE;
+    let request = Message::<RoutedRequestHeader>::new(size);
+    request.transmute_header(|_, header: &mut RoutedRequestHeader| {
+        *header = RoutedRequestHeader {
+            command: Command::Request,
+            operation: Operation::RollSegment,
+            size: u32::try_from(size).expect("roll request fits u32"),
+            client: message_bus::AUTO_COMMIT_CLIENT_ID,
+            session: 1,
+            request: request_id,
+            group: namespace.inner(),
+            partition_incarnation: incarnation,
+            minimum_metadata_op: metadata_op,
+            metadata_watermark: metadata_op,
+            ..Default::default()
+        };
+    })
 }
 
 /// A topic's enforced per-partition budget, next to the share it was derived

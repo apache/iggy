@@ -26,46 +26,20 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "iggy.hpp"
 #include "lib.rs.h"
 
 namespace bdd {
 
-// Plain-C++ snapshot of a poll result so the scenario context never stores cxx types
-// (rust::Vec) across steps.
-struct PolledData {
-    std::uint32_t count = 0;
-    std::vector<std::uint64_t> offsets;
-    std::vector<std::uint64_t> id_los;
-    std::vector<std::string> payloads;
-};
-
 // Scenario-scoped state shared across cucumber-cpp steps. cucumber::ScenarioScope creates
 // one instance per scenario (via a shared_ptr) and releases it when the scenario ends, so
 // the destructor owns closing the Iggy connection. Copying is disabled to keep that single
 // ownership unambiguous.
 struct GlobalContext {
-    iggy::ffi::Client *client     = nullptr;
-    std::uint64_t last_sent_id_lo = 0;
-    std::string last_sent_payload;
-    PolledData polled;
-    std::vector<std::uint8_t> raw_response;
-    std::string raw_error;
-    // Public client for the option and metadata change steps, see sdk_client().
+    iggy::ffi::Client *client = nullptr;
+    // Public client for the deferred polling steps, see sdk_client().
     std::optional<iggy::IggyBlockingClient> sdk;
-    std::optional<std::uint32_t> last_stream_id;
-    std::optional<std::uint32_t> last_topic_id;
-    std::optional<std::uint32_t> last_user_id;
-    std::optional<std::vector<std::uint8_t>> last_stream_key;
-    bool last_update_rejected = false;
-    std::vector<iggy::OptionSpec> last_option_specs;
-    std::string call_error;
-    std::vector<iggy::MetadataChangeGroup> last_change_groups;
-    std::optional<iggy::MetadataChangeCursor> last_change_cursor;
-    std::vector<iggy::MetadataChangeRecord> last_changes;
-    std::vector<iggy::MetadataCurrentItem> last_current_items;
     // Deferred polling steps. A parked poll holds its connection, so it runs on a client of
     // its own, which outlives the poll so that a cancelled poll still has a link for its
     // cancellation.
@@ -113,8 +87,7 @@ inline iggy::IggyBlockingClient connect_root_client() {
     return client;
 }
 
-// Public client for the option, metadata change and deferred polling steps, connected as root
-// on first use.
+// Public client for the deferred polling steps, connected as root on first use.
 inline iggy::IggyBlockingClient &sdk_client(GlobalContext &context) {
     if (!context.sdk) {
         context.sdk.emplace(connect_root_client());
@@ -128,40 +101,12 @@ inline iggy::ffi::Identifier make_string_identifier(const std::string &value) {
     return identifier;
 }
 
-inline iggy::ffi::Identifier make_numeric_identifier(const std::uint32_t value) {
-    iggy::ffi::Identifier identifier;
-    identifier.set_numeric(value);
-    return identifier;
-}
-
-inline iggy::ffi::PollingStrategy make_offset_strategy(const std::uint64_t offset) {
-    iggy::ffi::PollingStrategy strategy{};
-    strategy.kind  = "offset";
-    strategy.value = offset;
-    return strategy;
-}
-
-inline iggy::ffi::PollOptions make_poll_options(const std::uint32_t count) {
-    iggy::ffi::PollOptions options = iggy::ffi::default_poll_options();
-    options.count                  = count;
-    return options;
-}
-
 inline rust::Vec<std::uint8_t> to_payload(const std::string &value) {
     rust::Vec<std::uint8_t> bytes;
     for (const char c : value) {
         bytes.push_back(static_cast<std::uint8_t>(c));
     }
     return bytes;
-}
-
-inline std::string payload_to_string(const rust::Vec<std::uint8_t> &payload) {
-    std::string value;
-    value.reserve(payload.size());
-    for (const std::uint8_t byte : payload) {
-        value.push_back(static_cast<char>(byte));
-    }
-    return value;
 }
 
 inline rust::Vec<std::uint8_t> partition_id_bytes(std::uint32_t id) {
@@ -171,12 +116,6 @@ inline rust::Vec<std::uint8_t> partition_id_bytes(std::uint32_t id) {
     bytes.push_back(static_cast<std::uint8_t>((id >> 16) & 0xFF));
     bytes.push_back(static_cast<std::uint8_t>((id >> 24) & 0xFF));
     return bytes;
-}
-
-// Payload for message `index` (0-based), matching the convention shared with the other SDK
-// BDD suites so the feature's "expected payload content" assertion stays consistent.
-inline std::string expected_payload(std::uint32_t index) {
-    return "test message " + std::to_string(index);
 }
 
 }  // namespace bdd

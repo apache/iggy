@@ -18,20 +18,79 @@
  */
 
 :root {
-  --bg: #1e1f22;
-  --surface: #2b2d31;
-  --surface-raised: #313338;
-  --border: #404249;
-  --text: #f2f3f5;
-  --text-muted: #949ba4;
-  --accent: #32ad84;
-  --accent-hover: #5abd9c;
-  --danger: #f23f43;
-  color-scheme: dark;
   font-family: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
   font-size: 14px;
+}
+
+/* The theme lives on the app wrapper so "system" can follow the OS with a
+   media query alone. The light values appear twice for the same reason.
+   Colors follow iggy.apache.org and the benchmarks site. */
+.app {
+  --bg: #070c18;
+  --surface: #101318;
+  --surface-raised: #151b28;
+  --border: #2c323a;
+  --text: #f5f5f5;
+  --text-muted: #9ca3af;
+  --accent: #ff9103;
+  --accent-hover: #ffb347;
+  --on-accent: #0b1220;
+  --danger: #ef4444;
+  color-scheme: dark;
+  min-height: 100vh;
   background: var(--bg);
   color: var(--text);
+}
+
+/* The site's orange is too light for text on white, so light themes use a
+   darker shade of it. */
+.app[data-theme='light'] {
+  --bg: #f5f5f5;
+  --surface: #ffffff;
+  --surface-raised: #ebebeb;
+  --border: #dddddd;
+  --text: #333333;
+  --text-muted: #666666;
+  --accent: #b35600;
+  --accent-hover: #9a4a00;
+  --on-accent: #ffffff;
+  --danger: #dc2626;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: light) {
+  .app[data-theme='system'] {
+    --bg: #f5f5f5;
+    --surface: #ffffff;
+    --surface-raised: #ebebeb;
+    --border: #dddddd;
+    --text: #333333;
+    --text-muted: #666666;
+    --accent: #b35600;
+    --accent-hover: #9a4a00;
+    --on-accent: #ffffff;
+    --danger: #dc2626;
+    color-scheme: light;
+  }
+}
+
+.logo-on-light,
+.app[data-theme='light'] .logo-on-dark {
+  display: none;
+}
+
+.app[data-theme='light'] .logo-on-light {
+  display: block;
+}
+
+@media (prefers-color-scheme: light) {
+  .app[data-theme='system'] .logo-on-dark {
+    display: none;
+  }
+
+  .app[data-theme='system'] .logo-on-light {
+    display: block;
+  }
 }
 
 * {
@@ -69,7 +128,7 @@ button {
   border: none;
   border-radius: 6px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -94,7 +153,17 @@ button.secondary:hover:not(:disabled) {
   background: var(--border);
 }
 
-input {
+button.danger {
+  background: var(--danger);
+  color: #fff;
+}
+
+button.danger:hover:not(:disabled) {
+  background: #d83236;
+}
+
+input,
+select {
   width: 100%;
   margin-top: 0.35rem;
   padding: 0.55rem 0.7rem;
@@ -105,7 +174,12 @@ input {
   font: inherit;
 }
 
-input:focus {
+input:disabled {
+  opacity: 0.5;
+}
+
+input:focus,
+select:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }
@@ -157,6 +231,25 @@ input:focus {
   padding: 0.75rem 1rem;
   border: 1px solid var(--danger);
   border-radius: 8px;
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+}
+
+.notice p {
+  margin: 0;
+}
+
+.notice button {
+  flex-shrink: 0;
 }
 
 .dashboard {
@@ -215,6 +308,19 @@ input:focus {
 
 .page-header {
   margin-bottom: 1.5rem;
+}
+
+.title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.actions {
+  display: flex;
+  gap: 0.5rem;
 }
 
 .breadcrumbs {
@@ -278,6 +384,25 @@ th {
   font-weight: 500;
 }
 
+th button.sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-weight: inherit;
+}
+
+th button.sort:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.sort-mark {
+  font-size: 0.65rem;
+}
+
 tbody tr:last-child td {
   border-bottom: none;
 }
@@ -306,13 +431,314 @@ details summary {
   cursor: pointer;
 }
 
-details pre {
-  max-height: 320px;
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgb(0 0 0 / 60%);
+}
+
+.modal {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.modal h2 {
+  margin: 0 0 1.25rem;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.form p {
+  margin: 0;
+}
+
+/* Only groups the fields so one `disabled` holds them all still. */
+.form-fields {
+  display: contents;
+}
+
+.form label {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.form label.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.form label.checkbox input {
+  width: auto;
+  margin: 0;
+}
+
+.raw-id {
+  display: block;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.details {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.details dt {
+  color: var(--text-muted);
+}
+
+.details dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.danger-zone {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.danger-zone button {
+  flex-shrink: 0;
+}
+
+.modal.wide {
+  width: min(760px, 100%);
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 1rem;
+}
+
+.permissions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.permissions legend {
+  padding: 0 0.35rem;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.flag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 0.6rem 1rem;
+}
+
+.form .flag-grid label.checkbox {
+  margin-top: 0;
+  color: var(--text);
+}
+
+.form .flag-grid label.checkbox:has(input:disabled) {
+  color: var(--text-muted);
+}
+
+.badge {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+td > .badge:only-child {
+  margin-left: 0;
+}
+
+.badge.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+button.small {
+  padding: 0.3rem 0.75rem;
+  font-size: 0.85rem;
+}
+
+input.search {
+  width: 200px;
+  margin-top: 0;
+}
+
+.inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.inspector h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+}
+
+.inspector pre {
+  max-height: 360px;
   margin: 0.5rem 0 0;
   padding: 0.75rem;
   overflow: auto;
   border-radius: 6px;
   background: var(--bg);
+  font-size: 0.85rem;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+.headers {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.headers .kinds {
+  margin-left: 0.75rem;
+  font-size: 0.75rem;
+}
+
+.payload-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.payload-toolbar h3 {
+  margin: 0;
+}
+
+.payload-toolbar select {
+  width: auto;
+  margin-top: 0;
+}
+
+.payload .error-box,
+.payload > p {
+  margin-top: 0.5rem;
+}
+
+.payload details {
+  margin-top: 0.75rem;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.settings-section {
+  max-width: 640px;
+  margin-bottom: 1.5rem;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.settings-section h2 {
+  margin: 0 0 0.75rem;
+}
+
+.settings-section p {
+  margin: 0 0 0.75rem;
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.segmented label {
+  position: relative;
+}
+
+/* The radio stays in the page for the keyboard and screen readers, and the
+   label text draws the segment. */
+.segmented input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.segmented span {
+  display: block;
+  padding: 0.55rem 1rem;
+  border-radius: 6px;
+  color: var(--text-muted);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.segmented label:hover span {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.segmented input:checked + span {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.segmented input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.inline-form {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.inline-form input {
+  width: 140px;
+  margin-top: 0;
+}
+
+.inline-form button {
+  margin-left: auto;
 }

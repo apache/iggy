@@ -81,8 +81,16 @@ final class Partition {
     // The server refused a read with NotPrimary, so the partition reads nothing until the next lookup of the groups
     // ends.
     boolean misrouted;
+    // Under Manual and Auto, the membership was lost, and another member can own the partition. It reads and hands
+    // over nothing until a sync grants it again.
+    boolean ungranted;
+    // The generation of the last recorded delivery. The first delivery of a later one starts the delivered, committed
+    // and counted positions again. Until then a checkpoint delivered before a lost membership still commits.
+    long deliveredGeneration;
     Checkpoint counted;
     Checkpoint stored;
+    // The last offset delivered before the membership was lost. No owner can store up to it after the partition left.
+    BigInteger deliveredAtLoss;
     long sinceStore;
 
     Partition(long id) {
@@ -96,5 +104,45 @@ final class Partition {
                 && owners.named(checkpoint.context())
                 && checkpoint.offset().compareTo(firstDelivered) >= 0
                 && checkpoint.offset().compareTo(delivered.offset()) <= 0;
+    }
+
+    /**
+     * After a lost membership under {@code Manual} and {@code Auto}, reads and hands over nothing until a sync grants
+     * the partition again. It then reads from the stored offset, and its next delivery starts again.
+     */
+    void awaitGrant() {
+        ungranted = true;
+        position = PollingStrategy.next();
+        fromRead = false;
+        stopped = null;
+        received = null;
+    }
+
+    /**
+     * Records a delivery from {@code first} to {@code last} that {@code readGeneration} of the partition read. The first
+     * delivery of a generation starts the positions again, and one of an earlier generation than the last changes
+     * nothing.
+     */
+    void deliver(BigInteger first, Checkpoint last, long readGeneration) {
+        if (readGeneration < deliveredGeneration) {
+            return;
+        }
+        if (readGeneration > deliveredGeneration) {
+            deliveredGeneration = readGeneration;
+            firstDelivered = null;
+            committed = null;
+            counted = null;
+            stored = null;
+            deliveredAtLoss = null;
+            sinceStore = 0;
+        }
+        if (firstDelivered == null) {
+            firstDelivered = first;
+        }
+        delivered = last;
+        if (readGeneration < generation) {
+            // The membership was lost before this record.
+            deliveredAtLoss = last.offset();
+        }
     }
 }

@@ -15,6 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The WSS client listener: an accepted connection completes the TLS
+//! handshake and the WebSocket upgrade and round-trips a request, and a
+//! slow, failed, stalled or interrupted handshake releases its registry
+//! entry.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::bounded;

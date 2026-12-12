@@ -138,18 +138,20 @@ struct CommandCodeTests {
         #expect(CommandCode.bindSession.name == "session.bind")
         #expect(CommandCode.getPartitionRoute.name == "partition.route")
         #expect(CommandCode(rawValue: 105) == .getPartitionRoute)
+        #expect(CommandCode.getClusterIdentity.name == "cluster.identity")
+        #expect(CommandCode(rawValue: 19) == .getClusterIdentity)
         #expect(Set(CommandCode.allCases.map(\.name)).count == CommandCode.allCases.count)
     }
 
     @Test func nonReplicatedCodesCarryNoOperation() {
-        for code in [CommandCode.bindSession, .getPartitionRoute, .pollMessages] {
+        for code in [CommandCode.bindSession, .getPartitionRoute, .pollMessages, .getClusterMetadata, .getClusterIdentity] {
             #expect(ConsensusOperation.forCode(code.rawValue) == .nonReplicated)
         }
     }
 
     @Test func serverOrderedOperationsAreInternal() {
         let serverOrderedPartitionOperations: [ConsensusOperation] = [
-            .retireSession, .installConsumerGroupOwner, .transitionPartitionHistory, .retireConsumerGroupOwners, .stateMachineCommand,
+            .retireSession, .installConsumerGroupOwner, .transitionPartitionHistory, .retireConsumerGroupOwners, .stateMachineCommand, .rollSegment,
         ]
         for operation in serverOrderedPartitionOperations {
             #expect(operation.isInternal)
@@ -159,7 +161,7 @@ struct CommandCodeTests {
         }
         for operation in [
             ConsensusOperation.finalizeSession, .completeLifecycle, .truncatePartition, .updateStreamResolved, .updateTopicResolved,
-            .updateUserResolved, .rewrapStreamKeys, .shadowTopic,
+            .updateUserResolved, .rewrapStreamKeys, .shadowTopic, .manageClusterResolved, .bindClusterNode,
         ] {
             #expect(operation.isInternal)
             #expect(operation.isMetadata)
@@ -169,6 +171,8 @@ struct CommandCodeTests {
         #expect(ConsensusOperation.updateResource.isMetadata && ConsensusOperation.updateResource.isResultFramed)
         #expect(ConsensusOperation.forCode(CommandCode.retireGeoOrigin.rawValue) == .retireGeoOrigin)
         #expect(ConsensusOperation.retireGeoOrigin.isMetadata && ConsensusOperation.retireGeoOrigin.isResultFramed)
+        #expect(ConsensusOperation.forCode(CommandCode.manageCluster.rawValue) == .manageCluster)
+        #expect(ConsensusOperation.manageCluster.isMetadata && ConsensusOperation.manageCluster.isResultFramed)
         for operation in [ConsensusOperation.sendMessages, .storeConsumerOffset, .createStream, .register, .updateResource] {
             #expect(!operation.isInternal)
         }

@@ -15,32 +15,48 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub mod client;
-pub mod consumer;
-pub mod consumer_group;
-pub mod durability;
-pub mod error;
-pub mod identifier;
-pub mod message_iterator;
-pub mod metadata_changes;
-pub mod options;
-pub mod page;
-pub mod pending_poll;
-pub mod poll_options;
-pub mod reader;
-pub mod receive_message;
-pub mod runtime;
-pub mod send_message;
-pub mod sensitive_parameters;
-pub mod stream;
-pub mod topic;
-pub mod user;
+//! PHP extension for the Apache Iggy client.
+
+#![cfg_attr(
+    debug_assertions,
+    expect(
+        missing_docs,
+        reason = "ext-php-rs generates a public stub descriptor in debug builds"
+    )
+)]
+
+mod client;
+mod cluster;
+mod consumer;
+mod consumer_group;
+mod durability;
+mod error;
+mod identifier;
+mod message_iterator;
+mod metadata_changes;
+mod options;
+mod page;
+mod pending_poll;
+mod permissions;
+mod poll_options;
+mod reader;
+mod receive_message;
+mod runtime;
+mod send_message;
+mod sensitive_parameters;
+mod stream;
+mod topic;
+mod user;
+mod user_header;
 
 use ext_php_rs::prelude::*;
 
 use crate::client::{IggyClient, PendingOperationsConfig};
+use crate::cluster::{
+    ClusterIdentity, ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints,
+};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
-use crate::consumer_group::ConsumerGroup;
+use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
     AuthenticationException, ConnectionException, IggyException, NotFoundException,
     PendingOperationException, ReadException, TransientException,
@@ -69,8 +85,10 @@ use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy, Receiv
 use crate::send_message::{SendMessage, SendMessagesConfirmation, SendMessagesResponse};
 use crate::stream::{Stream, StreamDetails};
 use crate::topic::{Partition, Topic, TopicDetails};
-use crate::user::UserInfo;
+use crate::user::{IdentityInfo, UserInfo, UserInfoDetails};
+use crate::user_header::UserHeader;
 
+/// Registers the extension classes and request startup hook with PHP.
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
     module
@@ -103,6 +121,11 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<ReadException>()
         .class::<PendingOperationsConfig>()
         .class::<IggyClient>()
+        .class::<ConnectionInfo>()
+        .class::<ClusterIdentity>()
+        .class::<ClusterMetadata>()
+        .class::<ClusterNode>()
+        .class::<TransportEndpoints>()
         .class::<IggyConsumer>()
         .class::<ConsumerOffsetInfo>()
         .class::<MessageIterator>()
@@ -113,6 +136,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<PolledMessages>()
         .class::<PartitionReader>()
         .class::<PendingPoll>()
+        .class::<UserHeader>()
         .class::<SendMessage>()
         .class::<SendMessagesConfirmation>()
         .class::<SendMessagesResponse>()
@@ -122,7 +146,11 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<Stream>()
         .class::<Topic>()
         .class::<ConsumerGroup>()
+        .class::<ConsumerGroupDetails>()
+        .class::<ConsumerGroupMember>()
+        .class::<IdentityInfo>()
         .class::<UserInfo>()
+        .class::<UserInfoDetails>()
         .class::<StreamsPage>()
         .class::<TopicsPage>()
         .class::<PartitionsPage>()

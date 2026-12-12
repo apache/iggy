@@ -102,7 +102,7 @@ pub struct Ledger {
 }
 
 /// A store fault that a scenario switches on and off.
-pub trait StoreFault {
+pub trait StoreFault: Send {
     fn begin(&mut self);
     fn end(&mut self);
 }
@@ -734,8 +734,10 @@ pub async fn read_indexes(
             let index = bytes
                 .get(..8)
                 .and_then(|head| head.try_into().ok())
-                .map(u64::from_le_bytes)
-                .unwrap_or_else(|| panic!("the message at offset {offset} carries no index"));
+                .map_or_else(
+                    || panic!("the message at offset {offset} carries no index"),
+                    u64::from_le_bytes,
+                );
             assert_eq!(
                 bytes,
                 payload(index, bytes.len()).as_slice(),
@@ -783,10 +785,10 @@ async fn read_objects<S: ObjectStore>(store: &S) -> BTreeMap<String, Bytes> {
     let mut objects = BTreeMap::new();
     let mut next: Option<String> = None;
     loop {
-        let request = match next.as_deref() {
-            Some(continuation) => ListRequest::new("").after(continuation),
-            None => ListRequest::new(""),
-        };
+        let request = next.as_deref().map_or_else(
+            || ListRequest::new(""),
+            |continuation| ListRequest::new("").after(continuation),
+        );
         let page = store.list(&request).await.expect("list the bucket");
         for listed in page.objects {
             if listed.size == 0 {

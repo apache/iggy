@@ -330,6 +330,7 @@ public class OptionsTests
             stream.EncryptionKeyFingerprint.ShouldNotBeNull();
             Fingerprint.IsMatch(stream.EncryptionKeyFingerprint).ShouldBeTrue();
             stream.EncryptionKekFingerprints.ShouldNotBeEmpty();
+            stream.EncryptionKekFingerprints.ShouldAllBe(fingerprint => Fingerprint.IsMatch(fingerprint));
             ShouldExposeNoKeyMaterial(stream, []);
         }
 

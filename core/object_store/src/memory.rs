@@ -27,8 +27,8 @@ use futures::StreamExt;
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ListedObject, ObjectMeta, ObjectRange,
-    ObjectStore, PutBody, PutMode, PutOptions, UserMetadata, validate_delete, validate_key,
-    validate_metadata, validate_prefix, validate_range,
+    ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, UserMetadata, validate_delete,
+    validate_key, validate_metadata, validate_prefix, validate_range,
 };
 
 /// The most bytes that [`read_body`] reserves up front for a body of several
@@ -63,6 +63,7 @@ struct StoredObject {
 }
 
 impl MemoryStore {
+    /// An empty store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -74,31 +75,37 @@ impl MemoryStore {
         self.objects.borrow().keys()
     }
 
+    /// How many objects the store holds.
     #[must_use]
     pub fn len(&self) -> usize {
         self.objects.borrow().len()
     }
 
+    /// Whether the store holds no object.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.objects.borrow().len() == 0
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the in-memory store answers without awaiting, by design, and reads or changes \
+              its objects at the first poll, as a provider does, not when the call builds the future"
+)]
 impl ObjectStore for MemoryStore {
     async fn put(
         &self,
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let bytes = read_body(body).await?;
         let crc32c = checked_crc32c(key, &bytes, options)?;
-        self.objects
-            .borrow_mut()
-            .insert(key, bytes, crc32c, options)
+        let mut objects = self.objects.borrow_mut();
+        objects.insert(key, bytes, crc32c, options, SystemTime::now())
     }
 
     async fn get_range(
@@ -129,6 +136,9 @@ impl ObjectStore for MemoryStore {
 
 /// The whole body of a put. A body of one piece is kept as it came, without
 /// a copy.
+///
+/// # Errors
+/// [`ObjectStoreError::Body`] when a piece of the body fails.
 pub async fn read_body(body: PutBody) -> Result<Bytes, ObjectStoreError> {
     let reservation = usize::try_from(body.len())
         .unwrap_or(usize::MAX)
@@ -156,6 +166,9 @@ pub async fn read_body(body: PutBody) -> Result<Bytes, ObjectStoreError> {
 }
 
 /// The CRC32C of `bytes`, which must equal the one that `options` declares.
+///
+/// # Errors
+/// [`ObjectStoreError::ChecksumMismatch`] when it does not.
 pub fn checked_crc32c(
     key: &str,
     bytes: &[u8],
@@ -171,42 +184,78 @@ pub fn checked_crc32c(
 }
 
 impl Objects {
+    /// Every key, in byte order.
+    #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.objects.keys().cloned().collect()
     }
 
+    /// How many objects are held.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.objects.len()
     }
 
-    /// Commits a put whose body arrived whole, and decides
-    /// [`PutMode::IfAbsent`] now.
+    /// Whether no object is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
+    /// The bytes under `key`.
+    #[must_use]
+    pub fn bytes(&self, key: &str) -> Option<Bytes> {
+        self.objects.get(key).map(|object| object.bytes.clone())
+    }
+
+    /// Commits a put whose body arrived whole, as modified at
+    /// `last_modified`, and decides [`PutMode::IfAbsent`] now. Returns the
+    /// etag of the object it stored.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::PreconditionFailed`] for a [`PutMode::IfAbsent`]
+    /// put over an object, and for a [`PutMode::IfMatch`] put that finds no
+    /// object of its etag.
     pub fn insert(
         &mut self,
         key: &str,
         bytes: Bytes,
         crc32c: u32,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
-        if options.mode == PutMode::IfAbsent && self.objects.contains_key(key) {
+        last_modified: SystemTime,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        // No wildcard: a new mode must decide here, and never falls back to
+        // an overwrite.
+        let current = self.objects.get(key);
+        let allowed = match &options.mode {
+            PutMode::Overwrite => true,
+            PutMode::IfAbsent => current.is_none(),
+            PutMode::IfMatch(etag) => current.is_some_and(|object| object.etag == *etag),
+        };
+        if !allowed {
             return Err(ObjectStoreError::PreconditionFailed {
                 key: key.to_owned(),
             });
         }
         self.puts += 1;
-        self.objects.insert(
+        let etag = format!("{:016x}", self.puts);
+        let _: Option<StoredObject> = self.objects.insert(
             key.to_owned(),
             StoredObject {
                 bytes,
                 metadata: options.metadata.clone(),
-                etag: format!("{:016x}", self.puts),
-                last_modified: SystemTime::now(),
+                etag: etag.clone(),
+                last_modified,
                 crc32c,
             },
         );
-        Ok(())
+        Ok(PutOutcome::with_etag(etag))
     }
 
+    /// # Errors
+    /// [`ObjectStoreError::NotFound`] for a missing key, and
+    /// [`ObjectStoreError::InvalidRange`] for a range that starts past the
+    /// object.
     pub fn get_range(
         &self,
         key: &str,
@@ -230,6 +279,8 @@ impl Objects {
         })
     }
 
+    /// # Errors
+    /// [`ObjectStoreError::NotFound`] for a missing key.
     pub fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         let object = self.objects.get(key).ok_or_else(|| not_found(key))?;
         Ok(ObjectMeta {
@@ -241,12 +292,15 @@ impl Objects {
         })
     }
 
+    /// Removes the object under each of `keys`. A missing key counts as
+    /// deleted, and a key that [`validate_key`] refuses goes to
+    /// [`DeleteOutcome::failed`].
     pub fn delete(&mut self, keys: &[String]) -> DeleteOutcome {
         let mut outcome = DeleteOutcome::default();
         for key in keys {
             match validate_key(key) {
                 Ok(()) => {
-                    self.objects.remove(key);
+                    let _: Option<StoredObject> = self.objects.remove(key);
                 }
                 Err(error) => outcome.failed.push(DeleteFailure {
                     key: key.clone(),
@@ -257,6 +311,9 @@ impl Objects {
         outcome
     }
 
+    /// One page of the objects under the request's prefix, after its
+    /// continuation, in the byte order of their keys.
+    #[must_use]
     pub fn list(&self, request: &ListRequest<'_>) -> ListPage {
         // A continuation from another listing can sort before the prefix,
         // and the scan must still start inside it.
@@ -308,7 +365,7 @@ mod tests {
         let store = MemoryStore::new();
         let before = SystemTime::now();
         let put = |bytes: &'static [u8]| {
-            block_on(store.put(
+            let _: crate::PutOutcome = block_on(store.put(
                 "a/b",
                 PutBody::from_bytes(Bytes::from_static(bytes)),
                 &PutOptions::default(),
@@ -329,10 +386,37 @@ mod tests {
     }
 
     #[test]
+    fn given_an_etag_when_putting_if_it_matches_should_replace_only_the_object_of_that_etag() {
+        let store = MemoryStore::new();
+        let put = |bytes: &'static [u8], mode: PutMode| {
+            block_on(store.put(
+                "a/b",
+                PutBody::from_bytes(Bytes::from_static(bytes)),
+                &PutOptions {
+                    mode,
+                    ..PutOptions::default()
+                },
+            ))
+        };
+        let refused = |result: Result<PutOutcome, ObjectStoreError>| {
+            matches!(result, Err(ObjectStoreError::PreconditionFailed { .. }))
+        };
+
+        assert!(refused(put(b"none", PutMode::IfMatch("0".to_owned()))));
+        let first = put(b"first", PutMode::Overwrite).unwrap().etag.unwrap();
+        assert_eq!(block_on(store.head("a/b")).unwrap().etag, first);
+        let _: crate::PutOutcome = put(b"second", PutMode::IfMatch(first.clone())).unwrap();
+
+        assert!(refused(put(b"stale", PutMode::IfMatch(first))));
+        let stored = block_on(store.get_range("a/b", 0..u64::MAX)).unwrap();
+        assert_eq!(stored.bytes, Bytes::from_static(b"second"));
+    }
+
+    #[test]
     fn given_foreign_continuation_when_listing_should_stay_inside_prefix() {
         let store = MemoryStore::new();
         for key in ["a/1", "b/1", "b/2"] {
-            block_on(store.put(
+            let _: crate::PutOutcome = block_on(store.put(
                 key,
                 PutBody::from_bytes(Bytes::from_static(b"x")),
                 &PutOptions::default(),

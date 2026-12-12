@@ -31,6 +31,7 @@ members = [
     "core/common",
     "core/configs",
     "core/configs_derive",
+    "core/conformance",
     "core/consensus",
     "core/cpu_allocation",
     "core/harness_derive",
@@ -41,6 +42,7 @@ members = [
     "core/metadata",
     "core/object_store",
     "core/partitions",
+    "core/peer_link",
     "core/sdk",
     "core/server",
     "core/server_common",
@@ -59,13 +61,49 @@ resolver = "3"
 [workspace.package]
 rust-version = "1.95"
 
+# The strict lint set. A crate takes it with `[lints] workspace = true`.
+# Cargo cannot merge it with entries of a crate, so a crate that does not
+# meet the set yet keeps its own `[lints]` table until it does.
+#
+# The groups have priority -1 so that a single lint can set another level.
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+mutex_atomic = "deny"
+panic = "deny"
+rc_buffer = "deny"
+shadow_unrelated = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+
 [workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unused_results = "deny"
 warnings = "deny"
 
 [workspace.dependencies]
 actix-cors = "0.7.2"
 actix-files = "0.7.3"
-actix-web = "4.18.1"
+# The benchmark dashboard does not use Actix's cookie support.
+actix-web = { version = "4.18.1", default-features = false, features = [
+    "compat",
+    "compress-brotli",
+    "compress-gzip",
+    "compress-zstd",
+    "http2",
+    "macros",
+    "unicode",
+    "ws",
+] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 aes-gcm-siv = { version = "0.12.1", features = ["zeroize"] }
 ahash = { version = "0.8.12", features = ["serde"] }
@@ -153,6 +191,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
 gloo = "0.13"
 gloo-net = { version = "0.8.0", default-features = false, features = ["http", "json"] }
+gloo-timers = { version = "0.4.0", features = ["futures"] }
 governor = "0.10.4"
 harness_derive = { path = "core/harness_derive" }
 hash32 = "1.0.0"
@@ -164,14 +203,15 @@ humantime = "2.4.0"
 hwlocality = "1.0.0-alpha.13"
 hyper = "1.12.0"
 hyper-util = { version = "0.1.21", features = ["server-auto", "service"] }
-iggy = { path = "core/sdk", version = "0.12.1-edge.2" }
-iggy-cli = { path = "core/cli", version = "0.15.1-edge.2" }
+iggy = { path = "core/sdk", version = "0.12.1-edge.5" }
+iggy-cli = { path = "core/cli", version = "0.15.1-edge.4" }
 iggy-gateway-kafka = { path = "gateways/kafka" }
-iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.2" }
-iggy_common = { path = "core/common", version = "0.12.1-edge.2" }
+iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.5" }
+iggy_common = { path = "core/common", version = "0.12.1-edge.5" }
 iggy_kafka_wire = { path = "core/kafka_wire" }
 iggy_object_store = { path = "core/object_store" }
 indexmap = "2.14.2"
+io-uring = "0.7.15"
 ipnet = "2.12.2"
 journal = { path = "core/journal" }
 js-sys = "0.3"
@@ -194,7 +234,7 @@ mime_guess = "2.0"
 mockall = "0.15.0"
 nix = { version = "0.32.0", features = ["feature", "fs", "resource", "sched"] }
 nonzero_lit = "0.1.2"
-notify = "8.2.1"
+notify = "9.0.0"
 opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", features = ["log"] }
 opentelemetry-otlp = { version = "0.33.1", features = [
@@ -217,6 +257,7 @@ papaya = "0.2.5"
 partitions = { path = "core/partitions" }
 passterm = "2.1.0"
 paste = "1.0"
+peer_link = { path = "core/peer_link" }
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.17"
 predicates = "3.1.4"
@@ -235,12 +276,13 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 reqwest-middleware = { version = "0.5.2", features = ["json", "query"] }
 reqwest-retry = "0.9.1"
 reqwest-tracing = "0.7.1"
-resvg = "0.45.1"
+resvg = "0.50.0"
 ring = "0.17.14"
 rmcp = "3.10.0"
 rmp = "0.8.15"
 rmp-serde = "1.3.1"
 rolling-file = "0.2.0"
+roxmltree = "0.20.0"
 rust-embed = "8.13.0"
 rustls = { version = "0.23.46", features = ["ring"] }
 rustls-pemfile = "2.2.0"
@@ -253,6 +295,7 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 serde_urlencoded = "0.7.1"
 serde_with = { version = "3.24.0", features = ["base64", "macros"] }
+serde_yaml_ng = "0.10.0"
 serial_test = "4.0.1"
 server = { path = "core/server", default-features = false }
 server_common = { path = "core/server_common" }
@@ -307,7 +350,7 @@ web-sys = { version = "0.3", features = [
     "DomRect",
 ] }
 webpki-roots = "1.0.11"
-whichever = { version = "0.8.0", default-features = false }
+whichever = { version = "0.9.1", default-features = false }
 windows-native-keyring-store = "1.1.0"
 wiremock = "0.6"
 x509-parser = "0.18.1"
@@ -322,6 +365,15 @@ zstd = "0.14.3"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# The simulator's fuzz campaigns: optimized, with the debug assertions and
+# overflow checks that catch a broken invariant where it breaks.
+[profile.fuzz]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug-assertions = true
+overflow-checks = true
 
 # CPU-heavy crates that dominate dev-profile test time: password hashing,
 # checksums, RNG. Cheaper than raising opt-level for the whole graph.

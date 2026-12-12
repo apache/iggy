@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Fills an Iggy server with sample data: three streams, five topics in each
+//! stream and random batches of messages in each topic.
+
 mod seeder;
 
 use anyhow::Result;
@@ -22,7 +25,9 @@ use clap::Parser;
 use iggy::client_provider;
 use iggy::client_provider::ClientProviderConfig;
 use iggy::clients::client::IggyClient;
-use iggy::prelude::{Aes256GcmEncryptor, Args, ArgsOptional, Client, EncryptorKind, UserClient};
+use iggy::prelude::{
+    Aes256GcmEncryptor, Args, ArgsOptional, Client, EncryptorKind, IdentityInfo, UserClient,
+};
 use std::error::Error;
 use std::sync::Arc;
 use tracing::info;
@@ -32,15 +37,15 @@ use tracing_subscriber::{EnvFilter, Registry};
 
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about, long_about = None)]
-pub struct DataSeederArgs {
+struct DataSeederArgs {
     #[clap(flatten)]
-    pub(crate) iggy: ArgsOptional,
+    iggy: ArgsOptional,
 
     #[arg(long, default_value = "iggy")]
-    pub username: String,
+    username: String,
 
     #[arg(long, default_value = "iggy")]
-    pub password: String,
+    password: String,
 }
 
 #[tokio::main]
@@ -50,13 +55,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     Registry::default()
         .with(tracing_subscriber::fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or(EnvFilter::new("INFO")))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("INFO")))
         .init();
-    let encryptor: Option<Arc<EncryptorKind>> = match iggy_args.encryption_key.is_empty() {
-        true => None,
-        false => Some(Arc::new(EncryptorKind::Aes256Gcm(
-            Aes256GcmEncryptor::from_base64_key(&iggy_args.encryption_key).unwrap(),
-        ))),
+    let encryptor: Option<Arc<EncryptorKind>> = if iggy_args.encryption_key.is_empty() {
+        None
+    } else {
+        Some(Arc::new(EncryptorKind::Aes256Gcm(
+            Aes256GcmEncryptor::from_base64_key(&iggy_args.encryption_key)?,
+        )))
     };
     info!("Selected transport: {}", iggy_args.transport);
     let username = args.username.clone();
@@ -65,9 +71,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = client_provider::get_raw_client(client_provider_config, false).await?;
     let client = IggyClient::create(client, None, encryptor);
     client.connect().await?;
-    client.login_user(&username, &password).await.unwrap();
+    let _: IdentityInfo = client.login_user(&username, &password).await?;
     info!("Data seeder has started...");
-    seeder::seed(&client).await.unwrap();
+    seeder::seed(&client).await?;
     info!("Data seeder has finished.");
     Ok(())
 }

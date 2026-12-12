@@ -22,13 +22,16 @@ use std::time::Duration;
 
 use iggy_common::{
     ClientInfo, ClientInfoDetails, ClusterMetadata, ConsumerGroup, ConsumerGroupDetails,
-    ConsumerOffsetInfo, IggyMessage, MessageClient, Page, Partition, Partitioning, Permissions,
-    PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo, PolledMessages,
-    RawPersonalAccessToken, Snapshot, Stats, Stream, StreamDetails, Topic, TopicDetails,
-    UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
+    ConsumerOffsetInfo, IggyDuration, IggyMessage, MessageClient, Page, Partition, Partitioning,
+    Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo,
+    PolledMessages, RawPersonalAccessToken, Snapshot, Stats, Stream, StreamDetails, Topic,
+    TopicDetails, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
 };
 use integration::{
-    harness::{McpClient, McpConfig, TestHarness, cargo_bin_path, seeds},
+    harness::{
+        McpClient, McpConfig, TestHarness, TestServerConfig, cargo_bin_path, resolve_config_paths,
+        seeds,
+    },
     iggy_harness,
 };
 use reqwest::{
@@ -47,12 +50,14 @@ use rmcp::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::ChildStdout;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const MCP_STDIO_TIMEOUT: Duration = Duration::from_secs(10);
 const ADMIN_PERMISSION_ENV: &str = "IGGY_MCP_PERMISSIONS_ADMIN";
 const AUTH_TOKEN_ENV: &str = "IGGY_MCP_HTTP_AUTH_TOKEN";
 const AUTH_TOKEN: &str = "mcp-test-token-for-bearer-checks";
+const TOKEN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+const TOKEN_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 async fn invoke<T: DeserializeOwned>(
     client: &McpClient,
@@ -92,8 +97,14 @@ async fn invoke_empty(client: &McpClient, method: &str, data: Option<serde_json:
 }
 
 async fn start_mcp(envs: &[(&str, &str)]) -> TestHarness {
+    // The default one-minute cleaner would stall tests that wait for an expired token to go.
+    let server_envs = resolve_config_paths(&HashMap::from([(
+        "personal_access_token.cleaner.interval".to_owned(),
+        "1 s".to_owned(),
+    )]))
+    .expect("Valid server config path");
     let mut harness = TestHarness::builder()
-        .default_server()
+        .server(TestServerConfig::builder().extra_envs(server_envs).build())
         .root_tcp_client()
         .mcp(
             McpConfig::builder()
@@ -175,12 +186,73 @@ async fn read_reply(lines: &mut Lines<BufReader<ChildStdout>>, id: u64) -> serde
 async fn should_list_tools(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let tools = mcp_client
-        .list_tools(Default::default())
+        .list_tools(Option::default())
         .await
         .expect("Failed to list tools");
 
-    assert!(!tools.tools.is_empty());
-    assert_eq!(tools.tools.len(), 42);
+    let mut names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "abandon_operation",
+            "change_password",
+            "create_consumer_group",
+            "create_partitions",
+            "create_personal_access_token",
+            "create_stream",
+            "create_topic",
+            "create_user",
+            "delete_consumer_group",
+            "delete_consumer_offset",
+            "delete_partitions",
+            "delete_personal_access_token",
+            "delete_segments",
+            "delete_stream",
+            "delete_topic",
+            "delete_user",
+            "get_client",
+            "get_clients",
+            "get_cluster_metadata",
+            "get_consumer_group",
+            "get_consumer_groups",
+            "get_consumer_offset",
+            "get_me",
+            "get_partitions",
+            "get_personal_access_tokens",
+            "get_stats",
+            "get_stream",
+            "get_streams",
+            "get_topic",
+            "get_topics",
+            "get_user",
+            "get_users",
+            "ping",
+            "poll_messages",
+            "resolve_operation",
+            "send_messages",
+            "snapshot",
+            "store_consumer_offset",
+            "update_permissions",
+            "update_stream",
+            "update_topic",
+            "update_user",
+        ]
+    );
+    let annotations = |name: &str| {
+        tools
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .and_then(|tool| tool.annotations.as_ref())
+            .unwrap_or_else(|| panic!("{name} has no annotations"))
+    };
+    assert_eq!(annotations("get_stream").read_only_hint, Some(true));
+    assert_eq!(annotations("delete_stream").destructive_hint, Some(true));
+    assert_eq!(annotations("delete_stream").idempotent_hint, Some(false));
+    assert_eq!(annotations("send_messages").destructive_hint, Some(true));
+    assert_eq!(annotations("create_stream").destructive_hint, Some(false));
+    assert_eq!(annotations("create_stream").idempotent_hint, Some(false));
 }
 
 #[iggy_harness(server(mcp))]
@@ -215,7 +287,7 @@ async fn should_return_cluster_metadata(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let cluster: ClusterMetadata = invoke(&mcp_client, "get_cluster_metadata", None).await;
 
-    assert!(!cluster.name.is_empty());
+    assert_ne!(cluster.name, "");
     assert_eq!(cluster.nodes.len(), 2);
 }
 
@@ -394,6 +466,27 @@ async fn should_create_stream(harness: &TestHarness) {
     assert_eq!(stream.messages_count, 0);
 }
 
+#[iggy_harness(server(mcp))]
+async fn given_renamed_stream_when_repeating_create_stream_should_create_a_second_stream(
+    harness: &TestHarness,
+) {
+    let mcp_client = harness.mcp_client().await.expect("MCP client required");
+    let create = json!({"name": "retried_stream"});
+    let first: StreamDetails = invoke(&mcp_client, "create_stream", Some(create.clone())).await;
+    invoke_empty(
+        &mcp_client,
+        "update_stream",
+        Some(json!({"stream_id": first.id.to_string(), "name": "renamed_stream"})),
+    )
+    .await;
+
+    let second: StreamDetails = invoke(&mcp_client, "create_stream", Some(create)).await;
+
+    assert_ne!(second.id, first.id);
+    let streams: Vec<Stream> = invoke(&mcp_client, "get_streams", None).await;
+    assert_eq!(streams.len(), 2);
+}
+
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
 async fn should_update_stream(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
@@ -521,7 +614,7 @@ async fn given_zero_partitions_when_creating_a_topic_should_allow_adding_partiti
     .await;
     assert_eq!(topic.partitions_count, 1);
     let tools = client
-        .list_tools(Default::default())
+        .list_tools(Option::default())
         .await
         .expect("tools list");
     let create = tools
@@ -689,7 +782,7 @@ async fn should_return_stats(harness: &TestHarness) {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let stats: Stats = invoke(&mcp_client, "get_stats", None).await;
 
-    assert!(!stats.hostname.is_empty());
+    assert_ne!(stats.hostname, "");
     assert_eq!(stats.messages_count, 1);
 }
 
@@ -716,7 +809,7 @@ async fn should_handle_snapshot() {
     let mcp_client = harness.mcp_client().await.expect("MCP client required");
     let snapshot: Snapshot = invoke(&mcp_client, "snapshot", None).await;
 
-    assert!(!snapshot.0.is_empty());
+    assert_ne!(snapshot.0, [] as [u8; 0]);
 }
 
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
@@ -881,7 +974,7 @@ async fn should_create_personal_access_token() {
     )
     .await;
 
-    assert!(!token.token.is_empty());
+    assert_ne!(token.token, "");
 }
 
 #[tokio::test]
@@ -906,6 +999,42 @@ async fn should_refuse_personal_access_token_with_unparsable_expiry() {
         tokens.iter().all(|token| token.name != name),
         "A refused expiry must not create a token: {tokens:?}"
     );
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn given_cleaned_up_token_when_creating_it_again_should_issue_a_new_token() {
+    let harness = start_administration_mcp().await;
+    let mcp_client = harness.mcp_client().await.expect("MCP client required");
+    let name = "short_lived_token";
+    let create = json!({
+        "name": name,
+        "expiry": PersonalAccessTokenExpiry::ExpireDuration(IggyDuration::ONE_SECOND).to_string(),
+    });
+    let first: RawPersonalAccessToken = invoke(
+        &mcp_client,
+        "create_personal_access_token",
+        Some(create.clone()),
+    )
+    .await;
+    timeout(TOKEN_CLEANUP_TIMEOUT, async {
+        loop {
+            let tokens: Vec<PersonalAccessTokenInfo> =
+                invoke(&mcp_client, "get_personal_access_tokens", None).await;
+            if tokens.iter().all(|token| token.name != name) {
+                break;
+            }
+            sleep(TOKEN_CLEANUP_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("The cleaner did not remove the expired token in time");
+
+    let second: RawPersonalAccessToken =
+        invoke(&mcp_client, "create_personal_access_token", Some(create)).await;
+
+    assert_ne!(second.token, "");
+    assert_ne!(second.token, first.token);
 }
 
 #[tokio::test]
@@ -977,6 +1106,26 @@ async fn should_create_user() {
         UserStatus::Active,
         "A user created without `active` must be able to sign in"
     );
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn given_renamed_user_when_repeating_create_user_should_create_a_second_user() {
+    let harness = start_administration_mcp().await;
+    let mcp_client = harness.mcp_client().await.expect("MCP client required");
+    let create = json!({"username": "retried-user", "password": "secret"});
+    let first: UserInfoDetails = invoke(&mcp_client, "create_user", Some(create.clone())).await;
+    invoke_empty(
+        &mcp_client,
+        "update_user",
+        Some(json!({"user_id": first.id.to_string(), "username": "renamed-user"})),
+    )
+    .await;
+
+    let second: UserInfoDetails = invoke(&mcp_client, "create_user", Some(create)).await;
+
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.username, "retried-user");
 }
 
 #[tokio::test]
@@ -1117,12 +1266,6 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
     let messages: PolledMessages = invoke(&client, "poll_messages", Some(partition.clone())).await;
     assert_eq!(messages.messages.len(), 2, "Read-only polling must work");
 
-    let mut store = partition.clone();
-    store["offset"] = json!(1);
-    let mut auto_commit = partition.clone();
-    auto_commit["auto_commit"] = json!(true);
-    let mut next = partition.clone();
-    next["strategy"] = json!("next");
     let mut unexpected = Vec::new();
     for (method, mut arguments, permission) in [
         (
@@ -1134,20 +1277,6 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
             "delete_personal_access_token",
             json!({"name": seeds::names::PERSONAL_ACCESS_TOKEN}),
             "delete",
-        ),
-        ("store_consumer_offset", store, "update"),
-        ("delete_consumer_offset", partition.clone(), "delete"),
-        ("poll_messages", auto_commit, "update"),
-        ("poll_messages", next, "update"),
-        (
-            "resolve_operation",
-            json!({"operation_id": "1"}),
-            "write recovery",
-        ),
-        (
-            "abandon_operation",
-            json!({"operation_id": "1"}),
-            "write recovery",
         ),
     ] {
         let params = CallToolRequestParams::new(method.to_owned())
@@ -1167,8 +1296,57 @@ async fn should_reject_mutating_tools_with_read_only_permissions() {
     );
 
     let offset: Option<ConsumerOffsetInfo> =
-        invoke(&client, "get_consumer_offset", Some(partition)).await;
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
     assert_eq!(offset.expect("Seeded offset must remain").stored_offset, 0);
+
+    // The server's own consumer offsets need only read, as on the broker.
+    let mut store = partition.clone();
+    store["offset"] = json!(1);
+    invoke_empty(&client, "store_consumer_offset", Some(store)).await;
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
+    assert_eq!(offset.expect("Stored offset").stored_offset, 1);
+
+    invoke_empty(&client, "delete_consumer_offset", Some(partition.clone())).await;
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
+    assert!(offset.is_none(), "Deleted offset must be gone");
+
+    let mut auto_commit = partition.clone();
+    auto_commit["auto_commit"] = json!(true);
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(auto_commit)).await;
+    assert_eq!(messages.messages.len(), 2);
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition.clone())).await;
+    assert_eq!(offset.expect("Auto-committed offset").stored_offset, 1);
+
+    invoke_empty(&client, "delete_consumer_offset", Some(partition.clone())).await;
+    let mut next = partition.clone();
+    next["strategy"] = json!("next");
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(next)).await;
+    assert_eq!(messages.messages.len(), 2);
+    let offset: Option<ConsumerOffsetInfo> =
+        invoke(&client, "get_consumer_offset", Some(partition)).await;
+    assert_eq!(offset.expect("Next strategy offset").stored_offset, 1);
+
+    // Read starts offset writes, so it must also reach their recovery.
+    for method in ["resolve_operation", "abandon_operation"] {
+        let operation_id = u64::MAX.to_string();
+        let arguments = json!({"operation_id": operation_id});
+        let params = CallToolRequestParams::new(method.to_owned())
+            .with_arguments(arguments.as_object().expect("Tool arguments").clone());
+        let result = client.call_tool(params).await;
+        let Err(ServiceError::McpError(error)) = result else {
+            panic!("Expected an operation-not-retained error from {method}, got {result:?}");
+        };
+        assert_eq!(
+            error.data.expect("Recovery error data")["operation_id"],
+            operation_id,
+            "{method} must reach recovery with read permission, got {}",
+            error.message
+        );
+    }
+
     let tokens: Vec<PersonalAccessTokenInfo> =
         invoke(&client, "get_personal_access_tokens", None).await;
     assert_eq!(
@@ -1307,7 +1485,7 @@ async fn should_refuse_administration_tools_by_default(harness: &TestHarness) {
 }
 
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
-async fn should_refuse_send_messages_when_any_message_is_invalid(harness: &TestHarness) {
+async fn should_send_messages_with_empty_payload(harness: &TestHarness) {
     let client = harness.mcp_client().await.expect("MCP client required");
     let partition = json!({
         "stream_id": seeds::names::STREAM,
@@ -1316,15 +1494,48 @@ async fn should_refuse_send_messages_when_any_message_is_invalid(harness: &TestH
     });
     let mut send = partition.clone();
     send["partitioning"] = json!("partition");
-    send["messages"] = json!([{"payload": "valid"}, {"payload": ""}]);
+    send["messages"] = json!([{"payload": "valid"}, {"id": 7, "payload": ""}]);
+    invoke_empty(&client, "send_messages", Some(send)).await;
+
+    let mut poll = partition;
+    poll["offset"] = json!(1);
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(poll)).await;
+    let payloads: Vec<&[u8]> = messages
+        .messages
+        .iter()
+        .map(|message| message.payload.as_ref())
+        .collect();
+    assert_eq!(payloads, [b"valid".as_slice(), b"".as_slice()]);
+    assert_eq!(messages.messages[1].header.id, 7);
+    assert_eq!(messages.messages[1].header.payload_length, 0);
+}
+
+// rmcp refuses an HTTP request body over 4 MiB before any tool runs, far below
+// MAX_PAYLOAD_SIZE, so that limit is what refuses a large batch.
+#[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
+async fn should_refuse_send_messages_over_the_http_request_limit(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let partition = json!({
+        "stream_id": seeds::names::STREAM,
+        "topic_id": seeds::names::TOPIC,
+        "partition_id": 0,
+    });
+    let mut send = partition.clone();
+    send["partitioning"] = json!("partition");
+    let oversized = "a".repeat(4 * 1024 * 1024);
+    send["messages"] = json!([{"payload": "valid"}, {"payload": oversized}]);
     let params = CallToolRequestParams::new("send_messages".to_owned())
         .with_arguments(send.as_object().expect("Tool arguments").clone());
-    let result = client.call_tool(params).await;
 
+    let error = client
+        .call_tool(params)
+        .await
+        .expect_err("A request over 4 MiB must be refused");
     assert!(
-        matches!(&result, Err(ServiceError::McpError(_))),
-        "A batch with an empty payload must be refused, got {result:?}"
+        format!("{error:?}").contains("413"),
+        "Expected HTTP 413, got {error:?}"
     );
+    let client = harness.mcp_client().await.expect("MCP client required");
     let mut poll = partition;
     poll["offset"] = json!(1);
     let messages: PolledMessages = invoke(&client, "poll_messages", Some(poll)).await;

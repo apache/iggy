@@ -146,7 +146,9 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout uses client protocol 0.12.3, replica wire revision 6 and metadata snapshot format 21. Upgrade all replicas together. Moving from replica wire revision 4 or 5 alone preserves existing data directories. Upgrades from an incompatible storage format require fresh storage. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
+This checkout uses client protocol 0.12.5, replica wire revision 14 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrade all replicas together. Metadata snapshots use format 25 until the metadata activation barrier and format 26 after it.
+
+Moving from storage marker `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` preserves existing data directories, but an older build refuses them afterwards. Upgrades from an older storage marker require fresh storage. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
 
 ---
 
@@ -224,7 +226,7 @@ The CLI is on the image's `PATH`:
 docker exec -it iggy iggy -u iggy -p iggy stream list
 ```
 
-The `SYS_NICE` capability, the seccomp setting and the unlimited locked memory are required. The [Docker & Helm](https://iggy.apache.org/docs/server/docker) page explains why, and has a `docker-compose.yml` example and the Helm chart.
+The `SYS_NICE` capability, the seccomp setting and the unlimited locked memory are required. The [Docker guide](https://iggy.apache.org/docs/server/docker) explains why and includes a `docker-compose.yml` example. For Kubernetes, see [Helm Charts](https://iggy.apache.org/docs/server/helm).
 
 On operating systems other than Linux, Docker runs in a VM, so the container might run slower.
 
@@ -240,7 +242,7 @@ A Helm chart for the server and the Web UI is in [helm/charts/iggy](helm/charts/
 helm install iggy ./helm/charts/iggy --set server.image.tag=0.9.0
 ```
 
-See the chart [README](helm/charts/iggy/README.md) and the [Docker & Helm](https://iggy.apache.org/docs/server/docker) page for its settings.
+See the chart [README](helm/charts/iggy/README.md) and the [Helm Charts](https://iggy.apache.org/docs/server/helm) guide for its settings.
 
 ---
 

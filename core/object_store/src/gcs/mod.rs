@@ -23,6 +23,7 @@
 //! same condition as a header, but only the JSON API answers a missing
 //! bucket with a body on every call and lists from a start key.
 
+mod copy;
 pub mod credentials;
 mod json;
 
@@ -43,13 +44,14 @@ use url::Url;
 
 pub use credentials::{AccessToken, GcsAuth, SharedToken};
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEYS_PER_REQUEST, ObjectMeta,
     ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, StoredPart, SweptUploads, UserMetadata, validate_delete, validate_key,
+    PutOptions, PutOutcome, StoredPart, SweptUploads, UserMetadata, validate_delete, validate_key,
     validate_metadata, validate_prefix, validate_range,
 };
 use json::{ErrorBody, ObjectResource, UploadMetadata};
@@ -93,7 +95,9 @@ pub struct GcsConfig {
     /// The base URL of the JSON API, without a path: [`DEFAULT_ENDPOINT`],
     /// or the URL of an emulator, such as `http://localhost:4443`.
     pub endpoint: String,
+    /// The name of the bucket that holds the objects.
     pub bucket: String,
+    /// How each request is authorized.
     pub auth: GcsAuth,
 }
 
@@ -124,12 +128,17 @@ pub struct GcsStore {
     client: cyper::Client,
     /// `scheme://host[:port]` of every request.
     origin: String,
+    /// Whether the endpoint is a host of Google, so that a server-side copy
+    /// reaches every bucket of GCS.
+    google: bool,
     /// The bucket, encoded as a path segment.
     bucket_segment: String,
     bucket: String,
     auth: GcsAuth,
     /// Whether [`ObjectStore::parts_limits`] offers uploads in parts.
     uploads_in_parts: bool,
+    /// The token of each unfinished rewrite, for its retry to resume.
+    rewrites: RefCell<copy::RewriteTokens>,
 }
 
 /// One page of the versions of the objects under a prefix.
@@ -199,10 +208,12 @@ impl GcsStore {
         Ok(Self {
             client: crate::http::client(scheme)?,
             origin: format!("{scheme}://{authority}"),
+            google,
             bucket_segment: encode(&config.bucket),
             bucket: config.bucket,
             auth: config.auth,
             uploads_in_parts: google,
+            rewrites: RefCell::default(),
         })
     }
 
@@ -252,16 +263,15 @@ impl GcsStore {
     }
 
     /// The request of a put under `key`, but for the body.
-    fn upload(&self, key: &str, options: &PutOptions) -> Upload {
+    fn upload(&self, key: &str, options: &PutOptions) -> Result<Upload, ObjectStoreError> {
         let mut url = format!(
             "{}/upload/storage/v1/b/{}/o?uploadType=multipart&name={}",
             self.origin,
             self.bucket_segment,
             encode(key)
         );
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => url.push_str("&ifGenerationMatch=0"),
+        if let Some(generation) = put_generation(&options.mode)? {
+            let _: Option<()> = write!(url, "&ifGenerationMatch={generation}").ok();
         }
         let metadata = UploadMetadata {
             name: key,
@@ -277,12 +287,12 @@ impl GcsStore {
              --{boundary}\r\ncontent-type: application/octet-stream\r\n\r\n"
         );
         let tail = format!("\r\n--{boundary}--\r\n");
-        Upload {
+        Ok(Upload {
             url,
             content_type: format!("multipart/related; boundary={boundary}"),
             head: Bytes::from(head),
             tail: Bytes::from(tail),
-        }
+        })
     }
 
     /// The URL of one page of the objects under `prefix` from `start`, the
@@ -306,7 +316,7 @@ impl GcsStore {
         for (name, value) in parameters {
             if let Some(value) = value {
                 // Writing to a `String` cannot fail.
-                let _ = write!(url, "&{name}={}", encode(value));
+                let _: Option<()> = write!(url, "&{name}={}", encode(value)).ok();
             }
         }
         url
@@ -383,7 +393,7 @@ impl GcsStore {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let len = body.len();
-        let upload = self.upload(key, options);
+        let upload = self.upload(key, options)?;
         let content_length = upload.head.len() as u64 + len + upload.tail.len() as u64;
         let headers = [
             ("content-type", upload.content_type),
@@ -396,7 +406,7 @@ impl GcsStore {
             // without an error before the request goes out.
             let mut pieces = body.into_pieces();
             while let Some(piece) = pieces.next().await {
-                piece.map_err(ObjectStoreError::Body)?;
+                let _: Bytes = piece.map_err(ObjectStoreError::Body)?;
             }
             if options.crc32c.is_some_and(|expected| expected != 0) {
                 return Err(ObjectStoreError::ChecksumMismatch {
@@ -448,7 +458,24 @@ impl GcsStore {
         let (status, error) = read_failure(response).await;
         match self.failure(status, &error, &Subject::Object(key)) {
             ObjectStoreError::NotFound { .. } => Ok(()),
-            error => Err(error),
+            error @ (ObjectStoreError::PreconditionFailed { .. }
+            | ObjectStoreError::Throttled(_)
+            | ObjectStoreError::Unavailable(_)
+            | ObjectStoreError::Transport(_)
+            | ObjectStoreError::NotSent(_)
+            | ObjectStoreError::ChecksumMismatch { .. }
+            | ObjectStoreError::UploadConflict { .. }
+            | ObjectStoreError::Contended { .. }
+            | ObjectStoreError::Auth(_)
+            | ObjectStoreError::BucketNotFound(_)
+            | ObjectStoreError::Archived { .. }
+            | ObjectStoreError::Malformed(_)
+            | ObjectStoreError::InvalidRange { .. }
+            | ObjectStoreError::InvalidKey { .. }
+            | ObjectStoreError::InvalidRequest(_)
+            | ObjectStoreError::Unsupported(_)
+            | ObjectStoreError::ReadOnly { .. }
+            | ObjectStoreError::Body(_)) => Err(error),
         }
     }
 
@@ -527,9 +554,8 @@ impl GcsStore {
         subject: &str,
     ) -> Result<ObjectResource, ObjectStoreError> {
         let mut url = format!("{}/compose", self.object_url(destination));
-        match mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => url.push_str("?ifGenerationMatch=0"),
+        if let Some(generation) = put_generation(mode)? {
+            let _: Option<()> = write!(url, "?ifGenerationMatch={generation}").ok();
         }
         let body = compose_request(sources, metadata, crc32c);
         let headers = [("content-type", "application/json".to_owned())];
@@ -559,8 +585,38 @@ impl GcsStore {
         let (status, error) = read_failure(response).await;
         match self.failure(status, &error, &Subject::Object(key)) {
             ObjectStoreError::NotFound { .. } => Ok(()),
-            error => Err(error),
+            error @ (ObjectStoreError::PreconditionFailed { .. }
+            | ObjectStoreError::Throttled(_)
+            | ObjectStoreError::Unavailable(_)
+            | ObjectStoreError::Transport(_)
+            | ObjectStoreError::NotSent(_)
+            | ObjectStoreError::ChecksumMismatch { .. }
+            | ObjectStoreError::UploadConflict { .. }
+            | ObjectStoreError::Contended { .. }
+            | ObjectStoreError::Auth(_)
+            | ObjectStoreError::BucketNotFound(_)
+            | ObjectStoreError::Archived { .. }
+            | ObjectStoreError::Malformed(_)
+            | ObjectStoreError::InvalidRange { .. }
+            | ObjectStoreError::InvalidKey { .. }
+            | ObjectStoreError::InvalidRequest(_)
+            | ObjectStoreError::Unsupported(_)
+            | ObjectStoreError::ReadOnly { .. }
+            | ObjectStoreError::Body(_)) => Err(error),
         }
+    }
+}
+
+fn put_generation(mode: &PutMode) -> Result<Option<u64>, ObjectStoreError> {
+    match mode {
+        PutMode::Overwrite => Ok(None),
+        PutMode::IfAbsent => Ok(Some(0)),
+        PutMode::IfMatch(tag) => tag
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value != 0)
+            .map(Some)
+            .ok_or_else(|| ObjectStoreError::Malformed("invalid GCS object generation".to_owned())),
     }
 }
 
@@ -570,12 +626,17 @@ impl ObjectStore for GcsStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         let response = self.upload_object(key, body, options).await?;
-        // The store committed the object. Reading the answer lets the
-        // connection serve the next request.
-        let _ = response.bytes().await;
-        Ok(())
+        // The store committed the object, so an answer that does not read
+        // or parse must not fail the put. The etag of an object of this
+        // provider is its generation.
+        let etag = response.bytes().await.ok().and_then(|answer| {
+            json::parse_object(&answer)
+                .ok()
+                .map(|object| object.generation.to_string())
+        });
+        Ok(PutOutcome { etag })
     }
 
     async fn get_range(
@@ -593,7 +654,7 @@ impl ObjectStore for GcsStore {
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
-            self.head(key).await?;
+            let _: ObjectMeta = self.head(key).await?;
             return Err(invalid_range());
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
@@ -608,12 +669,12 @@ impl ObjectStore for GcsStore {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let (status, error) = read_failure(response).await;
+            let (failure_status, error) = read_failure(response).await;
             let subject = Subject::Range {
                 key,
                 range: range.clone(),
             };
-            return Err(self.failure(status, &error, &subject));
+            return Err(self.failure(failure_status, &error, &subject));
         }
         let etag = header_text(response.headers(), GENERATION_HEADER)?.to_owned();
         let size = match status {
@@ -683,7 +744,7 @@ impl ObjectStore for GcsStore {
             return Ok(outcome);
         }
         // Without a token, no request of the batch can go out.
-        self.authorization()?;
+        let _: Option<String> = self.authorization()?;
         let mut deletes = stream::iter(valid)
             .map(|key| async move { (key, self.delete_one(key).await) })
             .buffer_unordered(DELETE_CONCURRENCY);
@@ -740,6 +801,11 @@ impl ObjectStore for GcsStore {
     /// Sends nothing: the upload is the prefix of its temporary objects,
     /// named after the put id of `options`, or after a random id without
     /// one.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the checks and the random id run at the first poll, as in every async provider \
+                  call, not when the call builds its future"
+    )]
     async fn begin_parts(
         &self,
         key: &str,
@@ -900,6 +966,30 @@ impl ObjectStore for GcsStore {
                 upload.key
             ))),
         }
+    }
+
+    /// `objects.rewrite`, called again with its token until it is done.
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, &|| Ok(())).await
+    }
+
+    /// Asks `admits` before each call of the rewrite, as one copy can take
+    /// several.
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, admits).await
     }
 
     /// Deletes every version of the temporary objects of the upload, also
@@ -1139,8 +1229,11 @@ fn classify(
         404 => ObjectStoreError::NotFound { key: key() },
         412 if subject.key().is_some() => ObjectStoreError::PreconditionFailed { key: key() },
         416 => match subject {
-            Subject::Range { key, range } => ObjectStoreError::InvalidRange {
-                key: (*key).to_owned(),
+            Subject::Range {
+                key: range_key,
+                range,
+            } => ObjectStoreError::InvalidRange {
+                key: (*range_key).to_owned(),
                 start: range.start,
                 end: range.end,
             },
@@ -1221,6 +1314,13 @@ fn content_range_size(headers: &HeaderMap) -> Result<u64, ObjectStoreError> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
@@ -1492,6 +1592,23 @@ mod tests {
     }
 
     #[test]
+    fn given_an_etag_when_building_the_upload_should_ask_for_that_generation() {
+        let store = GcsStore::new(config(DEFAULT_ENDPOINT)).unwrap();
+        let options = PutOptions {
+            mode: PutMode::IfMatch("1700000000000042".to_owned()),
+            ..PutOptions::default()
+        };
+
+        let replace = store.upload("iggy/a", &options).unwrap();
+
+        assert_eq!(
+            replace.url,
+            "https://storage.googleapis.com/upload/storage/v1/b/segments/o\
+             ?uploadType=multipart&name=iggy%2Fa&ifGenerationMatch=1700000000000042"
+        );
+    }
+
+    #[test]
     fn given_put_options_when_building_the_upload_should_ask_for_a_create_with_the_crc32c() {
         let store = GcsStore::new(config(DEFAULT_ENDPOINT)).unwrap();
         let options = PutOptions {
@@ -1501,8 +1618,24 @@ mod tests {
             ..PutOptions::default()
         };
 
-        let create = store.upload("iggy/a b", &options);
-        let overwrite = store.upload("iggy/a b", &PutOptions::default());
+        let create = store.upload("iggy/a b", &options).unwrap();
+        let matching = |tag: &str| {
+            store.upload(
+                "iggy/a b",
+                &PutOptions {
+                    mode: PutMode::IfMatch(tag.to_owned()),
+                    ..PutOptions::default()
+                },
+            )
+        };
+        assert!(
+            matching("42")
+                .unwrap()
+                .url
+                .ends_with("&ifGenerationMatch=42")
+        );
+        assert!(matching("0").is_err());
+        let overwrite = store.upload("iggy/a b", &PutOptions::default()).unwrap();
 
         assert_eq!(
             create.url,
@@ -1875,7 +2008,7 @@ mod tests {
         );
     }
 
-    fn put_to(endpoint: &str) -> Result<(), ObjectStoreError> {
+    fn put_to(endpoint: &str) -> Result<PutOutcome, ObjectStoreError> {
         let store = GcsStore::new(config(endpoint)).unwrap();
         let options = PutOptions {
             mode: PutMode::IfAbsent,
@@ -2451,9 +2584,60 @@ mod tests {
                 ObjectStoreError::InvalidKey { .. } => Self::InvalidKey,
                 ObjectStoreError::Auth(_) => Self::Auth,
                 ObjectStoreError::Unavailable(_) => Self::Unavailable,
-                _ => Self::Other,
+                ObjectStoreError::NotFound { .. }
+                | ObjectStoreError::PreconditionFailed { .. }
+                | ObjectStoreError::Throttled(_)
+                | ObjectStoreError::Transport(_)
+                | ObjectStoreError::NotSent(_)
+                | ObjectStoreError::ChecksumMismatch { .. }
+                | ObjectStoreError::UploadConflict { .. }
+                | ObjectStoreError::Contended { .. }
+                | ObjectStoreError::BucketNotFound(_)
+                | ObjectStoreError::Archived { .. }
+                | ObjectStoreError::Malformed(_)
+                | ObjectStoreError::InvalidRange { .. }
+                | ObjectStoreError::InvalidRequest(_)
+                | ObjectStoreError::Unsupported(_)
+                | ObjectStoreError::ReadOnly { .. }
+                | ObjectStoreError::Body(_) => Self::Other,
             }
         }
+    }
+
+    /// The etag a put returns is the generation of the object it stored, as
+    /// a ranged read reports it. An answer that names no generation still
+    /// stored the object, and the put says it knows no etag.
+    #[test]
+    fn given_an_answer_to_a_put_when_putting_should_return_the_generation_as_the_etag() {
+        let fake = FakeGcs::start(|request| {
+            if request.target.contains("ifGenerationMatch") {
+                (200, br#"{"name":"a/b"}"#.to_vec())
+            } else {
+                (
+                    200,
+                    br#"{"name":"a/b","size":"5","generation":"1700000000000042",
+                        "timeCreated":"2026-10-28T00:00:00Z"}"#
+                        .to_vec(),
+                )
+            }
+        });
+        let store = fake.store(GcsAuth::Anonymous);
+        let if_absent = PutOptions {
+            mode: PutMode::IfAbsent,
+            ..PutOptions::default()
+        };
+        let runtime = crate::contract::shard_runtime();
+
+        let stored = runtime.block_on(store.put(
+            "a/b",
+            PutBody::from_bytes("bytes"),
+            &PutOptions::default(),
+        ));
+        let without_generation =
+            runtime.block_on(store.put("a/b", PutBody::from_bytes("bytes"), &if_absent));
+
+        assert_eq!(stored.unwrap(), PutOutcome::with_etag("1700000000000042"));
+        assert_eq!(without_generation.unwrap(), PutOutcome { etag: None });
     }
 
     #[test]

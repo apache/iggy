@@ -208,7 +208,7 @@ async fn wait_for_acked_readable(
     let stream = Identifier::named(STREAM_NAME).unwrap();
     let topic = Identifier::named(TOPIC_NAME).unwrap();
     let deadline = tokio::time::Instant::now() + budget;
-    let want = acked.len() as u32 + 16;
+    let want = u32::try_from(acked.len()).unwrap() + 16;
     let mut state;
     loop {
         match client
@@ -432,7 +432,7 @@ async fn given_committed_sends_when_a_backup_is_killed_and_restarts_should_prese
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
     // Stop the cluster so every segment is at rest before the byte compare.
@@ -669,7 +669,7 @@ async fn given_replicated_eager_flush_topic_when_the_whole_cluster_is_killed_sho
     wait_for_acked_readable(&client, &expected, CONVERGE_TIMEOUT)
         .await
         .unwrap_or_else(|state| panic!("the partition should serve after the restart: {state}"));
-    let readable = poll_from_start(&client, acked.len() as u32 + 16).await;
+    let readable = poll_from_start(&client, u32::try_from(acked.len()).unwrap() + 16).await;
     assert_eq!(
         readable, expected,
         "a whole-cluster SIGKILL must keep every ack, also the {unpublished} past the published \
@@ -804,7 +804,7 @@ async fn given_persisted_topic_when_backup_misses_writes_should_repair_before_du
         .unwrap();
 }
 
-/// Every replica is SIGKILLed and restarted in turn while writes continue, each
+/// Every replica is `SIGKILLed` and restarted in turn while writes continue, each
 /// missing more ops than one repair chunk. A restarted replica holds back entries
 /// above its recovered commit point until the view's log proves them, so repair has to walk that
 /// window chunk by chunk before the replica can ack again, and the next kill
@@ -867,7 +867,7 @@ async fn given_persisted_topic_when_every_replica_is_killed_in_turn_should_prese
     let data_paths: Vec<PathBuf> = harness
         .all_servers()
         .iter()
-        .map(|server| server.data_path())
+        .map(integration::harness::ServerHandle::data_path)
         .collect();
     disk::wait_for_log_convergence(&data_paths).await;
 }
@@ -925,22 +925,20 @@ async fn given_all_replicas_checkpointed_when_restarted_should_elect_and_extend_
                 "streams/{}/topics/{}/partitions/0",
                 stream_details.id, topic_details.id
             ));
-            std::fs::read_dir(directory).ok().is_some_and(|entries| {
+            std::fs::read_dir(directory).is_ok_and(|entries| {
                 entries.flatten().any(|entry| {
                     entry.file_name().to_string_lossy().starts_with("prepares-")
-                        && std::fs::read(entry.path().join("frontier"))
-                            .ok()
-                            .is_some_and(|bytes| {
-                                // The frontier alternates two slots, so scan
-                                // both: a slot only ever holds a state that was
-                                // published, and the checkpoint never goes
-                                // backwards, so either copy naming op 2 proves
-                                // this replica reached it.
-                                bytes.as_chunks::<4096>().0.iter().any(|slot| {
-                                    u64::from_le_bytes(slot[48..56].try_into().unwrap()) == 2
-                                        && u64::from_le_bytes(slot[72..80].try_into().unwrap()) == 2
-                                })
+                        && std::fs::read(entry.path().join("frontier")).is_ok_and(|bytes| {
+                            // The frontier alternates two slots, so scan
+                            // both: a slot only ever holds a state that was
+                            // published, and the checkpoint never goes
+                            // backwards, so either copy naming op 2 proves
+                            // this replica reached it.
+                            bytes.as_chunks::<4096>().0.iter().any(|slot| {
+                                u64::from_le_bytes(slot[48..56].try_into().unwrap()) == 2
+                                    && u64::from_le_bytes(slot[72..80].try_into().unwrap()) == 2
                             })
+                        })
                 })
             })
         });
@@ -1133,8 +1131,14 @@ async fn verify_transferred_quorum(
     topic: &Identifier,
 ) {
     harness.kill_cluster().unwrap();
-    harness.restart_node(1).unwrap();
-    harness.restart_node(2).unwrap();
+    // Every voter returns, but the donor holds no copy of the partition.
+    std::fs::remove_dir_all(harness.node(0).data_path().join(format!(
+        "streams/{}/topics/{}/partitions/0",
+        stream.get_u32_value().unwrap(),
+        topic.get_u32_value().unwrap()
+    )))
+    .unwrap();
+    harness.restart_cluster().await.unwrap();
     let _ = wait_until_cluster_serves(harness, &[1, 2], CONVERGE_TIMEOUT).await;
     let clients = [
         harness.root_client_for_node(1).await.unwrap(),
@@ -1176,7 +1180,7 @@ async fn verify_transferred_quorum(
 ///
 /// Covering the real contract needs a fault that discards unsynced pages:
 /// either the deterministic simulator (drop the persisted-topic assert in
-/// `core/shard/src/lib.rs` and route partition storage through
+/// `core/shard/src/partition_targets.rs` and route partition storage through
 /// `DurableStorage`) or `dm-log-writes` / `dm-flakey --drop_writes` under the
 /// data directory.
 #[test]

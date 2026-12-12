@@ -28,6 +28,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case updateResource = 16
     case getMetadataChanges = 17
     case retireGeoOrigin = 18
+    case getClusterIdentity = 19
     case getMe = 20
     case getClient = 21
     case getClients = 22
@@ -55,10 +56,12 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     // 107 was wait_for_messages and must never be reused.
     case cancelDeferredRequest = 108
     case fetchMessages = 109
+    case getPartitionEpochRoute = 110
     case getConsumerOffset = 120
     case storeConsumerOffset = 121
     case deleteConsumerOffset = 122
     // 123 and 124 are retired and must never be reused.
+    case getGeoPositions = 125
     case getStream = 200
     case getStreams = 201
     case createStream = 202
@@ -72,6 +75,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case createPartitions = 402
     case deletePartitions = 403
     case getPartitions = 404
+    case getShadowPartition = 405
     case deleteSegments = 503
     case getConsumerGroup = 600
     case getConsumerGroups = 601
@@ -80,6 +84,9 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case joinConsumerGroup = 604
     case leaveConsumerGroup = 605
     case syncConsumerGroup = 606
+    case getClusterMembers = 700
+    case getClusterOperation = 701
+    case manageCluster = 702
 
     /// Human-readable name, identical to the Rust dispatch table.
     public var name: String {
@@ -93,6 +100,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .updateResource: "resource.update"
         case .getMetadataChanges: "metadata.changes"
         case .retireGeoOrigin: "geo.retire_origin"
+        case .getClusterIdentity: "cluster.identity"
         case .getMe: "me"
         case .getClient: "client.get"
         case .getClients: "client.list"
@@ -113,12 +121,14 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .pollMessages: "message.poll"
         case .sendMessages: "message.send"
         case .getPartitionRoute: "partition.route"
+        case .getPartitionEpochRoute: "partition.epoch_route"
         case .pollMessagesDeferred: "message.poll_deferred"
         case .cancelDeferredRequest: "message.cancel_deferred"
         case .fetchMessages: "message.fetch"
         case .getConsumerOffset: "consumer_offset.get"
         case .storeConsumerOffset: "consumer_offset.store"
         case .deleteConsumerOffset: "consumer_offset.delete"
+        case .getGeoPositions: "consumer_offset.geo_positions"
         case .getStream: "stream.get"
         case .getStreams: "stream.list"
         case .createStream: "stream.create"
@@ -130,6 +140,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .createPartitions: "partition.create"
         case .deletePartitions: "partition.delete"
         case .getPartitions: "partition.list"
+        case .getShadowPartition: "partition.shadow"
         case .deleteSegments: "segment.delete"
         case .getConsumerGroup: "consumer_group.get"
         case .getConsumerGroups: "consumer_group.list"
@@ -138,6 +149,9 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .joinConsumerGroup: "consumer_group.join"
         case .leaveConsumerGroup: "consumer_group.leave"
         case .syncConsumerGroup: "consumer_group.sync"
+        case .getClusterMembers: "cluster.members"
+        case .getClusterOperation: "cluster.operation"
+        case .manageCluster: "cluster.manage"
         }
     }
 

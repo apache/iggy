@@ -275,8 +275,22 @@ struct IggyMessageTests {
         #expect(try IggyMessage("hello", userHeaders: [:]).rawUserHeaders == nil)
     }
 
+    @Test func anEmptyPayloadBuildsWithAndWithoutUserHeaders() throws {
+        let bare = try IggyMessage(payload: [])
+        #expect(bare.payload.isEmpty)
+        #expect(bare.rawUserHeaders == nil)
+        #expect(bare.description == "[0] ID:0 ''")
+        #expect(try IggyMessage(String("")).payload.isEmpty)
+        let literal: IggyMessage = ""
+        #expect(literal.payload.isEmpty)
+
+        let headers: UserHeaders = ["trace-id": "abc"]
+        let signal = try IggyMessage(payload: [], userHeaders: headers)
+        #expect(signal.payload.isEmpty)
+        #expect(signal.userHeaders == headers)
+    }
+
     @Test func limitsAreEnforced() {
-        #expect(throws: IggyError(.invalidMessagePayloadLength)) { try IggyMessage(payload: []) }
         #expect(throws: IggyError(.tooBigMessagePayload)) {
             try IggyMessage(payload: [UInt8](repeating: 0, count: IggyMessage.maxPayloadSize + 1))
         }
@@ -566,9 +580,10 @@ struct TopicOptionsTests {
         #expect(explicit.localRetentionSize == .bytes(1 << 20))
     }
 
-    /// The type and mode travel as the server's canonical names. Both are
-    /// fixed at create, so an update refuses a reset before anything is sent.
-    @Test func topicTypeAndGeoModeAreCreateOnly() throws {
+    /// The type and mode travel as the server's canonical names. The type is
+    /// fixed at create and the mode is never reset, so an update refuses a
+    /// reset of either before anything is sent.
+    @Test func topicTypeAndGeoModeAreNeverReset() throws {
         let typeKey = TopicOptionKey.topicType.rawValue
         let modeKey = TopicOptionKey.geoMode.rawValue
         let defaults = try TopicCreateOptions().toResourceOptions()
@@ -579,9 +594,10 @@ struct TopicOptionsTests {
         #expect(geo[modeKey] == .explicit("geo_tiered"))
         #expect(try TopicCreateOptions(topicType: .normal).toResourceOptions()[typeKey] == .explicit("normal"))
         #expect(try TopicCreateOptions(topicType: .geo, geoMode: .geo).toResourceOptions()[modeKey] == .explicit("geo"))
-        for key in [TopicOptionKey.topicType, .geoMode] {
-            #expect(throws: IggyError(.optionNotUpdatable)) { try TopicUpdateOptions(reset: [key]).toPatch() }
-        }
+        #expect(try TopicCreateOptions(topicType: .geo, geoMode: .geoLink).toResourceOptions()[modeKey] == .explicit("geo_link"))
+        #expect(GeoMode.allCases.map(\.rawValue) == ["geo", "geo_tiered", "geo_link"])
+        #expect(throws: IggyError(.optionNotUpdatable)) { try TopicUpdateOptions(reset: [.topicType]).toPatch() }
+        #expect(throws: IggyError(.optionNotResettable)) { try TopicUpdateOptions(reset: [.geoMode]).toPatch() }
     }
 
     /// The durations of a geo topic travel as whole microseconds. Zero is a

@@ -25,7 +25,7 @@ use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::individual_metrics::BenchmarkIndividualMetrics;
 use iggy::prelude::IggyError;
 use std::sync::Arc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::info;
 
 pub struct PinnedConsumerBenchmark {
@@ -55,7 +55,7 @@ impl Benchmarkable for PinnedConsumerBenchmark {
         let warmup = BenchmarkWarmup::start(args.warmup_time());
         let futures = build_consumer_futures(cf, &args, warmup);
         for fut in futures {
-            tasks.spawn(fut);
+            let _: AbortHandle = tasks.spawn(fut);
         }
 
         Ok(tasks)

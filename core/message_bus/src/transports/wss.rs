@@ -97,6 +97,8 @@ pub struct WssTransportConn {
 }
 
 impl WssTransportConn {
+    /// A server-role connection on an accepted socket. The TLS accept and
+    /// the WebSocket upgrade run when the connection starts.
     #[must_use]
     pub fn new_server(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Self {
         Self {
@@ -108,6 +110,8 @@ impl WssTransportConn {
         }
     }
 
+    /// A client-role connection on a dialed socket. The TLS connect to
+    /// `server_name` and the WebSocket upgrade run when the connection starts.
     #[must_use]
     pub fn new_client(
         stream: TcpStream,
@@ -155,7 +159,6 @@ impl WssTransportConn {
 }
 
 impl TransportConn for WssTransportConn {
-    #[allow(clippy::future_not_send)]
     async fn run(self, ctx: ActorContext) {
         let label = ctx.label;
         let peer = ctx.peer.clone();
@@ -253,7 +256,6 @@ impl TransportConn for WssTransportConn {
 
 /// Run the role-specific rustls handshake on `stream` and return the
 /// encrypted [`TlsStream`].
-#[allow(clippy::future_not_send)]
 async fn tls_handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
     match role {
         TlsRole::Server(cfg) => TlsAcceptor::from(cfg).accept(stream).await,
@@ -276,7 +278,6 @@ async fn tls_handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsS
 ///
 /// Client: sends an Upgrade request to `wss://localhost/`, validates
 /// the 101 response.
-#[allow(clippy::future_not_send)]
 async fn ws_handshake(
     tls_stream: TlsStream<TcpStream>,
     is_server: bool,
@@ -330,7 +331,6 @@ enum PumpAction {
 
 /// Drive the WSS connection until shutdown, peer Close, or an
 /// unrecoverable error.
-#[allow(clippy::future_not_send)]
 async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
     let ActorContext {
         in_tx,
@@ -385,10 +385,11 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
                     .iter_mut()
                     .filter_map(BusMessage::take_write_receipt)
                     .collect();
-                // `drain(..)` consumes the batch in FIFO order while
-                // preserving the Vec's allocation for the next
-                // iteration; `into_iter()` would move the buffer out.
-                #[allow(clippy::iter_with_drain)]
+                #[expect(
+                    clippy::iter_with_drain,
+                    reason = "`drain(..)` consumes the batch in FIFO order and keeps its allocation \
+                              for the next round; `into_iter` would move the buffer out"
+                )]
                 // One WS frame per message: tungstenite takes a single payload
                 // buffer, so a multi-fragment frame is joined here (the only
                 // record copy left on this plane; single-fragment frames move).
@@ -448,7 +449,6 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
 /// the stream. Bounded by `close_grace`; on timeout the OS sends RST.
 ///
 /// Shutdown is a transaction (no `select!` racing against the token).
-#[allow(clippy::future_not_send)]
 async fn drive_close(
     ws: &mut WebSocketStream<TcpStream>,
     close_grace: Duration,
@@ -467,9 +467,10 @@ async fn drive_close(
     // mid-elapse the function returns early and Drop closes whatever
     // remains.
     if compio::time::timeout(close_grace, async {
-        let _ = ws.close(None).await;
-        let _ = ws.flush().await;
-        let _ = ws.get_mut().shutdown().await;
+        // Best effort: a peer that is gone cannot take the close frame.
+        let _: Option<()> = ws.close(None).await.ok();
+        let _: Option<()> = ws.flush().await.ok();
+        let _: Option<()> = ws.get_mut().shutdown().await.ok();
     })
     .await
     .is_err()
@@ -484,10 +485,19 @@ async fn drive_close(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::framing;
     use crate::lifecycle::Shutdown;
+    use crate::transports::batch_test_support::{
+        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+    };
     use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
     use async_channel::{Receiver, Sender, bounded};
     use compio::net::TcpListener;
@@ -496,7 +506,9 @@ mod tests {
     use server_common::MESSAGE_ALIGN;
     use server_common::Message;
     use server_common::iobuf::Frozen;
+    use server_common::tracing_capture::logged_events_while;
     use std::net::SocketAddr;
+    use std::os::fd::AsRawFd;
     use std::sync::OnceLock;
 
     fn ensure_provider() {
@@ -534,7 +546,6 @@ mod tests {
         )
     }
 
-    #[allow(clippy::future_not_send)]
     async fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let server_addr: SocketAddr = listener.local_addr().expect("local_addr");
@@ -545,7 +556,7 @@ mod tests {
         (client_res.expect("connect"), server)
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(HEADER_SIZE)
             .transmute_header(|_, h: &mut GenericHeader| {
@@ -555,17 +566,15 @@ mod tests {
             .into_frozen()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
         Message::<GenericHeader>::new(total_size)
             .transmute_header(|_, h: &mut GenericHeader| {
                 h.command = command;
-                h.size = total_size as u32;
+                h.size = u32::try_from(total_size).expect("test frame size fits u32");
             })
             .into_frozen()
     }
 
-    #[allow(clippy::future_not_send)]
     fn drive(
         conn: WssTransportConn,
     ) -> (
@@ -577,7 +586,6 @@ mod tests {
         drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
     }
 
-    #[allow(clippy::future_not_send)]
     fn drive_with_cap(
         conn: WssTransportConn,
         max_message_size: usize,
@@ -605,7 +613,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn wss_loopback_round_trip_with_self_signed_cert() {
         let (server_config, cert_chain) = server_cfg();
         let client_config = client_cfg_trusting(&cert_chain);
@@ -645,7 +652,47 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
+    async fn given_server_conn_when_shut_down_should_send_a_close_frame() {
+        let (server_config, cert_chain) = server_cfg();
+        let (client_stream, server_stream) = connected_pair().await;
+        let (_server_out, server_in, server_shutdown, server_handle) =
+            drive(WssTransportConn::new_server(server_stream, server_config));
+        let role = TlsRole::Client {
+            config: client_cfg_trusting(&cert_chain),
+            server_name: "localhost".try_into().expect("server name"),
+        };
+        let tls = tls_handshake(role, client_stream)
+            .await
+            .expect("client tls handshake");
+        let mut client_ws = ws_handshake(tls, false, "localhost", WebSocketConfig::default())
+            .await
+            .expect("client upgrade");
+        // A frame through proves the server left its handshake, which a
+        // shutdown abandons without a close.
+        client_ws
+            .send(WsMessage::Binary(Bytes::from_owner(header_only(
+                Command::Request,
+            ))))
+            .await
+            .expect("client send");
+        compio::time::timeout(Duration::from_secs(5), server_in.recv())
+            .await
+            .expect("server recv within 5 s")
+            .expect("server frame");
+
+        server_shutdown.trigger();
+        compio::time::timeout(Duration::from_secs(5), server_handle)
+            .await
+            .expect("server exits within 5 s")
+            .expect("server task does not panic");
+
+        let closing = compio::time::timeout(Duration::from_secs(5), client_ws.read())
+            .await
+            .expect("client read within 5 s");
+        assert!(matches!(closing, Ok(WsMessage::Close(_))), "{closing:?}");
+    }
+
+    #[compio::test]
     async fn wss_large_frame_round_trip() {
         const BODY_SIZE: usize = 1024 * 1024;
         let total = HEADER_SIZE + BODY_SIZE;
@@ -679,7 +726,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn wss_rejects_oversize_against_custom_cap() {
         const CUSTOM_CAP: usize = HEADER_SIZE + 1024;
         const OVER_CAP: usize = HEADER_SIZE + 64 * 1024;
@@ -716,5 +762,54 @@ mod tests {
         );
 
         let _ = compio::time::timeout(Duration::from_secs(2), client_handle).await;
+    }
+
+    #[test]
+    fn given_a_peer_label_when_building_the_upgrade_request_should_keep_only_a_hostname() {
+        for (peer, uri) in [
+            ("node-1.example:8090", "wss://node-1.example:8090/"),
+            ("10.0.0.7", "wss://10.0.0.7/"),
+            ("", "wss://localhost/"),
+            ("replica_2", "wss://localhost/"),
+            ("client 7", "wss://localhost/"),
+        ] {
+            let request = client_request(peer).expect("upgrade request");
+            assert_eq!(request.uri().to_string(), uri, "peer {peer:?}");
+        }
+    }
+
+    #[compio::test]
+    async fn given_more_queued_frames_than_max_batch_when_a_send_fails_should_report_one_full_batch()
+     {
+        let (server_config, cert_chain) = server_cfg();
+        let client_role = TlsRole::Client {
+            config: client_cfg_trusting(&cert_chain),
+            server_name: "localhost".try_into().expect("server name"),
+        };
+        let (client_stream, server_stream) = connected_pair().await;
+        let server_fd = server_stream.as_raw_fd();
+        let client = async {
+            let tls = tls_handshake(client_role, client_stream)
+                .await
+                .expect("client tls handshake");
+            ws_handshake(tls, false, "localhost", WebSocketConfig::default())
+                .await
+                .expect("client upgrade")
+        };
+        let server = async {
+            let tls = tls_handshake(TlsRole::Server(server_config), server_stream)
+                .await
+                .expect("server tls handshake");
+            ws_handshake(tls, true, "localhost", WebSocketConfig::default())
+                .await
+                .expect("server upgrade")
+        };
+        let (_client_ws, mut server_ws) = futures::join!(client, server);
+        shut_down_writes(server_fd);
+
+        let ((), events) =
+            logged_events_while(run_pump(&mut server_ws, context_with_queued_frames())).await;
+
+        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
     }
 }

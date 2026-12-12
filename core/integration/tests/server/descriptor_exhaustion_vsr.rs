@@ -139,72 +139,11 @@ async fn stop_on_offset_write_without_descriptor(harness: &mut TestHarness, writ
         .expect("send messages");
     let frontier = partition_frontier(harness.server(), stream.id, topic.id);
     let before = std::fs::read(&frontier).expect("read the WAL frontier after sending");
-    assert_eq!(
-        before.len(),
-        WAL_FRONTIER_SLOTS * PARTITION_WAL_BLOCK_SIZE,
-        "unexpected partition WAL frontier size"
-    );
-    assert!(
-        before
-            .as_chunks::<PARTITION_WAL_BLOCK_SIZE>()
-            .0
-            .iter()
-            .all(|slot| {
-                assert_eq!(
-                    &slot[..WAL_FRONTIER_MAGIC.len()],
-                    WAL_FRONTIER_MAGIC,
-                    "unsupported partition WAL frontier format"
-                );
-                u64::from_le_bytes(
-                    slot[WAL_HEAD_OFFSET..WAL_HEAD_OFFSET + size_of::<u64>()]
-                        .try_into()
-                        .expect("WAL head field"),
-                ) == 0
-            }),
-        "Replicated acknowledgements must leave the messages outside the durable WAL frontier"
-    );
+    assert_frontier_holds_no_message(&before);
 
     let held = fill_descriptor_table(harness.server().http_addr().expect("HTTP listener")).await;
     harness.server_mut().expect_exit();
-    for consumer_id in 1..=WRITE_ATTEMPTS {
-        let consumer =
-            Consumer::new(Identifier::numeric(consumer_id).expect("consumer identifier"));
-        let written = match write {
-            OffsetWrite::Store => timeout(
-                WRITE_TIMEOUT,
-                client.store_consumer_offset(
-                    &consumer,
-                    &stream_id,
-                    &topic_id,
-                    Some(PARTITION_ID),
-                    0,
-                ),
-            )
-            .await
-            .is_ok_and(|stored| stored.is_ok()),
-            OffsetWrite::AutoCommitPoll => timeout(
-                WRITE_TIMEOUT,
-                client.poll_messages(
-                    &stream_id,
-                    &topic_id,
-                    PARTITION_ID,
-                    &consumer,
-                    &PollingStrategy::offset(0),
-                    PollOptions {
-                        count: 1,
-                        commit: CommitPolicy::OnRead,
-                        ..PollOptions::default()
-                    },
-                ),
-            )
-            .await
-            .is_ok_and(|polled| polled.is_ok()),
-        };
-        if !written {
-            break;
-        }
-        sleep(WRITE_PAUSE).await;
-    }
+    write_offsets_until_refused(&client, &stream_id, &topic_id, write).await;
     let status = harness
         .server_mut()
         .wait_for_exit(EXIT_TIMEOUT)
@@ -252,6 +191,76 @@ async fn stop_on_offset_write_without_descriptor(harness: &mut TestHarness, writ
         PAYLOADS.map(str::as_bytes),
         "the restart must serve the flushed messages"
     );
+}
+
+/// Every slot of the WAL frontier still names head offset 0.
+fn assert_frontier_holds_no_message(before: &[u8]) {
+    assert_eq!(
+        before.len(),
+        WAL_FRONTIER_SLOTS * PARTITION_WAL_BLOCK_SIZE,
+        "unexpected partition WAL frontier size"
+    );
+    assert!(
+        before
+            .as_chunks::<PARTITION_WAL_BLOCK_SIZE>()
+            .0
+            .iter()
+            .all(|slot| {
+                assert_eq!(
+                    &slot[..WAL_FRONTIER_MAGIC.len()],
+                    WAL_FRONTIER_MAGIC,
+                    "unsupported partition WAL frontier format"
+                );
+                u64::from_le_bytes(
+                    slot[WAL_HEAD_OFFSET..WAL_HEAD_OFFSET + size_of::<u64>()]
+                        .try_into()
+                        .expect("WAL head field"),
+                ) == 0
+            }),
+        "Replicated acknowledgements must leave the messages outside the durable WAL frontier"
+    );
+}
+
+/// Writes offsets for new consumers until a write fails or times out.
+async fn write_offsets_until_refused(
+    client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    write: OffsetWrite,
+) {
+    for consumer_id in 1..=WRITE_ATTEMPTS {
+        let consumer =
+            Consumer::new(Identifier::numeric(consumer_id).expect("consumer identifier"));
+        let written = match write {
+            OffsetWrite::Store => timeout(
+                WRITE_TIMEOUT,
+                client.store_consumer_offset(&consumer, stream_id, topic_id, Some(PARTITION_ID), 0),
+            )
+            .await
+            .is_ok_and(|stored| stored.is_ok()),
+            OffsetWrite::AutoCommitPoll => timeout(
+                WRITE_TIMEOUT,
+                client.poll_messages(
+                    stream_id,
+                    topic_id,
+                    PARTITION_ID,
+                    &consumer,
+                    &PollingStrategy::offset(0),
+                    PollOptions {
+                        count: 1,
+                        commit: CommitPolicy::OnRead,
+                        ..PollOptions::default()
+                    },
+                ),
+            )
+            .await
+            .is_ok_and(|polled| polled.is_ok()),
+        };
+        if !written {
+            break;
+        }
+        sleep(WRITE_PAUSE).await;
+    }
 }
 
 /// Idle sockets to the HTTP listener, which serves them on the accepting

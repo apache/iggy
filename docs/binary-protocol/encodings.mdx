@@ -13,6 +13,20 @@ Length-prefixed UTF-8 string, used for stream, topic, group, user, and token nam
 [length: u8][value: UTF-8, 1-255 bytes]
 ```
 
+## Page block
+
+List requests end with the following fields in order. Integers use little-endian encoding.
+
+| Field | Encoding |
+| --- | --- |
+| Order | One byte, 0 for ID or 1 for creation order |
+| Descending | One byte, 0 for ascending or 1 for descending |
+| Limit | A `u32` from 1 through 1,000. The client default is 100. |
+| Cursor | One length byte followed by that many bytes. Zero starts the first page. |
+| Name filter | One length byte followed by that many UTF-8 bytes. Zero disables the filter. |
+
+An ID cursor is 9 bytes, kind 1 followed by a `u64` ID. A creation cursor is 17 bytes, kind 2 followed by the `u64` creation timestamp and `u64` ID. Use the cursor returned by the preceding page with the same order.
+
 ## Identifier
 
 Polymorphic identifier of a stream, topic, user, or consumer group:

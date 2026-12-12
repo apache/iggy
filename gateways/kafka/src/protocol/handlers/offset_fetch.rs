@@ -56,7 +56,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, offset_deadline, offset_refusal_cause, respond_or_close,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_OFFSET_FETCH,
     min_version: 1,
     max_version: 9,
@@ -188,6 +188,7 @@ impl PartitionAnswer {
     }
 }
 
+/// Answers one `OffsetFetch` request: the committed offsets of each named group, read from Iggy.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -343,19 +344,19 @@ fn unlogged(
         .collect()
 }
 
-/// The answer to `topics`, in request order: the next of `read` for each partition that Iggy
+/// The answer to `topics`, in request order: the next of `iggy_reads` for each partition that Iggy
 /// answers, which reads [`unlogged`] in that order, else the log's.
 fn merged(
     topics: &[(TopicName, Vec<i32>)],
     logged: &GroupOffsets,
     geo: &HashSet<String>,
-    read: Vec<TopicAnswer>,
+    iggy_reads: Vec<TopicAnswer>,
 ) -> Vec<TopicAnswer> {
     topics
         .iter()
-        .zip(read)
-        .map(|((name, indexes), read)| {
-            let mut from_iggy = read.partitions.into_iter();
+        .zip(iggy_reads)
+        .map(|((name, indexes), topic_read)| {
+            let mut from_iggy = topic_read.partitions.into_iter();
             let mut key = (name.0.to_string(), 0);
             let partitions = indexes
                 .iter()
@@ -502,7 +503,7 @@ fn overlay(topics: &mut Vec<TopicAnswer>, logged: &GroupOffsets, geo: &HashSet<S
                 partitions: Vec::new(),
             });
             held.push(HashSet::new());
-            positions.insert(name.clone(), topics.len() - 1);
+            let _: Option<usize> = positions.insert(name.clone(), topics.len() - 1);
             topics.len() - 1
         };
         if held[at].insert(*index) {
@@ -603,7 +604,14 @@ async fn read_listed_topic(
     calls: &OffsetCalls,
 ) -> core::result::Result<Option<TopicAnswer>, BridgeError> {
     let target = bridge.topic_target(&topic.kafka_topic)?;
-    match bridge.holds_offset_group(group, &target, calls).await {
+    // Iggy keeps the offsets that another datacenter moved without a group here, so a geo topic
+    // and a shadow are read by name.
+    let held = if topic.geo {
+        Ok(true)
+    } else {
+        bridge.holds_offset_group(group, &target, calls).await
+    };
+    match held {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         // A topic deleted since the listing holds no offsets.
@@ -662,8 +670,8 @@ fn encode_response(
         .flat_map(|answer| &answer.topics)
         .map(|topic| topic.name.0.len() + topic.partitions.len() * PER_PARTITION_BYTES)
         .sum();
-    let groups: usize = queries.iter().map(|query| query.group_id.len() + 8).sum();
-    let capacity = 16 + groups + partitions;
+    let group_bytes: usize = queries.iter().map(|query| query.group_id.len() + 8).sum();
+    let capacity = 16 + group_bytes + partitions;
 
     if version >= FIRST_BATCHED_VERSION {
         let groups = queries

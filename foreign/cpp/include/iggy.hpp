@@ -143,10 +143,9 @@ inline std::chrono::microseconds GeoTopicDuration(std::chrono::microseconds dura
  * @brief Exception thrown when an Iggy client operation fails.
  *
  * Code() and Kind() are available only when a call forwards a typed Rust SDK
- * error. IggyBlockingClient documents the covered methods. Other calls and
- * C++ or bridge-local argument errors leave Code() empty and Kind() empty,
- * except the metadata change calls and the page calls, which report invalid
- * input with the kind each one documents.
+ * error, as IggyBlockingClient documents. C++ or bridge-local argument errors
+ * leave Code() empty and Kind() empty, except the metadata change calls and
+ * the page calls, which report invalid input with the kind each one documents.
  * OperationId() is present only for operation_uncertain, lane_blocked,
  * operation_not_retained, partition_lane_blocked and fetch_progress_uncertain
  * errors and preserves the full unsigned 64-bit ID. BlockedPartitionId() is
@@ -253,6 +252,33 @@ class LoginInfo final {
     std::uint32_t user_id_;
     std::optional<std::string> access_token_;
     std::optional<std::uint64_t> access_token_expiry_;
+};
+
+/**
+ * @brief The transport of a client and the address of the metadata primary that it knows.
+ *
+ * IggyBlockingClient::GetConnectionInfo() returns this value.
+ */
+class ConnectionInfo final {
+  public:
+    /** @brief Returns the transport: tcp, quic, http, or ws. */
+    [[nodiscard]] const std::string &Protocol() const noexcept { return protocol_; }
+
+    /** @brief Returns the endpoint of the metadata primary that the client knows, also before its link to that node
+     * opens, or the URL of the API over HTTP. IggyBlockingClient::GetConnectionInfo() says what it is before the
+     * client knows the primary. */
+    [[nodiscard]] const std::string &ServerAddress() const noexcept { return server_address_; }
+
+  private:
+    ConnectionInfo(std::string protocol, std::string server_address)
+        : protocol_(std::move(protocol)), server_address_(std::move(server_address)) {}
+
+    static ConnectionInfo FromFfi(ffi::ConnectionInfo info);
+
+    friend class IggyBlockingClient;
+
+    std::string protocol_;
+    std::string server_address_;
 };
 
 /**
@@ -1009,7 +1035,7 @@ class HeaderEntry final {
  * @brief Message payload and user headers prepared for sending.
  *
  * Create() owns the supplied payload and headers. Validation is deferred until
- * the message is sent. A valid payload contains between 1 and 64,000,000 bytes,
+ * the message is sent. A valid payload contains between 0 and 64,000,000 bytes,
  * and the encoded user headers occupy no more than 100,000 bytes. Header keys
  * must be unique. Header insertion order is not preserved during transmission;
  * headers are ordered by their typed keys.
@@ -1423,6 +1449,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
+    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -1431,6 +1458,8 @@ constexpr std::string_view to_string(const GeoMode geo_mode) {
             return "geo";
         case GeoMode::GeoTiered:
             return "geo_tiered";
+        case GeoMode::GeoLink:
+            return "geo_link";
     }
     throw std::invalid_argument("Unknown geo mode");
 }
@@ -3360,11 +3389,11 @@ constexpr std::string_view to_string(const StreamOptionKey key) {
  *
  * Name, MessageExpiry, MaxTopicSize, LocalRetentionAge, and
  * LocalRetentionSize are updatable, and all of them but Name are also
- * resettable. An update can turn TieredStorage on, never off. The durations
- * from FreshUploadInterval to LongTermRewriteMaxInterval are only on a geo
- * topic, where an update can set them but not reset them. An update can set
- * ReadCacheSize and ReadAhead on any topic but not reset them. Every other
- * key is create-only.
+ * resettable. An update can turn TieredStorage on, never off. GeoMode and the
+ * durations from FreshUploadInterval to LongTermRewriteMaxInterval are only
+ * on a geo topic, where an update can set them but not reset them. An update
+ * can set ReadCacheSize and ReadAhead on any topic but not reset them. Every
+ * other key is create-only.
  */
 enum class TopicOptionKey : std::uint8_t {
     Name,
@@ -3855,8 +3884,9 @@ class TopicCreateOptions final {
      * @return Reference to this options object.
      * @note A geo topic needs an object store on every node of the cluster:
      *       while one is not ready, the server refuses TopicType::Geo with
-     *       FeatureUnavailable. A geo topic refuses tiered storage and an
-     *       encrypted stream, and keeps its name, options and partition count.
+     *       FeatureUnavailable. A geo topic refuses an encrypted stream, and
+     *       tiered storage outside GeoMode::GeoLink, keeps its name and
+     *       options, and can add partitions but never delete one.
      */
     TopicCreateOptions &SetTopicType(::iggy::TopicType topic_type) noexcept {
         topic_type_ = topic_type;
@@ -3873,9 +3903,15 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later.
+     *        sealed segments later. GeoMode::GeoLink does the same, and the
+     *        other datacenters pull the messages over a link between the
+     *        clusters.
      * @return Reference to this options object.
-     * @note The server refuses any mode on a normal topic.
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
+     *       tiered storage to on. Every mode fixes both durability policies
+     *       to Durability::Persisted. A topic update switches a geo topic
+     *       between GeoMode::Geo and GeoMode::GeoTiered. The server refuses
+     *       any mode on a normal topic.
      */
     TopicCreateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
         geo_mode_ = geo_mode;
@@ -4149,14 +4185,15 @@ class TopicCreateOptions final {
  * typed setting takes precedence. An update must change at least one setting,
  * and must not both set and reset the same one.
  *
- * The durations from SetFreshUploadInterval() to
+ * SetGeoMode(), the durations from SetFreshUploadInterval() to
  * SetLongTermRewriteMaxInterval() and the read cache settings
- * SetReadCacheSize() and SetReadAhead() are the only settings an update can
- * change on a geo topic. They have no default, so none of them can be reset:
- * UpdateTopic() refuses a Reset() of one before sending with
- * OptionNotResettable. The server refuses a duration on a normal topic with
- * InvalidOptionValue, while the read cache settings apply to any topic. Zero
- * is a value, sent as zero.
+ * SetReadCacheSize() and SetReadAhead() have no default, so none of them can
+ * be reset: UpdateTopic() refuses a Reset() of one before sending with
+ * OptionNotResettable. With the local retention settings they are the only
+ * settings an update can change on a geo topic. The server refuses a mode or
+ * a duration on a normal topic with InvalidOptionValue, while the read cache
+ * settings apply to any topic. A zero duration or size is a value, sent as
+ * zero.
  */
 class TopicUpdateOptions final {
   public:
@@ -4433,6 +4470,26 @@ class TopicUpdateOptions final {
     }
 
     /**
+     * @brief Returns the mode this update switches the geo topic to.
+     * @return Requested mode, or `std::nullopt` when this update keeps it.
+     */
+    [[nodiscard]] std::optional<::iggy::GeoMode> GeoMode() const noexcept { return geo_mode_; }
+
+    /**
+     * @brief Switches how the geo topic writes its messages.
+     * @param geo_mode Mode to switch to.
+     * @return Reference to this options object.
+     * @note The server switches only between GeoMode::Geo and
+     *       GeoMode::GeoTiered, and the topic stays Durability::Persisted.
+     *       It refuses any other change of mode, and a mode on a normal topic, with
+     *       InvalidOptionValue. A mode cannot be reset.
+     */
+    TopicUpdateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
+        geo_mode_ = geo_mode;
+        return *this;
+    }
+
+    /**
      * @brief Returns the requested read cache size of the topic.
      * @return Bytes to apply, or `std::nullopt` when this update leaves it
      *         unchanged.
@@ -4556,6 +4613,7 @@ class TopicUpdateOptions final {
     std::optional<::iggy::Expiry> local_retention_age_;
     std::optional<::iggy::MaxTopicSize> local_retention_size_;
     detail::GeoTopicDurations geo_durations_;
+    std::optional<::iggy::GeoMode> geo_mode_;
     detail::TopicReadCache read_cache_;
     std::map<std::string, std::string> raw_;
     std::set<TopicOptionKey> reset_;
@@ -7583,6 +7641,17 @@ class ConsumerOptions final {
         return *this;
     }
 
+    /** @param create_group Whether a group consumer creates its group when the group does not exist, also when it
+     * joins again after a session loss. Default true. With false, nothing is created: a group that the lookup before
+     * the join does not find fails with consumer_group_name_not_found (5003), and a group that is deleted between
+     * that lookup and the join fails with consumer_group_id_not_found (5000). Over HTTP, which cannot join a group,
+     * a group consumer fails with feature_unavailable (5) before the lookup, whatever this option says. A standalone
+     * consumer ignores it. */
+    ConsumerOptions &SetCreateGroup(bool create_group) noexcept {
+        create_group_ = create_group;
+        return *this;
+    }
+
   private:
     [[nodiscard]] ffi::ConsumerOptions ToFfi() const;
 
@@ -7594,6 +7663,7 @@ class ConsumerOptions final {
     std::optional<std::uint32_t> prefetch_bytes_;
     std::optional<std::uint32_t> prefetch_messages_;
     bool allow_replay_ = false;
+    bool create_group_ = true;
 };
 
 /**
@@ -7682,30 +7752,13 @@ class IggyConsumer final {
  * and must not be moved while any call is in progress. Moving, assigning, or
  * destroying a client concurrently with a call on it is undefined behavior.
  *
- * Rust SDK errors populate IggyException::Code() and IggyException::Kind() for:
- *
- * - Login(), Logout(), ResolveOperation(), and AbandonOperation().
- * - CreateUser(), UpdateUser(), and DeleteUser().
- * - DeletePersonalAccessToken().
- * - EncryptionKeyFingerprint() and invalid keys passed to CreateStream().
- * - CreateStream(), UpdateStream(), and DeleteStream().
- * - CreateTopic(), UpdateTopic(), and DeleteTopic().
- * - CreatePartitions(), DeletePartitions(), and DeleteSegments().
- * - CreateConsumerGroup(), DeleteConsumerGroup(), JoinConsumerGroup(), and
- *   LeaveConsumerGroup().
- * - StoreConsumerOffset(), StoreConsumerPosition(), DeleteConsumerOffset(), and
- *   DeleteConsumerPosition().
- * - PollMessages(), Reader(), StandaloneConsumer(), GroupConsumer(),
- *   PendingPoll::Wait(), and the calls of PartitionReader and IggyConsumer.
- * - GetMetadataChanges() and RetireGeoOrigin().
- * - GetStreamsPage(), GetTopicsPage(), GetPartitionsPage(),
- *   GetConsumerGroupsPage(), and GetUsersPage().
- *
- * Other methods report errors through the exception message only. C++ and
- * bridge-local argument validation failures also have no structured error
- * details, even for the methods listed above. GetMetadataChanges() and the
- * page methods are the exception: they report every invalid query as
- * invalid_command, including one the bridge refuses.
+ * A Rust SDK error populates IggyException::Code() and IggyException::Kind()
+ * on every method that sends a request, on PendingPoll::Wait(), and on the
+ * calls of PartitionReader and IggyConsumer. EncryptionKeyFingerprint() and an
+ * invalid key passed to CreateStream() populate them too. C++ and
+ * bridge-local argument validation failures have no structured error details.
+ * GetMetadataChanges() and the page methods are the exception: they report
+ * every invalid query as invalid_command, including one the bridge refuses.
  *
  * @code{.cpp}
  * auto client{iggy::IggyBlockingClient::Builder()
@@ -7781,7 +7834,8 @@ class IggyBlockingClient final {
      * - `tls=<bool>`
      * - `tls_domain=<string>`
      * - `tls_ca_file=<path>`
-     * - `reconnection_retries=<uint32|unlimited>`
+     * - `tls_validate_certificate=<bool>` (default `true`)
+     * - `reconnection_max_retries=<uint32|unlimited>` (`reconnection_retries` is deprecated)
      * - `reconnection_interval=<duration>`
      * - `reestablish_after=<duration>`
      * - `heartbeat_interval=<duration>`
@@ -7799,11 +7853,11 @@ class IggyBlockingClient final {
      * - `receive_window=<uint64>`
      * - `keep_alive_interval=<uint64>`
      * - `max_idle_timeout=<uint64>`
-     * - `validate_certificate=<bool>`
+     * - `tls_validate_certificate=<bool>` (default `false`, `validate_certificate` is deprecated)
      * - `heartbeat_interval=<duration>`
      * - `reconnection_max_retries=<uint32|unlimited>`
      * - `reconnection_interval=<duration>`
-     * - `reconnection_reestablish_after=<duration>`
+     * - `reestablish_after=<duration>` (`reconnection_reestablish_after` is deprecated)
      * - `max_pending_operations=<positive integer>`
      * - `max_pending_operation_bytes=<positive integer>`
      *
@@ -7815,7 +7869,7 @@ class IggyBlockingClient final {
      * WebSocket accepts these query parameters:
      *
      * - `heartbeat_interval=<duration>`
-     * - `reconnection_retries=<uint32|unlimited>`
+     * - `reconnection_max_retries=<uint32|unlimited>` (`reconnection_retries` is deprecated)
      * - `reconnection_interval=<duration>`
      * - `reestablish_after=<duration>`
      * - `read_buffer_size=<unsigned integer>`
@@ -7827,12 +7881,16 @@ class IggyBlockingClient final {
      * - `tls=<bool>`
      * - `tls_domain=<string>`
      * - `tls_ca_file=<path>`
-     * - `tls_validate_certificate=<bool>`
+     * - `tls_validate_certificate=<bool>` (default `false`)
      * - `max_pending_operations=<positive integer>`
      * - `max_pending_operation_bytes=<positive integer>`
      *
      * Durations use Iggy duration syntax, such as `500ms`, `5s`, or `1min`.
      * Boolean values are `true` or `false`.
+     * The `tls` and `tls_validate_certificate` options reject all other values.
+     * Disabling certificate validation leaves the connection vulnerable to server impersonation.
+     * For retry, cooldown and certificate validation options, the last occurrence
+     * of a key or alias wins. Malformed values fail in any position.
      *
      * Credentials embedded in the connection string configure automatic login
      * for Connect() and later reconnections. This method parses configuration
@@ -7903,6 +7961,23 @@ class IggyBlockingClient final {
      * @see Disconnect()
      */
     void Shutdown();
+
+    /**
+     * @brief Returns the transport of the client and the address of the
+     *        metadata primary that it knows.
+     *
+     * Over TCP, QUIC, and WebSocket the address is the endpoint of the
+     * metadata primary as soon as a cluster roster names it, also before the
+     * client has an open link to that node. Before that it is the endpoint of
+     * the first link that answered Connect(), and without one the configured
+     * address. So a client of a follower reports the primary once it read the
+     * roster, whether or not it reaches the primary. Over HTTP it is the URL of
+     * the API. The call sends no request.
+     *
+     * @return The transport and the server address.
+     * @throws IggyException if the client handle is unavailable.
+     */
+    ConnectionInfo GetConnectionInfo();
 
     /**
      * @brief Authenticates with a username and password.
@@ -8181,12 +8256,12 @@ class IggyBlockingClient final {
      *
      * @param stream Stream to retrieve. Numeric IDs remain stable if a stream
      *        is renamed.
-     * @return Details for the requested stream.
+     * @return Details for the requested stream, or std::nullopt when the
+     *         stream does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the stream does not exist; the caller lacks read permission; or
-     *         the metadata read fails.
+     *         the caller lacks read permission; or the metadata read fails.
      */
-    StreamDetails GetStream(const Identifier &stream);
+    std::optional<StreamDetails> GetStream(const Identifier &stream);
 
     /**
      * @brief Deletes a stream and all of its topics, partitions, and messages.
@@ -8296,14 +8371,15 @@ class IggyBlockingClient final {
      *
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Topic to retrieve, addressed by numeric ID or name.
-     * @return Topic metadata and one summary per partition.
+     * @return Topic metadata and one summary per partition, or std::nullopt
+     *         when the stream or the topic does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the stream or topic does not exist; the caller lacks read
-     *         permission; over TCP, QUIC, or WebSocket, the topic has more
-     *         partitions than one reply can hold (server error 97, read them
-     *         with GetPartitionsPage()); or the metadata read fails.
+     *         the caller lacks read permission; over TCP, QUIC, or WebSocket,
+     *         the topic has more partitions than one reply can hold (server
+     *         error 97, read them with GetPartitionsPage()); or the metadata
+     *         read fails.
      */
-    TopicDetails GetTopic(const Identifier &stream, const Identifier &topic);
+    std::optional<TopicDetails> GetTopic(const Identifier &stream, const Identifier &topic);
 
     /**
      * @brief Deletes a topic, its partitions, and retained messages.
@@ -8428,13 +8504,18 @@ class IggyBlockingClient final {
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Parent topic, addressed by numeric ID or name.
      * @param group Consumer group to retrieve, addressed by numeric ID or name.
-     * @return Consumer group metadata and member details.
+     * @return Consumer group metadata and member details, or std::nullopt
+     *         when the consumer group does not exist. Over HTTP, also when the
+     *         stream or topic does not exist, because the server answers each
+     *         of them with the same status, 404.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         an identifier is invalid; the stream, topic, or consumer group
-     *         does not exist; the caller lacks read permission; or the
+     *         an identifier is invalid; the stream or topic does not exist,
+     *         except over HTTP; the caller lacks read permission; or the
      *         metadata read fails.
      */
-    ConsumerGroupDetails GetConsumerGroup(const Identifier &stream, const Identifier &topic, const Identifier &group);
+    std::optional<ConsumerGroupDetails> GetConsumerGroup(const Identifier &stream,
+                                                         const Identifier &topic,
+                                                         const Identifier &group);
 
     /**
      * @brief Lists consumer group summaries for a topic, in ID order.
@@ -8709,10 +8790,17 @@ class IggyBlockingClient final {
     /**
      * @brief Builds and initializes a member of the consumer group `name`.
      *
-     * It creates the group if it does not exist, joins it here, reads the
-     * assignment of its member, and leaves the group in IggyConsumer::Close().
+     * It creates the group if it does not exist, unless
+     * ConsumerOptions::SetCreateGroup() turns that off. It joins the group
+     * here, reads the assignment of its member, and leaves the group in
+     * IggyConsumer::Close().
      *
-     * @throws IggyException for invalid options or a failed join.
+     * @throws IggyException for invalid options or a failed join. Without
+     *         group creation, a group that the lookup before the join does
+     *         not find fails with consumer_group_name_not_found (5003), and a
+     *         group that is deleted between that lookup and the join fails
+     *         with consumer_group_id_not_found (5000). Over HTTP it fails with
+     *         feature_unavailable (5), because HTTP cannot join a group.
      */
     IggyConsumer GroupConsumer(const std::string &name,
                                const Identifier &stream,

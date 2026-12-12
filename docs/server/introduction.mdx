@@ -21,7 +21,7 @@ The server uses `io_uring` on Linux, which sets a minimum kernel version.
 - **WSL2 often ships incomplete `io_uring`**, missing setup flags or operations even on a kernel that reports 5.19 or newer. Run `wsl --update` first.
 - **macOS uses a polling backend** rather than `io_uring` when the server runs natively, so this requirement does not apply there. Apache Iggy 0.10.0 skips memory binding on a single-NUMA-node topology. The older Docker Desktop workaround is no longer required for that case. Use `IGGY_SHARDING_CPU_ALLOCATION=all` when you explicitly want CPU pinning without NUMA memory binding.
 
-Containers use the host's kernel, so it is the host that has to meet this requirement. See [Docker & Helm](/docs/server/docker#why-these-capabilities).
+Containers use the host's kernel, so it is the host that has to meet this requirement. See [Docker](/docs/server/docker#why-these-capabilities).
 
 ## Running the server
 
@@ -32,6 +32,8 @@ One `iggy-server` binary serves both the single-node and the clustered deploymen
 | `--fresh` | Delete the data directory before starting. **This wipes all data** on that node. |
 | `--with-default-root-credentials` | Set the root credentials to `iggy`/`iggy` on first start, unless `IGGY_ROOT_USERNAME`/`IGGY_ROOT_PASSWORD` are already set. Development only. |
 | `--replica-id <N>` | Select this node's entry in `cluster.nodes`. Required when `cluster.enabled = true`. See [Clustering](/docs/clustering/vsr). |
+| `--storage-preflight` | Check a stopped replica's metadata checkpoint, referenced segments, WAL and disk identity, report available space and verify the filesystem store claim when configured. The command exits without modifying storage. See [Upgrading](/docs/server/upgrading). |
+| `--lost-voter <N>` | Rejoin a restarted voter without voter `N`, whose disk is lost for good. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter). |
 
 Configuration comes from the TOML file named by `IGGY_CONFIG_PATH`, or `core/server/config.toml` relative to the working directory. If that file is missing, the server uses the defaults embedded in the binary. Any key can be overridden with an `IGGY_`-prefixed environment variable, and a `.env` file in the working directory or its parents (or the file named by `IGGY_ENV_PATH`) is loaded at startup. See [Configuration](/docs/server/configuration) for the full reference.
 

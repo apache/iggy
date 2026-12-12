@@ -40,7 +40,7 @@ use crate::api::{api_name, from_api_name};
 use crate::components::framework::{Framework, framework_line};
 use crate::components::page::{Crumb, breadcrumbs, data_status, page_head, page_shell};
 use crate::components::run_labels::{
-    END_TO_END_THROUGHPUT_NOTE, NO_RATE_LIMIT_NOTE, family_mark, version_tag_view,
+    DayLabel, END_TO_END_THROUGHPUT_NOTE, NO_RATE_LIMIT_NOTE, family_mark, version_tag_view,
 };
 use crate::components::select_field::SelectField;
 use crate::pages::compare::runs::opens_elsewhere;
@@ -51,6 +51,17 @@ use crate::state::data::{Loadable, use_dashboard_data};
 pub const SEARCH_KEY: &str = "/";
 /// The elements where "/" is text, not the search shortcut.
 const TEXT_FIELD_TAGS: [&str; 2] = ["INPUT", "TEXTAREA"];
+/// The order of the facet selects. Kind comes first, because it splits the list the most.
+const FACET_ORDER: [Facet; Facet::COUNT] = [
+    Facet::Kind,
+    Facet::Machine,
+    Facet::Version,
+    Facet::Topology,
+    Facet::Durability,
+    Facet::MessageSize,
+];
+/// How many runs the list shows at first, and how many more each "Show more" adds.
+pub const PAGE_SIZE: usize = 50;
 const NO_VALUE: &str = "-";
 const NO_RELEASE: &str = "None";
 
@@ -83,8 +94,16 @@ pub fn explore() -> Html {
     let navigator = use_navigator();
     let query = use_location()
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
-        .map(ExploreQuery::from_pairs)
-        .unwrap_or_default();
+        .map_or_default(ExploreQuery::from_pairs);
+    let shown = use_state(|| PAGE_SIZE);
+    {
+        let shown = shown.clone();
+        use_effect_with(query.clone(), move |_| {
+            if *shown != PAGE_SIZE {
+                shown.set(PAGE_SIZE);
+            }
+        });
+    }
 
     let catalog = use_memo(
         (data.summaries.clone(), data.config.clone()),
@@ -126,19 +145,24 @@ pub fn explore() -> Html {
         }
     });
 
-    let stats = match &*view {
-        Some(view) => stat_tiles(&view.stats),
-        None => Html::default(),
+    let stats = (*view)
+        .as_ref()
+        .map_or_else(Html::default, |view| stat_tiles(&view.stats));
+    let show_more = {
+        let shown = shown.clone();
+        Callback::from(move |_| shown.set(*shown + PAGE_SIZE))
     };
-    let body = match &*view {
-        Some(view) => html! {
-            <>
-                { controls(view, &search_ref, &show) }
-                { results(view, &show) }
-            </>
+    let body = (*view).as_ref().map_or_else(
+        || data_status(&data),
+        |view| {
+            html! {
+                <>
+                    { controls(view, &search_ref, &show) }
+                    { results(view, *shown, &show, show_more) }
+                </>
+            }
         },
-        None => data_status(&data),
-    };
+    );
     let content = html! {
         <>
             { page_head(
@@ -183,20 +207,22 @@ fn run_row_view(props: &RunRowProps) -> Html {
     let row = &props.row;
     let throughput_note =
         (row.family == KindFamily::EndToEnd).then_some(END_TO_END_THROUGHPUT_NOTE);
-    let (throughput, latency) = match &row.numbers {
-        Some(numbers) => (
-            metric(&numbers.throughput, &numbers.messages, throughput_note),
-            match &numbers.latency {
-                Some(latency) => metric(&latency.p99, &format!("P50 {}", latency.p50), None),
-                None => no_value(Some(NO_RATE_LIMIT_NOTE)),
-            },
-        ),
-        None => (no_value(None), no_value(None)),
-    };
+    let (throughput, latency) = row.numbers.as_ref().map_or_else(
+        || (no_value(None), no_value(None)),
+        |numbers| {
+            (
+                metric(&numbers.throughput, &numbers.messages, throughput_note),
+                numbers.latency.as_ref().map_or_else(
+                    || no_value(Some(NO_RATE_LIMIT_NOTE)),
+                    |latency| metric(&latency.p99, &format!("P50 {}", latency.p50), None),
+                ),
+            )
+        },
+    );
     let version_detail = row
         .commit
         .as_deref()
-        .or(row.release.then_some(RELEASE_LABEL));
+        .or_else(|| row.release.then_some(RELEASE_LABEL));
     html! {
         <li>
             <Link<AppRoute>
@@ -243,10 +269,11 @@ fn run_row_view(props: &RunRowProps) -> Html {
                 }) }
                 { cell("Throughput", "explore-throughput", throughput) }
                 { cell("P99 latency", "explore-latency", latency) }
-                { cell("Date", "explore-date", match &row.start {
-                    Some(start) => start.view(),
-                    None => no_value(None),
-                }) }
+                { cell(
+                    "Date",
+                    "explore-date",
+                    row.start.as_ref().map_or_else(|| no_value(None), DayLabel::view),
+                ) }
             </Link<AppRoute>>
             <CompareToggle run={row.uuid} />
         </li>
@@ -419,12 +446,10 @@ fn controls(
                 />
             </div>
             <div class="explore-facets">
-                { for Facet::ALL
+                { for FACET_ORDER
                     .into_iter()
-                    .filter(|facet| *facet != Facet::Kind)
                     .map(|facet| facet_select(facet, &view.facets[facet.index()], query, show)) }
             </div>
-            { kind_chips(&view.facets[Facet::Kind.index()], query, show) }
         </div>
     }
 }
@@ -435,11 +460,10 @@ fn facet_select(
     query: &ExploreQuery,
     show: &Callback<(ExploreQuery, HistoryEntry)>,
 ) -> Html {
-    let options: Vec<_> = [(
+    let options: Vec<_> = std::iter::once((
         String::new(),
         format!("{} ({})", facet.any_label(), counts.any),
-    )]
-    .into_iter()
+    ))
     .chain(
         counts
             .options
@@ -466,43 +490,18 @@ fn facet_select(
     }
 }
 
-/// The kind facet as chips, because four families fit in one row and read faster than a list.
-fn kind_chips(
-    counts: &FacetCounts,
-    query: &ExploreQuery,
+fn results(
+    view: &ExploreView,
+    shown: usize,
     show: &Callback<(ExploreQuery, HistoryEntry)>,
+    show_more: Callback<MouseEvent>,
 ) -> Html {
-    let selected = query.facet(Facet::Kind);
-    let chip = |value: Option<&str>, label: &str, count: usize| {
-        let mut next = query.clone();
-        next.set_facet(Facet::Kind, value.map(str::to_owned));
-        html! {
-            <button
-                type="button"
-                class="explore-kind"
-                aria-pressed={(selected == value).to_string()}
-                onclick={show.reform(move |_| (next.clone(), HistoryEntry::Push))}
-            >
-                { label }
-                <span class="explore-kind-count">{ count }</span>
-            </button>
-        }
-    };
-    html! {
-        <div class="explore-kinds" role="group" aria-label={Facet::Kind.label()}>
-            { chip(None, Facet::Kind.any_label(), counts.any) }
-            { for counts.options.iter().map(|(option, count)| {
-                chip(Some(option.value.as_str()), &option.label, *count)
-            }) }
-        </div>
-    }
-}
-
-fn results(view: &ExploreView, show: &Callback<(ExploreQuery, HistoryEntry)>) -> Html {
     if view.rows.is_empty() {
         return empty_state(&view.query, show);
     }
+    let total = view.rows.len();
     html! {
+        <>
         <div class="explore-table">
             <div class="explore-head" aria-hidden="true">
                 <span>{"Run"}</span>
@@ -513,18 +512,27 @@ fn results(view: &ExploreView, show: &Callback<(ExploreQuery, HistoryEntry)>) ->
                 <span>{"Date"}</span>
             </div>
             <ol class="explore-rows">
-                { for view.rows.iter().map(|row| html! {
+                { for view.rows.iter().take(shown).map(|row| html! {
                     <RunRowView key={row.uuid.to_string()} row={Rc::clone(row)} />
                 }) }
             </ol>
         </div>
+        if total > shown {
+            <div class="explore-more">
+                <p class="explore-more-count">{ format!("Showing {shown} of {total} runs") }</p>
+                <button type="button" class="explore-reset" onclick={show_more}>
+                    { "Show more" }
+                </button>
+            </div>
+        }
+        </>
     }
 }
 
 /// Without filters, an empty list means that no run is official, as in a local setup, so the
 /// way out is the other scope.
 fn empty_state(query: &ExploreQuery, show: &Callback<(ExploreQuery, HistoryEntry)>) -> Html {
-    let (title, note, action) = if query.has_filters() {
+    let (title, caption, action) = if query.has_filters() {
         (
             "No runs match",
             "No run matches the search and filters.",
@@ -552,7 +560,7 @@ fn empty_state(query: &ExploreQuery, show: &Callback<(ExploreQuery, HistoryEntry
     html! {
         <div class="explore-empty" role="status">
             <p class="explore-empty-title">{ title }</p>
-            <p class="explore-empty-note">{ note }</p>
+            <p class="explore-empty-note">{ caption }</p>
             if let Some((label, next)) = action {
                 <button
                     type="button"
@@ -577,15 +585,15 @@ fn cell(label: &'static str, class: &'static str, content: Html) -> Html {
     }
 }
 
-fn metric(main: &str, sub: &str, note: Option<&'static str>) -> Html {
+fn metric(main: &str, sub: &str, hint: Option<&'static str>) -> Html {
     html! {
         <>
-            <span class="explore-main" title={note}>{ main }</span>
+            <span class="explore-main" title={hint}>{ main }</span>
             <span class="explore-sub">{ sub }</span>
         </>
     }
 }
 
-fn no_value(note: Option<&'static str>) -> Html {
-    html! { <span class="explore-main" title={note}>{ NO_VALUE }</span> }
+fn no_value(hint: Option<&'static str>) -> Html {
+    html! { <span class="explore-main" title={hint}>{ NO_VALUE }</span> }
 }

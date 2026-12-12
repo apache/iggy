@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use iggy::prelude::{IggyClient, IggyError, SystemClient};
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -51,6 +51,7 @@ pub enum Reach {
     /// No check has ended yet.
     #[default]
     Unknown,
+    /// The last check reached Iggy.
     Reachable,
     /// The failure of the last check.
     Unreachable(String),
@@ -159,11 +160,11 @@ impl Probe {
         // The next check dials again, through every known node, rather than wait for this
         // client's own reconnects to the node it knew.
         self.client = None;
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             if let Err(error) = sign_out_and_shut_down(&client).await {
                 debug!(%error, "the reach probe's client did not close cleanly");
             }
-        });
+        }));
         Err(failure)
     }
 
@@ -236,7 +237,7 @@ async fn dial_every_node(config: &IggyBridgeConfig) -> Result<IggyClient, Bridge
     let mut dials = JoinSet::new();
     for address in config.nodes.dial_order(&config.address) {
         let config = config.clone();
-        dials.spawn(async move {
+        let _: AbortHandle = dials.spawn(async move {
             let dialed = connect_client_to(&config, &address).await;
             (address, dialed)
         });
@@ -249,7 +250,7 @@ async fn dial_every_node(config: &IggyBridgeConfig) -> Result<IggyClient, Bridge
         match dialed {
             Ok(client) => {
                 config.nodes.mark_reachable(&address);
-                tokio::spawn(sign_out_the_rest(dials));
+                drop(tokio::spawn(sign_out_the_rest(dials)));
                 return Ok(client);
             }
             Err(error) if out_of_reach(&error) => {
@@ -277,6 +278,10 @@ async fn sign_out_the_rest(mut dials: JoinSet<(String, Result<IggyClient, Bridge
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
 

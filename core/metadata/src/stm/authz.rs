@@ -58,7 +58,7 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::requests::users::{CreateUserRequest, UpdatePermissionsRequest};
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode, WireIdentifier, WireName};
-use iggy_common::{IggyError, IggyTimestamp, variadic};
+use iggy_common::{IggyError, IggyTimestamp, ResourceOptions, variadic};
 use server_common::Message;
 use std::sync::Arc;
 
@@ -89,6 +89,13 @@ where
 {
     if let Some(denied) = authorize(&prepare, mux.users(), mux.streams()) {
         return Ok(denied);
+    }
+    if super::activation::freezes_catalog(prepare.header().operation)
+        && mux
+            .streams()
+            .read(|state| state.cluster.activation.active().is_some())
+    {
+        return Ok(ApplyReply::err(IggyError::ClusterOperationActive.as_code()));
     }
     if let Some(result) = apply_scoped_grants(&prepare, mux.users(), mux.streams()) {
         return result;
@@ -273,7 +280,6 @@ const ROOT_USER_ID: u32 = 0;
 /// Object ids are resolved against committed stream state first; a resolution
 /// miss passes through so `apply` produces its own `NotFound`, preserving the
 /// legacy notfound-before-permission ordering.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn authorize(
     prepare: &Message<PrepareHeader>,
     users: &Users,
@@ -292,148 +298,40 @@ pub(crate) fn authorize(
         Operation::CreateStream => check(users, |perm| perm.create_stream(user_id)),
         // The generic patch reaches apply only in its resolved form, which
         // keeps the permission of the scope it patches.
-        Operation::UpdateStreamResolved => {
-            let Ok(request) = UpdateStreamResolvedRequest::decode_from(body) else {
-                return None;
-            };
-            stream_scoped(users, streams, &request.stream_id, |perm, sid| {
-                perm.update_stream(user_id, sid)
-            })
-        }
-        Operation::DeleteStream => {
-            let Ok(request) = DeleteStreamRequest::decode_from(body) else {
-                return None;
-            };
-            stream_scoped(users, streams, &request.stream_id, |perm, sid| {
-                perm.delete_stream(user_id, sid)
-            })
-        }
+        Operation::UpdateStreamResolved => authorize_update_stream(users, streams, user_id, body),
+        Operation::DeleteStream => authorize_delete_stream(users, streams, user_id, body),
 
         // Topics. The wire `CreateTopic` is projected to
         // `CreateTopicWithAssignments` before it reaches apply, so only the
         // enriched form is gated. `create_topic` is stream-scoped.
         Operation::CreateTopicWithAssignments => {
-            let Ok(request) = CreateTopicWithAssignmentsRequest::decode_from(body) else {
-                return None;
-            };
-            stream_scoped(users, streams, &request.request.stream_id, |perm, sid| {
-                perm.create_topic(user_id, sid)
-            })
+            authorize_create_topic(users, streams, user_id, body)
         }
-        Operation::UpdateTopicResolved => {
-            let Ok(request) = UpdateTopicResolvedRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.update_topic(user_id, sid, tid),
-            )
-        }
-        Operation::DeleteTopic => {
-            let Ok(request) = DeleteTopicRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_topic(user_id, sid, tid),
-            )
-        }
+        Operation::UpdateTopicResolved => authorize_update_topic(users, streams, user_id, body),
+        Operation::DeleteTopic => authorize_delete_topic(users, streams, user_id, body),
 
         // Partitions. Wire `CreatePartitions` is projected to the enriched
         // form; `DeleteSegments` is resolved server-side to `TruncatePartition`
         // carrying the original client's id.
         Operation::CreatePartitionsWithAssignments => {
-            let Ok(request) = CreatePartitionsWithAssignmentsRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.request.stream_id,
-                &request.request.topic_id,
-                |perm, sid, tid| perm.create_partitions(user_id, sid, tid),
-            )
+            authorize_create_partitions(users, streams, user_id, body)
         }
-        Operation::DeletePartitions => {
-            let Ok(request) = DeletePartitionsRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_partitions(user_id, sid, tid),
-            )
-        }
-        Operation::TruncatePartition => {
-            let Ok(request) = TruncatePartitionRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_segments(user_id, sid, tid),
-            )
-        }
+        Operation::DeletePartitions => authorize_delete_partitions(users, streams, user_id, body),
+        Operation::TruncatePartition => authorize_truncate_partition(users, streams, user_id, body),
 
         // Consumer groups. Join/Leave carry the enriched request types that add
         // the VSR client id; Create/Delete use the wire types.
         Operation::CreateConsumerGroup => {
-            let Ok(request) = CreateConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.create_consumer_group(user_id, sid, tid),
-            )
+            authorize_create_consumer_group(users, streams, user_id, body)
         }
         Operation::DeleteConsumerGroup => {
-            let Ok(request) = DeleteConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.delete_consumer_group(user_id, sid, tid),
-            )
+            authorize_delete_consumer_group(users, streams, user_id, body)
         }
         Operation::JoinConsumerGroup => {
-            let Ok(request) = JoinConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.join_consumer_group(user_id, sid, tid),
-            )
+            authorize_join_consumer_group(users, streams, user_id, body)
         }
         Operation::LeaveConsumerGroup => {
-            let Ok(request) = LeaveConsumerGroupRequest::decode_from(body) else {
-                return None;
-            };
-            topic_scoped(
-                users,
-                streams,
-                &request.stream_id,
-                &request.topic_id,
-                |perm, sid, tid| perm.leave_consumer_group(user_id, sid, tid),
-            )
+            authorize_leave_consumer_group(users, streams, user_id, body)
         }
 
         // Users. Unscoped `manage_users`, except `ChangePassword` which the
@@ -443,18 +341,8 @@ pub(crate) fn authorize(
         Operation::UpdateUserResolved => check(users, |perm| perm.update_user(user_id)),
         Operation::UpdatePermissions => check(users, |perm| perm.update_permissions(user_id)),
         Operation::RetireGeoOrigin => check(users, |perm| perm.retire_geo_origin(user_id)),
-        Operation::ChangePassword => {
-            let Ok(request) = ChangePasswordRequest::decode_from(body) else {
-                return None;
-            };
-            match users.read(|inner| inner.resolve_user_id(&request.user_id)) {
-                // Self-service password change: allowed without `manage_users`.
-                Some(target_id) if target_id == user_id as usize => None,
-                Some(_) => check(users, |perm| perm.change_password(user_id)),
-                // Unknown target passes through to apply's `UserNotFound`.
-                None => None,
-            }
-        }
+        Operation::ManageClusterResolved => check(users, |perm| perm.manage_cluster(user_id)),
+        Operation::ChangePassword => authorize_change_password(users, user_id, body),
 
         // Not gated (listed exhaustively so a new op cannot silently skip the
         // gate): VSR-reserved ops (never reach apply as client ops),
@@ -471,6 +359,9 @@ pub(crate) fn authorize(
         | Operation::CreateTopic
         | Operation::CreatePartitions
         | Operation::UpdateResource
+        | Operation::ManageCluster
+        | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
         | Operation::DeleteSegments
         | Operation::CreatePersonalAccessToken
         | Operation::DeletePersonalAccessToken
@@ -483,7 +374,227 @@ pub(crate) fn authorize(
         | Operation::TransitionPartitionHistory
         | Operation::InstallConsumerGroupOwner
         | Operation::RetireConsumerGroupOwners
-        | Operation::StateMachineCommand => None,
+        | Operation::StateMachineCommand
+        | Operation::RollSegment => None,
+    }
+}
+
+fn authorize_update_stream(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = UpdateStreamResolvedRequest::decode_from(body) else {
+        return None;
+    };
+    stream_scoped(users, streams, &request.stream_id, |perm, sid| {
+        perm.update_stream(user_id, sid)
+    })
+}
+
+fn authorize_delete_stream(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeleteStreamRequest::decode_from(body) else {
+        return None;
+    };
+    stream_scoped(users, streams, &request.stream_id, |perm, sid| {
+        perm.delete_stream(user_id, sid)
+    })
+}
+
+fn authorize_create_topic(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = CreateTopicWithAssignmentsRequest::decode_from(body) else {
+        return None;
+    };
+    stream_scoped(users, streams, &request.request.stream_id, |perm, sid| {
+        perm.create_topic(user_id, sid)
+    })
+}
+
+fn authorize_update_topic(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = UpdateTopicResolvedRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.update_topic(user_id, sid, tid),
+    )
+}
+
+fn authorize_delete_topic(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeleteTopicRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.delete_topic(user_id, sid, tid),
+    )
+}
+
+fn authorize_create_partitions(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = CreatePartitionsWithAssignmentsRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.request.stream_id,
+        &request.request.topic_id,
+        |perm, sid, tid| perm.create_partitions(user_id, sid, tid),
+    )
+}
+
+fn authorize_delete_partitions(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeletePartitionsRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.delete_partitions(user_id, sid, tid),
+    )
+}
+
+fn authorize_truncate_partition(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = TruncatePartitionRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.delete_segments(user_id, sid, tid),
+    )
+}
+
+fn authorize_create_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = CreateConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    group_scoped(
+        users,
+        streams,
+        user_id,
+        (&request.stream_id, &request.topic_id),
+        &WireIdentifier::String(request.name),
+        |perm, sid, tid| perm.create_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_delete_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = DeleteConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    group_scoped(
+        users,
+        streams,
+        user_id,
+        (&request.stream_id, &request.topic_id),
+        &request.group_id,
+        |perm, sid, tid| perm.delete_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_join_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = JoinConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.join_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_leave_consumer_group(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    body: &[u8],
+) -> Option<ApplyReply> {
+    let Ok(request) = LeaveConsumerGroupRequest::decode_from(body) else {
+        return None;
+    };
+    topic_scoped(
+        users,
+        streams,
+        &request.stream_id,
+        &request.topic_id,
+        |perm, sid, tid| perm.leave_consumer_group(user_id, sid, tid),
+    )
+}
+
+fn authorize_change_password(users: &Users, user_id: u32, body: &[u8]) -> Option<ApplyReply> {
+    let Ok(request) = ChangePasswordRequest::decode_from(body) else {
+        return None;
+    };
+    match users.read(|inner| inner.resolve_user_id(&request.user_id)) {
+        // Self-service password change: allowed without `manage_users`.
+        Some(target_id) if target_id == user_id as usize => None,
+        Some(_) => check(users, |perm| perm.change_password(user_id)),
+        // Unknown target passes through to apply's `UserNotFound`.
+        None => None,
     }
 }
 
@@ -496,6 +607,11 @@ pub(crate) fn authorize(
 /// the streams, and at apply time, so it sees a delete committed just before.
 /// An op that apply refuses for another reason passes through, so the client
 /// gets that code, as with `admits_partitions_create`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only the two `Operation`s named here carry grants, and every other operation of \
+              the protocol passes"
+)]
 fn apply_scoped_grants(
     prepare: &Message<PrepareHeader>,
     users: &Users,
@@ -507,7 +623,7 @@ fn apply_scoped_grants(
     let (command, user_id, stream_not_found, topic_not_found) = match header.operation {
         Operation::CreateUser => {
             let request = CreateUserRequest::decode_from(prepare.body()).ok()?;
-            users
+            let _: ResourceOptions = users
                 .read(|inner| inner.validate_create_user(&request))
                 .ok()?;
             let id = WireIdentifier::String(request.username.clone());
@@ -520,7 +636,7 @@ fn apply_scoped_grants(
         }
         Operation::UpdatePermissions => {
             let request = UpdatePermissionsRequest::decode_from(prepare.body()).ok()?;
-            users
+            let _: usize = users
                 .read(|inner| inner.permissions_target(&request.user_id))
                 .ok()?;
             let id = request.user_id.clone();
@@ -536,7 +652,14 @@ fn apply_scoped_grants(
     let permissions = match &command {
         UsersCommand::CreateUser(request, ..) => request.permissions.as_ref()?,
         UsersCommand::UpdatePermissions(request, ..) => request.permissions.as_ref()?,
-        _ => unreachable!(),
+        UsersCommand::UpdateUserResolved(..)
+        | UsersCommand::DeleteUser(..)
+        | UsersCommand::ChangePassword(..)
+        | UsersCommand::CreatePersonalAccessToken(..)
+        | UsersCommand::DeletePersonalAccessToken(..)
+        | UsersCommand::RemoveGrants(..)
+        | UsersCommand::IndexReadGrants(..)
+        | UsersCommand::RestoreSnapshot(..) => unreachable!(),
     };
     if permissions.streams.is_empty() {
         return None;
@@ -659,6 +782,27 @@ fn topic_scoped(
     check(users, |perm| rule(perm, stream_id, topic_id))
 }
 
+/// [`topic_scoped`] for an op on the consumer group `group`. A link group of a
+/// `geo_link` topic also needs [`Permissioner::manage_link_group`].
+fn group_scoped(
+    users: &Users,
+    streams: &Streams,
+    user_id: u32,
+    (stream_id, topic_id): (&WireIdentifier, &WireIdentifier),
+    group: &WireIdentifier,
+    rule: impl FnOnce(&Permissioner, usize, usize) -> Result<(), IggyError>,
+) -> Option<ApplyReply> {
+    let (stream_id, topic_id) = streams.resolve_topic_ids(stream_id, topic_id)?;
+    let link_group = streams.names_link_group(stream_id, topic_id, group);
+    check(users, |perm| {
+        rule(perm, stream_id, topic_id)?;
+        if link_group {
+            perm.manage_link_group(user_id, stream_id, topic_id)?;
+        }
+        Ok(())
+    })
+}
+
 /// The recovery unit tests exercise WAL-replay mechanics with an empty state
 /// list (`MuxStateMachine<()>`), which has no permission state and so needs no
 /// gate. Production always uses the `variadic!(Users, Streams)` machine above.
@@ -711,23 +855,37 @@ impl GatedApply for MuxStateMachine<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
+    use crate::stm::cluster::tests::{EXPIRES_US, admission_request};
     use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
     use crate::stm::snapshot::{
         FillSnapshot, MetadataSnapshot, RestoreSnapshot, RestoreSnapshotInPlace,
     };
+    use crate::stm::user::{CreatePersonalAccessTokenRequest, PAT_TOKEN_HASH_BYTES};
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::primitives::permissions::{
         WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
+    };
+    use iggy_binary_protocol::requests::cluster::{
+        ManageClusterRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+        WireClusterAction,
     };
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::CreateTopicRequest;
     use iggy_binary_protocol::requests::users::{CreateUserRequest, UpdateUserResolvedRequest};
     use iggy_binary_protocol::{Command, WireEncode, WireName, WireOptions};
-    use iggy_common::{StreamPermissions, UserStatus};
+    use iggy_common::{
+        GeoMode, StreamPermissions, TopicCreateOptions, TopicType, UserStatus, link_group_name,
+    };
     use server_common::iobuf::Owned;
+    use server_common::sharding::IggyNamespace;
     use std::collections::BTreeMap;
 
     const HEADER_SIZE: usize = size_of::<PrepareHeader>();
@@ -1047,6 +1205,102 @@ mod tests {
                 Some("alice-renamed".to_owned())
             )
         );
+    }
+
+    #[test]
+    fn given_unprivileged_user_when_applying_a_resolved_cluster_change_should_deny_it() {
+        let mux = mux();
+        commit_as_root(
+            &mux,
+            1,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        let admission = admission_request(7, 0, None, EXPIRES_US).to_bytes();
+
+        let reply = mux
+            .gated_update(make_prepare(
+                2,
+                Operation::ManageClusterResolved,
+                ALICE,
+                &admission,
+            ))
+            .unwrap();
+        assert_eq!(reply.code, UNAUTHORIZED);
+        assert_eq!(mux.streams().cluster_revision(), 0);
+
+        commit_as_root(&mux, 3, Operation::ManageClusterResolved, &admission);
+        assert_eq!(mux.streams().cluster_revision(), 3);
+    }
+
+    #[test]
+    fn given_a_committed_activation_when_a_caller_loses_management_rights_should_refuse_its_retry()
+    {
+        let mux = mux();
+        for slot in 0..3u8 {
+            let report = ReportClusterTransitionRequest::BindStaticDisk {
+                slot,
+                incarnation: u128::from(slot) + 1,
+            };
+            commit_as_root(
+                &mux,
+                u64::from(slot) + 1,
+                Operation::ReportClusterTransition,
+                &report.to_bytes(),
+            );
+        }
+        let rights = WireGlobalPermissions {
+            manage_servers: true,
+            ..no_grants()
+        };
+        commit_as_root(
+            &mux,
+            4,
+            Operation::CreateUser,
+            &create_user_body("alice", rights, Vec::new()),
+        );
+        let request = ManageClusterResolvedRequest {
+            static_roster: 0b111,
+            request: ManageClusterRequest {
+                request_id: 17,
+                expected_revision: 3,
+                action: WireClusterAction::ActivateRelease {
+                    source_level: 1,
+                    target_level: 2,
+                },
+            },
+        };
+        let body = request.to_bytes();
+        let apply = |op| {
+            mux.gated_update(make_prepare(
+                op,
+                Operation::ManageClusterResolved,
+                ALICE,
+                &body,
+            ))
+            .unwrap()
+            .code
+        };
+        assert_eq!(apply(5), 0);
+        assert_eq!(apply(6), 0);
+        let create = mux
+            .gated_update(make_prepare(
+                7,
+                Operation::CreateStream,
+                ROOT,
+                &create_stream_body("late-stream"),
+            ))
+            .unwrap();
+        assert_eq!(create.code, IggyError::ClusterOperationActive.as_code());
+
+        commit_as_root(
+            &mux,
+            8,
+            Operation::UpdatePermissions,
+            &update_permissions_body("alice", Vec::new()),
+        );
+        assert_eq!(apply(9), UNAUTHORIZED);
+        assert_eq!(mux.streams().cluster_revision(), 5);
     }
 
     #[test]
@@ -1568,5 +1822,348 @@ mod tests {
             u32::from(UpdatePermissionsResult::CannotChangePermissions),
             "the refusal of apply must win over the dangling-grant refusal"
         );
+    }
+
+    #[test]
+    fn given_a_topic_when_asking_to_create_its_partitions_should_admit_only_root_or_a_granted_user()
+    {
+        const BOB: u32 = 2;
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        commit_as_root(
+            &mux,
+            2,
+            Operation::CreateTopicWithAssignments,
+            &create_topic_body(0, "t0"),
+        );
+        commit_as_root(
+            &mux,
+            3,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        commit_as_root(
+            &mux,
+            4,
+            Operation::CreateUser,
+            &create_user_body("bob", no_grants(), vec![stream_manage_topics(0)]),
+        );
+
+        for (user_id, topic_id, admitted, reason) in [
+            (ROOT, 0, true, "root needs no grant"),
+            (ALICE, 0, false, "alice holds no grant"),
+            (BOB, 0, true, "bob manages the topics of the stream"),
+            (ROOT, 1, false, "the topic does not exist"),
+        ] {
+            let create = PartitionsCreate::Partitions {
+                topic_id: WireIdentifier::numeric(topic_id),
+            };
+            assert_eq!(
+                admits_partitions_create(
+                    mux.users(),
+                    mux.streams(),
+                    user_id,
+                    &WireIdentifier::numeric(0),
+                    &create,
+                ),
+                admitted,
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_token_when_replay_checks_its_session_should_hold_it_only_while_the_token_lives() {
+        const TOKEN_OP: u64 = 2;
+        let mux = mux();
+        commit_as_root(
+            &mux,
+            1,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        // The prepare timestamp is 0, so the token expires at 1,000 micros.
+        let token = CreatePersonalAccessTokenRequest {
+            user_id: ALICE,
+            name: WireName::new("ci").unwrap(),
+            expiry: 1_000,
+            token_hash: [b'a'; PAT_TOKEN_HASH_BYTES],
+        };
+        let reply = mux
+            .gated_update(make_prepare(
+                TOKEN_OP,
+                Operation::CreatePersonalAccessToken,
+                ALICE,
+                &token.to_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(reply.code, 0);
+
+        for (user_id, token_id, now, live) in [
+            (ALICE, TOKEN_OP, 999, true),
+            (ALICE, TOKEN_OP, 1_000, false),
+            (ROOT, TOKEN_OP, 999, false),
+            (ALICE, TOKEN_OP + 1, 999, false),
+        ] {
+            assert_eq!(
+                mux.holds_live_token(user_id, token_id, IggyTimestamp::from(now)),
+                live,
+                "user {user_id}, token {token_id} at {now}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_group_member_when_replay_refreshes_its_session_should_fence_the_member_with_it() {
+        const CLIENT: u128 = 7;
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        commit_as_root(
+            &mux,
+            2,
+            Operation::CreateTopicWithAssignments,
+            &create_topic_body(0, "t0"),
+        );
+        commit_as_root(
+            &mux,
+            3,
+            Operation::CreateConsumerGroup,
+            &CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("g0").unwrap(),
+            }
+            .to_bytes(),
+        );
+        commit_as_root(
+            &mux,
+            4,
+            Operation::JoinConsumerGroup,
+            &JoinConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                group_id: WireIdentifier::numeric(0),
+                client_id: CLIENT,
+                session: 1,
+            }
+            .to_bytes(),
+        );
+        let sessions = || {
+            mux.streams().read(|inner| {
+                inner.items[0].topics[0].consumer_groups[&0]
+                    .members
+                    .iter()
+                    .map(|(_, member)| member.session)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(sessions(), [Some(1)]);
+
+        let header = PrepareHeader {
+            client: CLIENT,
+            op: 5,
+            timestamp: 5,
+            ..Default::default()
+        };
+        mux.refresh_session(&header, 2, None);
+        assert_eq!(sessions(), [Some(2)]);
+    }
+
+    #[test]
+    fn given_a_finalized_session_when_replay_records_its_debt_should_owe_it_on_the_partition() {
+        const DEBT_OP: u64 = 9;
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        commit_as_root(
+            &mux,
+            2,
+            Operation::CreateTopicWithAssignments,
+            &create_topic_body(0, "t0"),
+        );
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let created_revision = mux
+            .streams()
+            .with_committed_partition(namespace, |partition| partition.created_revision)
+            .unwrap();
+        assert_eq!(
+            mux.streams()
+                .retirement_debt_for(namespace, created_revision),
+            Some(0)
+        );
+
+        mux.record_retirement_debt(
+            &[RetirementDebt {
+                namespace: namespace.inner(),
+                created_revision,
+            }],
+            DEBT_OP,
+        );
+        assert_eq!(
+            mux.streams()
+                .retirement_debt_for(namespace, created_revision),
+            Some(DEBT_OP)
+        );
+    }
+
+    const BOB: u32 = 2;
+    const LINKED: u32 = 0;
+    const PLAIN: u32 = 1;
+
+    /// A stream with the `geo_link` topic 0 and the normal topic 1, a user
+    /// that reads the stream, and a user that also manages its topics.
+    fn link_group_gate() -> MuxStateMachine<variadic!(Users, Streams)> {
+        let mux = mux();
+        commit_as_root(&mux, 1, Operation::CreateStream, &create_stream_body("s0"));
+        let geo_link = TopicCreateOptions {
+            topic_type: Some(TopicType::Geo),
+            geo_mode: Some(GeoMode::GeoLink),
+            ..TopicCreateOptions::default()
+        };
+        for (op, name, options) in [
+            (2, "linked", geo_link.to_wire().unwrap()),
+            (3, "plain", WireOptions::empty()),
+        ] {
+            let create = CreateTopicWithAssignmentsRequest {
+                request: CreateTopicRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    partitions_count: 1,
+                    name: WireName::new(name).unwrap(),
+                    options,
+                },
+                derived_options: WireOptions::empty(),
+                partitions: vec![CreatedPartitionAssignment {
+                    initial_view: 0,
+                    partition_id: 0,
+                    consensus_group_id: op,
+                    members: Vec::new(),
+                }],
+            };
+            commit_as_root(
+                &mux,
+                op,
+                Operation::CreateTopicWithAssignments,
+                &create.to_bytes(),
+            );
+        }
+        commit_as_root(
+            &mux,
+            4,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), vec![stream_read(0)]),
+        );
+        let read_and_manage = WireStreamPermissions {
+            manage_topics: true,
+            ..stream_read(0)
+        };
+        commit_as_root(
+            &mux,
+            5,
+            Operation::CreateUser,
+            &create_user_body("bob", no_grants(), vec![read_and_manage]),
+        );
+        mux
+    }
+
+    fn create_group_body(topic_id: u32, name: &str) -> bytes::Bytes {
+        CreateConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic_id),
+            name: WireName::new(name).unwrap(),
+        }
+        .to_bytes()
+    }
+
+    fn delete_group_body(topic_id: u32, group: WireIdentifier) -> bytes::Bytes {
+        DeleteConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic_id),
+            group_id: group,
+        }
+        .to_bytes()
+    }
+
+    #[test]
+    fn given_a_link_group_name_when_a_user_without_update_topic_creates_it_should_deny_only_on_a_geo_link_topic()
+     {
+        let link_group = link_group_name("dc-b");
+        for (user_id, topic_id, name, code, reason) in [
+            (ALICE, LINKED, link_group.as_str(), UNAUTHORIZED, "reserved"),
+            (ALICE, LINKED, "readers", 0, "a normal group"),
+            (ALICE, PLAIN, link_group.as_str(), 0, "not a geo_link topic"),
+            (
+                BOB,
+                LINKED,
+                link_group.as_str(),
+                0,
+                "bob may update the topic",
+            ),
+        ] {
+            let mux = link_group_gate();
+            let create = create_group_body(topic_id, name);
+            let reply = mux
+                .gated_update(make_prepare(
+                    10,
+                    Operation::CreateConsumerGroup,
+                    user_id,
+                    &create,
+                ))
+                .unwrap();
+            assert_eq!(reply.code, code, "{reason}");
+        }
+    }
+
+    #[test]
+    fn given_a_link_group_when_a_user_without_update_topic_deletes_it_should_deny_only_on_a_geo_link_topic()
+     {
+        let link_group = WireIdentifier::named(link_group_name("dc-b")).unwrap();
+        // Root gives the geo_link topic `readers` (id 0) and the link group
+        // (id 1), and the normal topic the link group's name.
+        let seeded = || {
+            let mux = link_group_gate();
+            for (op, topic_id, name) in [
+                (10, LINKED, "readers"),
+                (11, LINKED, link_group_name("dc-b").as_str()),
+                (12, PLAIN, link_group_name("dc-b").as_str()),
+            ] {
+                commit_as_root(
+                    &mux,
+                    op,
+                    Operation::CreateConsumerGroup,
+                    &create_group_body(topic_id, name),
+                );
+            }
+            mux
+        };
+        for (user_id, topic_id, group, code, reason) in [
+            (
+                ALICE,
+                LINKED,
+                WireIdentifier::numeric(1),
+                UNAUTHORIZED,
+                "by id",
+            ),
+            (ALICE, LINKED, link_group.clone(), UNAUTHORIZED, "by name"),
+            (
+                ALICE,
+                LINKED,
+                WireIdentifier::numeric(0),
+                0,
+                "a normal group",
+            ),
+            (ALICE, PLAIN, link_group.clone(), 0, "not a geo_link topic"),
+            (BOB, LINKED, link_group, 0, "bob may update the topic"),
+        ] {
+            let mux = seeded();
+            let delete = delete_group_body(topic_id, group);
+            let reply = mux
+                .gated_update(make_prepare(
+                    20,
+                    Operation::DeleteConsumerGroup,
+                    user_id,
+                    &delete,
+                ))
+                .unwrap();
+            assert_eq!(reply.code, code, "{reason}");
+        }
     }
 }

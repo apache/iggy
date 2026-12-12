@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-FROM gradle:9.8.2-jdk17
+FROM gradle:9.9.3-jdk17
 
 WORKDIR /workspace
 COPY . .

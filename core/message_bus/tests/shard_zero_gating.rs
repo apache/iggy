@@ -19,6 +19,20 @@
 //! on shard 0. Non-zero shards keep a working bus instance but never bind
 //! a listener, never dial peers, and never register background tasks.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -77,7 +91,7 @@ async fn shard_zero_binds_listener_and_starts_connector() {
         None,
         None,
         0,
-        vec![(1u8, peer_addr)],
+        vec![(1u8, peer_addr.try_into().unwrap())],
         accepted_replica,
         dialed_replica,
         accepted_client,
@@ -140,7 +154,7 @@ async fn non_zero_shard_skips_io() {
         None,
         None,
         1,
-        vec![(0u8, dead_peer)],
+        vec![(0u8, dead_peer.try_into().unwrap())],
         accepted_replica,
         dialed_replica,
         accepted_client,
@@ -171,6 +185,94 @@ async fn non_zero_shard_skips_io() {
         drained.background_force, 0,
         "helper must not register any background tasks on non-zero shards"
     );
+}
+
+#[compio::test]
+async fn given_shard_zero_when_started_with_defaults_should_bind_only_the_tcp_planes() {
+    let bus_zero = Rc::new(IggyMessageBus::new(0));
+    set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
+    let on_message: MessageHandler = Rc::new(|_, _| {});
+    let on_request: RequestHandler = Rc::new(|_, _| {});
+
+    let reconnect_period = bus_zero.config().reconnect_period;
+    let bound = start_on_shard_zero(
+        &bus_zero,
+        loopback(),
+        loopback(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        vec![],
+        install_replicas_locally(bus_zero.clone(), on_message.clone()),
+        install_dialed_replicas_locally(bus_zero.clone(), on_message),
+        install_clients_locally(bus_zero.clone(), on_request),
+        None,
+        None,
+        None,
+        None,
+        reconnect_period,
+    )
+    .await
+    .expect("start_on_shard_zero must succeed on shard 0")
+    .expect("shard 0 must return bound listeners");
+
+    assert_ne!(bound.replica.port(), 0, "replica must bind a port");
+    assert_ne!(bound.client.port(), 0, "client must bind a port");
+    assert_eq!(
+        (bound.ws, bound.quic, bound.tcp_tls, bound.wss),
+        (None, None, None, None)
+    );
+    bus_zero.shutdown(Duration::from_secs(2)).await;
+}
+
+/// The QUIC plane builds its rustls config with the process-wide provider
+/// and, unlike the TLS planes, does not install one. The test installs no
+/// provider, so run alone, as nextest runs it, it fails if the start does
+/// not install one.
+#[compio::test]
+async fn given_only_quic_configured_when_starting_shard_zero_should_install_the_crypto_provider() {
+    let bus_zero = Rc::new(IggyMessageBus::new(0));
+    set_replica_ctx(&bus_zero, CLUSTER, 0, 1, None);
+    let on_message: MessageHandler = Rc::new(|_, _| {});
+    let on_request: RequestHandler = Rc::new(|_, _| {});
+    let (cert, key) = self_signed();
+
+    let bound = start_on_shard_zero(
+        &bus_zero,
+        loopback(),
+        loopback(),
+        None,
+        Some(loopback()),
+        Some(QuicServerCredentials {
+            cert_chain: vec![cert],
+            key_der: key,
+        }),
+        None,
+        None,
+        None,
+        None,
+        0,
+        vec![],
+        install_replicas_locally(bus_zero.clone(), on_message.clone()),
+        install_dialed_replicas_locally(bus_zero.clone(), on_message),
+        install_clients_locally(bus_zero.clone(), on_request.clone()),
+        None,
+        Some(install_quic_clients_locally(bus_zero.clone(), on_request)),
+        None,
+        None,
+        bus_zero.config().reconnect_period,
+    )
+    .await
+    .expect("start_on_shard_zero must succeed")
+    .expect("shard 0 must return bound listeners");
+
+    assert_ne!(bound.quic.expect("quic plane must be bound").port(), 0);
+    bus_zero.shutdown(Duration::from_secs(2)).await;
 }
 
 fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
@@ -350,7 +452,6 @@ async fn wss_listen_addr_without_credentials_rejected() {
 /// Smoke test for `TlsServerCredentials` re-export at the crate root —
 /// keeps a real callee for the type alias so it doesn't decay into a
 /// dead re-export.
-#[allow(dead_code)]
 fn _credentials_type_is_reexported() -> TlsServerCredentials {
     self_signed_for_loopback()
 }

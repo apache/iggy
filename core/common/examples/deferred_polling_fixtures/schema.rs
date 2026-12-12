@@ -380,6 +380,7 @@ fn commit_outcomes() -> CommitOutcomes {
         IggyError::ConsumerGroupPartitionNotOwned(0, 0),
         IggyError::ShardCommunicationError,
         IggyError::TieredReadFailed,
+        IggyError::CannotReadMessage,
     ];
     let vectors = |scope: CommitErrorScope| {
         errors
@@ -715,7 +716,7 @@ fn stored_batch(spec: &SectionSpec) -> FixtureResult<Vec<u8>> {
     Ok(batch)
 }
 
-fn section_header(section: &SectionFields) -> FetchMessagesSectionHeader {
+const fn section_header(section: &SectionFields) -> FetchMessagesSectionHeader {
     FetchMessagesSectionHeader {
         partition_id: section.partition_id,
         status: section.status,

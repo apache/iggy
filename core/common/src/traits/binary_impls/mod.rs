@@ -52,7 +52,8 @@ use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::requests::users::{LoginRegisterRequest, LoginRegisterWithPatRequest};
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{
-    ClientVersionInfo, IGGY_PROTOCOL_VERSION, MAX_WIRE_NAME_LENGTH, WireDecode, WireName,
+    ClientVersionInfo, IGGY_PROTOCOL_VERSION, MAX_WIRE_NAME_LENGTH, ROUTES_BY_EPOCH, WireDecode,
+    WireName,
 };
 use secrecy::ExposeSecret;
 use tokio::time::timeout_at;
@@ -82,7 +83,7 @@ async fn update_resource<B: BinaryClient + ?Sized>(
     target: ResourceTarget,
     patch: OptionsPatch,
 ) -> Result<(), IggyError> {
-    client
+    let _: Bytes = client
         .send_raw_with_response(
             UPDATE_RESOURCE_CODE,
             UpdateResourceRequest {
@@ -98,14 +99,30 @@ async fn update_resource<B: BinaryClient + ?Sized>(
 
 /// SDK identifier sent in the login-register version prefix. Foreign SDKs
 /// send their own (e.g. `go-sdk`) once they adopt VSR framing.
-pub(crate) const RUST_SDK_NAME: &str = "rust-sdk";
+pub const RUST_SDK_NAME: &str = "rust-sdk";
 
-/// Version prefix for both login-register request shapes. `sdk_version`
-/// comes from [`crate::VsrSessionControl::sdk_version`] so it is the SDK
-/// crate's version, not this crate's.
+/// Version prefix for both login-register request shapes and `BindSession`.
+///
+/// `sdk_version` comes from [`crate::VsrSessionControl::sdk_version`] so it is
+/// the SDK crate's version, not this crate's. The Rust SDK reads partition
+/// routes with their epoch, so it declares `ROUTES_BY_EPOCH`.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidFormat`] when `sdk_version` is empty or longer than
+/// 255 bytes.
+///
+/// # Panics
+///
+/// If `RUST_SDK_NAME` is not 1 to 255 bytes long. It is a constant within
+/// that range.
+#[expect(
+    clippy::expect_used,
+    reason = "RUST_SDK_NAME is a constant of 1 to 255 bytes, the range WireName takes"
+)]
 pub fn rust_sdk_version_info(sdk_version: &str) -> Result<ClientVersionInfo, IggyError> {
     Ok(ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION,
+        protocol_version: IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH,
         sdk_name: WireName::new(RUST_SDK_NAME).expect("RUST_SDK_NAME is 1-255 bytes"),
         sdk_version: WireName::new(sdk_version).map_err(|_| IggyError::InvalidFormat)?,
     })
@@ -158,7 +175,7 @@ pub async fn binary_sign_in<B: BinaryClient>(
     let fence = client.session_fence();
     let (code, payload) = sign_in_request(
         &credentials,
-        rust_sdk_version_info(client.sdk_version())?,
+        client.sdk_version_info()?,
         client.session_bind_secret().await?,
     )?;
     let response = client.send_raw_with_response(code, payload).await?;
@@ -188,7 +205,7 @@ pub async fn binary_sign_in<B: BinaryClient>(
 /// following Register takes the full register path and rebinds the newly
 /// authenticated user. Connection establishment shares the login deadline and
 /// finishes before the caller captures the session fence.
-pub(crate) async fn logout_before_relogin<B: BinaryClient>(client: &B) -> Result<(), IggyError> {
+pub async fn logout_before_relogin<B: BinaryClient>(client: &B) -> Result<(), IggyError> {
     timeout_at(crate::binary_operation_deadline(), client.prepare_sign_in())
         .await
         .map_err(|_| IggyError::TransientNotAccepted)??;
@@ -203,7 +220,7 @@ pub(crate) async fn logout_before_relogin<B: BinaryClient>(client: &B) -> Result
 /// Same bounds and error every server (HTTP and binary) enforces, applied
 /// before encoding so an oversized password can never desync the u8 length
 /// prefix on the wire.
-pub(crate) fn validate_password(password: &str) -> Result<(), IggyError> {
+pub fn validate_password(password: &str) -> Result<(), IggyError> {
     if !(MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&password.len()) {
         return Err(IggyError::InvalidPassword);
     }
@@ -212,7 +229,7 @@ pub(crate) fn validate_password(password: &str) -> Result<(), IggyError> {
 
 /// Same bounds and error the servers enforce for usernames, applied before
 /// encoding so an oversized username can never desync the wire name prefix.
-pub(crate) fn validate_username(username: &str) -> Result<(), IggyError> {
+pub fn validate_username(username: &str) -> Result<(), IggyError> {
     if !(MIN_USERNAME_LENGTH..=MAX_USERNAME_LENGTH).contains(&username.len()) {
         return Err(IggyError::InvalidUsername);
     }
@@ -222,7 +239,7 @@ pub(crate) fn validate_username(username: &str) -> Result<(), IggyError> {
 /// The request stores a `SecretString` rather than a `WireName`, so the
 /// `WireName` bounds are enforced here to keep the u8 length prefix
 /// consistent with the realized bytes.
-pub(crate) fn validate_token(token: &str) -> Result<(), IggyError> {
+pub const fn validate_token(token: &str) -> Result<(), IggyError> {
     if token.is_empty() || token.len() > MAX_WIRE_NAME_LENGTH {
         return Err(IggyError::InvalidFormat);
     }
@@ -230,7 +247,7 @@ pub(crate) fn validate_token(token: &str) -> Result<(), IggyError> {
 }
 
 /// Decode a wire response, logging the error details before converting to `IggyError`.
-pub(crate) fn decode_response<T: WireDecode>(response: &[u8]) -> Result<T, IggyError> {
+pub fn decode_response<T: WireDecode>(response: &[u8]) -> Result<T, IggyError> {
     T::decode_from(response).map_err(|e| {
         tracing::warn!("failed to decode {}: {e}", std::any::type_name::<T>());
         IggyError::InvalidFormat

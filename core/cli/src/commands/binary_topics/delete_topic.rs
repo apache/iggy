@@ -23,12 +23,15 @@ use iggy_common::Identifier;
 use iggy_common::delete_topic::DeleteTopic;
 use tracing::{Level, event};
 
+/// Deletes a topic.
 pub struct DeleteTopicCmd {
     delete_topic: DeleteTopic,
 }
 
 impl DeleteTopicCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier) -> Self {
+    /// Creates the command for topic `topic_id` of stream `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, topic_id: Identifier) -> Self {
         Self {
             delete_topic: DeleteTopic {
                 stream_id,

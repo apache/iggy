@@ -69,18 +69,19 @@ use std::time::{Duration, Instant};
 use configs::geo::{GeoConfig, GeoPeerConfig};
 use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use consensus::{MetadataHandle, PartitionsHandle};
-use futures::future::{join_all, select};
+use futures::future::{Either, join_all, select};
 use iggy_object_store::gcs::{GcsAuth, GcsStore};
 use iggy_object_store::s3::{S3Store, SharedCredentials};
 use iggy_object_store::{
-    Backend, ErrorClass, FsStore, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError,
-    ReadOnlyStore, RecoveryRead, RecoveryRecord, StoreIdentity,
+    Backend, CopySource, ErrorClass, FsStore, IdentityRead, KeyLayout, ObjectStore,
+    ObjectStoreError, ReadOnlyStore, RecoveryRead, RecoveryRecord, StoreIdentity,
 };
-use message_bus::{IggyMessageBus, MessageBus};
+use journal::superblock::SuperblockStore;
+use message_bus::IggyMessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 #[cfg(doc)]
 use metadata::stm::stream::StreamsInner;
-use partitions::ReadCache;
+use partitions::{DiskIndexFiles, IndexFiles, ReadCache};
 use shard::metrics::ShardMetrics;
 use shard::peers::{PeerIdentity, PeerRead, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use shard::{Receiver, Sender, channel};
@@ -88,7 +89,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::s3_credentials::RoleCredentials;
 use crate::server_error::ServerError;
-use crate::shell::ServerShard;
+use crate::shell::{ServerShard, ShellBus, ShellShard};
 use crate::store_identity::own_cluster_uid;
 use crate::tiered_storage::{S3Location, gcs_config, identity_timeout, service_config};
 
@@ -136,9 +137,9 @@ enum StoreAuth {
 /// [`ServerError::GeoPeer`] for a prefix that is not a usable key prefix,
 /// or an `s3` or `gcs` endpoint that cannot address a bucket.
 pub fn preflight(config: &GeoConfig) -> Result<(), ServerError> {
-    for peer in &config.peers {
-        layout(peer)?;
-        store(peer, Some(&StoreAuth::unset(peer.backend)))?;
+    for (_, peer) in config.store_peers() {
+        let _: KeyLayout = layout(peer)?;
+        let _: ReadOnlyStore = store(peer, Some(&StoreAuth::unset(peer.backend)))?;
     }
     Ok(())
 }
@@ -161,7 +162,7 @@ pub fn auth(
         .iter()
         .map(|peer| match peer.backend {
             TieredStorageBackend::S3 => {
-                crate::s3_credentials::peer_credentials(peer, &tiered.region, roles)
+                crate::s3_credentials::peer_credentials(peer, &config.origin, &tiered.region, roles)
                     .map(StoreAuth::S3)
             }
             TieredStorageBackend::Gcs => {
@@ -201,7 +202,8 @@ pub fn start(
     statuses: &[SharedPeerStatus],
     auth: &PeerAuth,
 ) -> Option<Sender<()>> {
-    if config.peers.is_empty() {
+    // A peer that this cluster only dials has no store to read or check.
+    if !config.has_store_peers() {
         return None;
     }
     let settings = crate::tiered_storage::read_cache_settings(tiered);
@@ -211,7 +213,12 @@ pub fn start(
     if partitions.read_cache().is_none() && settings.cache_bytes > 0 {
         partitions.set_read_cache(ReadCache::new(settings));
     }
-    shard.set_peer_stores(stores(config, tiered, bus, statuses, auth));
+    serve_peers(
+        tiered,
+        shard,
+        &(Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>),
+        peers(config, statuses, auth),
+    );
     if shard.id != 0 {
         return None;
     }
@@ -223,7 +230,7 @@ pub fn start(
     }
     info!(
         origin = %config.origin,
-        peers = ?config.peers.iter().map(|peer| peer.origin.as_str()).collect::<Vec<_>>(),
+        peers = ?config.store_peers().map(|(_, peer)| peer.origin.as_str()).collect::<Vec<_>>(),
         "geo peers configured; this node reads a peer once a check verifies the cluster that \
          owns its root, and never writes to a peer's store"
     );
@@ -233,36 +240,79 @@ pub fn start(
     Some(stop_tx)
 }
 
-/// One read-only store and one tier service per peer, for one shard.
-/// `preflight` refused the boot already when a store or a layout fails.
-fn stores<B>(
-    config: &GeoConfig,
+/// One geo peer as a shard reads it.
+pub struct ServedPeer {
+    /// The peer's `geo.origin`.
+    pub origin: String,
+    /// The keys under the peer's configured prefix, where the shard finds
+    /// the peer's objects.
+    pub layout: KeyLayout,
+    /// The peer's store, which refuses every put and delete.
+    pub store: ReadOnlyStore,
+    /// What the identity checks of the node found of the peer.
+    pub status: SharedPeerStatus,
+    /// Whether this cluster keeps a copy of the peer's published segments.
+    pub keep_copy: bool,
+    /// The peer's bucket as a server-side copy of this cluster's store reads
+    /// it, `None` for a peer whose store takes none.
+    pub copy_source: Option<CopySource>,
+}
+
+/// Give `shard` a tier service over each of `peers`, in place of the ones it
+/// had, with the caps and timeouts of `tiered`. The polls of the peers'
+/// segments keep the indexes they fetch in `index_files`.
+pub fn serve_peers<B, MJ, S, SB>(
     tiered: &TieredStorageConfig,
-    bus: &B,
-    statuses: &[SharedPeerStatus],
-    auth: &PeerAuth,
-) -> PeerStores<B>
-where
-    B: MessageBus + Clone + 'static,
+    shard: &ShellShard<B, MJ, S, SB>,
+    index_files: &Rc<dyn IndexFiles>,
+    peers: impl IntoIterator<Item = ServedPeer>,
+) where
+    B: ShellBus + Unpin,
+    SB: SuperblockStore,
 {
     let service = service_config(tiered);
-    let stores = config
+    let stores = peers
+        .into_iter()
+        .map(|peer| {
+            PeerStore::new(
+                peer.origin,
+                peer.layout,
+                peer.store,
+                shard.bus.clone(),
+                &service,
+                peer.status,
+            )
+            .with_index_files(Rc::clone(index_files))
+            .with_keep_copy(peer.keep_copy)
+            .with_copy_source(peer.copy_source)
+        })
+        .collect();
+    shard.set_peer_stores(PeerStores::new(stores));
+}
+
+/// The configured peers with their stores. `preflight` refused the boot
+/// already when a store or a layout fails.
+fn peers(
+    config: &GeoConfig,
+    statuses: &[SharedPeerStatus],
+    auth: &PeerAuth,
+) -> impl Iterator<Item = ServedPeer> {
+    config
         .peers
         .iter()
         .zip(statuses)
         .enumerate()
+        .filter(|(_, (peer, _))| peer.has_store())
         .filter_map(|(index, (peer, status))| {
-            Some(PeerStore::new(
-                peer.origin.clone(),
-                layout(peer).ok()?,
-                store(peer, auth.of(index)).ok()?,
-                bus.clone(),
-                &service,
-                status.clone(),
-            ))
+            Some(ServedPeer {
+                origin: peer.origin.clone(),
+                layout: layout(peer).ok()?,
+                store: store(peer, auth.of(index)).ok()?,
+                status: status.clone(),
+                keep_copy: peer.keep_copy,
+                copy_source: copy_source(peer),
+            })
         })
-        .collect();
-    PeerStores::new(stores)
 }
 
 /// The identity check of each peer. Each check gets a store of its own,
@@ -279,6 +329,7 @@ fn checkers(
         .iter()
         .zip(statuses)
         .enumerate()
+        .filter(|(_, (peer, _))| peer.has_store())
         .filter_map(|(index, (peer, status))| {
             Some(PeerChecker::new(
                 peer.origin.clone(),
@@ -305,7 +356,7 @@ async fn run<S: ObjectStore>(
             .into_iter()
             .map(|checker| checker.run(&metadata, metrics)),
     );
-    select(pin!(checks), pin!(stop.recv())).await;
+    let _: Either<_, _> = select(pin!(checks), pin!(stop.recv())).await;
 }
 
 /// What committed metadata says of the peers, from one pass over its
@@ -566,7 +617,7 @@ impl<S: ObjectStore> PeerChecker<S> {
     /// Check once, and record what the check found.
     async fn step(&mut self, own_cluster_uid: u128, metrics: &ShardMetrics) {
         let check = self.check(own_cluster_uid).await;
-        let _ = self.record(&check, metrics);
+        let _: Duration = self.record(&check, metrics);
     }
 
     /// One read of the peer's identity object that waits at most the
@@ -583,7 +634,14 @@ impl<S: ObjectStore> PeerChecker<S> {
         );
         match check.read {
             PeerRead::Found(found) => self.judge(found).await,
-            _ => check,
+            PeerRead::Successor { .. }
+            | PeerRead::Unknown { .. }
+            | PeerRead::Unproven { .. }
+            | PeerRead::OwnCluster(_)
+            | PeerRead::Invalid
+            | PeerRead::Missing
+            | PeerRead::Unreachable
+            | PeerRead::Refused => check,
         }
     }
 
@@ -652,7 +710,6 @@ impl<S: ObjectStore> PeerChecker<S> {
         delay
     }
 
-    #[allow(clippy::too_many_lines)]
     fn log(&self, before: PeerStatus, after: PeerStatus, check: &PeerCheck) {
         let origin = self.origin.as_str();
         let root = self.layout.root();
@@ -711,6 +768,18 @@ impl<S: ObjectStore> PeerChecker<S> {
                 cluster_uid = uid(cluster_uid),
                 "the root of the geo peer belongs to this cluster_uid, so this node reads the peer"
             ),
+            (identity, read) => self.log_unread(identity, read, error.as_deref()),
+        }
+    }
+
+    /// The part of [`Self::log`] after its arms for a mismatch, a changed
+    /// identity and a verified peer: what leaves the node reading nothing
+    /// from an unverified or unconfirmed peer, and a debug line for any
+    /// other change.
+    fn log_unread(&self, identity: PeerIdentity, read: PeerRead, error: Option<&str>) {
+        let origin = self.origin.as_str();
+        let root = self.layout.root();
+        match (identity, read) {
             (PeerIdentity::Unconfirmed { cluster_uid }, PeerRead::Missing) => error!(
                 origin,
                 root,
@@ -865,7 +934,7 @@ impl Proof {
                 break None;
             };
             if followed.contains(&at) {
-                chains.pop();
+                let _: Option<(u128, u128)> = chains.pop();
                 continue;
             }
             if reads == RECOVERY_READS_PER_CHECK {
@@ -875,8 +944,8 @@ impl Proof {
             let read = compio::time::timeout(timeout, RecoveryRecord::read(store, layout, at))
                 .await
                 .map_err(|_| no_answer("a read of a recovery record", timeout))??;
-            followed.insert(at);
-            chains.pop();
+            let _: bool = followed.insert(at);
+            let _: Option<(u128, u128)> = chains.pop();
             match read {
                 RecoveryRead::Found(record) if record.successor_cluster_uid == found => {
                     break Some(start);
@@ -946,8 +1015,10 @@ fn store(peer: &GeoPeerConfig, auth: Option<&StoreAuth>) -> Result<ReadOnlyStore
             let Some(StoreAuth::S3(credentials)) = auth else {
                 return Err(refuse(peer, "has no s3 credentials".to_owned()));
             };
-            let store = S3Store::new(S3Location::from(peer).config(credentials.clone()))
-                .map_err(|error| refuse(peer, error.to_string()))?;
+            let config = S3Location::from(peer)
+                .config(credentials.clone())
+                .map_err(|reason| refuse(peer, reason))?;
+            let store = S3Store::new(config).map_err(|error| refuse(peer, error.to_string()))?;
             Backend::S3(store)
         }
         TieredStorageBackend::Gcs => {
@@ -967,6 +1038,27 @@ fn store(peer: &GeoPeerConfig, auth: Option<&StoreAuth>) -> Result<ReadOnlyStore
         }
     };
     Ok(ReadOnlyStore::new(backend))
+}
+
+/// The bucket of `peer` as a server-side copy reads it: the endpoint that
+/// the peer's own store sends to, and its bucket. A directory has none, and
+/// neither has an `s3` peer read through `role_arn`: the copy is signed with
+/// this cluster's own credentials, which that role exists to stand in for.
+fn copy_source(peer: &GeoPeerConfig) -> Option<CopySource> {
+    match peer.backend {
+        TieredStorageBackend::S3 if !peer.role_arn.is_empty() => None,
+        TieredStorageBackend::S3 => Some(CopySource::S3 {
+            endpoint: S3Location::from(peer).endpoint()?,
+            bucket: peer.bucket.clone(),
+        }),
+        TieredStorageBackend::Gcs => Some(CopySource::Gcs {
+            endpoint: peer.gcs.endpoint().to_owned(),
+            bucket: peer.gcs.bucket.trim().to_owned(),
+        }),
+        TieredStorageBackend::None | TieredStorageBackend::Fs | TieredStorageBackend::MockS3 => {
+            None
+        }
+    }
 }
 
 fn layout(peer: &GeoPeerConfig) -> Result<KeyLayout, ServerError> {
@@ -1000,6 +1092,14 @@ impl<'a> From<&'a GeoPeerConfig> for S3Location<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
 mod tests {
     use std::cell::Cell;
     use std::collections::BTreeMap;
@@ -1016,8 +1116,8 @@ mod tests {
     use iggy_object_store::s3::Credentials;
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, PutBody,
-        PutOptions, RecordingStore, StoreCalls, TierExecutor, TierJobClass, TierJobRequest,
-        TierScope,
+        PutOptions, PutOutcome, RecordingStore, StoreCalls, TierExecutor, TierJobClass,
+        TierJobRequest, TierScope,
     };
     use message_bus::transports::tls::install_default_crypto_provider;
 
@@ -1085,7 +1185,7 @@ mod tests {
             _: &str,
             _: PutBody,
             _: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             pending()
         }
 
@@ -1270,13 +1370,12 @@ mod tests {
         let shard = test_shard(&bus, 0, 1, 1);
         assert!(shard.peer_stores().is_empty());
 
-        shard.set_peer_stores(stores(
-            &config,
+        serve_peers(
             &tiered,
-            &bus,
-            &statuses,
-            &PeerAuth::default(),
-        ));
+            &shard,
+            &(Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>),
+            peers(&config, &statuses, &PeerAuth::default()),
+        );
         let peers = shard.peer_stores();
         assert_eq!(peers.len(), 2);
         assert!(
@@ -1402,6 +1501,20 @@ mod tests {
     }
 
     #[test]
+    fn given_an_s3_peer_read_through_a_role_when_choosing_a_copy_source_should_take_none() {
+        let direct = s3_peer("dc-b", "");
+        let through_role = GeoPeerConfig {
+            role_arn: "arn:aws:iam::210987654321:role/iggy-geo-reader".to_owned(),
+            ..s3_peer("dc-b", "")
+        };
+
+        assert!(
+            matches!(copy_source(&direct), Some(CopySource::S3 { bucket, .. }) if bucket == "iggy-dc-b")
+        );
+        assert_eq!(copy_source(&through_role), None);
+    }
+
+    #[test]
     fn given_peers_when_building_their_auth_should_give_only_gcs_peers_a_token() {
         let directory = tempfile::tempdir().unwrap();
         let mut gcs = GeoPeerConfig {
@@ -1500,7 +1613,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        ) -> impl Future<Output = Result<PutOutcome, ObjectStoreError>> {
             ObjectStore::put(&*self.store, key, body, options)
         }
 

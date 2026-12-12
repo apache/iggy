@@ -104,6 +104,8 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case producerPartitionRequired = 95
     case tieredReadFailed = 96
     case replyTooLarge = 97
+    case epochRoutesRequired = 98
+    case replyNeedsNewerProtocol = 99
     case clientNotFound = 100
     case invalidClientId = 101
     case connectionClosed = 206
@@ -206,7 +208,10 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case cannotReadMessagePayload = 4021
     case tooBigMessagePayload = 4022
     case tooManyMessages = 4023
+    /// Obsolete: nothing raises it, because an empty payload is valid.
     case emptyMessagePayload = 4024
+    /// Obsolete: nothing raises it. An empty payload is valid, and a record
+    /// that does not decode raises 4021 ``IggyErrorCode/cannotReadMessagePayload``.
     case invalidMessagePayloadLength = 4025
     case cannotReadMessageChecksum = 4026
     case invalidMessageChecksum = 4027
@@ -294,6 +299,40 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case operationNotRetained = 14008
     case partitionLaneBlocked = 14009
     case fetchProgressUncertain = 14010
+    case clusterRevisionChanged = 15000
+    case clusterRequestMismatch = 15001
+    case clusterOperationActive = 15002
+    case clusterOperationNotFound = 15003
+    case clusterNodeConflict = 15004
+    case clusterHistoryFull = 15005
+    case clusterJoinRequiresAuth = 15006
+    case clusterAdmissionRefused = 15007
+    case clusterInvalidAdmissionExpiry = 15008
+    case clusterMoveTargetUnchanged = 15009
+    case clusterMovePrimaryNotInTarget = 15010
+    case clusterNodeStorageUnknown = 15011
+    case clusterConfigurationEpochExhausted = 15012
+    case clusterStaticDiskConflict = 15013
+    case clusterTransitionMismatch = 15014
+    case clusterTransitionOutOfOrder = 15015
+    case clusterPlacementStale = 15030
+    case clusterNodeUnknown = 15031
+    case clusterPlacementRefused = 15032
+    case clusterSpareInUse = 15033
+    case clusterOperationFinished = 15034
+    case clusterNotMetadataVoter = 15040
+    case clusterNotBoundLearner = 15041
+    case clusterMetadataGroupTooSmall = 15042
+    case clusterMetadataPrimaryNotInTarget = 15043
+    case clusterMoveTargetNotMetadataVoter = 15044
+    case clusterNodeHoldsCopies = 15045
+    case clusterVoterCertificateUnpinned = 15046
+    case clusterStoreClaimHeld = 15051
+    case clusterStoreObjectsHeld = 15052
+    case clusterActivationRequiresAuth = 15053
+    case clusterActivationLevelMismatch = 15054
+    case clusterActivationCancellationClosed = 15055
+    case clusterStoreAuthorityUnknown = 15056
 }
 
 extension IggyErrorCode {
@@ -380,6 +419,8 @@ extension IggyErrorCode {
         case .producerPartitionRequired: "producer_partition_required"
         case .tieredReadFailed: "tiered_read_failed"
         case .replyTooLarge: "reply_too_large"
+        case .epochRoutesRequired: "epoch_routes_required"
+        case .replyNeedsNewerProtocol: "reply_needs_newer_protocol"
         case .clientNotFound: "client_not_found"
         case .invalidClientId: "invalid_client_id"
         case .connectionClosed: "connection_closed"
@@ -570,6 +611,40 @@ extension IggyErrorCode {
         case .operationNotRetained: "operation_not_retained"
         case .partitionLaneBlocked: "partition_lane_blocked"
         case .fetchProgressUncertain: "fetch_progress_uncertain"
+        case .clusterRevisionChanged: "cluster_revision_changed"
+        case .clusterRequestMismatch: "cluster_request_mismatch"
+        case .clusterOperationActive: "cluster_operation_active"
+        case .clusterOperationNotFound: "cluster_operation_not_found"
+        case .clusterNodeConflict: "cluster_node_conflict"
+        case .clusterHistoryFull: "cluster_history_full"
+        case .clusterJoinRequiresAuth: "cluster_join_requires_auth"
+        case .clusterAdmissionRefused: "cluster_admission_refused"
+        case .clusterInvalidAdmissionExpiry: "cluster_invalid_admission_expiry"
+        case .clusterMoveTargetUnchanged: "cluster_move_target_unchanged"
+        case .clusterMovePrimaryNotInTarget: "cluster_move_primary_not_in_target"
+        case .clusterNodeStorageUnknown: "cluster_node_storage_unknown"
+        case .clusterConfigurationEpochExhausted: "cluster_configuration_epoch_exhausted"
+        case .clusterStaticDiskConflict: "cluster_static_disk_conflict"
+        case .clusterTransitionMismatch: "cluster_transition_mismatch"
+        case .clusterTransitionOutOfOrder: "cluster_transition_out_of_order"
+        case .clusterPlacementStale: "cluster_placement_stale"
+        case .clusterNodeUnknown: "cluster_node_unknown"
+        case .clusterPlacementRefused: "cluster_placement_refused"
+        case .clusterSpareInUse: "cluster_spare_in_use"
+        case .clusterOperationFinished: "cluster_operation_finished"
+        case .clusterNotMetadataVoter: "cluster_not_metadata_voter"
+        case .clusterNotBoundLearner: "cluster_not_bound_learner"
+        case .clusterMetadataGroupTooSmall: "cluster_metadata_group_too_small"
+        case .clusterMetadataPrimaryNotInTarget: "cluster_metadata_primary_not_in_target"
+        case .clusterMoveTargetNotMetadataVoter: "cluster_move_target_not_metadata_voter"
+        case .clusterNodeHoldsCopies: "cluster_node_holds_copies"
+        case .clusterVoterCertificateUnpinned: "cluster_voter_certificate_unpinned"
+        case .clusterStoreClaimHeld: "cluster_store_claim_held"
+        case .clusterStoreObjectsHeld: "cluster_store_objects_held"
+        case .clusterActivationRequiresAuth: "cluster_activation_requires_auth"
+        case .clusterActivationLevelMismatch: "cluster_activation_level_mismatch"
+        case .clusterActivationCancellationClosed: "cluster_activation_cancellation_closed"
+        case .clusterStoreAuthorityUnknown: "cluster_store_authority_unknown"
         }
     }
 }

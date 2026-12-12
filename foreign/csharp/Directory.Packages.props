@@ -34,7 +34,7 @@ under the License.
         <PackageVersion Include="Shouldly" Version="4.3.0" />
         <PackageVersion Include="System.IO.Hashing" Version="10.0.0" />
         <PackageVersion Include="Testcontainers" Version="4.17.0" />
-        <PackageVersion Include="TUnit" Version="1.85.7" />
+        <PackageVersion Include="TUnit" Version="1.90.2" />
         <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

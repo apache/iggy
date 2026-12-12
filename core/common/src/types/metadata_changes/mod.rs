@@ -15,12 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod answer;
-pub(crate) mod json;
+mod answer;
+mod json;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "a glob re-export in lib.rs would make the item public"
+)]
 pub(crate) mod position;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "a glob re-export in lib.rs would make the item public"
+)]
 pub(crate) mod query;
-pub(crate) mod records;
-pub(crate) mod wire;
+mod records;
+mod wire;
 
 pub use answer::MetadataChanges;
 pub use position::{
@@ -71,13 +79,21 @@ use strum::{Display, EnumIter, EnumString, IntoEnumIterator, IntoStaticStr};
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum MetadataChangeGroup {
+    /// Stream records and stream items.
     Streams,
+    /// Topic records and topic items.
     Topics,
+    /// Partition count records and partition items.
     Partitions,
+    /// Consumer group records and consumer group items.
     ConsumerGroups,
+    /// Consumer group membership and partition handover records, and member items.
     ConsumerGroupMembers,
+    /// User records and user items.
     Users,
+    /// Personal access token records and token items.
     PersonalAccessTokens,
+    /// Session records and session items.
     Sessions,
 }
 
@@ -107,26 +123,47 @@ pub enum MetadataChangeClass {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum MetadataChangeKind {
+    /// A stream was created.
     StreamCreated,
+    /// A stream's name or options changed.
     StreamUpdated,
+    /// A stream was deleted.
     StreamDeleted,
+    /// A topic was created.
     TopicCreated,
+    /// A topic's name or options changed.
     TopicUpdated,
+    /// A topic was deleted.
     TopicDeleted,
+    /// Partitions were added to or removed from a topic.
     PartitionsChanged,
+    /// A consumer group was created.
     ConsumerGroupCreated,
+    /// A consumer group was deleted.
     ConsumerGroupDeleted,
+    /// A client joined a consumer group.
     ConsumerGroupMemberJoined,
+    /// A member left a consumer group.
     ConsumerGroupMemberLeft,
+    /// A consumer group partition moved to another member or to none.
     ConsumerGroupPartitionHandedOver,
+    /// A user was created.
     UserCreated,
+    /// A user's name, status, permissions or options changed.
     UserUpdated,
+    /// A user was deleted.
     UserDeleted,
+    /// A user's password changed. The record holds no password.
     UserPasswordChanged,
+    /// A user's permission set changed.
     UserPermissionsUpdated,
+    /// A personal access token was created.
     PersonalAccessTokenCreated,
+    /// A personal access token was removed.
     PersonalAccessTokenDeleted,
+    /// A login registered a client session.
     SessionRegistered,
+    /// A client session was closed.
     SessionClosed,
 }
 
@@ -174,7 +211,9 @@ pub enum MetadataChangeStatus {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum MetadataChangePhase {
+    /// The answer holds change records.
     Changes,
+    /// The answer holds current state items.
     Current,
 }
 
@@ -195,7 +234,9 @@ pub enum MetadataChangePhase {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum MetadataMemberLeftReason {
+    /// The member left with a `LeaveConsumerGroup` request.
     Left,
+    /// The session of the member ended.
     SessionEnded,
 }
 
@@ -216,7 +257,9 @@ pub enum MetadataMemberLeftReason {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum MetadataTokenDeletedReason {
+    /// Deleted by a request.
     Deleted,
+    /// The token expired.
     Expired,
 }
 
@@ -237,7 +280,9 @@ pub enum MetadataTokenDeletedReason {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum MetadataSessionClosedReason {
+    /// The client logged out.
     Logout,
+    /// The session expired.
     Expired,
     /// A user delete, deactivation, password change, or delete of the session's token.
     Revoked,
@@ -340,16 +385,19 @@ impl MetadataChangeGroups {
         Self(mask)
     }
 
+    /// The set as a page token's group mask: bit `code - 1` for each group.
     #[must_use]
     pub const fn mask(self) -> u8 {
         self.0
     }
 
+    /// Whether the set holds `group`.
     #[must_use]
     pub const fn contains(self, group: MetadataChangeGroup) -> bool {
         self.0 & group.bit() != 0
     }
 
+    /// Whether the set holds at least one group of the retention `class`.
     #[must_use]
     pub const fn contains_class(self, class: MetadataChangeClass) -> bool {
         let activity =
@@ -397,6 +445,8 @@ macro_rules! mirror_wire_enum {
         }
     };
 }
+
+pub(crate) use mirror_wire_enum;
 
 mirror_wire_enum!(
     MetadataChangeGroup,
@@ -581,6 +631,18 @@ mod tests {
         assert_eq!(
             MetadataChangeKind::from_str("user_permissions_updated").unwrap(),
             MetadataChangeKind::UserPermissionsUpdated
+        );
+    }
+
+    #[test]
+    fn given_status_names_when_parsing_should_use_snake_case() {
+        assert_eq!(
+            MetadataChangeStatus::from_str("ok").unwrap(),
+            MetadataChangeStatus::Ok
+        );
+        assert_eq!(
+            MetadataChangeStatus::from_str("expired").unwrap(),
+            MetadataChangeStatus::Expired
         );
     }
 }

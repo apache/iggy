@@ -162,13 +162,13 @@ impl ReleasesCompare {
         query: &ReleasesQuery,
     ) -> Self {
         let mut not_found = Vec::new();
-        let (suite, unknown) = resolve(
+        let (suite, unknown_suite) = resolve(
             &config.suites,
             query.suite.as_deref(),
             |suite| suite.name.as_str(),
             config.suites.first(),
         );
-        not_found.extend(unknown.map(NotFound::Suite));
+        not_found.extend(unknown_suite.map(NotFound::Suite));
         let runs: Vec<&BenchmarkSummary> = summaries
             .iter()
             .filter(|summary| {
@@ -183,20 +183,20 @@ impl ReleasesCompare {
             .map(SuiteVersion::of)
             .collect();
         let (default_base, default_head) = default_versions(&oldest_first);
-        let (base, unknown) = resolve(
+        let (base, unknown_base) = resolve(
             &oldest_first,
             query.base.as_deref(),
             |version| version.version.as_str(),
             default_base,
         );
-        not_found.extend(unknown.map(NotFound::Base));
-        let (head, unknown) = resolve(
+        not_found.extend(unknown_base.map(NotFound::Base));
+        let (head, unknown_head) = resolve(
             &oldest_first,
             query.head.as_deref(),
             |version| version.version.as_str(),
             default_head,
         );
-        not_found.extend(unknown.map(NotFound::Head));
+        not_found.extend(unknown_head.map(NotFound::Head));
         let rows = match (base, head) {
             (Some(base), Some(head)) if base != head => {
                 rows(&runs, &base.version, &head.version, &config.thresholds)
@@ -315,7 +315,8 @@ impl MetricCell {
     /// smaller one, minus one, divided by the metric's threshold. So a throughput regression and a
     /// P99.9 regression rank by how far each goes past its own noise.
     fn regression(&self, thresholds: &Thresholds) -> Option<f64> {
-        self.change
+        let _: &Change = self
+            .change
             .as_ref()
             .filter(|change| change.verdict == DeltaVerdict::Worse)?;
         let (base, head) = (self.base?, self.head?);
@@ -346,10 +347,10 @@ fn resolve<'a, T>(
     let Some(name) = named else {
         return (fallback, None);
     };
-    match items.iter().find(|item| name_of(item) == name) {
-        Some(item) => (Some(item), None),
-        None => (fallback, Some(name.to_owned())),
-    }
+    items.iter().find(|item| name_of(item) == name).map_or_else(
+        || (fallback, Some(name.to_owned())),
+        |item| (Some(item), None),
+    )
 }
 
 /// `versions` is oldest first. The latest release goes against the release before it, a lone
@@ -362,7 +363,7 @@ fn default_versions(versions: &[SuiteVersion]) -> (Option<&SuiteVersion>, Option
         [.., before, latest] => (Some(*before), Some(*latest)),
         [release] if versions.last() != Some(*release) => (Some(*release), versions.last()),
         _ => (
-            versions.iter().rev().nth(1).or(versions.first()),
+            versions.iter().rev().nth(1).or_else(|| versions.first()),
             versions.last(),
         ),
     }
@@ -475,11 +476,14 @@ mod tests {
     }
 
     fn chosen(compare: &ReleasesCompare) -> (Option<&str>, Option<&str>) {
-        (version_text(&compare.base), version_text(&compare.head))
+        (
+            compare.base.as_ref().map(version_text),
+            compare.head.as_ref().map(version_text),
+        )
     }
 
-    fn version_text(version: &Option<SuiteVersion>) -> Option<&str> {
-        version.as_ref().map(|version| version.version.as_str())
+    fn version_text(version: &SuiteVersion) -> &str {
+        version.version.as_str()
     }
 
     fn workloads(rows: &[ReleaseRow]) -> Vec<&str> {
@@ -509,7 +513,7 @@ mod tests {
             [("0.10.0-rc.1", false), ("0.9.0", true), ("0.8.0", true)],
             "newest first in the shared version order"
         );
-        assert!(compare.not_found.is_empty());
+        assert_eq!(compare.not_found, Vec::new());
     }
 
     #[test]
@@ -604,7 +608,7 @@ mod tests {
             (Some("0.10.0-rc.1"), Some("0.9.0")),
             "a missing head takes its default, whatever the base"
         );
-        assert!(known_base.not_found.is_empty());
+        assert_eq!(known_base.not_found, Vec::new());
     }
 
     #[test]

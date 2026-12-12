@@ -109,11 +109,11 @@ async fn given_persisted_messages_when_the_server_crashes_should_keep_the_stored
     );
 }
 
-fn replicated_offsets() -> Durability {
+const fn replicated_offsets() -> Durability {
     Durability::Replicated
 }
 
-fn persisted_offsets() -> Durability {
+const fn persisted_offsets() -> Durability {
     Durability::Persisted
 }
 

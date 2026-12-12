@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! `ECharts` charts of a benchmark report.
+
+/// The chart builder.
 pub mod chart;
-pub mod chart_kind;
-pub mod text;
+
+pub(crate) mod chart_kind;
+mod text;

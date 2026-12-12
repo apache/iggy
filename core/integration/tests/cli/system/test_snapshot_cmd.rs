@@ -34,8 +34,8 @@ struct TestSnapshotCmd {
 }
 
 impl TestSnapshotCmd {
-    fn new(temp_out_dir: String) -> Self {
-        TestSnapshotCmd { temp_out_dir }
+    const fn new(temp_out_dir: String) -> Self {
+        Self { temp_out_dir }
     }
 }
 
@@ -113,13 +113,13 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["snapshot", "--help"],
             format!(
-                r#"collect iggy server troubleshooting data
+                r"collect iggy server troubleshooting data
 
 {USAGE_PREFIX} snapshot [OPTIONS]
 
@@ -167,22 +167,21 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["snapshot", "-h"],
-            format!(
-                r#"collect iggy server troubleshooting data
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["snapshot", "-h"],
+        format!(
+            r"collect iggy server troubleshooting data
 
 {USAGE_PREFIX} snapshot [OPTIONS]
 
@@ -191,8 +190,7 @@ Options:
   -s, --snapshot-types <SNAPSHOT_TYPES>...  Specify types of snapshots to include.
   -o, --out-dir <OUT_DIR>                   Define the output directory for the snapshot file.
   -h, --help                                Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

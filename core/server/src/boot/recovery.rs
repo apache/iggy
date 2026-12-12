@@ -17,10 +17,15 @@
 
 //! Shard construction and the partition recovery it drives.
 
+use crate::boot::memory::{PartitionMemory, partition_io_limits};
 use crate::boot::topology::{RosterCells, TcpTopology, build_cluster_roster};
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
-use crate::partition_helpers::{ChainRecovery, load_partition_or_fence};
+use crate::join::JoinError;
+use crate::partition_helpers::{
+    ChainRecovery, LoadedPartition, PartitionLoad, STORAGE_REVISION_PENDING, StorageDates,
+    load_partition_or_fence,
+};
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
 use crate::shell::{
@@ -29,9 +34,10 @@ use crate::shell::{
 };
 use configs::server::ServerConfig;
 use consensus::{
-    ClientTable, HistoryRecovery, JoinMode, LocalPipeline, PipelineEntry, ReplicaSet, Sequencer,
-    VsrConsensus, VsrRestore, VsrState,
+    ClientTable, GroupConfiguration, HistoryRecovery, JoinMode, Learner, LearnerSet, LocalPipeline,
+    MetadataRestore, PipelineEntry, ReplicaSet, Sequencer, VsrConsensus, VsrRestore, VsrState,
 };
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
     TopicRuntimeOptions, check_critical_options,
@@ -39,14 +45,15 @@ use iggy_common::{
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
 use journal::superblock::PingPongSuperblock;
-use message_bus::IggyMessageBus;
+use message_bus::{IggyMessageBus, MessageBus};
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::stm::snapshot::Snapshot;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::{
-    IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest, StreamKeyIdentity,
+    IggyPartition, IggyPartitions, PartitionsConfig, RepairRingBudget, StoreViewRequest,
+    StreamKeyIdentity,
 };
-use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
+use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
 use shard::config::DeferredPollConfig;
 use shard::metrics::ShardMetrics;
@@ -101,26 +108,127 @@ pub(in crate::boot) struct ShardBuild {
     pub chain_rebuilds: Vec<(IggyNamespace, StoreViewRequest)>,
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// What a shard is built from beside its config: the recovered metadata, its
+/// bus, its links to the other shards, and its metrics.
+pub(in crate::boot) struct ShardParts {
+    pub metadata: ServerMetadata,
+    pub bus: Rc<IggyMessageBus>,
+    pub senders: Vec<TaggedSender>,
+    pub inbox: ShardReceiver<ShardFrame>,
+    pub reply_inbox: ShardReceiver<ShardFrame>,
+    pub metrics: ShardMetrics,
+}
+
 pub(in crate::boot) async fn build_shard_for_thread(
     shard_id: u16,
     total_shards: u16,
     config: &ServerConfig,
     topology: &TcpTopology,
-    metadata: ServerMetadata,
-    bus: Rc<IggyMessageBus>,
-    senders: Vec<TaggedSender>,
-    inbox: ShardReceiver<ShardFrame>,
-    reply_inbox: ShardReceiver<ShardFrame>,
-    metrics: ShardMetrics,
+    ShardParts {
+        metadata,
+        bus,
+        senders,
+        inbox,
+        reply_inbox,
+        metrics,
+    }: ShardParts,
     roster_cells: &RosterCells,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
 ) -> Result<ShardBuild, ServerError> {
     let shard_local_id = ShardId::new(shard_id);
+    refuse_retired_durability(metadata.mux_stm.streams())?;
+    let store = new_partition_store(
+        shard_local_id,
+        shard_id,
+        total_shards,
+        config,
+        topology,
+        metadata.mux_stm.streams(),
+        partition_memory,
+    )?;
+
+    let (unbuilt, chain_rebuilds) = load_owned_partitions(
+        metadata.mux_stm.streams(),
+        &store,
+        config,
+        topology,
+        &bus,
+        &metrics,
+        shard_id,
+    )
+    .await?;
+
+    let shard_handle = Rc::new(RefCell::new(None));
+    // Same wiring path as the simulator's shell mode: one per-shard
+    // SessionManager shared by the client-request path (binds sessions)
+    // and the list-clients handler (reads them). It also carries this
+    // shard's cluster roster for the GetClusterMetadata read.
+    let host = Rc::new(ServerHost::new(
+        &bus,
+        &shard_handle,
+        Arc::new(config.clone()),
+    ));
+    let sessions = Rc::clone(host.sessions());
+    let consumer_group_liveness = Rc::clone(host.consumer_group_liveness());
+    sessions
+        .borrow_mut()
+        .set_cluster_roster(Rc::new(build_cluster_roster(
+            shard_id,
+            config,
+            topology,
+            roster_cells,
+        )?));
+    let shard_name = format!("server-shard-{shard_id}");
+    let built = IggyShardBuilder::new(
+        ShardIdentity::new(shard_id, shard_name),
+        Rc::clone(&bus),
+        host,
+        metadata,
+        store.partitions,
+        senders,
+        inbox,
+        reply_inbox,
+        config.sharding.poll_completion_capacity,
+        store.shards_table,
+        PartitionConsensusConfig::new(
+            topology.cluster_id,
+            shard::ReplicaTopology::new(topology.self_replica_id, topology.replica_count),
+            Rc::clone(&bus),
+        ),
+        CoordinatorConfig {
+            skip_shard_zero_for_clients: config.cluster.coordinator.skip_shard_zero_for_clients,
+        },
+        store.partition_shards.skip_shard_zero(),
+        metrics,
+    )
+    .with_partition_io_limits(partition_io_limits(&config.sharding)?)
+    .build()
+    .map_err(ServerError::ShardConstruction)?;
+
+    let shard = Rc::new(built.shard);
+    configure_shard(&shard, config);
+    *shard_handle.borrow_mut() = Some(Rc::downgrade(&shard));
+    Ok(ShardBuild {
+        shard,
+        sessions,
+        consumer_group_liveness,
+        shard_handle,
+        unbuilt,
+        chain_rebuilds,
+    })
+}
+
+/// Refuse a stored topic that still asks for the removed `enforce_fsync`
+/// option.
+fn refuse_retired_durability(streams: &Streams) -> Result<(), ServerError> {
+    #[expect(
+        clippy::expect_used,
+        reason = "a header key parses when it has 1 to 255 bytes, and `enforce_fsync` has 13"
+    )]
     let retired_key: iggy_common::HeaderKey =
         "enforce_fsync".parse().expect("retired key is valid");
     let enabled = iggy_common::HeaderValue::from(true);
-    let retired_durability = metadata.mux_stm.streams().read(|inner| {
+    let retired_durability = streams.read(|inner| {
         inner.items.iter().find_map(|(stream_id, stream)| {
             stream.topics.iter().find_map(|(topic_id, topic)| {
                 topic
@@ -141,7 +249,32 @@ pub(in crate::boot) async fn build_shard_for_thread(
             iggy_common::IggyError::UnsupportedOptionKey("enforce_fsync".to_owned()),
         )));
     }
-    let total_partitions = metadata.mux_stm.streams().read(|inner| {
+    Ok(())
+}
+
+/// The partitions of one shard at boot, before any is loaded: how partitions
+/// spread over the shards, the store of this shard's partitions, and the
+/// table that routes every partition to its shard.
+struct PartitionStore {
+    partition_shards: PartitionShards,
+    owned_partitions_capacity: usize,
+    solo: bool,
+    shards_table: PapayaShardsTable,
+    partitions: IggyPartitions<Rc<IggyMessageBus>>,
+}
+
+/// Size and open the partition store of shard `shard_id`. Refuses stream keys
+/// and topics that this node cannot read.
+fn new_partition_store(
+    shard_local_id: ShardId,
+    shard_id: u16,
+    total_shards: u16,
+    config: &ServerConfig,
+    topology: &TcpTopology,
+    streams: &Streams,
+    partition_memory: PartitionMemory,
+) -> Result<PartitionStore, ServerError> {
+    let total_partitions = streams.read(|inner| {
         inner
             .items
             .iter()
@@ -183,11 +316,11 @@ pub(in crate::boot) async fn build_shard_for_thread(
         )
         .map_err(|error| ServerError::Iggy(Box::new(error)))?,
     );
-    let solo = topology.replica_count == 1;
+    let solo = topology.is_solo();
     if shard_id == 0 {
-        refuse_partitionless_stream_keys(metadata.mux_stm.streams(), &key_context, solo)?;
+        refuse_partitionless_stream_keys(streams, &key_context, solo)?;
     }
-    refuse_unreadable_topics(metadata.mux_stm.streams())?;
+    refuse_unreadable_topics(streams)?;
     let partitions = IggyPartitions::with_capacity(
         shard_local_id,
         PartitionsConfig {
@@ -205,7 +338,9 @@ pub(in crate::boot) async fn build_shard_for_thread(
         },
         owned_partitions_capacity,
     )
-    .with_repair_memory(repair_memory)
+    .with_transfer_space(crate::sysinfo_probe::transfer_space_reserve())
+    .with_repair_memory(partition_memory.repair)
+    .with_transfer_slots(partition_memory.transfer_slots)
     .with_checkpoint_delays(partitions::CheckpointDelays::new(
         config.partition.checkpoint_idle_delay.get_duration(),
         config.partition.checkpoint_max_delay.get_duration(),
@@ -217,14 +352,30 @@ pub(in crate::boot) async fn build_shard_for_thread(
         None => partitions,
     };
     let shards_table = PapayaShardsTable::with_capacity(total_partitions);
+    Ok(PartitionStore {
+        partition_shards,
+        owned_partitions_capacity,
+        solo,
+        shards_table,
+        partitions,
+    })
+}
 
+/// The partitions of this node that shard `shard_id` owns. Routes every other
+/// partition of this node to its shard in the shards table.
+fn collect_owned_partitions(
+    streams: &Streams,
+    topology: &TcpTopology,
+    store: &PartitionStore,
+    shard_id: u16,
+) -> Vec<OwnedPartition> {
     // Stream-filter inside the `read()` closure: only partitions owned by
     // this shard need the heavy (`Arc<TopicStats>` + `Partition`) clones
     // for the async `load_partition` below. Non-owning entries are pushed
     // straight into `shards_table` here, so no Vec scales with the
     // server-wide partition count.
-    let owned = metadata.mux_stm.streams().read(|inner| {
-        let mut owned = Vec::with_capacity(owned_partitions_capacity);
+    streams.read(|inner| {
+        let mut owned = Vec::with_capacity(store.owned_partitions_capacity);
         for (_, stream) in &inner.items {
             let identity = StreamKeyIdentity {
                 stream_id: stream.id,
@@ -241,7 +392,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
                         continue;
                     }
                     let namespace = IggyNamespace::new(stream.id, topic_id, partition.id);
-                    let owning_shard = partition_shards.shard_for(&namespace);
+                    let owning_shard = store.partition_shards.shard_for(&namespace);
                     if owning_shard == shard_id {
                         // Shared per-partition stats from the registry: the
                         // same `Arc` backs every shard's `get_topic` reply.
@@ -256,7 +407,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
                             topic_id,
                             stats,
                             metadata: partition.clone(),
-                            runtime: TopicRuntimeOptions::from_resource_options(&topic.options),
+                            runtime: topic.resolved.runtime,
                             peer_log: crate::shadow_topics::peer_log_of(stream, topic, namespace),
                             identity,
                             encryption: encryption
@@ -264,7 +415,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
                                 .clone(),
                         });
                     } else {
-                        shards_table.insert(
+                        store.shards_table.insert(
                             namespace,
                             PartitionLocation::new(
                                 ShardId::new(owning_shard),
@@ -276,8 +427,22 @@ pub(in crate::boot) async fn build_shard_for_thread(
             }
         }
         owned
-    });
+    })
+}
 
+/// Load the partitions that this shard owns, and insert each into the store
+/// and the shards table. Returns the partitions left unbuilt, and those of
+/// them whose segment chain the reconciler rebuilds.
+async fn load_owned_partitions(
+    streams: &Streams,
+    store: &PartitionStore,
+    config: &ServerConfig,
+    topology: &TcpTopology,
+    bus: &Rc<IggyMessageBus>,
+    metrics: &ShardMetrics,
+    shard_id: u16,
+) -> Result<(Vec<IggyNamespace>, Vec<(IggyNamespace, StoreViewRequest)>), ServerError> {
+    let owned = collect_owned_partitions(streams, topology, store, shard_id);
     // Snapshot totals were zeroed once on shard 0 before the factory
     // bundle was broadcast (see `MetadataHandoff::Owner`). All shards
     // here only add their per-partition deltas, so the shared
@@ -285,6 +450,9 @@ pub(in crate::boot) async fn build_shard_for_thread(
     let mut deferred_streams = BTreeSet::new();
     let mut unbuilt = Vec::new();
     let mut chain_rebuilds = Vec::new();
+    // Partitions open once peers prove the metadata this disk recovered.
+    let dates = StorageDates::read(&config.get_system_path()).await?;
+    let storage_recovery_pending = dates.revision == Some(STORAGE_REVISION_PENDING);
     for OwnedPartition {
         stream_id,
         topic_id,
@@ -297,13 +465,19 @@ pub(in crate::boot) async fn build_shard_for_thread(
     } in owned
     {
         let namespace = IggyNamespace::new(stream_id, topic_id, partition_metadata.id);
+        // Its configuration is judged against the move and the disk identity,
+        // which the reconciler reads.
+        if partition_metadata.configuration_epoch != 0 || partition_metadata.transition.is_some() {
+            unbuilt.push(namespace);
+            continue;
+        }
         let encryptor = match owned_partition_key(
-            &partitions,
+            &store.partitions,
             &mut deferred_streams,
             stream_id,
             identity,
             &encryption,
-            solo,
+            store.solo,
         )? {
             OwnedPartitionKey::Build(encryptor) => encryptor,
             OwnedPartitionKey::Defer => {
@@ -311,61 +485,45 @@ pub(in crate::boot) async fn build_shard_for_thread(
                 continue;
             }
         };
+        if storage_recovery_pending {
+            unbuilt.push(namespace);
+            continue;
+        }
         let loaded = load_partition_or_fence(
-            config,
-            namespace,
-            partition_stats,
-            &partition_metadata,
-            topic_runtime,
-            topology.cluster_id,
-            topology.self_replica_id,
+            PartitionLoad {
+                config,
+                dates,
+                namespace,
+                partition_stats,
+                partition_metadata: &partition_metadata,
+                topic_runtime,
+                cluster_id: topology.cluster_id,
+                self_replica_id: topology.self_replica_id,
+            },
             partition_metadata.replica_set(topology.replica_count),
-            Rc::clone(&bus),
-            &partitions,
+            Rc::clone(bus),
+            &store.partitions,
             None,
         )
         .await;
         if let Ok((_, ChainRecovery::Refused)) = &loaded {
             metrics.record_chain_rebuild_refusal();
         }
-        let partition = match loaded {
-            Ok((Some(partition), _)) => partition,
-            Ok((None, _)) => continue,
-            // The store is out of reach until the node passes its identity
-            // check, so the reconciler rebuilds the chain.
-            Err(ServerError::PartitionChainMissing { request, .. }) => {
-                debug!(
-                    stream_id,
-                    topic_id,
-                    partition_id = partition_metadata.id,
-                    from = request.from,
-                    front = request.front,
-                    "skipping this partition at boot; the segment chain is gone, and the \
-                     reconciler reads the object store for it"
-                );
-                chain_rebuilds.push((namespace, *request));
-                unbuilt.push(namespace);
-                continue;
-            }
-            // A refused claim is a failed superblock write, not damage: the
-            // namespace stays materialisable, so skipping it here costs one
-            // partition its start instead of the whole shard, and the
-            // reconciler's addition pass retries it within a tick.
-            Err(error @ ServerError::PartitionOffsetReservationClaim { .. }) => {
-                error!(
-                    stream_id,
-                    topic_id,
-                    partition_id = partition_metadata.id,
-                    %error,
-                    "skipping this partition at boot; the reconciler retries its first \
-                     offset reservation claim"
-                );
-                unbuilt.push(namespace);
-                continue;
-            }
-            Err(error) => return Err(error),
+        let Some(mut partition) = keep_loaded_partition(
+            loaded,
+            namespace,
+            stream_id,
+            topic_id,
+            partition_metadata.id,
+            &mut unbuilt,
+            &mut chain_rebuilds,
+        )?
+        else {
+            continue;
         };
-        let mut partition = partition;
+        let () = streams.read(|state| {
+            shard::enforce_published_partition_release(&state.cluster.activation, &mut partition);
+        });
         partition.set_encryptor(encryptor);
         // A shadow partition holds none of its peer's messages on disk, so
         // it follows the peer's log again after every start.
@@ -382,61 +540,68 @@ pub(in crate::boot) async fn build_shard_for_thread(
             unbuilt.push(namespace);
             continue;
         }
-        partitions.insert(namespace, partition);
-        shards_table.insert(
+        let _: LocalIdx = store.partitions.insert(namespace, partition);
+        store.shards_table.insert(
             namespace,
             PartitionLocation::new(ShardId::new(shard_id), partition_metadata.created_revision),
         );
     }
+    Ok((unbuilt, chain_rebuilds))
+}
 
-    let shard_handle = Rc::new(RefCell::new(None));
-    // Same wiring path as the simulator's shell mode: one per-shard
-    // SessionManager shared by the client-request path (binds sessions)
-    // and the list-clients handler (reads them). It also carries this
-    // shard's cluster roster for the GetClusterMetadata read.
-    let host = Rc::new(ServerHost::new(
-        &bus,
-        &shard_handle,
-        Arc::new(config.clone()),
-    ));
-    let sessions = Rc::clone(host.sessions());
-    let consumer_group_liveness = Rc::clone(host.consumer_group_liveness());
-    sessions
-        .borrow_mut()
-        .set_cluster_roster(Rc::new(build_cluster_roster(
-            shard_id,
-            config,
-            topology,
-            roster_cells,
-        )?));
-    let shard_name = format!("server-shard-{shard_id}");
-    let built = IggyShardBuilder::new(
-        ShardIdentity::new(shard_id, shard_name),
-        Rc::clone(&bus),
-        host,
-        metadata,
-        partitions,
-        senders,
-        inbox,
-        reply_inbox,
-        config.sharding.poll_completion_capacity,
-        shards_table,
-        PartitionConsensusConfig::new(
-            topology.cluster_id,
-            shard::ReplicaTopology::new(topology.self_replica_id, topology.replica_count),
-            Rc::clone(&bus),
-        ),
-        CoordinatorConfig {
-            skip_shard_zero_for_clients: config.cluster.coordinator.skip_shard_zero_for_clients,
-        },
-        partition_shards.skip_shard_zero(),
-        metrics,
-    )
-    .with_partition_io_limits(super::threads::partition_io_limits(&config.sharding)?)
-    .build()
-    .map_err(ServerError::ShardConstruction)?;
+/// The partition a boot load produced, or `None` when boot leaves it out.
+/// A partition left for the reconciler goes into `unbuilt`, and also into
+/// `chain_rebuilds` when its segment chain is gone.
+fn keep_loaded_partition(
+    loaded: Result<LoadedPartition, ServerError>,
+    namespace: IggyNamespace,
+    stream_id: usize,
+    topic_id: usize,
+    partition_id: usize,
+    unbuilt: &mut Vec<IggyNamespace>,
+    chain_rebuilds: &mut Vec<(IggyNamespace, StoreViewRequest)>,
+) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
+    match loaded {
+        Ok((Some(partition), _)) => Ok(Some(partition)),
+        Ok((None, _)) => Ok(None),
+        // The store is out of reach until the node passes its identity
+        // check, so the reconciler rebuilds the chain.
+        Err(ServerError::PartitionChainMissing { request, .. }) => {
+            debug!(
+                stream_id,
+                topic_id,
+                partition_id,
+                from = request.from,
+                front = request.front,
+                "skipping this partition at boot; the segment chain is gone, and the \
+                 reconciler reads the object store for it"
+            );
+            chain_rebuilds.push((namespace, *request));
+            unbuilt.push(namespace);
+            Ok(None)
+        }
+        // A refused claim is a failed superblock write, not damage: the
+        // namespace stays materialisable, so skipping it here costs one
+        // partition its start instead of the whole shard, and the
+        // reconciler's addition pass retries it within a tick.
+        Err(error @ ServerError::PartitionOffsetReservationClaim { .. }) => {
+            error!(
+                stream_id,
+                topic_id,
+                partition_id,
+                %error,
+                "skipping this partition at boot; the reconciler retries its first \
+                 offset reservation claim"
+            );
+            unbuilt.push(namespace);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
 
-    let shard = Rc::new(built.shard);
+/// Set the per-shard tunables of a built shard from the config.
+fn configure_shard(shard: &ServerShard, config: &ServerConfig) {
     shard.set_deferred_poll_config(deferred_poll_config(config));
     // Repair pacing is shared by both planes' repair loops, so it is a
     // per-shard tunable set once here rather than per consensus group.
@@ -468,15 +633,6 @@ pub(in crate::boot) async fn build_shard_for_thread(
     shard.set_bus_max_message_size(
         usize::try_from(config.message_bus.max_message_size.as_bytes_u64()).unwrap_or(usize::MAX),
     );
-    *shard_handle.borrow_mut() = Some(Rc::downgrade(&shard));
-    Ok(ShardBuild {
-        shard,
-        sessions,
-        consumer_group_liveness,
-        shard_handle,
-        unbuilt,
-        chain_rebuilds,
-    })
 }
 
 /// The key decision for one owned partition. A stream deferred once stays
@@ -502,7 +658,7 @@ fn owned_partition_key(
                 source,
                 solo,
             )?;
-            deferred_streams.insert(stream_id);
+            let _: bool = deferred_streams.insert(stream_id);
             Ok(OwnedPartitionKey::Defer)
         }
     }
@@ -706,7 +862,7 @@ fn partition_budget_shares(
 }
 
 /// The `[sharding]` deferred poll limits in the units the shard compares.
-fn deferred_poll_config(config: &ServerConfig) -> DeferredPollConfig {
+const fn deferred_poll_config(config: &ServerConfig) -> DeferredPollConfig {
     let sharding = &config.sharding;
     DeferredPollConfig {
         max_wait_us: sharding.deferred_poll_max_wait.as_micros(),
@@ -817,6 +973,11 @@ pub(in crate::boot) struct RecoveredOwnerState {
     pub(in crate::boot) recovered_state: Option<VsrState>,
     pub(in crate::boot) snapshot_checkpoint: (u64, u128),
     pub(in crate::boot) history: HistoryRecovery,
+    /// The voters `--lost-voter` asks the others to retire, a node bitmask.
+    pub(in crate::boot) retirement_requests: u32,
+    /// The metadata store held nothing at boot.
+    pub(in crate::boot) storage_empty: bool,
+    pub(super) metadata_group: Option<RestoredMetadataGroup>,
 }
 
 /// Rebuild metadata consensus from what recovery read off this replica's own disk.
@@ -829,9 +990,8 @@ pub(in crate::boot) fn restore_metadata_consensus(
     topology: &TcpTopology,
     config: &ServerConfig,
     bus: Rc<IggyMessageBus>,
-) -> VsrConsensus<Rc<IggyMessageBus>> {
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
     let journal = &owner.journal;
-    let replica_count = topology.replica_count;
     let recovered_state = &owner.recovered_state;
     let snapshot_floor = owner
         .snapshot
@@ -845,98 +1005,72 @@ pub(in crate::boot) fn restore_metadata_consensus(
     );
     let prepare_queue_depth = config.metadata.prepare_queue_depth;
 
-    let last_header = journal
-        .last_op()
-        .and_then(|op| usize::try_from(op).ok())
-        .and_then(|op| journal.header(op).map(|header| *header));
-    // On a RESTART in a cluster, rejoin as a quorum-invisible backup and
-    // probe for the current view (`RequestStartView`): the view's primary
-    // answers with a `StartView`, the replica adopts it as a backup, and
-    // journal repair fills any WAL gap. A probing replica never resumes
-    // primaryship -- if this replica IS the current primary-by-index, its
-    // probe makes the backups elect past it.
-    // The probe re-broadcasts on its timeout, so it needs no live mesh at
-    // boot. A FRESH boot keeps the plain init: the cluster needs its view-0
-    // primary to exist, and a single-replica cluster has no peer to ask.
-    //
-    // Prior life is EITHER a non-empty WAL or a recovered superblock. A view
-    // change persists without touching the WAL, so a replica that changed
-    // view before its first metadata write comes back with a non-zero view
-    // and an empty journal; gating on the WAL alone would `init()` it into
-    // `Status::Normal` as primary for a view the cluster may have moved past,
-    // with `ceded_primaryship` false and no probe to correct it.
-    //
-    // The rejoin also awaits a state transfer: snapshot-shaped metadata state
-    // (snapshot + client table) is replaced from the live primary the probe
-    // finds, then journal repair fills the tail. If the probe exhausts
-    // instead -- full-cluster bootstrap, nobody live to fetch from -- the
-    // election fallback clears the stage and this local recovery stands.
-    let join = if replica_count > 1 && (restored_op > 0 || recovered_state.is_some()) {
-        JoinMode::ProbeAsBackup {
-            await_state_transfer: true,
-        }
-    } else {
-        JoinMode::Init
-    };
+    let last_header = journal_head(journal, owner.last_journaled_op);
     let timers = consensus_timers(config);
-    let consensus = VsrConsensus::restored(
-        topology.cluster_id,
-        topology.self_replica_id,
-        ReplicaSet::all(replica_count),
-        server_common::sharding::METADATA_GROUP,
+    // Request queue keeps the stock 2x ratio over the prepare queue
+    // (32 -> 64 at defaults): buffered requests are cheap relative to
+    // in-flight prepares and drain as prepares commit.
+    let local_pipeline =
+        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2);
+    let restore = VsrRestore {
+        timers: &timers,
+        // View and log_view come from the durable superblock when present.
+        // A present but unreadable superblock already refused boot in
+        // `recover()`, so no durable record means genuinely absent: a
+        // fresh node, or one that took writes but never checkpointed or
+        // changed view. The view of the last WAL prepare stands in there,
+        // and raises the view of a record whose `log_view` is zero. It
+        // never sets `log_view`. Inferring it is safe, since the
+        // persist-before-send gate guarantees this replica never
+        // externalized a view beyond what a re-probe re-derives, and it
+        // re-probes as a backup.
+        // `log_view` from the history certificate, not the record: an adopted
+        // view whose log was never proven must not label this WAL.
+        durable_view: recovered_state
+            .as_ref()
+            .map(|state| (state.view, owner.history.log_view())),
+        view_fallback: last_header.map(|header| header.view),
+        // Metadata, not a partition group: it has a journal to infer from
+        // and no second plane to line up with.
+        seed_view: None,
+        // Fresh random incarnation each boot, so a StartView addressed to
+        // a previous incarnation still in flight is ignored
+        // (`handle_start_view` guard). `| 1` guarantees the non-zero the
+        // guard treats as set. The deterministic simulator overrides this
+        // with a seed-derived value bumped per restart.
+        incarnation: Some(rand::random::<u128>() | 1),
+        join: metadata_voter_join(topology.replica_count),
+    };
+    let retired_nodes = bus.retired_nodes();
+    if owner.metadata_group.is_some() {
+        let slot = topology.self_replica_id;
+        info!(
+            slot,
+            snapshot_op = snapshot_floor,
+            journal_op = restored_op,
+            "Node {slot} recovered metadata from snapshot op {snapshot_floor} and the journal through op {restored_op}."
+        );
+    }
+    let consensus = restore_metadata_group(
+        topology,
+        owner.metadata_group.as_ref(),
         bus,
-        // Request queue keeps the stock 2x ratio over the prepare queue
-        // (32 -> 64 at defaults): buffered requests are cheap relative to
-        // in-flight prepares and drain as prepares commit.
-        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
-        VsrRestore {
-            timers: &timers,
-            // View and log_view come from the durable superblock when present.
-            // A present but unreadable superblock already refused boot in
-            // `recover()`, so no durable record means genuinely absent: a
-            // fresh node, or one that took writes but never checkpointed or
-            // changed view. The view of the last WAL prepare stands in there,
-            // and raises the view of a record whose `log_view` is zero; it
-            // never sets `log_view`. Inferring it is safe, since the
-            // persist-before-send gate guarantees this replica never
-            // externalized a view beyond what a re-probe re-derives, and it
-            // re-probes as a backup.
-            // `log_view` from the history certificate, not the record: an adopted
-            // view whose log was never proven must not label this WAL.
-            durable_view: recovered_state
-                .as_ref()
-                .map(|state| (state.view, owner.history.log_view())),
-            view_fallback: last_header.map(|header| header.view),
-            // Metadata, not a partition group: it has a journal to infer from
-            // and no second plane to line up with.
-            seed_view: None,
-            // Fresh random incarnation each boot, so a StartView addressed to
-            // a previous incarnation still in flight is ignored
-            // (`handle_start_view` guard). `| 1` guarantees the non-zero the
-            // guard treats as set. The deterministic simulator overrides this
-            // with a seed-derived value bumped per restart.
-            incarnation: Some(rand::random::<u128>() | 1),
-            join,
-        },
-    );
+        local_pipeline,
+        restore,
+    )?;
+    restore_retirements(&consensus, owner, topology.self_replica_id, retired_nodes);
+    if consensus.replica_count() > 1 {
+        consensus.require_recovery_view();
+    }
     consensus.sequencer().set_sequence(restored_op);
     consensus.restore_history(
         owner.history,
         last_header.map_or((snapshot_floor, 0), |header| (header.op, header.checksum)),
         recovered_state.as_ref(),
     );
-    // A SOLO replica's durable journal head IS its commit point: quorum is
-    // 1-of-1, so an entry commits the instant it is durable, and the acks
-    // the cluster ceremony below would wait on cannot topologically exist.
-    // The embedded watermark is structurally one op stale (the commit point
-    // is only ever written down inside the NEXT entry), so trusting it solo
-    // manufactures an "uncommitted" suffix that provably committed and
-    // wedges the recovery barrier forever.
-    let commit_watermark = if replica_count == 1 {
-        restored_op
-    } else {
-        commit_watermark
-    };
+    // Replay already applies the entire journal for a singleton. After
+    // promotion the original roster can still have one entry, but the
+    // journal head may be ahead of what the state machine applied.
     // The commit point is restored from the WAL's embedded watermark (each
     // journaled prepare carries the primary's commit at send time), NOT from
     // the journal head: journaled does not imply committed, and claiming
@@ -977,29 +1111,13 @@ pub(in crate::boot) fn restore_metadata_consensus(
         && !consensus.has_ceded_primaryship()
         && commit_watermark < restored_op
     {
-        info!(
+        repipeline_uncommitted_suffix(
+            &consensus,
+            journal,
             commit_watermark,
-            restored_op, "re-pipelining recovered uncommitted metadata suffix"
+            restored_op,
+            topology.self_replica_id,
         );
-        consensus.with_pipeline_mut(|pipeline| {
-            #[allow(clippy::cast_possible_truncation)]
-            for op in (commit_watermark + 1)..=restored_op {
-                let Some(header) = journal.header(op as usize) else {
-                    warn!(
-                        op,
-                        "recovered journal suffix has a gap; stopping re-pipeline"
-                    );
-                    break;
-                };
-                let mut entry = PipelineEntry::new(*header);
-                entry.add_ack(topology.self_replica_id);
-                pipeline.push(entry);
-            }
-        });
-        // These went in through `Pipeline::push`, not `push_prepare_entry`, and `init`
-        // no longer arms the timer: without this the recovered suffix sits in the
-        // pipeline with nothing driving its retransmit.
-        consensus.sync_prepare_timeout();
     }
 
     consensus.restore_adopted_view(
@@ -1008,19 +1126,266 @@ pub(in crate::boot) fn restore_metadata_consensus(
             .and_then(|state| state.adopted_view.as_ref()),
     );
     consensus.resume_adopted_view();
-    consensus
+    Ok(consensus)
+}
+
+/// The newest prepare header in `journal`, not past `last_journaled_op`.
+fn journal_head(journal: &PrepareJournal, last_journaled_op: Option<u64>) -> Option<PrepareHeader> {
+    // An entering node's replay stopped at the cut, and its head is there.
+    journal
+        .last_op()
+        .map(|op| last_journaled_op.map_or(op, |replayed| op.min(replayed)))
+        .and_then(|op| usize::try_from(op).ok())
+        .and_then(|op| journal.header(op).map(|header| *header))
+}
+
+/// Put the recovered suffix `(commit_watermark, restored_op]` back into the
+/// pipeline of a resumed primary, acknowledged by this replica, and arm its
+/// retransmit.
+fn repipeline_uncommitted_suffix(
+    consensus: &VsrConsensus<Rc<IggyMessageBus>>,
+    journal: &PrepareJournal,
+    commit_watermark: u64,
+    restored_op: u64,
+    self_replica_id: u8,
+) {
+    info!(
+        commit_watermark,
+        restored_op, "re-pipelining recovered uncommitted metadata suffix"
+    );
+    consensus.with_pipeline_mut(|pipeline| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Journal::header takes the op as a usize, which holds every op on the 64-bit \
+                      targets the server builds for"
+        )]
+        for op in (commit_watermark + 1)..=restored_op {
+            let Some(header) = journal.header(op as usize) else {
+                warn!(
+                    op,
+                    "recovered journal suffix has a gap; stopping re-pipeline"
+                );
+                break;
+            };
+            let mut entry = PipelineEntry::new(*header);
+            let _: usize = entry.add_ack(self_replica_id);
+            pipeline.push(entry);
+        }
+    });
+    // These went in through `Pipeline::push`, not `push_prepare_entry`, and `init`
+    // no longer arms the timer: without this the recovered suffix sits in the
+    // pipeline with nothing driving its retransmit.
+    consensus.sync_prepare_timeout();
+}
+
+/// Hand metadata consensus the voters this node retired, the retirements
+/// `--lost-voter` asks for, and whether its store began empty.
+fn restore_retirements(
+    consensus: &VsrConsensus<Rc<IggyMessageBus>>,
+    owner: &RecoveredOwnerState,
+    node: u8,
+    retired_nodes: u32,
+) {
+    consensus.set_storage_empty(owner.storage_empty);
+    consensus.note_retired_nodes(retired_nodes);
+    if owner.retirement_requests == 0 {
+        return;
+    }
+    let nodes: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
+        .filter(|slot| owner.retirement_requests & (1 << slot) != 0)
+        .collect();
+    warn!(
+        replica = node,
+        "Node {node} asks the other voters to retire nodes {nodes:?} as lost. An operation that \
+         only they and writes this node lost held is gone, and they rejoin only with an empty \
+         data directory."
+    );
+    consensus.set_retirement_requests(owner.retirement_requests);
+}
+
+/// Resolve the opening group once so the storage gate and consensus use
+/// the same voters. A pending transition still opens its source group.
+pub(super) struct RestoredMetadataGroup {
+    pub(super) configuration: GroupConfiguration,
+    pub(super) learner: Option<Learner>,
+}
+
+/// Only an original voter without a durable configuration uses the static roster.
+pub(super) fn resolve_metadata_group(
+    topology: &TcpTopology,
+    role: &MetadataRestore,
+    transition_source: Option<&GroupConfiguration>,
+) -> Result<Option<RestoredMetadataGroup>, ServerError> {
+    let slot = topology.self_replica_id;
+    let (configuration, learner) = match *role {
+        MetadataRestore::Static => {
+            let voters = ReplicaSet::all(topology.replica_count);
+            let Some(admission) = &topology.admission else {
+                return Ok(None);
+            };
+            info!(slot, storage_incarnation = %admission.storage_incarnation, "Node {slot} runs as a learner of the metadata group.");
+            (
+                admission
+                    .learner_configuration()?
+                    .unwrap_or_else(|| GroupConfiguration::derived(voters)),
+                Some(Learner {
+                    node: slot,
+                    incarnation: admission.storage_incarnation,
+                }),
+            )
+        }
+        MetadataRestore::Voter {
+            configuration,
+            entry_view: None,
+        } => {
+            info!(slot, epoch = %configuration.epoch(), "Node {slot} votes in metadata configuration epoch {} with voters {:?}.", configuration.epoch(), configuration.members().nodes());
+            (configuration, None)
+        }
+        MetadataRestore::Voter {
+            configuration,
+            entry_view: Some(view),
+        } => entering_metadata_role(slot, view, &configuration, transition_source)?,
+        MetadataRestore::Learner {
+            source,
+            learner,
+            target_epoch,
+        } => {
+            info!(
+                slot,
+                "Node {slot} learns the metadata group until it enters epoch {target_epoch}."
+            );
+            (source, Some(learner))
+        }
+        MetadataRestore::Retiring => return Err(ServerError::MetadataGroupLeft { node: slot }),
+        MetadataRestore::Repair { recorded } => {
+            return Err(ServerError::MetadataRepairPending {
+                node: slot,
+                epoch: recorded.into(),
+            });
+        }
+    };
+    Ok(Some(RestoredMetadataGroup {
+        configuration,
+        learner,
+    }))
+}
+
+fn restore_metadata_group(
+    topology: &TcpTopology,
+    group: Option<&RestoredMetadataGroup>,
+    bus: Rc<IggyMessageBus>,
+    pipeline: LocalPipeline,
+    restore: VsrRestore<'_>,
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
+    let slot = topology.self_replica_id;
+    let metadata_group = server_common::sharding::METADATA_GROUP;
+    let Some(&RestoredMetadataGroup {
+        configuration,
+        learner,
+    }) = group
+    else {
+        return Ok(VsrConsensus::restored(
+            topology.cluster_id,
+            slot,
+            ReplicaSet::all(topology.replica_count),
+            metadata_group,
+            bus,
+            pipeline,
+            restore,
+        ));
+    };
+    if let Some(learner) = learner {
+        let learners = LearnerSet::new(&configuration.members(), &[learner])
+            .map_err(|source| JoinError::LearnerSet { slot, source })?;
+        VsrConsensus::restored_learner(
+            topology.cluster_id,
+            slot,
+            configuration,
+            learners,
+            metadata_group,
+            bus,
+            pipeline,
+            restore,
+        )
+        .map_err(|source| JoinError::Learner { slot, source }.into())
+    } else {
+        VsrConsensus::restored_voter(
+            topology.cluster_id,
+            slot,
+            configuration,
+            LearnerSet::EMPTY,
+            metadata_group,
+            bus,
+            pipeline,
+            VsrRestore {
+                join: metadata_voter_join(configuration.members().len()),
+                ..restore
+            },
+        )
+        .map_err(|source| ServerError::MetadataRole { node: slot, source })
+    }
+}
+
+const fn metadata_voter_join(voters: u8) -> JoinMode {
+    if voters == 1 {
+        JoinMode::Init
+    } else {
+        JoinMode::ProbeAsBackup {
+            await_state_transfer: true,
+        }
+    }
+}
+
+fn entering_metadata_role(
+    slot: u8,
+    view: u32,
+    configuration: &GroupConfiguration,
+    source: Option<&GroupConfiguration>,
+) -> Result<(GroupConfiguration, Option<Learner>), ServerError> {
+    let pending = || ServerError::MetadataEntryPending { node: slot, view };
+    let source = source.copied().ok_or_else(pending)?;
+    info!(
+        slot,
+        view,
+        "Node {slot} restores metadata configuration epoch {} and enters epoch {} at view {view} once it holds the cut.",
+        source.epoch(),
+        configuration.epoch()
+    );
+    let learner = if source.members().member(slot).is_some() {
+        None
+    } else {
+        let member = configuration.members().member(slot).ok_or_else(pending)?;
+        let incarnation = configuration
+            .incarnations()
+            .get(usize::from(member))
+            .copied()
+            .ok_or_else(pending)?;
+        Some(Learner {
+            node: slot,
+            incarnation,
+        })
+    };
+    Ok((source, learner))
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{TestMux, prepare_message};
+    use consensus::ConfigurationEpoch;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
     use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName, WireOptions};
+    use iggy_common::StorageIncarnation;
     use iggy_common::wire_conversions::resource_options_to_wire;
     use iggy_common::{
         HeaderKey, HeaderValue, OptionKey, OptionValue, OptionsProvenance, ResourceOptions,
@@ -1029,6 +1394,104 @@ mod tests {
     use metadata::stm::StateMachine as _;
 
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
+
+    #[test]
+    fn given_a_durable_metadata_role_when_restoring_the_group_should_follow_it_over_a_stale_roster()
+    {
+        let configuration = GroupConfiguration::new(
+            ConfigurationEpoch::from(2),
+            ReplicaSet::new(&[0, 7, 31]).expect("members"),
+            &[0x10, 0x17, 0x2F].map(StorageIncarnation::from),
+        )
+        .expect("configuration");
+        let topology = TcpTopology {
+            admission: None,
+            cluster_id: 1,
+            self_replica_id: 31,
+            replica_count: 3,
+            client_listen_addr: "127.0.0.1:8090".parse().expect("address"),
+            replica_listen_addr: None,
+            ws_listen_addr: None,
+            quic_listen_addr: None,
+            http_listen_addr: None,
+            tcp_tls_listen_addr: None,
+            peers: Vec::new(),
+        };
+        let timers = consensus_timers(&ServerConfig::default());
+        let restore_as = |role: &MetadataRestore, source: Option<&GroupConfiguration>| {
+            restore_metadata_group(
+                &topology,
+                resolve_metadata_group(&topology, role, source)?.as_ref(),
+                Rc::new(IggyMessageBus::new(0)),
+                LocalPipeline::new(),
+                VsrRestore {
+                    timers: &timers,
+                    durable_view: None,
+                    view_fallback: None,
+                    seed_view: None,
+                    incarnation: Some(3),
+                    join: JoinMode::Init,
+                },
+            )
+        };
+
+        let voter = restore_as(
+            &MetadataRestore::Voter {
+                configuration,
+                entry_view: None,
+            },
+            None,
+        )
+        .expect("a voter of its durable configuration");
+        assert_eq!(voter.members().nodes(), &[0, 7, 31]);
+        assert_eq!((voter.node_id(), voter.replica()), (31, 2));
+        assert_eq!(voter.configuration_epoch(), 2);
+        assert!(matches!(
+            restore_as(&MetadataRestore::Retiring, None),
+            Err(ServerError::MetadataGroupLeft { node: 31 })
+        ));
+        let entering = MetadataRestore::Voter {
+            configuration,
+            entry_view: Some(9),
+        };
+        assert!(matches!(
+            restore_as(&entering, None),
+            Err(ServerError::MetadataEntryPending { node: 31, view: 9 })
+        ));
+        let source = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 7]).expect("members"),
+            &[0x10, 0x17].map(StorageIncarnation::from),
+        )
+        .expect("source");
+        let learner = restore_as(&entering, Some(&source))
+            .expect("a promoted node restores the source until it enters");
+        assert_eq!(learner.members().nodes(), &[0, 7]);
+        assert_eq!((learner.node_id(), learner.configuration_epoch()), (31, 1));
+        assert!(learner.is_learner());
+
+        let sole = |epoch| {
+            GroupConfiguration::new(
+                ConfigurationEpoch::from(epoch),
+                ReplicaSet::new(&[31]).expect("sole voter"),
+                &[StorageIncarnation::from(0x2F)],
+            )
+            .expect("sole voter")
+        };
+        let growing = restore_as(&entering, Some(&sole(1))).expect("reopen sole source voter");
+        assert_eq!(growing.replica_count(), 1);
+        assert!(!growing.is_learner());
+        let shrinking = restore_as(
+            &MetadataRestore::Voter {
+                configuration: sole(3),
+                entry_view: Some(10),
+            },
+            Some(&configuration),
+        )
+        .expect("reopen multi-voter source");
+        assert_eq!(shrinking.replica_count(), 3);
+        assert!(!shrinking.is_learner());
+    }
 
     #[test]
     fn given_default_server_config_when_converting_deferred_poll_limits_should_match_shard_defaults()

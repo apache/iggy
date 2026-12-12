@@ -29,6 +29,7 @@ use tracing::{Level, event};
 /// effect.
 #[derive(Debug, Clone, Default)]
 pub struct ListRows {
+    /// The order, direction, start and name filter of the first read.
     pub query: NamedPageQuery,
     /// The most rows to print. Without it, the command reads every row.
     pub row_limit: Option<usize>,
@@ -127,26 +128,30 @@ mod tests {
             }
         }
 
-        fn page(&self, query: &NamedPageQuery) -> Result<Page<u64>, IggyError> {
+        fn page(&self, query: &NamedPageQuery) -> Page<u64> {
             self.limits.borrow_mut().push(query.page.limit);
             let start = query.page.cursor.map_or(0, |cursor| match cursor.into() {
                 WirePageCursor::Id(id) => id + 1,
-                other => panic!("an id walk got {other:?}"),
+                other @ WirePageCursor::Created { .. } => panic!("an id walk got {other:?}"),
             });
             let end = (start + u64::from(query.page.limit).min(self.page_items)).min(self.len);
             let next = (end < self.len && end > 0).then(|| WirePageCursor::Id(end - 1).into());
-            Ok(Page {
+            Page {
                 items: (start..end).collect(),
                 next,
-            })
+            }
         }
 
+        #[expect(
+            clippy::future_not_send,
+            reason = "FakeList logs the page limits in a RefCell, and the tests await read on their own runtime thread without spawning it"
+        )]
         async fn read(&self, row_limit: Option<usize>) -> (Vec<u64>, Option<PageCursor>) {
             let rows = ListRows {
                 query: NamedPageQuery::default(),
                 row_limit,
             };
-            rows.read(|query| ready(self.page(&query)))
+            rows.read(|query| ready(Ok(self.page(&query))))
                 .await
                 .expect("every page reads")
         }

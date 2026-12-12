@@ -30,6 +30,18 @@
 //! structurally cannot, see `transports/tcp_tls.rs`). Informative only:
 //! `cluster.tls` stays off by default regardless of these numbers.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::Receiver;
@@ -51,7 +63,10 @@ const FRAME_COUNT: usize = 4096;
 
 #[compio::test]
 #[ignore = "informative benchmark; run manually with --ignored --nocapture"]
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the 256 MiB total is far below 2^53, so `f64` holds it exactly"
+)]
 async fn replica_throughput_plaintext_vs_tls() {
     let plaintext = run_one(false).await;
     let tls = run_one(true).await;
@@ -67,7 +82,7 @@ async fn replica_throughput_plaintext_vs_tls() {
     );
 }
 
-#[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation, reason = "`FRAME_SIZE` is 64 KiB")]
 async fn run_one(tls: bool) -> Duration {
     // Acceptor bus (replica 1) counts received frames.
     let bus1 = Rc::new(IggyMessageBus::new(0));
@@ -106,7 +121,7 @@ async fn run_one(tls: bool) -> Duration {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -143,7 +158,6 @@ async fn run_one(tls: bool) -> Duration {
     elapsed
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -155,7 +169,6 @@ async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
     panic!("wait_until: condition not met within {timeout:?}");
 }
 
-#[allow(clippy::future_not_send)]
 async fn expect_recv(rx: &Receiver<()>, timeout: Duration) {
     compio::time::timeout(timeout, rx.recv())
         .await

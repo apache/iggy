@@ -15,6 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Rust implementation of the Apache Iggy C++ bridge.
+
+#![expect(
+    clippy::struct_field_names,
+    clippy::vec_box,
+    clippy::too_many_arguments,
+    clippy::unnecessary_box_returns,
+    reason = "the C++ API owns opaque Rust objects in boxes and fixes these method signatures"
+)]
+
 mod client;
 mod consumer;
 mod identifier;
@@ -38,13 +48,22 @@ use producer::Producer;
 use reader::PartitionReader;
 use std::sync::LazyLock;
 
+#[expect(
+    clippy::expect_used,
+    reason = "bridge calls require a working process-wide Tokio runtime"
+)]
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap()
+        .expect("failed to initialize the C++ client runtime")
 });
 
+#[allow(
+    unsafe_code,
+    clippy::allow_attributes,
+    reason = "CXX generates unsafe ABI shims and its bridge parser does not accept expect"
+)]
 #[cxx::bridge(namespace = "iggy::ffi")]
 mod ffi {
     /// Local to one call. Read after a bridge exception; IDs remain exact u64 values.
@@ -188,6 +207,7 @@ mod ffi {
     enum GeoMode {
         Geo = 0,
         GeoTiered = 1,
+        GeoLink = 2,
     }
 
     /// The durations of a geo topic in microseconds, each overriding the
@@ -428,6 +448,14 @@ mod ffi {
         prefetch_messages: u32,
         /// Hands over again the messages that a seek back reads twice.
         allow_replay: bool,
+        /// A group consumer joins only a group that exists, also when it joins
+        /// again after a session loss, and creates none. A group that the
+        /// lookup before the join does not find fails with
+        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
+        /// between that lookup and the join fails with ConsumerGroupIdNotFound
+        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// either way. A standalone consumer ignores it.
+        do_not_create_group: bool,
     }
 
     /// One message that a consumer handed over.
@@ -460,7 +488,6 @@ mod ffi {
         /// batch first. Empty for every other error: cxx has no `Option`, and
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
-        #[allow(clippy::vec_box)]
         skip: Vec<Box<Continuation>>,
         /// True for messages that a lost read committed and that the reader
         /// could not read again. The error is then `fetch_progress_uncertain`.
@@ -638,6 +665,38 @@ mod ffi {
     struct ClusterMetadata {
         name: String,
         nodes: Vec<ClusterNode>,
+    }
+
+    /// What tells one cluster apart from every other one, as the node of the
+    /// connection reports it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ClusterIdentity {
+        /// `cluster.name` of the answering node.
+        name: String,
+        /// False when the node sets no `geo.origin`, and `geo_origin` is then
+        /// empty.
+        has_geo_origin: bool,
+        geo_origin: String,
+        /// False until the first metadata operation of the cluster committed,
+        /// and both halves are then zero.
+        has_cluster_uid: bool,
+        /// Low and high 64 bits of the cluster uid. Its text form is the high
+        /// half then the low half, each as 16 lowercase hex characters.
+        cluster_uid_lo: u64,
+        cluster_uid_hi: u64,
+    }
+
+    /// The transport of a client and the address of the metadata primary that
+    /// it knows.
+    struct ConnectionInfo {
+        /// tcp, quic, http or ws.
+        protocol: String,
+        /// The endpoint of the metadata primary as soon as a cluster roster
+        /// names it, also before the client has an open link to that node.
+        /// Before that the endpoint of the first link that answered `connect`,
+        /// and without one the configured address. Over HTTP, the URL of the
+        /// API.
+        server_address: String,
     }
 
     struct GlobalPermissions {
@@ -819,6 +878,9 @@ mod ffi {
         local_retention_age_value: u64,
         has_local_retention_size: bool,
         local_retention_size: String,
+        /// Set-only: a mode cannot be reset.
+        has_geo_mode: bool,
+        geo_mode: String,
         /// Set-only: none of the durations can be reset.
         geo_durations: GeoTopicDurations,
         /// Set-only, as the durations are.
@@ -1098,7 +1160,7 @@ mod ffi {
             error_info: &mut ErrorInfo,
         ) -> Result<LoginInfo>;
         fn logout_user(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
-        fn connect(self: &Client) -> Result<()>;
+        fn connect(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         fn resolve_operation(
             self: &Client,
             op: u64,
@@ -1118,7 +1180,7 @@ mod ffi {
             options: StreamUpdateOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        fn get_streams(self: &Client) -> Result<Vec<Stream>>;
+        fn get_streams(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<Stream>>;
         /// Reads one page of the streams the caller may read. An invalid query fails
         /// with InvalidCommand (3) before anything is sent, as on the other page calls.
         fn get_streams_page(
@@ -1126,7 +1188,12 @@ mod ffi {
             query: NamedPageQuery,
             error_info: &mut ErrorInfo,
         ) -> Result<StreamsPage>;
-        fn get_stream(self: &Client, stream_id: Identifier) -> Result<StreamDetails>;
+        /// Empty when the stream does not exist: cxx has no `Option`.
+        fn get_stream(
+            self: &Client,
+            stream_id: Identifier,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<StreamDetails>>;
         fn delete_stream(
             self: &Client,
             stream_id: Identifier,
@@ -1139,12 +1206,18 @@ mod ffi {
             options: TopicCreateOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<TopicDetails>;
+        /// Empty when the stream or the topic does not exist.
         fn get_topic(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-        ) -> Result<TopicDetails>;
-        fn get_topics(self: &Client, stream_id: Identifier) -> Result<Vec<Topic>>;
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<TopicDetails>>;
+        fn get_topics(
+            self: &Client,
+            stream_id: Identifier,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<Topic>>;
         fn get_topics_page(
             self: &Client,
             stream_id: Identifier,
@@ -1192,16 +1265,20 @@ mod ffi {
             name: String,
             error_info: &mut ErrorInfo,
         ) -> Result<ConsumerGroupDetails>;
+        /// Empty when the consumer group does not exist, and over HTTP also
+        /// when the stream or the topic does not exist.
         fn get_consumer_group(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
             group_id: Identifier,
-        ) -> Result<ConsumerGroupDetails>;
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<ConsumerGroupDetails>>;
         fn get_consumer_groups(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
+            error_info: &mut ErrorInfo,
         ) -> Result<Vec<ConsumerGroup>>;
         fn get_consumer_groups_page(
             self: &Client,
@@ -1231,7 +1308,6 @@ mod ffi {
             group_id: Identifier,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        #[allow(clippy::too_many_arguments)]
         fn store_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1249,6 +1325,7 @@ mod ffi {
             partition_id: u32,
             consumer_kind: String,
             consumer_id: Identifier,
+            error_info: &mut ErrorInfo,
         ) -> Result<ConsumerOffsetInfo>;
         fn delete_consumer_offset(
             self: &Client,
@@ -1299,7 +1376,6 @@ mod ffi {
         /// FetchProgressUncertain (14010) and blocks the partition on this
         /// client: later polls of it fail with PartitionLaneBlocked (14009)
         /// until `abandon_operation` of the operation that the error names.
-        #[allow(clippy::too_many_arguments)]
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1314,7 +1390,6 @@ mod ffi {
         /// Reads on from the continuation of a batch of the same partition.
         /// A continuation of another partition fails with InvalidCommand (3).
         #[cxx_name = "poll_messages"]
-        #[allow(clippy::too_many_arguments)]
         fn poll_messages_from(
             self: &Client,
             stream_id: Identifier,
@@ -1353,7 +1428,6 @@ mod ffi {
 
         /// Starts a poll in the background, as `poll_messages` does, so the
         /// caller can wait for it in steps or cancel it.
-        #[allow(clippy::too_many_arguments)]
         fn start_poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1462,7 +1536,6 @@ mod ffi {
 
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
-        #[allow(clippy::too_many_arguments)]
         fn send_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1472,14 +1545,22 @@ mod ffi {
             messages: Vec<IggyMessageToSend>,
             error_info: &mut ErrorInfo,
         ) -> Result<SendMessagesResponse>;
-        fn get_stats(self: &Client) -> Result<Stats>;
-        fn get_me(self: &Client) -> Result<ClientInfoDetails>;
-        fn get_client(self: &Client, client_id: u32) -> Result<ClientInfoDetails>;
-        fn get_clients(self: &Client) -> Result<Vec<ClientInfo>>;
+        fn get_stats(self: &Client, error_info: &mut ErrorInfo) -> Result<Stats>;
+        fn get_me(self: &Client, error_info: &mut ErrorInfo) -> Result<ClientInfoDetails>;
+        fn get_client(
+            self: &Client,
+            client_id: u32,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClientInfoDetails>;
+        fn get_clients(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<ClientInfo>>;
         /// Serves the option catalog of one scope, named "topic", "stream" or
         /// "user". A scope with no keys yet answers with an empty vector, which
         /// is an empty catalog rather than a failure.
-        fn describe_options(self: &Client, scope: String) -> Result<Vec<OptionSpec>>;
+        fn describe_options(
+            self: &Client,
+            scope: String,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<OptionSpec>>;
         /// Reads one page of the metadata change log or of the current state.
         /// Needs root or the global manage_servers permission. An invalid
         /// query fails with InvalidCommand (3) before anything is sent.
@@ -1525,12 +1606,14 @@ mod ffi {
             bytes: &[u8],
             error_info: &mut ErrorInfo,
         ) -> Result<MetadataCurrentItem>;
-        fn ping(self: &Client) -> Result<()>;
+        fn ping(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         fn heartbeat_interval(self: &Client) -> u64;
+        fn get_connection_info(self: &Client) -> ConnectionInfo;
         fn snapshot(
             self: &Client,
             snapshot_compression: String,
             snapshot_types: Vec<String>,
+            error_info: &mut ErrorInfo,
         ) -> Result<Vec<u8>>;
         fn send_binary_request(
             self: &Client,
@@ -1546,8 +1629,8 @@ mod ffi {
             error_info: &mut ErrorInfo,
         ) -> Result<Vec<u8>>;
 
-        fn disconnect(self: &Client) -> Result<()>;
-        fn shutdown(self: &Client) -> Result<()>;
+        fn disconnect(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
+        fn shutdown(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         // fn subscribe_events(self: &Client) -> Result<()>;
         fn delete_segments(
             self: &Client,
@@ -1557,14 +1640,17 @@ mod ffi {
             segments_count: u32,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        fn get_user(self: &Client, user_id: Identifier) -> Result<UserInfoDetails>;
-        fn get_users(self: &Client) -> Result<Vec<UserInfo>>;
+        fn get_user(
+            self: &Client,
+            user_id: Identifier,
+            error_info: &mut ErrorInfo,
+        ) -> Result<UserInfoDetails>;
+        fn get_users(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<UserInfo>>;
         fn get_users_page(
             self: &Client,
             query: NamedPageQuery,
             error_info: &mut ErrorInfo,
         ) -> Result<UsersPage>;
-        #[allow(clippy::too_many_arguments)]
         fn create_user(
             self: &Client,
             username: String,
@@ -1600,17 +1686,30 @@ mod ffi {
             new_password: String,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        fn get_cluster_metadata(self: &Client) -> Result<ClusterMetadata>;
+        fn get_cluster_metadata(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClusterMetadata>;
+        /// Reads the name, the geo origin and the cluster uid of the cluster
+        /// behind the connection. Any signed-in user may read them.
+        fn get_cluster_identity(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<ClusterIdentity>;
         /// Retires the geo origin of a datacenter that never returns. Needs
         /// root or the global manage_servers permission.
         fn retire_geo_origin(self: &Client, origin: &str, error_info: &mut ErrorInfo)
         -> Result<()>;
-        fn get_personal_access_tokens(self: &Client) -> Result<Vec<PersonalAccessTokenInfo>>;
+        fn get_personal_access_tokens(
+            self: &Client,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Vec<PersonalAccessTokenInfo>>;
         fn create_personal_access_token(
             self: &Client,
             name: String,
             expiry_kind: String,
             expiry_value: u64,
+            error_info: &mut ErrorInfo,
         ) -> Result<String>;
         fn delete_personal_access_token(
             self: &Client,
@@ -1626,9 +1725,9 @@ mod ffi {
         fn set_numeric(self: &mut Identifier, id: u32) -> Result<()>;
 
         /// Builds and initializes a consumer named `name`. With `group` it is a
-        /// member of the consumer group `name`, which it creates if needed,
-        /// joins here and leaves in `close`. Otherwise it reads the partitions
-        /// of `options`.
+        /// member of the consumer group `name`, which it creates if needed
+        /// unless `options` set `do_not_create_group`, joins here and leaves in
+        /// `close`. Otherwise it reads the partitions of `options`.
         fn consumer(
             self: &Client,
             name: String,

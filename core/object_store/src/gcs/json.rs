@@ -62,6 +62,19 @@ pub struct ObjectResource {
     pub metadata: Option<UserMetadata>,
 }
 
+/// The answer to one call of `objects.rewrite`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteResponse {
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub rewrite_token: Option<String>,
+    /// The destination object, once `done`.
+    #[serde(default)]
+    pub resource: Option<ObjectResource>,
+}
+
 /// One page of a listing, as the API answers it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +140,11 @@ pub fn parse_object(body: &[u8]) -> Result<ObjectResource, ObjectStoreError> {
         .map_err(|error| ObjectStoreError::Malformed(format!("an object resource: {error}")))
 }
 
+pub fn parse_rewrite(body: &[u8]) -> Result<RewriteResponse, ObjectStoreError> {
+    serde_json::from_slice(body)
+        .map_err(|error| ObjectStoreError::Malformed(format!("a rewrite answer: {error}")))
+}
+
 pub fn parse_list(body: &[u8]) -> Result<ObjectList, ObjectStoreError> {
     serde_json::from_slice(body)
         .map_err(|error| ObjectStoreError::Malformed(format!("an object listing: {error}")))
@@ -177,7 +195,10 @@ fn parse_time(text: &str) -> Result<SystemTime, ObjectStoreError> {
         .map_err(|_| ObjectStoreError::Malformed(format!("time {text:?}")))
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference to the field, which is a reference"
+)]
 fn is_empty(metadata: &&UserMetadata) -> bool {
     metadata.is_empty()
 }

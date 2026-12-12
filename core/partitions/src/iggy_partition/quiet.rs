@@ -96,6 +96,7 @@ where
             && consensus.is_normal()
             && consensus.state_transfer_stage() == StateTransferStage::Idle
             && !consensus.has_untrusted_log()
+            && !consensus.is_storage_recovering()
             && !consensus.view_log_unproven()
             && !consensus.is_primary_elect()
             && !consensus.needs_superblock_persist()

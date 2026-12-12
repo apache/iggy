@@ -105,7 +105,7 @@ async fn test_consumer_group_lifecycle(client: &IggyClient, consumer_group_name:
     let offset_info = offset_before_delete.unwrap();
     assert_eq!(
         offset_info.stored_offset,
-        (MESSAGES_TO_CONSUME - 1) as u64,
+        u64::from(MESSAGES_TO_CONSUME - 1),
         "Committed offset should be at position {} (last consumed message offset)",
         MESSAGES_TO_CONSUME - 1
     );
@@ -127,15 +127,14 @@ async fn test_consumer_group_lifecycle(client: &IggyClient, consumer_group_name:
     let offset_after_delete = get_committed_offset(client, consumer_group_name).await;
     assert!(
         offset_after_delete.is_none(),
-        "Offset should not exist after deleting consumer group: {}",
-        consumer_group_name
+        "Offset should not exist after deleting consumer group: {consumer_group_name}"
     );
 }
 
 async fn produce_messages(client: &IggyClient) {
     let mut messages = Vec::new();
     for message_id in 1..=TEST_MESSAGES_COUNT {
-        let payload = format!("test_message_{}", message_id);
+        let payload = format!("test_message_{message_id}");
         let message = IggyMessage::from_str(&payload).unwrap();
         messages.push(message);
     }
@@ -182,7 +181,7 @@ async fn consume_messages(consumer: &mut IggyConsumer, count: u32) -> Vec<IggyMe
                     consumed_messages.push(polled_message.message);
                     consumed_count += 1;
                 }
-                Err(e) => panic!("Error while consuming messages: {}", e),
+                Err(e) => panic!("Error while consuming messages: {e}"),
             }
         }
     }

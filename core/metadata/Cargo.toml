@@ -35,10 +35,14 @@ publish = false
 # without driving the reconciler. A `-p iggy-server` build excludes it;
 # `cargo build --workspace` unifies features so the shared `metadata` unit
 # compiles it in when the simulator requests it. No production caller.
+# It also builds `IggySnapshot::new` and `IggySnapshot::persist`, which tests
+# of this crate and of the server use to put a checkpoint on disk.
 simulator = []
 
 [dependencies]
 ahash = { workspace = true }
+bit-set = { workspace = true }
+blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
@@ -48,6 +52,7 @@ iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 journal = { workspace = true }
 left-right = { workspace = true }
+libc = { workspace = true }
 message_bus = { workspace = true }
 paste = { workspace = true }
 rmp = { workspace = true }
@@ -59,6 +64,8 @@ twox-hash = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+clock = { workspace = true }
+server_common = { workspace = true, features = ["tracing-capture"] }
 tempfile = { workspace = true }
 
 # Seeds root the way the simulator does, so it needs that feature.
@@ -67,12 +74,5 @@ name = "change_log"
 harness = false
 required-features = ["simulator"]
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = { level = "deny", priority = -1 }
-nursery = "warn"
-# Sync impls of async traits are deliberate (non-blocking bus, in-memory storage, test doubles).
-unused_async_trait_impl = "allow"
-
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

@@ -148,15 +148,17 @@ fn read_topic(objects: &MemoryTopicObjects, key: TopicKey) -> TopicRead {
 fn stored_object(objects: &MemoryTopicObjects, key: TopicKey) -> TopicObject {
     match read_topic(objects, key) {
         TopicRead::Found(object) => object,
-        read => panic!("no topic object under {key:?}: {read:?}"),
+        read @ (TopicRead::Missing | TopicRead::Invalid(_)) => {
+            panic!("no topic object under {key:?}: {read:?}")
+        }
     }
 }
 
 /// Run the pass of the geo topics as of `now` and let its task finish.
 async fn geo_topics_pass(ctx: &ReconcilerCtx, now: IggyTimestamp) {
-    ctx.geo_topics.pass(&ctx.shard, now);
+    ctx.geo.geo_topics.pass(&ctx.shard, now);
     for _ in 0..256 {
-        if !ctx.geo_topics.running() {
+        if !ctx.geo.geo_topics.running() {
             return;
         }
         super::super::yield_now().await;
@@ -501,20 +503,22 @@ async fn given_an_update_of_the_read_cache_of_a_geo_topic_when_the_metadata_prim
     );
 }
 
-/// Partitions added to a geo topic come at another revision, so the node
-/// can no longer describe the topic in one object. The sweep must not take
-/// that for a delete.
+/// A peer grows its shadow topic from the topic's object, so the object
+/// takes the new count once the partitions commit, under the same key that
+/// every partition of the topic reads back before it takes messages.
 #[compio::test]
-async fn given_a_geo_topic_the_node_cannot_describe_when_the_sweep_runs_should_leave_its_object() {
+async fn given_partitions_added_to_a_geo_topic_when_the_metadata_primary_reconciles_should_store_its_object_with_the_new_count()
+ {
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
     let (shard, objects, key) = geo_primary(&config);
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let start = IggyTimestamp::now();
     geo_topics_pass(&ctx, start).await;
-    let stored = stored_object(&objects, key);
+    let first = stored_object(&objects, key);
+    assert_eq!(first.partition_count, 2);
 
-    shard
+    let reply = shard
         .plane
         .metadata()
         .mux_stm
@@ -525,13 +529,29 @@ async fn given_a_geo_topic_the_node_cannot_describe_when_the_sweep_runs_should_l
                 request: CreatePartitionsRequest {
                     stream_id: WireIdentifier::numeric(0),
                     topic_id: WireIdentifier::numeric(0),
-                    partitions_count: 1,
+                    partitions_count: 2,
                 },
-                partitions: vec![assignment(0, 4)],
+                partitions: vec![assignment(0, 4), assignment(1, 5)],
             },
         ))
         .expect("CreatePartitions apply succeeds");
-    geo_topics_pass(&ctx, after(start, SWEEP_INTERVAL)).await;
+    assert_eq!(reply.code, 0);
+    let grown = after(start, Duration::from_secs(2));
+    geo_topics_pass(&ctx, grown).await;
 
-    assert_eq!(stored_object(&objects, key), stored);
+    assert_eq!(
+        stored_object(&objects, key),
+        TopicObject {
+            partition_count: 4,
+            published_at: grown.as_micros(),
+            ..first
+        }
+    );
+    for partition_id in 2..4 {
+        assert_eq!(
+            topic_key(&shard, IggyNamespace::new(0, 0, partition_id)),
+            key,
+            "partition {partition_id} reads back the topic's object"
+        );
+    }
 }

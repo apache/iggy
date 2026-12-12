@@ -81,8 +81,8 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::{
-    IggyPartition, LONG_TERM_SEGMENT_BYTES, LongTermWriter, RewriteBudget, RewriteClock,
-    RewriteStart,
+    BacklogWalk, IggyPartition, LONG_TERM_SEGMENT_BYTES, LongTermWriter, RewriteBudget,
+    RewriteClock, RewriteStart,
 };
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -177,15 +177,17 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::RewriteSegments {
-            namespace,
-            created_revision,
-        }));
+        // The timer's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::RewriteSegments {
+                namespace,
+                created_revision,
+            }))
+            .ok();
     }
 
     /// The pass the segment cleaner staged: the first one over `namespace`.
     /// A partition that had a pass starts the next one from the tick.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_rewrite_segments(&self, namespace: IggyNamespace, created_revision: u64)
     where
         B: Clone,
@@ -230,7 +232,11 @@ where
             .committed(&(namespace, created_revision), self.bus.monotonic_micros());
         self.long_term_merge_committed(&(namespace, created_revision), pressed);
         if self.manifest_publisher.borrow().is_some() {
-            self.request_publish_manifest(namespace, created_revision, IggyTimestamp::now());
+            self.request_publish_manifest(
+                namespace,
+                created_revision,
+                IggyTimestamp::from(self.bus.realtime_micros()),
+            );
         }
     }
 
@@ -253,7 +259,6 @@ where
     /// how far the rewrites are behind, per partition and at worst, the
     /// largest backlog, how long the longest long-term log is, and how many
     /// objects no long-term log accounts for or wait for their delete.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn tick_long_term_rewrites(&self)
     where
         B: Clone,
@@ -270,7 +275,7 @@ where
         for plan in plans {
             self.settle_segment_plan(plan).await;
         }
-        let manifest_now = IggyTimestamp::now();
+        let manifest_now = IggyTimestamp::from(self.bus.realtime_micros());
         self.stage_held_manifest_passes(manifest_now);
         let partitions = self.plane.partitions();
         if self.rewrite_pacing.borrow_mut().take_sweep_wanted() {
@@ -297,6 +302,7 @@ where
         let mut changed = Vec::new();
         let mut registered = Vec::new();
         let mut past_limit = Vec::new();
+        let mut behind_whole_tail = Vec::new();
         let mut largest_backlog = 0;
         let mut lags = self.metrics.long_term_lags_to_fill();
         for key in self.rewrite_pacing.borrow().paced() {
@@ -334,6 +340,10 @@ where
             if limit > 0 && backlog > limit {
                 past_limit.push(*key);
             }
+            // Its sends wait for the rewrite to publish the whole batches.
+            if partition.places_batches() && partition.waits_for_whole_tail_publish() {
+                behind_whole_tail.push(*key);
+            }
         }
         self.metrics.set_long_term_lags(lags);
         self.metrics
@@ -346,17 +356,7 @@ where
         for key in registered {
             self.long_term_registered(&key);
         }
-        let now = self.bus.monotonic_micros();
-        let due = {
-            let mut pacing = self.rewrite_pacing.borrow_mut();
-            // Shard wide: see `RewritePacing::set_behind` for why, and for a
-            // limit of zero.
-            pacing.set_behind(!past_limit.is_empty());
-            for key in &past_limit {
-                pacing.hurry(key, now);
-            }
-            pacing.take_due(now)
-        };
+        let due = self.due_rewrites(&past_limit, &behind_whole_tail);
         for (namespace, created_revision) in due {
             self.run_rewrite_pass(namespace, created_revision).await;
         }
@@ -365,10 +365,25 @@ where
         self.metrics.set_long_term_backlog(largest_backlog);
     }
 
+    fn due_rewrites(
+        &self,
+        past_limit: &[RewriteKey],
+        behind_whole_tail: &[RewriteKey],
+    ) -> Vec<RewriteKey> {
+        let now = self.bus.monotonic_micros();
+        let mut pacing = self.rewrite_pacing.borrow_mut();
+        // Shard wide: see `RewritePacing::set_behind` for why, and for a
+        // limit of zero.
+        pacing.set_behind(!past_limit.is_empty());
+        for key in past_limit.iter().chain(behind_whole_tail) {
+            pacing.hurry(key, now);
+        }
+        pacing.take_due(now)
+    }
+
     /// Run a rewrite pass over `namespace` on the pump, and set when its
     /// next one is due. A shard without a writer, and a partition that is
     /// gone, drop out of the passes the tick starts.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     async fn run_rewrite_pass(&self, namespace: IggyNamespace, created_revision: u64)
     where
         B: Clone,
@@ -428,18 +443,7 @@ where
             }
             (started, walk)
         };
-        if let Some((walk_id, walk)) = walk {
-            let counts = self.rewrite_pacing.borrow().backlog_counts();
-            // Off the pump: the walk reads the partition's segment files.
-            self.bus.spawn(async move {
-                let bytes = walk.run().await;
-                counts.borrow_mut().push(BacklogCount {
-                    key,
-                    walk: walk_id,
-                    bytes,
-                });
-            });
-        }
+        self.spawn_backlog_walk(key, walk);
         let (id, rewrite, scope) = match started {
             Err(stored) => {
                 self.publish_segment(namespace, &stored).await;
@@ -469,13 +473,14 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedSegmentRewrite {
+            let finished_rewrite = Box::new(FinishedSegmentRewrite {
                 namespace,
                 created_revision,
                 id,
                 outcome: writer.write(rewrite, scope).await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::SegmentRewriteFinished(finished));
+            let frame =
+                ShardFrame::lifecycle(LifecycleFrame::SegmentRewriteFinished(finished_rewrite));
             // The partition starts no other rewrite until it sees this
             // result, so a refused frame must not lose it.
             if let Err(
@@ -490,6 +495,23 @@ where
                 carry.run().await;
             }
         });
+    }
+
+    /// Run the walk that a pass over `key` started, if it started one. The
+    /// tick hands its count to the partition.
+    fn spawn_backlog_walk(&self, key: RewriteKey, walk: Option<(u64, BacklogWalk)>) {
+        if let Some((walk_id, walk)) = walk {
+            let counts = self.rewrite_pacing.borrow().backlog_counts();
+            // Off the pump: the walk reads the partition's segment files.
+            self.bus.spawn(async move {
+                let bytes = walk.run().await;
+                counts.borrow_mut().push(BacklogCount {
+                    key,
+                    walk: walk_id,
+                    bytes,
+                });
+            });
+        }
     }
 
     /// The share of this shard's time that its rewrites keep to.
@@ -522,7 +544,6 @@ where
             .map(|ceiling| ceiling.get_duration())
     }
 
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_segment_rewrite_finished(&self, finished: FinishedSegmentRewrite)
     where
         MJ: JournalHandle,
@@ -538,7 +559,6 @@ where
     /// that ended before the commit point has a backlog behind it, whose
     /// pass starts when the segment's command commits. A failure waits, so
     /// a store that refuses is not asked in a loop.
-    #[allow(clippy::future_not_send)]
     async fn settle_segment_rewrite(&self, finished: FinishedSegmentRewrite)
     where
         MJ: JournalHandle,
@@ -574,7 +594,6 @@ where
     /// registration of the segment it found. The pass after the
     /// registration commits starts the rewrite. A plan that failed waits,
     /// as a failed rewrite does.
-    #[allow(clippy::future_not_send)]
     async fn settle_segment_plan(&self, plan: FinishedPlan)
     where
         MJ: JournalHandle,
@@ -583,7 +602,7 @@ where
         M: RestorableMetadataStm,
     {
         let (namespace, created_revision) = plan.key;
-        let Some(partition) = self
+        let Some(owner) = self
             .plane
             .partitions()
             .get_mut_by_ns(&namespace)
@@ -592,8 +611,11 @@ where
             self.rewrite_pacing.borrow_mut().forget(&plan.key);
             return;
         };
-        let registration =
-            partition.finish_segment_plan(plan.id, plan.outcome, IggyTimestamp::now());
+        let registration = owner.finish_segment_plan(
+            plan.id,
+            plan.outcome,
+            IggyTimestamp::from(self.bus.realtime_micros()),
+        );
         let result = if registration.is_some() {
             RewriteResult::Registering
         } else {
@@ -614,7 +636,6 @@ where
     /// write is committed. Nothing waits for the reply: a command that is
     /// refused or lost leaves the segment unpublished, and the next pass
     /// sends it again.
-    #[allow(clippy::future_not_send)]
     async fn publish_segment(&self, namespace: IggyNamespace, segment: &ManifestSegment)
     where
         MJ: JournalHandle,
@@ -683,6 +704,10 @@ where
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::rewrite_pacing::RewritePacing;

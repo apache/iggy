@@ -24,8 +24,8 @@
 //! [`crate::common::defaults`].
 
 use super::cluster::{
-    ClusterAuthConfig, ClusterConfig, ClusterCoordinatorConfig, ClusterNodeConfig,
-    ClusterTlsConfig, TransportPorts,
+    ClusterAuthConfig, ClusterConfig, ClusterCoordinatorConfig, ClusterJoinConfig,
+    ClusterNodeConfig, ClusterTlsConfig, TransportPorts,
 };
 use super::external_auth::ExternalAuthConfig;
 use super::geo::GeoConfig;
@@ -35,14 +35,17 @@ use super::node::NodeConfig;
 use super::partition::PartitionConfig;
 use super::quic::{QuicCertificateConfig, QuicConfig};
 use super::server::ServerConfig;
+use super::sharding::ShardingConfig;
 use super::tcp::{TcpConfig, TcpTlsConfig};
 use super::tiered_storage::TieredStorageConfig;
 use super::websocket::{WebSocketConfig, WebSocketTlsConfig};
+use crate::common::defaults::server_config::cluster::nodes::values::Values as EmbeddedClusterNode;
 use crate::common::http::HttpConfig;
 use crate::common::server::{
-    ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, PersonalAccessTokenConfig,
-    TelemetryConfig,
+    ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, MemoryPoolConfig,
+    PersonalAccessTokenConfig, TelemetryConfig,
 };
+use crate::common::system::{EncryptionConfig, LoggingConfig, RuntimeConfig};
 use std::num::NonZeroU32;
 
 // Same embedded TOML the shared sections read; re-exported so sibling
@@ -50,19 +53,19 @@ use std::num::NonZeroU32;
 pub use crate::common::defaults::SERVER_CONFIG;
 
 impl Default for ServerConfig {
-    fn default() -> ServerConfig {
-        ServerConfig {
+    fn default() -> Self {
+        Self {
             consumer_group: ConsumerGroupConfig::default(),
             data_maintenance: DataMaintenanceConfig::default(),
             heartbeat: HeartbeatConfig::default(),
             node: NodeConfig::default(),
             personal_access_token: PersonalAccessTokenConfig::default(),
             path: SERVER_CONFIG.path.to_owned(),
-            runtime: Default::default(),
-            logging: Default::default(),
-            encryption: Default::default(),
-            memory_pool: Default::default(),
-            sharding: Default::default(),
+            runtime: RuntimeConfig::default(),
+            logging: LoggingConfig::default(),
+            encryption: EncryptionConfig::default(),
+            memory_pool: MemoryPoolConfig::default(),
+            sharding: ShardingConfig::default(),
             quic: QuicConfig::default(),
             tcp: TcpConfig::default(),
             websocket: WebSocketConfig::default(),
@@ -80,8 +83,17 @@ impl Default for ServerConfig {
 }
 
 impl Default for ClusterConfig {
-    fn default() -> ClusterConfig {
-        ClusterConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.cluster.enabled,
             name: SERVER_CONFIG.cluster.name.parse().unwrap(),
             commit_heartbeat_grid: SERVER_CONFIG.cluster.commit_heartbeat_grid.parse().unwrap(),
@@ -136,11 +148,7 @@ impl Default for ClusterConfig {
                 .default_replication_factor
                 .parse()
                 .unwrap(),
-            repair_retry_interval: SERVER_CONFIG
-                .cluster
-                .repair_retry_interval
-                .parse()
-                .unwrap(),
+            repair_retry_interval: SERVER_CONFIG.cluster.repair_retry_interval.parse().unwrap(),
             repair_gap_debounce_interval: SERVER_CONFIG
                 .cluster
                 .repair_gap_debounce_interval
@@ -151,53 +159,70 @@ impl Default for ClusterConfig {
                 .cluster
                 .nodes
                 .iter()
-                .map(|node| ClusterNodeConfig {
-                    rack: None,
-                    name: node.name.parse().unwrap(),
-                    ip: node.ip.parse().unwrap(),
-                    advertised_address: None,
-                    advertised_addresses: Vec::new(),
-                    replica_id: u8::try_from(node.replica_id).expect(
-                        "static_toml replica_id must fit in u8 (0..=255); \
-                         fix core/server/config.toml",
-                    ),
-                    ports: TransportPorts {
-                        tcp: Some(u16::try_from(node.ports.tcp).expect(
-                            "static_toml cluster.nodes.ports.tcp must fit in u16 (0..=65535); \
-                             fix core/server/config.toml",
-                        )),
-                        quic: Some(u16::try_from(node.ports.quic).expect(
-                            "static_toml cluster.nodes.ports.quic must fit in u16 (0..=65535); \
-                             fix core/server/config.toml",
-                        )),
-                        http: Some(u16::try_from(node.ports.http).expect(
-                            "static_toml cluster.nodes.ports.http must fit in u16 (0..=65535); \
-                             fix core/server/config.toml",
-                        )),
-                        websocket: Some(u16::try_from(node.ports.websocket).expect(
-                            "static_toml cluster.nodes.ports.websocket must fit in u16 (0..=65535); \
-                             fix core/server/config.toml",
-                        )),
-                        tcp_replica: Some(u16::try_from(node.ports.tcp_replica).expect(
-                            "static_toml cluster.nodes.ports.tcp_replica must fit in u16 (0..=65535); \
-                             fix core/server/config.toml",
-                        )),
-                    },
-                })
+                .map(default_cluster_node)
                 .collect(),
             auth: ClusterAuthConfig::default(),
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
+            join: ClusterJoinConfig::default(),
         }
     }
 }
 
+/// One `[[cluster.nodes]]` entry of the embedded config. The optional
+/// fields stay unset, because the embedded file does not carry them.
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
+fn default_cluster_node(node: &EmbeddedClusterNode) -> ClusterNodeConfig {
+    ClusterNodeConfig {
+        rack: None,
+        name: node.name.parse().unwrap(),
+        ip: Some(node.ip.parse().unwrap()),
+        hostname: None,
+        advertised_address: None,
+        advertised_addresses: Vec::new(),
+        replica_id: u8::try_from(node.replica_id).expect(
+            "static_toml replica_id must fit in u8 (0..=255); \
+             fix core/server/config.toml",
+        ),
+        ports: TransportPorts {
+            tcp: Some(u16::try_from(node.ports.tcp).expect(
+                "static_toml cluster.nodes.ports.tcp must fit in u16 (0..=65535); \
+                 fix core/server/config.toml",
+            )),
+            quic: Some(u16::try_from(node.ports.quic).expect(
+                "static_toml cluster.nodes.ports.quic must fit in u16 (0..=65535); \
+                 fix core/server/config.toml",
+            )),
+            http: Some(u16::try_from(node.ports.http).expect(
+                "static_toml cluster.nodes.ports.http must fit in u16 (0..=65535); \
+                 fix core/server/config.toml",
+            )),
+            websocket: Some(u16::try_from(node.ports.websocket).expect(
+                "static_toml cluster.nodes.ports.websocket must fit in u16 (0..=65535); \
+                 fix core/server/config.toml",
+            )),
+            tcp_replica: Some(u16::try_from(node.ports.tcp_replica).expect(
+                "static_toml cluster.nodes.ports.tcp_replica must fit in u16 (0..=65535); \
+                 fix core/server/config.toml",
+            )),
+        },
+    }
+}
+
 impl Default for MetadataConfig {
-    fn default() -> MetadataConfig {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
         // Read from the embedded TOML so the Default impl and the on-disk
         // schema cannot drift (same pattern as MessageBusConfig below).
         let metadata = &SERVER_CONFIG.metadata;
-        MetadataConfig {
+        Self {
             prepare_queue_depth: metadata.prepare_queue_depth as usize,
             journal_slots: metadata.journal_slots as usize,
             clients_table_max: metadata.clients_table_max as usize,
@@ -209,8 +234,12 @@ impl Default for MetadataConfig {
 }
 
 impl Default for NodeConfig {
-    fn default() -> NodeConfig {
-        NodeConfig {
+    #[expect(
+        clippy::expect_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    fn default() -> Self {
+        Self {
             advertised_address: None,
             free_space_reserve: SERVER_CONFIG
                 .node
@@ -222,11 +251,21 @@ impl Default for NodeConfig {
 }
 
 impl Default for PartitionConfig {
-    fn default() -> PartitionConfig {
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
         // Read from the embedded TOML so the Default impl and the on-disk
         // schema cannot drift (same pattern as MetadataConfig above).
         let partition = &SERVER_CONFIG.partition;
-        PartitionConfig {
+        Self {
             wal_bytes_max: partition
                 .wal_bytes_max
                 .parse()
@@ -272,8 +311,16 @@ impl Default for PartitionConfig {
 }
 
 impl Default for QuicConfig {
-    fn default() -> QuicConfig {
-        QuicConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.quic.enabled,
             address: SERVER_CONFIG.quic.address.parse().unwrap(),
             max_concurrent_bidi_streams: SERVER_CONFIG.quic.max_concurrent_bidi_streams as u64,
@@ -289,8 +336,8 @@ impl Default for QuicConfig {
 }
 
 impl Default for QuicCertificateConfig {
-    fn default() -> QuicCertificateConfig {
-        QuicCertificateConfig {
+    fn default() -> Self {
+        Self {
             self_signed: SERVER_CONFIG.quic.certificate.self_signed,
             cert_file: SERVER_CONFIG.quic.certificate.cert_file.parse().unwrap(),
             key_file: SERVER_CONFIG.quic.certificate.key_file.parse().unwrap(),
@@ -299,8 +346,8 @@ impl Default for QuicCertificateConfig {
 }
 
 impl Default for TcpConfig {
-    fn default() -> TcpConfig {
-        TcpConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.tcp.enabled,
             address: SERVER_CONFIG.tcp.address.parse().unwrap(),
             tls: TcpTlsConfig::default(),
@@ -309,8 +356,8 @@ impl Default for TcpConfig {
 }
 
 impl Default for TcpTlsConfig {
-    fn default() -> TcpTlsConfig {
-        TcpTlsConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.tcp.tls.enabled,
             self_signed: SERVER_CONFIG.tcp.tls.self_signed,
             cert_file: SERVER_CONFIG.tcp.tls.cert_file.parse().unwrap(),
@@ -320,12 +367,12 @@ impl Default for TcpTlsConfig {
 }
 
 impl Default for WebSocketConfig {
-    fn default() -> WebSocketConfig {
+    fn default() -> Self {
         // The size knobs are optional in the schema (commented-out by
         // default), so they map to `None` here when absent; every other
         // field comes from the embedded TOML so the Default impl and
         // the on-disk schema cannot drift.
-        WebSocketConfig {
+        Self {
             enabled: SERVER_CONFIG.websocket.enabled,
             address: SERVER_CONFIG.websocket.address.parse().unwrap(),
             read_buffer_size: None,
@@ -340,8 +387,8 @@ impl Default for WebSocketConfig {
 }
 
 impl Default for WebSocketTlsConfig {
-    fn default() -> WebSocketTlsConfig {
-        WebSocketTlsConfig {
+    fn default() -> Self {
+        Self {
             enabled: SERVER_CONFIG.websocket.tls.enabled,
             self_signed: SERVER_CONFIG.websocket.tls.self_signed,
             cert_file: SERVER_CONFIG.websocket.tls.cert_file.parse().unwrap(),
@@ -351,12 +398,21 @@ impl Default for WebSocketTlsConfig {
 }
 
 impl Default for MessageBusConfig {
-    fn default() -> MessageBusConfig {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+    )]
+    fn default() -> Self {
         // Read every field from the embedded TOML so the Default impl
         // and the on-disk schema cannot drift. Sibling impls in this
         // file follow the same pattern.
         let bus = &SERVER_CONFIG.message_bus;
-        MessageBusConfig {
+        Self {
             max_batch: bus.max_batch as usize,
             max_message_size: bus.max_message_size.parse().unwrap(),
             replica_read_buffer_size: bus.replica_read_buffer_size.parse().unwrap(),

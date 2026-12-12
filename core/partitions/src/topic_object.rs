@@ -31,6 +31,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use consensus::Consensus;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -45,8 +46,8 @@ use message_bus::MessageBus;
 use tracing::{debug, warn};
 
 use crate::IggyPartition;
+use crate::link_recovery::{StoredRecoveryPlan, TailPage};
 use crate::object_delete::{delete_incarnation, delete_objects};
-use crate::origin_recovery::RecoveryPlan;
 
 /// How long the primary of a geo topic's partition waits after a read that
 /// did not find the object of a live topic before it reads again.
@@ -66,7 +67,9 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<TopicRead>>;
 
-    /// Store `object` under its key, over any object there.
+    /// Store `object` under its key, with the partition count of the object
+    /// there when that one counts more, see
+    /// [`TopicObject::put_keeping_count`].
     fn put(
         &self,
         object: TopicObject,
@@ -90,14 +93,26 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<usize>>;
 
-    /// Read the plan that the recovery of `retired_cluster_uid` stored for
-    /// the partition incarnation `prefix`, `None` when it stored none.
+    /// Read the plan that a cluster stored for the partition incarnation
+    /// `prefix` in its recovery of another, `None` when it stored none.
+    /// `clusters` is `(successor_cluster_uid, retired_cluster_uid)`.
     fn read_recovery_plan(
         &self,
-        retired_cluster_uid: u128,
+        clusters: (u128, u128),
         prefix: ObjectPrefix,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<RecoveryPlan>>>;
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>>;
+
+    /// Read `page`, the page `index` of the tail of a `geo_link` plan, which
+    /// `stored_by`, `(successor_cluster_uid, attempt)`, names the attempt of
+    /// the recovery that stored it, see [`TailPage::read`].
+    fn read_recovery_tail_page(
+        &self,
+        stored_by: (u128, u128),
+        index: usize,
+        page: TailPage,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>>;
 
     /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
     /// `key`, over any object there.
@@ -130,6 +145,7 @@ pub struct ExecutorTopicObjects<E> {
 }
 
 impl<E> ExecutorTopicObjects<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -168,7 +184,7 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .with_bytes(MAX_TOPIC_OBJECT_LEN as u64);
         self.executor
             .submit(request, move |store| async move {
-                object.put(&*store, &layout).await
+                object.put_keeping_count(&*store, &layout).await.map(|_| ())
             })
             .boxed_local()
     }
@@ -203,15 +219,32 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
 
     fn read_recovery_plan(
         &self,
-        retired_cluster_uid: u128,
+        clusters: (u128, u128),
         prefix: ObjectPrefix,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<RecoveryPlan>>> {
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Option<StoredRecoveryPlan>>> {
         let layout = self.layout.clone();
         let request = TierJobRequest::new(TierJobClass::DemandFetch, scope);
         self.executor
             .submit(request, move |store| async move {
-                RecoveryPlan::read(&*store, &layout, retired_cluster_uid, &prefix).await
+                StoredRecoveryPlan::read(&*store, &layout, clusters, &prefix).await
+            })
+            .boxed_local()
+    }
+
+    fn read_recovery_tail_page(
+        &self,
+        (successor_cluster_uid, attempt): (u128, u128),
+        index: usize,
+        page: TailPage,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::DemandFetch, scope).with_bytes(page.len);
+        self.executor
+            .submit(request, move |store| async move {
+                page.read(&*store, &layout, (successor_cluster_uid, attempt, index))
+                    .await
             })
             .boxed_local()
     }
@@ -336,11 +369,12 @@ where
     SB: SuperblockStore,
 {
     /// Whether the partition takes messages: a partition of a normal topic
-    /// always does, and a geo topic's once this view read the topic's
+    /// always does, as does one of a geo topic that peers pull over the
+    /// link, and one of any other geo topic once this view read the topic's
     /// object.
     #[must_use]
     pub fn takes_messages_of_its_topic(&self) -> bool {
-        !self.runtime_options.geo_topic
+        !self.runtime_options.awaits_topic_object()
             || (self.topic_object_check.found
                 && self.topic_object_check.view == Some(self.consensus().view()))
     }
@@ -348,7 +382,7 @@ where
     /// The incarnation of this partition's topic, whose object the primary
     /// reads.
     #[must_use]
-    pub fn topic_key(&self) -> TopicKey {
+    pub const fn topic_key(&self) -> TopicKey {
         let namespace = self.namespace();
         TopicKey {
             stream_id: namespace.stream_id() as u64,
@@ -357,8 +391,8 @@ where
         }
     }
 
-    /// Start the read of the topic's object, when the partition is a geo
-    /// topic's, this replica is its primary in normal status, this view has
+    /// Start the read of the topic's object, when the partition is of a geo
+    /// topic that waits for it, this replica is its primary in normal status, this view has
     /// not read the object of a live topic, no read is in flight, and the
     /// last read that failed is [`TOPIC_OBJECT_RETRY`] old by `now`. The
     /// caller runs it under the returned scope and hands the result to
@@ -370,7 +404,7 @@ where
         &mut self,
         now: IggyTimestamp,
     ) -> Option<(u64, TopicKey, TierScopeToken)> {
-        if !self.runtime_options.geo_topic {
+        if !self.runtime_options.awaits_topic_object() {
             return None;
         }
         if !self.checks_topic_object() {
@@ -415,11 +449,16 @@ where
             return;
         }
         let namespace_raw = self.namespace().inner();
+        let partition_id = self.namespace().partition_id();
         let key = self.topic_key();
         let check = &mut self.topic_object_check;
         check.running = None;
         let miss = match outcome {
-            Ok(Ok(TopicRead::Found(object))) if object.is_live() => {
+            // A partition added to the topic writes to the store only once
+            // the object counts it, so the topic's tombstone deletes it too.
+            Ok(Ok(TopicRead::Found(object)))
+                if object.is_live() && partition_id < object.partition_count as usize =>
+            {
                 check.found = true;
                 debug!(
                     namespace_raw,
@@ -427,6 +466,9 @@ where
                     "found the object of the partition's geo topic; the partition takes messages"
                 );
                 return;
+            }
+            Ok(Ok(TopicRead::Found(object))) if object.is_live() => {
+                "the object does not count this partition yet".to_owned()
             }
             Ok(Ok(TopicRead::Found(_))) => "the store holds the tombstone of the topic".to_owned(),
             Ok(Ok(TopicRead::Missing)) => "the object is not in the store yet".to_owned(),

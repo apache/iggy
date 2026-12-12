@@ -50,6 +50,13 @@ const TRANSFER_BUDGET: Duration = Duration::from_secs(30);
 
 const MARKER_POLL: Duration = Duration::from_millis(200);
 
+/// Log lines a rejoining node writes once it has a view and a peer to fetch
+/// its metadata state from.
+const TRANSFER_STARTED_MARKERS: [&str; 2] = [
+    "adopted a live view while awaiting transfer; requesting metadata state transfer",
+    "metadata repair floor evicted; converting to state transfer",
+];
+
 #[iggy_harness(cluster_nodes = 3, server(metadata.journal_slots = "256"))]
 async fn given_checkpointed_cluster_when_node_restarts_should_state_transfer_metadata(
     harness: &mut TestHarness,
@@ -182,12 +189,12 @@ async fn given_checkpointed_cluster_when_fresh_node_joins_late_should_state_tran
     // A wiped node has `local_applied == 0`, so the transferred snapshot is always
     // ahead and the pairing is always recorded; the marker carries the op it
     // recorded, so the assertion compares against what install actually wrote.
-    assert_pairing_matches_install(harness, 2).await;
+    assert_pairing_matches_install(harness, 2);
 }
 
 /// Assert `node`'s durable superblock pairs with the checkpoint its state-transfer
 /// install recorded.
-async fn assert_pairing_matches_install(harness: &TestHarness, node: usize) {
+fn assert_pairing_matches_install(harness: &TestHarness, node: usize) {
     const PAIRING_MARKER: &str = "state transfer recorded its checkpoint pairing";
 
     // Escapes stripped by the harness: the server colors its tracing fields, so
@@ -360,6 +367,9 @@ async fn given_election_past_a_node_when_it_rejoins_stale_should_probe_then_stat
 /// Node 1 is stopped rather than the primary: with 3 nodes the survivors (0, 2)
 /// still hold quorum, so the cluster keeps committing and the rejoining node has
 /// somewhere to converge to.
+///
+/// A wiped voter of three establishes its view only with both peers' answers,
+/// so node 1 stops once node 2 has asked for its transfer.
 #[iggy_harness(cluster_nodes = 3, server(metadata.journal_slots = "256"))]
 async fn given_transfer_peer_dies_when_stalled_should_abandon_and_recover(
     harness: &mut TestHarness,
@@ -381,6 +391,18 @@ async fn given_transfer_peer_dies_when_stalled_should_abandon_and_recover(
     // node 2 targets, the cluster is now degraded mid-rejoin -- the shape the
     // retry budget exists for.
     harness.restart_node_from_clean_slate(2).unwrap();
+    let deadline = Instant::now() + TRANSFER_BUDGET;
+    while !TRANSFER_STARTED_MARKERS
+        .iter()
+        .any(|marker| harness.node(2).stdout_contains(marker))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the wiped node did not start a metadata state transfer within {TRANSFER_BUDGET:?} \
+             with both peers up"
+        );
+        sleep(MARKER_POLL).await;
+    }
     harness.stop_node(1).unwrap();
 
     // It must still converge: either the surviving peer served it directly, or

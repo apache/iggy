@@ -22,7 +22,7 @@ use iggy::prelude::Client;
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
-pub(crate) enum JsonCase {
+pub enum JsonCase {
     Get,
     List,
     Empty,
@@ -34,7 +34,7 @@ pub(crate) enum JsonCase {
 
 /// Resource-specific parts of the `--output json` test matrix.
 #[async_trait]
-pub(crate) trait JsonOutputTarget: Copy + Send + Sync {
+pub trait JsonOutputTarget: Copy + Send + Sync {
     /// Name of the item that `Get` and `List` must show.
     const ITEM_NAME: &'static str;
 
@@ -77,7 +77,7 @@ impl<T: JsonOutputTarget> IggyCmdTestCase for JsonOutputTestCase<T> {
     fn verify_command(&self, command_state: Assert) {
         if matches!(self.case, JsonCase::Missing | JsonCase::Conflict) {
             let output = command_state.failure();
-            assert!(output.get_output().stdout.is_empty());
+            assert_eq!(output.get_output().stdout, [] as [u8; 0]);
             let stderr = String::from_utf8_lossy(&output.get_output().stderr);
             if matches!(self.case, JsonCase::Missing) {
                 assert!(stderr.contains("not found"), "{stderr}");
@@ -106,7 +106,9 @@ impl<T: JsonOutputTarget> IggyCmdTestCase for JsonOutputTestCase<T> {
                     .any(|item| item["name"] == T::ITEM_NAME)
             ),
             JsonCase::Empty => assert_eq!(value, serde_json::json!([])),
-            _ => unreachable!(),
+            JsonCase::Missing | JsonCase::Conflict | JsonCase::Table | JsonCase::TextList => {
+                unreachable!()
+            }
         }
         let stderr = String::from_utf8_lossy(&output.get_output().stderr);
         assert_eq!(stderr.contains("Executing "), !self.quiet, "{stderr}");
@@ -117,7 +119,7 @@ impl<T: JsonOutputTarget> IggyCmdTestCase for JsonOutputTestCase<T> {
     }
 }
 
-pub(crate) async fn run_json_output_cases<T: JsonOutputTarget>(target: T) {
+pub async fn run_json_output_cases<T: JsonOutputTarget>(target: T) {
     let mut test = IggyCmdTest::default();
     test.setup().await;
     for case in [

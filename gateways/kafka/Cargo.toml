@@ -34,6 +34,8 @@ path = "src/main.rs"
 
 [dependencies]
 arc-swap = { workspace = true }
+# Hashes a password that the SASL credential cache keeps, as Iggy hashes it.
+argon2 = { workspace = true }
 async-trait = { workspace = true }
 # The HTTP endpoint of metrics, readiness and liveness (`IGGY_KAFKA_HTTP_ADDR`).
 axum = { workspace = true }
@@ -45,15 +47,10 @@ iggy = { workspace = true }
 # export it.
 iggy_common = { workspace = true }
 iggy_kafka_wire = { workspace = true }
+ipnet = { workspace = true }
 # The codec features stay on for the encoder, which the batch tests use to build fixtures. The
 # client half decodes the gateway's own responses, so the metrics count the error codes they carry.
-kafka-protocol = { workspace = true, features = [
-    "client",
-    "gzip",
-    "lz4",
-    "snappy",
-    "zstd",
-] }
+kafka-protocol = { workspace = true, features = ["client", "gzip", "lz4", "snappy", "zstd"] }
 libc = { workspace = true }
 prometheus-client = { workspace = true }
 regex = { workspace = true }
@@ -100,7 +97,5 @@ tokio = { workspace = true, features = [
     "test-util",
 ] }
 
-[lints.clippy]
-enum_glob_use = "deny"
-pedantic = "deny"
-nursery = "warn"
+[lints]
+workspace = true

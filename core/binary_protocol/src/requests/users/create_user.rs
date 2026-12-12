@@ -34,10 +34,15 @@ use std::borrow::Cow;
 /// exact consumption, so no length prefix is needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateUserRequest {
+    /// User name, 1 to 255 bytes.
     pub username: WireName,
+    /// Password, at most 255 bytes.
     pub password: String,
+    /// Status code: 1 active, 2 inactive.
     pub status: u8,
+    /// Initial permission set, `None` for none.
     pub permissions: Option<WirePermissions>,
+    /// User settings as an options block. It runs to the end of the payload.
     pub options: WireOptions,
 }
 
@@ -61,14 +66,20 @@ impl WireEncode for CreateUserRequest {
             u8::try_from(self.password.len()).is_ok(),
             "password exceeds u8 length prefix; callers must validate before encoding"
         );
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "callers keep a password within 255 bytes, which the `debug_assert!` above checks"
+        )]
         buf.put_u8(self.password.len() as u8);
         buf.put_slice(self.password.as_bytes());
         buf.put_u8(self.status);
         if let Some(perms) = &self.permissions {
             buf.put_u8(1);
             let perm_bytes = perms.to_bytes();
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a permission set holds a few bytes per granted stream and topic, far below `u32::MAX`"
+            )]
             buf.put_u32_le(perm_bytes.len() as u32);
             buf.put_slice(&perm_bytes);
         } else {

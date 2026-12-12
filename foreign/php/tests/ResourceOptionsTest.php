@@ -462,6 +462,15 @@ final class ResourceOptionsTest extends TestCase
                 'option_not_resettable',
             );
         }
+        // A normal topic has no mode to switch, and no topic can reset its mode.
+        self::assertRefused(
+            static fn () => $client->updateTopic($stream->id, 'events', geo_mode: 'geo_tiered'),
+            'invalid_option_value',
+        );
+        self::assertRefused(
+            static fn () => $client->updateTopic($stream->id, 'events', reset: [TopicOptionKey::GeoMode]),
+            'option_not_resettable',
+        );
 
         $after = $client->getTopic($stream->id, 'events');
         assert_not_null($after);
@@ -690,6 +699,8 @@ final class ResourceOptionsTest extends TestCase
         $surface = [
             'stream' => [StreamOptionKey::class, 'createStream', 'updateStream'],
             'topic' => [TopicOptionKey::class, 'createTopic', 'updateTopic'],
+            // No user option can be reset, so there is no enum of their keys.
+            'user' => [null, 'createUser', 'updateUser'],
         ];
         $client = new_client();
         $stream = $this->createStream($client, unique_name('surface'));
@@ -701,8 +712,10 @@ final class ResourceOptionsTest extends TestCase
 
         foreach ($surface as $scope => [$enum, $create, $update]) {
             $rows = self::catalogRows($scope);
-            $cases = array_map(static fn ($key): string => $key->value, $enum::cases());
-            assert_same(self::sorted(array_keys($rows)), self::sorted($cases), "$scope reset cases");
+            if ($enum !== null) {
+                $cases = array_map(static fn ($key): string => $key->value, $enum::cases());
+                assert_same(self::sorted(array_keys($rows)), self::sorted($cases), "$scope reset cases");
+            }
             $createParameters = self::parameterNames($create);
             $updateParameters = self::parameterNames($update);
             Assert::assertContains('raw', $createParameters, "$scope create raw");
@@ -746,6 +759,7 @@ final class ResourceOptionsTest extends TestCase
     {
         assert_same([], $stream->options);
         assert_same(self::STREAM_DERIVED_KEYS, array_keys(self::sorted($stream->derived_options)));
+        assert_same(array_fill_keys(self::STREAM_DERIVED_KEYS, 'string'), self::sorted($stream->option_kinds));
         assert_same($source, $stream->encryption_key_source);
         assert_same($source, $stream->derived_options['encryption_key_source']);
         assert_same($stream->encryption_key_fingerprint, $stream->derived_options['encryption_key_fingerprint']);
@@ -774,6 +788,8 @@ final class ResourceOptionsTest extends TestCase
         }
         $readKeys = [...array_keys($topic->options), ...array_keys($topic->derived_options)];
         assert_same(self::sorted($mapKeys), self::sorted($readKeys));
+        $kinds = array_column(self::catalogRows('topic'), 'kind', 'key');
+        assert_same(self::sorted(array_intersect_key($kinds, array_flip($readKeys))), self::sorted($topic->option_kinds));
     }
 
     private static function assertGeoDurations(TopicDetails|Topic $topic, array $expected): void

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Command-line arguments, client setup, sample messages and the stream and
+//! topic setup that several examples use.
+
 pub mod args;
 pub mod client;
 pub mod codec;

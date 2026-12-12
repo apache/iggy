@@ -27,7 +27,6 @@ publish = false
 bdd = []
 
 [dev-dependencies]
-bytes = { workspace = true }
 cucumber = { workspace = true }
 futures = { workspace = true }
 iggy = { workspace = true }
@@ -36,46 +35,6 @@ tokio = { workspace = true }
 # `test` is set to false because cucumber uses its own test harness, which
 # prevents running specific tests with commands like `cargo test some_test`.
 # Besides that, those tests are executed in the CI pipeline.
-[[test]]
-name = "basic_messaging"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "leader_redirection"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "raw_command"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "session_contract"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "stream_crud"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "stream_options"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "resource_options_patch"
-harness = false
-required-features = ["bdd"]
-
-[[test]]
-name = "metadata_changes"
-harness = false
-required-features = ["bdd"]
-
 [[test]]
 name = "deferred_polling"
 harness = false

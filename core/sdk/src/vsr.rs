@@ -28,14 +28,14 @@ use std::time::Duration;
 
 /// Each retry of a [`IggyError::LifecycleBusy`] refusal is a new request that commits another
 /// refusal, so the pause between retries doubles up to this cap.
-pub(crate) const LIFECYCLE_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(1);
+pub const LIFECYCLE_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The id of every request without a session. A bound id is never 0, and a
 /// link sends one unbound request at a time, so no reply to an unbound
 /// request can answer another request.
 const UNBOUND_REQUEST_ID: u64 = 0;
 
-pub(crate) fn encode_request_header(
+pub fn encode_request_header(
     session: &mut ConsensusSession,
     code: u32,
     payload: &Bytes,
@@ -84,7 +84,7 @@ pub(crate) fn encode_request_header(
     Ok((header, header.size as usize))
 }
 
-pub(crate) fn response_size(header: &[u8]) -> Result<usize, IggyError> {
+pub fn response_size(header: &[u8]) -> Result<usize, IggyError> {
     let size = read_size_field(header).ok_or(IggyError::InvalidCommand)? as usize;
     if size < HEADER_SIZE {
         return Err(IggyError::InvalidCommand);
@@ -93,7 +93,7 @@ pub(crate) fn response_size(header: &[u8]) -> Result<usize, IggyError> {
 }
 
 /// Track metadata acknowledgments without adding coordinator traffic to warm polls.
-pub(crate) fn observe_metadata_reply(watermark: &AtomicU64, header: &[u8; HEADER_SIZE]) {
+pub fn observe_metadata_reply(watermark: &AtomicU64, header: &[u8; HEADER_SIZE]) {
     if peek_command(header) != Command::Reply {
         return;
     }
@@ -103,24 +103,24 @@ pub(crate) fn observe_metadata_reply(watermark: &AtomicU64, header: &[u8; HEADER
     if operation == Operation::NonReplicated || operation.is_partition() {
         return;
     }
-    watermark.fetch_max(reply_commit(header), Ordering::Release);
+    let _: u64 = watermark.fetch_max(reply_commit(header), Ordering::Release);
 }
 
 /// The metadata commit that a reply names, read by wire offset like [`read_operation`].
-pub(crate) fn reply_commit(header_bytes: &[u8; HEADER_SIZE]) -> u64 {
+pub fn reply_commit(header_bytes: &[u8; HEADER_SIZE]) -> u64 {
     const COMMIT_OFFSET: usize = std::mem::offset_of!(ReplyHeader, commit);
     read_u64_field(header_bytes, COMMIT_OFFSET)
 }
 
 /// The request a reply answers, read by wire offset like [`read_operation`].
-pub(crate) fn reply_request_id(header_bytes: &[u8; HEADER_SIZE]) -> u64 {
+pub fn reply_request_id(header_bytes: &[u8; HEADER_SIZE]) -> u64 {
     const REQUEST_OFFSET: usize = std::mem::offset_of!(ReplyHeader, request);
     read_u64_field(header_bytes, REQUEST_OFFSET)
 }
 
 /// A metadata reply header that carries `commit`.
 #[cfg(test)]
-pub(crate) fn metadata_reply_header(commit: u64) -> [u8; HEADER_SIZE] {
+pub fn metadata_reply_header(commit: u64) -> [u8; HEADER_SIZE] {
     let reply = ReplyHeader {
         command: Command::Reply,
         operation: Operation::DeleteTopic,
@@ -140,21 +140,18 @@ pub(crate) fn metadata_reply_header(commit: u64) -> [u8; HEADER_SIZE] {
 /// hit a read-timeout because the SDK previously only accepted
 /// `Command::Reply`. Returns the body slice on a normal Reply, or maps the
 /// eviction reason to an `IggyError` so the request fails fast.
-pub(crate) fn decode_reply(
-    header_bytes: &[u8; HEADER_SIZE],
-    body: Bytes,
-) -> Result<Bytes, IggyError> {
+pub fn decode_reply(header_bytes: &[u8; HEADER_SIZE], body: Bytes) -> Result<Bytes, IggyError> {
     decode_reply_outcome(header_bytes, body, None)?.result
 }
 
 /// Keeps a well-formed business rejection distinct from an invalid frame.
 #[derive(Debug)]
-pub(crate) struct ReplyOutcome {
+pub struct ReplyOutcome {
     pub(crate) result: Result<Bytes, IggyError>,
     pub(crate) committed: bool,
 }
 
-pub(crate) fn decode_reply_for(
+pub fn decode_reply_for(
     request: &RequestHeader,
     header_bytes: &[u8; HEADER_SIZE],
     body: Bytes,
@@ -162,6 +159,10 @@ pub(crate) fn decode_reply_for(
     decode_reply_outcome(header_bytes, body, Some(request))
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a client takes only a reply or an eviction, and every other `Command` is invalid here"
+)]
 fn decode_reply_outcome(
     header_bytes: &[u8; HEADER_SIZE],
     body: Bytes,
@@ -249,7 +250,7 @@ fn read_operation(header_bytes: &[u8; HEADER_SIZE]) -> Result<Operation, IggyErr
 /// A result section can report a pre-commit rejection, so its presence alone
 /// does not prove commitment.
 ///
-/// Reads, SendMessages, and Logout pass through untouched. An empty Register
+/// Reads, `SendMessages`, and Logout pass through untouched. An empty Register
 /// body passes through to fail the typed login decode. A malformed result
 /// section maps to `InvalidCommand` rather than decoding a rejection as `Ok`.
 fn decode_result(operation: Operation, body: Bytes) -> Result<ReplyOutcome, IggyError> {
@@ -263,9 +264,7 @@ fn decode_result(operation: Operation, body: Bytes) -> Result<ReplyOutcome, Iggy
     // carry no result section and pass through untouched.
     let result_framed =
         operation.is_result_framed() || (operation == Operation::Register && !body.is_empty());
-    let result = if !result_framed {
-        Ok(body)
-    } else {
+    let result = if result_framed {
         match result_code(&body) {
             Some(0) => {
                 let payload_start = result_section_len(&body).ok_or(IggyError::InvalidCommand)?;
@@ -274,6 +273,8 @@ fn decode_result(operation: Operation, body: Bytes) -> Result<ReplyOutcome, Iggy
             Some(code) => Err(IggyError::from_code(code)),
             None => return Err(IggyError::InvalidCommand),
         }
+    } else {
+        Ok(body)
     };
     Ok(ReplyOutcome {
         result,
@@ -289,7 +290,7 @@ fn split_metadata_result(operation: Operation, body: Bytes) -> Result<Bytes, Igg
 /// `Command` lives at a fixed offset shared by every consensus header
 /// (Reply, Eviction, Prepare, ...), so a byte read is enough to discriminate
 /// the frame.
-pub(crate) fn peek_command(header_bytes: &[u8; HEADER_SIZE]) -> Command {
+pub const fn peek_command(header_bytes: &[u8; HEADER_SIZE]) -> Command {
     const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
     match header_bytes[COMMAND_OFFSET] {
         x if x == Command::Reply as u8 => Command::Reply,
@@ -304,7 +305,7 @@ pub(crate) fn peek_command(header_bytes: &[u8; HEADER_SIZE]) -> Command {
 /// fail on an unlucky buffer placement), and reading raw lets the SDK apply
 /// the same window sanity check as `EvictionHeader::validate` rather than
 /// trusting the remote frame.
-pub(crate) fn decode_eviction(header_bytes: &[u8; HEADER_SIZE]) -> IggyError {
+pub fn decode_eviction(header_bytes: &[u8; HEADER_SIZE]) -> IggyError {
     const VERSION_OFFSET: usize = std::mem::offset_of!(EvictionHeader, server_protocol_version);
     const VERSION_MIN_OFFSET: usize =
         std::mem::offset_of!(EvictionHeader, server_protocol_version_min);
@@ -319,7 +320,7 @@ pub(crate) fn decode_eviction(header_bytes: &[u8; HEADER_SIZE]) -> IggyError {
     )
 }
 
-pub(crate) fn eviction_reason(header: &[u8; HEADER_SIZE]) -> Option<EvictionReason> {
+pub fn eviction_reason(header: &[u8; HEADER_SIZE]) -> Option<EvictionReason> {
     const REASON_OFFSET: usize = std::mem::offset_of!(EvictionHeader, reason);
     bytemuck::checked::try_from_bytes::<EvictionReason>(&header[REASON_OFFSET..=REASON_OFFSET])
         .ok()
@@ -339,20 +340,28 @@ fn read_u64_field(header_bytes: &[u8; HEADER_SIZE], offset: usize) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
 mod tests {
     use super::*;
     use crate::session::ConsensusSession;
     use bytes::{BufMut, BytesMut};
     use iggy_binary_protocol::codes::{
         CREATE_PARTITIONS_CODE, CREATE_STREAM_CODE, CREATE_TOPIC_CODE, DELETE_SEGMENTS_CODE,
-        GET_STREAM_CODE, LOGOUT_USER_CODE, PING_CODE, SEND_MESSAGES_CODE, UPDATE_RESOURCE_CODE,
+        GET_STREAM_CODE, LOGOUT_USER_CODE, MANAGE_CLUSTER_CODE, PING_CODE, SEND_MESSAGES_CODE,
+        UPDATE_RESOURCE_CODE,
     };
     use iggy_binary_protocol::consensus::{NON_REPLICATED_CODE_RANGE, PrepareHeader};
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::users::LoginRegisterRequest;
     use iggy_binary_protocol::version::IGGY_PROTOCOL_VERSION;
     use iggy_binary_protocol::{ClientVersionInfo, WireEncode, WireName, WireOptions};
-    use iggy_common::calculate_checksum;
+    use iggy_common::{Identifier, calculate_checksum};
     use secrecy::SecretString;
 
     fn committed_header(request: &RequestHeader, body: &[u8]) -> ReplyHeader {
@@ -446,10 +455,26 @@ mod tests {
     }
 
     #[test]
+    fn given_a_resolved_cluster_reply_when_correlating_should_answer_the_membership_change() {
+        let request = RequestHeader::for_request(MANAGE_CLUSTER_CODE, 1, 2, 3, b"request").unwrap();
+        let body = rejection_body(0);
+        let mut reply = committed_header(&request, &body);
+        reply.operation = Operation::ManageClusterResolved;
+        let outcome = decode_for_test(&request, &reply, body.clone()).unwrap();
+        assert!(outcome.committed);
+        assert!(outcome.result.is_ok());
+        reply.operation = Operation::BindClusterNode;
+        assert!(matches!(
+            decode_for_test(&request, &reply, body),
+            Err(IggyError::InvalidCommand)
+        ));
+    }
+
+    #[test]
     fn given_a_committed_rejection_when_identity_or_marker_differs_should_not_prove_the_result() {
         let request = RequestHeader::for_request(CREATE_STREAM_CODE, 1, 2, 3, b"request").unwrap();
         assert_ne!(request.request_checksum, request.checksum);
-        let body = rejection_body(IggyError::StreamNameAlreadyExists("".to_owned()).as_code());
+        let body = rejection_body(IggyError::StreamNameAlreadyExists(String::new()).as_code());
         let reply = committed_header(&request, &body);
         assert!(
             decode_for_test(&request, &reply, body.clone())
@@ -620,7 +645,7 @@ mod tests {
             let header = ReplyHeader {
                 command: Command::Reply,
                 operation: Operation::SendMessages,
-                size: HEADER_SIZE as u32,
+                size: u32::try_from(HEADER_SIZE).unwrap(),
                 status: error.as_code(),
                 ..Default::default()
             };
@@ -639,7 +664,7 @@ mod tests {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::SendMessages,
-            size: HEADER_SIZE as u32,
+            size: u32::try_from(HEADER_SIZE).unwrap(),
             status: not_primary,
             ..Default::default()
         };
@@ -662,7 +687,7 @@ mod tests {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::NonReplicated,
-            size: (HEADER_SIZE + 3) as u32,
+            size: u32::try_from(HEADER_SIZE + 3).unwrap(),
             ..Default::default()
         };
         let mut buf = [0u8; HEADER_SIZE];
@@ -922,11 +947,11 @@ mod tests {
         let mut body = BytesMut::new();
         body.put_u32_le(1); // count = 1 (one rejection entry)
         body.put_u32_le(0); // index
-        body.put_u32_le(IggyError::StreamIdNotFound(Default::default()).as_code());
+        body.put_u32_le(IggyError::StreamIdNotFound(Identifier::default()).as_code());
         let err = split_metadata_result(Operation::DeleteStream, body.freeze()).unwrap_err();
         assert_eq!(
             err.as_code(),
-            IggyError::StreamIdNotFound(Default::default()).as_code()
+            IggyError::StreamIdNotFound(Identifier::default()).as_code()
         );
     }
 

@@ -34,7 +34,7 @@ struct TestContextListCmd {
 }
 
 impl TestContextListCmd {
-    fn new(test_iggy_context: TestIggyContext) -> Self {
+    const fn new(test_iggy_context: TestIggyContext) -> Self {
         Self { test_iggy_context }
     }
 }
@@ -115,18 +115,8 @@ pub async fn should_display_active_context() {
     iggy_cmd_test
         .execute_test(TestContextListCmd::new(TestIggyContext::new(
             Some(BTreeMap::from([
-                (
-                    "default".to_string(),
-                    ContextConfig {
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "second".to_string(),
-                    ContextConfig {
-                        ..Default::default()
-                    },
-                ),
+                ("default".to_string(), ContextConfig::default()),
+                ("second".to_string(), ContextConfig::default()),
             ])),
             Some("second".to_string()),
         )))
@@ -147,13 +137,12 @@ pub async fn should_display_default() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "list", "--help"],
-            format!(
-                r#"List all contexts
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "list", "--help"],
+        format!(
+            r"List all contexts
 
 Examples
  iggy context list
@@ -169,30 +158,29 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["context", "list", "-h"],
             format!(
-                r#"List all contexts
+                r"List all contexts
 
 {USAGE_PREFIX} context list [OPTIONS]
 
 Options:
   -l, --list-mode <LIST_MODE>  List mode (table or list) [default: table] [possible values: table, list]
   -h, --help                   Print help (see more with '--help')
-"#,
+",
             ),
         ))
-        .await;
+        ;
 }

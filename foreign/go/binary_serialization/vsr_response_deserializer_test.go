@@ -210,14 +210,20 @@ func appendBatchRecord(body []byte, baseOffset, baseTimestamp, originTimestamp u
 func pollPayload(t *testing.T, partitionId uint32, payloads ...[]byte) []byte {
 	t.Helper()
 
-	body := binary.LittleEndian.AppendUint32(nil, partitionId)
-	body = binary.LittleEndian.AppendUint64(body, 42)
-	body = binary.LittleEndian.AppendUint32(body, uint32(len(payloads)))
-	body = append(body, make([]byte, iggcon.PartitionContextSize)...)
 	frames := make([]batchFrame, 0, len(payloads))
 	for index, payload := range payloads {
 		frames = append(frames, batchFrame{offsetDelta: uint32(index), payload: payload})
 	}
+	return pollReply(partitionId, frames...)
+}
+
+// pollReply builds a poll reply body carrying the given frames in one batch
+// record.
+func pollReply(partitionId uint32, frames ...batchFrame) []byte {
+	body := binary.LittleEndian.AppendUint32(nil, partitionId)
+	body = binary.LittleEndian.AppendUint64(body, 42)
+	body = binary.LittleEndian.AppendUint32(body, uint32(len(frames)))
+	body = append(body, make([]byte, iggcon.PartitionContextSize)...)
 	return appendBatchRecord(body, 0, 0, 0, frames...)
 }
 
@@ -237,6 +243,47 @@ func TestDeserializeFetchMessagesResponse_TreatsAnEmptyPayloadAsAnEmptyBatch(t *
 	polled, err := DeserializeFetchMessagesResponse(nil, iggcon.MESSAGE_COMPRESSION_NONE)
 	require.NoError(t, err)
 	assert.Empty(t, polled.Messages)
+}
+
+func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *testing.T) {
+	tests := []struct {
+		compression iggcon.IggyMessageCompression
+		encode      func(dst, src []byte) []byte
+	}{
+		{iggcon.MESSAGE_COMPRESSION_NONE, func(_, src []byte) []byte { return src }},
+		{iggcon.MESSAGE_COMPRESSION_S2, s2.Encode},
+		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
+		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
+	}
+	// compressPayloads sends a payload under 32 bytes raw, so a shorter one
+	// would make a batch no Go sender emits.
+	following := []byte("payload after the empty one, long enough for S2")
+	for _, tt := range tests {
+		t.Run(string(tt.compression), func(t *testing.T) {
+			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))
+
+			polled, err := DeserializeFetchMessagesResponse(payload, tt.compression)
+
+			require.NoError(t, err)
+			require.Len(t, polled.Messages, 2)
+			assert.Empty(t, polled.Messages[0].Payload)
+			assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
+			assert.Equal(t, following, polled.Messages[1].Payload)
+		})
+	}
+}
+
+func TestDeserializeFetchMessagesResponse_KeepsAnEmptyS2PayloadApartFromTheReply(t *testing.T) {
+	userHeaders := []byte{1, 2, 3, 4}
+	payload := pollReply(1, batchFrame{payload: []byte{}, userHeaders: userHeaders})
+
+	polled, err := DeserializeFetchMessagesResponse(payload, iggcon.MESSAGE_COMPRESSION_S2)
+
+	require.NoError(t, err)
+	require.Len(t, polled.Messages, 1)
+	message := polled.Messages[0]
+	_ = append(message.Payload, 0xFF)
+	assert.Equal(t, userHeaders, message.UserHeaders)
 }
 
 func TestDeserializeFetchMessagesResponse_RejectsEveryTruncation(t *testing.T) {
@@ -646,12 +693,26 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 	}
 	geo := iggcon.GeoModeGeo
 	geoTiered := iggcon.GeoModeGeoTiered
+	geoLink := iggcon.GeoModeGeoLink
 	for _, tc := range []struct {
 		name              string
 		explicit, derived []iggcon.HeaderEntry
 		topicType         iggcon.TopicType
 		geoMode           *iggcon.GeoMode
+		tieredStorage     bool
 	}{
+		{
+			name:     "a geo_link topic with the tiered storage its mode fixes",
+			explicit: []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_link")},
+			derived: []iggcon.HeaderEntry{
+				iggcon.TieredStorageOption(true),
+				stringEntry("durability", "persisted"),
+				stringEntry("consumer_offset_durability", "persisted"),
+			},
+			topicType:     iggcon.TopicTypeGeo,
+			geoMode:       &geoLink,
+			tieredStorage: true,
+		},
 		{
 			name:      "a geo topic with an explicit mode",
 			explicit:  []iggcon.HeaderEntry{stringEntry("topic_type", "geo"), stringEntry("geo_mode", "geo_tiered")},
@@ -695,6 +756,7 @@ func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {
 			assert.Equal(t, len(payload), readBytes)
 			assert.Equal(t, tc.topicType, topic.TopicType)
 			assert.Equal(t, tc.geoMode, topic.GeoMode)
+			assert.Equal(t, tc.tieredStorage, topic.TieredStorage)
 		})
 	}
 }

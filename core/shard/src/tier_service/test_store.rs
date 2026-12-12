@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "tests check the resulting state at each step"
+)]
+
 //! A memory store for the tests of the tier service and of the jobs that run
 //! on it, which can fail, stall or slow down its calls.
 
@@ -25,8 +30,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use iggy_object_store::{
-    DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange, ObjectStore,
-    ObjectStoreError, PutBody, PutOptions,
+    CopiedObject, CopySource, DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta,
+    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome,
 };
 
 #[derive(Default)]
@@ -69,7 +74,7 @@ impl ObjectStore for TestStore {
         key: &str,
         body: PutBody,
         options: &PutOptions,
-    ) -> Result<(), ObjectStoreError> {
+    ) -> Result<PutOutcome, ObjectStoreError> {
         self.puts.set(self.puts.get() + 1);
         self.enter().await?;
         let mut pieces = body.into_pieces();
@@ -93,7 +98,7 @@ impl ObjectStore for TestStore {
             std::future::pending::<()>().await;
         }
         if self.discard_bodies.get() {
-            return Ok(());
+            return Ok(PutOutcome::default());
         }
         self.inner
             .put(key, PutBody::from_bytes(bytes), options)
@@ -122,5 +127,25 @@ impl ObjectStore for TestStore {
     async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
         self.enter().await?;
         self.inner.list(request).await
+    }
+
+    /// Copies an object of the memory store to another key of it, whatever
+    /// the source says.
+    async fn copy_from(
+        &self,
+        _source: &CopySource,
+        from: &str,
+        to: &str,
+        _size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.enter().await?;
+        let bytes = self.inner.get_range(from, 0..u64::MAX).await?.bytes;
+        let crc32c = crc32c::crc32c(&bytes);
+        self.inner
+            .put(to, PutBody::from_bytes(bytes), &PutOptions::default())
+            .await?;
+        Ok(CopiedObject {
+            crc32c: Some(crc32c),
+        })
     }
 }

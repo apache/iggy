@@ -74,7 +74,7 @@ struct ServerProtocolAddr {
 }
 
 impl ServerProtocolAddr {
-    fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
             tcp: None,
             http: None,
@@ -84,6 +84,12 @@ impl ServerProtocolAddr {
     }
 }
 
+/// An `iggy-server` process of a test, with its ports, data directory, logs
+/// and optional MCP and connectors runtime dependents.
+///
+/// A watchdog thread panics when the process dies while the harness does not
+/// expect it. Drop stops the process, and fails the test when the server's
+/// stderr shows a panic.
 pub struct ServerHandle {
     server_id: u32,
     config: TestServerConfig,
@@ -102,6 +108,8 @@ pub struct ServerHandle {
     mcp: Option<McpHandle>,
     connectors_runtime: Option<ConnectorsRuntimeHandle>,
     open_files_limit: Option<u64>,
+    /// Arguments the next start passes after `--replica-id`.
+    extra_args: Vec<String>,
     last_stop: Option<StopOutcome>,
     /// When [`ServerHandle::signal_stop`] sent SIGTERM; the next stop waits
     /// out the rest of the grace from then instead of signalling again.
@@ -119,38 +127,57 @@ impl std::fmt::Debug for ServerHandle {
 }
 
 impl ServerHandle {
-    fn default_server_binary() -> &'static str {
+    const fn default_server_binary() -> &'static str {
         "iggy-server"
     }
 
     fn launched_binary(&self) -> String {
-        if let Some(path) = &self.config.executable_path {
-            path.clone()
-        } else {
-            Self::default_server_binary().to_string()
-        }
+        self.config
+            .executable_path
+            .clone()
+            .unwrap_or_else(|| Self::default_server_binary().to_string())
     }
 
-    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+    /// The process ID while the harness holds the child handle.
+    #[must_use]
+    pub fn process_id(&self) -> Option<u32> {
+        self.child_handle.as_ref().map(Child::id)
+    }
+
+    /// The TCP address of the server, `None` before ports are known.
+    #[must_use]
+    pub const fn tcp_addr(&self) -> Option<SocketAddr> {
         self.addrs.tcp
     }
 
+    /// [`Self::tcp_addr`] as text, such as `127.0.0.1:20001`.
+    #[must_use]
     pub fn raw_tcp_addr(&self) -> Option<String> {
         self.addrs.tcp.map(|addr| addr.to_string())
     }
 
-    pub fn http_addr(&self) -> Option<SocketAddr> {
+    /// The HTTP address, `None` when HTTP is off or ports are not known yet.
+    #[must_use]
+    pub const fn http_addr(&self) -> Option<SocketAddr> {
         self.addrs.http
     }
 
-    pub fn quic_addr(&self) -> Option<SocketAddr> {
+    /// The QUIC address, `None` when QUIC is off or ports are not known yet.
+    #[must_use]
+    pub const fn quic_addr(&self) -> Option<SocketAddr> {
         self.addrs.quic
     }
 
-    pub fn websocket_addr(&self) -> Option<SocketAddr> {
+    /// The WebSocket address, `None` when WebSocket is off or ports are not
+    /// known yet.
+    #[must_use]
+    pub const fn websocket_addr(&self) -> Option<SocketAddr> {
         self.addrs.websocket
     }
 
+    /// The data directory of the server, `server_<id>_local_data` in the test
+    /// directory. The server gets it as `IGGY_PATH`.
+    #[must_use]
     pub fn data_path(&self) -> PathBuf {
         self.context
             .base_dir()
@@ -199,6 +226,7 @@ impl ServerHandle {
 
     /// Get the TLS CA certificate path for client use.
     /// Returns Some only when TLS is configured with generated certs.
+    #[must_use]
     pub fn tls_ca_cert_path(&self) -> Option<PathBuf> {
         self.generated_cert_dir
             .as_ref()
@@ -206,11 +234,13 @@ impl ServerHandle {
     }
 
     /// Check if server has TLS enabled.
-    pub fn has_tls(&self) -> bool {
+    #[must_use]
+    pub const fn has_tls(&self) -> bool {
         self.config.tls.is_some()
     }
 
     /// Check if server TLS uses self-signed certificates (no CA available).
+    #[must_use]
     pub fn has_self_signed_tls(&self) -> bool {
         self.config.tls.as_ref().is_some_and(|tls| tls.self_signed)
     }
@@ -221,6 +251,8 @@ impl ServerHandle {
         self.config.extra_envs.insert(key.into(), value.into());
     }
 
+    /// Keeps the env var `key` away from the process on the next start, also
+    /// when the test or the harness sets it.
     pub fn remove_env(&mut self, key: impl Into<String>) {
         self.config.removed_envs.push(key.into());
     }
@@ -230,16 +262,125 @@ impl ServerHandle {
         self.config.extra_envs.get(key).map(String::as_str)
     }
 
+    /// Run the candidate against this stopped replica with its last launch environment.
+    ///
+    /// # Errors
+    /// Returns the process error if the candidate cannot be run.
+    pub fn storage_preflight(
+        &self,
+        executable: &Path,
+        replica_id: usize,
+    ) -> io::Result<std::process::Output> {
+        let mut command = Command::new(executable);
+        command
+            .arg("--storage-preflight")
+            .arg("--replica-id")
+            .arg(replica_id.to_string())
+            .env("IGGY_PATH", self.data_path())
+            .envs(&self.envs);
+        for key in &self.config.removed_envs {
+            command.env_remove(key);
+        }
+        if let Some(directory) = &self.config.current_dir {
+            command.current_dir(directory);
+        }
+        command.output()
+    }
+
+    /// The captured stdout and stderr of the server, or a placeholder for a
+    /// stream that has no readable log file.
+    #[must_use]
     pub fn collect_logs(&self) -> (String, String) {
         super::common::collect_logs(&self.stdout_path, &self.stderr_path)
     }
 
     fn failure_logs(&self) -> (String, String) {
         failure_logs(
-            &self.stdout_path,
-            &self.stderr_path,
+            self.stdout_path.as_deref(),
+            self.stderr_path.as_deref(),
             self.config.dump_logs_on_failure,
         )
+    }
+
+    /// Generates the CA and server certificate in the shared `certs/`
+    /// directory of the test when the TCP or WebSocket TLS config asks for
+    /// them.
+    fn prepare_tls_certificates(&mut self) -> Result<(), TestBinaryError> {
+        let needs_cert_generation = self
+            .config
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.generate_certs)
+            || self
+                .config
+                .websocket_tls
+                .as_ref()
+                .is_some_and(|tls| tls.generate_certs);
+
+        if needs_cert_generation {
+            let cert_dir = self.context.base_dir().join("certs");
+            fs::create_dir_all(&cert_dir).map_err(|e| TestBinaryError::FileSystemError {
+                path: cert_dir.clone(),
+                source: e,
+            })?;
+            // One keypair per test dir (vsr only): the vsr harness spawns a
+            // multi-node cluster and every node's `start()` runs this block
+            // against the SHARED `certs/` dir. Regenerating would overwrite the
+            // PEM with a fresh keypair -- nodes started earlier then present a
+            // certificate signed by a different key than the one the client
+            // trusts (rcgen self-signed certs share the same subject DN), which
+            // rustls rejects as `BadSignature`. Generate only when absent so all
+            // nodes and clients share one keypair; this also keeps the
+            // certificate stable across a restart.
+            let should_generate = !(cert_dir.join("test_cert.pem").exists()
+                && cert_dir.join("test_key.pem").exists());
+            if should_generate {
+                generate_test_certificates(cert_dir.to_str().unwrap()).map_err(|e| {
+                    TestBinaryError::InvalidState {
+                        message: format!("Failed to generate TLS certificates: {e}"),
+                    }
+                })?;
+            }
+            self.generated_cert_dir = Some(cert_dir);
+        }
+        Ok(())
+    }
+
+    /// Points the stdout and stderr of `command` at fresh capture files, after
+    /// archiving the previous ones, or at the test's own streams in verbose
+    /// mode.
+    fn redirect_output(&mut self, command: &mut Command) -> Result<(), TestBinaryError> {
+        let verbose = (std::env::var(TEST_VERBOSITY_ENV_VAR).is_ok()
+            || self.envs.contains_key(TEST_VERBOSITY_ENV_VAR))
+            && self.config.dump_logs_on_failure
+            && !self.config.preserve_logs_on_restart;
+
+        if verbose {
+            command.stdout(Stdio::inherit());
+            command.stderr(Stdio::inherit());
+        } else {
+            self.archive_previous_logs()?;
+            let stdout_path = self.stdout_log_path();
+            let stderr_path = self.stderr_log_path();
+
+            let stdout_file =
+                File::create(&stdout_path).map_err(|e| TestBinaryError::FileSystemError {
+                    path: stdout_path.clone(),
+                    source: e,
+                })?;
+            let stderr_file =
+                File::create(&stderr_path).map_err(|e| TestBinaryError::FileSystemError {
+                    path: stderr_path.clone(),
+                    source: e,
+                })?;
+
+            command.stdout(stdout_file);
+            command.stderr(stderr_file);
+
+            self.stdout_path = Some(fs::canonicalize(&stdout_path)?);
+            self.stderr_path = Some(fs::canonicalize(&stderr_path)?);
+        }
+        Ok(())
     }
 
     fn archive_previous_logs(&mut self) -> Result<(), TestBinaryError> {
@@ -260,7 +401,8 @@ impl ServerHandle {
 
     /// How the most recent stop of a running process ended. A stop of a
     /// server that was not running clears it.
-    pub fn last_stop(&self) -> Option<StopOutcome> {
+    #[must_use]
+    pub const fn last_stop(&self) -> Option<StopOutcome> {
         self.last_stop
     }
 
@@ -282,6 +424,7 @@ impl ServerHandle {
     }
 
     /// The stderr log when it holds a panic that can leave a dead task behind.
+    #[must_use]
     pub fn stderr_panic_report(&self) -> Option<String> {
         super::common::stderr_panic_report(&self.stderr_path)
     }
@@ -357,7 +500,9 @@ impl ServerHandle {
 
     /// Returns a `ClientBuilder` using the test transport.
     ///
-    /// Returns an error if no test transport is configured.
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when no test transport is configured.
     pub fn test_client(&self) -> Result<ClientBuilder, TestBinaryError> {
         let transport = self
             .test_transport
@@ -368,21 +513,41 @@ impl ServerHandle {
     }
 
     /// Returns a TCP `ClientBuilder`. Call `.connect()` to create the client.
+    ///
+    /// # Errors
+    ///
+    /// Never at present: [`ClientBuilder::connect`] reports a transport that
+    /// the server does not serve.
     pub fn tcp_client(&self) -> Result<ClientBuilder, TestBinaryError> {
         Ok(self.client_builder(TransportProtocol::Tcp))
     }
 
     /// Returns an HTTP `ClientBuilder`. Call `.connect()` to create the client.
+    ///
+    /// # Errors
+    ///
+    /// Never at present: [`ClientBuilder::connect`] reports a transport that
+    /// the server does not serve.
     pub fn http_client(&self) -> Result<ClientBuilder, TestBinaryError> {
         Ok(self.client_builder(TransportProtocol::Http))
     }
 
     /// Returns a QUIC `ClientBuilder`. Call `.connect()` to create the client.
+    ///
+    /// # Errors
+    ///
+    /// Never at present: [`ClientBuilder::connect`] reports a transport that
+    /// the server does not serve.
     pub fn quic_client(&self) -> Result<ClientBuilder, TestBinaryError> {
         Ok(self.client_builder(TransportProtocol::Quic))
     }
 
     /// Returns a WebSocket `ClientBuilder`. Call `.connect()` to create the client.
+    ///
+    /// # Errors
+    ///
+    /// Never at present: [`ClientBuilder::connect`] reports a transport that
+    /// the server does not serve.
     pub fn websocket_client(&self) -> Result<ClientBuilder, TestBinaryError> {
         Ok(self.client_builder(TransportProtocol::WebSocket))
     }
@@ -416,8 +581,9 @@ impl ServerHandle {
             }
         }
 
-        let cpu_allocation = match available_parallelism() {
-            Ok(parallelism) => {
+        let cpu_allocation = available_parallelism().map_or_else(
+            |_| "0..4".to_string(),
+            |parallelism| {
                 let available_cpus = parallelism.get();
                 if available_cpus >= 4 {
                     let mut rng = rand::rng();
@@ -427,9 +593,8 @@ impl ServerHandle {
                 } else {
                     "all".to_string()
                 }
-            }
-            Err(_) => "0..4".to_string(),
-        };
+            },
+        );
         self.envs
             .entry("IGGY_SHARDING_CPU_ALLOCATION".to_string())
             .or_insert(cpu_allocation);
@@ -753,9 +918,9 @@ impl ServerHandle {
             .spawn(move || {
                 Self::watchdog_loop(
                     pid,
-                    stop_signal,
-                    stdout_path,
-                    stderr_path,
+                    &stop_signal,
+                    stdout_path.as_deref(),
+                    stderr_path.as_deref(),
                     dump_logs_on_failure,
                 );
             })
@@ -766,9 +931,9 @@ impl ServerHandle {
 
     fn watchdog_loop(
         pid: u32,
-        stop_signal: Arc<AtomicBool>,
-        stdout_path: Option<PathBuf>,
-        stderr_path: Option<PathBuf>,
+        stop_signal: &AtomicBool,
+        stdout_path: Option<&Path>,
+        stderr_path: Option<&Path>,
         dump_logs_on_failure: bool,
     ) {
         const CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -780,16 +945,15 @@ impl ServerHandle {
 
             if !super::common::is_process_alive(pid) {
                 let (stdout_content, stderr_content) =
-                    failure_logs(&stdout_path, &stderr_path, dump_logs_on_failure);
+                    failure_logs(stdout_path, stderr_path, dump_logs_on_failure);
 
                 let exit_status = super::common::reap_exit_status(pid)
                     .unwrap_or_else(|| "unavailable (already reaped)".to_string());
 
                 panic!(
-                    "Server process (PID {}) has died unexpectedly! Exit status: {}\n\
-                     === STDOUT ===\n{}\n\n\
-                     === STDERR ===\n{}",
-                    pid, exit_status, stdout_content, stderr_content
+                    "Server process (PID {pid}) has died unexpectedly! Exit status: {exit_status}\n\
+                     === STDOUT ===\n{stdout_content}\n\n\
+                     === STDERR ===\n{stderr_content}"
                 );
             }
 
@@ -807,6 +971,7 @@ impl ServerHandle {
 
 impl ServerHandle {
     /// Create a server handle with custom ID and cluster configuration.
+    #[must_use]
     pub fn with_cluster_config(
         config: TestServerConfig,
         context: Arc<TestContext>,
@@ -831,9 +996,67 @@ impl ServerHandle {
             mcp: None,
             connectors_runtime: None,
             open_files_limit: None,
+            extra_args: Vec::new(),
             last_stop: None,
             sigterm_sent_at: None,
         }
+    }
+
+    /// A stopped node outside this node's roster, with id `slot`: the same
+    /// server config and cluster settings, its own ports, and
+    /// `IGGY_CLUSTER_JOIN_ENDPOINT` set to its replica address.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when no free port slot can be
+    /// reserved, as in [`crate::harness::SinglePortReserver::new`].
+    pub fn joiner(&self, slot: u8) -> Result<Self, TestBinaryError> {
+        let reserver = PortReserver::reserve(self.config.ip_kind, &self.config)?;
+        let addrs = reserver.addresses();
+        let mut envs: HashMap<String, String> = self
+            .envs
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("IGGY_CLUSTER_")
+                    || key.as_str() == "IGGY_MESSAGE_BUS_RECONNECT_PERIOD"
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, address) in [
+            ("IGGY_TCP_ADDRESS", addrs.tcp),
+            ("IGGY_HTTP_ADDRESS", addrs.http),
+            ("IGGY_QUIC_ADDRESS", addrs.quic),
+            ("IGGY_WEBSOCKET_ADDRESS", addrs.websocket),
+            ("IGGY_CLUSTER_JOIN_ENDPOINT", addrs.tcp_replica),
+        ] {
+            if let Some(address) = address {
+                envs.insert(key.to_owned(), address.to_string());
+            }
+        }
+        let mut joiner = Self::with_cluster_config(
+            self.config.clone(),
+            Arc::clone(&self.context),
+            u32::from(slot),
+            envs,
+        );
+        joiner.set_port_reserver(reserver);
+        Ok(joiner)
+    }
+
+    /// The logical join destination, including names with no local DNS record.
+    #[must_use]
+    pub fn join_target(&self) -> Option<iggy_common::ReplicaEndpoint> {
+        const KEY: &str = "IGGY_CLUSTER_JOIN_ENDPOINT";
+        self.env(KEY)
+            .or_else(|| self.envs.get(KEY).map(String::as_str))?
+            .parse()
+            .ok()
+    }
+
+    /// Literal address reserved for a joiner before a DNS override.
+    #[must_use]
+    pub fn join_endpoint(&self) -> Option<SocketAddr> {
+        self.join_target()?.socket()
     }
 
     /// Set a pre-reserved port reserver (used by cluster builder).
@@ -847,7 +1070,7 @@ impl ServerHandle {
     }
 
     /// Set the test transport (used by harness builder).
-    pub fn set_test_transport(&mut self, transport: iggy_common::TransportProtocol) {
+    pub const fn set_test_transport(&mut self, transport: iggy_common::TransportProtocol) {
         self.test_transport = Some(transport);
     }
 
@@ -865,8 +1088,13 @@ impl ServerHandle {
     /// Set the soft and hard `RLIMIT_NOFILE` of the next `start()`, or `None`
     /// to inherit the limits of the test process. The server raises its soft
     /// limit to the hard one at boot, so only a lowered hard limit holds.
-    pub fn set_open_files_limit(&mut self, limit: Option<u64>) {
+    pub const fn set_open_files_limit(&mut self, limit: Option<u64>) {
         self.open_files_limit = limit;
+    }
+
+    /// Pass `args` to the server on every later start, after `--replica-id`.
+    pub fn set_extra_args(&mut self, args: Vec<String>) {
+        self.extra_args = args;
     }
 
     /// Configure MCP server for this iggy server.
@@ -888,26 +1116,37 @@ impl ServerHandle {
     }
 
     /// Get reference to MCP handle if configured.
-    pub fn mcp(&self) -> Option<&McpHandle> {
+    #[must_use]
+    pub const fn mcp(&self) -> Option<&McpHandle> {
         self.mcp.as_ref()
     }
 
     /// Get mutable reference to MCP handle if configured.
-    pub fn mcp_mut(&mut self) -> Option<&mut McpHandle> {
+    pub const fn mcp_mut(&mut self) -> Option<&mut McpHandle> {
         self.mcp.as_mut()
     }
 
     /// Get reference to connectors runtime handle if configured.
-    pub fn connectors_runtime(&self) -> Option<&ConnectorsRuntimeHandle> {
+    #[must_use]
+    pub const fn connectors_runtime(&self) -> Option<&ConnectorsRuntimeHandle> {
         self.connectors_runtime.as_ref()
     }
 
     /// Get mutable reference to connectors runtime handle if configured.
-    pub fn connectors_runtime_mut(&mut self) -> Option<&mut ConnectorsRuntimeHandle> {
+    pub const fn connectors_runtime_mut(&mut self) -> Option<&mut ConnectorsRuntimeHandle> {
         self.connectors_runtime.as_mut()
     }
 
     /// Start dependent binaries (MCP, connectors runtime) after server is ready.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when a dependent is configured but
+    /// the server has no TCP address, and the errors of [`TestBinary::start`]
+    /// and [`IggyServerDependent::wait_ready`] of a dependent. If a readiness
+    /// check fails, the harness tries to stop that dependent. It also tries to
+    /// stop MCP if the connectors runtime fails its readiness check. If the
+    /// runtime fails to start, MCP stays running.
     pub async fn start_dependents(&mut self) -> Result<(), TestBinaryError> {
         let has_dependents = self.mcp.is_some() || self.connectors_runtime.is_some();
 
@@ -951,34 +1190,30 @@ impl ServerHandle {
     /// Stop dependent binaries.
     ///
     /// Attempts to stop all dependents even if one fails. Returns the first error encountered.
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`TestBinary::stop`] of the connectors runtime, then
+    /// of MCP.
     pub fn stop_dependents(&mut self) -> Result<(), TestBinaryError> {
-        let mut first_error: Option<TestBinaryError> = None;
-
-        if let Some(ref mut connectors_runtime) = self.connectors_runtime
-            && let Err(e) = connectors_runtime.stop()
-        {
-            first_error = Some(e);
-        }
-
-        if let Some(ref mut mcp) = self.mcp
-            && let Err(e) = mcp.stop()
-            && first_error.is_none()
-        {
-            first_error = Some(e);
-        }
-
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        let connectors_runtime_stopped = self
+            .connectors_runtime
+            .as_mut()
+            .map_or(Ok(()), TestBinary::stop);
+        let mcp_stopped = self.mcp.as_mut().map_or(Ok(()), TestBinary::stop);
+        connectors_runtime_stopped.and(mcp_stopped)
     }
 
     /// Collect logs from server and its dependent binaries.
+    #[must_use]
     pub fn collect_all_logs(&self) -> ServerLogs {
         ServerLogs {
             server: self.collect_logs(),
-            mcp: self.mcp.as_ref().map(|m| m.collect_logs()),
-            connectors_runtime: self.connectors_runtime.as_ref().map(|c| c.collect_logs()),
+            mcp: self.mcp.as_ref().map(McpHandle::collect_logs),
+            connectors_runtime: self
+                .connectors_runtime
+                .as_ref()
+                .map(ConnectorsRuntimeHandle::collect_logs),
         }
     }
 }
@@ -986,8 +1221,12 @@ impl ServerHandle {
 /// Collected logs from a server and its dependent binaries.
 #[derive(Debug)]
 pub struct ServerLogs {
+    /// The stdout and stderr of the server.
     pub server: (String, String),
+    /// The stdout and stderr of MCP, `None` when MCP is not configured.
     pub mcp: Option<(String, String)>,
+    /// The stdout and stderr of the connectors runtime, `None` when it is not
+    /// configured.
     pub connectors_runtime: Option<(String, String)>,
 }
 
@@ -1013,50 +1252,14 @@ impl TestBinary for ServerHandle {
             mcp: None,
             connectors_runtime: None,
             open_files_limit: None,
+            extra_args: Vec::new(),
             last_stop: None,
             sigterm_sent_at: None,
         }
     }
 
     fn start(&mut self) -> Result<(), TestBinaryError> {
-        // Generate TLS certificates if configured for TCP or WebSocket
-        let needs_cert_generation = self
-            .config
-            .tls
-            .as_ref()
-            .is_some_and(|tls| tls.generate_certs)
-            || self
-                .config
-                .websocket_tls
-                .as_ref()
-                .is_some_and(|tls| tls.generate_certs);
-
-        if needs_cert_generation {
-            let cert_dir = self.context.base_dir().join("certs");
-            fs::create_dir_all(&cert_dir).map_err(|e| TestBinaryError::FileSystemError {
-                path: cert_dir.clone(),
-                source: e,
-            })?;
-            // One keypair per test dir (vsr only): the vsr harness spawns a
-            // multi-node cluster and every node's `start()` runs this block
-            // against the SHARED `certs/` dir. Regenerating would overwrite the
-            // PEM with a fresh keypair -- nodes started earlier then present a
-            // certificate signed by a different key than the one the client
-            // trusts (rcgen self-signed certs share the same subject DN), which
-            // rustls rejects as `BadSignature`. Generate only when absent so all
-            // nodes and clients share one keypair; this also keeps the
-            // certificate stable across a restart.
-            let should_generate = !(cert_dir.join("test_cert.pem").exists()
-                && cert_dir.join("test_key.pem").exists());
-            if should_generate {
-                generate_test_certificates(cert_dir.to_str().unwrap()).map_err(|e| {
-                    TestBinaryError::InvalidState {
-                        message: format!("Failed to generate TLS certificates: {e}"),
-                    }
-                })?;
-            }
-            self.generated_cert_dir = Some(cert_dir);
-        }
+        self.prepare_tls_certificates()?;
 
         self.build_envs()?;
 
@@ -1112,9 +1315,15 @@ impl TestBinary for ServerHandle {
             // SAFETY: the hook runs in the forked child before `exec`, where
             // only async-signal-safe calls are sound. `setrlimit` is one, and
             // the hook touches nothing but its own copy of `rlimit`.
+            #[expect(
+                unsafe_code,
+                reason = "the `pre_exec` hook runs in the forked child before `exec`, calls only \
+                          `setrlimit`, which is async-signal-safe, reads `errno` on failure and \
+                          touches nothing but its own copy of `rlimit`"
+            )]
             unsafe {
                 command.pre_exec(move || {
-                    if libc::setrlimit(libc::RLIMIT_NOFILE, &rlimit) == 0 {
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const rlimit) == 0 {
                         Ok(())
                     } else {
                         Err(std::io::Error::last_os_error())
@@ -1130,37 +1339,9 @@ impl TestBinary for ServerHandle {
         // unconditionally; bootstrap only validates it when
         // `cluster.enabled=true`, so single-node tests see no effect.
         command.arg("--replica-id").arg(self.server_id.to_string());
+        command.args(&self.extra_args);
 
-        let verbose = (std::env::var(TEST_VERBOSITY_ENV_VAR).is_ok()
-            || self.envs.contains_key(TEST_VERBOSITY_ENV_VAR))
-            && self.config.dump_logs_on_failure
-            && !self.config.preserve_logs_on_restart;
-
-        if verbose {
-            command.stdout(Stdio::inherit());
-            command.stderr(Stdio::inherit());
-        } else {
-            self.archive_previous_logs()?;
-            let stdout_path = self.stdout_log_path();
-            let stderr_path = self.stderr_log_path();
-
-            let stdout_file =
-                File::create(&stdout_path).map_err(|e| TestBinaryError::FileSystemError {
-                    path: stdout_path.clone(),
-                    source: e,
-                })?;
-            let stderr_file =
-                File::create(&stderr_path).map_err(|e| TestBinaryError::FileSystemError {
-                    path: stderr_path.clone(),
-                    source: e,
-                })?;
-
-            command.stdout(stdout_file);
-            command.stderr(stderr_file);
-
-            self.stdout_path = Some(fs::canonicalize(&stdout_path)?);
-            self.stderr_path = Some(fs::canonicalize(&stderr_path)?);
-        }
+        self.redirect_output(&mut command)?;
 
         let child = command.spawn().map_err(|e| TestBinaryError::ProcessSpawn {
             binary: launched_binary,
@@ -1225,23 +1406,22 @@ impl TestBinary for ServerHandle {
         if let Some(pid) = self.pid().filter(|&p| !super::common::is_process_alive(p)) {
             let (stdout, stderr) = self.failure_logs();
             panic!(
-                "Server process (pid {}) has crashed\n\n\
-                 === STDOUT ===\n{}\n\n\
-                 === STDERR ===\n{}",
-                pid, stdout, stderr
+                "Server process (pid {pid}) has crashed\n\n\
+                 === STDOUT ===\n{stdout}\n\n\
+                 === STDERR ===\n{stderr}"
             );
         }
     }
 
     fn pid(&self) -> Option<u32> {
-        self.child_handle.as_ref().map(|c| c.id())
+        self.child_handle.as_ref().map(Child::id)
     }
 }
 
 impl Restartable for ServerHandle {
     /// Restart the server process only.
     ///
-    /// Stops dependents (MCP, ConnectorsRuntime) and the server, then restarts only the server.
+    /// Stops dependents (MCP, `ConnectorsRuntime`) and the server, then restarts only the server.
     /// Dependents are NOT restarted - callers must manually call `start_dependents()` if needed.
     fn restart(&mut self) -> Result<(), TestBinaryError> {
         let cleanup = self.config.cleanup;
@@ -1263,6 +1443,12 @@ impl ServerHandle {
     /// what forces the state-transfer join: local recovery has nothing, and
     /// the committed prefix the node missed no longer exists as WAL entries on
     /// the peers that checkpointed it.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::stop_dependents`] and [`TestBinary::start`], and
+    /// [`TestBinaryError::FileSystemError`] when the data directory cannot be
+    /// deleted.
     pub fn restart_from_clean_slate(&mut self) -> Result<(), TestBinaryError> {
         self.stop_dependents()?;
         self.stop()?;
@@ -1284,6 +1470,10 @@ impl ServerHandle {
     ///
     /// Restart afterwards with [`TestBinary::start`]. Taking `child_handle`
     /// makes the eventual `Drop -> stop()` a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Never at present: a failed wait for the killed process is ignored.
     pub fn kill(&mut self) -> Result<(), TestBinaryError> {
         // Watchdog must stop BEFORE the signal lands: it polls liveness every
         // 100ms and panics on unexpected process death.
@@ -1296,6 +1486,10 @@ impl ServerHandle {
             // pid, and `Child` has not waited yet; the worst case is a signal
             // to an already-dead but unreaped zombie, which is harmless. The
             // result is deliberately discarded for the same reason.
+            #[expect(
+                unsafe_code,
+                reason = "`kill` takes only integers and touches no memory of this process"
+            )]
             unsafe {
                 libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
             }
@@ -1316,6 +1510,12 @@ impl ServerHandle {
     /// Wait up to `timeout` for the server to exit by itself, after
     /// [`Self::expect_exit`], and return its exit status. Restart it
     /// afterwards with [`TestBinary::start`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::NotStarted`] when no process runs,
+    /// [`TestBinaryError::Io`] when the process cannot be polled, and
+    /// [`TestBinaryError::InvalidState`] when it still runs after `timeout`.
     pub fn wait_for_exit(&mut self, timeout: Duration) -> Result<ExitStatus, TestBinaryError> {
         let child = self
             .child_handle
@@ -1342,10 +1542,10 @@ impl ServerHandle {
     /// node's logs back to back and the server never logs its own identity,
     /// so without this the reader cannot tell which replica wrote what.
     fn log_label(&self) -> String {
-        match self.addrs.tcp {
-            Some(tcp) => format!("Iggy server replica {} (tcp {tcp})", self.server_id),
-            None => format!("Iggy server replica {}", self.server_id),
-        }
+        self.addrs.tcp.map_or_else(
+            || format!("Iggy server replica {}", self.server_id),
+            |tcp| format!("Iggy server replica {} (tcp {tcp})", self.server_id),
+        )
     }
 }
 
@@ -1407,17 +1607,14 @@ fn archive_log_files(
 }
 
 fn failure_logs(
-    stdout_path: &Option<PathBuf>,
-    stderr_path: &Option<PathBuf>,
+    stdout_path: Option<&Path>,
+    stderr_path: Option<&Path>,
     dump_logs_on_failure: bool,
 ) -> (String, String) {
     if dump_logs_on_failure {
-        super::common::collect_logs(stdout_path, stderr_path)
+        super::common::read_logs(stdout_path, stderr_path)
     } else {
-        (
-            concise_log(stdout_path.as_deref()),
-            concise_log(stderr_path.as_deref()),
-        )
+        (concise_log(stdout_path), concise_log(stderr_path))
     }
 }
 
@@ -1490,6 +1687,7 @@ fn generate_test_certificates(cert_dir: &str) -> Result<(), Box<dyn std::error::
 #[cfg(test)]
 mod tests {
     use super::{FAILURE_LOG_TAIL_LINES, TestBinaryError, archive_log_files, failure_logs};
+    use std::fmt::Write as _;
     use std::fs;
     use std::io::ErrorKind;
     use tempfile::tempdir;
@@ -1518,8 +1716,8 @@ mod tests {
             assert_eq!(fs::read(archive_dir.join("stdout.log")).unwrap(), *stdout);
             assert_eq!(fs::read(archive_dir.join("stderr.log")).unwrap(), *stderr);
         }
-        assert!(fs::read(&stdout_path).unwrap().is_empty());
-        assert!(fs::read(&stderr_path).unwrap().is_empty());
+        assert_eq!(fs::read(&stdout_path).unwrap(), [] as [u8; 0]);
+        assert_eq!(fs::read(&stderr_path).unwrap(), [] as [u8; 0]);
     }
 
     #[test]
@@ -1552,17 +1750,17 @@ mod tests {
         let path = directory.path().join("stdout.log");
         let mut contents = "older output\n".repeat(1000);
         for line in 0..FAILURE_LOG_TAIL_LINES {
-            contents.push_str(&format!("tail {line}\n"));
+            writeln!(contents, "tail {line}").unwrap();
         }
         fs::write(&path, &contents).unwrap();
 
-        let (concise, _) = failure_logs(&Some(path.clone()), &None, false);
+        let (concise, _) = failure_logs(Some(&path), None, false);
         assert!(concise.starts_with(&format!("{} (tail):\n", path.display())));
         assert!(!concise.contains("older output"));
         assert_eq!(concise.lines().count(), FAILURE_LOG_TAIL_LINES + 1);
         assert!(concise.ends_with(&format!("tail {}", FAILURE_LOG_TAIL_LINES - 1)));
 
-        let (complete, _) = failure_logs(&Some(path), &None, true);
+        let (complete, _) = failure_logs(Some(&path), None, true);
         assert_eq!(complete, contents);
     }
 }

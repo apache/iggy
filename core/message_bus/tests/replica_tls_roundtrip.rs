@@ -21,6 +21,20 @@
 //! and acceptor each run the TLS wrap plus the PSK handshake on their
 //! owning shard, then the consensus frames flow through the TLS pump.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use async_channel::Receiver;
@@ -87,7 +101,7 @@ async fn two_replicas_exchange_prepare_and_ack_over_tls() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -141,7 +155,7 @@ async fn tls_dialer_against_plaintext_acceptor_never_installs() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -194,7 +208,7 @@ async fn plaintext_dialer_against_tls_acceptor_never_installs() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -214,7 +228,6 @@ async fn plaintext_dialer_against_tls_acceptor_never_installs() {
     bus1.shutdown(Duration::from_secs(2)).await;
 }
 
-#[allow(clippy::future_not_send)]
 async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -226,7 +239,6 @@ async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
     panic!("wait_until: condition not met within {timeout:?}");
 }
 
-#[allow(clippy::future_not_send)]
 async fn expect_recv(rx: &Receiver<u8>, timeout: Duration) -> u8 {
     compio::time::timeout(timeout, rx.recv())
         .await

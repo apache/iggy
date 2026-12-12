@@ -1,0 +1,761 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+/// A committed truncate reaches its partition through the change feed. The
+/// partition stays in the work set, with its trim requested on every pass,
+/// while its log starts below the watermark.
+#[compio::test]
+async fn given_committed_truncate_when_reconciling_should_request_the_trim_until_the_log_is_trimmed()
+ {
+    const WATERMARK: u64 = 10;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "trim-stream");
+    seed_topic(&mux, 2, 0, "trim-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let trims = || {
+        let mut trims = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
+                namespace,
+                up_to_offset,
+            }) = frame
+            {
+                trims.push((namespace, up_to_offset));
+            }
+        }
+        trims
+    };
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert!(trims().is_empty(), "an untruncated partition needs no trim");
+
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let stm = &shard.plane.metadata().mux_stm;
+    let created_revision = stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    stm.update(build_prepare(
+        3,
+        Operation::TruncatePartition,
+        &TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            up_to_offset: WATERMARK,
+            expected_history: Some(created_revision),
+        },
+    ))
+    .expect("TruncatePartition apply succeeds");
+
+    for _ in 0..2 {
+        reconcile_pass(&ctx).await;
+        assert_eq!(trims(), [(namespace, WATERMARK)]);
+        assert!(ctx.pending.borrow().contains(&namespace));
+    }
+}
+
+/// The watermark names the last deleted offset, so a sealed segment whose
+/// only message sits on it starts at the watermark and is still owed.
+#[compio::test]
+async fn given_a_sealed_one_message_segment_at_the_watermark_when_reconciling_should_request_the_trim_until_it_is_gone()
+ {
+    const WATERMARK: u64 = 10;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "trim-stream");
+    seed_topic(&mux, 2, 0, "trim-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let trims = || {
+        let mut trims = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
+                namespace,
+                up_to_offset,
+            }) = frame
+            {
+                trims.push((namespace, up_to_offset));
+            }
+        }
+        trims
+    };
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    {
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let first = &mut partition.log.segments_mut()[0];
+        first.start_offset = WATERMARK;
+        first.end_offset = WATERMARK;
+        first.sealed = true;
+        let max_size = first.max_size;
+        partition.log.add_persisted_segment(
+            Segment::new(WATERMARK + 1, max_size),
+            SegmentStorage::default(),
+            None,
+            None,
+        );
+    }
+    let stm = &shard.plane.metadata().mux_stm;
+    let created_revision = stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    stm.update(build_prepare(
+        3,
+        Operation::TruncatePartition,
+        &TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            up_to_offset: WATERMARK,
+            expected_history: Some(created_revision),
+        },
+    ))
+    .expect("TruncatePartition apply succeeds");
+
+    for _ in 0..2 {
+        reconcile_pass(&ctx).await;
+        assert_eq!(trims(), [(namespace, WATERMARK)]);
+        assert!(ctx.pending.borrow().contains(&namespace));
+    }
+
+    // What the trim leaves: the log starts right after the watermark.
+    shard
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .log
+        .retire_front()
+        .expect("the sealed segment is retired");
+    reconcile_pass(&ctx).await;
+    assert_eq!(
+        trims(),
+        Vec::new(),
+        "a log that starts above the watermark is trimmed"
+    );
+    assert!(!ctx.pending.borrow().contains(&namespace));
+}
+
+/// A tiered topic gets no per-replica expiry. Its retention is a pass on
+/// the partition primary, which needs the watermark already committed to
+/// tell a new decision from the one it made on the last tick.
+#[compio::test]
+async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_with_the_committed_watermark()
+ {
+    const WATERMARK: u64 = 10;
+    const EXPIRY_MICROS: u64 = 60_000_000;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "retained-stream");
+    seed_topic(&mux, 2, 0, "retained-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    assert!(shard.plane.partitions().contains(&namespace));
+    let stm = &shard.plane.metadata().mux_stm;
+    let update_options = |op, options: &[(OptionKey, HeaderValue)]| {
+        let explicit: ResourceOptions = options
+            .iter()
+            .map(|(key, value)| (HeaderKey::from(*key), OptionValue::explicit(value.clone())))
+            .collect();
+        let update = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            name: None,
+            explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All)
+                .expect("options fit the wire"),
+            derived_options: WireOptions::empty(),
+        };
+        stm.update(build_prepare(op, Operation::UpdateTopicResolved, &update))
+            .expect("UpdateTopic apply succeeds");
+    };
+    // The retention passes the cleaner staged, and how many per-replica
+    // expiry passes went with them.
+    let staged = || {
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        let mut retention = Vec::new();
+        let mut expiry_passes = 0;
+        while let Ok(frame) = lanes.main.try_recv() {
+            match frame {
+                shard::ShardFrame::Lifecycle(shard::LifecycleFrame::RetainPartition {
+                    namespace,
+                    created_revision,
+                    message_expiry,
+                    max_bytes,
+                    committed_up_to,
+                    ..
+                }) => {
+                    assert_eq!(
+                        Some(created_revision),
+                        shard
+                            .plane
+                            .metadata()
+                            .mux_stm
+                            .streams()
+                            .created_revision_for_namespace(namespace),
+                        "the pass names the incarnation its policy was read for"
+                    );
+                    retention.push((namespace, message_expiry, max_bytes, committed_up_to));
+                }
+                shard::ShardFrame::Lifecycle(shard::LifecycleFrame::CleanPartition { .. }) => {
+                    expiry_passes += 1;
+                }
+                shard::ShardFrame::Consensus { .. }
+                | shard::ShardFrame::Replica { .. }
+                | shard::ShardFrame::Lifecycle(_)
+                | _ => {}
+            }
+        }
+        (retention, expiry_passes)
+    };
+    let tiered = (OptionKey::TieredStorage, HeaderValue::from(true));
+
+    update_options(3, std::slice::from_ref(&tiered));
+    assert_eq!(
+        staged(),
+        (Vec::new(), 0),
+        "a tiered topic without a retention policy stages no retention"
+    );
+    // Uploads do not depend on a retention policy.
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+    let mut upload_passes = Vec::new();
+    while let Ok(frame) = lanes.main.try_recv() {
+        if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::UploadSegments {
+            namespace,
+            created_revision,
+            resend_advance: true,
+            committed_up_to: Some(0),
+        }) = frame
+        {
+            assert_eq!(
+                Some(created_revision),
+                shard
+                    .plane
+                    .metadata()
+                    .mux_stm
+                    .streams()
+                    .created_revision_for_namespace(namespace),
+                "the pass names the incarnation its watermark was read for"
+            );
+            upload_passes.push(namespace);
+        }
+    }
+    assert_eq!(upload_passes, [namespace]);
+
+    update_options(
+        4,
+        &[
+            tiered,
+            (OptionKey::MessageExpiry, HeaderValue::from(EXPIRY_MICROS)),
+        ],
+    );
+    let expiry = IggyExpiry::ExpireDuration(IggyDuration::from(EXPIRY_MICROS));
+    assert_eq!(staged(), (vec![(namespace, expiry, None, 0)], 0));
+
+    let created_revision = stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    stm.update(build_prepare(
+        5,
+        Operation::TruncatePartition,
+        &TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            up_to_offset: WATERMARK,
+            expected_history: Some(created_revision),
+        },
+    ))
+    .expect("TruncatePartition apply succeeds");
+    assert_eq!(staged(), (vec![(namespace, expiry, None, WATERMARK)], 0));
+    // The upload pass carries the watermark too: a primary holds back
+    // its uploads until it covers the trim point.
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+    let mut upload_watermarks = Vec::new();
+    while let Ok(frame) = lanes.main.try_recv() {
+        if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::UploadSegments {
+            committed_up_to,
+            ..
+        }) = frame
+        {
+            upload_watermarks.push(committed_up_to);
+        }
+    }
+    assert_eq!(upload_watermarks, [Some(WATERMARK)]);
+
+    // A size cap alone is a retention policy too.
+    update_options(
+        6,
+        &[
+            (OptionKey::TieredStorage, HeaderValue::from(true)),
+            (OptionKey::MessageExpiry, HeaderValue::from(0u64)),
+            (OptionKey::MaxTopicSize, HeaderValue::from(u64::MAX / 2)),
+        ],
+    );
+    let (retention, expiry_passes) = staged();
+    assert_eq!(expiry_passes, 0);
+    assert!(matches!(
+        retention[..],
+        [(staged_namespace, IggyExpiry::NeverExpire, Some(_), WATERMARK)]
+            if staged_namespace == namespace
+    ));
+}
+
+/// Nothing else asks a partition that places its batches to delete the
+/// objects its long-term log stopped listing. The pass carries no
+/// truncation watermark, which does not bound those deletes.
+#[compio::test]
+async fn given_a_topic_that_places_its_batches_when_the_cleaner_passes_should_stage_a_delete_pass()
+{
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "placing-stream");
+    seed_topic(&mux, 2, 0, "placing-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let deletes = || {
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        let mut deletes = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::DeleteObjects {
+                namespace,
+                created_revision,
+                committed_up_to,
+                ..
+            }) = frame
+            {
+                deletes.push((namespace, created_revision, committed_up_to));
+            }
+        }
+        deletes
+    };
+    assert_eq!(deletes(), []);
+    let partition = shard
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .expect("the reconciler materialized the partition");
+    let created_revision = partition.created_revision();
+    partition.set_runtime_options(iggy_common::TopicRuntimeOptions {
+        places_batches: true,
+        ..Default::default()
+    });
+
+    assert_eq!(deletes(), [(namespace, created_revision, 0)]);
+}
+
+/// The segments of a partition that places its batches hold where the
+/// messages are, so the per-replica expiry of those is not its retention:
+/// the cleaner stages the pass over its long-term segments in its place,
+/// with a byte budget of at least one such segment. Any other partition
+/// keeps the per-replica pass and the budget of its own segments.
+#[compio::test]
+async fn given_a_retention_policy_when_the_cleaner_passes_should_stage_long_term_retention_only_for_a_topic_that_places_its_batches()
+ {
+    const EXPIRY_MICROS: u64 = 60_000_000;
+    // The smallest cap a topic takes is one of its segments. Shared
+    // between this many partitions it is below a long-term segment.
+    const TOPIC_BYTES: u64 = iggy_common::DEFAULT_SEGMENT_SIZE;
+    const PARTITIONS: u32 = 32;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "placing-stream");
+    let assignments = (0..PARTITIONS)
+        .map(|partition| assignment(partition, u64::from(partition) + 1))
+        .collect();
+    seed_topic(&mux, 2, 0, "placing-topic", assignments);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 1024);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let explicit: ResourceOptions = [
+        (OptionKey::MessageExpiry, HeaderValue::from(EXPIRY_MICROS)),
+        (OptionKey::MaxTopicSize, HeaderValue::from(TOPIC_BYTES)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (HeaderKey::from(key), OptionValue::explicit(value)))
+    .collect();
+    let update = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All)
+            .expect("options fit the wire"),
+        derived_options: WireOptions::empty(),
+    };
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .update(build_prepare(3, Operation::UpdateTopicResolved, &update))
+        .expect("UpdateTopic apply succeeds");
+    // The long-term retention passes the cleaner staged, and the byte
+    // budgets of the per-replica expiry passes that went with them.
+    let staged = || {
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        let mut long_term = Vec::new();
+        let mut expiry_budgets = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            match frame {
+                shard::ShardFrame::Lifecycle(shard::LifecycleFrame::RetainLongTerm {
+                    namespace,
+                    created_revision,
+                    message_expiry,
+                    max_bytes,
+                    ..
+                }) => long_term.push((namespace, created_revision, message_expiry, max_bytes)),
+                shard::ShardFrame::Lifecycle(shard::LifecycleFrame::CleanPartition {
+                    max_bytes,
+                    ..
+                }) => expiry_budgets.push(max_bytes),
+                shard::ShardFrame::Consensus { .. }
+                | shard::ShardFrame::Replica { .. }
+                | shard::ShardFrame::Lifecycle(_)
+                | _ => {}
+            }
+        }
+        (long_term, expiry_budgets)
+    };
+    let expiry = IggyExpiry::ExpireDuration(IggyDuration::from(EXPIRY_MICROS));
+    let long_term_segment = partitions::LONG_TERM_SEGMENT_BYTES as u64;
+
+    let (long_term, expiry_budgets) = staged();
+    assert_eq!(long_term, []);
+    assert_eq!(expiry_budgets.len(), PARTITIONS as usize);
+    assert!(
+        expiry_budgets
+            .iter()
+            .all(|budget| budget.is_some_and(|budget| budget >= TOPIC_BYTES)),
+        "a partition of whole batches keeps at least one of its own segments: \
+         {expiry_budgets:?}"
+    );
+
+    let partition = shard
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .expect("the reconciler materialized the partition");
+    let created_revision = partition.created_revision();
+    partition.set_runtime_options(iggy_common::TopicRuntimeOptions {
+        places_batches: true,
+        ..Default::default()
+    });
+
+    let (long_term, expiry_budgets) = staged();
+    assert_eq!(
+        long_term,
+        [(namespace, created_revision, expiry, Some(long_term_segment))]
+    );
+    assert_eq!(expiry_budgets.len(), PARTITIONS as usize - 1);
+}
+
+/// An evicted segment is read back from the store, so the cleaner stages
+/// an eviction only while the node reads remote segments and passes the
+/// store identity check.
+#[compio::test]
+async fn given_a_tiered_topic_when_the_node_cannot_tier_topics_should_stage_no_eviction() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "evicted-stream");
+    seed_topic(&mux, 2, 0, "evicted-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    assert!(shard.plane.partitions().contains(&namespace));
+    let explicit: ResourceOptions = std::iter::once((
+        HeaderKey::from(OptionKey::TieredStorage),
+        OptionValue::explicit(HeaderValue::from(true)),
+    ))
+    .collect();
+    let enable = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All)
+            .expect("options fit the wire"),
+        derived_options: WireOptions::empty(),
+    };
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .update(build_prepare(3, Operation::UpdateTopicResolved, &enable))
+        .expect("UpdateTopic apply succeeds");
+    let evictions = || {
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        let mut evicted = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::EvictPartition {
+                namespace,
+                ..
+            }) = frame
+            {
+                evicted.push(namespace);
+            }
+        }
+        evicted
+    };
+    let frontier = shard.plane.metadata().applied_frontier();
+
+    assert_eq!(evictions(), Vec::<IggyNamespace>::new());
+    frontier.set_store_identity_verified(true);
+    assert_eq!(evictions(), Vec::<IggyNamespace>::new());
+    frontier.set_tiered_storage_ready(true);
+    assert_eq!(evictions(), [namespace]);
+    frontier.set_store_identity_verified(false);
+    assert_eq!(evictions(), Vec::<IggyNamespace>::new());
+}
+
+/// The delete pass of a tiered partition waits for a manifest that no
+/// longer lists what it removes, so the cleaner stages the manifest pass
+/// first. A shard without a publisher drops the pass, so it is staged
+/// whether or not the node can tier topics.
+#[compio::test]
+async fn given_a_tiered_topic_when_the_cleaner_stages_its_passes_should_stage_the_manifest_ahead_of_the_object_deletes()
+ {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Pass {
+        Manifest(IggyNamespace, u64),
+        Deletes(IggyNamespace, u64),
+    }
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "manifest-stream");
+    seed_topic(&mux, 2, 0, "manifest-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    assert!(shard.plane.partitions().contains(&namespace));
+    let passes = || {
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        let mut passes = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            match frame {
+                shard::ShardFrame::Lifecycle(shard::LifecycleFrame::PublishManifest {
+                    namespace,
+                    created_revision,
+                    ..
+                }) => passes.push(Pass::Manifest(namespace, created_revision)),
+                shard::ShardFrame::Lifecycle(shard::LifecycleFrame::DeleteObjects {
+                    namespace,
+                    created_revision,
+                    ..
+                }) => passes.push(Pass::Deletes(namespace, created_revision)),
+                shard::ShardFrame::Consensus { .. }
+                | shard::ShardFrame::Replica { .. }
+                | shard::ShardFrame::Lifecycle(_)
+                | _ => {}
+            }
+        }
+        passes
+    };
+    assert_eq!(passes(), [], "a topic that is not tiered has no manifest");
+
+    let explicit: ResourceOptions = std::iter::once((
+        HeaderKey::from(OptionKey::TieredStorage),
+        OptionValue::explicit(HeaderValue::from(true)),
+    ))
+    .collect();
+    let enable = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All)
+            .expect("options fit the wire"),
+        derived_options: WireOptions::empty(),
+    };
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .update(build_prepare(3, Operation::UpdateTopicResolved, &enable))
+        .expect("UpdateTopic apply succeeds");
+    let created_revision = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .expect("the partition has an incarnation");
+
+    let expected = [
+        Pass::Manifest(namespace, created_revision),
+        Pass::Deletes(namespace, created_revision),
+    ];
+    assert!(
+        !shard
+            .plane
+            .metadata()
+            .applied_frontier()
+            .tiered_storage_ready()
+    );
+    assert_eq!(passes(), expected);
+    let frontier = shard.plane.metadata().applied_frontier();
+    frontier.set_store_identity_verified(true);
+    frontier.set_tiered_storage_ready(true);
+    assert_eq!(passes(), expected);
+}
+
+/// The mixed-version upgrade hole from IGGY-250, at the router seam this
+/// time: a wire-valid consensus frame carrying an operation only a newer
+/// release defines must leave an accounted, operator-visible trace instead
+/// of a bare warn log, because the frame's group stops making progress
+/// until this node is upgraded.
+#[compio::test]
+async fn given_an_unknown_operation_when_dispatched_should_account_an_upgrade_fence_drop() {
+    // Far past every discriminant this build defines.
+    const OPERATION_FROM_A_NEWER_RELEASE: u8 = 0xEE;
+
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let shard = build_test_shard(0, &config, TestMux::default());
+
+    let mut owned = server_common::iobuf::Owned::<{ server_common::MESSAGE_ALIGN }>::zeroed(
+        iggy_binary_protocol::HEADER_SIZE,
+    );
+    {
+        let frame = owned.as_mut_slice();
+        let size_offset = std::mem::offset_of!(PrepareHeader, size);
+        let frame_size =
+            u32::try_from(iggy_binary_protocol::HEADER_SIZE).expect("header size fits in u32");
+        frame[size_offset..size_offset + 4].copy_from_slice(&frame_size.to_le_bytes());
+        frame[std::mem::offset_of!(PrepareHeader, command)] = Command::Prepare as u8;
+        frame[std::mem::offset_of!(PrepareHeader, operation)] = OPERATION_FROM_A_NEWER_RELEASE;
+        // A prepare's `checksum` carries the identity checksum, computed
+        // over the operation byte among others; stamping it the way a real
+        // sender does is what lets the classifier trust that byte.
+        let header: &[u8; iggy_binary_protocol::HEADER_SIZE] = frame
+            [..iggy_binary_protocol::HEADER_SIZE]
+            .try_into()
+            .expect("frame spans a full header");
+        let identity = iggy_binary_protocol::prepare_identity_checksum_bytes(header);
+        frame[..size_of::<u128>()].copy_from_slice(&identity.to_le_bytes());
+    }
+    let message = Message::<iggy_binary_protocol::GenericHeader>::try_from(owned)
+        .expect("an identity-stamped Prepare frame is wire-valid in the generic view");
+
+    let before = shard.metrics().frame_drop_count(
+        shard::metrics::frame_drop_variant::CONSENSUS,
+        shard::metrics::frame_drop_reason::UNSUPPORTED_OPERATION,
+    );
+    shard.dispatch(message);
+    assert_eq!(
+        shard.metrics().frame_drop_count(
+            shard::metrics::frame_drop_variant::CONSENSUS,
+            shard::metrics::frame_drop_reason::UNSUPPORTED_OPERATION,
+        ),
+        before + 1,
+        "an operation from a newer release must be accounted under its own reason, not \
+         folded into the generic unparsable drop"
+    );
+    assert_eq!(
+        shard.metrics().frame_drop_count(
+            shard::metrics::frame_drop_variant::CONSENSUS,
+            shard::metrics::frame_drop_reason::UNPARSABLE,
+        ),
+        0,
+        "version skew must not read as header corruption"
+    );
+}
+
+/// The complement of the upgrade-fence accounting: an operation byte that
+/// landed in undefined space by CORRUPTION (the prepare identity no longer
+/// matches) must count as `unparsable`, never as version skew -- the two
+/// counters send an operator to opposite remedies.
+#[compio::test]
+async fn given_a_corrupt_operation_byte_when_dispatched_should_account_an_unparsable_drop() {
+    const OPERATION_FROM_A_NEWER_RELEASE: u8 = 0xEE;
+
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let shard = build_test_shard(0, &config, TestMux::default());
+
+    let mut owned = server_common::iobuf::Owned::<{ server_common::MESSAGE_ALIGN }>::zeroed(
+        iggy_binary_protocol::HEADER_SIZE,
+    );
+    {
+        let frame = owned.as_mut_slice();
+        let size_offset = std::mem::offset_of!(PrepareHeader, size);
+        let frame_size =
+            u32::try_from(iggy_binary_protocol::HEADER_SIZE).expect("header size fits in u32");
+        frame[size_offset..size_offset + 4].copy_from_slice(&frame_size.to_le_bytes());
+        frame[std::mem::offset_of!(PrepareHeader, command)] = Command::Prepare as u8;
+        // Identity stamped over operation 0, then the byte flipped in
+        // flight: the checksum mismatch is what proves corruption.
+        let header: &[u8; iggy_binary_protocol::HEADER_SIZE] = frame
+            [..iggy_binary_protocol::HEADER_SIZE]
+            .try_into()
+            .expect("frame spans a full header");
+        let identity = iggy_binary_protocol::prepare_identity_checksum_bytes(header);
+        frame[..size_of::<u128>()].copy_from_slice(&identity.to_le_bytes());
+        frame[std::mem::offset_of!(PrepareHeader, operation)] = OPERATION_FROM_A_NEWER_RELEASE;
+    }
+    let message = Message::<iggy_binary_protocol::GenericHeader>::try_from(owned)
+        .expect("the frame is wire-valid in the generic view");
+
+    let unparsable_before = shard.metrics().frame_drop_count(
+        shard::metrics::frame_drop_variant::CONSENSUS,
+        shard::metrics::frame_drop_reason::UNPARSABLE,
+    );
+    let skew_before = shard.metrics().frame_drop_count(
+        shard::metrics::frame_drop_variant::CONSENSUS,
+        shard::metrics::frame_drop_reason::UNSUPPORTED_OPERATION,
+    );
+    shard.dispatch(message);
+    assert_eq!(
+        shard.metrics().frame_drop_count(
+            shard::metrics::frame_drop_variant::CONSENSUS,
+            shard::metrics::frame_drop_reason::UNPARSABLE,
+        ),
+        unparsable_before + 1,
+        "a corrupt operation byte is header damage and must be accounted as such"
+    );
+    assert_eq!(
+        shard.metrics().frame_drop_count(
+            shard::metrics::frame_drop_variant::CONSENSUS,
+            shard::metrics::frame_drop_reason::UNSUPPORTED_OPERATION,
+        ),
+        skew_before,
+        "corruption must not tell an operator to upgrade the node"
+    );
+}

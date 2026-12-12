@@ -22,7 +22,9 @@ Or use the `--with-default-root-credentials` flag for development (sets root cre
 
 These variables initialize the root account only when it is first created. Supplied values are still validated on later starts, but they do not replace the stored credentials. Use the password-change API or `iggy user password` with the current password to change an existing account. The `--fresh` flag deletes all data. It is not needed for a password change.
 
-In server 0.10.1-edge.2, changing a password ends every session of the account except the TCP, QUIC or WebSocket session that submitted the change. It invalidates every access token Iggy issued before the change, including the caller's token and tokens exchanged from personal access tokens. An HTTP caller using one of those tokens must sign in again. A valid raw personal access token can open a fresh session. The Kafka gateway closes an existing connection when it reads the password change from the metadata change log. If the bridge cannot read the log or misses the change because its log position expired, the connection can remain open until it reconnects.
+In server 0.10.1-edge.2, changing a password ends every session of the account except the TCP, QUIC or WebSocket session that submitted the change. It invalidates every access token Iggy issued before the change, including the caller's token and tokens exchanged from personal access tokens. An HTTP caller using one of those tokens must sign in again. A valid raw personal access token can open a fresh session.
+
+The Kafka gateway closes an existing connection when it reads the password change from the metadata change log. If the bridge cannot read the log or misses the change because its log position expired, the connection can remain open until it reconnects.
 
 Deactivation ends every session, invalidates access tokens the server previously issued to the account, and deletes the account's personal access tokens. After reactivation, sign in again and issue new personal access tokens.
 
@@ -63,9 +65,10 @@ The root user has full access to everything and **bypasses all permission checks
 The global permissions and the operations they unlock:
 
 | Operation | Required global permission |
-|-----------|---------------------------|
+| ----------- | --------------------------- |
 | Get server stats | `read_servers` |
 | Diagnostic snapshot and metadata changes | `manage_servers` |
+| Cluster members, cluster operations, node admission and cancellation | `manage_servers` |
 | List clients, get client | `read_servers` |
 | Create, update, delete users. Update permissions. Change passwords | `manage_users` |
 | Get user, list users | `read_users` |
@@ -76,6 +79,8 @@ The global permissions and the operations they unlock:
 | Consumer groups: create, delete, join, leave, get | `read_topics` |
 | Poll messages | `poll_messages` |
 | Send messages | `send_messages` |
+
+On a `geo_link` topic, the consumer groups whose names start with `__link_` hold the topic's retention for the peers that pull it. Creating or deleting such a group, and storing or deleting its offsets, also needs `manage_topics`, the permission that deletes the topic's segments.
 
 Two kinds of implication apply on top of the table:
 
@@ -101,14 +106,16 @@ Permissions are checked from top to bottom: global, then stream, then topic. A p
 
 If a stream has no entry in the user's stream permissions, only global permissions apply to it. The same holds for topics within a stream.
 
-For example, a user that may only consume from stream 42 needs no global permissions at all: grant stream-scoped `read_stream` and `poll_messages` on stream 42, and the user can read that stream, find it in the stream list, list its topics, and poll messages from any topic in it. A user with only a topic grant finds that topic in the topic list of its stream. The stream list leaves that stream out, because a stream entry carries totals over all of its topics. The read grant also permits consumer-group operations in that stream. For polling without those read and group permissions, grant only `poll_messages`.
+For example, a user that may only consume from stream 42 needs no global permissions at all: grant stream-scoped `read_stream` and `poll_messages` on stream 42, and the user can read that stream, find it in the stream list, list its topics, and poll messages from any topic in it.
+
+A user with only a topic grant finds that topic in the topic list of its stream. The stream list leaves that stream out, because a stream entry carries totals over all of its topics. The read grant also permits consumer-group operations in that stream. For polling without those read and group permissions, grant only `poll_messages`.
 
 ## Transport encryption (TLS)
 
 Each transport configures TLS in its own section, and the `self_signed` semantics differ per transport:
 
 | Transport | Section | Behavior |
-|-----------|---------|----------|
+| ----------- | --------- | ---------- |
 | TCP | `[tcp.tls]` | `self_signed = true` generates an ephemeral certificate only while `cert_file` does not exist. An existing PEM pair is loaded instead. |
 | WebSocket | `[websocket.tls]` | Same load-or-generate rule as TCP. |
 | QUIC | `[quic.certificate]` | TLS is mandatory (part of the QUIC spec). `self_signed = true` **always** generates an ephemeral certificate and ignores `cert_file`/`key_file`, logging a warning if the files exist. |
@@ -146,11 +153,15 @@ clock_skew = "5 s"
 
 Further keys (`valid_issuers`, `valid_audiences`, `not_before`, `use_base64_secret`, the signing secrets) are covered in [Configuration](/docs/server/configuration).
 
-**Signing secrets**: `encoding_secret` and `decoding_secret` default to empty. Without `cluster.auth`, the server generates a secure random secret on every start. That's a safe single-node default with two consequences: issued tokens **die on restart**, and in a cluster each node signs with its own key, so bearers are node-local and follower-to-primary request forwarding stays disabled. For clusters, configure an identical secret on every node (prefer the `IGGY_HTTP_JWT_ENCODING_SECRET`/`IGGY_HTTP_JWT_DECODING_SECRET` environment variables over on-disk config), or enable `cluster.auth` so the JWT key derives from the cluster's shared PSK.
+**Signing secrets**: `encoding_secret` and `decoding_secret` default to empty. Without `cluster.auth`, the server generates a secure random secret on every start. That's a safe single-node default with two consequences: issued tokens **die on restart**, and in a cluster each node signs with its own key, so bearers are node-local and follower-to-primary request forwarding stays disabled.
+
+For clusters, configure an identical secret on every node (prefer the `IGGY_HTTP_JWT_ENCODING_SECRET`/`IGGY_HTTP_JWT_DECODING_SECRET` environment variables over on-disk config), or enable `cluster.auth` so the JWT key derives from the cluster's shared PSK.
 
 **Refresh tokens**: `POST /users/refresh-token` refreshes a valid access token issued by this server. The caller sends the token in the request body and receives the same identity shape as login. A trusted external issuer controls its own tokens and their renewal.
 
-**Federated issuers**: the opt-in `[[http.jwt.trusted_issuers]]` list accepts tokens minted by external identity providers for application-to-application flows. Each entry names an `issuer`, `audience`, and `jwks_url`. Signatures are verified against the issuer's JWKS (fetches are rate-limited), and every token from that issuer is remapped onto the configured non-root `username`. With no entries configured, the listener accepts only self-issued tokens. See [Configuration](/docs/server/configuration) for the key reference.
+**Federated issuers**: the opt-in `[[http.jwt.trusted_issuers]]` list accepts tokens minted by external identity providers for application-to-application flows. Each entry names an `issuer`, `audience`, and `jwks_url`. Signatures are verified against the issuer's JWKS (fetches are rate-limited), and every token from that issuer is remapped onto the configured non-root `username`.
+
+With no entries configured, the listener accepts only self-issued tokens. See [Configuration](/docs/server/configuration) for the key reference.
 
 ## Cluster security
 

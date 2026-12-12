@@ -25,111 +25,20 @@ import (
 )
 
 func TestFeatures(t *testing.T) {
-	feature := os.Getenv("BDD_FEATURE")
-	if feature == "" {
-		feature = "all"
-	}
-
-	var suites []godog.TestSuite
-	if feature == "all" || feature == "basic_messaging" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initBasicMessagingScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/basic_messaging.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-	if feature == "all" || feature == "leader_redirection" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initLeaderRedirectionScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/leader_redirection.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-	if feature == "all" || feature == "raw_command" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initRawCommandScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/raw_command.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-	if feature == "all" || feature == "session_contract" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initSessionContractScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/session_contract.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-
-	if feature == "all" || feature == "stream_options" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initResourceOptionsScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/stream_options.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-	if feature == "all" || feature == "resource_options_patch" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initResourceOptionsScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/resource_options_patch.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-
-	if feature == "all" || feature == "metadata_changes" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initMetadataChangesScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/metadata_changes.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-
-	if feature == "all" || feature == "deferred_polling" {
-		suites = append(suites, godog.TestSuite{
-			ScenarioInitializer: initDeferredPollingScenario,
-			Options: &godog.Options{
-				Format:   "pretty",
-				Paths:    []string{"../../scenarios/deferred_polling.feature"},
-				Strict:   true,
-				TestingT: t,
-			},
-		})
-	}
-
-	if len(suites) == 0 {
+	if feature := os.Getenv("BDD_FEATURE"); feature != "" && feature != "all" && feature != "deferred_polling" {
 		t.Fatalf("unknown BDD_FEATURE=%q", feature)
 	}
 
-	for _, s := range suites {
-		if s.Run() != 0 {
-			t.Fatal("failing feature tests")
-		}
+	suite := godog.TestSuite{
+		ScenarioInitializer: initDeferredPollingScenario,
+		Options: &godog.Options{
+			Format:   "pretty",
+			Paths:    []string{"../../scenarios/deferred_polling.feature"},
+			Strict:   true,
+			TestingT: t,
+		},
+	}
+	if suite.Run() != 0 {
+		t.Fatal("failing feature tests")
 	}
 }

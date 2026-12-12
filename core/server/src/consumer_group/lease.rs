@@ -25,11 +25,13 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
+use consensus::{Consensus, GroupRole, VsrConsensus};
 use iggy_binary_protocol::requests::system::RetirementDebt;
 use iggy_binary_protocol::{
     Command, ConsumerSession, ConsumerSessionHeartbeatHeader, MAX_CONSUMER_SESSIONS_PER_HEARTBEAT,
     WireDecode,
 };
+use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use tracing::{debug, warn};
@@ -194,11 +196,12 @@ pub struct ConsumerGroupLiveness {
 }
 
 impl ConsumerGroupLiveness {
-    pub(crate) fn observe_local_session(&mut self, activity: &Rc<SessionActivity>) {
+    pub(crate) fn observe_local_session(&mut self, observed: &Rc<SessionActivity>) {
         self.local_sessions
             .retain(|_, activity| activity.strong_count() != 0);
-        self.local_sessions
-            .insert(activity.session.client_id, Rc::downgrade(activity));
+        let _: Option<Weak<SessionActivity>> = self
+            .local_sessions
+            .insert(observed.session.client_id, Rc::downgrade(observed));
     }
 
     pub(super) fn local_activity(
@@ -303,7 +306,33 @@ impl ConsumerGroupLiveness {
         self.last_incomplete = Some(now);
     }
 
-    pub(crate) fn receive(
+    pub(crate) fn receive_from<B: MessageBus>(
+        &mut self,
+        consensus: &VsrConsensus<B>,
+        message: &Message<ConsumerSessionHeartbeatHeader>,
+        now: Instant,
+        timeout: Duration,
+    ) {
+        let header = message.header();
+        let allowed = match consensus.role_of(header.replica) {
+            Some(GroupRole::Voter { .. }) => true,
+            Some(GroupRole::Learner { .. }) => header.command == Command::ConsumerSessionHeartbeat,
+            None => false,
+        };
+        if allowed {
+            let primary =
+                consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring();
+            self.receive(
+                consensus.cluster(),
+                primary.then_some(consensus.view()),
+                message,
+                now,
+                timeout,
+            );
+        }
+    }
+
+    pub(super) fn receive(
         &mut self,
         cluster: u128,
         primary_view: Option<u32>,
@@ -327,7 +356,8 @@ impl ConsumerGroupLiveness {
                 );
                 return;
             };
-            self.retirement_reports
+            let _: Option<RetirementReport> = self
+                .retirement_reports
                 .insert(header.replica, (header.retired_through, unprovable));
             return;
         }
@@ -445,6 +475,10 @@ fn decode_retirement_progress(body: &[u8]) -> Option<Unprovable> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::{ConsumerGroupLiveness, RetirementProgress, SessionActivity};
     use iggy_binary_protocol::ConsumerSession;

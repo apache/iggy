@@ -15,6 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::trivial_regex,
+    reason = "the cucumber step attributes build a `Regex` from each `regex = ..` step text, and the step texts must stay as the feature files write them"
+)]
+
 use crate::common::global_context::{GlobalContext, OpenConsumer};
 use crate::helpers::env::{root_password, root_username};
 use crate::steps::auth::given_authenticated_as_root;
@@ -79,7 +84,6 @@ pub async fn given_stream_with_topic(
     world.last_stream_name = Some(stream.name);
     world.last_topic_id = Some(topic.id);
     world.last_topic_name = Some(topic.name);
-    world.last_topic_partitions = Some(partitions);
 }
 
 #[when(
@@ -346,6 +350,10 @@ pub async fn when_open_partition_reader(
 #[then(
     regex = r#"^the partition reader should return the payload "([^"]+)" from partition (\d+) within (\d+) seconds?$"#
 )]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`reader` borrows the reader that the world owns, so ending the borrow early releases nothing"
+)]
 pub async fn then_partition_reader_returns(
     world: &mut GlobalContext,
     payload: String,
@@ -505,6 +513,10 @@ async fn poll_next_and_expect(
     );
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "`consumer` moves into the world after `init`, so it is never dropped here"
+)]
 async fn open_group_consumer(world: &mut GlobalContext, group_name: &str, options: PollOptions) {
     let client = world.client.as_ref().expect("client");
     let stream = world.last_stream_name.as_deref().expect("stream created");

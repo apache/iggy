@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Check uv.lock files are in sync with pyproject.toml
         run: ./scripts/ci/uv-lock-check.sh --check
@@ -124,7 +124,7 @@ jobs:
         run: echo "version=$(cat .github/config/hawkeye.version)" >> "$GITHUB_OUTPUT"
 
       - name: Install HawkEye
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.12
         with:
           tool: hawkeye@${{ steps.hawkeye-version.outputs.version }}
 
@@ -139,6 +139,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/utils/validate-third-party-licenses
+      # CI test images build with LICENSE_STAGE=license-skip, so this is the
+      # one CI build of the stage that generates LICENSE-binary.
+      - name: Build the Dockerfile license-gen stage
+        run: docker build -f core/server/Dockerfile --target license-gen .
 
   markdown:
     name: Markdown lint
@@ -206,6 +210,17 @@ jobs:
       - name: Check for trailing newline in changed text files
         run: ./scripts/ci/trailing-newline.sh --check --ci
 
+  file-length:
+    name: File length
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+
+      - name: Check file length
+        run: ./scripts/ci/file-length.sh --check
+
   toml-format:
     name: TOML formatting
     runs-on: ubuntu-slim
@@ -226,6 +241,18 @@ jobs:
           rm -f "$tarball"
           chmod +x taplo
           sudo mv taplo /usr/local/bin/
+
+      - name: Check standalone Rust binding lints
+        shell: python
+        run: |
+          import tomllib
+          from pathlib import Path
+
+          expected = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["lints"]
+          for binding in ("cpp", "php", "python"):
+              manifest = Path("foreign", binding, "Cargo.toml")
+              if tomllib.loads(manifest.read_text()).get("lints") != expected:
+                  raise SystemExit(f"{manifest}: lints differ from workspace.lints")
 
       - name: Check TOML formatting
         run: ./scripts/ci/taplo.sh --check --ci
@@ -255,7 +282,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check typos
-        uses: crate-ci/typos@v1.52.1
+        uses: crate-ci/typos@v1.53.0
 
   summary:
     name: Common checks summary
@@ -273,6 +300,7 @@ jobs:
         shellcheck,
         trailing-whitespace,
         trailing-newline,
+        file-length,
         toml-format,
         binary-artifacts,
         typos,
@@ -396,6 +424,15 @@ jobs:
             echo "| ❌ Trailing Newline | failure | Missing trailing newlines detected |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| ⏭️ Trailing Newline | $TRAILING_NL | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          FILE_LENGTH="${{ needs.file-length.result }}"
+          if [ "$FILE_LENGTH" = "success" ]; then
+            echo "| ✅ File Length | success | All files within the line limit, allowlist up to date |" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$FILE_LENGTH" = "failure" ]; then
+            echo "| ❌ File Length | failure | File over the line limit or stale allowlist entry (see job log) |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| ⏭️ File Length | $FILE_LENGTH | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           BINARY_ARTIFACTS="${{ needs.binary-artifacts.result }}"

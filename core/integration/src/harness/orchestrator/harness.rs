@@ -45,6 +45,7 @@ const TIERED_STORAGE_BACKEND: &str = "IGGY_TIERED_STORAGE_BACKEND";
 /// Collected logs from all binaries in the harness.
 #[derive(Debug)]
 pub struct TestLogs {
+    /// The logs of each server and its dependents, in node order.
     pub servers: Vec<ServerLogs>,
 }
 
@@ -78,16 +79,31 @@ impl std::fmt::Debug for TestHarness {
             .field("has_mcp", &has_mcp)
             .field("has_connectors_runtime", &has_connectors)
             .field("client_count", &self.clients.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl TestHarness {
+    /// A builder with no server and no client, and cleanup on.
+    #[must_use]
     pub fn builder() -> TestHarnessBuilder {
         TestHarnessBuilder::default()
     }
 
     /// Start all configured binaries and create clients.
+    ///
+    /// # Errors
+    ///
+    /// - [`TestBinaryError::AlreadyStarted`] when the harness runs.
+    /// - [`TestBinaryError::InvalidState`] when the JWKS file cannot be read,
+    ///   a cluster is not ready after three attempts, or the first server does
+    ///   not serve the transport of a configured client.
+    /// - [`TestBinaryError::FixtureSetup`] when a tiered storage bucket cannot
+    ///   be made.
+    /// - The errors of [`TestBinary::start`] of a server. The servers that
+    ///   started are stopped first.
+    /// - The errors of [`ServerHandle::start_dependents`] and of the connect
+    ///   of a configured client.
     pub async fn start(&mut self) -> Result<(), TestBinaryError> {
         self.start_internal(
             None::<
@@ -104,6 +120,12 @@ impl TestHarness {
     ///
     /// The seed function is called after the server starts but before MCP and connector,
     /// allowing streams/topics to be created that dependent binaries may need.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::start`], the errors of [`Self::tcp_root_client`]
+    /// for the client of the seed, and [`TestBinaryError::SeedFailed`] when
+    /// `seed` fails.
     pub async fn start_with_seed<F, Fut>(&mut self, seed: F) -> Result<(), TestBinaryError>
     where
         F: FnOnce(IggyClient) -> Fut,
@@ -121,6 +143,27 @@ impl TestHarness {
             return Err(TestBinaryError::AlreadyStarted);
         }
 
+        self.start_jwks_server().await?;
+        self.attach_tiered_storage_buckets().await?;
+        self.start_servers().await?;
+
+        if let Some(seed_fn) = seed {
+            let client = self.tcp_root_client().await?;
+            seed_fn(client)
+                .await
+                .map_err(|e| TestBinaryError::SeedFailed(e.to_string()))?;
+        }
+
+        self.start_dependents().await?;
+        self.create_clients().await?;
+
+        self.started = true;
+        Ok(())
+    }
+
+    /// Starts the mock JWKS server when the config enables it, and makes
+    /// every server trust its issuer.
+    async fn start_jwks_server(&mut self) -> Result<(), TestBinaryError> {
         if let Some(jwks_config) = &self.jwks_config
             && jwks_config.enabled
         {
@@ -129,7 +172,7 @@ impl TestHarness {
             if let Some(store_path) = &jwks_config.store_path {
                 let content = std::fs::read_to_string(store_path).map_err(|e| {
                     TestBinaryError::InvalidState {
-                        message: format!("Failed to read JWKS file at {}: {}", store_path, e),
+                        message: format!("Failed to read JWKS file at {store_path}: {e}"),
                     }
                 })?;
 
@@ -161,7 +204,12 @@ impl TestHarness {
 
             self.jwks_server = Some(mock_server);
         }
+        Ok(())
+    }
 
+    /// Makes the bucket of each tiered storage backend that a server uses and
+    /// points every server at it, unless the test set the value itself.
+    async fn attach_tiered_storage_buckets(&mut self) -> Result<(), TestBinaryError> {
         // Every node of a cluster reaches the same store, so they share one
         // bucket. A value that the test set stays.
         if self.servers.iter().any(|server| {
@@ -194,7 +242,12 @@ impl TestHarness {
             }
             self.gcs_bucket = Some(bucket);
         }
+        Ok(())
+    }
 
+    /// Starts every server and waits until the cluster is ready, with
+    /// retries.
+    async fn start_servers(&mut self) -> Result<(), TestBinaryError> {
         // Cluster startup can hit a transient replica-handshake blip that
         // leaves the mesh incomplete (a peer link drops mid-handshake, so a
         // node never reaches "all peers connected"). Rather than fail the whole
@@ -238,28 +291,16 @@ impl TestHarness {
                 }
             }
         }
-
-        if let Some(seed_fn) = seed {
-            let client = self.tcp_root_client().await?;
-            seed_fn(client)
-                .await
-                .map_err(|e| TestBinaryError::SeedFailed(e.to_string()))?;
-        }
-
-        self.start_dependents().await?;
-        self.create_clients().await?;
-
-        self.started = true;
         Ok(())
     }
 
     async fn wait_for_cluster_ready(&self) -> Result<(), TestBinaryError> {
+        const CLUSTER_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
         {
             if self.servers.len() <= 1 {
                 return Ok(());
             }
-
-            const CLUSTER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
             let deadline = Instant::now() + CLUSTER_READY_TIMEOUT;
 
@@ -373,11 +414,20 @@ impl TestHarness {
     /// started: their addresses resolve against nodes this call deliberately
     /// left down. Bring the rest up with [`Self::start_node`] and build clients
     /// per node with [`Self::root_client_for_node`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::AlreadyStarted`] when the harness runs,
+    /// [`TestBinaryError::MissingServer`] when an index names no node, the
+    /// errors of [`TestBinary::start`] of a node, and
+    /// [`TestBinaryError::InvalidState`] when no root login succeeds within
+    /// 15 s.
     pub async fn start_nodes(&mut self, indexes: &[usize]) -> Result<(), TestBinaryError> {
+        const READY_TIMEOUT: Duration = Duration::from_secs(15);
+
         if self.started {
             return Err(TestBinaryError::AlreadyStarted);
         }
-        const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
         for &index in indexes {
             let server = self
@@ -392,12 +442,25 @@ impl TestHarness {
         self.wait_for_login_ready(deadline).await
     }
 
+    /// Add `server`, a node outside the roster such as one from
+    /// [`ServerHandle::joiner`], without starting it. Returns its index for
+    /// [`Self::node`] and [`Self::start_node`].
+    pub fn add_node(&mut self, server: ServerHandle) -> usize {
+        self.servers.push(server);
+        self.servers.len() - 1
+    }
+
     /// Spawn one node into an already-running cluster, without waiting for it.
     ///
     /// The late-joiner half of [`Self::start_nodes`]. No readiness wait: what
     /// "ready" means for a node joining an established cluster is the caller's
     /// question (rejoin at the live view, journal repair, state transfer), and
     /// each has its own observable.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when `index` names no node, and the
+    /// errors of [`TestBinary::start`].
     pub fn start_node(&mut self, index: usize) -> Result<(), TestBinaryError> {
         let server = self
             .servers
@@ -414,6 +477,12 @@ impl TestHarness {
     }
 
     /// Stop all binaries and disconnect clients.
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`ServerHandle::stop_dependents`] or
+    /// [`TestBinary::stop`]. It returns at once, so the nodes that it did not
+    /// reach yet keep running.
     pub async fn stop(&mut self) -> Result<(), TestBinaryError> {
         for client in &mut self.clients {
             client.disconnect().await;
@@ -438,6 +507,11 @@ impl TestHarness {
     /// after its peers are already gone and its stop measures a different
     /// shutdown from the first node's. Signalling every node first gives
     /// every node the same one.
+    ///
+    /// # Errors
+    ///
+    /// The first error of [`ServerHandle::stop_dependents`] or
+    /// [`TestBinary::stop`]. The steps after the failed one do not run.
     pub async fn stop_all_at_once(&mut self) -> Result<(), TestBinaryError> {
         for client in &mut self.clients {
             client.disconnect().await;
@@ -461,6 +535,12 @@ impl TestHarness {
     /// Restart the node at index 0 and reconnect all clients. Index 0 is not
     /// "the primary" (see [`Self::running_server`]); use
     /// [`Self::restart_node`] to name a different one.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] without servers, the errors of
+    /// [`Restartable::restart`], and the errors of [`ClientHandle::connect`]
+    /// for the first client that fails.
     pub async fn restart_server(&mut self) -> Result<(), TestBinaryError> {
         if self.servers.is_empty() {
             return Err(TestBinaryError::MissingServer);
@@ -485,6 +565,11 @@ impl TestHarness {
     /// offset files). The counterpart of
     /// [`Self::restart_node_from_clean_slate`] for the crash-and-return
     /// shape rather than the provisioned-replacement one.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when `index` names no node, and the
+    /// errors of [`TestBinary::stop`] and [`TestBinary::start`].
     pub fn restart_node(&mut self, index: usize) -> Result<(), TestBinaryError> {
         let server = self
             .servers
@@ -494,11 +579,38 @@ impl TestHarness {
         server.start()
     }
 
+    /// Restart node `index` with its data intact and `args` on this start only.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when `index` names no node, and the
+    /// errors of [`TestBinary::stop`] and [`TestBinary::start`].
+    pub fn restart_node_with_args(
+        &mut self,
+        index: usize,
+        args: &[&str],
+    ) -> Result<(), TestBinaryError> {
+        let server = self
+            .servers
+            .get_mut(index)
+            .ok_or(TestBinaryError::MissingServer)?;
+        server.stop()?;
+        server.set_extra_args(args.iter().map(ToString::to_string).collect());
+        let started = server.start();
+        server.set_extra_args(Vec::new());
+        started
+    }
+
     /// Restart node `index` with its data directory wiped, so it rejoins the
     /// still-live cluster as a fresh replica with no local history. The other
     /// nodes stay up throughout (they hold quorum and keep committing), which
     /// is the late-joiner / provisioned-replacement scenario rather than a
     /// full-cluster restart. Clients are left connected to their own nodes.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when `index` names no node, and the
+    /// errors of [`ServerHandle::restart_from_clean_slate`].
     pub fn restart_node_from_clean_slate(&mut self, index: usize) -> Result<(), TestBinaryError> {
         let server = self
             .servers
@@ -512,6 +624,11 @@ impl TestHarness {
     /// they elect a new one, advancing the view. Pairs with
     /// [`Self::restart_node_from_clean_slate`] to model a node that misses an
     /// election entirely and rejoins at a stale view.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when `index` names no node, and the
+    /// errors of [`TestBinary::stop`].
     pub fn stop_node(&mut self, index: usize) -> Result<(), TestBinaryError> {
         let server = self
             .servers
@@ -524,6 +641,11 @@ impl TestHarness {
     /// [`Self::stop_node`]. No shutdown hook runs, so nothing buffered in
     /// process memory reaches disk. Restart via [`Self::restart_node`] to
     /// exercise crash recovery.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when `index` names no node, and the
+    /// errors of [`ServerHandle::kill`].
     pub fn kill_node(&mut self, index: usize) -> Result<(), TestBinaryError> {
         let server = self
             .servers
@@ -540,6 +662,11 @@ impl TestHarness {
     /// the page cache intact, so this is a process crash, not a power loss:
     /// a write that reached the kernel survives without an fsync. Restart via
     /// [`Self::restart_cluster`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] without servers, and the errors of
+    /// [`ServerHandle::kill`].
     pub fn kill_cluster(&mut self) -> Result<(), TestBinaryError> {
         if self.servers.is_empty() {
             return Err(TestBinaryError::MissingServer);
@@ -555,6 +682,13 @@ impl TestHarness {
     /// probes and the replicas must fall back to an election among their
     /// recovered logs. All nodes stop BEFORE any starts, so no rejoiner can
     /// lean on a still-live peer (that would be a rolling restart).
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] without servers, the first error of
+    /// [`ServerHandle::stop_dependents`], [`TestBinary::stop`] or
+    /// [`Restartable::restart`], and the errors of [`ClientHandle::connect`]
+    /// for the first client that fails.
     pub async fn restart_cluster(&mut self) -> Result<(), TestBinaryError> {
         if self.servers.is_empty() {
             return Err(TestBinaryError::MissingServer);
@@ -591,6 +725,11 @@ impl TestHarness {
     /// [`Self::root_client_for_node`] instead. Preferring 0 keeps the common
     /// case deterministic; falling through keeps the harness usable with it
     /// down.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server is configured or none
+    /// runs.
     pub fn running_server(&self) -> Result<&ServerHandle, TestBinaryError> {
         if self.servers.is_empty() {
             return Err(TestBinaryError::MissingServer);
@@ -606,17 +745,29 @@ impl TestHarness {
     /// Index 0 is not "the primary": see [`Self::running_server`]. Use
     /// [`Self::node`] when the index matters and `running_server` when any
     /// live node will do.
+    ///
+    /// # Panics
+    ///
+    /// When no server is configured.
     pub fn server(&self) -> &ServerHandle {
         self.servers.first().expect("No servers configured")
     }
 
     /// Get mutable reference to the node at index 0. Index 0 is not "the
     /// primary": see [`Self::running_server`].
+    ///
+    /// # Panics
+    ///
+    /// When no server is configured.
     pub fn server_mut(&mut self) -> &mut ServerHandle {
         self.servers.first_mut().expect("No servers configured")
     }
 
     /// Get reference to a specific server node by index (for clusters).
+    ///
+    /// # Panics
+    ///
+    /// When `index` names no node.
     pub fn node(&self, index: usize) -> &ServerHandle {
         self.servers.get(index).unwrap_or_else(|| {
             panic!(
@@ -628,11 +779,15 @@ impl TestHarness {
     }
 
     /// Get mutable reference to a specific server node by index (for clusters).
+    ///
+    /// # Panics
+    ///
+    /// When `index` names no node.
     pub fn node_mut(&mut self, index: usize) -> &mut ServerHandle {
         let len = self.servers.len();
         self.servers
             .get_mut(index)
-            .unwrap_or_else(|| panic!("Node {} not configured (cluster has {} nodes)", index, len))
+            .unwrap_or_else(|| panic!("Node {index} not configured (cluster has {len} nodes)"))
     }
 
     /// Get reference to all servers.
@@ -650,12 +805,22 @@ impl TestHarness {
     /// each side sees EOF or a reset at once and redials, and every redial is
     /// closed on accept. A link to another isolated node stays cut until both
     /// ends are healed.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] without peer relays, and
+    /// [`TestBinaryError::MissingServer`] when `index` names no node.
     pub fn isolate_node(&self, index: usize) -> Result<(), TestBinaryError> {
         self.peer_relays()?.cut_node(index)
     }
 
     /// Restore every replica-to-replica link of node `index` that
     /// [`Self::isolate_node`] cut. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] without peer relays, and
+    /// [`TestBinaryError::MissingServer`] when `index` names no node.
     pub fn heal_node(&self, index: usize) -> Result<(), TestBinaryError> {
         self.peer_relays()?.heal_node(index)
     }
@@ -663,12 +828,22 @@ impl TestHarness {
     /// Close one live replica connection that node `from` dialed to node
     /// `to`. The link stays up, so the redial goes through. Only a lower
     /// index dials a higher one. Needs [`TestHarnessBuilder::peer_relays`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] without peer relays, and
+    /// [`TestBinaryError::MissingServer`] when no link runs from `from` to
+    /// `to`.
     pub fn drop_peer_connection(&self, from: usize, to: usize) -> Result<(), TestBinaryError> {
         self.peer_relays()?.drop_connection(from, to)
     }
 
     /// The frames that crossed every replica link from node `from` to node
     /// `to` since the cluster started. Needs [`TestHarnessBuilder::peer_relays`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] without peer relays.
     pub fn peer_traffic(&self, from: usize, to: usize) -> Result<PeerTraffic, TestBinaryError> {
         Ok(self.peer_relays()?.traffic(from, to))
     }
@@ -684,13 +859,13 @@ impl TestHarness {
 
     /// The Floci bucket that the harness made for a server with the `s3`
     /// tiered storage backend, `None` for any other server.
-    pub fn tiered_storage_bucket(&self) -> Option<&FlociBucket> {
+    pub const fn tiered_storage_bucket(&self) -> Option<&FlociBucket> {
         self.floci_bucket.as_ref()
     }
 
     /// The fake-gcs-server bucket that the harness made for a server with
     /// the `gcs` tiered storage backend, `None` for any other server.
-    pub fn gcs_bucket(&self) -> Option<&FakeGcsBucket> {
+    pub const fn gcs_bucket(&self) -> Option<&FakeGcsBucket> {
         self.gcs_bucket.as_ref()
     }
 
@@ -708,11 +883,15 @@ impl TestHarness {
     }
 
     /// Get the number of server nodes (1 for single server, N for cluster).
-    pub fn cluster_size(&self) -> usize {
+    pub const fn cluster_size(&self) -> usize {
         self.servers.len()
     }
 
     /// Get the first client (panics if no clients configured).
+    ///
+    /// # Panics
+    ///
+    /// When no client is configured or the first client is not connected.
     pub fn client(&self) -> &ClientWrapper {
         self.clients
             .first()
@@ -742,6 +921,11 @@ impl TestHarness {
 
     /// Create an MCP client (convenience method). Targets the primary's MCP
     /// handle, for both single-server and cluster setups.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingMcp`] without MCP, and the errors of
+    /// [`McpHandle::create_client`].
     pub async fn mcp_client(&self) -> Result<McpClient, TestBinaryError> {
         self.mcp()
             .ok_or(TestBinaryError::MissingMcp)?
@@ -764,10 +948,21 @@ impl TestHarness {
     /// Collect logs from all binaries.
     pub fn collect_logs(&self) -> TestLogs {
         TestLogs {
-            servers: self.servers.iter().map(|s| s.collect_all_logs()).collect(),
+            servers: self
+                .servers
+                .iter()
+                .map(ServerHandle::collect_all_logs)
+                .collect(),
         }
     }
 
+    /// A new client for `transport`, logged in as root, on
+    /// [`Self::running_server`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs, and the errors
+    /// of [`ClientBuilder::connect`].
     pub async fn root_client_for(
         &self,
         transport: TransportProtocol,
@@ -795,7 +990,12 @@ impl TestHarness {
             .await
     }
 
-    /// Create a new client logged in as root for the specified transport.
+    /// A client builder for `transport` on [`Self::running_server`]. It does
+    /// not log in.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs.
     pub fn client_builder_for(
         &self,
         transport: TransportProtocol,
@@ -810,6 +1010,11 @@ impl TestHarness {
     }
 
     /// Create multiple root clients for the specified transport.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::root_client_for`], for the first client that
+    /// fails.
     pub async fn root_clients_for(
         &self,
         transport: TransportProtocol,
@@ -823,6 +1028,11 @@ impl TestHarness {
     }
 
     /// Create a new unauthenticated client for the specified transport.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs, and the errors
+    /// of [`ClientBuilder::connect`].
     pub async fn new_client_for(
         &self,
         transport: TransportProtocol,
@@ -837,22 +1047,52 @@ impl TestHarness {
         builder.connect().await
     }
 
+    /// A new TCP client logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs, and the errors
+    /// of [`ClientBuilder::connect`].
     pub async fn tcp_root_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.root_client_for(TransportProtocol::Tcp).await
     }
 
+    /// A new HTTP client logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs, and the errors
+    /// of [`ClientBuilder::connect`].
     pub async fn http_root_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.root_client_for(TransportProtocol::Http).await
     }
 
+    /// A new QUIC client logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs, and the errors
+    /// of [`ClientBuilder::connect`].
     pub async fn quic_root_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.root_client_for(TransportProtocol::Quic).await
     }
 
+    /// A new WebSocket client logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::MissingServer`] when no server runs, and the errors
+    /// of [`ClientBuilder::connect`].
     pub async fn websocket_root_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.root_client_for(TransportProtocol::WebSocket).await
     }
 
+    /// The transport of the first configured client, or the primary
+    /// transport of the builder when no client is configured.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when neither is set.
     pub fn transport(&self) -> Result<TransportProtocol, TestBinaryError> {
         self.client_configs
             .first()
@@ -863,26 +1103,49 @@ impl TestHarness {
             })
     }
 
+    /// A new client for [`Self::transport`], logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::transport`] and [`Self::root_client_for`].
     pub async fn root_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.root_client_for(self.transport()?).await
     }
 
+    /// `count` new clients for [`Self::transport`], logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::transport`] and [`Self::root_clients_for`].
     pub async fn root_clients(&self, count: usize) -> Result<Vec<IggyClient>, TestBinaryError> {
         self.root_clients_for(self.transport()?, count).await
     }
 
+    /// A new client that does not log in, for the transport of the first
+    /// configured client or else of the primary client config.
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] when neither is set, and the errors
+    /// of [`Self::new_client_for`].
     pub async fn new_client(&self) -> Result<IggyClient, TestBinaryError> {
         let transport = self
             .client_configs
             .first()
             .map(|c| c.transport)
-            .or(self.primary_client_config.as_ref().map(|c| c.transport))
+            .or_else(|| self.primary_client_config.as_ref().map(|c| c.transport))
             .ok_or_else(|| TestBinaryError::InvalidState {
                 message: "No client transport configured".to_string(),
             })?;
         self.new_client_for(transport).await
     }
 
+    /// `count` new clients that do not log in, as [`Self::new_client`] makes
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new_client`], for the first client that fails.
     pub async fn new_clients(&self, count: usize) -> Result<Vec<IggyClient>, TestBinaryError> {
         let mut clients = Vec::with_capacity(count);
         for _ in 0..count {
@@ -891,18 +1154,40 @@ impl TestHarness {
         Ok(clients)
     }
 
+    /// A new TCP client that does not log in.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new_client_for`].
     pub async fn tcp_new_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.new_client_for(TransportProtocol::Tcp).await
     }
 
+    /// `count` new TCP clients logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::root_client_for`], for the first client that
+    /// fails.
     pub async fn tcp_root_clients(&self, count: usize) -> Result<Vec<IggyClient>, TestBinaryError> {
         self.root_clients_for(TransportProtocol::Tcp, count).await
     }
 
+    /// A new HTTP client that does not log in.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new_client_for`].
     pub async fn http_new_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.new_client_for(TransportProtocol::Http).await
     }
 
+    /// `count` new HTTP clients logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::root_client_for`], for the first client that
+    /// fails.
     pub async fn http_root_clients(
         &self,
         count: usize,
@@ -910,10 +1195,21 @@ impl TestHarness {
         self.root_clients_for(TransportProtocol::Http, count).await
     }
 
+    /// A new QUIC client that does not log in.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new_client_for`].
     pub async fn quic_new_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.new_client_for(TransportProtocol::Quic).await
     }
 
+    /// `count` new QUIC clients logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::root_client_for`], for the first client that
+    /// fails.
     pub async fn quic_root_clients(
         &self,
         count: usize,
@@ -921,10 +1217,21 @@ impl TestHarness {
         self.root_clients_for(TransportProtocol::Quic, count).await
     }
 
+    /// A new WebSocket client that does not log in.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new_client_for`].
     pub async fn websocket_new_client(&self) -> Result<IggyClient, TestBinaryError> {
         self.new_client_for(TransportProtocol::WebSocket).await
     }
 
+    /// `count` new WebSocket clients logged in as root.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::root_client_for`], for the first client that
+    /// fails.
     pub async fn websocket_root_clients(
         &self,
         count: usize,

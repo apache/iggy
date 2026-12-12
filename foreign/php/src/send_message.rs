@@ -16,14 +16,16 @@
 // under the License.
 
 use bytes::Bytes;
-use ext_php_rs::{binary::Binary, exception::PhpResult, php_class, php_impl};
+use ext_php_rs::{binary::Binary, exception::PhpResult, php_class, php_impl, types::Zval};
 use iggy::prelude::{
     IggyMessage as RustIggyMessage, IggyMessageHeader,
     SendMessagesConfirmationResponse as RustSendMessagesConfirmationResponse,
     SendMessagesResponse as RustSendMessagesResponse,
 };
 
+use crate::client::unsigned_argument;
 use crate::error::to_php_exception;
+use crate::user_header::{UserHeader, header_map, user_headers};
 
 /// A PHP class representing a message to be sent.
 #[php_class]
@@ -58,11 +60,28 @@ impl SendMessage {
     /// Constructs a new `SendMessage` instance from a PHP string.
     ///
     /// PHP strings are byte strings, so this accepts both text and binary payloads.
+    /// `user_headers` is a list of `Iggy\UserHeader`, and a key that comes twice is refused.
+    /// `id` is an unsigned 128-bit number, as an int or a decimal string. Null and 0 give the
+    /// message a random id when it is sent.
     #[php(constructor)]
-    pub fn __construct(data: Binary<u8>) -> PhpResult<Self> {
+    pub fn __construct(
+        data: Binary<u8>,
+        user_headers: Option<Vec<&UserHeader>>,
+        id: Option<&Zval>,
+    ) -> PhpResult<Self> {
+        let user_headers = user_headers
+            .filter(|headers| !headers.is_empty())
+            .map(|headers| header_map(&headers))
+            .transpose()?;
+        let id: Option<u128> = id
+            .filter(|id| !id.is_null())
+            .map(|id| unsigned_argument(id, "id"))
+            .transpose()?;
         // `Binary` already owns the PHP string bytes; `Bytes::from(Vec<_>)` reuses that buffer.
         let inner = RustIggyMessage::builder()
+            .maybe_id(id)
             .payload(Bytes::from(Vec::<u8>::from(data)))
+            .maybe_user_headers(user_headers)
             .build()
             .map_err(to_php_exception)?;
 
@@ -79,6 +98,12 @@ impl SendMessage {
     /// the payload will be read repeatedly.
     pub fn payload(&self) -> Binary<u8> {
         Binary::new(self.inner.payload.to_vec())
+    }
+
+    /// The user headers in the order of their keys, rebuilt on each getter call.
+    #[php(getter, change_case = "snake_case")]
+    pub fn user_headers(&self) -> PhpResult<Vec<UserHeader>> {
+        user_headers(&self.inner)
     }
 }
 
@@ -132,17 +157,17 @@ impl From<RustSendMessagesConfirmationResponse> for SendMessagesConfirmation {
 #[php_impl]
 impl SendMessagesConfirmation {
     #[php(getter, change_case = "snake_case")]
-    pub fn stream_id(&self) -> u32 {
+    pub const fn stream_id(&self) -> u32 {
         self.inner.stream_id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn topic_id(&self) -> u32 {
+    pub const fn topic_id(&self) -> u32 {
         self.inner.topic_id
     }
 
     #[php(getter, change_case = "snake_case")]
-    pub fn partition_id(&self) -> u32 {
+    pub const fn partition_id(&self) -> u32 {
         self.inner.partition_id
     }
 
@@ -154,7 +179,7 @@ impl SendMessagesConfirmation {
     /// Confirmation follows VSR quorum commit. Persisted message durability also
     /// requires recoverable stable-storage copies on the quorum.
     #[php(getter, change_case = "snake_case")]
-    pub fn base_offset(&self) -> u64 {
+    pub const fn base_offset(&self) -> u64 {
         self.inner.base_offset
     }
 }

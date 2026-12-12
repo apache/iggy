@@ -18,6 +18,10 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap flags retain their established presence syntax"
+)]
 #[command(
     author = "Apache Iggy",
     version,
@@ -58,6 +62,7 @@ ENVIRONMENT VARIABLES:
         IGGY_HTTP_ADDRESS=0.0.0.0:3000                 # HTTP listener address
         IGGY_NODE_ADVERTISED_ADDRESS=localhost         # Address clients dial, required
                                                        # when a listener binds a wildcard
+                                                       # outside cluster mode
         IGGY_LOGGING_LEVEL=debug                # Log level
         IGGY_ROOT_USERNAME=iggy                        # Root user, required with the password
         IGGY_ROOT_PASSWORD=secret                      # Root password, required with the username
@@ -89,9 +94,11 @@ CLUSTER:
 
 For more information, visit: https://iggy.apache.org/docs/introduction/getting-started/"#
 )]
-// These doc comments are rendered verbatim as `--help` output, so environment
-// variable names and paths must stay unquoted rather than wear rustdoc backticks.
-#[allow(clippy::doc_markdown)]
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap renders these doc comments verbatim as `--help` output, so environment \
+              variable names and paths stay without rustdoc backticks"
+)]
 pub struct Args {
     #[arg(
         long,
@@ -111,6 +118,13 @@ Example:
   iggy-server --list-config-env-vars"#
     )]
     pub list_config_env_vars: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["fresh", "lost_voters", "list_config_env_vars"],
+        help = "Check the stopped replica's local metadata and exit without starting the server"
+    )]
+    pub storage_preflight: bool,
 
     /// Remove the system path before starting (WARNING: THIS WILL DELETE ALL DATA!)
     ///
@@ -150,6 +164,19 @@ Example:
     /// one `cluster.nodes[*].replica_id` entry in the loaded configuration.
     #[arg(long, verbatim_doc_comment)]
     pub replica_id: Option<u8>,
+
+    /// Retire a voter that will not return, so this restarted node rejoins without it.
+    ///
+    /// A restarted voter waits until every other voter answers it. Use this only
+    /// for a voter whose disk is lost for good. Every other live voter must agree
+    /// and keeps refusing that node until it restarts with an empty data directory.
+    /// Operations that only the lost voter and this node's lost writes held are
+    /// gone. Do not keep --lost-voter in a restart service command.
+    ///
+    /// Examples:
+    ///   iggy-server --replica-id 1 --lost-voter 2      # Rejoin without node 2
+    #[arg(long = "lost-voter", value_name = "NODE_ID", verbatim_doc_comment)]
+    pub lost_voters: Vec<u8>,
 }
 
 #[cfg(test)]

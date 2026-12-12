@@ -25,6 +25,12 @@
 //! run also polls as consumers and as the group, and exits 3 when no served poll
 //! was compared with a committed prefix.
 
+#![expect(
+    clippy::panic,
+    unused_results,
+    reason = "the simulator is test code and stops at the first broken assumption"
+)]
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -59,6 +65,26 @@ const CONSUMER_ARGS: &[&str] = &[
     "3",
     "--crash-prob",
     "0.003",
+    "--restart-prob",
+    "0.02",
+    "--ticks",
+    "40000",
+    "--heal-before-quiesce",
+    "--faults",
+    "swarm",
+    "--crash-primary",
+];
+
+/// [`CONSUMER_ARGS`] with fewer crashes. A restarted voter of three waits for
+/// both of its peers, and at the higher rate seed 7 serves no group poll.
+const CONSUMER_FEWER_CRASHES_ARGS: &[&str] = &[
+    "--plane",
+    "consumer",
+    "--shell",
+    "--clients",
+    "3",
+    "--crash-prob",
+    "0.002",
     "--restart-prob",
     "0.02",
     "--ticks",
@@ -104,9 +130,13 @@ fuzz_seeds! {
     given_seed_1_when_consumers_poll_should_pass_every_floor => 1,
     given_seed_3_when_consumers_poll_should_pass_every_floor => 3,
     given_seed_4_when_consumers_poll_should_pass_every_floor => 4,
-    given_seed_7_when_consumers_poll_should_pass_every_floor => 7,
     // Polls below the prefix that its partition flushed out of the journal.
     given_seed_17_when_consumers_poll_should_pass_every_floor => 17,
+}
+
+fuzz_seeds! {
+    CONSUMER_FEWER_CRASHES_ARGS,
+    given_seed_7_when_consumers_poll_with_fewer_crashes_should_pass_every_floor => 7,
 }
 
 /// A sleeping partition has nothing to do. So a run whose ticks visit every

@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The setup sidecar: an optional `setup.toml` in the directory of an OMB result. The result
-//! doesn't record the hardware, the versions or the start of its run, so any tool can write them
-//! into this file. The dashboard defines the format. Every reader of a run page sees the sidecar,
-//! so it must hold no secrets or private addresses.
+//! The setup sidecar: an optional `setup.toml` in the directory of an OMB result.
+//!
+//! The result doesn't record the hardware, the versions or the start of its run, so any tool can
+//! write them into this file. The dashboard defines the format. Every reader of a run page sees
+//! the sidecar, so it must hold no secrets or private addresses.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -45,7 +46,7 @@ pub const OMB_MAX_PROPERTY_VALUE_CHARS: usize = 256;
 const SECRET_WORDS: [&str; 3] = ["password", "secret", "token"];
 
 /// The setup of one OMB run, from its sidecar. Every table and field is optional.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmbSetup {
     /// Start of the run, RFC 3339 with a zone, as written. It replaces the time from the file
     /// name.
@@ -70,8 +71,11 @@ pub struct OmbSetup {
 pub struct OmbEnvironment {
     /// For display only, for example `AWS i4i.4xlarge, 3 nodes`.
     pub label: Option<String>,
+    /// The machine type of the server nodes, for example `i4i.4xlarge`.
     pub server_instance: Option<String>,
+    /// Server nodes in the cluster, 1 for a single node.
     pub server_nodes: Option<u32>,
+    /// The machine type of the hosts that run the OMB workers.
     pub client_instance: Option<String>,
     /// The hosts that run the OMB workers.
     pub client_hosts: Option<u32>,
@@ -92,6 +96,7 @@ pub struct OmbServerBuild {
 /// The OMB build. It holds the driver code, so it is part of the setup.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmbBuild {
+    /// The commit or another ref of the OMB build, for example `a1b2c3d`.
     pub gitref: Option<String>,
     /// The commit date, RFC 3339 with a zone.
     pub gitref_date: Option<String>,
@@ -102,12 +107,16 @@ pub struct OmbBuild {
 pub struct OmbPropertyGroup {
     /// The table name, or [`OMB_OTHER_PROPERTY_GROUP`].
     pub title: String,
+    /// In key order, never empty: the parser leaves an empty group out.
     pub properties: Vec<OmbProperty>,
 }
 
+/// One property of the sidecar: a key and its scalar value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmbProperty {
+    /// The TOML key as written, in its case, for example `vm.dirty_bytes`.
     pub key: String,
+    /// A string, an integer, a float or a boolean.
     pub value: OmbPropertyValue,
 }
 
@@ -115,13 +124,15 @@ pub struct OmbProperty {
 /// both their text and their type are.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OmbPropertyValue {
+    /// A string as written. A number or a boolean is printed anew, so `1_000` shows as `1000`, and
+    /// a float keeps its decimal point, as in `2.0`.
     pub text: String,
-    pub kind: OmbScalarKind,
+    pub(crate) kind: OmbScalarKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OmbScalarKind {
+pub(crate) enum OmbScalarKind {
     String,
     Integer,
     Float,
@@ -131,15 +142,19 @@ pub enum OmbScalarKind {
 /// A TOML value that a property can't hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OmbNonScalar {
+    /// A TOML array, for example `[0, 1, 2]`.
     Array,
+    /// A table inside a property group. The parser reads one level of groups only.
     Table,
+    /// A TOML date, time or date-time. In quotes, it is a string and a valid property.
     Date,
 }
 
 /// A parsed sidecar: the setup, the values that the parser left out, and the fields that it
 /// doesn't know.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmbSidecar {
+    /// The setup without the values that the parser left out.
     pub setup: OmbSetup,
     /// For a warning in the server log.
     pub warnings: Vec<OmbSetupWarning>,
@@ -154,39 +169,57 @@ pub struct OmbSidecar {
 pub enum OmbSetupWarning {
     /// A known field holds a value of another type.
     WrongType {
+        /// Dotted path of the field, for example `environment.server_nodes`.
         field: &'static str,
+        /// The type that the field takes, for example `a string`.
         expected: &'static str,
     },
     /// `timestamp` or a `gitref_date` that is not an RFC 3339 time with a zone.
     InvalidTime {
+        /// Dotted path of the field, for example `server.gitref_date`.
         field: &'static str,
     },
     /// A property group whose title holds a secret word. The whole group is left out.
     SecretGroup {
+        /// Title of the left-out group.
         group: String,
     },
     /// A property key that holds a secret word.
     SecretProperty {
+        /// Title of the property group.
         group: String,
+        /// The property key as written.
         key: String,
     },
+    /// A property value that is an array, a deeper table or a date.
     NotScalar {
+        /// Title of the property group.
         group: String,
+        /// The property key as written.
         key: String,
+        /// The TOML type of the value.
         found: OmbNonScalar,
     },
+    /// A property value with more than [`OMB_MAX_PROPERTY_VALUE_CHARS`] characters.
     TooLong {
+        /// Title of the property group.
         group: String,
+        /// The property key as written.
         key: String,
+        /// Length of the value in characters, not bytes.
         chars: usize,
     },
     /// A key directly under `[properties]` that is also in `[properties.Other]`. The parser keeps
     /// one of them.
     Duplicate {
+        /// Always [`OMB_OTHER_PROPERTY_GROUP`], the only group that two tables feed.
         group: String,
+        /// The property key as written.
         key: String,
     },
+    /// The sidecar has more than [`OMB_MAX_PROPERTIES`] properties.
     TooManyProperties {
+        /// Properties past the limit in group and key order, which are left out.
         dropped: usize,
     },
 }
@@ -195,7 +228,7 @@ pub enum OmbSetupWarning {
 /// broken line with a secret doesn't go into the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmbSetupError {
-    pub message: String,
+    pub(crate) message: String,
     /// From 1.
     pub line: Option<usize>,
 }
@@ -240,6 +273,7 @@ impl OmbSetup {
 
 impl OmbEnvironment {
     /// Whether any value that tells machines apart is known. The label is for display only.
+    #[must_use]
     pub const fn is_known(&self) -> bool {
         self.server_instance.is_some()
             || self.server_nodes.is_some()
@@ -248,6 +282,7 @@ impl OmbEnvironment {
     }
 
     /// This environment without its label, for keys that must not change with the wording.
+    #[must_use]
     pub fn without_label(&self) -> Self {
         Self {
             label: None,
@@ -355,14 +390,16 @@ impl fmt::Display for OmbSetupError {
 
 impl Error for OmbSetupError {}
 
-/// The name of the setup download of the run whose result file is `result_file_name`: the result
-/// file name with `.setup.toml` in place of its extension. Every sidecar is named
+/// The name of the setup download of the run whose result file is `result_file_name`.
+///
+/// It is the result file name with `.setup.toml` in place of its extension. Every sidecar is named
 /// [`OMB_SETUP_FILE_NAME`], so the downloads of several runs would overwrite each other.
+#[must_use]
 pub fn omb_setup_download_name(result_file_name: &str) -> String {
-    match Path::new(result_file_name).file_stem() {
-        Some(stem) => format!("{}.{OMB_SETUP_FILE_NAME}", stem.to_string_lossy()),
-        None => OMB_SETUP_FILE_NAME.to_owned(),
-    }
+    Path::new(result_file_name).file_stem().map_or_else(
+        || OMB_SETUP_FILE_NAME.to_owned(),
+        |stem| format!("{}.{OMB_SETUP_FILE_NAME}", stem.to_string_lossy()),
+    )
 }
 
 impl SidecarReader {
@@ -375,17 +412,18 @@ impl SidecarReader {
                 "environment" => {
                     setup.environment = self
                         .table("environment", value)
-                        .map(|table| self.environment(table));
+                        .map(|section| self.environment(section));
                 }
                 "server" => {
-                    setup.server = self.table("server", value).map(|table| self.server(table));
+                    setup.server = self
+                        .table("server", value)
+                        .map(|section| self.server(section));
                 }
-                "omb" => setup.omb = self.table("omb", value).map(|table| self.omb(table)),
+                "omb" => setup.omb = self.table("omb", value).map(|section| self.omb(section)),
                 "properties" => {
                     setup.properties = self
                         .table("properties", value)
-                        .map(|table| self.properties(table))
-                        .unwrap_or_default();
+                        .map_or_default(|section| self.properties(section));
                 }
                 _ => self.unknown_fields.push(name),
             }
@@ -402,13 +440,13 @@ impl SidecarReader {
                     environment.server_instance = self.text("environment.server_instance", value);
                 }
                 "server_nodes" => {
-                    environment.server_nodes = self.count("environment.server_nodes", value);
+                    environment.server_nodes = self.count("environment.server_nodes", &value);
                 }
                 "client_instance" => {
                     environment.client_instance = self.text("environment.client_instance", value);
                 }
                 "client_hosts" => {
-                    environment.client_hosts = self.count("environment.client_hosts", value);
+                    environment.client_hosts = self.count("environment.client_hosts", &value);
                 }
                 _ => self.unknown_fields.push(format!("environment.{name}")),
             }
@@ -452,11 +490,18 @@ impl SidecarReader {
                         .push(OmbSetupWarning::SecretGroup { group: name });
                 }
                 Value::Table(group) => {
-                    for (key, value) in by_key(group) {
-                        self.property(&mut groups, &name, key, value);
+                    for (key, property) in by_key(group) {
+                        self.property(&mut groups, &name, key, property);
                     }
                 }
-                value => self.property(&mut groups, OMB_OTHER_PROPERTY_GROUP, name, value),
+                value @ (Value::String(_)
+                | Value::Integer(_)
+                | Value::Float(_)
+                | Value::Boolean(_)
+                | Value::Datetime(_)
+                | Value::Array(_)) => {
+                    self.property(&mut groups, OMB_OTHER_PROPERTY_GROUP, name, value);
+                }
             }
         }
         let mut kept = 0;
@@ -515,7 +560,7 @@ impl SidecarReader {
         }
         match groups.entry(group.clone()).or_default().entry(key) {
             Entry::Vacant(entry) => {
-                entry.insert(value);
+                let _: &mut OmbPropertyValue = entry.insert(value);
             }
             Entry::Occupied(entry) => self.warnings.push(OmbSetupWarning::Duplicate {
                 group,
@@ -527,24 +572,37 @@ impl SidecarReader {
     fn table(&mut self, field: &'static str, value: Value) -> Option<Table> {
         match value {
             Value::Table(table) => Some(table),
-            _ => self.wrong_type(field, "a table"),
+            Value::String(_)
+            | Value::Integer(_)
+            | Value::Float(_)
+            | Value::Boolean(_)
+            | Value::Datetime(_)
+            | Value::Array(_) => self.wrong_type(field, "a table"),
         }
     }
 
     fn text(&mut self, field: &'static str, value: Value) -> Option<String> {
         match value {
             Value::String(text) => Some(text),
-            _ => self.wrong_type(field, "a string"),
+            Value::Integer(_)
+            | Value::Float(_)
+            | Value::Boolean(_)
+            | Value::Datetime(_)
+            | Value::Array(_)
+            | Value::Table(_) => self.wrong_type(field, "a string"),
         }
     }
 
-    fn count(&mut self, field: &'static str, value: Value) -> Option<u32> {
+    fn count(&mut self, field: &'static str, value: &Value) -> Option<u32> {
         match value {
-            Value::Integer(integer) => match u32::try_from(integer) {
-                Ok(count) => Some(count),
-                Err(_) => self.wrong_type(field, "a whole number from 0"),
-            },
-            _ => self.wrong_type(field, "a whole number from 0"),
+            Value::Integer(integer) => u32::try_from(*integer)
+                .map_or_else(|_| self.wrong_type(field, "a whole number from 0"), Some),
+            Value::String(_)
+            | Value::Float(_)
+            | Value::Boolean(_)
+            | Value::Datetime(_)
+            | Value::Array(_)
+            | Value::Table(_) => self.wrong_type(field, "a whole number from 0"),
         }
     }
 
@@ -554,7 +612,11 @@ impl SidecarReader {
         let text = match value {
             Value::String(text) => text,
             Value::Datetime(datetime) => datetime.to_string(),
-            _ => return self.wrong_type(field, "an RFC 3339 time with a zone"),
+            Value::Integer(_)
+            | Value::Float(_)
+            | Value::Boolean(_)
+            | Value::Array(_)
+            | Value::Table(_) => return self.wrong_type(field, "an RFC 3339 time with a zone"),
         };
         if DateTime::parse_from_rfc3339(&text).is_ok() {
             Some(text)
@@ -591,7 +653,11 @@ fn value_holds_secret_key(value: &Value) -> bool {
     match value {
         Value::Table(table) => holds_secret_key(table),
         Value::Array(values) => values.iter().any(value_holds_secret_key),
-        _ => false,
+        Value::String(_)
+        | Value::Integer(_)
+        | Value::Float(_)
+        | Value::Boolean(_)
+        | Value::Datetime(_) => false,
     }
 }
 
@@ -989,7 +1055,7 @@ access_token = "abc"
     #[test]
     fn given_arrays_deeper_tables_and_dates_when_parsed_should_drop_them_with_warning() {
         let parsed = sidecar(
-            r#"
+            r"
 [properties]
 cores = [0, 1, 2]
 started = 2026-11-06T13:10:04Z
@@ -997,7 +1063,7 @@ started = 2026-11-06T13:10:04Z
 huge_pages = 2048
 [properties.server.limits]
 open_files = 1024
-"#,
+",
         );
 
         assert_eq!(keys(&parsed.setup), [("server", "huge_pages")]);
@@ -1045,14 +1111,12 @@ open_files = 1024
 
     #[test]
     fn given_more_properties_than_limit_when_parsed_should_keep_first_in_group_and_key_order() {
-        let mut text = String::from("[properties.a_kernel]\n");
-        for index in 0..60 {
-            text.push_str(&format!("key_{index:03} = {index}\n"));
-        }
-        text.push_str("[properties.b_server]\n");
-        for index in 0..60 {
-            text.push_str(&format!("key_{index:03} = {index}\n"));
-        }
+        let keys_text = (0..60)
+            .map(|index| format!("key_{index:03} = {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text =
+            format!("[properties.a_kernel]\n{keys_text}\n[properties.b_server]\n{keys_text}\n");
 
         let parsed = sidecar(&text);
         let kept = keys(&parsed.setup);

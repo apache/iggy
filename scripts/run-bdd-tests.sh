@@ -18,10 +18,28 @@
 
 set -Eeuo pipefail
 
+log(){ printf "%b\n" "$*"; }
+
+usage(){
+  log "Usage: $0 [--coverage] <sdk> [feature]"
+  log ""
+  log "  sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean (default: all)"
+  log "  feature: deferred_polling | all  (default: all)"
+  log ""
+  log "  Every suite runs against iggy-server, taken from IGGY_SERVER_PATH"
+  log "  (default: target/debug/iggy-server) with an iggy CLI at IGGY_CLI_PATH."
+  log ""
+  log "Examples:"
+  log "  $0 rust                         # run all features for Rust"
+  log "  $0 rust deferred_polling        # run only deferred_polling for Rust"
+  log "  $0 --coverage go deferred_polling"
+}
+
 COVERAGE=0
 ARGS=()
 for arg in "$@"; do
   case "$arg" in
+    -h|--help) usage; exit 0 ;;
     --coverage) COVERAGE=1 ;;
     *) ARGS+=("$arg") ;;
   esac
@@ -30,26 +48,17 @@ done
 SDK="${ARGS[0]:-all}"
 FEATURE="${ARGS[1]:-all}"
 
-log(){ printf "%b\n" "$*"; }
-
-usage(){
-  log "Usage: $0 [--coverage] <sdk> [feature]"
-  log ""
-  log "  sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean (default: all)"
-  log "  feature: basic_messaging | leader_redirection | raw_command | session_contract | stream_crud | stream_options | resource_options_patch | metadata_changes | deferred_polling | all  (default: all)"
-  log ""
-  log "  Every suite runs against iggy-server, taken from IGGY_SERVER_PATH"
-  log "  (default: target/debug/iggy-server) with an iggy CLI at IGGY_CLI_PATH."
-  log ""
-  log "Examples:"
-  log "  $0 rust                         # run all features for Rust"
-  log "  $0 rust basic_messaging         # run only basic_messaging for Rust"
-  log "  $0 all leader_redirection       # run leader_redirection for all supporting SDKs"
-  log "  $0 --coverage go basic_messaging"
-}
+# Checked before the cleanup trap, which removes the volumes of every BDD run.
+case "$SDK" in
+  rust|python|php|go|go-race|node|csharp|java|cpp|swift|all|clean) ;;
+  *)
+    log "❌ Unknown SDK: ${SDK}"
+    usage
+    exit 2 ;;
+esac
 
 case "$FEATURE" in
-  basic_messaging|leader_redirection|raw_command|session_contract|stream_crud|stream_options|resource_options_patch|metadata_changes|deferred_polling|all) ;;
+  deferred_polling|all) ;;
   *)
     log "Unknown feature: ${FEATURE}"
     usage
@@ -63,24 +72,10 @@ cd "$(dirname "$0")/../bdd"
 ALL_COMPOSE_FILES=(
   -f docker-compose.yml
   -f docker-compose.server.yml
-  -f docker-compose.cluster.yml
-  -f docker-compose.no-quorum.yml
   -f docker-compose.coverage.yml
 )
 
-COMPOSE_FILES=(-f docker-compose.yml)
-case "$FEATURE" in
-  basic_messaging|leader_redirection|raw_command|session_contract|stream_crud|stream_options|resource_options_patch|metadata_changes|deferred_polling|all)
-    COMPOSE_FILES+=(-f docker-compose.server.yml) ;;
-esac
-case "$FEATURE" in
-  leader_redirection|all)
-    COMPOSE_FILES+=(-f docker-compose.cluster.yml) ;;
-esac
-case "$FEATURE" in
-  session_contract|all)
-    COMPOSE_FILES+=(-f docker-compose.no-quorum.yml) ;;
-esac
+COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.server.yml)
 if [ "$COVERAGE" = "1" ]; then
   COMPOSE_FILES+=(-f docker-compose.coverage.yml)
   mkdir -p ../reports ../target
@@ -100,51 +95,8 @@ if [ "$COVERAGE" = "1" ]; then
   log "📊 Coverage collection enabled → reports will be in ./reports/"
 fi
 
-unsupported(){
-  local feature="$1" svc="$2"
-  if [ "$SDK" = "all" ]; then
-    log "⚠️ skipping ${svc%-bdd} (does not support ${feature})"
-    return 0
-  else
-    log "❌ ${SDK} does not support feature '${feature}'"
-    return 1
-  fi
-}
-
 run_suite(){
   local svc="$1" emoji="$2" label="$3"
-  if [ "$FEATURE" = "leader_redirection" ]; then
-    case "$svc" in
-      rust-bdd|go-bdd|csharp-bdd|java-bdd) ;;
-      *)
-        unsupported "$FEATURE" "$svc" || return 1
-        return 0 ;;
-    esac
-  fi
-
-  if [ "$FEATURE" = "stream_crud" ]; then
-    case "$svc" in
-      rust-bdd|java-bdd) ;;
-      *)
-        unsupported "$FEATURE" "$svc" || return 1
-        return 0 ;;
-    esac
-  fi
-
-  if [ "$FEATURE" = "deferred_polling" ]; then
-    case "$svc" in
-      rust-bdd|python-bdd|php-bdd|cpp-bdd|swift-bdd|go-bdd|node-bdd|csharp-bdd|java-bdd) ;;
-      *)
-        unsupported "$FEATURE" "$svc" || return 1
-        return 0 ;;
-    esac
-  fi
-
-  if [ "$FEATURE" = "resource_options_patch" ] && [ "$svc" = "php-bdd" ]; then
-    unsupported "$FEATURE" "$svc" || return 1
-    return 0
-  fi
-
   log "${emoji} ${label}..."
   local code=0
   docker compose "${COMPOSE_FILES[@]}" \
@@ -188,10 +140,6 @@ case "$SDK" in
   clean)
     cleanup
     exit 0 ;;
-  *)
-    log "❌ Unknown SDK: ${SDK}"
-    usage
-    exit 2 ;;
 esac
 
 log "✅ BDD tests completed for: sdk=${SDK}  feature=${FEATURE}"

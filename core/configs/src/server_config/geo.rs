@@ -31,14 +31,26 @@
 //! keys repeat the keys of that section. The server never writes to a peer's
 //! store, so read-only credentials are enough. The tier service of a peer
 //! takes its timeouts and job caps from `[tiered_storage]`.
+//!
+//! A peer's link, its `[geo.peers.link]` table, is how this cluster dials
+//! the peer to pull its `geo_link` topics, see [`GeoPeerLinkConfig`]. A peer
+//! needs a store, a link or both. Its `geo` topics are read from its store
+//! and its `geo_link` topics are pulled over its link, so a peer with only
+//! one of them serves only the topics of that mode.
 
 use super::COMPONENT;
+pub use super::geo_link::{
+    GeoLinkPullFault, GeoPeerLinkConfig, GeoPeerLinkCredentials, GeoPeerLinkFault,
+    GeoPeerLinkTlsConfig, LINK_PARTITIONS_PER_READ_MAX, LINK_REQUEST_TIMEOUT_MIN,
+    MAX_LINK_ADDRESSES, check_link_address,
+};
 use super::tiered_storage::{GcsConfig, S3UrlStyle, TieredStorageBackend};
 use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyDuration, Validatable};
+use iggy_common::{IggyByteSize, IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
 
@@ -55,6 +67,8 @@ pub const MAX_ORIGIN_LEN: usize = 32;
 /// The bounds of the settings that a geo topic can also set for itself.
 pub use iggy_common::{CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX, LONG_TERM_REWRITE_MAX_INTERVAL_MIN};
 
+/// The `[geo]` section: the origin of this cluster and the stores of its
+/// peers, for topics copied between datacenters.
 #[serde_as]
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +100,12 @@ pub struct GeoConfig {
     /// offsets their writer expected: at least once instead of at most once.
     #[serde(default = "default_recover_unproven")]
     pub recover_unproven: bool,
+    /// Whether a recovery takes the `geo_link` topics back while a linked
+    /// peer gives no answer, without what that peer's shadow holds past the
+    /// sealed segments in the store. False, the default, waits for every
+    /// peer and retries.
+    #[serde(default)]
+    pub recover_accept_link_loss: bool,
     /// How often a node lists the manifests of each peer stream that a
     /// shadow stream serves, so its shadow partitions follow the peer.
     #[serde_as(as = "DisplayFromStrOrNumber")]
@@ -130,6 +150,57 @@ pub struct GeoConfig {
     #[serde(default = "default_positions_resume_timeout")]
     #[config_env(leaf)]
     pub positions_resume_timeout: IggyDuration,
+    /// How long the origin holds a read of the link that finds no new
+    /// message. The origin shortens a longer wait to its own
+    /// `sharding.deferred_poll_max_wait`. At most 10 minutes.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_read_wait")]
+    #[config_env(leaf)]
+    pub link_read_wait: IggyDuration,
+    /// The most bytes of messages that one read of the link returns, over
+    /// every partition it names.
+    #[serde(default = "default_link_read_bytes")]
+    #[config_env(leaf)]
+    pub link_read_bytes: IggyByteSize,
+    /// The most bytes of messages of one partition in one read of the link.
+    /// At most `link_read_bytes`.
+    #[serde(default = "default_link_partition_read_bytes")]
+    #[config_env(leaf)]
+    pub link_partition_read_bytes: IggyByteSize,
+    /// The most partitions of one origin node that one read of the link
+    /// names. From 1 to 1000.
+    #[serde(default = "default_link_partitions_per_read")]
+    pub link_partitions_per_read: u32,
+    /// How many reads of one partition the link keeps at the origin at once.
+    /// Each starts where the one before it ends, so a message that commits
+    /// while an answer travels back finds the next read already waiting.
+    /// From 1 to 32.
+    #[serde(default = "default_link_reads_in_flight")]
+    pub link_reads_in_flight: u32,
+    /// How often, at most, the link stores on the origin the offset up to
+    /// which each linked shadow partition holds the origin's messages. The
+    /// origin keeps every message above it.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_position_interval")]
+    #[config_env(leaf)]
+    pub link_position_interval: IggyDuration,
+    /// How much longer than its `message_expiry` a `geo_link` topic keeps
+    /// the messages that a peer did not pull yet. Past it, retention removes
+    /// them whatever the peer's position. Has no effect on a topic that
+    /// never expires.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_hold_max_age")]
+    #[config_env(leaf)]
+    pub link_hold_max_age: IggyDuration,
+    /// How many bytes more than its share of `max_topic_size` each partition
+    /// of a `geo_link` topic keeps for a peer that did not pull them yet.
+    /// Zero, the default, is unlimited. Has no effect on a topic without a
+    /// `max_topic_size`.
+    // The derived parser of a byte size takes no "unlimited".
+    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(default)]
+    #[config_env(leaf)]
+    pub link_hold_max_size: IggyByteSize,
 }
 
 impl Default for GeoConfig {
@@ -140,12 +211,21 @@ impl Default for GeoConfig {
             tombstone_grace: default_tombstone_grace(),
             recover_cluster_uid: String::new(),
             recover_unproven: default_recover_unproven(),
+            recover_accept_link_loss: false,
             manifest_poll_interval: default_manifest_poll_interval(),
             long_term_rewrite_max_interval: default_long_term_rewrite_max_interval(),
             positions_publish_interval: default_positions_publish_interval(),
             consumer_offset_upload_interval: default_consumer_offset_upload_interval(),
             positions_poll_interval: default_positions_poll_interval(),
             positions_resume_timeout: default_positions_resume_timeout(),
+            link_read_wait: default_link_read_wait(),
+            link_read_bytes: default_link_read_bytes(),
+            link_partition_read_bytes: default_link_partition_read_bytes(),
+            link_partitions_per_read: default_link_partitions_per_read(),
+            link_reads_in_flight: default_link_reads_in_flight(),
+            link_position_interval: default_link_position_interval(),
+            link_hold_max_age: default_link_hold_max_age(),
+            link_hold_max_size: IggyByteSize::default(),
         }
     }
 }
@@ -157,16 +237,50 @@ impl GeoConfig {
     pub fn recovered_cluster_uid(&self) -> Option<u128> {
         parse_cluster_uid(&self.recover_cluster_uid)
     }
+
+    /// The peers whose store this cluster reads, each with its index in
+    /// [`Self::peers`]. What serves the `geo` topics of a peer runs over
+    /// these alone.
+    pub fn store_peers(&self) -> impl Iterator<Item = (usize, &GeoPeerConfig)> {
+        self.peers
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| peer.has_store())
+    }
+
+    /// Whether this cluster reads the store of any peer.
+    #[must_use]
+    pub fn has_store_peers(&self) -> bool {
+        self.peers.iter().any(GeoPeerConfig::has_store)
+    }
+
+    /// The peers that this cluster dials, each with its index in
+    /// [`Self::peers`]. What pulls the `geo_link` topics of a peer runs over
+    /// these alone.
+    pub fn link_peers(&self) -> impl Iterator<Item = (usize, &GeoPeerConfig)> {
+        self.peers
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| peer.has_link())
+    }
+
+    /// The peer named `origin`, `None` when no entry names it.
+    #[must_use]
+    pub fn peer(&self, origin: &str) -> Option<&GeoPeerConfig> {
+        self.peers.iter().find(|peer| peer.origin == origin)
+    }
 }
 
-/// One peer: its origin name and how to read its store.
+/// One peer: its origin name, how to read its store, and how to dial it.
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct GeoPeerConfig {
     /// The peer's own `geo.origin`.
     #[serde(default)]
     pub origin: String,
-    /// `fs`, `s3` or `gcs`.
+    /// `fs`, `s3` or `gcs`, or `none`, the default, for a peer that this
+    /// cluster only dials: it then needs `link`, and this cluster follows
+    /// none of its `geo` topics.
     #[serde(default)]
     #[config_env(leaf)]
     pub backend: TieredStorageBackend,
@@ -200,10 +314,37 @@ pub struct GeoPeerConfig {
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub secret_access_key: String,
+    /// An IAM role, usually of the peer's AWS account, that the node assumes
+    /// with the credentials above to read an `s3` peer. Empty reads with
+    /// those credentials directly.
+    #[serde(default)]
+    pub role_arn: String,
+    /// The `ExternalId` that the trust policy of `role_arn` asks for, if
+    /// any. Not a secret, but kept out of the printed configuration.
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub external_id: String,
     /// The peer's bucket and the access tokens that read it, for the `gcs`
     /// backend. Read-only access to the bucket is enough.
     #[serde(default)]
     pub gcs: GcsConfig,
+    /// Whether this cluster copies each long-term segment that the peer
+    /// publishes into its own store, and serves the peer's shadow topics from
+    /// that copy, so they keep serving the published history while the
+    /// peer's region is down.
+    #[serde(default)]
+    pub keep_copy: bool,
+    /// The topics of the peer that the copy holds, as `"<stream>/<topic>"`
+    /// or `"<stream>/*"` with the names the peer gives them. Empty, the
+    /// default, holds every topic. Needs `keep_copy`.
+    #[serde(default)]
+    pub keep_copy_topics: Vec<String>,
+    /// How this cluster dials the peer to pull its `geo_link` topics. Without
+    /// addresses, the default, the peer has no link: this cluster still
+    /// adopts the `geo_link` topics it finds in the peer's store, and pulls
+    /// nothing into them.
+    #[serde(default)]
+    pub link: GeoPeerLinkConfig,
 }
 
 impl Default for GeoPeerConfig {
@@ -219,7 +360,12 @@ impl Default for GeoPeerConfig {
             url_style: S3UrlStyle::default(),
             access_key_id: String::new(),
             secret_access_key: String::new(),
+            role_arn: String::new(),
+            external_id: String::new(),
             gcs: GcsConfig::default(),
+            keep_copy: false,
+            keep_copy_topics: Vec::new(),
+            link: GeoPeerLinkConfig::default(),
         }
     }
 }
@@ -252,7 +398,11 @@ impl Display for GeoConfig {
             "], tombstone_grace: {}, manifest_poll_interval: {}, \
              long_term_rewrite_max_interval: {}, positions_publish_interval: {}, \
              consumer_offset_upload_interval: {}, positions_poll_interval: {}, \
-             positions_resume_timeout: {}, recover_cluster_uid: {}, recover_unproven: {} }}",
+             positions_resume_timeout: {}, link_read_wait: {}, link_read_bytes: {}, \
+             link_partition_read_bytes: {}, link_partitions_per_read: {}, \
+             link_reads_in_flight: {}, link_position_interval: {}, link_hold_max_age: {}, \
+             link_hold_max_size: {}, recover_cluster_uid: {}, recover_unproven: {}, \
+             recover_accept_link_loss: {} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -260,8 +410,18 @@ impl Display for GeoConfig {
             self.consumer_offset_upload_interval,
             self.positions_poll_interval,
             self.positions_resume_timeout,
+            self.link_read_wait,
+            self.link_read_bytes,
+            self.link_partition_read_bytes,
+            self.link_partitions_per_read,
+            self.link_reads_in_flight,
+            self.link_position_interval,
+            self.link_hold_max_age,
+            self.link_hold_max_size
+                .as_human_string_with_zero_as_unlimited(),
             self.recover_cluster_uid,
-            self.recover_unproven
+            self.recover_unproven,
+            self.recover_accept_link_loss
         )
     }
 }
@@ -272,7 +432,8 @@ impl Display for GeoPeerConfig {
         write!(
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
-             region: {}, url_style: {}, credentials: {}, gcs: {} }}",
+             region: {}, url_style: {}, credentials: {}, role_arn: {}, external_id: {}, \
+             gcs: {}, keep_copy: {}, keep_copy_topics: {:?}, link: {} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -282,7 +443,16 @@ impl Display for GeoPeerConfig {
             self.region,
             self.url_style,
             self.credentials(),
+            self.role_arn,
+            if self.external_id.is_empty() {
+                "none"
+            } else {
+                "[redacted]"
+            },
             self.gcs,
+            self.keep_copy,
+            self.keep_copy_topics,
+            self.link,
         )
     }
 }
@@ -334,6 +504,9 @@ impl Validatable<ConfigurationError> for GeoConfig {
                 IggyDuration::new(CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX)
             ));
         }
+        if let Some(fault) = self.link_pull_fault() {
+            return refuse(&fault.to_string());
+        }
         if self.peers.is_empty() {
             return Ok(());
         }
@@ -348,6 +521,7 @@ impl Validatable<ConfigurationError> for GeoConfig {
         }
         let mut origins = vec![self.origin.as_str()];
         let mut roots = Vec::with_capacity(self.peers.len());
+        let mut dialled: Vec<&str> = Vec::new();
         for (index, peer) in self.peers.iter().enumerate() {
             if let Some(fault) = peer.fault() {
                 return refuse(&format!("peers[{index}].{fault}"));
@@ -359,19 +533,52 @@ impl Validatable<ConfigurationError> for GeoConfig {
                 ));
             }
             origins.push(&peer.origin);
-            let root = peer.root();
-            if roots.contains(&root) {
-                return refuse(&format!(
-                    "peers[{index}] reads the same store and prefix as another peer"
-                ));
+            if peer.has_store() {
+                let root = peer.root();
+                if roots.contains(&root) {
+                    return refuse(&format!(
+                        "peers[{index}] reads the same store and prefix as another peer"
+                    ));
+                }
+                roots.push(root);
             }
-            roots.push(root);
+            for address in &peer.link.addresses {
+                if dialled.contains(&address.as_str()) {
+                    return refuse(&format!(
+                        "peers[{index}].link.addresses names {address:?}, which another peer \
+                         dials too"
+                    ));
+                }
+            }
+            dialled.extend(peer.link.addresses.iter().map(String::as_str));
         }
         Ok(())
     }
 }
 
 impl GeoPeerConfig {
+    /// Whether this cluster reads the peer's store, which serves the peer's
+    /// `geo` topics. A peer without one serves only its `geo_link` topics.
+    #[must_use]
+    pub fn has_store(&self) -> bool {
+        self.backend != TieredStorageBackend::None
+    }
+
+    /// Whether this cluster dials the peer, which pulls the peer's
+    /// `geo_link` topics.
+    #[must_use]
+    pub const fn has_link(&self) -> bool {
+        self.link.is_configured()
+    }
+
+    /// The topics of this peer that this cluster keeps a copy of, `None`
+    /// without `keep_copy`.
+    #[must_use]
+    pub fn copied_topics(&self) -> Option<CopiedTopics> {
+        self.keep_copy
+            .then(|| CopiedTopics::new(&self.keep_copy_topics))
+    }
+
     /// What the printed configuration shows for the credentials.
     fn credentials(&self) -> &'static str {
         if !self.access_key_id.is_empty() || !self.secret_access_key.is_empty() {
@@ -385,7 +592,7 @@ impl GeoPeerConfig {
 
     /// The static key that is missing while the other one is set, and that
     /// other one.
-    fn half_of_the_keys(&self) -> Option<(&'static str, &'static str)> {
+    const fn half_of_the_keys(&self) -> Option<(&'static str, &'static str)> {
         match (
             self.access_key_id.is_empty(),
             self.secret_access_key.is_empty(),
@@ -401,8 +608,34 @@ impl GeoPeerConfig {
         if let Err(reason) = check_origin(&self.origin) {
             return Some(format!("origin {:?} {reason}", self.origin));
         }
+        if let Some(fault) = self.role_fault() {
+            return Some(fault);
+        }
+        if !self.keep_copy_topics.is_empty() && !self.keep_copy {
+            return Some("keep_copy_topics needs keep_copy = true".to_owned());
+        }
+        for (index, entry) in self.keep_copy_topics.iter().enumerate() {
+            if let Err(reason) = check_keep_copy_topic(entry) {
+                return Some(format!("keep_copy_topics[{index}] {entry:?} {reason}"));
+            }
+        }
+        if let Some(fault) = self.link.fault() {
+            return Some(fault.to_string());
+        }
         let missing = match self.backend {
-            TieredStorageBackend::None | TieredStorageBackend::MockS3 => {
+            TieredStorageBackend::None if !self.has_link() => {
+                return Some(
+                    "backend must be fs, s3 or gcs to read the peer's store, or link.addresses \
+                     must name nodes of the peer to dial"
+                        .to_owned(),
+                );
+            }
+            TieredStorageBackend::None => {
+                return self.store_key_without_store().map(|key| {
+                    format!("{key} is set, and backend names no store of the peer to read")
+                });
+            }
+            TieredStorageBackend::MockS3 => {
                 return Some("backend must be fs, s3 or gcs".to_owned());
             }
             TieredStorageBackend::Gcs => {
@@ -436,6 +669,59 @@ impl GeoPeerConfig {
         ))
     }
 
+    /// The first key that only a store takes, of a peer without a store. The
+    /// prefix has a default, so it is not asked.
+    fn store_key_without_store(&self) -> Option<&'static str> {
+        let set = |value: &str| !value.trim().is_empty();
+        if self.keep_copy {
+            Some("keep_copy")
+        } else if set(&self.path) {
+            Some("path")
+        } else if set(&self.bucket) {
+            Some("bucket")
+        } else if set(&self.endpoint) {
+            Some("endpoint")
+        } else if set(&self.region) {
+            Some("region")
+        } else if set(&self.access_key_id) {
+            Some("access_key_id")
+        } else if set(&self.secret_access_key) {
+            Some("secret_access_key")
+        } else if set(&self.gcs.bucket) {
+            Some("gcs.bucket")
+        } else {
+            None
+        }
+    }
+
+    /// Why `role_arn` or `external_id` cannot be used, or `None`.
+    fn role_fault(&self) -> Option<String> {
+        if self.role_arn.is_empty() {
+            return (!self.external_id.is_empty())
+                .then(|| "external_id must be set only with role_arn".to_owned());
+        }
+        if self.backend != TieredStorageBackend::S3 {
+            return Some(format!(
+                "role_arn is only for the s3 backend, not for {}",
+                self.backend
+            ));
+        }
+        if !is_role_arn(&self.role_arn) {
+            return Some(format!(
+                "role_arn {:?} is not an IAM role ARN such as \
+                 arn:aws:iam::123456789012:role/iggy-geo-reader",
+                self.role_arn
+            ));
+        }
+        if !self.external_id.is_empty() && !is_external_id(&self.external_id) {
+            return Some(
+                "external_id must be 2 to 1224 letters, digits or characters of +=,.@:/-"
+                    .to_owned(),
+            );
+        }
+        None
+    }
+
     /// What tells two peer roots apart: the backend, where its objects are,
     /// and the prefix. An empty `s3` endpoint is AWS in the region.
     fn root(&self) -> (TieredStorageBackend, String, &str) {
@@ -457,13 +743,12 @@ impl GeoPeerConfig {
     }
 }
 
-/// Whether `origin` is a valid origin name: 1 to [`MAX_ORIGIN_LEN`] bytes of
-/// lowercase ASCII letters, digits and `-`, starting with a letter and not
-/// ending with `-`. It holds no `_`, so `__shadow_{origin}_{stream}` splits
-/// back at the first `_` after the marker.
-/// Why `origin` cannot name a cluster among the datacenters: a lowercase
-/// letter, then lowercase letters, digits and '-', at most
-/// [`MAX_ORIGIN_LEN`] bytes, not ending with '-'.
+/// Check that `origin` can name a cluster among the datacenters.
+///
+/// A valid origin name is 1 to [`MAX_ORIGIN_LEN`] bytes of lowercase ASCII
+/// letters, digits and `-`, starting with a letter and not ending with `-`.
+/// It holds no `_`, so `__shadow_{origin}_{stream}` splits back at the first
+/// `_` after the marker.
 ///
 /// # Errors
 /// The reason, as a phrase that follows the name.
@@ -488,9 +773,160 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Whether `arn` has the shape `arn:<partition>:iam::<12 digits>:role/<path
+/// and name>`. IAM allows any printable ASCII but space in a path and only
+/// `[A-Za-z0-9+=,.@_-]` in the role name, so each part has its own rule. STS
+/// checks the rest.
+fn is_role_arn(arn: &str) -> bool {
+    let mut parts = arn.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let role_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || b"+=,.@_-".contains(&byte);
+    let path_byte = |byte: u8| byte.is_ascii_graphic();
+    !partition.is_empty()
+        && partition
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+        && account.len() == 12
+        && account.bytes().all(|byte| byte.is_ascii_digit())
+        && resource.strip_prefix("role/").is_some_and(|path_and_name| {
+            let (path, name) = path_and_name
+                .rsplit_once('/')
+                .unwrap_or(("", path_and_name));
+            (1..=MAX_ROLE_NAME_LEN).contains(&name.len())
+                && name.bytes().all(role_name_byte)
+                && path.len() + 2 <= MAX_ROLE_PATH_LEN
+                && !path_and_name.starts_with('/')
+                && !path_and_name.contains("//")
+                && path.bytes().all(path_byte)
+        })
+}
+
+/// The longest IAM role name.
+const MAX_ROLE_NAME_LEN: usize = 64;
+/// The longest IAM path, its leading and trailing `/` included.
+const MAX_ROLE_PATH_LEN: usize = 512;
+
+/// Whether `external_id` is an `ExternalId` that STS takes.
+fn is_external_id(external_id: &str) -> bool {
+    (2..=1224).contains(&external_id.len())
+        && external_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+=,.@:/_-".contains(&byte))
+}
+
+/// Why `entry` of `keep_copy_topics` names no topic.
+///
+/// It must be `"<stream>/*"` with a stream name, or `"<stream>/<topic>"` with
+/// a `/` between a stream name and a topic name, and `*` only as the whole
+/// topic part of the first. Each name holds at most [`MAX_NAME_LENGTH`]
+/// bytes, as no stream or topic holds a longer one.
+///
+/// # Errors
+/// The reason, as a phrase that follows the entry.
+pub fn check_keep_copy_topic(entry: &str) -> Result<(), &'static str> {
+    // The reasons below spell out the limit.
+    const _: () = assert!(MAX_NAME_LENGTH == 255);
+    let fits = |name: &str| name.len() <= MAX_NAME_LENGTH;
+    if let Some(stream) = entry.strip_suffix("/*") {
+        return if stream.is_empty() {
+            Err("names no stream")
+        } else if stream.contains('*') {
+            Err("holds a '*' other than a whole topic part")
+        } else if !fits(stream) {
+            Err("names a stream longer than 255 bytes")
+        } else {
+            Ok(())
+        };
+    }
+    if entry.contains('*') {
+        Err("holds a '*' other than a whole topic part")
+    } else if exact_splits(entry).next().is_none() {
+        Err("must be \"<stream>/<topic>\" or \"<stream>/*\" with names on both sides")
+    } else if !exact_splits(entry).any(|(stream, topic)| fits(stream) && fits(topic)) {
+        Err("splits into no stream and topic names of at most 255 bytes each")
+    } else {
+        Ok(())
+    }
+}
+
+/// The topics of a peer that a copy holds, indexed once from
+/// `keep_copy_topics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopiedTopics {
+    /// Empty `keep_copy_topics`: every topic.
+    every: bool,
+    /// The streams of the `"<stream>/*"` entries.
+    streams: HashSet<String>,
+    /// The `"<stream>/<topic>"` entries, each once. A name may hold '/', so
+    /// a topic matches by its stream and topic names joined by one '/'.
+    exact: HashSet<String>,
+}
+
+impl CopiedTopics {
+    /// Index the `keep_copy_topics` entries of a peer. No entries means every
+    /// topic.
+    #[must_use]
+    pub fn new(entries: &[String]) -> Self {
+        let mut topics = Self {
+            every: entries.is_empty(),
+            ..Self::default()
+        };
+        for entry in entries {
+            if let Some(stream) = entry.strip_suffix("/*") {
+                let _: bool = topics.streams.insert(stream.to_owned());
+                continue;
+            }
+            let _: bool = topics.exact.insert(entry.clone());
+        }
+        topics
+    }
+
+    /// Whether the copy holds every topic, whatever its names.
+    #[must_use]
+    pub const fn holds_every(&self) -> bool {
+        self.every
+    }
+
+    /// Whether the copy holds the topic `topic` of the stream `stream`, by
+    /// the names the peer gives them.
+    #[must_use]
+    pub fn holds(&self, stream: &str, topic: &str) -> bool {
+        self.every || self.streams.contains(stream) || self.holds_exactly(stream, topic)
+    }
+
+    fn holds_exactly(&self, stream: &str, topic: &str) -> bool {
+        if self.exact.is_empty() || stream.is_empty() || topic.is_empty() {
+            return false;
+        }
+        let mut joined = String::with_capacity(stream.len() + 1 + topic.len());
+        joined.push_str(stream);
+        joined.push('/');
+        joined.push_str(topic);
+        self.exact.contains(&joined)
+    }
+}
+
+/// Each way to read `entry` as `"<stream>/<topic>"` with both names
+/// non-empty.
+fn exact_splits(entry: &str) -> impl Iterator<Item = (&str, &str)> {
+    entry
+        .match_indices('/')
+        .map(|(at, _)| (&entry[..at], &entry[at + 1..]))
+        .filter(|(stream, topic)| !stream.is_empty() && !topic.is_empty())
+}
+
 /// 32 lowercase hex digits, as the store identity object writes a
 /// `cluster_uid`.
-fn parse_cluster_uid(text: &str) -> Option<u128> {
+pub(super) fn parse_cluster_uid(text: &str) -> Option<u128> {
     let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
     (text.len() == 32 && text.bytes().all(hex))
         .then(|| u128::from_str_radix(text, 16).ok())
@@ -506,19 +942,19 @@ fn default_prefix() -> String {
 }
 
 /// A day: a peer that is down for less still sees the tombstone.
-fn default_tombstone_grace() -> IggyDuration {
+const fn default_tombstone_grace() -> IggyDuration {
     IggyDuration::new_from_secs(24 * 3600)
 }
 
 /// Five seconds: a shadow partition stays a few seconds behind its peer, and
 /// a listing of each peer stream every few seconds costs little.
-fn default_manifest_poll_interval() -> IggyDuration {
+const fn default_manifest_poll_interval() -> IggyDuration {
     IggyDuration::new_from_secs(5)
 }
 
 /// A second: a group that moves to another datacenter re-reads about this
 /// much, and an object of a few groups each second costs little.
-fn default_positions_publish_interval() -> IggyDuration {
+const fn default_positions_publish_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
@@ -527,30 +963,76 @@ fn default_positions_publish_interval() -> IggyDuration {
 /// node's whole object of that log. Five times the fresh upload interval,
 /// as an object of positions carries no messages: at most 20 puts a second
 /// for each log a node leads, while it takes commits.
-fn default_consumer_offset_upload_interval() -> IggyDuration {
+const fn default_consumer_offset_upload_interval() -> IggyDuration {
     IggyDuration::new(Duration::from_millis(50))
 }
 
 /// Ten seconds: a partition with little load stores one small long-term
 /// segment and one manifest every 10 s, and its shadow topics stay seconds
 /// behind.
-fn default_long_term_rewrite_max_interval() -> IggyDuration {
+const fn default_long_term_rewrite_max_interval() -> IggyDuration {
     IggyDuration::new_from_secs(10)
 }
 
 /// A second, as the publishing: a listing of each peer's positions a second.
-fn default_positions_poll_interval() -> IggyDuration {
+const fn default_positions_poll_interval() -> IggyDuration {
     IggyDuration::new_from_secs(1)
 }
 
 /// Ten seconds: a few listings of each peer, and a short wait when a peer
 /// does not answer.
-fn default_positions_resume_timeout() -> IggyDuration {
+const fn default_positions_resume_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(10)
 }
 
+/// Five seconds: an idle link reads each origin node about once in this
+/// time, and a read stays far inside the link's `request_timeout`.
+const fn default_link_read_wait() -> IggyDuration {
+    IggyDuration::new_from_secs(5)
+}
+
+/// 16 MiB, the origin's default `sharding.deferred_poll_max_read_bytes`: a
+/// larger read is cut there anyway.
+fn default_link_read_bytes() -> IggyByteSize {
+    IggyByteSize::from(16 << 20)
+}
+
+/// 1 MiB: one busy partition leaves room in a read for the others.
+fn default_link_partition_read_bytes() -> IggyByteSize {
+    IggyByteSize::from(1 << 20)
+}
+
+/// 32: a read of a busy topic fills its bytes before it names every
+/// partition, and a large topic needs a few reads per node.
+const fn default_link_partitions_per_read() -> u32 {
+    32
+}
+
+/// 4: a busy partition gets up to four reads of `link_partition_read_bytes`
+/// per round trip.
+const fn default_link_reads_in_flight() -> u32 {
+    4
+}
+
+/// A second, as `positions_publish_interval`: the origin holds about a
+/// second more than the shadow lacks.
+const fn default_link_position_interval() -> IggyDuration {
+    IggyDuration::new_from_secs(1)
+}
+
+const fn default_link_hold_max_age() -> IggyDuration {
+    IggyDuration::new_from_secs(7 * 24 * 60 * 60)
+}
+
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
+    use figment::Figment;
+    use figment::providers::{Format, Toml};
+
     use super::*;
 
     fn s3_peer(origin: &str) -> GeoPeerConfig {
@@ -744,11 +1226,41 @@ mod tests {
     }
 
     #[test]
+    fn given_the_link_hold_keys_when_loading_should_default_to_a_week_and_no_size_limit() {
+        let defaults: GeoConfig = serde_json::from_str(r#"{"origin":"dc-a"}"#).unwrap();
+        let tuned: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_hold_max_age":"2 h","link_hold_max_size":"10 GiB"}"#,
+        )
+        .unwrap();
+        let unlimited: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_hold_max_age":"0 s","link_hold_max_size":"unlimited"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            defaults.link_hold_max_age.get_duration(),
+            Duration::from_hours(7 * 24)
+        );
+        assert_eq!(defaults.link_hold_max_size.as_bytes_u64(), 0);
+        assert_eq!(
+            tuned.link_hold_max_age.get_duration(),
+            Duration::from_hours(2)
+        );
+        assert_eq!(tuned.link_hold_max_size.as_bytes_u64(), 10 << 30);
+        assert!(unlimited.link_hold_max_age.is_zero());
+        assert_eq!(unlimited.link_hold_max_size.as_bytes_u64(), 0);
+        for config in [defaults, tuned, unlimited] {
+            assert!(config.validate().is_ok(), "{config}");
+        }
+    }
+
+    #[test]
     fn given_no_recovery_keys_when_loading_should_take_nothing_back() {
         let config: GeoConfig = serde_json::from_str(r#"{"origin":"dc-a"}"#).unwrap();
 
         assert_eq!(config.recovered_cluster_uid(), None);
         assert!(config.recover_unproven);
+        assert!(!config.recover_accept_link_loss);
         assert!(config.validate().is_ok());
     }
 
@@ -910,6 +1422,170 @@ mod tests {
             let config = with_peers(vec![peer]);
             assert!(config.validate().is_err(), "{config}");
         }
+    }
+
+    fn link_to(node: &str) -> GeoPeerLinkConfig {
+        GeoPeerLinkConfig {
+            addresses: vec![format!("{node}:8090")],
+            token: "secret-token".to_owned(),
+            ..GeoPeerLinkConfig::default()
+        }
+    }
+
+    fn link_peer(origin: &str) -> GeoPeerConfig {
+        GeoPeerConfig {
+            origin: origin.to_owned(),
+            link: link_to(&format!("{origin}-1")),
+            ..GeoPeerConfig::default()
+        }
+    }
+
+    #[test]
+    fn given_peers_with_a_store_a_link_or_both_when_validating_should_accept_and_tell_them_apart() {
+        let both = GeoPeerConfig {
+            link: link_to("dc-c-1"),
+            ..s3_peer("dc-c")
+        };
+        let config = with_peers(vec![link_peer("dc-b"), both, fs_peer("dc-d")]);
+
+        config
+            .validate()
+            .expect("a peer needs a store or a link, not both");
+        let origins = |peers: Vec<(usize, &GeoPeerConfig)>| -> Vec<(usize, String)> {
+            peers
+                .into_iter()
+                .map(|(index, peer)| (index, peer.origin.clone()))
+                .collect()
+        };
+        assert_eq!(
+            origins(config.store_peers().collect()),
+            [(1, "dc-c".to_owned()), (2, "dc-d".to_owned())]
+        );
+        assert_eq!(
+            origins(config.link_peers().collect()),
+            [(0, "dc-b".to_owned()), (1, "dc-c".to_owned())]
+        );
+        assert!(config.has_store_peers());
+        assert!(!with_peers(vec![link_peer("dc-b")]).has_store_peers());
+        let dialled = config.peer("dc-b").expect("the peer dc-b");
+        assert!(dialled.has_link() && !dialled.has_store());
+        assert!(config.peer("dc-z").is_none());
+    }
+
+    #[test]
+    fn given_a_peer_without_a_store_when_validating_should_refuse_the_keys_of_a_store() {
+        let refused = [
+            GeoPeerConfig {
+                keep_copy: true,
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                path: "/mnt/dc-b".to_owned(),
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                bucket: "iggy-dc-b".to_owned(),
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                access_key_id: "AKIDPEEREXAMPLE".to_owned(),
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                gcs: GcsConfig {
+                    bucket: "iggy-dc-b".to_owned(),
+                    ..GcsConfig::default()
+                },
+                ..link_peer("dc-b")
+            },
+        ];
+        for peer in refused {
+            let config = with_peers(vec![peer]);
+            assert!(config.validate().is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn given_a_link_that_cannot_work_when_validating_should_refuse_the_peer() {
+        let with_link = |change: fn(&mut GeoPeerLinkConfig)| {
+            let mut peer = fs_peer("dc-b");
+            peer.link = link_to("dc-b-1");
+            change(&mut peer.link);
+            with_peers(vec![peer])
+        };
+        with_link(|_| {})
+            .validate()
+            .expect("a store and a link validate");
+        for config in [
+            with_link(|link| link.addresses = vec!["dc-b-1".to_owned()]),
+            with_link(|link| link.token.clear()),
+            with_link(|link| link.username = "link".to_owned()),
+            with_link(|link| link.tls.domain = "dc-b.example.com".to_owned()),
+            with_link(|link| link.request_timeout = IggyDuration::new(Duration::from_millis(10))),
+            with_link(|link| link.addresses.clear()),
+        ] {
+            assert!(config.validate().is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn given_two_peers_that_dial_one_address_when_validating_should_refuse() {
+        let mut second = link_peer("dc-c");
+        second.link.addresses = vec!["dc-c-1:8090".to_owned(), "dc-b-1:8090".to_owned()];
+        let shared = with_peers(vec![link_peer("dc-b"), second]);
+        let apart = with_peers(vec![link_peer("dc-b"), link_peer("dc-c")]);
+
+        assert!(shared.validate().is_err());
+        apart
+            .validate()
+            .expect("two peers without a store share no root");
+    }
+
+    #[test]
+    fn given_a_link_in_toml_when_loading_should_take_its_keys_and_default_the_rest() {
+        let config: GeoConfig = Figment::new()
+            .merge(Toml::string(
+                r#"
+                origin = "dc-a"
+                [[peers]]
+                origin = "dc-b"
+                [peers.link]
+                addresses = ["dc-b-1.example.com:8090", "[2001:db8::7]:8090"]
+                username = "link"
+                password = "secret-password"
+                request_timeout = "45 s"
+                [peers.link.tls]
+                enabled = true
+                ca_file = "/etc/iggy/dc-b-ca.pem"
+                domain = "dc-b.example.com"
+                [[peers]]
+                origin = "dc-c"
+                backend = "fs"
+                path = "/mnt/dc-c"
+                "#,
+            ))
+            .extract()
+            .expect("TOML with a link deserializes");
+
+        config.validate().expect("the link validates");
+        let link = &config.peers[0].link;
+        assert_eq!(
+            link.addresses,
+            ["dc-b-1.example.com:8090", "[2001:db8::7]:8090"]
+        );
+        assert_eq!(link.username, "link");
+        assert_eq!(link.password, "secret-password");
+        assert_eq!(link.token, "");
+        assert_eq!(link.connect_timeout.get_duration(), Duration::from_secs(5));
+        assert_eq!(link.request_timeout.get_duration(), Duration::from_secs(45));
+        assert!(link.tls.enabled);
+        assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
+        assert_eq!(link.tls.domain, "dc-b.example.com");
+        assert_eq!(config.peers[0].backend, TieredStorageBackend::None);
+        assert!(!config.peers[1].has_link());
+        let shown = config.to_string();
+        assert!(shown.contains("link: { addresses: ["), "{shown}");
+        assert!(!shown.contains("secret-password"), "{shown}");
     }
 
     #[test]
@@ -1077,5 +1753,359 @@ mod tests {
         assert!(peers[1].contains("credentials: [redacted]"), "{}", peers[1]);
         assert!(peers[2].contains("credentials: none"), "{}", peers[2]);
         assert!(peers[3].contains("credentials: none"), "{}", peers[3]);
+    }
+
+    const ROLE_ARN: &str = "arn:aws:iam::210987654321:role/iggy-geo-reader";
+
+    fn role_peer(origin: &str) -> GeoPeerConfig {
+        GeoPeerConfig {
+            role_arn: ROLE_ARN.to_owned(),
+            external_id: "dc-a-reads-dc-b".to_owned(),
+            ..keyless_s3_peer(origin)
+        }
+    }
+
+    #[test]
+    fn given_a_role_arn_in_toml_when_loading_should_take_it_for_an_s3_peer() {
+        let load = |text: &str| -> GeoConfig {
+            Figment::new().merge(Toml::string(text)).extract().unwrap()
+        };
+        let config = load(&format!(
+            "origin = \"dc-a\"\n[[peers]]\norigin = \"dc-b\"\nbackend = \"s3\"\n\
+             bucket = \"iggy-dc-b\"\nregion = \"us-east-1\"\nrole_arn = \"{ROLE_ARN}\"\n\
+             external_id = \"dc-a-reads-dc-b\"\n"
+        ));
+        let without = load(
+            "origin = \"dc-a\"\n[[peers]]\norigin = \"dc-b\"\nbackend = \"s3\"\n\
+             bucket = \"iggy-dc-b\"\nregion = \"us-east-1\"\n",
+        );
+
+        assert_eq!(config.peers[0].role_arn, ROLE_ARN);
+        assert_eq!(config.peers[0].external_id, "dc-a-reads-dc-b");
+        assert!(config.validate().is_ok(), "{config}");
+        assert_eq!(without.peers[0].role_arn, "");
+        assert_eq!(without.peers[0].external_id, "");
+        assert!(without.validate().is_ok());
+    }
+
+    #[test]
+    fn given_a_role_arn_on_a_peer_other_than_s3_when_validating_should_refuse() {
+        for peer in [fs_peer("dc-b"), gcs_peer("dc-b")] {
+            let backend = peer.backend;
+            let peer = GeoPeerConfig {
+                role_arn: ROLE_ARN.to_owned(),
+                ..peer
+            };
+
+            let fault = peer.fault().unwrap_or_default();
+            assert!(
+                fault.starts_with("role_arn is only for the s3 backend"),
+                "{backend}: {fault}"
+            );
+            assert!(with_peers(vec![peer]).validate().is_err(), "{backend}");
+        }
+    }
+
+    #[test]
+    fn given_role_arns_when_validating_should_take_only_iam_roles() {
+        let peer = |role_arn: &str| GeoPeerConfig {
+            role_arn: role_arn.to_owned(),
+            ..role_peer("dc-b")
+        };
+
+        for accepted in [
+            ROLE_ARN,
+            "arn:aws-cn:iam::123456789012:role/reader",
+            "arn:aws-us-gov:iam::123456789012:role/team/geo/reader+1=,.@_-",
+            "arn:aws:iam::123456789012:role/team!blue/reader",
+            "arn:aws:iam::123456789012:role/a~b#c$/d%e&f*(x)[y]{z}<>?;:'\"|^`/reader",
+        ] {
+            assert_eq!(peer(accepted).fault(), None, "{accepted}");
+            assert!(with_peers(vec![peer(accepted)]).validate().is_ok());
+        }
+        for refused in [
+            "iggy-geo-reader",
+            "arn:aws:iam::12345678901:role/reader",
+            "arn:aws:iam::1234567890123:role/reader",
+            "arn:aws:iam::12345678901a:role/reader",
+            "arn:aws:iam:us-east-1:123456789012:role/reader",
+            "arn:aws:s3:::iggy-dc-b",
+            "arn:aws:iam::123456789012:user/reader",
+            "arn:aws:iam::123456789012:role/",
+            "arn:aws:iam::123456789012:role/team/",
+            "arn:aws:iam::123456789012:role/read er",
+            "arn::iam::123456789012:role/reader",
+            "arn:AWS:iam::123456789012:role/reader",
+            "arn:aws:iam::123456789012:role/team/read!er",
+            "arn:aws:iam::123456789012:role/team blue/reader",
+            "arn:aws:iam::123456789012:role//reader",
+            "arn:aws:iam::123456789012:role/team//reader",
+            "arn:aws:iam::123456789012:role/team/\u{e9}/reader",
+        ] {
+            let fault = peer(refused).fault().unwrap_or_default();
+            assert!(
+                fault.contains("is not an IAM role ARN"),
+                "{refused}: {fault}"
+            );
+            assert!(with_peers(vec![peer(refused)]).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn given_role_arns_at_the_iam_limits_when_validating_should_take_only_those_within() {
+        let role_arn = |path: &str, name: &str| {
+            let separator = if path.is_empty() { "" } else { "/" };
+            format!("arn:aws:iam::123456789012:role/{path}{separator}{name}")
+        };
+        let peer = |role_arn: String| GeoPeerConfig {
+            role_arn,
+            ..role_peer("dc-b")
+        };
+
+        let longest_name = "n".repeat(MAX_ROLE_NAME_LEN);
+        let longest_path = "p".repeat(MAX_ROLE_PATH_LEN - 2);
+        assert_eq!(peer(role_arn("", &longest_name)).fault(), None);
+        assert_eq!(peer(role_arn(&longest_path, "reader")).fault(), None);
+        for refused in [
+            role_arn("", &"n".repeat(MAX_ROLE_NAME_LEN + 1)),
+            role_arn(&"p".repeat(MAX_ROLE_PATH_LEN - 1), "reader"),
+        ] {
+            let fault = peer(refused.clone()).fault().unwrap_or_default();
+            assert!(fault.contains("is not an IAM role ARN"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn given_external_ids_when_validating_should_take_them_only_with_a_role() {
+        let without_role = GeoPeerConfig {
+            role_arn: String::new(),
+            ..role_peer("dc-b")
+        };
+        let external = |external_id: &str| GeoPeerConfig {
+            external_id: external_id.to_owned(),
+            ..role_peer("dc-b")
+        };
+
+        assert!(
+            without_role
+                .fault()
+                .is_some_and(|fault| fault.starts_with("external_id must be set only with"))
+        );
+        assert_eq!(external("").fault(), None);
+        assert_eq!(external("ab").fault(), None);
+        assert_eq!(external(&"x".repeat(1224)).fault(), None);
+        for refused in ["a", "two words", &"x".repeat(1225)] {
+            assert!(external(refused).fault().is_some(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_role_peer_when_printing_or_serializing_should_show_the_role_and_never_the_external_id()
+     {
+        let config = with_peers(vec![role_peer("dc-b"), s3_peer("dc-c")]);
+
+        let printed = [
+            config.to_string(),
+            format!("{config:?}"),
+            format!("{:?}", config.peers[0]),
+            serde_json::to_string(&config).unwrap(),
+        ];
+
+        for text in &printed {
+            assert!(!text.contains("dc-a-reads-dc-b"), "{text}");
+            assert!(!text.contains("peerSecretKeyExample"), "{text}");
+            assert!(text.contains(ROLE_ARN), "{text}");
+        }
+        assert!(
+            printed[0].contains(&format!("role_arn: {ROLE_ARN}, external_id: [redacted]")),
+            "{}",
+            printed[0]
+        );
+        assert!(
+            printed[0].contains("role_arn: , external_id: none"),
+            "{}",
+            printed[0]
+        );
+    }
+
+    fn copying_peer(topics: &[&str]) -> GeoPeerConfig {
+        GeoPeerConfig {
+            keep_copy: true,
+            keep_copy_topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+            ..fs_peer("dc-b")
+        }
+    }
+
+    fn holds(peer: &GeoPeerConfig, stream: &str, topic: &str) -> bool {
+        peer.copied_topics()
+            .is_some_and(|topics| topics.holds(stream, topic))
+    }
+
+    #[test]
+    fn given_keep_copy_without_topics_when_selecting_should_copy_every_topic() {
+        let peer = copying_peer(&[]);
+        let off = fs_peer("dc-b");
+
+        assert!(holds(&peer, "orders", "eu"));
+        assert!(holds(&peer, "billing", "invoices"));
+        assert!(!holds(&off, "orders", "eu"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_selecting_should_copy_only_the_listed_topics() {
+        let peer = copying_peer(&["orders/eu", "billing/*", "a/b/c"]);
+
+        assert!(holds(&peer, "orders", "eu"));
+        assert!(!holds(&peer, "orders", "us"));
+        assert!(!holds(&peer, "orders-archive", "eu"));
+        assert!(!holds(&peer, "order", "s/eu"));
+        assert!(holds(&peer, "billing", "invoices"));
+        assert!(holds(&peer, "billing", "refunds"));
+        assert!(!holds(&peer, "billing-eu", "invoices"));
+        assert!(holds(&peer, "a", "b/c"));
+        assert!(holds(&peer, "a/b", "c"));
+        assert!(!holds(&peer, "a", "b"));
+        assert!(!holds(&peer, "a/b/c", "c"));
+    }
+
+    #[test]
+    fn given_names_with_a_slash_at_either_end_when_selecting_should_compare_the_whole_name() {
+        let peer = copying_peer(&["/sales/events", "orders/eu/", "/archive/*"]);
+
+        assert!(holds(&peer, "/sales", "events"));
+        assert!(holds(&peer, "orders", "eu/"));
+        assert!(!holds(&peer, "orders", "eu"));
+        assert!(!holds(&peer, "sales", "events"));
+        assert!(holds(&peer, "/archive", "anything"));
+        assert!(!holds(&peer, "archive", "anything"));
+        assert!(with_peers(vec![peer]).validate().is_ok());
+    }
+
+    #[test]
+    fn given_a_wildcard_of_a_stream_with_a_slash_when_selecting_should_never_match_the_literal_topic()
+     {
+        let peer = copying_peer(&["a/b/*"]);
+
+        assert!(holds(&peer, "a/b", "c"));
+        assert!(!holds(&peer, "a", "b/*"), "the wildcard is no exact entry");
+        assert!(!holds(&peer, "a", "b/c"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_without_keep_copy_when_validating_should_refuse() {
+        let peer = GeoPeerConfig {
+            keep_copy: false,
+            ..copying_peer(&["orders/eu"])
+        };
+
+        assert!(!holds(&peer, "orders", "eu"));
+        assert!(with_peers(vec![peer]).validate().is_err());
+        assert!(
+            with_peers(vec![copying_peer(&["orders/eu", "billing/*"])])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_keep_copy_topic_entries_when_validating_should_take_only_stream_and_topic() {
+        for valid in [
+            "orders/eu",
+            "billing/*",
+            "a/b/c",
+            "a b/c d",
+            "a/b/*",
+            "/sales/events",
+            "orders/eu/",
+            "/sales/*",
+            "a//b",
+        ] {
+            assert_eq!(check_keep_copy_topic(valid), Ok(()), "{valid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&[valid])]).validate().is_ok(),
+                "{valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "orders",
+            "/eu",
+            "orders/",
+            "/*",
+            "/",
+            "//",
+            "*",
+            "*/eu",
+            "*/*",
+            "orders/e*",
+            "or*ders/eu",
+            "orders/**",
+            "a*/b/*",
+        ] {
+            assert!(check_keep_copy_topic(invalid).is_err(), "{invalid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&["orders/eu", invalid])])
+                    .validate()
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_names_past_the_name_limit_when_validating_keep_copy_topics_should_refuse_them() {
+        let longest = "s".repeat(MAX_NAME_LENGTH);
+        let too_long = "s".repeat(MAX_NAME_LENGTH + 1);
+
+        for valid in [
+            format!("{longest}/*"),
+            format!("{longest}/{longest}"),
+            format!("{}/{}/{}", "s".repeat(10), "t".repeat(240), "u".repeat(30)),
+        ] {
+            assert_eq!(check_keep_copy_topic(&valid), Ok(()), "{}", valid.len());
+        }
+        for invalid in [
+            format!("{too_long}/*"),
+            format!("a/{too_long}"),
+            format!("{too_long}/b"),
+            format!("{too_long}/{too_long}"),
+        ] {
+            assert!(
+                check_keep_copy_topic(&invalid).is_err(),
+                "{}",
+                invalid.len()
+            );
+            assert!(
+                with_peers(vec![copying_peer(&[&invalid])])
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_entry_with_many_slashes_when_selecting_should_match_each_split_of_it() {
+        let entry = "/".repeat(4096);
+        let peer = copying_peer(&[&entry, "x/y"]);
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+
+        assert_eq!(topics.exact.len(), 2, "each entry is stored once");
+        assert!(holds(&peer, &"/".repeat(100), &"/".repeat(3995)));
+        assert!(holds(&peer, &"/".repeat(4000), &"/".repeat(95)));
+        assert!(!holds(&peer, &"/".repeat(100), &"/".repeat(100)));
+        assert!(holds(&peer, "x", "y"));
+        assert!(!holds(&peer, "", "x/y"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_printing_should_show_the_list() {
+        let listed = copying_peer(&["orders/eu", "billing/*"]).to_string();
+        let every = copying_peer(&[]).to_string();
+
+        assert!(
+            listed.contains(r#"keep_copy: true, keep_copy_topics: ["orders/eu", "billing/*"], "#),
+            "{listed}"
+        );
+        assert!(every.contains("keep_copy_topics: [], "), "{every}");
     }
 }

@@ -1324,15 +1324,15 @@ final class PollRouter {
         if (hop != coordinator.get() || coordinatorEndpoint == null) {
             return CompletableFuture.completedFuture(false);
         }
-        ConnectionInfo configured = coordinatorEndpoint.get();
-        if (configured.port() != endpoint.port()) {
+        ConnectionInfo reached = LeaderAwareness.reachedNode(hop, coordinatorEndpoint.get());
+        if (reached.port() != endpoint.port()) {
             return CompletableFuture.completedFuture(false);
         }
-        if (LeaderAwareness.isSameSpelling(configured, endpoint)) {
+        if (LeaderAwareness.isSameSpelling(reached, endpoint)) {
             return CompletableFuture.completedFuture(true);
         }
         // Address comparison can resolve a hostname. A slow resolver must not block socket reads or deadlines.
-        return CompletableFuture.supplyAsync(() -> LeaderAwareness.isSameAddress(configured, endpoint));
+        return CompletableFuture.supplyAsync(() -> LeaderAwareness.isSameAddress(reached, endpoint));
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})

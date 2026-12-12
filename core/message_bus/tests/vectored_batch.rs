@@ -18,6 +18,19 @@
 //! Verify that the writer task batches pipelined sends into a single
 //! syscall and that all messages arrive in order at the receiver.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "compio runs each test on one thread, and the buses it drives hold `Rc` and `RefCell` state"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
+
 mod common;
 
 use common::{
@@ -64,7 +77,7 @@ async fn writer_batches_pipelined_sends_in_order() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_0,
         bus0.config().reconnect_period,
     )

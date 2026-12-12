@@ -16,6 +16,13 @@
 // under the License.
 
 //! `DescribeConfigs`, `AlterConfigs` and `IncrementalAlterConfigs` with the bridge off.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption and discards the results that it \
+              does not assert on"
+)]
 
 use std::sync::Arc;
 
@@ -208,6 +215,7 @@ async fn incremental_alter_configs_requires_manage_topics_before_the_stub() {
         },
         topic_reads: Arc::default(),
         permissions_known: true,
+        cached_login: None,
     };
 
     let denied = incremental_alter(

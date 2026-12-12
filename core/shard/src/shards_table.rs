@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Which shard of this node owns each partition: the per-shard routing table
+//! and the placement rule that picks the owner of a new partition.
+
 use hash32::{Hasher, Murmur3Hasher};
-use server_common::sharding::{IggyNamespace, PartitionLocation};
+use server_common::sharding::{IggyNamespace, PARTITION_MASK, PARTITION_SHIFT, PartitionLocation};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::hash::Hasher as _;
@@ -39,10 +42,13 @@ pub trait ShardsTable {
     /// stale local partition after slab-key reuse.
     fn epoch_for(&self, namespace: IggyNamespace) -> Option<u64>;
 
+    /// Writes the row of `namespace`, replacing any row it had.
     fn insert(&self, namespace: IggyNamespace, location: PartitionLocation);
 
+    /// Removes the row of `namespace` and returns it, `None` when it had none.
     fn remove(&self, namespace: &IggyNamespace) -> Option<PartitionLocation>;
 
+    /// Every namespace that has a row, in no set order.
     fn namespaces(&self) -> Vec<IggyNamespace>;
 }
 
@@ -89,6 +95,7 @@ impl Default for PapayaShardsTable {
 }
 
 impl PapayaShardsTable {
+    /// An empty table.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -97,6 +104,7 @@ impl PapayaShardsTable {
         }
     }
 
+    /// An empty table with room for `capacity` rows before it grows.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -137,7 +145,7 @@ impl ShardsTable for PapayaShardsTable {
 
     fn insert(&self, namespace: IggyNamespace, location: PartitionLocation) {
         if self.inner.pin().insert(namespace, location).is_none() {
-            self.ordered.borrow_mut().insert(namespace);
+            let _: bool = self.ordered.borrow_mut().insert(namespace);
         }
     }
 
@@ -145,7 +153,7 @@ impl ShardsTable for PapayaShardsTable {
         let guard = self.inner.guard();
         let removed = self.inner.remove(namespace, &guard).copied();
         if removed.is_some() {
-            self.ordered.borrow_mut().remove(namespace);
+            let _: bool = self.ordered.borrow_mut().remove(namespace);
         }
         removed
     }
@@ -157,16 +165,11 @@ impl ShardsTable for PapayaShardsTable {
     }
 }
 
-/// The shards of one node that host partitions, and the hash that places a
-/// partition namespace on one of them.
+/// The shards of one node that host partitions and their placement rule.
 ///
-/// The router, the reconciler and boot recovery must place with the same value,
-/// or a partition loads on one shard while its frames route to another. A node
-/// places by its own configuration alone: every inbound frame is hashed again
-/// by the receiver, and no shard index crosses the wire. Nodes whose shard
-/// count or skip flag differ therefore stay correct, but a group can then sit
-/// on different shard indexes on the two nodes, so its frames arrive on a link
-/// of another shard range and commit batches between them split.
+/// The router, reconciler and recovery all use this rule. Each receiver
+/// resolves ownership locally. Different shard configurations can require
+/// forwarding to another shard and splitting commit batches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionShards {
     count: u16,
@@ -193,6 +196,8 @@ impl PartitionShards {
         self.count
     }
 
+    /// Whether partitions avoid shard 0 on a node with more than one shard,
+    /// see [`Self::new`].
     #[must_use]
     pub const fn skip_shard_zero(self) -> bool {
         self.skip_shard_zero
@@ -223,43 +228,34 @@ impl PartitionShards {
         self.shard_for_consensus_ns(namespace.inner())
     }
 
-    /// The shard that owns the consensus group `ns`.
-    ///
-    /// Consensus control-plane messages (`StartViewChange`, `DoViewChange`,
-    /// `StartView`, `Commit`) carry the group's `namespace: u64` raw. A
-    /// partition group uses its packed [`IggyNamespace`], and
-    /// [`Self::shard_for`] hashes the same value, so a partition and its group
-    /// share a shard.
-    /// The upper 16 bits of the Murmur3 hash are used because the low bits are
-    /// weak for small integer inputs.
+    /// The local owner of a packed partition group. The router handles metadata separately.
+    /// Each aligned block of partition IDs visits every owner once. Advancing the start
+    /// after each block breaks repeated alignment with round-robin partition leaders.
     #[must_use]
     pub fn shard_for_consensus_ns(self, ns: u64) -> u16 {
+        let partition = (ns >> PARTITION_SHIFT) & PARTITION_MASK;
         let mut hasher = Murmur3Hasher::default();
-        hasher.write_u64(ns);
-        let high = (hasher.finish32() >> 16) as u16;
-        self.first_owner() + high % self.owner_count()
+        hasher.write_u64(ns & !(PARTITION_MASK << PARTITION_SHIFT));
+        let base = u64::from(hasher.finish32() >> 16);
+        let owners = u64::from(self.owner_count());
+        let cycle = partition / owners;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the remainder is below the u16 owner count"
+        )]
+        let index = ((base + partition + cycle) % owners) as u16;
+        self.first_owner() + index
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use server_common::sharding::ShardId;
+    use server_common::sharding::{MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS, ShardId};
 
     const SHARD_COUNTS: [u16; 5] = [1, 2, 3, 4, 8];
     /// Enough namespaces that every shard of the largest count gets one.
     const NAMESPACES: u64 = 4096;
-
-    /// Owners under the formula before the skip flag existed, one per entry of
-    /// `SHARD_COUNTS`, computed with that code.
-    const UNSKIPPED_OWNERS: [(u64, [u16; 5]); 6] = [
-        (0, [0, 1, 1, 1, 5]),
-        (1, [0, 1, 0, 3, 7]),
-        (42, [0, 1, 2, 3, 7]),
-        (1 << 20, [0, 1, 1, 1, 1]),
-        (0xDEAD_BEEF, [0, 1, 0, 1, 5]),
-        (u64::MAX >> 1, [0, 1, 0, 1, 1]),
-    ];
 
     fn owners(shards: PartitionShards) -> BTreeSet<u16> {
         (0..NAMESPACES)
@@ -304,15 +300,112 @@ mod tests {
     }
 
     #[test]
-    fn given_no_skip_when_placing_should_keep_the_unskipped_owners() {
-        for (ns, expected) in UNSKIPPED_OWNERS {
-            let actual = SHARD_COUNTS
-                .map(|count| PartitionShards::new(count, false).shard_for_consensus_ns(ns));
-            assert_eq!(actual, expected, "namespace {ns:#x}");
-        }
+    fn given_four_partitions_when_placed_on_four_shards_should_use_every_owner() {
+        let shards = PartitionShards::new(4, false);
         assert_eq!(
-            owners(PartitionShards::new(4, false)),
-            BTreeSet::from([0, 1, 2, 3])
+            [0, 1, 2, 3].map(|id| shards.shard_for(&IggyNamespace::new(0, 0, id))),
+            [1, 2, 3, 0]
+        );
+    }
+
+    #[test]
+    fn given_two_topics_when_placing_twelve_partitions_should_spread_each_topic() {
+        for skip in [false, true] {
+            let shards = PartitionShards::new(32, skip);
+            let owners = [0, 1].map(|topic| {
+                std::array::from_fn::<_, 12, _>(|partition| {
+                    shards.shard_for(&IggyNamespace::new(0, topic, partition))
+                })
+            });
+            if skip {
+                assert_eq!(
+                    owners,
+                    [
+                        [27, 28, 29, 30, 31, 1, 2, 3, 4, 5, 6, 7],
+                        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    owners,
+                    [
+                        [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                        [25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4]
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_aligned_ranges_when_placing_partitions_should_balance_owner_counts() {
+        for count in [1, 2, 3, 8, 31, 32, u16::MAX] {
+            for skip in [false, true] {
+                let shards = PartitionShards::new(count, skip);
+                let owners = usize::from(shards.owner_count());
+                for length in [0, 1, owners - 1, owners, owners + 1, 2 * owners + 7] {
+                    for first in [0, (MAX_PARTITIONS - length) / owners * owners] {
+                        let mut loads = vec![0u32; owners];
+                        for partition in first..first + length {
+                            let ns = IggyNamespace::new(MAX_STREAMS - 1, MAX_TOPICS - 1, partition);
+                            let owner = shards.shard_for(&ns);
+                            loads[usize::from(owner - shards.first_owner())] += 1;
+                        }
+                        assert!(loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_round_robin_leaders_when_placing_full_cycles_should_use_every_owner_per_leader() {
+        for replicas in [2, 3, 5, 7] {
+            for owners in [replicas, 2 * replicas, 4 * replicas] {
+                for skip in [false, true] {
+                    let shards = PartitionShards::new(
+                        u16::try_from(owners + usize::from(skip)).unwrap(),
+                        skip,
+                    );
+                    let mut loads = vec![vec![0; owners]; replicas];
+                    for partition in 0..owners * owners {
+                        let owner = shards.shard_for(&IggyNamespace::new(0, 1, partition));
+                        loads[partition % replicas][usize::from(owner - shards.first_owner())] += 1;
+                    }
+                    assert!(
+                        loads
+                            .iter()
+                            .flatten()
+                            .all(|count| *count == owners / replicas)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_the_largest_namespace_when_placing_should_advance_within_the_last_block() {
+        let last = IggyNamespace::new(MAX_STREAMS - 1, MAX_TOPICS - 1, MAX_PARTITIONS - 1);
+        let previous = IggyNamespace::new(MAX_STREAMS - 1, MAX_TOPICS - 1, MAX_PARTITIONS - 2);
+        for skip in [false, true] {
+            let shards = PartitionShards::new(u16::MAX, skip);
+            let owner = shards.shard_for(&previous);
+            let next = if owner == shards.shard_count() - 1 {
+                shards.first_owner()
+            } else {
+                owner + 1
+            };
+            assert_eq!(shards.shard_for(&last), next);
+            assert_eq!(shards.shard_for_consensus_ns(last.inner()), next);
+        }
+    }
+
+    #[test]
+    fn given_sparse_partitions_when_placing_across_cycles_should_allow_shared_owners() {
+        let shards = PartitionShards::new(32, false);
+        assert_eq!(
+            shards.shard_for(&IggyNamespace::new(0, 1, 0)),
+            shards.shard_for(&IggyNamespace::new(0, 1, 63))
         );
     }
 

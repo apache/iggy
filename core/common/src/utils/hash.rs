@@ -17,10 +17,14 @@
 
 use twox_hash::XxHash32;
 
+/// The XXH32 hash of `data`, with seed 0.
+#[must_use]
 pub fn calculate_32(data: &[u8]) -> u32 {
     XxHash32::oneshot(0, data)
 }
 
+/// The BLAKE3 hash of `data`, as 64 lowercase hex digits.
+#[must_use]
 pub fn calculate_256(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
@@ -29,7 +33,7 @@ pub fn calculate_256(data: &[u8]) -> String {
 mod tests {
     #[test]
     fn given_same_input_calculate_should_produce_same_output() {
-        let input = "hello world".as_bytes();
+        let input = b"hello world";
         let output1 = super::calculate_32(input);
         let output2 = super::calculate_32(input);
         assert_eq!(output1, output2);

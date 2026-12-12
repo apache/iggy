@@ -17,7 +17,7 @@
 
 //! Outbound replica connector.
 //!
-//! Runs only on shard 0. For each peer replica with `peer_id > self_id` the
+//! Runs only on shard 0. For each roster or directory peer with `peer_id > self_id` the
 //! connector dials every missing link of the peer's bundle at startup and
 //! re-dials on a periodic sweep. After a successful TCP connect the
 //! connector hands the raw stream to the `on_dialed` callback supplied by
@@ -32,7 +32,7 @@
 //! Each sweep first refreshes the bundle of every peer, in both roles, so
 //! a bundle that stays incomplete past `handshake_grace` tears down, and a
 //! link of an old epoch gets its close request again (see
-//! [`crate::replica::bundle`]).
+//! `crate::replica::bundle`).
 //!
 //! Because delegation returns before the handshake completes, the sweep
 //! consults the shard-0 pending-dial set
@@ -43,91 +43,109 @@
 //! sweep would redial a link whose handshake is still in flight.
 
 use crate::IggyMessageBus;
-use crate::lifecycle::ShutdownToken;
+use crate::replica::directory::roster_slot_available;
 use crate::replica::links::peer_slot;
+use crate::resolver;
 use crate::{DialedReplicaFn, ReplicaLinkId};
-use compio::net::TcpStream;
-use std::net::SocketAddr;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
+use iggy_common::ReplicaEndpoint;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 use tracing::{debug, info};
 
-/// Dial every link to every peer with `peer_id > self_id` once, then launch
-/// a periodic sweep in the background. The periodic task handle is tracked
-/// on the bus so graceful shutdown can await it.
-#[allow(clippy::future_not_send)]
+/// Dial higher IDs immediately and on each reconnect sweep. For DNS peers
+/// the first sweep also runs in the tracked background task.
 pub async fn start(
     bus: &Rc<IggyMessageBus>,
     self_id: u8,
-    peers: Vec<(u8, SocketAddr)>,
+    peers: Vec<(u8, ReplicaEndpoint)>,
     on_dialed: DialedReplicaFn,
     reconnect_period: Duration,
 ) {
-    connect_all(bus, self_id, &peers, &on_dialed, reconnect_period).await;
-
-    let handler = on_dialed.clone();
+    // HTTP starts after this function returns. A DNS outage must not delay it.
     let token = bus.token();
+    let mut active = HashSet::new();
+    let mut missing = missing_links(bus, self_id, &peers, &active);
+    if missing.iter().all(|(_, addr)| addr.socket().is_some()) {
+        let initial = std::mem::take(&mut missing)
+            .into_iter()
+            .map(|(link, addr)| {
+                connect_one(bus, self_id, link, addr, &on_dialed, reconnect_period)
+            });
+        futures::select! {
+            _ = futures::future::join_all(initial).fuse() => {},
+            () = token.wait().fuse() => return,
+        }
+    }
+
     let bus_for_task = Rc::clone(bus);
     let handle = compio::runtime::spawn(async move {
-        periodic_reconnect(
-            &bus_for_task,
-            self_id,
-            peers,
-            handler,
-            reconnect_period,
-            token,
-        )
-        .await;
+        let connector = &bus_for_task;
+        let on_dialed = &on_dialed;
+        let mut dials = FuturesUnordered::new();
+        loop {
+            for (link, addr) in missing {
+                // A DNS lookup can span several sweeps. Keep one dial per
+                // link and epoch while other peers continue to retry.
+                if active.insert(link) {
+                    dials.push(async move {
+                        connect_one(connector, self_id, link, addr, on_dialed, reconnect_period)
+                            .await;
+                        link
+                    });
+                }
+            }
+
+            let next_sweep = token.sleep_or_shutdown(reconnect_period).fuse();
+            futures::pin_mut!(next_sweep);
+            loop {
+                futures::select! {
+                    link = dials.select_next_some() => {
+                        let _: bool = active.remove(&link);
+                    }
+                    running = next_sweep => {
+                        if !running {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            missing = missing_links(connector, self_id, &peers, &active);
+        }
     });
     bus.track_background(handle);
 }
 
-#[allow(clippy::future_not_send)]
-async fn connect_all(
+fn missing_links(
     bus: &IggyMessageBus,
     self_id: u8,
-    peers: &[(u8, SocketAddr)],
-    on_dialed: &DialedReplicaFn,
-    connect_timeout: Duration,
-) {
-    for &(peer_id, _) in peers {
-        bus.refresh_replica_bundle(peer_id);
-    }
-    // `replica_links_to_dial` skips links that are installed or whose
-    // delegated handshake is still in flight (`check_dial_pending`):
-    // redialing there would open a second connection for the same link.
-    // The owner-table claim in `install_replica_conn` refuses any that
-    // still gets through.
-    let dials = peers
+    peers: &[(u8, ReplicaEndpoint)],
+    active: &HashSet<ReplicaLinkId>,
+) -> Vec<(ReplicaLinkId, ReplicaEndpoint)> {
+    let (directory, released) = bus.peer_directory().snapshot();
+    let roster = peers
         .iter()
-        .filter(|&&(peer_id, _)| peer_id > self_id)
-        .flat_map(|&(peer_id, addr)| {
-            bus.replica_links_to_dial(peer_id)
-                .into_iter()
-                .map(move |link| (link, addr))
+        .filter(|(slot, _)| {
+            roster_slot_available(released, *slot)
+                && !directory.iter().any(|peer| peer.slot == *slot)
         })
-        .map(|(link, addr)| connect_one(bus, self_id, link, addr, on_dialed, connect_timeout));
-    // Dial concurrently so one unreachable peer's connect latency does not
-    // stall the rest. The futures share one task, so the `on_dialed`
-    // delegations never overlap. Inbound vs outbound never collide for
-    // the same peer (directionality: we dial only higher ids, accept only
-    // lower).
-    futures::future::join_all(dials).await;
-}
-
-#[allow(clippy::future_not_send)]
-async fn periodic_reconnect(
-    bus: &IggyMessageBus,
-    self_id: u8,
-    peers: Vec<(u8, SocketAddr)>,
-    on_dialed: DialedReplicaFn,
-    period: Duration,
-    token: ShutdownToken,
-) {
-    while token.sleep_or_shutdown(period).await {
-        connect_all(bus, self_id, &peers, &on_dialed, period).await;
+        .map(|(slot, addr)| (*slot, addr));
+    let admitted = directory.iter().map(|peer| (peer.slot, &peer.endpoint));
+    let mut missing = Vec::new();
+    for (peer_id, addr) in roster.chain(admitted) {
+        bus.refresh_replica_bundle(peer_id);
+        if peer_id > self_id {
+            for link in bus.replica_links_to_dial(peer_id) {
+                if !active.contains(&link) {
+                    missing.push((link, addr.clone()));
+                }
+            }
+        }
     }
-    debug!("replica reconnect periodic task exiting");
+    missing
 }
 
 /// Dial one link and hand the raw stream to `on_dialed` on success.
@@ -135,41 +153,36 @@ async fn periodic_reconnect(
 /// Connect failures are logged and swallowed; VSR tolerates missing
 /// peers and the periodic sweep retries. The handshake (and its
 /// `handshake_grace` bound) runs on the owning shard after delegation.
-///
-/// The dial is bounded by `connect_timeout`: the sweep joins every dial,
-/// so a peer that drops SYNs would otherwise hold the whole sweep for the
-/// kernel connect timeout (about two minutes on Linux) and starve the
-/// retries the heartbeat timeout depends on.
-#[allow(clippy::future_not_send)]
 async fn connect_one(
     bus: &IggyMessageBus,
     self_id: u8,
     link: ReplicaLinkId,
-    addr: SocketAddr,
+    addr: ReplicaEndpoint,
     on_dialed: &DialedReplicaFn,
     connect_timeout: Duration,
 ) {
     let peer_id = link.replica;
-    let stream = match compio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            debug!(replica = peer_id, link = link.link, %addr, "connect failed: {e}");
-            return;
-        }
-        Err(_) => {
-            debug!(
-                replica = peer_id,
-                link = link.link,
-                %addr,
-                ?connect_timeout,
-                "connect timed out"
-            );
+    let directory = bus.peer_directory();
+    let (initial, _) = directory.snapshot();
+    let occupant = initial.iter().find(|peer| peer.slot == peer_id);
+    let current = || {
+        let (peers, released) = directory.snapshot();
+        bus.wants_replica_dial(link)
+            && peers.iter().find(|peer| peer.slot == peer_id) == occupant
+            && occupant.map_or_else(
+                || roster_slot_available(released, peer_id),
+                |peer| peer.endpoint == addr,
+            )
+    };
+    let deadline = resolver::LOOKUP_TIMEOUT.max(connect_timeout);
+    let stream = match resolver::connect(&addr, deadline, connect_timeout, current).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!(replica = peer_id, link = link.link, %addr, %error, "connect failed");
             return;
         }
     };
-    // A bundle that tore down during the connect wants this link in a new
-    // epoch; the next sweep dials it.
-    if !bus.wants_replica_dial(link) {
+    if !current() {
         debug!(
             replica = peer_id,
             link = link.link,

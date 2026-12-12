@@ -41,6 +41,12 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     case rewrapStreamKeys = 75
     /// A replicated shadow topic change the server proposes itself.
     case shadowTopic = 76
+    /// The resolved form of `manageCluster`. The primary commits a membership
+    /// change under it, so its reply carries it.
+    case manageClusterResolved = 77
+    /// A replicated bind of a joining node's disk the server proposes itself.
+    case bindClusterNode = 78
+    case reportClusterTransition = 79
 
     case createStream = 128
     // 129 was updateStream. The server keeps the code retired.
@@ -66,6 +72,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     case leaveConsumerGroup = 149
     case updateResource = 150
     case retireGeoOrigin = 151
+    case manageCluster = 152
 
     case sendMessages = 160
     case storeConsumerOffset = 161
@@ -76,6 +83,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     case transitionPartitionHistory = 168
     case retireConsumerGroupOwners = 169
     case stateMachineCommand = 170
+    case rollSegment = 171
 
     private static let internalStart = ConsensusOperation.createTopicWithAssignments.rawValue
     private static let metadataStart = ConsensusOperation.createStream.rawValue
@@ -85,7 +93,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     /// plus the operations the server orders on the partition plane.
     var isInternal: Bool {
         switch self {
-        case .retireSession, .installConsumerGroupOwner, .transitionPartitionHistory, .retireConsumerGroupOwners, .stateMachineCommand:
+        case .retireSession, .installConsumerGroupOwner, .transitionPartitionHistory, .retireConsumerGroupOwners, .stateMachineCommand, .rollSegment:
             true
         default:
             rawValue >= Self.internalStart && rawValue < Self.metadataStart
@@ -102,7 +110,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
             .deletePartitions, .createConsumerGroup, .deleteConsumerGroup, .createUser,
             .deleteUser, .changePassword, .updatePermissions, .createPersonalAccessToken,
             .deletePersonalAccessToken, .joinConsumerGroup, .leaveConsumerGroup, .updateResource,
-            .retireGeoOrigin:
+            .retireGeoOrigin, .manageCluster:
             return true
         default:
             return false
@@ -144,6 +152,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
         case .leaveConsumerGroup: .leaveConsumerGroup
         case .updateResource: .updateResource
         case .retireGeoOrigin: .retireGeoOrigin
+        case .manageCluster: .manageCluster
         default: nil
         }
     }

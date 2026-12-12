@@ -330,9 +330,17 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 
 			switch compression {
 			case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
-				payloadSlice, err = s2.Decode(nil, payloadSlice)
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
+				// S2 output is never 0 bytes, so an empty payload was sent raw
+				// and s2.Decode would refuse it as corrupt. A fresh slice keeps
+				// it apart from the reply, as a decoded payload is: the view's
+				// spare capacity runs into the user headers.
+				if len(payloadSlice) == 0 {
+					payloadSlice = []byte{}
+				} else {
+					payloadSlice, err = s2.Decode(nil, payloadSlice)
+					if err != nil {
+						return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
+					}
 				}
 			}
 
@@ -563,8 +571,9 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 	// ones are ignored rather than trusted.
 	if topic.TopicType == iggcon.TopicTypeGeo {
 		mode := iggcon.GeoModeGeo
-		if topicStringOption(topic, iggcon.TopicOptionGeoMode) == string(iggcon.GeoModeGeoTiered) {
-			mode = iggcon.GeoModeGeoTiered
+		switch stored := iggcon.GeoMode(topicStringOption(topic, iggcon.TopicOptionGeoMode)); stored {
+		case iggcon.GeoModeGeoTiered, iggcon.GeoModeGeoLink:
+			mode = stored
 		}
 		topic.GeoMode = &mode
 		topic.FreshUploadInterval = topicDurationOption(topic, iggcon.TopicOptionFreshUploadInterval)
@@ -954,6 +963,8 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		transport = string(iggcon.Tcp)
 	case 2:
 		transport = string(iggcon.Quic)
+	case 4:
+		transport = string(iggcon.WebSocket)
 	}
 
 	addressLength := int(binary.LittleEndian.Uint32(payload[position+9 : position+13]))

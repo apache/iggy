@@ -20,7 +20,7 @@ use crate::args::common::ListMode;
 use clap::{Args, Subcommand};
 
 #[derive(Debug, Clone, Subcommand)]
-pub(crate) enum ClientAction {
+pub enum ClientAction {
     /// Get details of a single client with given ID
     ///
     /// Client ID is unique numerical identifier not to be confused with the user.
@@ -42,13 +42,13 @@ pub(crate) enum ClientAction {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClientGetArgs {
+pub struct ClientGetArgs {
     /// Client ID to get
     pub(crate) client_id: u32,
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct ClientListArgs {
+pub struct ClientListArgs {
     /// List mode (table or list)
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,

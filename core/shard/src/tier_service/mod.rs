@@ -40,11 +40,6 @@
 //! put that stops making progress, and gives a slow create-only put a second
 //! attempt.
 
-#![allow(
-    clippy::future_not_send,
-    reason = "every job and store call runs on the shard that owns it and never crosses threads"
-)]
-
 #[cfg(test)]
 mod put_tests;
 mod store;
@@ -87,18 +82,28 @@ pub struct ClassLimits {
 /// The caps of a tier service and how its store treats calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TierServiceConfig {
+    /// The caps of [`TierJobClass::DemandFetch`], the fetches that a waiting
+    /// poll needs.
     pub demand_fetch: ClassLimits,
+    /// The caps of [`TierJobClass::Upload`], the uploads of sealed segments.
     pub upload: ClassLimits,
+    /// The caps of [`TierJobClass::FreshUpload`], the uploads of fresh
+    /// objects.
     pub fresh_upload: ClassLimits,
+    /// The caps of [`TierJobClass::SpeculativeFetch`], readahead and chunk
+    /// hydration.
     pub speculative_fetch: ClassLimits,
+    /// The caps of [`TierJobClass::Delete`], object deletes.
     pub delete: ClassLimits,
+    /// The caps of [`TierJobClass::Housekeeping`] jobs.
     pub housekeeping: ClassLimits,
+    /// How the store of the service times, retries and splits its calls.
     pub calls: StoreCallPolicy,
 }
 
 impl TierServiceConfig {
     #[must_use]
-    pub const fn limits(&self, class: TierJobClass) -> ClassLimits {
+    pub(crate) const fn limits(&self, class: TierJobClass) -> ClassLimits {
         match class {
             TierJobClass::DemandFetch => self.demand_fetch,
             TierJobClass::Upload => self.upload,
@@ -147,8 +152,9 @@ impl Default for TierServiceConfig {
 }
 
 /// What runs and what waits in one class.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ClassLoad {
+pub(crate) struct ClassLoad {
     pub running: usize,
     pub running_bytes: u64,
     pub queued: usize,
@@ -208,8 +214,15 @@ where
         &self.inner.store
     }
 
+    /// The bus that runs the service's jobs and times them.
     #[must_use]
-    pub fn load(&self, class: TierJobClass) -> ClassLoad {
+    pub fn bus(&self) -> &B {
+        &self.inner.bus
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn load(&self, class: TierJobClass) -> ClassLoad {
         let classes = self.inner.classes.borrow();
         let state = &classes[slot(class)];
         ClassLoad {
@@ -237,7 +250,7 @@ where
         if scope.is_cancelled() {
             return TierJobHandle::ready(Err(TierJobCancelled));
         }
-        let (answer, answered) = oneshot::channel();
+        let (answer_sender, answered) = oneshot::channel();
         let job_scope = scope.clone();
         let store = Rc::clone(&self.inner.store);
         // An async block runs nothing before its first poll, so `job` starts
@@ -250,7 +263,7 @@ where
                 job_scope.run_until_cancelled(job(store)).await
             };
             // Nobody waits once the handle is gone.
-            let _ = answer.send(result);
+            let _: Option<()> = answer_sender.send(result).ok();
         }
         .boxed_local();
         self.inner.enqueue(

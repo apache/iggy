@@ -39,7 +39,8 @@
 //! cluster-wide PSK-derived subkey, not a per-replica key, so any PSK
 //! holder can mint a valid MAC for any (smaller) replica id - there is
 //! no anti-Sybil guarantee. With auth disabled the `ReplicaHello` id is
-//! trusted unverified after the build-identity check.
+//! trusted unverified after the build-identity check. CA TLS with voter certificate fingerprints additionally binds each voter ID to its leaf certificate. Every admitted learner also holds the cluster PSK
+//! and can authenticate as a voter with an ID below the accepting node.
 //!
 //! Enabling auth requires restarting every node together. The earlier change from a constant cluster ID to one derived from the cluster name also required a coordinated restart.
 //!
@@ -72,12 +73,14 @@
 
 use crate::framing;
 use crate::replica::auth::{
-    self, ChannelBinding, HandshakeStatus, HeartbeatTimings, LinkPlacement, ReplicaAuth, Transcript,
+    self, ChannelBinding, DirectoryBinding, HandshakeStatus, HeartbeatTimings, LinkExtension,
+    LinkPlacement, ReplicaAuth, Transcript,
 };
+use crate::replica::directory::{PeerDirectory, roster_slot_available};
 use crate::{GenericHeader, Message};
 use compio::io::{AsyncRead, AsyncWrite};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
-use iggy_common::IggyError;
+use iggy_common::{IggyError, StorageIncarnation};
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -98,15 +101,21 @@ pub const MAX_COMPATIBLE_RELEASES: usize = 128;
 /// `Rc`-shared clones are cheap.
 #[derive(Clone)]
 pub struct ReplicaHandshakeCtx {
+    /// Build identity of this node, see [`binary_identity`].
     pub binary_identity: [u8; auth::IDENTITY_LEN],
     /// The releases this one lists in the release compatibility table.
     pub compatible_releases: Rc<[CompatibleRelease]>,
+    /// Cluster id that every hello and challenge must carry.
     pub cluster_id: u128,
+    /// Replica id of this node.
     pub self_id: u8,
+    /// Number of roster nodes; ids from here up are directory peers.
     pub replica_count: u8,
     /// Values that the peer must match, or the handshake fails.
     pub heartbeat: HeartbeatTimings,
+    /// MAC keys of the cluster PSK; `None` runs the handshake without auth.
     pub auth: Option<Rc<ReplicaAuth>>,
+    /// TLS material; `None` keeps the replica plane in plaintext.
     pub tls: Option<Rc<ReplicaTlsCtx>>,
 }
 
@@ -119,7 +128,7 @@ impl ReplicaHandshakeCtx {
     /// the hello body, the identities the dialer lists, contains it. The
     /// node without the row therefore only ever answers under its own
     /// identity and needs no knowledge of the other release.
-    fn link_identity_of_hello(
+    pub(crate) fn link_identity_of_hello(
         &self,
         dialer_identity: [u8; auth::IDENTITY_LEN],
         body: &[u8],
@@ -128,7 +137,11 @@ impl ReplicaHandshakeCtx {
         if !rest.is_empty() {
             return None;
         }
-        if self.accepts(&dialer_identity) {
+        if accepts_identity(
+            &self.binary_identity,
+            &self.compatible_releases,
+            &dialer_identity,
+        ) {
             return Some(dialer_identity);
         }
         listed
@@ -136,8 +149,24 @@ impl ReplicaHandshakeCtx {
             .then_some(self.binary_identity)
     }
 
-    fn accepts(&self, identity: &[u8; auth::IDENTITY_LEN]) -> bool {
-        *identity == self.binary_identity || self.listed(identity).is_some()
+    /// The storage incarnations a link with `peer` binds, this node's first,
+    /// `UNBOUND` for a roster node. `None` for a peer in neither roster nor directory.
+    fn link_incarnations(
+        &self,
+        directory: &PeerDirectory,
+        peer: u8,
+    ) -> Option<(StorageIncarnation, StorageIncarnation)> {
+        let own = directory.self_incarnation();
+        let (peers, released) = directory.snapshot();
+        let other = peers
+            .iter()
+            .find(|entry| entry.slot == peer)
+            .map(|peer| peer.storage_incarnation)
+            .or_else(|| {
+                (peer < self.replica_count && roster_slot_available(released, peer))
+                    .then_some(StorageIncarnation::UNBOUND)
+            })?;
+        Some((own, other))
     }
 
     fn listed(&self, identity: &[u8; auth::IDENTITY_LEN]) -> Option<&CompatibleRelease> {
@@ -174,7 +203,9 @@ impl ReplicaHandshakeCtx {
 /// A release that this node links with although it is not its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompatibleRelease {
+    /// Version string of the release, as in the compatibility table.
     pub release: String,
+    /// Build identity of `release` under the formats of this build.
     pub identity: [u8; auth::IDENTITY_LEN],
 }
 
@@ -207,10 +238,54 @@ impl CompatibleRelease {
 /// endpoint mistakenly dialed into the replica port fails the ALPN
 /// negotiation instead of reaching the replica handshake.
 pub struct ReplicaTlsCtx {
+    /// Config of the acceptor (TLS server) role.
     pub server: Arc<rustls::ServerConfig>,
+    /// Config of the dialer (TLS client) role.
     pub client: Arc<rustls::ClientConfig>,
     /// Keyed by replica id; one entry per roster node.
     pub peer_names: HashMap<u8, ServerName<'static>>,
+    /// SHA-256 of the leaf certificate pinned to each voter, indexed by
+    /// replica id. Empty turns pinning off. A slot without a pin refuses a
+    /// certificate that is pinned to another voter.
+    pub voter_certificates: Vec<Option<[u8; 32]>>,
+}
+
+impl ReplicaTlsCtx {
+    pub(crate) fn certificate_digest(
+        peer: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+    ) -> Option<[u8; 32]> {
+        let leaf = peer?.first()?;
+        ring::digest::digest(&ring::digest::SHA256, leaf.as_ref())
+            .as_ref()
+            .try_into()
+            .ok()
+    }
+
+    pub(crate) fn certificate_matches_slot(
+        &self,
+        slot: u8,
+        digest: Option<[u8; 32]>,
+        directory: &PeerDirectory,
+    ) -> bool {
+        let (peers, released) = directory.snapshot();
+        let pin = match peers.iter().find(|entry| entry.slot == slot) {
+            Some(peer) => peer.certificate,
+            None if roster_slot_available(released, slot) => self
+                .voter_certificates
+                .get(usize::from(slot))
+                .copied()
+                .flatten(),
+            None => return false,
+        };
+        if let Some(pin) = pin {
+            return Some(pin) == digest;
+        }
+        self.voter_certificates.is_empty()
+            || digest.is_some_and(|digest| {
+                !self.voter_certificates.contains(&Some(digest))
+                    && !peers.iter().any(|peer| peer.certificate == Some(digest))
+            })
+    }
 }
 
 /// Run the acceptor half on a delegated inbound stream of link
@@ -241,10 +316,10 @@ pub struct ReplicaTlsCtx {
 ///
 /// Returns an error on any framing failure or rejected handshake; the
 /// caller drops the stream.
-#[allow(clippy::future_not_send, clippy::similar_names, clippy::too_many_lines)]
 pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
+    directory: &PeerDirectory,
     expected_peer: u8,
     placement: LinkPlacement,
     binding: ChannelBinding,
@@ -260,6 +335,102 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
     // Modern peers read the build-gate response even with auth disabled.
     // Legacy unauthenticated peers discard the challenge in consensus dispatch.
 
+    let CheckedHello {
+        hello_identity,
+        link_identity,
+        directory_binding,
+    } = check_hello(stream, ctx, directory, &msg).await?;
+    check_link_settings(stream, ctx, header, expected_peer, placement).await?;
+
+    let Some(auth) = auth else {
+        framing::write_message(
+            stream,
+            with_timings(
+                with_identity(
+                    build_challenge_message(our_cluster, self_id, HandshakeStatus::Ok, None),
+                    &link_identity,
+                ),
+                ctx.heartbeat,
+            ),
+        )
+        .await?;
+        ctx.log_other_release(peer_id, &link_identity, &hello_identity);
+        return Ok(());
+    };
+
+    if !has_nonce {
+        return reject(
+            stream,
+            our_cluster,
+            self_id,
+            peer_id,
+            HandshakeStatus::AuthRequired,
+            false,
+        )
+        .await;
+    }
+
+    let nonce_d = auth::read_nonce(&header.reserved_command);
+    let nonce_a = auth::random_nonce()?;
+    let transcript = Transcript {
+        hello_hash: blake3::hash(msg.as_slice()),
+        binary_identity: link_identity,
+        placement,
+        cluster_id: our_cluster,
+        dialer_id: peer_id,
+        acceptor_id: self_id,
+        nonce_d,
+        nonce_a,
+        binding,
+        extension: directory_binding.map(LinkExtension::Directory),
+    };
+    let mac_a = auth.acceptor_mac(&transcript);
+    framing::write_message(
+        stream,
+        with_timings(
+            with_identity(
+                build_challenge_message(
+                    our_cluster,
+                    self_id,
+                    HandshakeStatus::Ok,
+                    Some((&nonce_a, &mac_a)),
+                ),
+                &link_identity,
+            ),
+            ctx.heartbeat,
+        ),
+    )
+    .await?;
+
+    acceptor_finish(stream, ctx, auth, &transcript, &hello_identity).await
+}
+
+/// The parts of an accepted `ReplicaHello` that the rest of
+/// [`acceptor_handshake`] uses.
+struct CheckedHello {
+    /// The identity the dialer announced in the header.
+    hello_identity: [u8; auth::IDENTITY_LEN],
+    /// The identity the link runs under, see
+    /// [`ReplicaHandshakeCtx::link_identity_of_hello`].
+    link_identity: [u8; auth::IDENTITY_LEN],
+    /// `Some` when either end is outside the static roster.
+    directory_binding: Option<DirectoryBinding>,
+}
+
+/// Check the command, cluster, build identity and direction of a
+/// `ReplicaHello`, and that a link with a node outside the roster runs
+/// with auth. Each refusal sends a reject challenge.
+async fn check_hello<S: AsyncRead + AsyncWrite>(
+    stream: &mut S,
+    ctx: &ReplicaHandshakeCtx,
+    directory: &PeerDirectory,
+    msg: &Message<GenericHeader>,
+) -> Result<CheckedHello, IggyError> {
+    let our_cluster = ctx.cluster_id;
+    let self_id = ctx.self_id;
+    let auth = ctx.auth.as_deref();
+    let header = msg.header();
+    let peer_id = header.replica;
     if header.command != Command::ReplicaHello {
         return reject(
             stream,
@@ -297,7 +468,10 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
     // Directional rule: a replica only accepts inbound from peers with
     // strictly lower ids. The peer is responsible for not dialing us if
     // it has the higher id; this is just defensive.
-    if peer_id >= ctx.replica_count || peer_id >= self_id {
+    let Some((own_incarnation, peer_incarnation)) = ctx
+        .link_incarnations(directory, peer_id)
+        .filter(|_| peer_id < self_id)
+    else {
         return reject(
             stream,
             our_cluster,
@@ -307,9 +481,46 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
             true,
         )
         .await;
+    };
+    let directory_binding = directory_binding(peer_incarnation, own_incarnation);
+    if directory_binding.is_some() && auth.is_none() {
+        return reject(
+            stream,
+            our_cluster,
+            self_id,
+            peer_id,
+            HandshakeStatus::JoinRequiresAuth,
+            true,
+        )
+        .await;
     }
+    Ok(CheckedHello {
+        hello_identity,
+        link_identity,
+        directory_binding,
+    })
+}
+
+/// Check that a `ReplicaHello` names the link placement and the heartbeat
+/// timings of this node. Each refusal sends a reject challenge.
+async fn check_link_settings<S: AsyncRead + AsyncWrite>(
+    stream: &mut S,
+    ctx: &ReplicaHandshakeCtx,
+    header: &GenericHeader,
+    expected_peer: u8,
+    placement: LinkPlacement,
+) -> Result<(), IggyError> {
+    let our_cluster = ctx.cluster_id;
+    let self_id = ctx.self_id;
+    let peer_id = header.replica;
     let announced = LinkPlacement::read(&header.reserved_command);
     let placement_status = if announced.links != placement.links {
+        warn!(
+            replica = peer_id,
+            local_links = placement.links,
+            peer_links = announced.links,
+            "cluster.coordinator.replica_connections_per_peer must resolve to the same count on both nodes"
+        );
         HandshakeStatus::LinkCountMismatch
     } else if peer_id != expected_peer || announced.link != placement.link {
         HandshakeStatus::PlacementMismatch
@@ -358,66 +569,22 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
         }
         return Err(IggyError::InvalidCommand);
     }
+    Ok(())
+}
 
-    let Some(auth) = auth else {
-        framing::write_message(
-            stream,
-            with_timings(
-                with_identity(
-                    build_challenge_message(our_cluster, self_id, HandshakeStatus::Ok, None),
-                    &link_identity,
-                ),
-                ctx.heartbeat,
-            ),
-        )
-        .await?;
-        ctx.log_other_release(peer_id, &link_identity, &hello_identity);
-        return Ok(());
-    };
-
-    if !has_nonce {
-        return reject(
-            stream,
-            our_cluster,
-            self_id,
-            peer_id,
-            HandshakeStatus::AuthRequired,
-            false,
-        )
-        .await;
-    }
-
-    let nonce_d = auth::read_nonce(&header.reserved_command);
-    let nonce_a = auth::random_nonce()?;
-    let transcript = Transcript {
-        hello_hash: blake3::hash(msg.as_slice()),
-        binary_identity: link_identity,
-        placement,
-        cluster_id: our_cluster,
-        dialer_id: peer_id,
-        acceptor_id: self_id,
-        nonce_d,
-        nonce_a,
-        binding,
-    };
-    let mac_a = auth.acceptor_mac(&transcript);
-    framing::write_message(
-        stream,
-        with_timings(
-            with_identity(
-                build_challenge_message(
-                    our_cluster,
-                    self_id,
-                    HandshakeStatus::Ok,
-                    Some((&nonce_a, &mac_a)),
-                ),
-                &link_identity,
-            ),
-            ctx.heartbeat,
-        ),
-    )
-    .await?;
-
+/// Read the `ReplicaFinish` of the dialer and verify its MAC over
+/// `transcript`.
+async fn acceptor_finish<S: AsyncRead + AsyncWrite>(
+    stream: &mut S,
+    ctx: &ReplicaHandshakeCtx,
+    auth: &ReplicaAuth,
+    transcript: &Transcript,
+    hello_identity: &[u8; auth::IDENTITY_LEN],
+) -> Result<(), IggyError> {
+    let our_cluster = ctx.cluster_id;
+    let self_id = ctx.self_id;
+    let peer_id = transcript.dialer_id;
+    let link_identity = transcript.binary_identity;
     let finish = framing::read_message(stream, HEADER_SIZE).await?;
     // Past this point the dialer has been installed on its owning shard (or
     // bailed on `mac_a`) and is no longer reading handshake frames, so every
@@ -440,7 +607,7 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
         .await;
     }
     let mac_d = auth::read_mac(&finish.header().reserved_command);
-    if !auth.verify_dialer_mac(&transcript, &mac_d) {
+    if !auth.verify_dialer_mac(transcript, &mac_d) {
         return reject(
             stream,
             our_cluster,
@@ -451,7 +618,7 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
         )
         .await;
     }
-    ctx.log_other_release(peer_id, &link_identity, &hello_identity);
+    ctx.log_other_release(peer_id, &link_identity, hello_identity);
     Ok(())
 }
 
@@ -475,10 +642,10 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
 ///
 /// Returns `Err(())` on any write, read, command, status, or MAC
 /// failure (already logged).
-#[allow(clippy::future_not_send, clippy::similar_names, clippy::too_many_lines)]
 pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
+    directory: &PeerDirectory,
     peer_id: u8,
     placement: LinkPlacement,
     binding: ChannelBinding,
@@ -486,6 +653,22 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     let cluster_id = ctx.cluster_id;
     let self_id = ctx.self_id;
     let auth = ctx.auth.as_deref();
+    let Some((own_incarnation, peer_incarnation)) = ctx.link_incarnations(directory, peer_id)
+    else {
+        warn!(
+            replica = peer_id,
+            "replica is neither a roster member nor a directory peer, dropping the dialed link"
+        );
+        return Err(());
+    };
+    let directory_binding = directory_binding(own_incarnation, peer_incarnation);
+    if directory_binding.is_some() && auth.is_none() {
+        warn!(
+            replica = peer_id,
+            "a replica link with a node outside the static roster requires cluster.auth.enabled"
+        );
+        return Err(());
+    }
     let nonce_d = match if auth.is_some() {
         auth::random_nonce()
     } else {
@@ -516,6 +699,60 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
         return Err(());
     }
 
+    let (challenge, link_identity) = read_challenge(stream, ctx, peer_id, placement.links).await?;
+    let Some(auth) = auth else {
+        ctx.log_other_release(peer_id, &link_identity, &ctx.binary_identity);
+        return Ok(());
+    };
+    let nonce_a = auth::read_nonce(&challenge.header().reserved_command);
+    let mac_a = auth::read_mac(&challenge.header().reserved_command);
+    let transcript = Transcript {
+        hello_hash,
+        binary_identity: link_identity,
+        placement,
+        cluster_id,
+        dialer_id: self_id,
+        acceptor_id: peer_id,
+        nonce_d,
+        nonce_a,
+        binding,
+        extension: directory_binding.map(LinkExtension::Directory),
+    };
+    if !auth.verify_acceptor_mac(&transcript, &mac_a) {
+        warn!(
+            replica = peer_id,
+            "replica handshake MAC verification failed"
+        );
+        return Err(());
+    }
+    let mac_d = auth.dialer_mac(&transcript);
+    if let Err(e) = framing::write_message(
+        stream,
+        with_identity(
+            build_finish_message(cluster_id, self_id, &mac_d),
+            &link_identity,
+        ),
+    )
+    .await
+    {
+        warn!(replica = peer_id, "handshake finish write failed: {e}");
+        return Err(());
+    }
+    ctx.log_other_release(peer_id, &link_identity, &ctx.binary_identity);
+    Ok(())
+}
+
+/// Read the `ReplicaChallenge` of the acceptor and check its command,
+/// status, heartbeat timings, cluster, replica and identity. Returns the
+/// challenge and the identity the link runs under. `local_links` is the link
+/// count of this node, logged when the peer refuses it.
+async fn read_challenge<S: AsyncRead + AsyncWrite>(
+    stream: &mut S,
+    ctx: &ReplicaHandshakeCtx,
+    peer_id: u8,
+    local_links: u16,
+) -> Result<(Message<GenericHeader>, [u8; auth::IDENTITY_LEN]), ()> {
+    let cluster_id = ctx.cluster_id;
     let challenge = match framing::read_message(stream, HEADER_SIZE).await {
         Ok(msg) => msg,
         Err(e) => {
@@ -544,6 +781,15 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
         tracing::error!(replica = peer_id, "replica link refused: {mismatch}");
         return Err(());
     }
+    if status == HandshakeStatus::LinkCountMismatch {
+        warn!(
+            replica = peer_id,
+            reason = status.as_str(),
+            local_links,
+            "peer requires a different link count: set cluster.coordinator.replica_connections_per_peer to the same value on both nodes"
+        );
+        return Err(());
+    }
     if status != HandshakeStatus::Ok {
         warn!(
             replica = peer_id,
@@ -554,52 +800,44 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     }
     let header = challenge.header();
     let link_identity = auth::read_identity(&header.reserved_command);
-    if header.cluster != cluster_id || header.replica != peer_id || !ctx.accepts(&link_identity) {
+    if header.cluster != cluster_id
+        || header.replica != peer_id
+        || !accepts_identity(
+            &ctx.binary_identity,
+            &ctx.compatible_releases,
+            &link_identity,
+        )
+    {
         warn!(
             replica = peer_id,
             "incompatible replica identity in handshake response"
         );
         return Err(());
     }
-    let Some(auth) = auth else {
-        ctx.log_other_release(peer_id, &link_identity, &ctx.binary_identity);
-        return Ok(());
-    };
-    let nonce_a = auth::read_nonce(&challenge.header().reserved_command);
-    let mac_a = auth::read_mac(&challenge.header().reserved_command);
-    let transcript = Transcript {
-        hello_hash,
-        binary_identity: link_identity,
-        placement,
-        cluster_id,
-        dialer_id: self_id,
-        acceptor_id: peer_id,
-        nonce_d,
-        nonce_a,
-        binding,
-    };
-    if !auth.verify_acceptor_mac(&transcript, &mac_a) {
-        warn!(
-            replica = peer_id,
-            "replica handshake MAC verification failed"
-        );
-        return Err(());
-    }
-    let mac_d = auth.dialer_mac(&transcript);
-    if let Err(e) = framing::write_message(
-        stream,
-        with_identity(
-            build_finish_message(cluster_id, self_id, &mac_d),
-            &link_identity,
-        ),
-    )
-    .await
-    {
-        warn!(replica = peer_id, "handshake finish write failed: {e}");
-        return Err(());
-    }
-    ctx.log_other_release(peer_id, &link_identity, &ctx.binary_identity);
-    Ok(())
+    Ok((challenge, link_identity))
+}
+
+/// `None` between two roster nodes, so a static link signs the bytes it always signed.
+fn directory_binding(
+    dialer: StorageIncarnation,
+    acceptor: StorageIncarnation,
+) -> Option<DirectoryBinding> {
+    (dialer.is_bound() || acceptor.is_bound()).then(|| DirectoryBinding {
+        dialer_incarnation: dialer.into(),
+        acceptor_incarnation: acceptor.into(),
+    })
+}
+
+/// Whether a node under `own_identity` listing `compatible_releases` links with `identity`.
+pub(crate) fn accepts_identity(
+    own_identity: &[u8; auth::IDENTITY_LEN],
+    compatible_releases: &[CompatibleRelease],
+    identity: &[u8; auth::IDENTITY_LEN],
+) -> bool {
+    identity == own_identity
+        || compatible_releases
+            .iter()
+            .any(|release| release.identity == *identity)
 }
 
 /// Log a rejected handshake with its `reason` and, when `nack` is set, send a
@@ -609,15 +847,14 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
 /// peers, whose consensus dispatch safely discards the unexpected challenge.
 /// Missing-nonce and post-challenge rejects set `nack` to false.
 /// Always returns `Err` so callers `return`.
-#[allow(clippy::future_not_send, clippy::similar_names)]
-async fn reject<S: AsyncRead + AsyncWrite>(
+pub(crate) async fn reject<S: AsyncRead + AsyncWrite, T>(
     stream: &mut S,
     cluster_id: u128,
     self_id: u8,
     peer_id: u8,
     reason: HandshakeStatus,
     nack: bool,
-) -> Result<(), IggyError> {
+) -> Result<T, IggyError> {
     warn!(
         replica = peer_id,
         reason = reason.as_str(),
@@ -643,13 +880,13 @@ async fn reject<S: AsyncRead + AsyncWrite>(
 /// On success pass `Some((nonce_a, mac_a))`, placed at `reserved_command[0..32]`
 /// and `[32..64]`; on a reject pass `None` (no nonce/MAC). The three disjoint
 /// regions (nonce / MAC / status) never overlap.
-fn build_challenge_message(
+pub(crate) fn build_challenge_message(
     cluster_id: u128,
     replica_id: u8,
     status: HandshakeStatus,
     nonce_mac: Option<(&[u8; auth::NONCE_LEN], &[u8; auth::MAC_LEN])>,
 ) -> Message<GenericHeader> {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     Message::<GenericHeader>::new(size_of::<GenericHeader>()).transmute_header(
         |_, h: &mut GenericHeader| {
             h.command = Command::ReplicaChallenge;
@@ -680,7 +917,11 @@ fn build_hello_message(
     compatible_releases: &[CompatibleRelease],
 ) -> Message<GenericHeader> {
     let size = HEADER_SIZE + compatible_releases.len() * auth::IDENTITY_LEN;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`set_replica_handshake_ctx` caps the release row at `MAX_COMPATIBLE_RELEASES` \
+                  identities, so the frame is under 5 KiB"
+    )]
     let mut hello =
         Message::<GenericHeader>::new(size).transmute_header(|_, h: &mut GenericHeader| {
             h.command = Command::ReplicaHello;
@@ -701,12 +942,12 @@ fn build_hello_message(
 
 /// Build the dialer's `ReplicaFinish` frame carrying `mac_d` in
 /// `reserved_command[32..64]`.
-fn build_finish_message(
+pub(crate) fn build_finish_message(
     cluster_id: u128,
     replica_id: u8,
     mac_d: &[u8; auth::MAC_LEN],
 ) -> Message<GenericHeader> {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     Message::<GenericHeader>::new(size_of::<GenericHeader>()).transmute_header(
         |_, h: &mut GenericHeader| {
             h.command = Command::ReplicaFinish;
@@ -719,7 +960,7 @@ fn build_finish_message(
     )
 }
 
-fn with_timings(
+pub(crate) fn with_timings(
     message: Message<GenericHeader>,
     timings: HeartbeatTimings,
 ) -> Message<GenericHeader> {
@@ -729,7 +970,7 @@ fn with_timings(
     })
 }
 
-fn with_identity(
+pub(crate) fn with_identity(
     message: Message<GenericHeader>,
     identity: &[u8; auth::IDENTITY_LEN],
 ) -> Message<GenericHeader> {
@@ -757,20 +998,88 @@ fn identity_at(
     storage_format: &[u8],
 ) -> [u8; auth::IDENTITY_LEN] {
     let mut hasher = blake3::Hasher::new_derive_key("apache.iggy replica identity v2");
-    hasher.update(&iggy_binary_protocol::IGGY_PROTOCOL_VERSION.to_le_bytes());
-    hasher.update(&wire_revision.to_le_bytes());
-    hasher.update(&(release.len() as u64).to_le_bytes());
-    hasher.update(release.as_bytes());
-    hasher.update(&(storage_format.len() as u64).to_le_bytes());
-    hasher.update(storage_format);
-    *hasher.finalize().as_bytes()
+    *hasher
+        .update(&iggy_binary_protocol::IGGY_PROTOCOL_VERSION.to_le_bytes())
+        .update(&wire_revision.to_le_bytes())
+        .update(&(release.len() as u64).to_le_bytes())
+        .update(release.as_bytes())
+        .update(&(storage_format.len() as u64).to_le_bytes())
+        .update(storage_format)
+        .finalize()
+        .as_bytes()
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::{CompatibleRelease, binary_identity};
+    use crate::replica::auth::IDENTITY_LEN;
+    use server_common::tracing_capture::logged_events;
     use std::io::Write;
     use std::process::Command;
+    use std::rc::Rc;
+    use tracing::Level;
+
+    const OWN: [u8; IDENTITY_LEN] = [1; IDENTITY_LEN];
+    const FIRST_LISTED: [u8; IDENTITY_LEN] = [2; IDENTITY_LEN];
+    const SECOND_LISTED: [u8; IDENTITY_LEN] = [3; IDENTITY_LEN];
+    const UNLISTED: [u8; IDENTITY_LEN] = [4; IDENTITY_LEN];
+
+    /// Each row names the release that the operator must see for one pair
+    /// of link and hello identities, `None` when the peer runs this one.
+    #[test]
+    fn given_link_and_hello_identities_when_logging_other_release_should_name_the_listing_side() {
+        const PEER: u8 = 3;
+        const THIS_LISTS: &str = "replica runs a release that this one lists as compatible";
+        const PEER_LISTS: &str = "replica runs a release that lists this one as compatible";
+        let mut ctx = crate::tests::handshake_ctx(0, 3);
+        ctx.binary_identity = OWN;
+        ctx.compatible_releases = Rc::from([
+            CompatibleRelease {
+                release: "0.9.0".to_owned(),
+                identity: FIRST_LISTED,
+            },
+            CompatibleRelease {
+                release: "0.10.0".to_owned(),
+                identity: SECOND_LISTED,
+            },
+        ]);
+        let rows = [
+            (
+                SECOND_LISTED,
+                SECOND_LISTED,
+                Some((THIS_LISTS, Some("0.10.0"))),
+            ),
+            (OWN, UNLISTED, Some((PEER_LISTS, None))),
+            (OWN, OWN, None),
+        ];
+
+        for (link_identity, hello_identity, expected) in rows {
+            let events =
+                logged_events(|| ctx.log_other_release(PEER, &link_identity, &hello_identity));
+            let logged: Vec<_> = events
+                .iter()
+                .map(|event| {
+                    assert_eq!(event.level, Level::INFO);
+                    assert_eq!(event.field("replica"), Some("3"));
+                    (
+                        event.field("message").unwrap_or_default(),
+                        event.field("release"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                logged,
+                Vec::from_iter(expected),
+                "link {:?}, hello {:?}",
+                link_identity[0],
+                hello_identity[0]
+            );
+        }
+    }
 
     #[test]
     fn given_identical_release_when_executable_bytes_differ_should_keep_peer_identity() {

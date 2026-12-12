@@ -1,6 +1,6 @@
 ---
-title: Docker & Helm
-description: "Run the Iggy server from the official Docker images, and deploy it with the Helm chart."
+title: Docker
+description: "Run the Iggy server with Docker or Docker Compose."
 ---
 
 ## Docker
@@ -11,7 +11,7 @@ These properties of the published image matter for deployment:
 
 - The working directory is `/app` and the `iggy-server` and `iggy` binaries are on `PATH` (`/usr/local/bin`). The default data directory `local_data` therefore resolves to `/app/local_data` - **mount your volume there**, or set `IGGY_PATH` and mount that path instead.
 - The image bakes in no address overrides, so the server binds the loopback defaults (`127.0.0.1`) and is **unreachable from outside the container** even with published ports. Set `IGGY_TCP_ADDRESS=0.0.0.0:8090` (and the equivalent for every other transport you expose) alongside the `-p` flags.
-- The wildcard says nothing about where clients reach the container, so the server refuses to start until `IGGY_NODE_ADVERTISED_ADDRESS` supplies that address. Use `localhost` when the ports are published to the host, the compose service name when the clients are containers on the same network, and the external hostname or load balancer name when they are further away. The value reaches clients through cluster metadata, where it is the endpoint they reconnect through.
+- The wildcard says nothing about where clients reach the container, so the server refuses to start until `IGGY_NODE_ADVERTISED_ADDRESS` supplies that address. Use `localhost` when the ports are published to the host, the compose service name when the clients are containers on the same network, and the external hostname or load balancer name when they are further away. The value reaches clients through cluster metadata, where it is the endpoint they reconnect through. Cluster mode is the exception: it accepts the wildcard and ignores this variable, because each `cluster.nodes` entry carries the client-facing address of its node. See [Deploy a Cluster](/docs/clustering/deploy).
 
 Below is an example `docker-compose.yml` which overrides the default configuration (see [Configuration](/docs/server/configuration)) with environment variables. If you prefer using the configuration file, you can mount it as a volume and provide the path to it with the `IGGY_CONFIG_PATH` environment variable.
 
@@ -89,7 +89,7 @@ The repository root carries its own `Dockerfile` and `docker-compose.yml` for bu
 docker build -t iggy .
 ```
 
-Or use `docker compose up` directly from the repository root. That image **differs from the published one**: it sets the `0.0.0.0` address of all four listeners via `ENV` and keeps its data at `/local_data`. Those wildcards are baked into the image, so a plain `docker run` of it refuses to start until you pass `IGGY_NODE_ADVERTISED_ADDRESS` yourself. The repository's compose file publishes the ports to the host, so it declares `IGGY_NODE_ADVERTISED_ADDRESS=localhost`.
+Or use `docker compose up` directly from the repository root. That image **differs from the published one**: it sets the `0.0.0.0` address of all four listeners and `IGGY_NODE_ADVERTISED_ADDRESS=localhost` via `ENV`, and keeps its data at `/local_data`. The repository's compose file publishes the ports to the host, so it declares `IGGY_NODE_ADVERTISED_ADDRESS=localhost` too.
 
 ### Running the CLI inside the container
 
@@ -101,81 +101,7 @@ docker exec -it iggy iggy -u iggy -p Secret123 stream list
 
 ## Helm charts
 
-Helm charts for Kubernetes deployment are available in the [repository](https://github.com/apache/iggy/tree/server-0.10.0/helm/charts/iggy). Almost everything server-related nests under the `server:` key in `values.yaml`. The chart also bundles a Web UI deployment under `ui:`.
-
-### Quick start
-
-```bash
-helm install iggy ./helm/charts/iggy --set server.image.tag=0.10.0
-```
-
-### Chart components
-
-- **Server Deployment** - runs `apache/iggy` with the pod security context the server needs: seccomp profile `Unconfined` (for `io_uring`) plus the `IPC_LOCK` capability (for memory locking). Listener addresses are set to `0.0.0.0` via `server.env`, and the data volume mounts at `/app/local_data`. The chart supplies `IGGY_NODE_ADVERTISED_ADDRESS` as the in-cluster Service DNS name. Override it with `server.advertisedAddress` when clients arrive through a LoadBalancer or an Ingress. The server image tag defaults to the chart's `appVersion` (`0.9.0-edge.6` in this source revision). The quick start selects `0.10.0` explicitly.
-- **Server Service** - exposes the `http` (3000), `quic` (8080/UDP), `tcp` (8090), and `websocket` (8092) ports.
-- **Web UI Deployment + Service** - a separate `apache/iggy-web-ui` deployment on port 3050, enabled by default (`ui.enabled`).
-- **Secret** - root user credentials from `server.users.root` (default `iggy`/`changeit`). Point `server.users.root.existingSecret.name` at your own Secret in production. `usernameKey` and `passwordKey` select its keys.
-- **PersistentVolumeClaim** - storage for `/app/local_data`, **disabled by default** (`server.persistence.enabled`), 8Gi when enabled.
-- **ServiceAccount** and **Ingress** - a shared ServiceAccount and separate optional server/UI ingresses. The chart has no HPA template. Server `replicaCount` must not exceed 1. Cluster mode uses one release per node, each with its own replica ID and storage.
-- **ServiceMonitor** - Prometheus scrape config (optional). The `/metrics` endpoint requires a bearer credential like every other read, so wire a token (e.g. a personal access token stored in a Secret) into `server.serviceMonitor.authorization` - an unauthenticated scrape gets 401.
-
-### Key values
-
-```yaml
-# values.yaml (excerpt, chart defaults)
-server:
-  replicaCount: 1
-  # The address clients dial, published in cluster metadata. Declaring
-  # IGGY_NODE_ADVERTISED_ADDRESS in server.env instead also works, but
-  # setting both is refused at render time. Empty falls back to the
-  # in-cluster Service DNS name.
-  advertisedAddress: ""
-  image:
-    repository: apache/iggy
-    tag: ""  # Falls back to Chart.yaml appVersion
-  ports:
-    http: 3000
-    quic: 8080
-    tcp: 8090
-    websocket: 8092
-  users:
-    root:
-      username: iggy
-      password: changeit
-  persistence:
-    enabled: false
-    size: 8Gi
-  serviceMonitor:
-    enabled: false
-    # The metrics endpoint requires a bearer credential:
-    # authorization:
-    #   credentials:
-    #     name: iggy-metrics-token
-    #     key: token
-
-ui:
-  enabled: true
-  image:
-    repository: apache/iggy-web-ui
-    tag: "0.4.0"
-
-podSecurityContext:
-  seccompProfile:
-    type: Unconfined
-
-securityContext:
-  capabilities:
-    add:
-      - IPC_LOCK
-
-resources: {}
-```
-
-Save the excerpt as `my-values.yaml`, customize it for your environment, and deploy with:
-
-```bash
-helm install iggy ./helm/charts/iggy -f my-values.yaml --set server.image.tag=0.10.0
-```
+For Kubernetes, see [Helm Charts](/docs/server/helm) to install a server, resize a cluster or deploy the Kafka gateway.
 
 ## Local source image
 

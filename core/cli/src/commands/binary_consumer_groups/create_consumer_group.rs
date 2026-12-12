@@ -23,12 +23,16 @@ use iggy_common::Identifier;
 use iggy_common::create_consumer_group::CreateConsumerGroup;
 use tracing::{Level, event};
 
+/// Creates a consumer group in a topic.
 pub struct CreateConsumerGroupCmd {
     create_consumer_group: CreateConsumerGroup,
 }
 
 impl CreateConsumerGroupCmd {
-    pub fn new(stream_id: Identifier, topic_id: Identifier, name: String) -> Self {
+    /// Creates the command for the group `name` in topic `topic_id` of stream
+    /// `stream_id`.
+    #[must_use]
+    pub const fn new(stream_id: Identifier, topic_id: Identifier, name: String) -> Self {
         Self {
             create_consumer_group: CreateConsumerGroup {
                 stream_id,

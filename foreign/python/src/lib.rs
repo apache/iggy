@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Python bindings for the Apache Iggy client.
+
+/// Python client, SDK exception types, and type stub metadata.
 pub mod client;
+mod client_info;
 mod config;
 mod consumer;
 mod durability;
@@ -40,7 +44,10 @@ mod topic;
 mod user;
 mod user_headers;
 
-use client::{IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError};
+use client::{
+    ConnectionInfo, IggyClient, OptionError, PendingOperationError, PyIggyError, ReadError,
+};
+use client_info::{ClientInfo, ClientInfoDetails, ConsumerGroupInfo};
 use config::{
     AutoLogin, HttpConfig, PendingOperationsConfig, QuicConfig, QuicReconnectionConfig, TcpConfig,
     TcpReconnectionConfig, WebSocketConfig, WebSocketFramingConfig, WebSocketReconnectionConfig,
@@ -84,7 +91,9 @@ use snapshot::{SnapshotCompression, SystemSnapshotType};
 use stats::{CacheMetrics, CacheMetricsKey, Stats};
 use stream::{Stream, StreamDetails};
 use topic::{IggyExpiry, MaxTopicSize, Partition, Topic, TopicDetails};
-use user::{IdentityInfo, TokenInfo, UserInfo, UserInfoDetails, UserStatus};
+use user::{
+    IdentityInfo, PersonalAccessTokenInfo, TokenInfo, UserInfo, UserInfoDetails, UserStatus,
+};
 use user_headers::{HeaderKey, HeaderValue, UserHeaders};
 
 /// Python client for Apache Iggy, the persistent message streaming platform.
@@ -105,6 +114,7 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CommitEvery>()?;
     m.add_class::<CommitAfter>()?;
     m.add_class::<IggyClient>()?;
+    m.add_class::<ConnectionInfo>()?;
     m.add_class::<PyIggyError>()?;
     m.add_class::<PendingOperationError>()?;
     m.add_class::<OptionError>()?;
@@ -159,6 +169,7 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<UserStatus>()?;
     m.add_class::<UserInfo>()?;
     m.add_class::<UserInfoDetails>()?;
+    m.add_class::<PersonalAccessTokenInfo>()?;
     m.add_class::<UserHeaders>()?;
     m.add_class::<HeaderKey>()?;
     m.add_class::<HeaderValue>()?;
@@ -174,6 +185,14 @@ fn apache_iggy(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PartitionsPage>()?;
     m.add_class::<ConsumerGroupsPage>()?;
     m.add_class::<UsersPage>()?;
+    register_metadata(m)?;
+    m.add_class::<ClientInfo>()?;
+    m.add_class::<ClientInfoDetails>()?;
+    m.add_class::<ConsumerGroupInfo>()?;
+    Ok(())
+}
+
+fn register_metadata(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MetadataChanges>()?;
     m.add_class::<MetadataChangeRecord>()?;
     m.add_class::<MetadataCurrentItem>()?;

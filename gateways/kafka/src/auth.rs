@@ -19,7 +19,8 @@
 //!
 //! The gateway keeps no credential store and no user mapping. A Kafka principal's username and
 //! password are an Iggy username and password, so authenticating is forwarding them to an Iggy
-//! login and seeing whether it succeeds. `docs/AUTHENTICATION.md` has the reasoning.
+//! login and seeing whether it succeeds. [`CachedAuthenticator`] answers a repeat of a login that
+//! succeeded without a new Iggy login. `docs/AUTHENTICATION.md` has the reasoning.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv6Addr};
@@ -32,12 +33,18 @@ use iggy::prelude::{
     TcpClientConfigBuilder, UserClient, UserInfoDetails, UserStatus,
 };
 use tokio::sync::SemaphorePermit;
+use tokio::time::error::Elapsed;
 use tracing::{debug, warn};
 
 use crate::bridge::config::{DEFAULT_IGGY_ADDR, IggyTls};
 use crate::bridge::nodes::{KnownNodes, is_unreachable};
+use crate::bridge::sign_ins::SignIns;
 use crate::protocol::acl::PrincipalPermissions;
 use crate::protocol::sasl::PlainCredentials;
+
+mod credential_cache;
+
+pub use credential_cache::{CachedAuthenticator, DEFAULT_CREDENTIAL_CACHE_LIFETIME};
 
 /// Bound on one credential verification.
 ///
@@ -123,7 +130,8 @@ impl FailedLoginThrottle {
 
     /// Forgets `peer` once it has proven a credential.
     pub fn record_success(&self, peer: IpAddr) {
-        self.peers
+        let _: Option<Strikes> = self
+            .peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&throttle_key(peer));
@@ -153,7 +161,7 @@ impl FailedLoginThrottle {
         let delay = THROTTLE_BASE_DELAY
             .saturating_mul(1 << doublings)
             .min(THROTTLE_MAX_DELAY);
-        peers.insert(
+        let _: Option<Strikes> = peers.insert(
             peer,
             Strikes {
                 rejections,
@@ -203,10 +211,12 @@ pub enum AuthError {
 /// permission changed mid-connection is invisible until the client reconnects.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedPrincipal {
+    /// The name the client authenticated as, or [`Self::ANONYMOUS`].
     pub username: String,
     /// The Iggy user, as the change log names it. `None` for `ANONYMOUS`, and when the read of
     /// the user failed.
     pub user: Option<UserKey>,
+    /// The user's global Iggy permissions, projected onto Kafka.
     pub permissions: PrincipalPermissions,
     /// The topics that the principal's stream and topic grants let it read. Each commit checks
     /// them.
@@ -221,6 +231,12 @@ pub struct AuthenticatedPrincipal {
     /// This matters more once Produce and Fetch consume the snapshot: nothing may authorize off a
     /// value that was never read.
     pub permissions_known: bool,
+    /// Set when the SASL credential cache admitted the connection: the board's revision from
+    /// before the Iggy login whose password the cache matched. The connection closes at its next
+    /// request while the bridge does not follow the change log, and once the bridge finds a gap
+    /// in it or stops reading it, since a password change can then go unseen. Its client then
+    /// signs in again. `None` when Iggy checked the credentials of this connection itself.
+    pub cached_login: Option<u64>,
 }
 
 impl AuthenticatedPrincipal {
@@ -238,6 +254,7 @@ impl AuthenticatedPrincipal {
             permissions: PrincipalPermissions::default(),
             topic_reads: Arc::default(),
             permissions_known: true,
+            cached_login: None,
         }
     }
 
@@ -253,6 +270,7 @@ impl AuthenticatedPrincipal {
 /// time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UserKey {
+    /// The id that Iggy gave the user.
     pub user_id: u32,
     /// In microseconds.
     pub created_at: u64,
@@ -311,22 +329,21 @@ pub trait PrincipalResolver: Send + Sync + std::fmt::Debug {
 /// Verifies credentials by logging into a real Iggy server with them.
 ///
 /// Every verification opens its own connection, logs in, and shuts down again. That is one Argon2
-/// verify and one replicated `Register` per authenticated Kafka connection, which is the cost
-/// `docs/AUTHENTICATION.md` describes and does not hide.
-///
-/// It is also why there is no credential cache here. Caching a verification keyed on the username
-/// alone would let a second connection present any password for a principal already seen, which
-/// is an authentication bypass rather than an optimisation. Caching it keyed on the credential
-/// means storing something password-equivalent in gateway memory. Neither is worth doing before
-/// there is a handler whose throughput the login cost actually limits, and today Produce and Fetch
-/// are still stubs, so no verified session has a consumer to be held for.
+/// verify, one replicated `Register` and one replicated `Logout` per verification, which is the
+/// cost `docs/AUTHENTICATION.md` describes and does not hide. [`CachedAuthenticator`] in front of
+/// it keeps that to one verification per user while the change log shows no change of the user.
 #[derive(Debug)]
 pub struct IggyAuthenticator {
     address: String,
     tls: IggyTls,
     /// The nodes a login dials after `address`. Empty unless the bridge shares its roster.
     nodes: KnownNodes,
+    /// The gate each login waits at. Its own unless the bridge shares its gate.
+    sign_ins: SignIns,
 }
+
+/// The verification client of the node that ended the dial, and what its sign-in gave.
+type Attempt = (TcpClient, Result<Result<(), IggyError>, Elapsed>);
 
 impl IggyAuthenticator {
     /// The complete set of `IGGY_KAFKA_*` vars this type reads, for `main`'s unknown-var guard.
@@ -342,6 +359,8 @@ impl IggyAuthenticator {
         "IGGY_KAFKA_IGGY_TLS_CA_FILE",
     ];
 
+    /// An authenticator that checks each login at the Iggy server at `address` (`host:port`), over
+    /// plain TCP and with no other node to fall back to.
     #[must_use]
     pub fn new(address: String) -> Self {
         Self {
@@ -352,6 +371,7 @@ impl IggyAuthenticator {
                 ca_file: None,
             },
             nodes: KnownNodes::default(),
+            sign_ins: SignIns::default(),
         }
     }
 
@@ -363,12 +383,21 @@ impl IggyAuthenticator {
         self
     }
 
+    /// Waits at `sign_ins` before each login, so that the logins and the bridge's own sign-ins
+    /// take turns. `main` passes the bridge's gate.
     #[must_use]
-    pub fn with_tls(mut self, tls: IggyTls) -> Self {
+    pub fn with_sign_ins(mut self, sign_ins: SignIns) -> Self {
+        self.sign_ins = sign_ins;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_tls(mut self, tls: IggyTls) -> Self {
         self.tls = tls;
         self
     }
 
+    /// Whether the logins reach Iggy over TLS.
     #[must_use]
     pub const fn is_tls_enabled(&self) -> bool {
         self.tls.enabled
@@ -421,6 +450,31 @@ impl IggyAuthenticator {
             .build()
             .and_then(|config| TcpClient::create(Arc::new(config)))
     }
+
+    /// Signs in to the configured node first, then the others, with `credentials`. A node that
+    /// answers ends the dial, whatever it says about the credentials, since every node would say
+    /// the same. [`AuthError::Unavailable`] when no node was tried.
+    async fn dial(&self, credentials: &PlainCredentials) -> Result<Attempt, AuthError> {
+        let mut attempt = None;
+        for address in self.nodes.dial_order(&self.address) {
+            let client = self
+                .verifier(&address, credentials)
+                .map_err(|error| classify(&error))?;
+            let connected = tokio::time::timeout(VERIFY_TIMEOUT, client.connect()).await;
+            let answered =
+                matches!(&connected, Ok(result) if !result.as_ref().is_err_and(is_unreachable));
+            if answered {
+                self.nodes.mark_reachable(&address);
+            } else {
+                self.nodes.mark_unreachable(&address);
+            }
+            attempt = Some((client, connected));
+            if answered {
+                break;
+            }
+        }
+        attempt.ok_or(AuthError::Unavailable)
+    }
 }
 
 impl std::fmt::Display for IggyAuthenticator {
@@ -440,29 +494,7 @@ impl SaslAuthenticator for IggyAuthenticator {
         credentials: &PlainCredentials,
         slot: SemaphorePermit<'_>,
     ) -> Result<AuthenticatedPrincipal, AuthError> {
-        // The configured node first, then the others. A node that answers ends the dial, whatever
-        // it says about the credentials, since every node would say the same.
-        let mut attempt = None;
-        for address in self.nodes.dial_order(&self.address) {
-            let client = self
-                .verifier(&address, credentials)
-                .map_err(|error| classify(&error))?;
-            let connected = tokio::time::timeout(VERIFY_TIMEOUT, client.connect()).await;
-            let answered =
-                matches!(&connected, Ok(result) if !result.as_ref().is_err_and(is_unreachable));
-            if answered {
-                self.nodes.mark_reachable(&address);
-            } else {
-                self.nodes.mark_unreachable(&address);
-            }
-            attempt = Some((client, connected));
-            if answered {
-                break;
-            }
-        }
-        let Some((client, connected)) = attempt else {
-            return Err(AuthError::Unavailable);
-        };
+        let (client, connected) = self.sign_ins.run(self.dial(credentials)).await?;
         // The password verify the slot bounds is done. Holding it across the permission read and
         // teardown would keep a slot busy for two more round trips per login.
         drop(slot);
@@ -509,6 +541,7 @@ impl SaslAuthenticator for IggyAuthenticator {
             permissions: grants.permissions,
             topic_reads: grants.topic_reads,
             permissions_known: user.is_some(),
+            cached_login: None,
         })
     }
 }
@@ -570,6 +603,7 @@ pub(crate) async fn resolve_principal(
         permissions: grants.permissions,
         topic_reads: grants.topic_reads,
         permissions_known: true,
+        cached_login: None,
     })
 }
 
@@ -627,8 +661,9 @@ async fn fetch_permissions(
 /// projected onto Kafka, and the topics that stream and topic grants let it read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grants {
+    /// The global permissions of the user, projected onto Kafka.
     pub permissions: PrincipalPermissions,
-    pub topic_reads: Arc<TopicReads>,
+    pub(crate) topic_reads: Arc<TopicReads>,
 }
 
 impl Grants {
@@ -663,17 +698,17 @@ impl TopicReads {
     #[must_use]
     pub fn of(permissions: &Permissions) -> Self {
         let mut reads = Self::default();
-        for (&stream, granted) in permissions.streams.iter().flatten() {
-            if granted.manage_stream
-                || granted.read_stream
-                || granted.manage_topics
-                || granted.read_topics
+        for (&stream, stream_grant) in permissions.streams.iter().flatten() {
+            if stream_grant.manage_stream
+                || stream_grant.read_stream
+                || stream_grant.manage_topics
+                || stream_grant.read_topics
             {
-                reads.streams.insert(stream);
+                let _: bool = reads.streams.insert(stream);
             }
-            for (&topic, granted) in granted.topics.iter().flatten() {
+            for (&topic, granted) in stream_grant.topics.iter().flatten() {
                 if granted.manage_topic || granted.read_topic {
-                    reads.topics.insert((stream, topic));
+                    let _: bool = reads.topics.insert((stream, topic));
                 }
             }
         }
@@ -725,6 +760,11 @@ pub(crate) const fn principal_permissions(permissions: &Permissions) -> Principa
 /// Everything unrecognised is treated as unavailable rather than rejected. A gateway that reports
 /// an unfamiliar server-side failure as a bad password sends the user to change a password that
 /// was never the problem, and it hides a real outage behind what looks like user error.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`IggyError` is `#[non_exhaustive]` with about 300 variants, and every one that is \
+              not a credential rejection means the check could not run"
+)]
 fn classify(error: &IggyError) -> AuthError {
     match error {
         IggyError::InvalidCredentials
@@ -755,6 +795,13 @@ mod tests {
 
     /// Leaves every variable [`IggyAuthenticator::from_env`] reads unset, so one case's value
     /// cannot decide another's result.
+    #[expect(
+        unsafe_code,
+        reason = "every caller is a `#[serial]` test, which holds off every other test of this \
+                  binary that writes the environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` \
+                  variable, and this crate's code reads it only through `std::env`, which \
+                  `set_var` allows"
+    )]
     fn clear_authenticator_env() {
         for key in IggyAuthenticator::KNOWN_ENV_VARS {
             // SAFETY: every test that calls this is `#[serial]`, which is what makes an env
@@ -953,6 +1000,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_a_mistyped_tls_switch_when_read_should_refuse_to_start() {
         clear_authenticator_env();
         // SAFETY: `#[serial]` excludes every other env-touching test in this binary.
@@ -970,6 +1023,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_tls_material_without_the_switch_when_read_should_refuse_to_start() {
         clear_authenticator_env();
         // SAFETY: `#[serial]` excludes every other env-touching test in this binary.
@@ -987,6 +1046,12 @@ mod tests {
 
     #[test]
     #[serial]
+    #[expect(
+        unsafe_code,
+        reason = "`#[serial]` holds off every other test of this binary that writes the \
+                  environment or reads an `IGGY_KAFKA_*` or `RUST_LOG` variable, and this crate's \
+                  code reads it only through `std::env`, which `set_var` allows"
+    )]
     fn given_a_complete_tls_configuration_when_read_should_carry_it_through() {
         clear_authenticator_env();
         // SAFETY: `#[serial]` excludes every other env-touching test in this binary.

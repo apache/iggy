@@ -134,8 +134,8 @@ pub struct MessageBusConfig {
     pub client_request_queue_bytes_max: IggyByteSize,
 
     /// Interval between outbound reconnect attempts to peers with
-    /// `peer_id > self_id`. Also bounds each dial, so a peer that drops
-    /// SYNs cannot stall the sweep.
+    /// `peer_id > self_id`. Also bounds the TCP dial across all resolved
+    /// addresses. DNS has a separate timeout.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub reconnect_period: IggyDuration,
@@ -263,10 +263,19 @@ impl Validatable<ConfigurationError> for MessageBusConfig {
 }
 
 /// Zero fails validation, so the value comes from the embedded `config.toml`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
+)]
 fn default_client_queue_capacity() -> usize {
     SERVER_CONFIG.message_bus.client_queue_capacity as usize
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_client_write_stall_timeout() -> IggyDuration {
     SERVER_CONFIG
         .message_bus
@@ -275,6 +284,10 @@ fn default_client_write_stall_timeout() -> IggyDuration {
         .expect("message_bus.client_write_stall_timeout is a duration")
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_client_request_queue_bytes_max() -> IggyByteSize {
     SERVER_CONFIG
         .message_bus
@@ -285,6 +298,10 @@ fn default_client_request_queue_bytes_max() -> IggyByteSize {
 
 /// [`IggyByteSize`]'s own `Default` is 0 bytes, which turns the read-ahead
 /// buffer off, so the value comes from the embedded `config.toml`.
+#[expect(
+    clippy::expect_used,
+    reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
+)]
 fn default_replica_read_buffer_size() -> IggyByteSize {
     SERVER_CONFIG
         .message_bus
@@ -294,6 +311,10 @@ fn default_replica_read_buffer_size() -> IggyByteSize {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
 

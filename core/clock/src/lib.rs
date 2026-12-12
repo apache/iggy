@@ -15,8 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The wall clock behind a trait.
+//!
+//! Production code reads the system time through [`IggySystemClock`]. The
+//! simulator and the tests implement [`Clock`] themselves, so a run sees the
+//! time that they choose.
+
+/// A source of the current wall-clock time.
 pub trait Clock {
+    /// The timestamp type that this clock returns.
     type Realtime;
+
+    /// Returns the current wall-clock time.
     fn realtime(&self) -> Self::Realtime;
 }
 

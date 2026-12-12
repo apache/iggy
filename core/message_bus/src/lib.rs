@@ -72,6 +72,12 @@
 //! transport (TCP, TCP-TLS, WS, WSS, QUIC) plugs in behind the same
 //! registry, fencing, and dispatch logic.
 
+#![expect(
+    clippy::future_not_send,
+    reason = "every bus lives on one compio shard thread, and its futures borrow `Rc`, \
+              `Cell` and `RefCell` state that never crosses threads"
+)]
+
 pub mod accept;
 pub mod client_listener;
 pub mod config;
@@ -83,6 +89,7 @@ pub mod framing;
 pub mod installer;
 pub mod lifecycle;
 pub mod replica;
+pub mod resolver;
 pub(crate) mod socket_opts;
 pub mod transports;
 
@@ -103,16 +110,22 @@ pub use transports::tls::TlsServerCredentials;
 pub use compio::runtime::JoinHandle;
 use configs::server::ServerConfig;
 use iggy_binary_protocol::{Command, GenericHeader, ReplyHeader};
+use iggy_common::StorageIncarnation;
+use prometheus_client::metrics::gauge::Gauge;
 use replica::bundle::{Bundle, BundleChange, BundlePhase};
+pub use replica::directory::DirectoryPeer;
+use replica::directory::PeerDirectory;
+use replica::join::JoinAuthority;
 use replica::links::{LinkClaim, peer_slot};
 pub use replica::links::{LinkLayout, LinkLayoutError, ReplicaLinkId};
-use replica::preamble::{Preamble, PreambleError};
+use replica::preamble::{InboundPreamble, PreambleError};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::array;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -125,12 +138,19 @@ pub const MAX_REPLICAS: usize = 256;
 /// enforced globally on shard 0 (the sole acceptor) regardless of which
 /// shard the delegated handshake runs on.
 ///
-/// A legitimate dialer set opens at most `self_id` times the link count
-/// sockets (`self_id` < `replica_count` <= 255). [`LinkLayout::new`]
-/// keeps that product at or below this cap, so the cap only sheds load
-/// under a hostile flood. It bounds fd / memory without ever stalling the
-/// accept loop.
+/// Only lower slots dial. A learner outside the roster can accept links
+/// from up to 31 lower slots, each with the configured link count.
 pub const MAX_INFLIGHT_REPLICA_HANDSHAKES: usize = 256;
+
+/// Each join link holds one join slot and one slot from
+/// [`MAX_INFLIGHT_REPLICA_HANDSHAKES`].
+///
+/// Before TLS or authentication, at most this many join handshakes may start
+/// within [`JOIN_RATE_WINDOW`] or be in progress at once.
+pub const MAX_INFLIGHT_JOINS: usize = 4;
+
+/// Window of the join handshake start rate, see [`MAX_INFLIGHT_JOINS`].
+pub const JOIN_RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// Extra wall-clock allowance past `handshake_grace` before a shard-0
 /// in-flight slot or pending-dial entry expires on its own. Covers the
@@ -160,6 +180,41 @@ const METADATA_LINK: u16 = 0;
 
 const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
 
+/// Where shard 0 sends an accepted replica socket. A join link stays on shard 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundPlacement {
+    /// A replica link, delegated to the shard that owns it.
+    Link {
+        /// The peer, the link index and the epoch the preamble named.
+        link: ReplicaLinkId,
+        /// The shard that runs the handshake and the I/O of the link.
+        owner: u16,
+    },
+    /// A join link of a node outside the roster.
+    Join,
+}
+
+/// Why shard 0 refused a join link before its handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinSlotRefusal {
+    /// [`MAX_INFLIGHT_JOINS`] join links are being served.
+    InFlight,
+    /// [`MAX_INFLIGHT_JOINS`] join links started within [`JOIN_RATE_WINDOW`].
+    Rate,
+}
+
+/// A slot of the join link cap, released on drop.
+pub(crate) struct JoinSlot<'bus> {
+    bus: &'bus IggyMessageBus,
+}
+
+impl Drop for JoinSlot<'_> {
+    fn drop(&mut self) {
+        let inflight = &self.bus.inflight_joins;
+        inflight.set(inflight.get().saturating_sub(1));
+    }
+}
+
 /// Shared atomic owner table of the replica links of this node.
 ///
 /// One Arc-cloned instance is allocated per server process at bootstrap and
@@ -173,7 +228,7 @@ const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
 /// link) is refused and never replaces the live one. A release only frees
 /// the claim it made, so a late release never frees a newer link.
 ///
-/// Only shard 0 writes the Up flags (see [`replica::bundle`]). Every shard
+/// Only shard 0 writes the Up flags (see `replica::bundle`). Every shard
 /// reads them on each send, so a peer gets frames only while all the links
 /// of its bundle are installed.
 ///
@@ -182,9 +237,13 @@ const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
 /// reconcile loop is involved.
 pub struct ReplicaOwnerTable {
     layout: LinkLayout,
+    local_activation_disk: OnceLock<StorageIncarnation>,
     /// Slot of link `j` to peer `p` at `p * links + j`.
     links: Box<[AtomicU64]>,
     up: [AtomicBool; MAX_REPLICAS],
+    directory: PeerDirectory,
+    /// Node bitmask of the voters this node durably retired as lost.
+    retired: AtomicU32,
 }
 
 impl ReplicaOwnerTable {
@@ -194,16 +253,21 @@ impl ReplicaOwnerTable {
         Self::with_layout(LinkLayout::default())
     }
 
+    /// A table with a slot for each link of `layout` to every possible peer.
     #[must_use]
     pub fn with_layout(layout: LinkLayout) -> Self {
         let slots = MAX_REPLICAS * usize::from(layout.links());
         Self {
             layout,
+            local_activation_disk: OnceLock::new(),
             links: (0..slots).map(|_| AtomicU64::new(LINK_FREE)).collect(),
             up: array::from_fn(|_| AtomicBool::new(false)),
+            directory: PeerDirectory::default(),
+            retired: AtomicU32::new(0),
         }
     }
 
+    /// The link layout the table was built for.
     #[must_use]
     pub const fn layout(&self) -> LinkLayout {
         self.layout
@@ -257,6 +321,17 @@ impl ReplicaOwnerTable {
         self.up[usize::from(replica)].store(up, Ordering::Release);
     }
 
+    /// Node bitmask of the voters this node durably retired as lost.
+    #[must_use]
+    pub fn retired_nodes(&self) -> u32 {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Publish the durable retired set to every shard. Written once it is on disk.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.retired.store(nodes, Ordering::Release);
+    }
+
     fn slot(&self, replica: u8, link: u16) -> Option<&AtomicU64> {
         let links = self.layout.links();
         if link >= links {
@@ -277,7 +352,11 @@ const fn pack_claim(owner: u16, epoch: u32) -> u64 {
     ((epoch as u64) << LINK_EPOCH_SHIFT) | owner as u64
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`pack_claim` stores the owner in the low 16 bits and the `u32` epoch above \
+              `LINK_EPOCH_SHIFT`; the casts take those fields back"
+)]
 const fn unpack_claim(slot: u64) -> Option<LinkClaim> {
     let owner = slot as u16;
     if owner == OWNER_NONE {
@@ -466,7 +545,7 @@ pub type AcceptedWssClientFn = std::rc::Rc<dyn Fn(compio::net::TcpStream, Shared
 /// The link's writer / reader tasks invoke this once, after the owner
 /// shard released the link's owner-table slot. The shard bootstrap wraps
 /// this closure around a `try_send` into shard 0's inbox, where the close
-/// tears the bundle of the peer down (see [`replica::bundle`]).
+/// tears the bundle of the peer down (see `replica::bundle`).
 pub type ConnectionLostFn = std::rc::Rc<dyn Fn(ReplicaLinkId)>;
 
 /// Socket-read accounting for this shard's plaintext replica links.
@@ -518,7 +597,9 @@ impl ReplicaReadStats {
 /// costs two reads for one frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaReadMetrics {
+    /// Completed socket reads on the replica read halves.
     pub reads: u64,
+    /// Frames decoded out of those reads.
     pub frames: u64,
 }
 
@@ -529,6 +610,7 @@ pub struct ReplicaReadMetrics {
 /// report zero for those fields.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaLinkMetrics {
+    /// Bundles that left Forming or Up, so every link to the peer closed.
     pub bundle_teardowns: u64,
     /// Accepted sockets closed before delegation: no preamble in time, or
     /// a preamble this node refuses.
@@ -617,6 +699,9 @@ pub trait MessageBus {
         data: impl Into<BusMessage>,
     ) -> impl Future<Output = Result<(), SendError>>;
 
+    /// Queue one consensus frame for `replica`. A frame for a link that
+    /// another shard owns goes through the replica forward fn; a peer
+    /// without a complete bundle of links refuses it.
     fn send_to_replica(
         &self,
         replica: u8,
@@ -772,6 +857,22 @@ pub trait MessageBus {
     fn replica_is_up(&self, _replica: u8) -> bool {
         true
     }
+
+    /// Local disk identity for release activation over authenticated replica links.
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        None
+    }
+
+    /// The installed connection that carries authenticated metadata traffic.
+    fn authenticated_metadata_link(&self, _replica: u8) -> Option<ReplicaLinkId> {
+        None
+    }
+
+    /// Node bitmask of the voters this node durably retired as lost, whose
+    /// frames every shard refuses but for metadata recovery. None by default.
+    fn retired_nodes(&self) -> u32 {
+        0
+    }
 }
 
 /// Production message bus backed by real TCP connections.
@@ -829,6 +930,7 @@ pub struct IggyMessageBus {
     /// by the install path on successful registry insert; removed on that
     /// installation's teardown only, so a late teardown spares a reinstall.
     client_meta: RefCell<ahash::AHashMap<u128, (InstanceToken, Rc<ClientConnMeta>)>>,
+    installed_replica_links: Gauge,
     /// Shard-shared atomic owner table. Claimed by the install path
     /// before a registry insert; released by
     /// `Self::notify_connection_lost`. See [`ReplicaOwnerTable`].
@@ -849,6 +951,10 @@ pub struct IggyMessageBus {
     replica_handshake_slots: RefCell<ahash::AHashMap<u64, Instant>>,
     /// Monotonic id source for [`Self::replica_handshake_slots`].
     replica_slot_seq: Cell<u64>,
+    /// Shard 0 only: join links being served, each holding a [`JoinSlot`].
+    inflight_joins: Cell<usize>,
+    join_accepts: RefCell<VecDeque<Instant>>,
+    join_authority: OnceCell<Rc<dyn JoinAuthority>>,
     /// Links with a delegated outbound handshake still in flight:
     /// (replica id, link) -> expiry deadline. Consulted by the reconnect
     /// sweep so a link is not redialed while its previous handshake is
@@ -866,6 +972,10 @@ pub struct IggyMessageBus {
     /// [`MessageBus::take_replica_read_stats`] by the shard's tick;
     /// stays at zero on a shard that owns no such link.
     replica_read_stats: Rc<ReplicaReadStats>,
+    /// While set, [`MessageBus::monotonic_now`] returns it, so a test can
+    /// read the clock at the exact instant of a deadline.
+    #[cfg(test)]
+    clock_override: Cell<Option<Instant>>,
 }
 
 impl IggyMessageBus {
@@ -978,16 +1088,30 @@ impl IggyMessageBus {
             replica_link_close_fn: OnceCell::new(),
             client_connection_lost_fn: RefCell::new(None),
             client_meta: RefCell::new(ahash::AHashMap::new()),
+            installed_replica_links: Gauge::default(),
             owner_table,
             own_link,
             replica_handshake_ctx: OnceCell::new(),
             replica_handshake_slots: RefCell::new(ahash::AHashMap::new()),
             replica_slot_seq: Cell::new(0),
+            inflight_joins: Cell::new(0),
+            join_accepts: RefCell::default(),
+            join_authority: OnceCell::new(),
             pending_dials: RefCell::new(ahash::AHashMap::new()),
             bundles: RefCell::new(ahash::AHashMap::new()),
             replica_link_stats: Cell::new(ReplicaLinkMetrics::default()),
             replica_read_stats: Rc::new(ReplicaReadStats::default()),
+            #[cfg(test)]
+            clock_override: Cell::new(None),
         }
+    }
+
+    /// Counts the replica links that this bus installs in `gauge`, the metric
+    /// `replica_links_installed` of its shard, instead of in a private gauge.
+    #[must_use]
+    pub fn with_installed_replica_links(mut self, gauge: Gauge) -> Self {
+        self.installed_replica_links = gauge;
+        self
     }
 
     /// Clone of the shard-shared owner table Arc.
@@ -1011,13 +1135,21 @@ impl IggyMessageBus {
     /// (peer, link) never both reach a registry.
     #[must_use]
     pub fn mark_replica_owned(&self, link: ReplicaLinkId) -> bool {
-        self.owner_table.try_claim(link, self.shard_id)
+        let claimed = self.owner_table.try_claim(link, self.shard_id);
+        if claimed {
+            let _: i64 = self.installed_replica_links.inc();
+        }
+        claimed
     }
 
     /// Release the owner-table slot of `link` if this shard still holds it
     /// in the epoch of `link`.
     pub fn clear_replica_owned(&self, link: ReplicaLinkId) -> bool {
-        self.owner_table.release(link, self.shard_id)
+        let released = self.owner_table.release(link, self.shard_id);
+        if released {
+            let _: i64 = self.installed_replica_links.dec();
+        }
+        released
     }
 
     /// Install the identity + auth parameters used by delegated replica
@@ -1063,7 +1195,7 @@ impl IggyMessageBus {
     pub fn try_acquire_replica_handshake_slot(&self) -> Option<u64> {
         let mut slots = self.replica_handshake_slots.borrow_mut();
         if slots.len() >= MAX_INFLIGHT_REPLICA_HANDSHAKES {
-            let now = Instant::now();
+            let now = self.monotonic_now();
             slots.retain(|_, deadline| *deadline > now);
             if slots.len() >= MAX_INFLIGHT_REPLICA_HANDSHAKES {
                 return None;
@@ -1071,7 +1203,7 @@ impl IggyMessageBus {
         }
         let slot = self.replica_slot_seq.get();
         self.replica_slot_seq.set(slot.wrapping_add(1));
-        slots.insert(slot, self.replica_handshake_deadline());
+        let _: Option<Instant> = slots.insert(slot, self.replica_handshake_deadline());
         Some(slot)
     }
 
@@ -1085,13 +1217,123 @@ impl IggyMessageBus {
             .is_some()
     }
 
+    /// Take a slot of the join link cap, released when the guard drops.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinSlotRefusal::InFlight`] while every slot is held, else
+    /// [`JoinSlotRefusal::Rate`] once the window's starts are spent.
+    pub(crate) fn try_acquire_join_slot(&self) -> Result<JoinSlot<'_>, JoinSlotRefusal> {
+        let inflight = self.inflight_joins.get();
+        if inflight >= MAX_INFLIGHT_JOINS {
+            return Err(JoinSlotRefusal::InFlight);
+        }
+        let now = self.monotonic_now();
+        let mut accepts = self.join_accepts.borrow_mut();
+        while accepts
+            .front()
+            .is_some_and(|last| now.duration_since(*last) >= JOIN_RATE_WINDOW)
+        {
+            let _: Option<Instant> = accepts.pop_front();
+        }
+        if accepts.len() >= MAX_INFLIGHT_JOINS {
+            return Err(JoinSlotRefusal::Rate);
+        }
+        accepts.push_back(now);
+        self.inflight_joins.set(inflight + 1);
+        Ok(JoinSlot { bus: self })
+    }
+
+    /// Join links that hold a slot on this shard and have not ended yet.
+    #[must_use]
+    pub const fn inflight_joins(&self) -> usize {
+        self.inflight_joins.get()
+    }
+
+    /// Install the join authority on shard 0, once at bootstrap. Without one a
+    /// seed refuses every bind request with [`replica::join::JoinRefusal::Unavailable`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called more than once on the same bus.
+    pub fn set_join_authority(&self, authority: Rc<dyn JoinAuthority>) {
+        assert!(
+            self.join_authority.set(authority).is_ok(),
+            "join_authority installed twice (bootstrap invariant)"
+        );
+    }
+
+    #[must_use]
+    pub(crate) fn join_authority(&self) -> Option<Rc<dyn JoinAuthority>> {
+        self.join_authority.get().cloned()
+    }
+
+    /// Peers outside the static roster, shared by every shard of the node.
+    #[must_use]
+    pub(crate) fn peer_directory(&self) -> &PeerDirectory {
+        &self.owner_table.directory
+    }
+
+    /// Replace the peers outside the static roster this node links to, on shard 0.
+    /// A removed or changed peer has its bundle torn down so the next sweep redials it.
+    pub fn set_directory_peers(&self, peers: Vec<DirectoryPeer>) {
+        self.set_placement_directory(peers, 0);
+    }
+
+    /// Replace the peer directory and close links for changed peers and released slots.
+    pub fn set_placement_directory(&self, peers: Vec<DirectoryPeer>, released_slots: u32) {
+        let self_id = self.replica_handshake_ctx().map(|ctx| ctx.self_id);
+        let admitted = peers.into_iter().filter(|peer| {
+            let admitted = Some(peer.slot) != self_id && peer.storage_incarnation.is_bound();
+            if !admitted {
+                warn!(
+                    replica = peer.slot,
+                    "ignoring directory peer that is this node or unbound"
+                );
+            }
+            admitted
+        });
+        for replica in self
+            .peer_directory()
+            .replace_with_releases(admitted, released_slots)
+        {
+            info!(
+                replica,
+                "directory peer removed or changed, closing its replica links"
+            );
+            self.update_bundle(replica, |bundle, claims, now, forming_limit| {
+                bundle.restart(claims, now, forming_limit)
+            });
+        }
+    }
+
+    /// The storage incarnation a node outside the static roster binds on its
+    /// links. Set before the replica listener and connector start.
+    pub fn set_self_incarnation(&self, incarnation: StorageIncarnation) {
+        self.peer_directory().set_self_incarnation(incarnation);
+    }
+
+    /// Publish the disk identity loaded for this process before serving replicas.
+    pub fn set_release_activation_disk(&self, incarnation: StorageIncarnation) {
+        let _disk = self
+            .owner_table
+            .local_activation_disk
+            .get_or_init(|| incarnation);
+    }
+
+    /// Publish the voters this node durably retired as lost to every shard.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.owner_table.set_retired_nodes(nodes);
+    }
+
     /// Record that link `link` to `replica_id` was dialed and delegated and
     /// its dialer handshake is in flight on the owning shard. The
     /// reconnect sweep skips pending links; the entry is cleared by the
     /// handshake-outcome ack ([`Self::clear_dial_pending`]) or expires
     /// on its own after `handshake_grace` plus margin.
     pub fn mark_dial_pending(&self, replica_id: u8, link: u16) {
-        self.pending_dials
+        let _: Option<Instant> = self
+            .pending_dials
             .borrow_mut()
             .insert((replica_id, link), self.replica_handshake_deadline());
     }
@@ -1103,9 +1345,9 @@ impl IggyMessageBus {
     pub fn check_dial_pending(&self, replica_id: u8, link: u16) -> bool {
         let mut pending = self.pending_dials.borrow_mut();
         match pending.get(&(replica_id, link)) {
-            Some(deadline) if *deadline > Instant::now() => true,
+            Some(deadline) if *deadline > self.monotonic_now() => true,
             Some(_) => {
-                pending.remove(&(replica_id, link));
+                let _: Option<Instant> = pending.remove(&(replica_id, link));
                 false
             }
             None => false,
@@ -1131,12 +1373,11 @@ impl IggyMessageBus {
     /// # Errors
     ///
     /// See [`PreambleError`]. The caller closes the socket.
-    #[allow(clippy::future_not_send)]
     pub async fn place_replica_inbound(
         &self,
         stream: &mut compio::net::TcpStream,
         deadline: Instant,
-    ) -> Result<(ReplicaLinkId, u16), PreambleError> {
+    ) -> Result<InboundPlacement, PreambleError> {
         let placed = self.read_and_place_preamble(stream, deadline).await;
         if placed.is_err() {
             self.count_link_event(|stats| stats.preamble_refusals += 1);
@@ -1144,12 +1385,11 @@ impl IggyMessageBus {
         placed
     }
 
-    #[allow(clippy::future_not_send)]
     async fn read_and_place_preamble(
         &self,
         stream: &mut compio::net::TcpStream,
         deadline: Instant,
-    ) -> Result<(ReplicaLinkId, u16), PreambleError> {
+    ) -> Result<InboundPlacement, PreambleError> {
         let (self_id, replica_count) = self
             .replica_handshake_ctx()
             .map(|ctx| (ctx.self_id, ctx.replica_count))
@@ -1157,14 +1397,23 @@ impl IggyMessageBus {
         let budget = deadline.saturating_duration_since(Instant::now());
         let bytes = replica::preamble::read_preamble(stream, budget).await?;
         let layout = self.link_layout();
-        let preamble = Preamble::admit(bytes, self_id, replica_count, layout.links())?;
+        let preamble = match InboundPreamble::read(
+            bytes,
+            self_id,
+            replica_count,
+            layout.links(),
+            self.peer_directory(),
+        )? {
+            InboundPreamble::Link(preamble) => preamble,
+            InboundPreamble::Join => return Ok(InboundPlacement::Join),
+        };
         let link = ReplicaLinkId {
             replica: preamble.dialer,
             link: preamble.link,
             epoch: self.bundle(preamble.dialer).epoch(),
         };
         let owner = layout.link_owner(preamble.link, peer_slot(self_id, preamble.dialer));
-        Ok((link, owner))
+        Ok(InboundPlacement::Link { link, owner })
     }
 
     /// Shard 0: the links to `replica` to dial now. Empty while the bundle
@@ -1273,7 +1522,9 @@ impl IggyMessageBus {
     }
 
     fn apply_bundle_change(&self, replica: u8, epoch: u32, change: BundleChange) {
-        let expected = self.config.mesh_expected_peers;
+        let expected = self.config.mesh_expected_peers
+            + usize::from(self.peer_directory().self_incarnation().is_bound())
+            + self.peer_directory().peer_count();
         if change.tore_down {
             // Before the closes, so no shard queues another frame on them.
             self.owner_table.set_up(replica, false);
@@ -1397,7 +1648,6 @@ impl IggyMessageBus {
     ///
     /// The errors of [`Self::send_to_client_instance`]. `Backpressure` means
     /// the wait stalled and the connection was closed.
-    #[allow(clippy::future_not_send)]
     pub async fn send_to_client_instance_waiting(
         &self,
         client_id: u128,
@@ -1451,7 +1701,8 @@ impl IggyMessageBus {
     }
 
     pub(crate) fn insert_client_meta(&self, meta: Rc<ClientConnMeta>, instance: InstanceToken) {
-        self.client_meta
+        let _: Option<_> = self
+            .client_meta
             .borrow_mut()
             .insert(meta.client_id, (instance, meta));
     }
@@ -1473,6 +1724,8 @@ impl IggyMessageBus {
         }
     }
 
+    /// Install the callback that runs when the metadata of a client
+    /// connection is removed. A second install replaces the first.
     pub fn set_client_connection_lost_fn(&self, f: ClientConnectionLostFn) {
         *self.client_connection_lost_fn.borrow_mut() = Some(f);
     }
@@ -1508,7 +1761,7 @@ impl IggyMessageBus {
     pub(crate) fn notify_connection_lost(&self, link: ReplicaLinkId, reason: &'static str) {
         // Release first so any reader racing the callback already sees the
         // slot vacated.
-        self.clear_replica_owned(link);
+        let _: bool = self.clear_replica_owned(link);
         warn!(
             shard_id = self.shard_id,
             replica_id = link.replica,
@@ -1541,6 +1794,11 @@ impl IggyMessageBus {
     /// Panics if called more than once on the same bus. The bootstrap is
     /// the sole caller and runs exactly once per bus; a second install
     /// signals a wiring bug we want to surface loudly.
+    #[expect(
+        clippy::expect_used,
+        reason = "the bootstrap installs the forward fn once per bus; a second install is a \
+                  wiring bug"
+    )]
     pub fn set_replica_forward_fn(&self, f: ReplicaForwardFn) {
         self.replica_forward_fn
             .set(f)
@@ -1560,6 +1818,7 @@ impl IggyMessageBus {
             .map(|claim| claim.owner)
     }
 
+    /// The shard this bus runs on.
     #[must_use]
     pub const fn shard_id(&self) -> u16 {
         self.shard_id
@@ -1674,7 +1933,6 @@ impl IggyMessageBus {
     /// accept / reconnect / refresh periodic consumes it. Background
     /// tasks hold no in-flight wire frames, so force-cancelling them
     /// cannot truncate a frame on the wire.
-    #[allow(clippy::future_not_send)]
     pub async fn shutdown(&self, timeout: Duration) -> DrainOutcome {
         self.shutdown.trigger();
 
@@ -1684,8 +1942,8 @@ impl IggyMessageBus {
         let clients_outcome = self.clients.drain(remaining).await;
         // Connection tasks skip per-client cleanup during bus shutdown.
         self.client_meta.borrow_mut().clear();
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let replicas_outcome = self.replicas.drain(remaining).await;
+        let replicas_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let replicas_outcome = self.replicas.drain(replicas_remaining).await;
 
         let mut background_clean = 0usize;
         let mut background_force = 0usize;
@@ -1695,13 +1953,13 @@ impl IggyMessageBus {
                 break;
             }
             for handle in batch {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
+                let task_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if task_remaining.is_zero() {
                     drop(handle);
                     background_force += 1;
                     continue;
                 }
-                match compio::time::timeout(remaining, handle).await {
+                match compio::time::timeout(task_remaining, handle).await {
                     Ok(_) => background_clean += 1,
                     Err(_) => background_force += 1,
                 }
@@ -1720,7 +1978,6 @@ impl IggyMessageBus {
 /// Forwarding impl so `VsrConsensus<Rc<IggyMessageBus>>` (two consensus
 /// planes sharing one bus) type-checks without duplicating the bus or
 /// taking it by value.
-#[allow(clippy::future_not_send)]
 impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
     fn send_to_client(
         &self,
@@ -1786,10 +2043,26 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
     fn replica_is_up(&self, replica: u8) -> bool {
         (**self).replica_is_up(replica)
     }
+
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        (**self).release_activation_disk()
+    }
+
+    fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
+        (**self).authenticated_metadata_link(replica)
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        (**self).retired_nodes()
+    }
 }
 
-#[allow(clippy::future_not_send)]
 impl MessageBus for IggyMessageBus {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "must be ready on the first poll: consensus relies on it for reentrancy, \
+                  see the crate docs"
+    )]
     async fn send_to_client(
         &self,
         client_id: u128,
@@ -1801,6 +2074,11 @@ impl MessageBus for IggyMessageBus {
         Err(SendError::ClientNotFound(client_id))
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "must be ready on the first poll: consensus relies on it for reentrancy, \
+                  see the crate docs"
+    )]
     async fn send_to_replica(
         &self,
         replica: u8,
@@ -1890,6 +2168,33 @@ impl MessageBus for IggyMessageBus {
     fn replica_is_up(&self, replica: u8) -> bool {
         self.owner_table.is_up(replica)
     }
+
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        let _auth = self.replica_handshake_ctx()?.auth.as_ref()?;
+        self.owner_table.local_activation_disk.get().copied()
+    }
+
+    fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
+        let _auth = self.replica_handshake_ctx()?.auth.as_ref()?;
+        if !self.owner_table.is_up(replica) {
+            return None;
+        }
+        let claim = self.owner_table.claim(replica, METADATA_LINK)?;
+        Some(ReplicaLinkId {
+            replica,
+            link: METADATA_LINK,
+            epoch: claim.epoch,
+        })
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.owner_table.retired_nodes()
+    }
+
+    #[cfg(test)]
+    fn monotonic_now(&self) -> Instant {
+        self.clock_override.get().unwrap_or_else(Instant::now)
+    }
 }
 
 /// Whether the peer routes `message` to its metadata group by command alone.
@@ -1909,7 +2214,6 @@ fn routes_to_metadata(message: &Frozen<MESSAGE_ALIGN>) -> bool {
 /// that needs to reply to this client uses this accessor to decide between
 /// the fast path (local) and the slow path (forward via inter-shard).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)]
 pub const fn client_id_owning_shard(client_id: u128) -> u16 {
     (client_id >> 112) as u16
 }
@@ -1949,7 +2253,10 @@ pub const fn is_auto_commit_client(client_id: u128) -> bool {
 ///
 /// Shape-matches `Result::map_err` (takes the error by value) so it can be
 /// used directly as a function reference rather than a closure.
-#[allow(clippy::needless_pass_by_value)] // signature required by map_err
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "`Result::map_err` passes the error by value, and this fn is its argument"
+)]
 fn map_try_send_err(e: async_channel::TrySendError<BusMessage>) -> SendError {
     match e {
         async_channel::TrySendError::Full(_) => SendError::Backpressure,
@@ -1974,10 +2281,56 @@ fn reply_request_id(reply: &BusMessage) -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code stops at the first broken assumption and ignores the results it does not assert on"
+)]
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+    use replica::preamble::Preamble;
+    use server_common::tracing_capture::{LoggedEvent, logged_events};
     use std::cell::RefCell;
+    use tracing::Level;
+
+    #[test]
+    fn given_short_lived_join_links_when_the_accept_rate_is_spent_should_wait_for_the_window() {
+        let bus = IggyMessageBus::new(0);
+        for _ in 0..MAX_INFLIGHT_JOINS {
+            drop(bus.try_acquire_join_slot().expect("within the burst"));
+        }
+        assert_eq!(bus.inflight_joins(), 0);
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::Rate)
+        );
+        *bus.join_accepts
+            .borrow_mut()
+            .front_mut()
+            .expect("a recorded start") -= JOIN_RATE_WINDOW;
+        assert!(bus.try_acquire_join_slot().is_ok());
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::Rate)
+        );
+    }
+
+    #[test]
+    fn given_every_join_slot_held_when_acquiring_should_refuse_for_the_in_flight_cap() {
+        let bus = IggyMessageBus::new(0);
+        let held: Vec<JoinSlot<'_>> = (0..MAX_INFLIGHT_JOINS)
+            .map(|_| bus.try_acquire_join_slot().expect("a free slot"))
+            .collect();
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::InFlight)
+        );
+        drop(held);
+        assert_eq!(bus.inflight_joins(), 0);
+    }
 
     #[test]
     fn given_internal_client_keys_when_encoded_should_remain_reserved() {
@@ -1991,7 +2344,7 @@ mod tests {
         assert!(!is_server_internal_client(SERVER_INTERNAL_CLIENT_HIGH - 1));
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn command_message(command: Command) -> Message<GenericHeader> {
         Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut GenericHeader| {
             h.command = command;
@@ -2001,6 +2354,22 @@ mod tests {
 
     fn dummy_message() -> Message<GenericHeader> {
         command_message(Command::Prepare)
+    }
+
+    #[test]
+    fn given_a_replaced_replica_link_when_a_stale_close_arrives_should_keep_its_gauge() {
+        let bus = bus_with_layout(1, 4, 2);
+        let old = link(2, 0, 1);
+        let new = link(2, 0, 2);
+        assert!(bus.mark_replica_owned(old));
+        assert!(!bus.mark_replica_owned(new));
+        assert_eq!(bus.installed_replica_links.get(), 1);
+        assert!(bus.clear_replica_owned(old));
+        assert!(bus.mark_replica_owned(new));
+        assert!(!bus.clear_replica_owned(old));
+        assert_eq!(bus.installed_replica_links.get(), 1);
+        assert!(bus.clear_replica_owned(new));
+        assert_eq!(bus.installed_replica_links.get(), 0);
     }
 
     const fn link(replica: u8, link: u16, epoch: u32) -> ReplicaLinkId {
@@ -2020,8 +2389,9 @@ mod tests {
         )
     }
 
-    /// Records `(replica, owner shard)` of every forwarded frame.
-    fn capture_forwards(bus: &IggyMessageBus) -> Rc<RefCell<Vec<(u8, u16)>>> {
+    /// Records `(replica, owner shard)` of every forwarded frame. Installs
+    /// through the trait, as the shard bootstrap does.
+    fn capture_forwards(bus: &impl MessageBus) -> Rc<RefCell<Vec<(u8, u16)>>> {
         let forwards = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&forwards);
         bus.set_replica_forward_fn(Box::new(move |replica, owner, _message| {
@@ -2054,8 +2424,351 @@ mod tests {
         conn_token
     }
 
+    /// A socket entry for `client_id` whose queue of `capacity` frames the
+    /// test reads in place of a writer.
+    fn insert_client_entry(
+        bus: &IggyMessageBus,
+        client_id: u128,
+        capacity: usize,
+    ) -> (InstanceToken, BusReceiver) {
+        let (sender, queue) = async_channel::bounded(capacity);
+        let writer = compio::runtime::spawn(async {});
+        let reader = compio::runtime::spawn(async {});
+        let (conn_shutdown, _conn_token) = Shutdown::new();
+        let instance = bus
+            .clients()
+            .insert(client_id, sender, writer, reader, conn_shutdown)
+            .expect("the client id is free");
+        (instance, queue)
+    }
+
+    pub fn handshake_ctx(
+        self_id: u8,
+        replica_count: u8,
+    ) -> replica::handshake::ReplicaHandshakeCtx {
+        replica::handshake::ReplicaHandshakeCtx {
+            binary_identity: [0; replica::auth::IDENTITY_LEN],
+            compatible_releases: Rc::default(),
+            cluster_id: 1,
+            self_id,
+            replica_count,
+            heartbeat: crate::replica::auth::HeartbeatTimings::default(),
+            auth: None,
+            tls: None,
+        }
+    }
+
+    /// Keeps every provided method of [`MessageBus`], as the test buses of
+    /// the shard and server crates do.
+    struct ProvidedMethodsBus;
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the stub refuses every send at once and never waits"
+    )]
+    impl MessageBus for ProvidedMethodsBus {
+        async fn send_to_client(
+            &self,
+            client_id: u128,
+            _data: impl Into<BusMessage>,
+        ) -> Result<(), SendError> {
+            Err(SendError::ClientNotFound(client_id))
+        }
+
+        async fn send_to_replica(
+            &self,
+            replica: u8,
+            _data: Frozen<MESSAGE_ALIGN>,
+        ) -> Result<(), SendError> {
+            Err(SendError::ReplicaNotConnected(replica))
+        }
+
+        fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
+
+        fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
+
+        fn track_background(&self, _handle: JoinHandle<()>) {}
+    }
+
+    /// Consensus asks the bus whether a peer is reachable before it counts
+    /// on it. A bus that owns no replica link must not report one down.
+    #[test]
+    fn given_bus_without_replica_links_when_asked_should_report_every_peer_up_and_none_retired() {
+        let bus = ProvidedMethodsBus;
+        assert!(bus.replica_is_up(0));
+        assert!(bus.replica_is_up(u8::MAX));
+        assert_eq!(bus.retired_nodes(), 0);
+    }
+
     #[compio::test]
-    #[allow(clippy::future_not_send)]
+    async fn given_sleep_when_awaited_should_advance_monotonic_micros_by_at_least_its_duration() {
+        const NAP: Duration = Duration::from_millis(20);
+        let bus = IggyMessageBus::new(0);
+        let before = bus.monotonic_micros();
+        bus.sleep(NAP).await;
+        let slept = bus
+            .monotonic_micros()
+            .checked_sub(before)
+            .expect("monotonic time never goes back");
+        assert!(
+            u128::from(slept) >= NAP.as_micros(),
+            "slept {slept} us, asked for {NAP:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn given_spawned_future_when_detached_should_still_run() {
+        let bus = IggyMessageBus::new(0);
+        let (done, ran) = futures::channel::oneshot::channel();
+        bus.spawn(async move {
+            let _ = done.send(());
+        });
+        ran.await.expect("the spawned future runs to completion");
+    }
+
+    #[test]
+    fn given_system_clock_when_reading_realtime_micros_should_match_unix_time() {
+        const TOLERANCE: Duration = Duration::from_secs(5);
+        let bus = IggyMessageBus::new(0);
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past the epoch")
+            .as_micros();
+        let read = u128::from(bus.realtime_micros());
+        assert!(
+            read.abs_diff(wall) < TOLERANCE.as_micros(),
+            "bus {read} us, system {wall} us"
+        );
+    }
+
+    /// Shard 0 writes the retired set once it is on disk, and every other
+    /// shard refuses frames of those nodes from the shared table.
+    #[test]
+    fn given_retired_set_published_on_shard_zero_when_read_on_another_shard_should_match() {
+        const RETIRED: u32 = 0b1010;
+        let table = Arc::new(ReplicaOwnerTable::new());
+        let shard_zero = IggyMessageBus::with_tunables_and_owner_table(
+            0,
+            MessageBusConfig::default(),
+            Arc::clone(&table),
+        );
+        let other_shard = IggyMessageBus::with_tunables_and_owner_table(
+            1,
+            MessageBusConfig::default(),
+            Arc::clone(&table),
+        );
+        assert_eq!(other_shard.retired_nodes(), 0);
+
+        shard_zero.set_retired_nodes(RETIRED);
+        assert_eq!(other_shard.retired_nodes(), RETIRED);
+        assert_eq!(table.retired_nodes(), RETIRED);
+    }
+
+    /// The shard tick drains the counters the reader tasks bump, through the
+    /// `Rc` the shard holds the bus in.
+    #[test]
+    fn given_replica_reads_when_taken_through_the_bus_should_report_them_once() {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let stats = bus.replica_read_stats();
+        stats.record_read();
+        stats.record_read();
+        stats.record_frame();
+        stats.record_frame();
+        stats.record_frame();
+        assert_eq!(
+            MessageBus::take_replica_read_stats(&bus),
+            ReplicaReadMetrics {
+                reads: 2,
+                frames: 3
+            }
+        );
+        assert_eq!(
+            MessageBus::take_replica_read_stats(&bus),
+            ReplicaReadMetrics::default()
+        );
+    }
+
+    #[compio::test]
+    async fn given_forward_fn_installed_through_rc_when_sending_to_another_shard_should_forward() {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let forwards = capture_forwards(&bus);
+        assert!(bus.owner_table().try_claim(link(5, 0, 0), 3));
+        bus.refresh_replica_bundle(5);
+
+        bus.send_to_replica(5, dummy_message().into_frozen())
+            .await
+            .expect("forward ok");
+
+        assert_eq!(*forwards.borrow(), [(5, 3)]);
+    }
+
+    #[test]
+    fn given_queue_capacity_when_building_with_capacity_should_use_it_for_peer_queues() {
+        const CAPACITY: usize = 3;
+        assert_ne!(MessageBusConfig::default().peer_queue_capacity, CAPACITY);
+        assert_eq!(
+            IggyMessageBus::with_capacity(0, CAPACITY).peer_queue_capacity(),
+            CAPACITY
+        );
+    }
+
+    fn directory_peer(slot: u8, incarnation: u128) -> DirectoryPeer {
+        DirectoryPeer {
+            certificate: None,
+            slot,
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
+            storage_incarnation: StorageIncarnation::from(incarnation),
+        }
+    }
+
+    #[test]
+    fn given_directory_peers_when_set_should_keep_bound_peers_other_than_self() {
+        const SELF_ID: u8 = 4;
+        const REPLICA_COUNT: u8 = 3;
+        const BOUND: u128 = 9;
+        const REFUSED_MESSAGE: &str = "ignoring directory peer that is this node or unbound";
+        let roster_peer = directory_peer(REPLICA_COUNT - 1, BOUND);
+        let admitted = directory_peer(5, BOUND);
+        let bus = IggyMessageBus::new(0);
+        bus.set_replica_handshake_ctx(handshake_ctx(SELF_ID, REPLICA_COUNT));
+
+        let events = logged_events(|| {
+            bus.set_directory_peers(vec![
+                directory_peer(SELF_ID, BOUND),
+                roster_peer.clone(),
+                directory_peer(6, 0),
+                admitted.clone(),
+            ]);
+        });
+
+        assert_eq!(bus.peer_directory().peers(), [roster_peer, admitted]);
+        let refused: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("message") == Some(REFUSED_MESSAGE))
+            .map(|event| (event.level, event.field("replica")))
+            .collect();
+        assert_eq!(
+            refused,
+            [(Level::WARN, Some("4")), (Level::WARN, Some("6")),]
+        );
+    }
+
+    /// The mesh expects the configured roster peers, this node when it
+    /// runs outside the roster, and every directory peer.
+    #[test]
+    fn given_expected_peers_when_bundles_come_up_and_go_down_should_log_the_mesh_state() {
+        const OWNER: u16 = 0;
+        const BOUND: u128 = 9;
+        let bus = IggyMessageBus::with_tunables(
+            OWNER,
+            MessageBusConfig {
+                mesh_expected_peers: 2,
+                ..MessageBusConfig::default()
+            },
+        );
+        bus.set_self_incarnation(StorageIncarnation::from(BOUND));
+        bus.set_directory_peers(vec![directory_peer(10, BOUND), directory_peer(11, BOUND)]);
+
+        let events = logged_events(|| {
+            for replica in 1..=5 {
+                assert!(bus.owner_table().try_claim(link(replica, 0, 0), OWNER));
+                bus.refresh_replica_bundle(replica);
+            }
+            assert!(bus.owner_table().release(link(1, 0, 0), OWNER));
+            bus.replica_link_closed(link(1, 0, 0));
+        });
+
+        assert_eq!(
+            mesh_logs(&events),
+            [
+                (Level::INFO, "replica mesh forming", Some("1"), Some("5")),
+                (Level::INFO, "replica mesh forming", Some("2"), Some("5")),
+                (Level::INFO, "replica mesh forming", Some("3"), Some("5")),
+                (Level::INFO, "replica mesh forming", Some("4"), Some("5")),
+                (Level::INFO, MESH_COMPLETE, None, Some("5")),
+                (Level::WARN, "replica mesh degraded", Some("4"), Some("5")),
+            ]
+        );
+    }
+
+    #[test]
+    fn given_no_expected_peers_when_a_bundle_comes_up_and_goes_down_should_not_log_the_mesh_state()
+    {
+        const OWNER: u16 = 0;
+        let bus = IggyMessageBus::new(OWNER);
+
+        let events = logged_events(|| {
+            assert!(bus.owner_table().try_claim(link(1, 0, 0), OWNER));
+            bus.refresh_replica_bundle(1);
+            assert!(bus.owner_table().release(link(1, 0, 0), OWNER));
+            bus.replica_link_closed(link(1, 0, 0));
+        });
+
+        assert_eq!(
+            bus.take_replica_link_stats().bundle_teardowns,
+            1,
+            "the bundle came up and went down"
+        );
+        assert_eq!(mesh_logs(&events), []);
+    }
+
+    const MESH_COMPLETE: &str = "replica mesh complete: all peer connections established";
+
+    /// `(level, message, connected, expected)` of every mesh state line.
+    fn mesh_logs(events: &[LoggedEvent]) -> Vec<(Level, &str, Option<&str>, Option<&str>)> {
+        events
+            .iter()
+            .filter_map(|event| {
+                let message = event.field("message")?;
+                message.starts_with("replica mesh").then(|| {
+                    (
+                        event.level,
+                        message,
+                        event.field("connected"),
+                        event.field("expected"),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// A waiting reply lands in the queue of its installation, needs one to
+    /// be captured, and closes a connection whose queue stays full.
+    #[compio::test]
+    async fn given_client_queue_when_sending_waiting_replies_should_deliver_then_close_on_stall() {
+        const STALL: Duration = Duration::from_millis(20);
+        const CLIENT: u128 = 7;
+        let bus = IggyMessageBus::with_tunables(
+            0,
+            MessageBusConfig {
+                client_write_stall_timeout: STALL,
+                ..MessageBusConfig::default()
+            },
+        );
+        let (instance, queue) = insert_client_entry(&bus, CLIENT, 1);
+        let reply = || BusMessage::from(dummy_message().into_frozen());
+
+        assert!(matches!(
+            bus.send_to_client_instance_waiting(CLIENT, None, reply())
+                .await,
+            Err(SendError::ClientNotFound(CLIENT))
+        ));
+        bus.send_to_client_instance_waiting(CLIENT, Some(instance), reply())
+            .await
+            .expect("the queue has room for one reply");
+        assert_eq!(queue.len(), 1);
+
+        assert!(matches!(
+            bus.send_to_client_instance_waiting(CLIENT, Some(instance), reply())
+                .await,
+            Err(SendError::Backpressure)
+        ));
+        assert!(queue.is_closed());
+    }
+
+    #[compio::test]
     async fn given_sleep_built_before_a_wait_when_polled_should_count_from_its_creation() {
         let duration = Duration::from_millis(50);
         let bus = IggyMessageBus::new(0);
@@ -2073,7 +2786,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_fast_path_hits_local_when_owning_shard_matches() {
         // shard_id == top-16-bits => fast path, registry miss => ClientNotFound
         let bus = IggyMessageBus::new(3);
@@ -2085,7 +2797,7 @@ mod tests {
         assert!(matches!(err, SendError::ClientNotFound(_)));
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     fn reply_message(request: u64) -> Message<ReplyHeader> {
         Message::<ReplyHeader>::new(HEADER_SIZE).transmute_header(|_, h: &mut ReplyHeader| {
             h.command = Command::Reply;
@@ -2097,7 +2809,6 @@ mod tests {
     /// An HTTP reply needs its captured installation as well as the request
     /// id. A raw client id must leave the legitimate waiter untouched.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance_in_process_fires_matching_reply_slot() {
         let bus = IggyMessageBus::new(0);
         let client_id = 1u128;
@@ -2124,7 +2835,6 @@ mod tests {
     /// Reply whose request id has no waiter (timed-out caller already
     /// removed its slot): shed as `ClientNotFound`, nothing panics.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_client_instance_in_process_sheds_reply_without_waiter() {
         let bus = IggyMessageBus::new(0);
         let client_id = 1u128;
@@ -2147,7 +2857,6 @@ mod tests {
     /// when it registers, so it must neither reach a socket installed under
     /// that id nor close it on a full queue.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_socket_client_when_replying_by_client_id_should_neither_deliver_nor_close() {
         const STALLED_QUEUE_CAPACITY: usize = 1;
         let bus = IggyMessageBus::new(0);
@@ -2199,7 +2908,6 @@ mod tests {
     /// The owning shard refuses a frame without its installation too, so a
     /// by-id frame for a client homed elsewhere is refused here, not forwarded.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn given_client_homed_on_another_shard_when_sending_by_id_should_refuse_without_forwarding()
      {
         let bus = IggyMessageBus::new(0);
@@ -2212,7 +2920,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_slow_path_uses_owner_table_and_forwards() {
         let bus = IggyMessageBus::new(0);
         let forwards = capture_forwards(&bus);
@@ -2230,7 +2937,6 @@ mod tests {
     /// frame takes the link of the sending shard's range, and a frame the
     /// peer routes to its metadata group takes link 0.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_waits_for_the_bundle_and_routes_metadata_over_link_0() {
         const PEER: u8 = 1;
         // 4 shards, 2 links: range 0 = shards {0, 1}, range 1 = {2, 3}.
@@ -2263,7 +2969,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_no_mapping_returns_not_connected() {
         let bus = IggyMessageBus::new(0);
         let err = bus
@@ -2279,7 +2984,6 @@ mod tests {
     /// self-owner as not connected rather than forwarding the frame onto
     /// its own inbox - mirrors the `send_to_client` self-owner guard.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn send_to_replica_slow_path_self_owner_returns_not_connected() {
         let bus = IggyMessageBus::new(3);
         assert!(bus.owner_table().try_claim(link(5, 0, 0), 3));
@@ -2293,7 +2997,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn client_id_owning_shard_extracts_top_16_bits() {
         assert_eq!(client_id_owning_shard((7u128 << 112) | 0x2a), 7);
         assert_eq!(client_id_owning_shard(0), 0);
@@ -2304,7 +3007,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn track_background_queues_handles() {
         let bus = IggyMessageBus::new(0);
 
@@ -2322,7 +3024,6 @@ mod tests {
     /// upgrade task per WS connect) without needing an end-to-end WS
     /// roundtrip.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn track_background_reaps_finished_handles_on_push() {
         let bus = IggyMessageBus::new(0);
 
@@ -2365,7 +3066,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn notify_connection_lost_handles_reentrant_install() {
         // Closure swaps itself out via `set_connection_lost_fn`, which
         // calls `borrow_mut`. The pre-fix code held a `Ref` across the
@@ -2415,13 +3115,14 @@ mod tests {
         let requests = capture_close_requests(&bus);
         assert!(bus.owner_table().try_claim(link(PEER, 0, 0), 1));
         assert!(bus.owner_table().try_claim(link(PEER, 1, 0), 2));
+        assert!(!bus.replica_is_up(PEER));
         bus.refresh_replica_bundle(PEER);
-        assert!(bus.owner_table().is_up(PEER));
+        assert!(bus.replica_is_up(PEER));
         assert_eq!(bus.replica_links_to_dial(PEER), Vec::<ReplicaLinkId>::new());
 
         assert!(bus.owner_table().release(link(PEER, 1, 0), 2));
         bus.replica_link_closed(link(PEER, 1, 0));
-        assert!(!bus.owner_table().is_up(PEER));
+        assert!(!bus.replica_is_up(PEER));
         assert_eq!(*requests.borrow(), [(1, link(PEER, 0, 0))]);
         assert!(
             bus.replica_links_to_dial(PEER).is_empty(),
@@ -2446,7 +3147,6 @@ mod tests {
     /// The owner closes a link only while it holds the link in the epoch of
     /// the request, so a late request never closes a newer link.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn close_replica_link_closes_only_the_held_epoch() {
         let bus = IggyMessageBus::new(2);
         let conn_token = insert_replica_entry(&bus, 4);
@@ -2465,20 +3165,10 @@ mod tests {
     /// Shard 0 reads exactly the preamble and leaves the next bytes, the TLS
     /// `ClientHello` or the hello, to the owner shard.
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn place_replica_inbound_reads_only_the_preamble() {
         const NEXT: &[u8] = b"hello";
         let bus = bus_with_layout(0, 4, 2);
-        bus.set_replica_handshake_ctx(replica::handshake::ReplicaHandshakeCtx {
-            binary_identity: [0; replica::auth::IDENTITY_LEN],
-            compatible_releases: Rc::default(),
-            cluster_id: 1,
-            self_id: 2,
-            replica_count: 3,
-            heartbeat: crate::replica::auth::HeartbeatTimings::default(),
-            auth: None,
-            tls: None,
-        });
+        bus.set_replica_handshake_ctx(handshake_ctx(2, 3));
         let listener = compio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -2495,13 +3185,18 @@ mod tests {
             .expect("write");
 
         let deadline = Instant::now() + bus.config().handshake_grace;
-        let (placed, owner) = bus
+        let placed = bus
             .place_replica_inbound(&mut accepted, deadline)
             .await
             .expect("valid preamble");
-        assert_eq!(placed, link(1, 1, 0));
         // Range 1 = shards {2, 3}; peer 1 sits in slot 1 of node 2.
-        assert_eq!(owner, 3);
+        assert_eq!(
+            placed,
+            InboundPlacement::Link {
+                link: link(1, 1, 0),
+                owner: 3
+            }
+        );
         let compio::BufResult(read, rest) =
             compio::io::AsyncReadExt::read_exact(&mut accepted, Vec::with_capacity(NEXT.len()))
                 .await;
@@ -2510,7 +3205,6 @@ mod tests {
     }
 
     #[compio::test]
-    #[allow(clippy::future_not_send)]
     async fn shutdown_loop_drains_tasks_added_during_shutdown() {
         // Models the real race: a background task spawned after shutdown
         // has been triggered but before the loop-drain catches it up. The
@@ -2535,6 +3229,34 @@ mod tests {
             0,
             "shutdown must leave background_tasks empty",
         );
+    }
+
+    /// With no time left, shutdown still closes and empties both registries
+    /// and drops every task. Each registry forces its writer and keeps the
+    /// reader floor, and the outcome adds up both registries.
+    #[compio::test]
+    async fn given_no_time_left_when_shutting_down_should_force_writers_and_tasks_of_both_planes() {
+        let bus = IggyMessageBus::new(0);
+        let (_instance, client_queue) = insert_client_entry(&bus, 1, 1);
+        insert_replica_entry(&bus, 4);
+        for _ in 0..2 {
+            bus.track_background(compio::runtime::spawn(std::future::pending()));
+        }
+
+        let outcome = bus.shutdown(Duration::ZERO).await;
+
+        assert_eq!(
+            outcome,
+            DrainOutcome {
+                clean: 2,
+                force: 2,
+                background_clean: 0,
+                background_force: 2,
+            }
+        );
+        assert!(client_queue.is_closed());
+        assert!(bus.clients().is_empty());
+        assert!(bus.replicas().is_empty());
     }
 
     #[test]
@@ -2586,6 +3308,36 @@ mod tests {
         );
         assert!(!table.try_claim(link(0, 2, 0), 3));
         assert_eq!(table.claim(0, 2), None);
+    }
+
+    /// Every (peer, link) pair has a slot of its own, so an install of one
+    /// link never blocks or reads as another.
+    #[test]
+    fn given_every_peer_and_link_when_claimed_should_each_hold_its_own_slot() {
+        const OWNER: u16 = 3;
+        let layout = LinkLayout::new(4, 2, true, 2).expect("valid layout");
+        let table = ReplicaOwnerTable::with_layout(layout);
+        let pairs = || {
+            (0..=u8::MAX).flat_map(|replica| (0..layout.links()).map(move |index| (replica, index)))
+        };
+        let epoch_of =
+            |replica: u8, index: u16| (u32::from(replica) << u16::BITS) | u32::from(index);
+
+        for (replica, index) in pairs() {
+            assert!(
+                table.try_claim(link(replica, index, epoch_of(replica, index)), OWNER),
+                "peer {replica} link {index} must find its slot free"
+            );
+        }
+        for (replica, index) in pairs() {
+            assert_eq!(
+                table.claim(replica, index),
+                Some(LinkClaim {
+                    owner: OWNER,
+                    epoch: epoch_of(replica, index)
+                })
+            );
+        }
     }
 
     fn bus_with_grace(grace: Duration) -> IggyMessageBus {
@@ -2651,6 +3403,54 @@ mod tests {
             !bus.clear_dial_pending(9, 0),
             "lazy expiry must have removed the entry"
         );
+    }
+
+    #[test]
+    fn given_pending_dial_when_the_clock_reaches_its_deadline_should_expire_it() {
+        let bus = IggyMessageBus::new(0);
+        bus.mark_dial_pending(7, 0);
+        let deadline = Instant::now();
+        bus.pending_dials.borrow_mut().insert((7, 0), deadline);
+
+        bus.clock_override
+            .set(Some(one_nanosecond_before(deadline)));
+        assert!(bus.check_dial_pending(7, 0), "pending until its deadline");
+        bus.clock_override.set(Some(deadline));
+        assert!(!bus.check_dial_pending(7, 0), "expired at its deadline");
+        assert!(
+            !bus.clear_dial_pending(7, 0),
+            "the expiry removed the entry"
+        );
+    }
+
+    #[test]
+    fn given_handshake_slots_at_cap_when_the_clock_reaches_their_deadline_should_free_them() {
+        let bus = IggyMessageBus::new(0);
+        for _ in 0..MAX_INFLIGHT_REPLICA_HANDSHAKES {
+            let _ = bus.try_acquire_replica_handshake_slot();
+        }
+        let deadline = Instant::now();
+        for slot_deadline in bus.replica_handshake_slots.borrow_mut().values_mut() {
+            *slot_deadline = deadline;
+        }
+
+        bus.clock_override
+            .set(Some(one_nanosecond_before(deadline)));
+        assert!(
+            bus.try_acquire_replica_handshake_slot().is_none(),
+            "slots are held until their deadline"
+        );
+        bus.clock_override.set(Some(deadline));
+        assert!(
+            bus.try_acquire_replica_handshake_slot().is_some(),
+            "slots expire at their deadline"
+        );
+    }
+
+    fn one_nanosecond_before(instant: Instant) -> Instant {
+        instant
+            .checked_sub(Duration::from_nanos(1))
+            .expect("test clock past epoch")
     }
 
     #[test]

@@ -1,0 +1,584 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#[cfg(any(test, feature = "simulator"))]
+use super::TaggedSender;
+use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
+
+#[cfg(any(test, feature = "simulator"))]
+use super::validate_sender_ordering;
+#[cfg(any(test, feature = "simulator"))]
+use crate::shards_table::PartitionShards;
+use crate::shards_table::ShardsTable;
+use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_common::{IggyExpiry, IggyTimestamp};
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
+use server_common::sharding::{IggyNamespace, LocalIdx, PartitionLocation, ShardId};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+impl<B: MessageBus, SB> ReconcileOp<B, SB> {
+    const fn follow_up_namespace(&self) -> Option<IggyNamespace> {
+        match self {
+            Self::InsertOwned { namespace, .. }
+            | Self::InsertRouted { namespace, .. }
+            | Self::ConfirmRemove { namespace }
+            | Self::RemoveRouted { namespace } => Some(*namespace),
+            // A refresh changes neither mount nor routing. Rechecking it
+            // would queue another refresh on every pass.
+            Self::RefreshTopicOptions { .. } => None,
+        }
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
+    /// Attach the sender mesh to a shard built by [`Self::without_inbox`], which
+    /// leaves it empty.
+    ///
+    /// Exists for out-of-crate tests: the paths that hand work back to the pump
+    /// (`stage_transient_deny`, the parked-frame re-dispatch) index
+    /// `senders[self.id]`, so without a mesh they silently no-op and a test
+    /// asserting on them proves nothing. The caller must keep the paired
+    /// receivers alive; dropping one turns every `try_send` into `Disconnected`.
+    ///
+    /// Whole mesh, not one sender: consumers index by shard id and
+    /// `forward_metadata_submit` indexes `senders[0]` unconditionally, so a
+    /// one-element vec is correct only for shard 0. `partition_shards` counts it,
+    /// as in both constructors.
+    ///
+    /// # Panics
+    /// If the mesh is not ordered `senders[i].shard_id() == i` or does not cover
+    /// this shard. Either routes frames to the wrong pump. Also if it holds more
+    /// than `u16::MAX` senders, more than the shard count can hold.
+    #[cfg(any(test, feature = "simulator"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "only tests call this, with a mesh ordered by shard id and at most `u16::MAX` \
+                  senders, as the Panics section requires"
+    )]
+    pub fn attach_senders(&mut self, senders: Vec<TaggedSender>) {
+        assert!(
+            (self.id as usize) < senders.len(),
+            "attach_senders: mesh of {} does not cover shard {}",
+            senders.len(),
+            self.id
+        );
+        validate_sender_ordering(&senders).expect("attach_senders: mesh must be ordered by shard");
+        let count = u16::try_from(senders.len()).expect("shard count fits u16");
+        self.partition_shards =
+            PartitionShards::new(count, self.partition_shards.skip_shard_zero());
+        self.senders = senders;
+    }
+
+    /// `None` removes the handler; subsequent ticks drop with a metric bump.
+    pub fn set_metadata_tick_handler(&self, handler: Option<Rc<dyn Fn()>>) {
+        *self.metadata_tick_handler.borrow_mut() = handler;
+    }
+
+    /// Returns `true` if a handler ran. Pump bumps the drop metric on `false`.
+    pub fn dispatch_metadata_commit_tick(&self) -> bool {
+        self.signal_reconcile_wake()
+    }
+
+    /// Internal: invoke the installed wake handler (same channel the
+    /// metadata commit tick uses). Called from `ConfirmRemove` so the
+    /// reconciler re-runs immediately after the pump drops a tombstoned
+    /// partition, tightening the delete-recreate-same-ns latency window
+    /// from one `reconcile_periodic_interval` to one pump-iter.
+    pub(super) fn signal_reconcile_wake(&self) -> bool {
+        let handler = self.metadata_tick_handler.borrow().clone();
+        handler.is_some_and(|handler| {
+            handler();
+            true
+        })
+    }
+
+    /// Stage a partition mutation for the pump.
+    ///
+    /// Marker `try_send` is best-effort; the pump's tail drain on every
+    /// frame and its consensus-tick drain catch dropped markers, so the
+    /// queue never strands ops for longer than one tick.
+    pub fn enqueue_reconcile_op(&self, op: ReconcileOp<B, SB>) {
+        self.reconcile_queue.borrow_mut().push_back(op);
+        self.wake_reconcile_apply();
+    }
+
+    /// The namespaces recorded for the reconciler since the last call: every
+    /// mount or routing change, and every partition install that finished. An op
+    /// staged before a delete and applied after it leaves a ghost that only
+    /// this record names.
+    #[must_use]
+    pub fn take_reconcile_needed(&self) -> BTreeSet<IggyNamespace> {
+        self.reconcile_needed.take()
+    }
+
+    /// Whether `namespace` is recorded and not yet taken.
+    #[must_use]
+    pub fn reconcile_needed_contains(&self, namespace: IggyNamespace) -> bool {
+        self.reconcile_needed.borrow().contains(&namespace)
+    }
+
+    /// Wake the pump after off-pump work becomes visible. A refused marker is
+    /// safe because a full inbox has already woken the pump, whose frame and
+    /// tick arms both apply staged reconciliation work.
+    pub(super) fn wake_reconcile_apply(&self) {
+        let Some(sender) = self.senders.get(self.id as usize) else {
+            return;
+        };
+        // A full inbox has already woken the pump.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+            .ok();
+    }
+
+    /// `true` when an `InsertOwned` for `namespace` is built and queued but not
+    /// yet applied.
+    ///
+    /// The reconciler's own "already handled" test is `IggyPartitions::contains`,
+    /// which only turns true once the pump applies, so without this a pass run
+    /// during that lag rebuilds a namespace an earlier pass already built. The
+    /// queue IS the record of that in-flight work, so asking it cannot drift
+    /// from reality the way a parallel set would: every op leaves the queue
+    /// through `apply_reconcile_ops`, which either inserts or discards.
+    ///
+    /// Deliberately blind to `epoch`. Matching it would let a delete + recreate
+    /// landing inside the lag build a second incarnation over the queued one's
+    /// on-disk path, which is the case this exists to prevent; the recreate is
+    /// not lost, it costs one pass. The queued (dead-epoch) op applies, and the
+    /// next pass reads the epoch mismatch off the routing row and takes the
+    /// stale-incarnation teardown into a clean rebuild.
+    pub fn has_staged_insert_owned(&self, namespace: IggyNamespace) -> bool {
+        self.reconcile_queue.borrow().iter().any(|op| {
+            matches!(
+                op,
+                ReconcileOp::InsertOwned {
+                    namespace: staged_namespace,
+                    ..
+                } if *staged_namespace == namespace
+            )
+        })
+    }
+
+    /// Stage a segment-cleaner pass for `namespace` on this shard's pump. The
+    /// timer task resolves retention config off-pump and stamps `now`; the pump
+    /// is the single writer of partition state, so the deletion runs there,
+    /// serialized with reads.
+    pub fn request_clean_partition(
+        &self,
+        namespace: IggyNamespace,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) {
+        let Some(sender) = self.senders.get(self.id as usize) else {
+            self.metrics.record_frame_drop(
+                crate::metrics::frame_drop_variant::PARTITION,
+                crate::metrics::frame_drop_reason::UNROUTABLE,
+            );
+            return;
+        };
+        // Fire-and-forget: a refused pass is picked up by the cleaner's next
+        // maintenance tick, so the drop only has to be visible, not recovered.
+        if let Err(error) = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::CleanPartition {
+            namespace,
+            now,
+            message_expiry,
+            max_bytes,
+        })) {
+            self.metrics.record_frame_drop(
+                crate::metrics::frame_drop_variant::PARTITION,
+                crate::coordinator::classify_try_send_err(&error),
+            );
+            tracing::debug!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                "segment cleaner pass refused by own inbox: {error:?}"
+            );
+        }
+    }
+
+    /// Stage a retention pass for `namespace`, a partition of a tiered topic,
+    /// on this shard's pump. `created_revision` is the incarnation the policy
+    /// belongs to, and `committed_up_to` the truncation watermark metadata
+    /// already holds for it. A refused frame is picked up by the cleaner's
+    /// next tick.
+    pub fn request_retain_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        committed_up_to: u64,
+    ) {
+        let Some(sender) = self.senders.get(self.id as usize) else {
+            return;
+        };
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainPartition {
+                namespace,
+                created_revision,
+                now,
+                message_expiry,
+                max_bytes,
+                committed_up_to,
+            }))
+            .ok();
+    }
+
+    /// Run a retention pass over `namespace` on the pump: when its partition
+    /// is the incarnation `created_revision` and a tiered primary whose
+    /// retention removes segments past `committed_up_to`, hand the offset to
+    /// shard 0 to commit.
+    pub(crate) fn on_retain_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        committed_up_to: u64,
+    ) where
+        M: StreamsFrontend,
+    {
+        // The peers that pull a `geo_link` topic hold what they did not pull
+        // yet, through the positions they keep here, up to the cap.
+        let settings = self.link_hold_settings();
+        let holders = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .geo_link_holders(namespace, &settings.peers);
+        let group_ids: Vec<u32> = holders.iter().map(|holder| holder.group_id).collect();
+        // The policy and the watermark belong to `created_revision`. Judged
+        // against any other incarnation they would truncate a topic that
+        // never had this policy.
+        let retention = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .filter(|partition| partition.created_revision() == created_revision)
+            .and_then(|partition| {
+                partition.total_retention_end_held(
+                    now,
+                    message_expiry,
+                    max_bytes,
+                    &group_ids,
+                    settings.cap,
+                )
+            });
+        self.report_link_holds(namespace, &holders, retention.as_ref());
+        let decision = retention.and_then(|retention| retention.end);
+        // The same decision comes back on every tick until the replicas
+        // enforce it, and committing it again would only wake every
+        // reconciler.
+        if let Some(up_to_offset) = decision
+            && up_to_offset > committed_up_to
+        {
+            self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
+                namespace,
+                created_revision,
+                up_to_offset,
+            });
+        }
+    }
+
+    /// Drop what this shard keeps of the partition of `namespace` beside the
+    /// partition itself.
+    fn forget_removed_partition(&self, namespace: IggyNamespace) {
+        self.forget_parked_votes(namespace.inner());
+        self.forget_link_holds(namespace);
+    }
+
+    /// Stage an eviction pass for `namespace` on this shard's pump. A refused
+    /// frame is picked up by the cleaner's next tick.
+    pub fn request_evict_partition(
+        &self,
+        namespace: IggyNamespace,
+        now: IggyTimestamp,
+        envelope: partitions::LocalEnvelope,
+    ) {
+        let Some(sender) = self.senders.get(self.id as usize) else {
+            return;
+        };
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
+                namespace,
+                now,
+                envelope,
+            }))
+            .ok();
+    }
+
+    /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
+    /// pump: delete sealed segments up to `up_to_offset`. The reconciler calls
+    /// this after observing a committed delete watermark for an owned partition.
+    pub fn request_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64) {
+        let Some(sender) = self.senders.get(self.id as usize) else {
+            return;
+        };
+        // The reconciler keeps the namespace pending until the trim lands, so
+        // its next pass asks again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::TruncatePartition {
+                namespace,
+                up_to_offset,
+            }))
+            .ok();
+    }
+
+    /// Drain and apply staged [`ReconcileOp`]s on the pump task.
+    ///
+    /// Synchronous: every arm is in-memory only. `ConfirmRemove`'s fsync and
+    /// blocking close are offloaded to a detached task so the pump does not
+    /// stall on bulk teardown. An `InsertOwned` can stage parked frames, so a
+    /// live-pump caller must return to the ranked redispatch select arm before
+    /// reading the inbox again. The graceful-shutdown caller drains the queue
+    /// explicitly because it has already left the select loop.
+    pub fn apply_reconcile_ops(&self)
+    where
+        B: MessageBus + 'static,
+        M: StreamsFrontend,
+    {
+        if self.reconcile_queue.borrow().is_empty() {
+            return;
+        }
+        let self_shard_id = self.id;
+        let partitions = self.plane.partitions();
+        let mut confirmed_remove = false;
+        for op in self.reconcile_queue.take() {
+            if let Some(namespace) = op.follow_up_namespace() {
+                let _: bool = self.reconcile_needed.borrow_mut().insert(namespace);
+            }
+            match op {
+                ReconcileOp::InsertOwned {
+                    namespace,
+                    mut partition,
+                    epoch,
+                } => {
+                    // The shutdown drain owns a fixed set of partition owners.
+                    if self.shutting_down.get() {
+                        continue;
+                    }
+                    // Idempotent apply, mirroring `ConfirmRemove` (idempotent
+                    // via `remove`'s `None` early-return). An unconditional
+                    // `insert` over a live namespace would push a duplicate
+                    // partition and overwrite the `ns -> idx` entry, orphaning
+                    // the first: its VSR group + segment writers leak and `len`
+                    // inflates.
+                    //
+                    // A backstop, not the mechanism. The reconciler's target
+                    // check skips a namespace whose `InsertOwned` is already
+                    // staged ([`Self::has_staged_insert_owned`]), so a second op for a
+                    // live namespace should not be built at all. Dropping one
+                    // here is damage control rather than a free no-op: the
+                    // build already planted its initial segment over the live
+                    // incarnation's path and folded that into the namespace's
+                    // shared stats.
+                    if partitions.contains(&namespace) {
+                        tracing::error!(
+                            target: "shard",
+                            shard = self_shard_id,
+                            ns_raw = namespace.inner(),
+                            epoch,
+                            "discarding duplicate InsertOwned for a live namespace: the \
+                             staged-op guard was bypassed and the build re-planted segment 0 \
+                             over the live incarnation's path"
+                        );
+                        self.metrics.record_duplicate_partition_build_discarded();
+                        drop(partition);
+                        continue;
+                    }
+                    // A standing tombstone is a damage verdict or an
+                    // unfinished teardown, and it lifts only through
+                    // `ConfirmRemove` below, i.e. proof the disk delete
+                    // completed. Inserting would route the namespace while
+                    // the verdict stands: the plane drops requests for
+                    // tombstoned namespaces without replying, so clients
+                    // would hang to their read timeout over data declared
+                    // lost. The reconciler skips tombstoned namespaces
+                    // before building, so reaching this means the op was
+                    // staged before the fence landed. Damage control like
+                    // the guard above: the build already planted its
+                    // initial segment on disk.
+                    if partitions.is_tombstoned(&namespace) {
+                        tracing::error!(
+                            target: "shard",
+                            shard = self_shard_id,
+                            ns_raw = namespace.inner(),
+                            epoch,
+                            "discarding InsertOwned for a tombstoned namespace: the \
+                             tombstone lifts only via ConfirmRemove, never by routing a \
+                             fresh build over it"
+                        );
+                        drop(partition);
+                        continue;
+                    }
+                    self.prepare_partition_mount(partition.as_mut());
+                    let _: LocalIdx = partitions.insert(namespace, *partition);
+                    self.shards_table.insert(
+                        namespace,
+                        PartitionLocation::new(ShardId::new(self_shard_id), epoch),
+                    );
+                    self.metrics.record_partition_materialised();
+                    let _: bool = self.redispatch_parked_frames(namespace, epoch);
+                }
+                ReconcileOp::InsertRouted {
+                    namespace,
+                    owner,
+                    epoch,
+                } => {
+                    self.shards_table
+                        .insert(namespace, PartitionLocation::new(owner, epoch));
+                }
+                ReconcileOp::RefreshTopicOptions { namespace, epoch } => {
+                    self.refresh_topic_options(namespace, epoch);
+                }
+                ReconcileOp::ConfirmRemove { namespace } => {
+                    // Tombstone bit set + shards_table row removed synchronously
+                    // before this op was enqueued -- by the reconciler on a real
+                    // delete, by `fence_partition_for_rebuild` when a partition
+                    // is retired for rebuild -- so no in-flight frame can reach
+                    // the partition between `remove` and the drop here. On the
+                    // delete path teardown already unlinked the on-disk hierarchy
+                    // via `delete_partitions_from_disk`, so the partition drops
+                    // inline: its compio file handles close through io_uring
+                    // without blocking, and no fsync is wanted on data that is
+                    // already gone.
+                    self.forget_removed_partition(namespace);
+                    self.retract_removed_partition(namespace);
+                    let removed = partitions.remove(&namespace);
+                    partitions.untombstone(&namespace);
+                    // A topic created then deleted before its `InsertOwned`
+                    // pass never drains parked frames the normal way; reclaim
+                    // them here so they cannot leak across many create-delete
+                    // races (the partition is gone, so the frames are moot).
+                    self.discard_parked_partition_frames(namespace);
+                    self.metrics.record_partition_removed();
+                    confirmed_remove = true;
+                    if let Some(partition) = removed {
+                        // Tail of the gap-drop count. The tick sweep drains it
+                        // per pass, but `get_by_ns` stops answering the moment
+                        // the reconciler tombstones the namespace, so whatever
+                        // the last pass before the tombstone left would go to
+                        // the floor with the partition value.
+                        self.metrics
+                            .record_partition_prepare_gap_drops(partition.take_prepare_gap_drops());
+                        self.metrics.record_partition_applied_log_contradictions(
+                            partition.consensus().take_applied_log_contradictions(),
+                        );
+                        // Roll whatever this partition still counts out of its
+                        // parent topic and stream. Here and not in the
+                        // reconciler's teardown: a handler suspended mid-append
+                        // holds its own `Arc` past the tombstone, and an earlier
+                        // settle leaves its increment in the parents with the
+                        // partition already gone. This is the drop point, so
+                        // nothing can add through that handle afterwards. The
+                        // rollback clamps, so the usual case -- the metadata
+                        // apply already zeroed these counters at commit -- takes
+                        // nothing.
+                        partition.stats.zero_out_all();
+                    } else {
+                        tracing::trace!(
+                            target: "shard",
+                            shard = self_shard_id,
+                            namespace_raw = namespace.inner(),
+                            "ConfirmRemove with no in-memory partition (retry after disk-delete failure)"
+                        );
+                    }
+                }
+                ReconcileOp::RemoveRouted { namespace } => {
+                    let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+                    self.discard_parked_partition_frames(namespace);
+                }
+            }
+        }
+
+        if confirmed_remove {
+            // Re-wake the reconciler once per drain batch so a delete→recreate
+            // of a namespace that landed in STM while the unlink was in-flight
+            // materialises within one pump-iter, not one
+            // `reconcile_periodic_interval`. The wake channel is capacity-1, so
+            // a per-op wake would coalesce anyway; firing once avoids K
+            // redundant handler borrows on a bulk DeleteStream.
+            let _: bool = self.signal_reconcile_wake();
+        }
+    }
+
+    fn refresh_topic_options(&self, namespace: IggyNamespace, epoch: u64)
+    where
+        M: StreamsFrontend,
+    {
+        // A second mode switch can commit while the first refresh is queued.
+        let streams = self.plane.metadata().mux_stm.streams();
+        let Some((tiered, geo)) = streams.read(|inner| {
+            let stream = inner.items.get(namespace.stream_id())?;
+            let topic = stream.topics.get(namespace.topic_id())?;
+            let runtime = topic.resolved.runtime;
+            let geo = (runtime.geo_topic && !runtime.geo_link_origin).then_some((
+                runtime.places_batches,
+                topic.resolved.geo_mode.unwrap_or_default(),
+            ));
+            Some((topic.resolved.tiered_storage, geo))
+        }) else {
+            return;
+        };
+        if streams.created_revision_for_namespace(namespace) != Some(epoch) {
+            return;
+        }
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        if partition.created_revision() != epoch || partition.peer_log().is_some() {
+            return;
+        }
+        if tiered && !partition.is_tiered() {
+            partition.enable_tiering(partitions::object_prefix(namespace, epoch));
+        }
+        if let Some((places_batches, geo_mode)) = geo
+            && partition.places_batches() != places_batches
+        {
+            partition.set_places_batches(places_batches);
+            tracing::info!(
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                ns_raw = namespace.inner(),
+                %geo_mode,
+                "geo topic partition writes its next sends in its new mode"
+            );
+            // The primary can accept whole batches immediately. Recovery
+            // needs the manifest to reflect that before the next tick.
+            self.request_publish_manifest(
+                namespace,
+                epoch,
+                IggyTimestamp::from(self.bus.realtime_micros()),
+            );
+        }
+    }
+}
