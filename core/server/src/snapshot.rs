@@ -127,7 +127,7 @@ impl SnapshotInProgressGuard {
         SNAPSHOT_IN_PROGRESS
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-            .then_some(Self)
+            .then(|| Self)
     }
 }
 
@@ -288,20 +288,19 @@ mod tests {
 
     #[test]
     fn given_a_collection_in_progress_when_collecting_then_it_busy_rejects() {
-        // Hold the single-flight flag to stand in for a running collection, then
-        // assert a concurrent `collect` refuses (returning without spawning a
-        // second collector thread) rather than piling up threads.
         let held = SnapshotInProgressGuard::acquire().expect("flag starts free");
-        let result = futures::executor::block_on(collect(
-            Arc::new(ServerConfig::default()),
-            SnapshotCompression::Stored,
-            vec![SystemSnapshotType::Test],
-        ));
-        assert!(matches!(
-            result,
-            Err(IggyError::SnapshotFileCompletionFailed)
-        ));
-        // Dropping the guard releases the flag for the next collection.
+        // A refusal must not release the active collector's guard.
+        for attempt in 1..=2 {
+            let result = futures::executor::block_on(collect(
+                Arc::new(ServerConfig::default()),
+                SnapshotCompression::Stored,
+                vec![SystemSnapshotType::Test],
+            ));
+            assert!(
+                matches!(result, Err(IggyError::SnapshotFileCompletionFailed)),
+                "expected busy rejection on attempt {attempt}, got {result:?}"
+            );
+        }
         drop(held);
         assert!(
             SnapshotInProgressGuard::acquire().is_some(),
