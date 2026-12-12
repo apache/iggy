@@ -76,7 +76,14 @@ async fn periodic_reconnect_skips_already_connected_peer() {
     // missing, bus1's listener will see N extra accepts.
     let period = Duration::from_millis(50);
     let dial_delegate = install_dialed_replicas_locally(bus0.clone(), on_message.clone());
-    start_connector(&bus0, 0, vec![(1u8, addr1)], dial_delegate, period).await;
+    start_connector(
+        &bus0,
+        0,
+        vec![(1u8, addr1.try_into().unwrap())],
+        dial_delegate,
+        period,
+    )
+    .await;
 
     // Wait for the initial connection to settle on both sides.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -157,7 +164,14 @@ async fn periodic_reconnect_skips_dial_pending_peer() {
     });
 
     let period = Duration::from_millis(50);
-    start_connector(&bus0, 0, vec![(1u8, addr)], on_dialed, period).await;
+    start_connector(
+        &bus0,
+        0,
+        vec![(1u8, addr.try_into().unwrap())],
+        on_dialed,
+        period,
+    )
+    .await;
 
     // First sweep dials once; subsequent sweeps must skip the pending
     // peer even though it never registers.

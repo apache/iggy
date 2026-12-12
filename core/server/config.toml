@@ -689,10 +689,9 @@ key_file = ""
 # PEM trust anchor(s) the dialer verifies the acceptor's certificate
 # against. When voter_certificate_sha256 is set, the acceptor verifies the
 # dialer's certificate against them too. Unused when self_signed = true.
-# The dialer verifies each peer against the 'ip' string from that peer's
-# cluster.nodes entry, and that string is the TLS server name as well as a
-# literal IP, so every peer certificate needs a matching IP SAN. A
-# certificate carrying only DNS SANs fails verification.
+# Match the replica host in the roster, admission or seed to an IP SAN
+# for a literal address or a DNS SAN for a hostname. DNS answers and
+# client-facing advertised addresses do not select the certificate name.
 ca_file = ""
 
 # SHA-256 fingerprints of the voters' leaf certificates, 64 hex characters
@@ -716,14 +715,15 @@ voter_certificate_sha256 = []
 # before the admission secret is sent. Off by default.
 enabled = false
 
-# Replica addresses (ip:port, literal IPs) of running members, tried in order.
+# Replica addresses of running members, tried in order. Use host:port or [IPv6]:port.
 seeds = []
 
 # Id of the admission operation created for this node.
 operation_id = 0
 
-# This node's replica address (ip:port, literal IP), the one the admission
-# operation names. The node binds it and the members dial it.
+# This node's admitted replica address (host:port or [IPv6]:port).
+# Keep the same host and port when reopening its disk. The saved record
+# supplies the admission operation. The configured operation_id must stay nonzero.
 endpoint = ""
 
 # The admission secret printed when the operation was created, 64 hex
@@ -779,20 +779,20 @@ skip_shard_zero_for_partitions = false
 # VSR currently supports at most 32 nodes in this roster; larger rosters
 # are rejected during server startup.
 #
-# 'ip' is the node's roster address. Replica-to-replica traffic and
-# follower-to-primary HTTP forwarding use it. It is not the bind interface for
-# tcp/quic/http/websocket, which comes from each transport's own 'address'
-# setting above; the roster supplies those transports their port only. A
-# cluster spread across hosts therefore needs each transport's 'address' set to
-# '0.0.0.0' or the routable NIC; the defaults below listen on loopback only,
-# and a bind that cannot serve the advertised 'ip' is warned about at startup.
+# Set exactly one of 'ip' (literal IPv4 or IPv6) or 'hostname' (bare DNS
+# name, for example hostname = "iggy-n0.iggy.svc.cluster.local").
+# Replicas and HTTP relays dial that host. Each new connection resolves
+# the name again. A literal replica listener binds its IP. A DNS replica
+# binds the wildcard for the TCP listener's address family on tcp_replica.
+# Client listeners still take their own bind interface from 'address'
+# and only the port from the roster. Set a reachable interface on each.
 #
 # Each node may also set 'advertised_address': the client-facing address
-# handed out in cluster metadata and leader redirects. Set it when 'ip' is
+# handed out in cluster metadata and leader redirects. Set it when the roster host is
 # a private replica-network address unreachable by clients (Docker,
 # Kubernetes, NAT). Accepts a literal IPv4/IPv6 address or a DNS hostname
 # (RFC 1123: ASCII letters, digits, '-' and '.'; no port, no trailing dot).
-# When unset, clients receive 'ip'.
+# When unset, clients receive 'hostname' or 'ip'.
 #
 # When different client networks need different addresses (a public
 # 'advertised_address' would route in-VPC clients out through the public
@@ -807,7 +807,7 @@ skip_shard_zero_for_partitions = false
 # only when no client would resolve both nodes to it.
 #
 # The longest matching prefix wins; clients matching no selector fall
-# back to 'advertised_address', then 'ip'. Matching is per address
+# back to 'advertised_address', then 'hostname' or 'ip'. Matching is per address
 # family: '0.0.0.0/0' matches no IPv6 client and '::/0' matches no IPv4
 # client, so covering both families takes one selector per family (or the
 # catch-all). IPv4-mapped IPv6 CIDRs ('::ffff:10.0.0.0/104') match like
@@ -1474,7 +1474,9 @@ client_write_stall_timeout = "30 s"
 client_request_queue_bytes_max = "256 MiB"
 
 # Interval between outbound reconnect attempts to peers with peer_id > self_id.
-# Also bounds each dial, so a peer that drops SYNs cannot stall the sweep.
+# Bounds the TCP dial across all resolved addresses. For a hostname, the
+# total deadline including DNS is the longer of 10 s and reconnect_period.
+# Other peers keep retrying while the lookup is in progress.
 reconnect_period = "1 s"
 
 # Timeout for per-peer close drain (flush writer, tear down reader)
@@ -2151,5 +2153,9 @@ handshake_grace = "10 s"
 # cluster the same disk size, or watch 'data_disk_below_free_space_reserve' on
 # each node.
 #
-# "0" disables the reserve.
+# "0" disables the reserve, and its metrics are absent. While the data disk
+# reports no size, as ramfs and a tmpfs mounted with size=0 do, the reserve
+# refuses nothing, 'data_disk_below_free_space_reserve' is 0, and
+# 'data_disk_free_bytes' is absent. That gauge is also absent before the
+# first sample of the disk.
 free_space_reserve = "1 GiB"

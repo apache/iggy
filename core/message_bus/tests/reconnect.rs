@@ -58,7 +58,14 @@ async fn periodic_retry_picks_up_late_listener() {
     let on_message: MessageHandler = Rc::new(|_, _| {});
     let period = Duration::from_millis(100);
     let dial_delegate = install_dialed_replicas_locally(bus0.clone(), on_message.clone());
-    start_connector(&bus0, 0, vec![(1, addr)], dial_delegate, period).await;
+    start_connector(
+        &bus0,
+        0,
+        vec![(1, addr.try_into().unwrap())],
+        dial_delegate,
+        period,
+    )
+    .await;
     assert!(!bus0.replicas().contains(1), "first connect should fail");
 
     // Bring bus 1 online on the same address.

@@ -22,7 +22,6 @@ use super::*;
 /// log of [`HEADLESS_VIEW`] and has run nothing since its proof settled. The
 /// backup sends its view change messages only after the held write of `store`
 /// persists the new view, and the candidate wins the view with them.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 async fn elect_beside_proven_backup(
     namespace: IggyNamespace,
     backup: &HeadlessReplica,
@@ -31,11 +30,6 @@ async fn elect_beside_proven_backup(
 ) {
     let backup_consensus = || backup.partition(namespace).consensus();
     let candidate_consensus = || candidate.partition(namespace).consensus();
-    let backup_voted = || {
-        [Command::StartViewChange, Command::DoViewChange]
-            .into_iter()
-            .all(|command| backup.sent_to(HEADLESS_CANDIDATE, command, HEADLESS_NEXT_VIEW))
-    };
     let candidate_voted = || {
         candidate.sent_to(
             HEADLESS_BACKUP,
@@ -78,7 +72,7 @@ async fn elect_beside_proven_backup(
         backup_heartbeat_voted,
         "the backup's heartbeat timeout votes to leave the view"
     );
-    let (entered, mut started) = oneshot::channel();
+    let (entered, started) = oneshot::channel();
     let (release, held) = oneshot::channel();
     *store.entered.borrow_mut() = Some(entered);
     *store.held.borrow_mut() = Some(held);
@@ -89,27 +83,7 @@ async fn elect_beside_proven_backup(
     assert_eq!(backup_consensus().view(), HEADLESS_NEXT_VIEW);
     assert!(!backup_consensus().is_normal());
 
-    let persisting = async {
-        while started.try_recv().unwrap().is_none() {
-            backup.step(&mut scratch).await;
-        }
-    };
-    compio::time::timeout(REPLY_DEADLINE, Box::pin(persisting))
-        .await
-        .expect("the backup must persist the view once its WAL certifies the view it proved");
-    assert!(
-        !backup_voted(),
-        "the votes must wait for the superblock write"
-    );
-    release.send(()).unwrap();
-    let votes = async {
-        while !backup_voted() {
-            backup.step(&mut scratch).await;
-        }
-    };
-    compio::time::timeout(REPLY_DEADLINE, Box::pin(votes))
-        .await
-        .expect("the backup must vote once its superblock write completes");
+    vote_after_held_persist(backup, started, release, &mut scratch).await;
 
     candidate
         .owner
@@ -140,6 +114,43 @@ async fn elect_beside_proven_backup(
         .await;
     assert!(backup_consensus().is_normal());
     assert_eq!(backup_consensus().view(), HEADLESS_NEXT_VIEW);
+}
+
+/// `backup` persists the view that it joined while the superblock write is
+/// held: `started` fires once the write starts, and `release` lets it end.
+/// The votes of `backup` to [`HEADLESS_CANDIDATE`] must wait for that write.
+async fn vote_after_held_persist(
+    backup: &HeadlessReplica,
+    mut started: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+    scratch: &mut Vec<IggyNamespace>,
+) {
+    let backup_voted = || {
+        [Command::StartViewChange, Command::DoViewChange]
+            .into_iter()
+            .all(|command| backup.sent_to(HEADLESS_CANDIDATE, command, HEADLESS_NEXT_VIEW))
+    };
+    let persisting = async {
+        while started.try_recv().unwrap().is_none() {
+            backup.step(scratch).await;
+        }
+    };
+    compio::time::timeout(REPLY_DEADLINE, Box::pin(persisting))
+        .await
+        .expect("the backup must persist the view once its WAL certifies the view it proved");
+    assert!(
+        !backup_voted(),
+        "the votes must wait for the superblock write"
+    );
+    release.send(()).unwrap();
+    let votes = async {
+        while !backup_voted() {
+            backup.step(scratch).await;
+        }
+    };
+    compio::time::timeout(REPLY_DEADLINE, Box::pin(votes))
+        .await
+        .expect("the backup must vote once its superblock write completes");
 }
 
 /// A backup proves its adopted log through a repair while its WAL still
@@ -217,7 +228,6 @@ async fn given_evicted_commit_point_below_held_op_when_start_view_change_precede
 
 /// If `head_committed`, the adopted head is also the commit point, and the
 /// backup holds it only in the repair ring.
-#[allow(clippy::future_not_send)]
 async fn elect_after_dropping_held_op(head_committed: bool) {
     const ADOPTED_HEAD: u64 = 1;
     const HELD_HEAD: u64 = ADOPTED_HEAD + 1;
@@ -299,7 +309,6 @@ async fn elect_after_dropping_held_op(head_committed: bool) {
 /// backup. It truncates the op that the merged log replaces, which clears the
 /// WAL certificate of the view it replicated in, and proves the merge through
 /// a repair. Returns the backup and the elect, whose view has not started.
-#[allow(clippy::future_not_send, clippy::too_many_lines)]
 async fn elect_with_settled_merge(
     namespace: IggyNamespace,
     directory: &Path,
@@ -310,15 +319,7 @@ async fn elect_with_settled_merge(
     let prefix = usize::try_from(HEAD - 1).unwrap();
     // The primary of both views prepared op 2 in the elect's view, lost it,
     // and prepared another op 2 in the adopted view.
-    let merged =
-        prepares[prefix]
-            .clone()
-            .transmute_header(|previous, header: &mut PrepareHeader| {
-                *header = previous;
-                header.view = HEADLESS_VIEW;
-                header.request += 1;
-                header.checksum = header.identity_checksum();
-            });
+    let merged = prepared_again(&prepares[prefix]);
     let backup = Box::pin(HeadlessReplica::journaled(
         HEADLESS_BACKUP,
         namespace,
@@ -414,6 +415,19 @@ async fn elect_with_settled_merge(
     assert!(elect_partition().consensus().is_primary_elect());
     assert_eq!(elect_partition().consensus().log_view(), REPAIR_VIEW);
     (backup, elect)
+}
+
+/// `prepare` as its primary prepared it again in [`HEADLESS_VIEW`], with the
+/// next request.
+fn prepared_again(prepare: &Message<PrepareHeader>) -> Message<PrepareHeader> {
+    prepare
+        .clone()
+        .transmute_header(|previous, header: &mut PrepareHeader| {
+            *header = previous;
+            header.view = HEADLESS_VIEW;
+            header.request += 1;
+            header.checksum = header.identity_checksum();
+        })
 }
 
 /// A primary-elect truncates the op that the merged log replaces and proves the
@@ -905,7 +919,6 @@ async fn given_a_proof_waiting_above_a_resident_next_op_when_the_edge_arm_is_ref
 }
 
 /// Host at `namespace` a backup of [`REPAIR_VIEW`] that applied `prepares`.
-#[allow(clippy::future_not_send)]
 async fn host_applied_backup(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
@@ -1365,7 +1378,6 @@ async fn given_a_bridged_header_off_the_view_chain_when_reconciling_a_partition_
 
 /// Service the I/O lane until the view truncation settles, and count the steps
 /// that removed part of `divergent`.
-#[allow(clippy::future_not_send)]
 async fn settle_view_truncation(
     owner: &IoTestShard,
     namespace: IggyNamespace,
@@ -1405,7 +1417,6 @@ async fn settle_view_truncation(
 /// Install a backup that journaled `prepares`, applied through `applied`, and
 /// holds a stale copy of every op in `divergent`. It inherits the I/O lane only
 /// once the test set one.
-#[allow(clippy::future_not_send)]
 async fn install_divergent_backup(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,

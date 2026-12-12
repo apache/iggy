@@ -144,7 +144,7 @@ impl Drop for DirectSend {
         if let Some(count) = counts.get_mut(&self.namespace) {
             *count -= 1;
             if *count == 0 {
-                counts.remove(&self.namespace);
+                let _: Option<usize> = counts.remove(&self.namespace);
             }
         }
     }
@@ -203,7 +203,6 @@ where
 
     /// Hand `request` to its partition with its messages, once the backlog
     /// of its partition lets it go on.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn submit_paced_direct_send(
         &self,
         request: Message<RoutedRequestHeader>,
@@ -213,7 +212,7 @@ where
             BacklogPace::Now => self.submit_direct_send(request, reply).await,
             BacklogPace::Until(due_at) => self.hold_send_until(request, reply, Some(due_at)),
             BacklogPace::Refused => {
-                Self::answer_partition_submit_deny(
+                let _: bool = Self::answer_partition_submit_deny(
                     request.header(),
                     Some(reply),
                     &IggyError::TransientNotAccepted,
@@ -252,7 +251,6 @@ where
 
     /// Send on the sends that wait here and whose way is clear, in the order
     /// they came to each partition. The pump calls it after every event.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn release_held_sends(&self) {
         let waiting: Vec<IggyNamespace> = self
             .fresh_writes
@@ -304,7 +302,7 @@ where
                             .set(routes.held_bytes.get().saturating_sub(bytes));
                     }
                     if sends.sends.is_empty() {
-                        held.remove(&namespace);
+                        let _: Option<HeldSends> = held.remove(&namespace);
                     }
                     next
                 };
@@ -337,7 +335,7 @@ where
     pub(crate) fn hold_send(&self, request: Message<RoutedRequestHeader>, reply: SubmitReply) {
         let due_at = match self.backlog_pace(request.header()) {
             BacklogPace::Refused => {
-                Self::answer_partition_submit_deny(
+                let _: bool = Self::answer_partition_submit_deny(
                     request.header(),
                     Some(reply),
                     &IggyError::TransientNotAccepted,
@@ -401,7 +399,7 @@ where
         let over_cap = pending > 0 && pending.saturating_add(bytes) > cap;
         if over_share || over_cap {
             if sends.sends.is_empty() {
-                held.remove(&namespace);
+                let _: Option<HeldSends> = held.remove(&namespace);
             }
             drop(held);
             if over_share {
@@ -409,7 +407,7 @@ where
             } else {
                 self.metrics.record_fresh_send_over_shard_cap();
             }
-            Self::answer_partition_submit_deny(
+            let _: bool = Self::answer_partition_submit_deny(
                 request.header(),
                 Some(reply),
                 &IggyError::TransientNotAccepted,
@@ -439,7 +437,7 @@ where
             .set(routes.held_bytes.get().saturating_sub(denied.bytes));
         for HeldSend { request, reply, .. } in denied.sends {
             self.metrics.record_fresh_send_denied();
-            Self::answer_partition_submit_deny(
+            let _: bool = Self::answer_partition_submit_deny(
                 request.header(),
                 Some(reply),
                 &IggyError::TransientNotAccepted,

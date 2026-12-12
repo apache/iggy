@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::router::COOPERATIVE_EVENT_BUDGET;
 
 /// A replica applies the delete fence from its partition log, and its metadata
 /// can apply the delete later. Until then that metadata authorizes reads of the
@@ -23,7 +24,6 @@ use super::*;
 /// partition refuses them before reading, and refuses a read captured before
 /// the fence when it completes.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_deleted_history_when_metadata_still_lists_the_partition_should_refuse_every_poll() {
     const CLIENT: u128 = 41;
     const USER: u32 = 7;
@@ -194,7 +194,6 @@ async fn given_deleted_history_when_metadata_still_lists_the_partition_should_re
 }
 
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_admission() {
     const PARENT: u128 = 41;
     const DATA_CLIENT: u128 = PARENT;
@@ -464,7 +463,6 @@ async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_a
 /// must reject the old completion by history, then accept a fresh completion
 /// through the same completion lane without inheriting stale group progress.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale_completion_through_owner_pump()
  {
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -616,7 +614,6 @@ async fn given_pending_group_read_when_partition_is_replaced_should_reject_stale
 /// queries with two reads also proves neither lane drains its whole backlog
 /// before giving the other lane a turn.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_full_owner_inbox_when_reserved_reads_complete_should_interleave_both_lanes() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let group_id = 7;
@@ -810,6 +807,44 @@ async fn given_owner_processed_completion_when_shutdown_sender_drops_should_wake
     assert!(!shutdown_flag.load(Ordering::Relaxed));
 }
 
+#[compio::test]
+async fn given_parked_pump_when_shutdown_and_main_are_ready_should_stop_before_draining() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (partition, config) = partition_with_messages(&bus, namespace, &["message"]).await;
+    let (owner, sender) = owner_with_inbox(&bus, config, namespace);
+    owner.plane.partitions().insert(namespace, partition);
+    let (stop, receiver) = channel(1);
+    let pump = owner.run_message_pump(receiver, Arc::new(AtomicBool::new(false)));
+    futures::pin_mut!(pump);
+
+    let first = Arc::new(PumpWakeObserver::default());
+    let latest = Arc::new(PumpWakeObserver::default());
+    for observer in [&first, &latest] {
+        let waker = Arc::clone(observer).into();
+        assert!(
+            pump.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        observer.notified.store(false, Ordering::Relaxed);
+    }
+
+    stop.try_send(()).unwrap();
+    assert!(latest.notified.load(Ordering::Relaxed));
+    assert!(!first.notified.load(Ordering::Relaxed));
+    assert!(
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::ReconcileApply))
+            .is_ok()
+    );
+    owner.cooperative_events.set(COOPERATIVE_EVENT_BUDGET - 1);
+    assert!(futures::poll!(pump.as_mut()).is_pending());
+    assert!(owner.shutting_down.get());
+    assert_eq!(owner.inbox_len(), 0);
+    assert!(pump.await.is_none());
+}
+
 fn queue_resident_poll(
     owner: &CompletionTestShard,
     namespace: IggyNamespace,
@@ -880,7 +915,6 @@ impl Wake for PumpWakeObserver {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn install_test_group_owner(
     partition: &mut partitions::IggyPartition<Rc<IggyMessageBus>>,
     config: &PartitionsConfig,

@@ -42,6 +42,7 @@ pub struct LinkHoldSettings {
     /// The origins of the node's `[[geo.peers]]`. The link group of any
     /// other peer holds nothing.
     pub peers: Vec<String>,
+    /// Maximum age and bytes that a peer may retain beyond the topic's own retention limits.
     pub cap: LinkHoldCap,
 }
 

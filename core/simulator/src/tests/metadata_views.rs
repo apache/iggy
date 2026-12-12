@@ -16,7 +16,10 @@
 // under the License.
 
 use super::*;
-use crate::partition_repair_driver_tests::{deliver_recovery_probe, register_boot};
+use crate::partition_repair_driver_tests::{deliver_recovery_probe, hook_link, register_boot};
+use crate::replica::SimMetadata;
+use crate::unservable_op_view_change_tests::set_link_drops;
+use crate::view_change_data_loss_tests::registered_clients;
 
 /// A keyed create commits its wrap set on every replica, then a rewrap
 /// replaces it there while an entry naming another incarnation is skipped.
@@ -225,31 +228,14 @@ fn keyed_stream_wrap_set(sim: &Simulator, replica: u8, name: &str) -> Option<Vec
 /// accepted resident read even if the automatic commit's replica send stalls.
 /// Releasing that send must let the same commit reach the other replicas.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_simulator_poll_when_replica_send_stalls_should_reply_and_resume_replication() {
     // 1. Publish one message and let the cluster finish the initial work.
     // The pause installed later must affect the poll's automatic commit.
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-    let client_id = 1u128;
-    let replica_count = 3u8;
     let primary_replica = 0u8;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let mut simulator = Simulator::new(
-        usize::from(replica_count),
-        std::iter::once(client_id),
-        packet::PacketSimulatorOptions {
-            node_count: replica_count,
-            client_count: 1,
-            seed: 0xC011_EC71,
-            ..packet::PacketSimulatorOptions::default()
-        },
-    );
+    let (mut simulator, client) = cluster(0xC011_EC71);
+    let client_id = client.client_id();
     simulator.init_partition(namespace);
-    let client = SimClient::new(client_id);
     simulator.register_client_with_primary(&client);
     let append_reply = submit_and_wait_for_reply(
         &mut simulator,
@@ -358,29 +344,13 @@ fn given_simulator_poll_when_replica_send_stalls_should_reply_and_resume_replica
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_small_offset_limit_when_using_quorum_should_bound_every_replica() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let replica_count = 3u8;
-    let client_id = 1u128;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let mut sim = Simulator::new(
-        usize::from(replica_count),
-        std::iter::once(client_id),
-        packet::PacketSimulatorOptions {
-            node_count: replica_count,
-            client_count: 1,
-            seed: 0xC0FF_EE01,
-            ..packet::PacketSimulatorOptions::default()
-        },
-    );
+    let (mut sim, client) = cluster(0xC0FF_EE01);
+    let client_id = client.client_id();
     sim.set_consumer_offsets_max(2);
     sim.init_partition(namespace);
-    let client = SimClient::new(client_id);
     sim.register_client_with_primary(&client);
 
     let produced = submit_and_wait_for_reply(
@@ -392,21 +362,11 @@ fn given_small_offset_limit_when_using_quorum_should_bound_every_replica() {
     assert_eq!(produced.header().status, 0);
 
     for (consumer_id, ack) in [(1, AckLevel::Quorum), (2, AckLevel::Quorum)] {
-        let reply = submit_and_wait_for_reply(
-            &mut sim,
-            client_id,
-            0,
-            client.store_consumer_offset(namespace, 1, consumer_id, 0, ack),
-        );
+        let reply = store_offset(&mut sim, &client, 0, namespace, consumer_id, ack);
         assert_eq!(reply.header().status, 0);
     }
 
-    let denied = submit_and_wait_for_reply(
-        &mut sim,
-        client_id,
-        0,
-        client.store_consumer_offset(namespace, 1, 3, 0, AckLevel::Quorum),
-    );
+    let denied = store_offset(&mut sim, &client, 0, namespace, 3, AckLevel::Quorum);
     assert_eq!(
         denied.header().status,
         IggyError::TooManyConsumerOffsets.as_code()
@@ -419,39 +379,19 @@ fn given_small_offset_limit_when_using_quorum_should_bound_every_replica() {
         client.delete_consumer_offset(namespace, 1, 1, AckLevel::Quorum),
     );
     assert_eq!(deleted.header().status, 0);
-    let replacement = submit_and_wait_for_reply(
-        &mut sim,
-        client_id,
-        0,
-        client.store_consumer_offset(namespace, 1, 3, 0, AckLevel::Quorum),
-    );
+    let replacement = store_offset(&mut sim, &client, 0, namespace, 3, AckLevel::Quorum);
     assert_eq!(replacement.header().status, 0);
 
     sim.replica_crash(0);
-    let new_primary = (0..800)
-        .find_map(|_| {
-            sim.step();
-            (1..replica_count).find(|replica_id| {
-                sim.partition_consensus_state(usize::from(*replica_id), namespace)
-                    .is_some_and(|state| {
-                        state.is_primary
-                            && state.status == Status::Normal
-                            && sim
-                                .partition_consumer_offset_counts(
-                                    usize::from(*replica_id),
-                                    namespace,
-                                    ConsumerKind::Consumer,
-                                )
-                                .is_some_and(|counts| counts.0 == 2)
-                    })
-            })
-        })
+    let new_primary = step_until_promoted_with_two_offsets(&mut sim, replica_count, namespace)
         .expect("surviving replicas elect a new partition primary");
-    let denied_after_failover = submit_and_wait_for_reply(
+    let denied_after_failover = store_offset(
         &mut sim,
-        client_id,
+        &client,
         new_primary,
-        client.store_consumer_offset(namespace, 1, 4, 0, AckLevel::Quorum),
+        namespace,
+        4,
+        AckLevel::Quorum,
     );
     assert_eq!(
         denied_after_failover.header().status,
@@ -493,8 +433,52 @@ fn given_small_offset_limit_when_using_quorum_should_bound_every_replica() {
     }
 }
 
+/// Steps until a replica other than 0 leads `namespace` in normal status
+/// holding two durable consumer offsets, for at most 800 steps. That
+/// replica, if one did.
+fn step_until_promoted_with_two_offsets(
+    sim: &mut Simulator,
+    replica_count: u8,
+    namespace: IggyNamespace,
+) -> Option<u8> {
+    (0..800).find_map(|_| {
+        sim.step();
+        (1..replica_count).find(|replica_id| {
+            sim.partition_consensus_state(usize::from(*replica_id), namespace)
+                .is_some_and(|state| {
+                    state.is_primary
+                        && state.status == Status::Normal
+                        && sim
+                            .partition_consumer_offset_counts(
+                                usize::from(*replica_id),
+                                namespace,
+                                ConsumerKind::Consumer,
+                            )
+                            .is_some_and(|counts| counts.0 == 2)
+                })
+        })
+    })
+}
+
+/// Store offset 0 for consumer `consumer_id` of kind 1 in `namespace`
+/// through `target`, and wait for the reply.
+fn store_offset(
+    sim: &mut Simulator,
+    client: &SimClient,
+    target: u8,
+    namespace: IggyNamespace,
+    consumer_id: u32,
+    ack: AckLevel,
+) -> Message<ReplyHeader> {
+    submit_and_wait_for_reply(
+        sim,
+        client.client_id(),
+        target,
+        client.store_consumer_offset(namespace, 1, consumer_id, 0, ack),
+    )
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_metadata_entries_below_a_new_view_suffix_when_adopting_should_refill_before_apply() {
     const BACKUP: usize = 1;
     const NEW_VIEW: u32 = 2;
@@ -502,27 +486,10 @@ fn given_metadata_entries_below_a_new_view_suffix_when_adopting_should_refill_be
     for fail_truncation in [false, true] {
         let (mut sim, client) = cluster(0x5EED_0310);
         sim.register_client_with_primary(&client);
-        let registered = sim.replicas[0].shards[0]
-            .plane
-            .metadata()
-            .consensus
-            .as_ref()
-            .unwrap()
-            .commit_min();
-        for _ in 0..SETUP_TOTAL_STEPS {
-            if sim.replicas[BACKUP].shards[0]
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .unwrap()
-                .commit_min()
-                == registered
-            {
-                break;
-            }
-            sim.step();
-        }
+        let registered = metadata_commit(&sim, 0);
+        wait_until(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            metadata_commit(sim, BACKUP) == registered
+        });
         let primary = Rc::clone(&sim.replicas[0].shards[0]);
         let shard = Rc::clone(&sim.replicas[BACKUP].shards[0]);
         let outbox = Rc::clone(&sim.outboxes[BACKUP]);
@@ -534,30 +501,20 @@ fn given_metadata_entries_below_a_new_view_suffix_when_adopting_should_refill_be
             assert_eq!(applied, registered);
             let source_metadata = primary.plane.metadata();
             let source = source_metadata.consensus.as_ref().unwrap();
-            let mut prepares = Vec::new();
-            for name in [
-                "retained-first",
-                "retained-second",
-                "repair-gap",
-                "repair-head",
-            ] {
-                let prepare = consensus::seal_prepare_capacity(
-                    client.create_stream(name).project(source),
-                    source.retry_capacity(&source_metadata.client_table.borrow()),
-                );
-                source.sequencer().set_sequence(prepare.header().op);
-                source.set_last_prepare_checksum(prepare.header().checksum);
-                prepares.push(prepare);
-            }
+            let prepares = seal_create_streams(
+                &client,
+                source,
+                &source_metadata.client_table,
+                &[
+                    "retained-first",
+                    "retained-second",
+                    "repair-gap",
+                    "repair-head",
+                ],
+            );
             for (index, prepare) in prepares.iter().take(LOCAL_ENTRIES).enumerate() {
                 let entry = if fail_truncation && index == 0 {
-                    prepare
-                        .clone()
-                        .transmute_header(|mut header, next: &mut PrepareHeader| {
-                            header.client += 1;
-                            header.checksum = header.identity_checksum();
-                            *next = header;
-                        })
+                    other_client_copy(prepare)
                 } else {
                     prepare.clone()
                 };
@@ -566,81 +523,25 @@ fn given_metadata_entries_below_a_new_view_suffix_when_adopting_should_refill_be
             let old_head = prepares[LOCAL_ENTRIES - 1].header().op;
             let suffix_head = *prepares.last().unwrap().header();
             consensus.sequencer().set_sequence(old_head);
-            let canonical: Vec<_> = if fail_truncation {
-                prepares
-                    .iter()
-                    .rev()
-                    .map(|prepare| *prepare.header())
-                    .collect()
-            } else {
-                vec![suffix_head]
-            };
+            let canonical = canonical_suffix(&prepares, suffix_head, fail_truncation);
             if fail_truncation {
                 journal.fail_next_truncate();
             }
-            let header_size = size_of::<iggy_binary_protocol::StartViewHeader>();
-            let mut message = Message::<iggy_binary_protocol::StartViewHeader>::new(
-                header_size + std::mem::size_of_val(canonical.as_slice()),
-            );
-            consensus::encode_prepare_headers(
+            let message = metadata_start_view(
+                consensus.cluster(),
+                NEW_VIEW,
+                u8::try_from(NEW_VIEW).unwrap(),
+                suffix_head.op,
                 &canonical,
-                &mut message.as_mut_slice()[header_size..],
-            );
-            let checksum_body = u128::from(iggy_common::calculate_checksum(
-                &message.as_slice()[header_size..],
-            ));
-            let total = message.as_slice().len();
-            let message = message.transmute_header(
-                |_, header: &mut iggy_binary_protocol::StartViewHeader| {
-                    header.command = Command::StartView;
-                    header.cluster = consensus.cluster();
-                    header.group = METADATA_GROUP;
-                    header.view = NEW_VIEW;
-                    header.replica = u8::try_from(NEW_VIEW).unwrap();
-                    header.op = suffix_head.op;
-                    header.commit = suffix_head.op;
-                    header.size = u32::try_from(total).unwrap();
-                    header.checksum_body = checksum_body;
-                    header.seal();
-                },
             );
             shard
                 .on_message(MessageBag::StartView(message.clone()))
                 .await;
-            assert_eq!(consensus.commit_min(), applied);
-            assert!(
-                journal
-                    .handle()
-                    .header(usize::try_from(applied + 1).unwrap())
-                    .is_some()
-            );
-            assert!(
-                journal
-                    .handle()
-                    .header(usize::try_from(old_head).unwrap())
-                    .is_some()
-            );
-            assert!(consensus.view_log_unproven());
-            assert!(!consensus.view_log_entry_proven(applied + 1));
+            assert_unproven_over_local_entries(consensus, journal, applied, old_head);
 
             outbox.drain();
-            let request = Message::<iggy_binary_protocol::RequestPreparesHeader>::new(size_of::<
-                iggy_binary_protocol::RequestPreparesHeader,
-            >(
-            ))
-            .transmute_header(
-                |_, header: &mut iggy_binary_protocol::RequestPreparesHeader| {
-                    header.command = Command::RequestPrepares;
-                    header.cluster = consensus.cluster();
-                    header.group = METADATA_GROUP;
-                    header.replica = 0;
-                    header.view = NEW_VIEW;
-                    header.from_op = applied + 1;
-                    header.to_op = old_head;
-                    header.size = u32::try_from(std::mem::size_of_val(header)).unwrap();
-                    header.seal();
-                },
-            );
+            let request =
+                request_metadata_prepares(consensus.cluster(), NEW_VIEW, applied + 1, old_head);
             shard.on_message(MessageBag::RequestPrepares(request)).await;
             assert!(
                 outbox.drain().is_empty(),
@@ -649,31 +550,9 @@ fn given_metadata_entries_below_a_new_view_suffix_when_adopting_should_refill_be
 
             if fail_truncation {
                 shard.on_message(MessageBag::StartView(message)).await;
-                assert_eq!(consensus.view(), NEW_VIEW);
-                assert!(
-                    journal
-                        .handle()
-                        .header(usize::try_from(applied + 1).unwrap())
-                        .is_none(),
-                    "the same-view retry must remove the proven mismatch"
-                );
-                assert!(
-                    journal
-                        .handle()
-                        .header(usize::try_from(old_head).unwrap())
-                        .is_some(),
-                    "removing a mismatch must preserve the canonical tail"
-                );
+                assert_retry_removed_the_mismatch(consensus, journal, NEW_VIEW, applied, old_head);
             }
-            for prepare in prepares.iter().rev() {
-                let repaired = prepare.clone().transmute_header(
-                    |header, repaired: &mut iggy_binary_protocol::RepairPrepareHeader| {
-                        repaired.0 = header;
-                        repaired.0.command = Command::RepairPrepare;
-                    },
-                );
-                shard.on_message(MessageBag::RepairPrepare(repaired)).await;
-            }
+            repair_highest_first(&shard, &prepares).await;
             assert!(!consensus.view_log_unproven());
             metadata.commit_journal().await;
             assert_eq!(consensus.commit_min(), suffix_head.op);
@@ -688,6 +567,147 @@ fn given_metadata_entries_below_a_new_view_suffix_when_adopting_should_refill_be
                 );
             }
         });
+    }
+}
+
+/// Seals a create of each stream in `names` from `client` as the next
+/// prepares of `source`, in order, and moves the sequence and checksum of
+/// `source` past each.
+fn seal_create_streams(
+    client: &SimClient,
+    source: &consensus::VsrConsensus<crate::bus::SharedSimOutbox>,
+    client_table: &RefCell<consensus::ClientTable>,
+    names: &[&str],
+) -> Vec<Message<PrepareHeader>> {
+    names
+        .iter()
+        .map(|name| {
+            let prepare = consensus::seal_prepare_capacity(
+                client.create_stream(name).project(source),
+                source.retry_capacity(&client_table.borrow()),
+            );
+            source.sequencer().set_sequence(prepare.header().op);
+            source.set_last_prepare_checksum(prepare.header().checksum);
+            prepare
+        })
+        .collect()
+}
+
+/// After a `StartView` above `applied`: nothing more applied, both local
+/// entries kept, and the adopted log unproven from `applied + 1`.
+fn assert_unproven_over_local_entries(
+    consensus: &consensus::VsrConsensus<crate::bus::SharedSimOutbox>,
+    journal: &crate::deps::SimJournal<crate::deps::MemStorage>,
+    applied: u64,
+    old_head: u64,
+) {
+    assert_eq!(consensus.commit_min(), applied);
+    assert!(
+        journal
+            .handle()
+            .header(usize::try_from(applied + 1).unwrap())
+            .is_some()
+    );
+    assert!(
+        journal
+            .handle()
+            .header(usize::try_from(old_head).unwrap())
+            .is_some()
+    );
+    assert!(consensus.view_log_unproven());
+    assert!(!consensus.view_log_entry_proven(applied + 1));
+}
+
+/// After the same-view `StartView` retry: `view` adopted, the mismatch at
+/// `applied + 1` removed, and the entry at `old_head` kept.
+fn assert_retry_removed_the_mismatch(
+    consensus: &consensus::VsrConsensus<crate::bus::SharedSimOutbox>,
+    journal: &crate::deps::SimJournal<crate::deps::MemStorage>,
+    view: u32,
+    applied: u64,
+    old_head: u64,
+) {
+    assert_eq!(consensus.view(), view);
+    assert!(
+        journal
+            .handle()
+            .header(usize::try_from(applied + 1).unwrap())
+            .is_none(),
+        "the same-view retry must remove the proven mismatch"
+    );
+    assert!(
+        journal
+            .handle()
+            .header(usize::try_from(old_head).unwrap())
+            .is_some(),
+        "removing a mismatch must preserve the canonical tail"
+    );
+}
+
+/// A `RequestPrepares` from replica 0 in `view`, for the metadata ops
+/// `from_op` to `to_op`.
+fn request_metadata_prepares(
+    cluster: u128,
+    view: u32,
+    from_op: u64,
+    to_op: u64,
+) -> Message<iggy_binary_protocol::RequestPreparesHeader> {
+    Message::<iggy_binary_protocol::RequestPreparesHeader>::new(size_of::<
+        iggy_binary_protocol::RequestPreparesHeader,
+    >())
+    .transmute_header(
+        |_, header: &mut iggy_binary_protocol::RequestPreparesHeader| {
+            header.command = Command::RequestPrepares;
+            header.cluster = cluster;
+            header.group = METADATA_GROUP;
+            header.replica = 0;
+            header.view = view;
+            header.from_op = from_op;
+            header.to_op = to_op;
+            header.size = u32::try_from(std::mem::size_of_val(header)).unwrap();
+            header.seal();
+        },
+    )
+}
+
+/// A copy of `prepare` stamped with the next client id and resealed, so it
+/// conflicts with `prepare` at the same op.
+fn other_client_copy(prepare: &Message<PrepareHeader>) -> Message<PrepareHeader> {
+    prepare
+        .clone()
+        .transmute_header(|mut header, next: &mut PrepareHeader| {
+            header.client += 1;
+            header.checksum = header.identity_checksum();
+            *next = header;
+        })
+}
+
+/// The suffix a `StartView` carries, highest op first: every one of
+/// `prepares` when `whole`, else only `head`.
+fn canonical_suffix(
+    prepares: &[Message<PrepareHeader>],
+    head: PrepareHeader,
+    whole: bool,
+) -> Vec<PrepareHeader> {
+    if whole {
+        prepares
+            .iter()
+            .rev()
+            .map(|prepare| *prepare.header())
+            .collect()
+    } else {
+        vec![head]
+    }
+}
+
+/// Checks `reached` before each step and stops once it holds, for at most
+/// `steps` steps.
+fn wait_until(sim: &mut Simulator, steps: u32, reached: impl Fn(&Simulator) -> bool) {
+    for _ in 0..steps {
+        if reached(sim) {
+            break;
+        }
+        sim.step();
     }
 }
 
@@ -777,6 +797,222 @@ fn as_repair_prepare(
     )
 }
 
+/// The old view's suffix sits in `journal`, each body at its op.
+fn assert_journals_old_suffix(
+    journal: &crate::deps::SimJournal<crate::deps::MemStorage>,
+    old_suffix: &[Message<PrepareHeader>],
+) {
+    for prepare in old_suffix {
+        let slot = usize::try_from(prepare.header().op).unwrap();
+        assert_eq!(
+            journal.handle().header(slot).map(|held| held.checksum),
+            Some(prepare.header().checksum),
+            "the backup journals the old view's suffix"
+        );
+    }
+}
+
+/// After its restart, `replica` holds the `adopted` view log as `crash` left
+/// it: proven or not, its certificate in the adopted or the old view, and the
+/// repaired body only where it survived.
+fn assert_restored_view_log(
+    sim: &Simulator,
+    replica: u8,
+    crash: ViewLogCrash,
+    adopted: &[PrepareHeader],
+    old_view: u32,
+    adopted_view: u32,
+) {
+    let metadata = sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let held = metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(usize::try_from(adopted[0].op).unwrap())
+        .map(|header| header.checksum);
+    assert_eq!(consensus.log_view(), adopted_view, "{crash:?}");
+    assert_eq!(consensus.log_view_claim(), adopted_view, "{crash:?}");
+    assert_eq!(
+        consensus.adopted_view_head(),
+        Some((adopted_view, adopted[1].op))
+    );
+    let proven = matches!(crash, ViewLogCrash::Proven);
+    assert_eq!(consensus.view_log_unproven(), !proven, "{crash:?}");
+    assert_eq!(
+        consensus.history_certificate().unwrap().view,
+        if proven { adopted_view } else { old_view },
+        "{crash:?}"
+    );
+    assert_eq!(
+        held,
+        (!matches!(crash, ViewLogCrash::RemovalFailed)).then_some(adopted[0].checksum),
+        "{crash:?}: only the vouched repaired body may survive",
+    );
+}
+
+/// While the primary is down, neither `backup` nor `peer` starts a view past
+/// `adopted_view`, and the peer keeps every op up to `registered`.
+fn assert_quiet_without_primary(
+    sim: &Simulator,
+    crash: ViewLogCrash,
+    backup: u8,
+    peer: u8,
+    adopted_view: u32,
+    registered: u64,
+) {
+    for replica in [backup, peer] {
+        let consensus = sim
+            .metadata_consensus(usize::from(replica))
+            .expect("shard 0 hosts the metadata plane");
+        assert!(
+            consensus.status() != Status::Normal || consensus.view() <= adopted_view,
+            "{crash:?}: replica {replica} started view {} while the primary was down",
+            consensus.view()
+        );
+    }
+    assert!(
+        metadata_commit(sim, usize::from(peer)) >= registered,
+        "{crash:?}: the peer lost a committed op while the primary was down"
+    );
+}
+
+/// Two logs over the same committed prefix at `base_op`, as two views decide
+/// them: the old view's suffix and the adopted log, both sealed by `source`,
+/// which then rewinds to `base_op`. Also the `StartView` of `adopted_view`
+/// that carries the adopted log down to the commit point.
+fn seal_competing_logs(
+    client: &SimClient,
+    source_metadata: &SimMetadata,
+    source: &consensus::VsrConsensus<crate::bus::SharedSimOutbox>,
+    base_op: u64,
+    base_checksum: u128,
+    adopted_view: u32,
+) -> (
+    Vec<Message<PrepareHeader>>,
+    Vec<Message<PrepareHeader>>,
+    Message<StartViewHeader>,
+) {
+    let build = |names: [&str; 2]| -> Vec<Message<PrepareHeader>> {
+        source.sequencer().set_sequence(base_op);
+        source.set_last_prepare_checksum(base_checksum);
+        seal_create_streams(client, source, &source_metadata.client_table, &names)
+    };
+    let old_suffix = build(["old-view-first", "old-view-second"]);
+    let adopted = build(["adopted-view-first", "adopted-view-second"]);
+    source.sequencer().set_sequence(base_op);
+    source.set_last_prepare_checksum(base_checksum);
+    let commit_point = header_at(source_metadata, base_op);
+    let start_view = metadata_start_view(
+        source.cluster(),
+        adopted_view,
+        0,
+        base_op,
+        &[*adopted[1].header(), *adopted[0].header(), commit_point],
+    );
+    (old_suffix, adopted, start_view)
+}
+
+/// The view that `replica` started past `adopted_view`, once it is normal,
+/// proven, and holds every header of `adopted`.
+fn adopted_view_holder(
+    sim: &Simulator,
+    replica: u8,
+    adopted: &[PrepareHeader],
+    adopted_view: u32,
+) -> Option<u32> {
+    let metadata = sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap();
+    let holds_log = adopted.iter().all(|header| {
+        journal
+            .handle()
+            .header(usize::try_from(header.op).unwrap())
+            .is_some_and(|held| held.checksum == header.checksum)
+    });
+    (consensus.status() == Status::Normal
+        && !consensus.view_log_unproven()
+        && consensus.view() > adopted_view
+        && holds_log)
+        .then(|| consensus.view())
+}
+
+/// Checks before each step, for at most `steps`, whether `backup` and `peer`
+/// started the same view past `adopted_view` holding `adopted`, with every
+/// replica applied up to `registered`. That view, if they did.
+fn step_until_converged(
+    sim: &mut Simulator,
+    backup: u8,
+    peer: u8,
+    adopted: &[PrepareHeader],
+    adopted_view: u32,
+    registered: u64,
+    steps: u32,
+) -> Option<u32> {
+    let mut converged = None;
+    for _ in 0..steps {
+        let views = (
+            adopted_view_holder(sim, backup, adopted, adopted_view),
+            adopted_view_holder(sim, peer, adopted, adopted_view),
+        );
+        if let (Some(backup_view), Some(peer_view)) = views
+            && backup_view == peer_view
+            && (0..3).all(|replica| metadata_commit(sim, replica) >= registered)
+        {
+            converged = Some(backup_view);
+            break;
+        }
+        sim.step();
+    }
+    converged
+}
+
+/// Delivers each of `prepares` to `replica` as a `Prepare`, in order.
+async fn deliver_prepares(replica: &Replica, prepares: &[Message<PrepareHeader>]) {
+    for prepare in prepares {
+        replica
+            .on_message(MessageBag::Prepare(prepare.clone()))
+            .await;
+    }
+}
+
+/// The header of each of `prepares`, in order.
+fn prepare_headers(prepares: &[Message<PrepareHeader>]) -> Vec<PrepareHeader> {
+    prepares
+        .iter()
+        .map(|prepare| *prepare.header())
+        .collect::<Vec<_>>()
+}
+
+/// Delivers each of `prepares` to `replica` as a `RepairPrepare`, highest op
+/// first.
+async fn repair_highest_first(replica: &Replica, prepares: &[Message<PrepareHeader>]) {
+    for prepare in prepares.iter().rev() {
+        replica
+            .on_message(MessageBag::RepairPrepare(as_repair_prepare(prepare)))
+            .await;
+    }
+}
+
+/// Repairs as much of the `adopted` log on `backup` as `crash` leaves it:
+/// nothing, its lowest op, or all of it.
+async fn refill_adopted(backup: &Replica, crash: ViewLogCrash, adopted: &[Message<PrepareHeader>]) {
+    match crash {
+        ViewLogCrash::RemovalFailed => {}
+        ViewLogCrash::RefillLanded => {
+            backup
+                .on_message(MessageBag::RepairPrepare(as_repair_prepare(&adopted[0])))
+                .await;
+        }
+        ViewLogCrash::Proven => repair_highest_first(backup, adopted).await,
+    }
+}
+
 /// A backup journals an old view's suffix, adopts a view whose log conflicts with
 /// it, records the adopted view, and crashes before the log is proven. It must
 /// recover the adopted head and exact identities independently of its older
@@ -784,7 +1020,6 @@ fn as_repair_prepare(
 /// The fenced backup starts no later view until the primary returns, then
 /// starts one with its peer holding the adopted log.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_should_restore_its_proof_and_wait_for_the_primary()
  {
     const BACKUP: u8 = 1;
@@ -800,25 +1035,12 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_s
     ] {
         let (mut sim, client) = cluster(0x5EED_0C06);
         sim.register_client_with_primary(&client);
-        let commit_min = |sim: &Simulator, replica: u8| {
-            sim.replicas[usize::from(replica)].shards[0]
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .unwrap()
-                .commit_min()
-        };
-        let registered = commit_min(&sim, 0);
-        for _ in 0..SETUP_TOTAL_STEPS {
-            if [BACKUP, PEER]
+        let registered = metadata_commit(&sim, 0);
+        wait_until(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            [BACKUP, PEER]
                 .iter()
-                .all(|&replica| commit_min(&sim, replica) == registered)
-            {
-                break;
-            }
-            sim.step();
-        }
+                .all(|&replica| metadata_commit(sim, usize::from(replica)) == registered)
+        });
         let primary = Rc::clone(&sim.replicas[0].shards[0]);
         let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
         let peer = Rc::clone(&sim.replicas[usize::from(PEER)].shards[0]);
@@ -828,68 +1050,24 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_s
             let base_op = source.sequencer().current_sequence();
             let base_checksum = source.last_prepare_checksum();
             assert_eq!(base_op, registered);
-            // Two logs over the same committed prefix, as two views decide them.
-            let build = |names: [&str; 2]| -> Vec<Message<PrepareHeader>> {
-                source.sequencer().set_sequence(base_op);
-                source.set_last_prepare_checksum(base_checksum);
-                names
-                    .into_iter()
-                    .map(|name| {
-                        let prepare = consensus::seal_prepare_capacity(
-                            client.create_stream(name).project(source),
-                            source.retry_capacity(&source_metadata.client_table.borrow()),
-                        );
-                        source.sequencer().set_sequence(prepare.header().op);
-                        source.set_last_prepare_checksum(prepare.header().checksum);
-                        prepare
-                    })
-                    .collect()
-            };
-            let old_suffix = build(["old-view-first", "old-view-second"]);
-            let adopted = build(["adopted-view-first", "adopted-view-second"]);
-            source.sequencer().set_sequence(base_op);
-            source.set_last_prepare_checksum(base_checksum);
-            let commit_point = *source_metadata
-                .journal
-                .as_ref()
-                .unwrap()
-                .handle()
-                .header(usize::try_from(base_op).unwrap())
-                .unwrap();
-            let start_view = metadata_start_view(
-                source.cluster(),
-                ADOPTED_VIEW,
-                0,
+            let (old_suffix, adopted, start_view) = seal_competing_logs(
+                &client,
+                source_metadata,
+                source,
                 base_op,
-                &[*adopted[1].header(), *adopted[0].header(), commit_point],
+                base_checksum,
+                ADOPTED_VIEW,
             );
 
-            for prepare in &old_suffix {
-                backup
-                    .on_message(MessageBag::Prepare(prepare.clone()))
-                    .await;
-            }
+            deliver_prepares(&backup, &old_suffix).await;
             let backup_metadata = backup.plane.metadata();
             let backup_consensus = backup_metadata.consensus.as_ref().unwrap();
             let backup_journal = backup_metadata.journal.as_ref().unwrap();
-            for prepare in &old_suffix {
-                let slot = usize::try_from(prepare.header().op).unwrap();
-                assert_eq!(
-                    backup_journal
-                        .handle()
-                        .header(slot)
-                        .map(|held| held.checksum),
-                    Some(prepare.header().checksum),
-                    "the backup journals the old view's suffix"
-                );
-            }
+            assert_journals_old_suffix(backup_journal, &old_suffix);
 
             peer.on_message(MessageBag::StartView(start_view.clone()))
                 .await;
-            for prepare in adopted.iter().rev() {
-                peer.on_message(MessageBag::RepairPrepare(as_repair_prepare(prepare)))
-                    .await;
-            }
+            repair_highest_first(&peer, &adopted).await;
             let peer_metadata = peer.plane.metadata();
             let peer_consensus = peer_metadata.consensus.as_ref().unwrap();
             assert!(
@@ -907,21 +1085,7 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_s
             }
             backup.on_message(MessageBag::StartView(start_view)).await;
             assert_eq!(backup_consensus.log_view(), ADOPTED_VIEW);
-            match crash {
-                ViewLogCrash::RemovalFailed => {}
-                ViewLogCrash::RefillLanded => {
-                    backup
-                        .on_message(MessageBag::RepairPrepare(as_repair_prepare(&adopted[0])))
-                        .await;
-                }
-                ViewLogCrash::Proven => {
-                    for prepare in adopted.iter().rev() {
-                        backup
-                            .on_message(MessageBag::RepairPrepare(as_repair_prepare(prepare)))
-                            .await;
-                    }
-                }
-            }
+            refill_adopted(&backup, crash, &adopted).await;
             assert_eq!(
                 backup_consensus.view_log_unproven(),
                 !matches!(crash, ViewLogCrash::Proven)
@@ -932,96 +1096,28 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_s
                     .persist_superblock_if_needed(backup_consensus)
                     .await
             );
-            adopted
-                .iter()
-                .map(|prepare| *prepare.header())
-                .collect::<Vec<_>>()
+            prepare_headers(&adopted)
         });
 
         sim.replica_crash(0);
         sim.replica_crash(BACKUP);
         sim.replica_restart(BACKUP);
-        {
-            let metadata = sim.replicas[usize::from(BACKUP)].shards[0].plane.metadata();
-            let consensus = metadata.consensus.as_ref().unwrap();
-            let held = metadata
-                .journal
-                .as_ref()
-                .unwrap()
-                .handle()
-                .header(usize::try_from(adopted[0].op).unwrap())
-                .map(|header| header.checksum);
-            assert_eq!(consensus.log_view(), ADOPTED_VIEW, "{crash:?}");
-            assert_eq!(consensus.log_view_claim(), ADOPTED_VIEW, "{crash:?}");
-            assert_eq!(
-                consensus.adopted_view_head(),
-                Some((ADOPTED_VIEW, adopted[1].op))
-            );
-            let proven = matches!(crash, ViewLogCrash::Proven);
-            assert_eq!(consensus.view_log_unproven(), !proven, "{crash:?}");
-            assert_eq!(
-                consensus.history_certificate().unwrap().view,
-                if proven { ADOPTED_VIEW } else { OLD_VIEW },
-                "{crash:?}"
-            );
-            assert_eq!(
-                held,
-                (!matches!(crash, ViewLogCrash::RemovalFailed)).then_some(adopted[0].checksum),
-                "{crash:?}: only the vouched repaired body may survive",
-            );
-        }
+        assert_restored_view_log(&sim, BACKUP, crash, &adopted, OLD_VIEW, ADOPTED_VIEW);
 
-        let adopted_view_holder = |sim: &Simulator, replica: u8| {
-            let metadata = sim.replicas[usize::from(replica)].shards[0]
-                .plane
-                .metadata();
-            let consensus = metadata.consensus.as_ref().unwrap();
-            let journal = metadata.journal.as_ref().unwrap();
-            let holds_log = adopted.iter().all(|header| {
-                journal
-                    .handle()
-                    .header(usize::try_from(header.op).unwrap())
-                    .is_some_and(|held| held.checksum == header.checksum)
-            });
-            (consensus.status() == Status::Normal
-                && !consensus.view_log_unproven()
-                && consensus.view() > ADOPTED_VIEW
-                && holds_log)
-                .then(|| consensus.view())
-        };
         for _ in 0..SETUP_TOTAL_STEPS {
             sim.step();
-            for replica in [BACKUP, PEER] {
-                let consensus = sim
-                    .metadata_consensus(usize::from(replica))
-                    .expect("shard 0 hosts the metadata plane");
-                assert!(
-                    consensus.status() != Status::Normal || consensus.view() <= ADOPTED_VIEW,
-                    "{crash:?}: replica {replica} started view {} while the primary was down",
-                    consensus.view()
-                );
-            }
-            assert!(
-                commit_min(&sim, PEER) >= registered,
-                "{crash:?}: the peer lost a committed op while the primary was down"
-            );
+            assert_quiet_without_primary(&sim, crash, BACKUP, PEER, ADOPTED_VIEW, registered);
         }
         sim.replica_restart(0);
-        let mut converged = None;
-        for _ in 0..CONVERGE_STEPS {
-            let views = (
-                adopted_view_holder(&sim, BACKUP),
-                adopted_view_holder(&sim, PEER),
-            );
-            if let (Some(backup_view), Some(peer_view)) = views
-                && backup_view == peer_view
-                && (0..3).all(|replica| commit_min(&sim, replica) >= registered)
-            {
-                converged = Some(backup_view);
-                break;
-            }
-            sim.step();
-        }
+        let converged = step_until_converged(
+            &mut sim,
+            BACKUP,
+            PEER,
+            &adopted,
+            ADOPTED_VIEW,
+            registered,
+            CONVERGE_STEPS,
+        );
         assert!(
             converged.is_some(),
             "{crash:?}: the backup and its peer never started a view past {ADOPTED_VIEW} \
@@ -1035,7 +1131,6 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_s
 /// it can no longer claim, so it must not elect with the one peer left. Once
 /// every voter is back it proves its log against the new view and records it.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_record_without_a_history_certificate_when_the_primary_is_down_should_wait_then_elect_once_every_voter_returns()
  {
     const LEGACY: u8 = 1;
@@ -1046,10 +1141,7 @@ fn given_a_record_without_a_history_certificate_when_the_primary_is_down_should_
     let (mut sim, client) = cluster(0x5EED_0C07);
     sim.register_client_with_primary(&client);
     let with_consensus = |sim: &Simulator, replica: u8| {
-        let metadata = sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata();
-        let consensus = metadata.consensus.as_ref().unwrap();
+        let consensus = sim.metadata_consensus(usize::from(replica)).unwrap();
         (
             consensus.status(),
             consensus.view_log_unproven(),
@@ -1068,11 +1160,8 @@ fn given_a_record_without_a_history_certificate_when_the_primary_is_down_should_
         }
         sim.step();
     }
-    let legacy_record = sim.replicas[usize::from(LEGACY)].shards[0]
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
+    let legacy_record = sim
+        .metadata_consensus(usize::from(LEGACY))
         .unwrap()
         .vsr_state(0, 0)
         .with_history_certificate(None);
@@ -1153,7 +1242,6 @@ fn given_a_record_without_a_history_certificate_when_the_primary_is_down_should_
 /// refuses the unproven log and no commit edge comes, since the backup's
 /// commit point already matches the primary's. Only the tick can arm the rest.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_the_rest_from_the_tick()
  {
     const PRIMARY: u8 = 0;
@@ -1162,37 +1250,13 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
     // The stall retry that closes the short window, the gap debounce, then
     // the repair round trip, with margin.
     const HEAL_STEPS: u32 = 4 * partitions::REPAIR_RETRY_TICKS;
-    // Probe answers would re-adopt the view and arm repair on their own, and a
-    // lost terminator is what leaves the stall retry to close the window.
-    fn starve_backup(packet: &packet::Packet) -> bool {
-        matches!(
-            packet.message.header().command,
-            Command::StartView | Command::RepairDone
-        )
-    }
 
     let (mut sim, client) = cluster(0x5EED_0C08);
     sim.register_client_with_primary(&client);
-    let consensus_at = |sim: &Simulator, replica: u8| {
-        let metadata = sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata();
-        let consensus = metadata.consensus.as_ref().unwrap();
-        (
-            consensus.status(),
-            consensus.view(),
-            consensus.view_log_unproven(),
-            consensus.commit_min(),
-            consensus.commit_max(),
-        )
-    };
     let base = consensus_at(&sim, PRIMARY).3;
-    for _ in 0..SETUP_TOTAL_STEPS {
-        if consensus_at(&sim, BACKUP).3 == base {
-            break;
-        }
-        sim.step();
-    }
+    wait_until(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        consensus_at(sim, BACKUP).3 == base
+    });
     assert_eq!(consensus_at(&sim, BACKUP).3, base);
 
     sim.replica_crash(BACKUP);
@@ -1200,12 +1264,9 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
     for index in 0..MISSED_OPS {
         let msg = client.create_stream(&format!("missed-{index}"));
         sim.submit_request(client.client_id(), PRIMARY, msg.into_generic());
-        for _ in 0..SETUP_TOTAL_STEPS {
-            if consensus_at(&sim, PRIMARY).3 == base + index + 1 {
-                break;
-            }
-            sim.step();
-        }
+        wait_until(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            consensus_at(sim, PRIMARY).3 == base + index + 1
+        });
     }
     assert_eq!(consensus_at(&sim, PRIMARY).3, head);
 
@@ -1213,28 +1274,26 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
         .plane
         .metadata();
     let cluster_id = primary_metadata.consensus.as_ref().unwrap().cluster();
-    let header_at = |op: u64| {
-        *primary_metadata
-            .journal
-            .as_ref()
-            .unwrap()
-            .handle()
-            .header(usize::try_from(op).unwrap())
-            .unwrap()
-    };
     let first_head = metadata_start_view(
         cluster_id,
         0,
         PRIMARY,
         head - 1,
-        &[header_at(head - 1), header_at(base)],
+        &[
+            header_at(primary_metadata, head - 1),
+            header_at(primary_metadata, base),
+        ],
     );
     let raised_head = metadata_start_view(
         cluster_id,
         0,
         PRIMARY,
         head,
-        &[header_at(head), header_at(head - 1), header_at(base)],
+        &[
+            header_at(primary_metadata, head),
+            header_at(primary_metadata, head - 1),
+            header_at(primary_metadata, base),
+        ],
     );
 
     sim.replica_restart(BACKUP);
@@ -1244,15 +1303,9 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
     let [first_head, raised_head] =
         answer_recovery_probe(&sim, BACKUP, &[PRIMARY, 1], [first_head, raised_head]);
     for peer in [PRIMARY, 1] {
-        *sim.network
-            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) =
-            Some(starve_backup);
+        hook_link(&mut sim, peer, BACKUP, starve_backup);
     }
-    let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
-    complete_now(&mut sim, async move {
-        backup.on_message(MessageBag::StartView(first_head)).await;
-        backup.on_message(MessageBag::StartView(raised_head)).await;
-    });
+    deliver_start_views(&mut sim, BACKUP, [first_head, raised_head]);
     let (status, view, unproven, _, commit_max) = consensus_at(&sim, BACKUP);
     assert_eq!((status, view, unproven), (Status::Normal, 0, true));
     assert_eq!(commit_max, head);
@@ -1262,12 +1315,9 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
         "the session armed for the first head must stand when the head is raised"
     );
 
-    for _ in 0..HEAL_STEPS {
-        if consensus_at(&sim, BACKUP).3 == head {
-            break;
-        }
-        sim.step();
-    }
+    wait_until(&mut sim, HEAL_STEPS, |sim| {
+        consensus_at(sim, BACKUP).3 == head
+    });
     let (status, view, unproven, commit_min, _) = consensus_at(&sim, BACKUP);
     assert_eq!(
         (status, view),
@@ -1283,6 +1333,32 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
     );
 }
 
+/// Drops the frames that would heal a restarted backup without the repair
+/// driver. Probe answers would re-adopt the view and arm repair on their
+/// own, and a lost terminator is what leaves the stall retry to close the
+/// window.
+fn starve_backup(packet: &packet::Packet) -> bool {
+    matches!(
+        packet.message.header().command,
+        Command::StartView | Command::RepairDone
+    )
+}
+
+/// Delivers `start_views` to the metadata plane of `replica`, in order, on the
+/// simulator executor.
+fn deliver_start_views(
+    sim: &mut Simulator,
+    replica: u8,
+    start_views: [Message<StartViewHeader>; 2],
+) {
+    let backup = Rc::clone(&sim.replicas[usize::from(replica)].shards[0]);
+    complete_now(sim, async move {
+        for start_view in start_views {
+            backup.on_message(MessageBag::StartView(start_view)).await;
+        }
+    });
+}
+
 /// The test above without a lag below the frontier. A lost quorum leaves
 /// every op above `base` uncommitted, so the restarted backup's commit point
 /// matches the primary's and no commit edge or walk can follow. Its window
@@ -1291,7 +1367,6 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
 /// view until the stranded voter answers its probe, and the ops commit once
 /// every voter is back.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_should_wait_then_arm_the_rest_from_the_tick()
  {
     const REPLICA_COUNT: u8 = 3;
@@ -1301,93 +1376,24 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
     // One op each: a client has one request in flight.
     const CLIENTS: [u128; 3] = [1, 2, 3];
     const HEAL_STEPS: u32 = 4 * partitions::REPAIR_RETRY_TICKS;
-    fn drop_prepare_ok(packet: &packet::Packet) -> bool {
-        packet.message.header().command == Command::PrepareOk
-    }
-    fn starve_backup(packet: &packet::Packet) -> bool {
-        matches!(
-            packet.message.header().command,
-            Command::StartView | Command::RepairDone
-        )
-    }
-    fn journal_holds(sim: &Simulator, replica: u8, op: u64) -> bool {
-        sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata()
-            .journal
-            .as_ref()
-            .unwrap()
-            .handle()
-            .header(usize::try_from(op).unwrap())
-            .is_some()
-    }
-    fn submit_until_journaled(sim: &mut Simulator, client: &SimClient, replica: u8, op: u64) {
-        let msg = client.create_stream(&format!("uncommitted-{op}"));
-        sim.submit_request(client.client_id(), PRIMARY, msg.into_generic());
-        for _ in 0..SETUP_TOTAL_STEPS {
-            if journal_holds(sim, replica, op) {
-                break;
-            }
-            sim.step();
-        }
-        assert!(
-            journal_holds(sim, replica, op),
-            "replica {replica} never journaled op {op}"
-        );
-    }
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-    let mut sim = Simulator::new(
-        usize::from(REPLICA_COUNT),
-        CLIENTS.iter().copied(),
-        packet::PacketSimulatorOptions {
-            node_count: REPLICA_COUNT,
-            client_count: u8::try_from(CLIENTS.len()).expect("test clients fit u8"),
-            seed: 0x5EED_0C11,
-            ..packet::PacketSimulatorOptions::default()
-        },
-    );
-    let clients = CLIENTS.map(SimClient::new);
-    for client in &clients {
-        sim.register_client_with_primary(client);
-    }
-    let consensus_at = |sim: &Simulator, replica: u8| {
-        let metadata = sim.replicas[usize::from(replica)].shards[0]
-            .plane
-            .metadata();
-        let consensus = metadata.consensus.as_ref().unwrap();
-        (
-            consensus.status(),
-            consensus.view(),
-            consensus.view_log_unproven(),
-            consensus.commit_min(),
-            consensus.commit_max(),
-        )
-    };
+    let client_count = u8::try_from(CLIENTS.len()).expect("test clients fit u8");
+    let (mut sim, clients) = registered_clients(0x5EED_0C11, REPLICA_COUNT, CLIENTS, client_count);
     let base = consensus_at(&sim, PRIMARY).3;
-    for _ in 0..SETUP_TOTAL_STEPS {
-        if consensus_at(&sim, BACKUP).3 == base {
-            break;
-        }
-        sim.step();
-    }
+    wait_until(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        consensus_at(sim, BACKUP).3 == base
+    });
     assert_eq!(consensus_at(&sim, BACKUP).3, base);
 
     // The backup journals the first op, whose stamp makes `base` its
     // recovered commit point, but its ack is lost, so nothing above `base`
     // can commit.
     sim.replica_crash(DOWN);
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(BACKUP), ProcessId::Replica(PRIMARY)) =
-        Some(drop_prepare_ok);
-    submit_until_journaled(&mut sim, &clients[0], BACKUP, base + 1);
+    hook_link(&mut sim, BACKUP, PRIMARY, drop_prepare_ok);
+    submit_until_journaled(&mut sim, &clients[0], PRIMARY, BACKUP, base + 1);
     sim.replica_crash(BACKUP);
-    submit_until_journaled(&mut sim, &clients[1], PRIMARY, base + 2);
-    submit_until_journaled(&mut sim, &clients[2], PRIMARY, base + 3);
+    submit_until_journaled(&mut sim, &clients[1], PRIMARY, PRIMARY, base + 2);
+    submit_until_journaled(&mut sim, &clients[2], PRIMARY, PRIMARY, base + 3);
     let head = base + 3;
     assert_eq!(consensus_at(&sim, PRIMARY).4, base);
 
@@ -1395,21 +1401,16 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
         .plane
         .metadata();
     let cluster_id = primary_metadata.consensus.as_ref().unwrap().cluster();
-    let header_at = |op: u64| {
-        *primary_metadata
-            .journal
-            .as_ref()
-            .unwrap()
-            .handle()
-            .header(usize::try_from(op).unwrap())
-            .unwrap()
-    };
     let first_head = metadata_start_view(
         cluster_id,
         0,
         PRIMARY,
         base,
-        &[header_at(head - 1), header_at(base + 1), header_at(base)],
+        &[
+            header_at(primary_metadata, head - 1),
+            header_at(primary_metadata, base + 1),
+            header_at(primary_metadata, base),
+        ],
     );
     let raised_head = metadata_start_view(
         cluster_id,
@@ -1417,10 +1418,10 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
         PRIMARY,
         base,
         &[
-            header_at(head),
-            header_at(head - 1),
-            header_at(base + 1),
-            header_at(base),
+            header_at(primary_metadata, head),
+            header_at(primary_metadata, head - 1),
+            header_at(primary_metadata, base + 1),
+            header_at(primary_metadata, base),
         ],
     );
     let refused = [first_head.deep_copy(), raised_head.deep_copy()];
@@ -1429,17 +1430,10 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
     let (status, _, _, commit_min, _) = consensus_at(&sim, BACKUP);
     assert_eq!((status, commit_min), (Status::Recovering, base));
     for peer in [PRIMARY, DOWN] {
-        *sim.network
-            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) =
-            Some(starve_backup);
+        hook_link(&mut sim, peer, BACKUP, starve_backup);
     }
     // With DOWN away the fence refuses both, and nothing above `base` moves.
-    let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
-    complete_now(&mut sim, async move {
-        for start_view in refused {
-            backup.on_message(MessageBag::StartView(start_view)).await;
-        }
-    });
+    deliver_start_views(&mut sim, BACKUP, refused);
     let (status, _, _, commit_min, _) = consensus_at(&sim, BACKUP);
     assert_eq!((status, commit_min), (Status::Recovering, base));
     assert!(journal_holds(&sim, PRIMARY, head));
@@ -1451,11 +1445,7 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
     let [first_head, raised_head] =
         answer_recovery_probe(&sim, BACKUP, &[PRIMARY, DOWN], [first_head, raised_head]);
     sim.replica_crash(DOWN);
-    let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
-    complete_now(&mut sim, async move {
-        backup.on_message(MessageBag::StartView(first_head)).await;
-        backup.on_message(MessageBag::StartView(raised_head)).await;
-    });
+    deliver_start_views(&mut sim, BACKUP, [first_head, raised_head]);
     assert_eq!(
         consensus_at(&sim, BACKUP),
         (Status::Normal, 0, true, base, base)
@@ -1466,31 +1456,13 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
         "the session armed for the first head must stand when the head is raised"
     );
 
-    for _ in 0..HEAL_STEPS {
-        if !consensus_at(&sim, BACKUP).2 {
-            break;
-        }
-        sim.step();
-    }
-    let (status, view, unproven, _, _) = consensus_at(&sim, BACKUP);
-    assert_eq!(
-        (status, view),
-        (Status::Normal, 0),
-        "a view change healed the backup instead of the repair driver"
-    );
-    assert!(
-        !unproven,
-        "the backup never proved op {head}: its repair window closed at {}, and \
-         nothing armed the rest",
-        head - 1
-    );
+    wait_until(&mut sim, HEAL_STEPS, |sim| !consensus_at(sim, BACKUP).2);
+    assert_healed_by_the_repair_driver(&sim, BACKUP, head);
 
     // Every voter returns and every link heals, and the stranded ops commit.
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(BACKUP), ProcessId::Replica(PRIMARY)) = None;
+    set_link_drops(&mut sim, BACKUP, PRIMARY, None);
     for peer in [PRIMARY, DOWN] {
-        *sim.network
-            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) = None;
+        set_link_drops(&mut sim, peer, BACKUP, None);
     }
     restart_crashed_replicas(&mut sim);
     assert!(
@@ -1506,8 +1478,86 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_shoul
     );
 }
 
+/// Status, view, unproven flag, `commit_min` and `commit_max` of the
+/// metadata consensus of `replica`.
+fn consensus_at(sim: &Simulator, replica: u8) -> (Status, u32, bool, u64, u64) {
+    let consensus = sim.metadata_consensus(usize::from(replica)).unwrap();
+    (
+        consensus.status(),
+        consensus.view(),
+        consensus.view_log_unproven(),
+        consensus.commit_min(),
+        consensus.commit_max(),
+    )
+}
+
+/// The header that `metadata` journaled at `op`.
+fn header_at(metadata: &SimMetadata, op: u64) -> PrepareHeader {
+    *metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(usize::try_from(op).unwrap())
+        .unwrap()
+}
+
+/// `replica` proved op `head` in view 0, through the repair driver and not a
+/// view change.
+fn assert_healed_by_the_repair_driver(sim: &Simulator, replica: u8, head: u64) {
+    let (status, view, unproven, _, _) = consensus_at(sim, replica);
+    assert_eq!(
+        (status, view),
+        (Status::Normal, 0),
+        "a view change healed the backup instead of the repair driver"
+    );
+    assert!(
+        !unproven,
+        "the backup never proved op {head}: its repair window closed at {}, and \
+         nothing armed the rest",
+        head - 1
+    );
+}
+
+fn journal_holds(sim: &Simulator, replica: u8, op: u64) -> bool {
+    sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata()
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(usize::try_from(op).unwrap())
+        .is_some()
+}
+
+fn submit_until_journaled(
+    sim: &mut Simulator,
+    client: &SimClient,
+    primary: u8,
+    replica: u8,
+    op: u64,
+) {
+    let msg = client.create_stream(&format!("uncommitted-{op}"));
+    sim.submit_request(client.client_id(), primary, msg.into_generic());
+    for _ in 0..SETUP_TOTAL_STEPS {
+        if journal_holds(sim, replica, op) {
+            break;
+        }
+        sim.step();
+    }
+    assert!(
+        journal_holds(sim, replica, op),
+        "replica {replica} never journaled op {op}"
+    );
+}
+
+/// Drops every `PrepareOk`.
+fn drop_prepare_ok(packet: &packet::Packet) -> bool {
+    packet.message.header().command == Command::PrepareOk
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_metadata_promotion_after_commit_resume_when_the_pipeline_owns_the_next_op_should_keep_its_body()
  {
     const NEW_PRIMARY: usize = 1;
@@ -1722,7 +1772,6 @@ fn release_held_prepare_oks(
 /// offset read and a `Next` poll must answer `TransientNotAccepted` instead
 /// of reading the older offset.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_an_acknowledged_offset_store_when_the_primary_fails_over_should_not_read_back_the_older_offset()
  {
     const CONSUMER_ID: u32 = 7;
@@ -1786,12 +1835,7 @@ fn given_an_acknowledged_offset_store_when_the_primary_fails_over_should_not_rea
         "the applied state still holds the older offset"
     );
 
-    let offset_read = Rc::clone(&owner);
-    let reply = complete_now(&mut sim, async move {
-        offset_read
-            .partition_read(namespace, shard::PartitionRead::ConsumerOffset { consumer })
-            .await
-    });
+    let reply = read_consumer_offset(&mut sim, &owner, namespace, consumer);
     assert!(
         matches!(
             reply,
@@ -1809,12 +1853,7 @@ fn given_an_acknowledged_offset_store_when_the_primary_fails_over_should_not_rea
     );
 
     release_held_prepare_oks(&mut sim, namespace, new_primary, store_op);
-    let offset_read = Rc::clone(&owner);
-    let reply = complete_now(&mut sim, async move {
-        offset_read
-            .partition_read(namespace, shard::PartitionRead::ConsumerOffset { consumer })
-            .await
-    });
+    let reply = read_consumer_offset(&mut sim, &owner, namespace, consumer);
     assert!(
         matches!(
             reply,
@@ -1831,6 +1870,22 @@ fn given_an_acknowledged_offset_store_when_the_primary_fails_over_should_not_rea
         polled.is_ok_and(|fragments| !fragments.is_empty()),
         "a Next poll after the view start applies is served"
     );
+}
+
+/// Reads the stored offset of `consumer` in `namespace` from `owner`, on the
+/// simulator executor.
+fn read_consumer_offset(
+    sim: &mut Simulator,
+    owner: &Rc<Replica>,
+    namespace: IggyNamespace,
+    consumer: PollingConsumer,
+) -> Option<shard::PartitionReadReply> {
+    let offset_read = Rc::clone(owner);
+    complete_now(sim, async move {
+        offset_read
+            .partition_read(namespace, shard::PartitionRead::ConsumerOffset { consumer })
+            .await
+    })
 }
 
 /// The old primary acknowledges a send whose commit never reaches the

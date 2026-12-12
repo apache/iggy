@@ -17,6 +17,10 @@
 
 use std::sync::OnceLock;
 
+#[expect(
+    clippy::expect_used,
+    reason = "PHP binding calls require a working process-wide Tokio runtime"
+)]
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 

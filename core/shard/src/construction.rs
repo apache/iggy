@@ -138,7 +138,15 @@ where
     /// # Panics
     ///
     /// Panics if `poll_completion_capacity` is zero.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`IggyShardBuilder::build` and the `simulator` (`replica.rs`) call it with each input \
+                  of a shard, and a params struct would change the caller in another crate"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `IggyShard`"
+    )]
     pub fn new(
         identity: ShardIdentity,
         bus: B,
@@ -389,14 +397,16 @@ where
         client: u128,
         reply: Sender<ForwardRegisterResultHeader>,
     ) {
-        self.register_forwards
+        let _: Option<Sender<ForwardRegisterResultHeader>> = self
+            .register_forwards
             .borrow_mut()
             .insert((nonce, client), reply);
     }
 
     /// Drop a parked login (timeout, or a forward that never left the node).
     pub fn cancel_register_forward(&self, nonce: u128, client: u128) {
-        self.register_forwards.borrow_mut().remove(&(nonce, client));
+        let _: Option<Sender<ForwardRegisterResultHeader>> =
+            self.register_forwards.borrow_mut().remove(&(nonce, client));
     }
 
     /// Park a forwarded logout under `(nonce, client)` until the primary answers.
@@ -406,14 +416,16 @@ where
         client: u128,
         reply: Sender<ForwardLogoutResultHeader>,
     ) {
-        self.logout_forwards
+        let _: Option<Sender<ForwardLogoutResultHeader>> = self
+            .logout_forwards
             .borrow_mut()
             .insert((nonce, client), reply);
     }
 
     /// Drop a parked logout after timeout or a failed send.
     pub fn cancel_logout_forward(&self, nonce: u128, client: u128) {
-        self.logout_forwards.borrow_mut().remove(&(nonce, client));
+        let _: Option<Sender<ForwardLogoutResultHeader>> =
+            self.logout_forwards.borrow_mut().remove(&(nonce, client));
     }
 
     /// Bound outstanding resolution requests, reclaiming canceled receivers.
@@ -428,7 +440,7 @@ where
         if pending.len() >= MAX_SEGMENT_DELETE_FORWARDS {
             return false;
         }
-        pending.insert(
+        let _: Option<PendingSegmentDelete> = pending.insert(
             query.nonce,
             PendingSegmentDelete {
                 query,
@@ -439,8 +451,11 @@ where
         true
     }
 
+    /// Drop the parked resolution request of `nonce` once its caller stops
+    /// waiting for the answer.
     pub fn cancel_segment_delete_forward(&self, nonce: u128) {
-        self.segment_delete_forwards.borrow_mut().remove(&nonce);
+        let _: Option<PendingSegmentDelete> =
+            self.segment_delete_forwards.borrow_mut().remove(&nonce);
     }
 
     /// Hand a metadata consensus submit (login/logout) to shard 0.
@@ -495,7 +510,16 @@ where
     /// # Panics
     /// Panics when the target cannot address the largest supported partition I/O job.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::expect_used,
+        reason = "with the default capacity (16) and no byte limit, `PartitionIoLimits::new` \
+                  fails only when the largest legal job charge (at least `u32::MAX` bytes) does \
+                  not fit `isize`, which only a 32-bit target hits, as `# Panics` says"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal that names every field of `IggyShard`"
+    )]
     pub fn without_inbox(
         identity: ShardIdentity,
         bus: B,
@@ -656,16 +680,19 @@ where
         }
     }
 
+    /// The namespace-to-shard routing table of this shard.
     #[must_use]
     pub const fn shards_table(&self) -> &T {
         &self.shards_table
     }
 
+    /// The rule that places the partitions of this node on its shards.
     #[must_use]
     pub const fn partition_shards(&self) -> PartitionShards {
         self.partition_shards
     }
 
+    /// The observability handle of this shard.
     #[must_use]
     pub const fn metrics(&self) -> &crate::metrics::ShardMetrics {
         &self.metrics

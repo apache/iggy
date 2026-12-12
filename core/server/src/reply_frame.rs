@@ -77,6 +77,10 @@ pub fn build_deny_reply(
 ) -> Message<ReplyHeader> {
     let mut reply = build_empty_reply(request_header, client_id, session, commit);
     let header_len = std::mem::size_of::<ReplyHeader>();
+    #[expect(
+        clippy::expect_used,
+        reason = "`build_empty_reply` wrote a whole `ReplyHeader` with `bytemuck::bytes_of` at the start of a `Message` buffer aligned to `MESSAGE_ALIGN`, and the slice is exactly that header"
+    )]
     let header = bytemuck::checked::try_from_bytes_mut::<ReplyHeader>(
         &mut reply.as_mut_slice()[..header_len],
     )
@@ -135,6 +139,10 @@ pub fn build_login_register_reply(
     // A transient Register instead ships a `[count=1][index=0]
     // [TransientNotCommitted]` frame (`build_transient_reply`), which the SDK
     // decodes and replays.
+    #[expect(
+        clippy::expect_used,
+        reason = "`SERVER_VERSION` is the package version, a non-empty semver string that Cargo checks, far shorter than the 255 bytes of a `WireName`"
+    )]
     let payload = LoginRegisterResponse {
         user_id,
         session,
@@ -304,6 +312,10 @@ pub fn build_reply_with_body(
 ) -> Message<ReplyHeader> {
     let header_len = std::mem::size_of::<ReplyHeader>();
     let total_size = header_len + body_len;
+    #[expect(
+        clippy::expect_used,
+        reason = "the u32 `size` of a reply header states the whole frame, so a body that does not fit stops the build; `deny_oversized_reply` bounds the body first on the read paths that call it"
+    )]
     let size = u32::try_from(total_size).expect("reply size must fit into u32");
     let mut reply = Message::<ReplyHeader>::new(total_size);
     let header = reply_header(request_header, client_id, session, commit, size);
@@ -541,9 +553,9 @@ pub fn build_polled_messages_body(
 pub fn fetch_section_records(
     fragments: PollFragments,
     encryptor: Option<&EncryptorKind>,
-) -> Result<(Vec<Frozen<MESSAGE_ALIGN>>, u32), IggyError> {
+) -> Result<(ResponseFragments, u32), IggyError> {
     let Some(encryptor) = encryptor else {
-        let frames: Vec<_> = fragments.into_iter().map(Fragment::into_frozen).collect();
+        let frames: ResponseFragments = fragments.into_iter().map(Fragment::into_frozen).collect();
         let count = polled_message_count(&frames)?;
         return Ok((frames, count));
     };
@@ -552,7 +564,7 @@ pub fn fetch_section_records(
     let count = walk_polled_records(fragments, Some(encryptor), |record| {
         records.extend_from_slice(record);
     })?;
-    Ok((vec![records.into()], count))
+    Ok((ResponseFragments::from_buf([records.into()]), count))
 }
 
 /// Build the `FetchMessages` reply as a vectored frame: one buffer holding
@@ -562,10 +574,9 @@ pub fn fetch_section_records(
 pub fn build_fetch_messages_reply(
     request_header: &RoutedRequestHeader,
     commit: u64,
-    sections: Vec<(FetchMessagesSectionHeader, Vec<Frozen<MESSAGE_ALIGN>>)>,
+    sections: Vec<(FetchMessagesSectionHeader, ResponseFragments)>,
 ) -> Result<BusMessage, IggyError> {
-    let headers: Vec<_> = sections.iter().map(|(header, _)| *header).collect();
-    let head_len = FetchMessagesResponse::head_size(headers.len());
+    let head_len = FetchMessagesResponse::head_size(sections.len());
     let records_len: usize = sections
         .iter()
         .flat_map(|(_, records)| records)
@@ -584,7 +595,7 @@ pub fn build_fetch_messages_reply(
     let mut head = Owned::<MESSAGE_ALIGN>::zeroed(header_len + head_len);
     let (header_bytes, body_head) = head.as_mut_slice().split_at_mut(header_len);
     header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
-    FetchMessagesResponse::write_head(&headers, body_head)
+    FetchMessagesResponse::write_head_from(sections.iter().map(|(section, _)| section), body_head)
         .map_err(|_| IggyError::InvalidCommand)?;
     let mut frames = ResponseFragments::with_capacity(
         1 + sections

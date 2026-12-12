@@ -31,6 +31,8 @@
 
 use super::*;
 use crate::executor::yield_once;
+use crate::partition_repair_driver_tests::cluster;
+use crate::unservable_op_view_change_tests::set_link_drops;
 use consensus::{Sequencer, Status};
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
@@ -325,7 +327,6 @@ fn copy_probe_answer(packet: &packet::Packet) -> bool {
 /// When the primary then dies, the other backup restarts fenced and no view
 /// starts until the primary returns. The view that starts then keeps the op.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_wait_for_it_and_keep_the_op()
  {
     const PRIMARY: u8 = 0;
@@ -333,31 +334,16 @@ fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_
     const PROBER: u8 = 2;
     const STEPS_MAX: usize = 5_000;
     const LATE_DELIVERY_STEPS: usize = 50;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 3;
-    let client_id: u128 = 1;
-    let mut sim = Simulator::new(
-        usize::from(replica_count),
-        std::iter::once(client_id),
-        packet::PacketSimulatorOptions {
-            node_count: replica_count,
-            client_count: 1,
-            ..packet::PacketSimulatorOptions::default()
-        },
-    );
-    let client = SimClient::new(client_id);
+    // Seed 0 is the network default.
+    let (mut sim, client) = cluster(0);
+    let client_id = client.client_id();
     sim.register_client_with_primary(&client);
 
     // The prober restarts and probes, and a copy of the primary's answer is kept
     // for a second, late delivery.
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(PRIMARY), ProcessId::Replica(PROBER)) =
-        Some(copy_probe_answer);
+    set_link_drops(&mut sim, PRIMARY, PROBER, Some(copy_probe_answer));
     sim.replica_crash(PROBER);
     sim.replica_restart(PROBER);
     for _ in 0..STEPS_MAX {
@@ -371,8 +357,7 @@ fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_
         Status::Normal,
         "the prober must adopt the primary's answer"
     );
-    *sim.network
-        .link_drop_packet_fn(ProcessId::Replica(PRIMARY), ProcessId::Replica(PROBER)) = None;
+    set_link_drops(&mut sim, PRIMARY, PROBER, None);
     let answer = PROBE_ANSWER
         .take()
         .expect("the primary must have answered the probe");
@@ -434,16 +419,8 @@ fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_
     }
     sim.replica_restart(PRIMARY);
     sim.network.heal();
-    let mut primary = None;
-    for _ in 0..STEPS_MAX {
-        sim.step();
-        primary = (0..replica_count).find(|&replica| is_new_metadata_primary(&sim, replica));
-        if primary.is_some()
-            && (0..replica_count).all(|replica| metadata_progress(&sim, replica).1 >= acked_op)
-        {
-            break;
-        }
-    }
+    let primary =
+        step_until_committed_under_a_new_primary(&mut sim, replica_count, acked_op, STEPS_MAX);
     let primary = primary.expect("a metadata primary must be elected once the old one returns");
     assert!(
         metadata_progress(&sim, primary).1 >= acked_op,
@@ -456,6 +433,28 @@ fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_
             "replica {replica} does not hold op {acked_op} committed"
         );
     }
+}
+
+/// Steps until a replica is a new metadata primary and every replica
+/// commits `op`, for at most `steps`. The new primary of the last step, if
+/// any.
+fn step_until_committed_under_a_new_primary(
+    sim: &mut Simulator,
+    replica_count: u8,
+    op: u64,
+    steps: usize,
+) -> Option<u8> {
+    let mut primary = None;
+    for _ in 0..steps {
+        sim.step();
+        primary = (0..replica_count).find(|&replica| is_new_metadata_primary(sim, replica));
+        if primary.is_some()
+            && (0..replica_count).all(|replica| metadata_progress(sim, replica).1 >= op)
+        {
+            break;
+        }
+    }
+    primary
 }
 
 fn metadata_status(sim: &Simulator, replica: u8) -> Status {
@@ -477,7 +476,6 @@ fn metadata_status(sim: &Simulator, replica: u8) -> Status {
 /// crashed primary persisted, and the other create must lead only on the
 /// survivors.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_an_inherited_create_when_the_new_primary_admits_another_should_count_and_commit_it_once() {
     const STREAM: &str = "inherited-placement";
     const INHERITED_TOPIC: &str = "inherited";
@@ -494,52 +492,22 @@ fn given_an_inherited_create_when_the_new_primary_admits_another_should_count_an
     const PREPARE_STEPS: usize = 200;
     const ELECTION_STEPS: usize = 5_000;
     const ADMISSION_STEPS: usize = 2_000;
-    const RESUBMIT_STEPS: usize = 50;
     const COMMIT_STEPS: usize = 5_000;
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let replica_count: u8 = 3;
-    let network_opts = packet::PacketSimulatorOptions {
-        node_count: replica_count,
-        client_count: 2,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::new(
-        usize::from(replica_count),
-        [INHERITOR, ADMITTER].into_iter(),
-        network_opts,
-    );
-    let inheritor = SimClient::new(INHERITOR);
-    let admitter = SimClient::new(ADMITTER);
-    sim.register_client_with_primary(&inheritor);
-    sim.register_client_with_primary(&admitter);
+    let (mut sim, [inheritor, admitter]) =
+        registered_clients(0, replica_count, [INHERITOR, ADMITTER], 2);
     let created = super::tests::submit_and_wait_for_reply(
         &mut sim,
         INHERITOR,
         OLD_PRIMARY,
         inheritor.create_stream(STREAM),
     );
-    assert_eq!(
-        iggy_binary_protocol::result_code(created.body()),
-        Some(0),
-        "the stream must commit before the creates race"
-    );
-    let views = |assignments: &[(u64, u32)]| {
-        assignments
-            .iter()
-            .map(|&(_, view)| view)
-            .collect::<Vec<_>>()
-    };
+    assert_stream_committed(&created);
 
     // No ack reaches the old primary or passes between the survivors, so the
     // create stays uncommitted through the election and after it.
-    for (from, to) in [(1, 0), (2, 0), (1, 2), (2, 1)] {
-        set_prepare_ok_delivery(&mut sim, from, to, false);
-    }
+    set_prepare_ok_deliveries(&mut sim, &[(1, 0), (2, 0), (1, 2), (2, 1)], false);
     let committed = metadata_progress(&sim, OLD_PRIMARY).1;
     let inherited_create = inheritor.create_topic(STREAM, INHERITED_TOPIC, INHERITED_PARTITIONS);
     let inherited_request = inherited_create.header().request;
@@ -550,94 +518,47 @@ fn given_an_inherited_create_when_the_new_primary_admits_another_should_count_an
     );
     let (inherited_op, inherited_assignments) = (0..PREPARE_STEPS)
         .find_map(|_| {
-            assert!(
-                sim.step()
-                    .iter()
-                    .all(|reply| reply.header().client != INHERITOR),
-                "the inherited create must not be answered before it commits"
-            );
-            let on_backups =
-                [1, 2].map(|backup| journaled_creates(&sim, backup, INHERITOR, inherited_request));
-            (on_backups[0].len() == 1 && on_backups[0] == on_backups[1])
-                .then(|| on_backups[0][0].clone())
+            assert_inherited_unanswered(&sim.step(), INHERITOR);
+            journaled_once_on_both_backups(&sim, INHERITOR, inherited_request)
         })
         .expect("both backups must journal the create");
-    assert_eq!(views(&inherited_assignments), INHERITED_VIEWS);
-    assert_eq!(
-        metadata_progress(&sim, OLD_PRIMARY).1,
-        committed,
-        "the old primary must not commit the create without acks"
-    );
+    assert_eq!(initial_views(&inherited_assignments), INHERITED_VIEWS);
+    assert_old_primary_held_back(&sim, OLD_PRIMARY, committed);
 
     sim.replica_crash(OLD_PRIMARY);
     let leader = (0..ELECTION_STEPS)
         .find_map(|_| {
-            assert!(
-                sim.step()
-                    .iter()
-                    .all(|reply| reply.header().client != INHERITOR),
-                "the inherited create must not be answered before it commits"
-            );
+            assert_inherited_unanswered(&sim.step(), INHERITOR);
             (1..replica_count).find(|&replica| is_new_metadata_primary(&sim, replica))
         })
         .expect("the survivors must elect a metadata primary");
-    let (head, commit_max) = metadata_progress(&sim, leader);
-    assert!(
-        head >= inherited_op && commit_max < inherited_op,
-        "the new primary must inherit op {inherited_op} uncommitted \
-         (head {head}, commit {commit_max})"
-    );
+    assert_inherited_uncommitted(&sim, leader, inherited_op);
 
     let admitted_create = admitter.create_topic(STREAM, ADMITTED_TOPIC, ADMITTED_PARTITIONS);
     let admitted_request = admitted_create.header().request;
     sim.submit_request(ADMITTER, leader, admitted_create.deep_copy().into_generic());
-    let refused = (0..ADMISSION_STEPS)
-        .find_map(|_| {
-            sim.step()
-                .into_iter()
-                .find(|reply| reply.header().client == ADMITTER)
-        })
+    let refused = step_until_reply_to(&mut sim, ADMITTER, ADMISSION_STEPS)
         .expect("the new primary must answer the second create");
-    assert!(
-        setup_reply_is_transient(&refused),
-        "the new primary must refuse a create while it has no readiness for its view"
-    );
-    assert!(
-        journaled_creates(&sim, leader, ADMITTER, admitted_request).is_empty(),
-        "the refused create must not be prepared"
-    );
-    assert!(
-        metadata_progress(&sim, leader).1 < inherited_op,
-        "the inherited create must still be pending when the second one is refused"
+    assert_refused_unprepared(
+        &sim,
+        &refused,
+        leader,
+        ADMITTER,
+        admitted_request,
+        inherited_op,
     );
 
-    for (from, to) in [(1, 2), (2, 1)] {
-        set_prepare_ok_delivery(&mut sim, from, to, true);
-    }
-    let reply = (0..COMMIT_STEPS)
-        .find_map(|step| {
-            if step % RESUBMIT_STEPS == 0 {
-                sim.submit_request(ADMITTER, leader, admitted_create.deep_copy().into_generic());
-            }
-            sim.step().into_iter().find(|reply| {
-                reply.header().client == ADMITTER
-                    && reply.header().request == admitted_request
-                    && !setup_reply_is_transient(reply)
-            })
-        })
+    set_prepare_ok_deliveries(&mut sim, &[(1, 2), (2, 1)], true);
+    let reply = resubmit_until_answered(&mut sim, ADMITTER, leader, &admitted_create, COMMIT_STEPS)
         .expect("the second create must commit once the survivors ack");
-    assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
+    assert_admitted_after(&reply, inherited_op);
     let admitted_op = reply.header().op;
-    assert!(
-        admitted_op > inherited_op,
-        "the second create must be admitted after the inherited one commits"
-    );
     let [(journaled_op, admitted_assignments)] =
         <[_; 1]>::try_from(journaled_creates(&sim, leader, ADMITTER, admitted_request))
             .expect("the leader must journal the second create once");
     assert_eq!(journaled_op, admitted_op);
     assert_eq!(
-        views(&admitted_assignments),
+        initial_views(&admitted_assignments),
         ADMITTED_VIEWS,
         "the crashed primary must lead none of the second create's partitions"
     );
@@ -645,25 +566,16 @@ fn given_an_inherited_create_when_the_new_primary_admits_another_should_count_an
     // Commits are ordered, so the inherited create committed before the
     // second one. Its retry must get that commit back, not apply again.
     sim.submit_request(INHERITOR, leader, inherited_create.into_generic());
-    let retried = (0..COMMIT_STEPS)
-        .find_map(|_| {
-            sim.step()
-                .into_iter()
-                .find(|reply| reply.header().client == INHERITOR)
-        })
+    let retried = step_until_reply_to(&mut sim, INHERITOR, COMMIT_STEPS)
         .expect("the retried create must be answered");
-    assert_eq!(
-        (
-            retried.header().op,
-            iggy_binary_protocol::result_code(retried.body())
-        ),
-        (inherited_op, Some(0)),
-        "the retry must return the inherited commit"
-    );
-    assert_eq!(
-        journaled_creates(&sim, leader, INHERITOR, inherited_request),
-        vec![(inherited_op, inherited_assignments.clone())],
-        "the inherited create must be prepared once"
+    assert_retry_returns_the_inherited_commit(
+        &sim,
+        &retried,
+        leader,
+        INHERITOR,
+        inherited_request,
+        inherited_op,
+        &inherited_assignments,
     );
 
     let expected = vec![
@@ -671,23 +583,226 @@ fn given_an_inherited_create_when_the_new_primary_admits_another_should_count_an
         (INHERITED_TOPIC.to_string(), inherited_assignments),
     ];
     for replica in 1..replica_count {
-        assert!(
-            (0..COMMIT_STEPS).any(|_| {
-                sim.step();
-                sim.replicas[usize::from(replica)].shards[0]
-                    .plane
-                    .metadata()
-                    .applied_frontier()
-                    .get()
-                    >= admitted_op
-            }),
-            "replica {replica} must apply both creates"
-        );
-        assert_eq!(
-            committed_topics(&sim, replica, STREAM),
-            expected,
-            "replica {replica} must hold each create once, with its persisted assignments"
-        );
+        let applied = step_until_applied(&mut sim, replica, admitted_op, COMMIT_STEPS);
+        assert_applied_both_creates(&sim, replica, applied, STREAM, &expected);
+    }
+}
+
+/// The stream create that `created` answers committed.
+fn assert_stream_committed(created: &Message<ReplyHeader>) {
+    assert_eq!(
+        iggy_binary_protocol::result_code(created.body()),
+        Some(0),
+        "the stream must commit before the creates race"
+    );
+}
+
+/// `old_primary` committed nothing past `committed`.
+fn assert_old_primary_held_back(sim: &Simulator, old_primary: u8, committed: u64) {
+    assert_eq!(
+        metadata_progress(sim, old_primary).1,
+        committed,
+        "the old primary must not commit the create without acks"
+    );
+}
+
+/// `reply` commits the second create, at an op past `inherited_op`.
+fn assert_admitted_after(reply: &Message<ReplyHeader>, inherited_op: u64) {
+    assert_eq!(iggy_binary_protocol::result_code(reply.body()), Some(0));
+    assert!(
+        reply.header().op > inherited_op,
+        "the second create must be admitted after the inherited one commits"
+    );
+}
+
+/// `replica` applied both creates, `applied`, and holds `expected` in
+/// `stream`, each create once.
+fn assert_applied_both_creates(
+    sim: &Simulator,
+    replica: u8,
+    applied: bool,
+    stream: &str,
+    expected: &[(String, Vec<(u64, u32)>)],
+) {
+    assert!(applied, "replica {replica} must apply both creates");
+    assert_eq!(
+        committed_topics(sim, replica, stream),
+        expected,
+        "replica {replica} must hold each create once, with its persisted assignments"
+    );
+}
+
+/// None of `replies` reaches `client`, whose create has not committed yet.
+fn assert_inherited_unanswered(replies: &[Message<ReplyHeader>], client: u128) {
+    assert!(
+        replies.iter().all(|reply| reply.header().client != client),
+        "the inherited create must not be answered before it commits"
+    );
+}
+
+/// `leader` holds the inherited create at `inherited_op` in its log but has
+/// not committed it.
+fn assert_inherited_uncommitted(sim: &Simulator, leader: u8, inherited_op: u64) {
+    let (head, commit_max) = metadata_progress(sim, leader);
+    assert!(
+        head >= inherited_op && commit_max < inherited_op,
+        "the new primary must inherit op {inherited_op} uncommitted \
+         (head {head}, commit {commit_max})"
+    );
+}
+
+/// `leader` refused the create `request` of `client` with `refused`, before
+/// preparing it, while the inherited create at `inherited_op` still pends.
+fn assert_refused_unprepared(
+    sim: &Simulator,
+    refused: &Message<ReplyHeader>,
+    leader: u8,
+    client: u128,
+    request: u64,
+    inherited_op: u64,
+) {
+    assert!(
+        setup_reply_is_transient(refused),
+        "the new primary must refuse a create while it has no readiness for its view"
+    );
+    assert!(
+        journaled_creates(sim, leader, client, request).is_empty(),
+        "the refused create must not be prepared"
+    );
+    assert!(
+        metadata_progress(sim, leader).1 < inherited_op,
+        "the inherited create must still be pending when the second one is refused"
+    );
+}
+
+/// `retried`, the retry of the create `request` of `client`, got back its
+/// commit at `op`, and `leader` prepared that create once, with `assignments`.
+fn assert_retry_returns_the_inherited_commit(
+    sim: &Simulator,
+    retried: &Message<ReplyHeader>,
+    leader: u8,
+    client: u128,
+    request: u64,
+    op: u64,
+    assignments: &[(u64, u32)],
+) {
+    assert_eq!(
+        (
+            retried.header().op,
+            iggy_binary_protocol::result_code(retried.body())
+        ),
+        (op, Some(0)),
+        "the retry must return the inherited commit"
+    );
+    assert_eq!(
+        journaled_creates(sim, leader, client, request),
+        vec![(op, assignments.to_vec())],
+        "the inherited create must be prepared once"
+    );
+}
+
+/// A cluster of `replica_count` replicas with `clients`, `client_count` of
+/// them, each registered with the metadata primary.
+pub fn registered_clients<const N: usize>(
+    seed: u64,
+    replica_count: u8,
+    clients: [u128; N],
+    client_count: u8,
+) -> (Simulator, [SimClient; N]) {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let mut sim = Simulator::new(
+        usize::from(replica_count),
+        clients.into_iter(),
+        packet::PacketSimulatorOptions {
+            node_count: replica_count,
+            client_count,
+            seed,
+            ..packet::PacketSimulatorOptions::default()
+        },
+    );
+    let clients = clients.map(SimClient::new);
+    for client in &clients {
+        sim.register_client_with_primary(client);
+    }
+    (sim, clients)
+}
+
+/// The initial view of each partition in `assignments`.
+fn initial_views(assignments: &[(u64, u32)]) -> Vec<u32> {
+    assignments.iter().map(|&(_, view)| view).collect()
+}
+
+/// The op and assignments of `client`'s create `request`, once both backups
+/// journaled it exactly once and the same.
+fn journaled_once_on_both_backups(
+    sim: &Simulator,
+    client: u128,
+    request: u64,
+) -> Option<(u64, Vec<(u64, u32)>)> {
+    let on_backups = [1, 2].map(|backup| journaled_creates(sim, backup, client, request));
+    (on_backups[0].len() == 1 && on_backups[0] == on_backups[1]).then(|| on_backups[0][0].clone())
+}
+
+/// Steps until a reply to `client` arrives, for at most `steps`. The first
+/// such reply, if one came.
+fn step_until_reply_to(
+    sim: &mut Simulator,
+    client: u128,
+    steps: usize,
+) -> Option<Message<ReplyHeader>> {
+    (0..steps).find_map(|_| {
+        sim.step()
+            .into_iter()
+            .find(|reply| reply.header().client == client)
+    })
+}
+
+/// Resubmits `client`'s `create` to `leader` every 50 steps, starting now,
+/// until a reply to it that is not a transient refusal arrives, for at most
+/// `steps`. That reply, if one came.
+fn resubmit_until_answered(
+    sim: &mut Simulator,
+    client: u128,
+    leader: u8,
+    create: &Message<RoutedRequestHeader>,
+    steps: usize,
+) -> Option<Message<ReplyHeader>> {
+    const RESUBMIT_STEPS: usize = 50;
+    let request = create.header().request;
+    (0..steps).find_map(|step| {
+        if step % RESUBMIT_STEPS == 0 {
+            sim.submit_request(client, leader, create.deep_copy().into_generic());
+        }
+        sim.step().into_iter().find(|reply| {
+            reply.header().client == client
+                && reply.header().request == request
+                && !setup_reply_is_transient(reply)
+        })
+    })
+}
+
+/// Steps until `replica` applies metadata op `op`, for at most `steps`.
+/// Whether it did.
+fn step_until_applied(sim: &mut Simulator, replica: u8, op: u64, steps: usize) -> bool {
+    (0..steps).any(|_| {
+        sim.step();
+        sim.replicas[usize::from(replica)].shards[0]
+            .plane
+            .metadata()
+            .applied_frontier()
+            .get()
+            >= op
+    })
+}
+
+/// Sets `PrepareOk` delivery to `deliver` on each `(from, to)` link, in order.
+fn set_prepare_ok_deliveries(sim: &mut Simulator, links: &[(u8, u8)], deliver: bool) {
+    for &(from, to) in links {
+        set_prepare_ok_delivery(sim, from, to, deliver);
     }
 }
 

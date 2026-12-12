@@ -201,7 +201,9 @@ pub fn drive_membership(sim: &Simulator, node: u8) {
     let seeds = (0..sim.initial_voters)
         .map(|slot| BootstrapEndpoint {
             slot,
-            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 9090 + u16::from(slot))),
+            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 9090 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
             storage_incarnation: disk_incarnation(slot),
             certificate: None,
         })

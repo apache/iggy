@@ -271,7 +271,7 @@ fn spawn_handshake(
             Ok(Ok(tls)) => {
                 // Drop on send error: the channel is closed only at
                 // shutdown, when the serve loop is already tearing down.
-                let _ = handshaken.send((tls, peer, permit)).await;
+                let _: Option<()> = handshaken.send((tls, peer, permit)).await.ok();
             }
             Ok(Err(error)) => debug!(%peer, %error, "server HTTPS handshake failed"),
             Err(_elapsed) => {

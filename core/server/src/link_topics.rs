@@ -245,12 +245,12 @@ pub async fn list(
                     // A refusal of this topic alone, such as a reply too
                     // large to send, leaves the other topics listed.
                     Err(LinkError::Rejected(_)) => {
-                        unreadable.insert((stream.id, topic.id));
+                        let _: bool = unreadable.insert((stream.id, topic.id));
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
-                seen_topics.insert((stream.id, topic.id));
+                let _: bool = seen_topics.insert((stream.id, topic.id));
                 if let Some(object) =
                     topic_object(origin, cluster_uid, &details.stream, topic, revision, now)
                 {
@@ -322,7 +322,7 @@ async fn incarnation(
     let Some(revision) = revision_of(&found) else {
         return Ok(None);
     };
-    incarnations
+    let _: Option<(u64, u64)> = incarnations
         .0
         .insert((stream_id, topic.id), (found.topic.created_at, revision));
     Ok(Some(revision))
@@ -404,4 +404,9 @@ fn topic_object(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    unused_results,
+    reason = "test code reuses names or discards results it does not assert on"
+)]
 mod tests;

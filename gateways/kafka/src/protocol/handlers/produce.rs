@@ -52,7 +52,7 @@ use crate::records::{
     decode_batch, is_compressed, producer_id, record_slots, to_iggy,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_PRODUCE,
     min_version: 3,
     max_version: 9,
@@ -180,11 +180,11 @@ pub async fn handle(
         tracing::debug!("Produce deadline passed while waiting to decode");
         return timed_out(api_version, &request);
     };
-    let partition = Allowance {
+    let per_partition = Allowance {
         bytes: state.max_frame_size,
         records: state.max_frame_size / FRAME_BYTES_PER_RECORD,
     };
-    let budget = DecompressionBudget::new(partition, partition.times(REQUEST_ALLOWANCES));
+    let budget = DecompressionBudget::new(per_partition, per_partition.times(REQUEST_ALLOWANCES));
     let zstd = if api_version >= ZSTD_MIN_VERSION {
         Zstd::Allowed
     } else {
@@ -733,6 +733,10 @@ fn partition_response(index: i32, error_code: i16) -> PartitionProduceResponse {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use super::*;
     use bytes::BytesMut;

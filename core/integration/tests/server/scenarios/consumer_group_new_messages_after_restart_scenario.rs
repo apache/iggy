@@ -103,28 +103,7 @@ async fn execute_scenario(harness: &TestHarness, client: &IggyClient) {
         .unwrap();
 
     let cg_consumer = Consumer::group(Identifier::named(CONSUMER_GROUP_NAME).unwrap());
-    let offset_info = observer_client
-        .get_consumer_offset(
-            &cg_consumer,
-            &Identifier::named(STREAM_NAME).unwrap(),
-            &Identifier::named(TOPIC_NAME).unwrap(),
-            Some(PARTITION_ID),
-        )
-        .await
-        .expect("Non-member client should be able to query consumer group offset")
-        .expect("Consumer group offset should exist after auto-commit");
-
-    assert_eq!(offset_info.partition_id, PARTITION_ID);
-    assert_eq!(
-        offset_info.current_offset,
-        (INITIAL_MESSAGES_COUNT - 1) as u64,
-        "Current offset should reflect all initial messages"
-    );
-    assert_eq!(
-        offset_info.stored_offset,
-        (INITIAL_MESSAGES_COUNT - 1) as u64,
-        "Stored offset should reflect consumed position"
-    );
+    assert_initial_offsets(&observer_client, &cg_consumer).await;
 
     // 6. Disconnect the consumer and client (simulating runtime restart)
     consumer.shutdown().await.unwrap();
@@ -158,8 +137,10 @@ async fn execute_scenario(harness: &TestHarness, client: &IggyClient) {
     );
 
     for (index, message) in new_messages.iter().enumerate() {
-        let expected_payload =
-            format!("test_message_{}", INITIAL_MESSAGES_COUNT + 1 + index as u32);
+        let expected_payload = format!(
+            "test_message_{}",
+            INITIAL_MESSAGES_COUNT + 1 + u32::try_from(index).unwrap()
+        );
         let actual_payload = String::from_utf8_lossy(&message.payload);
         assert_eq!(
             actual_payload, expected_payload,
@@ -184,12 +165,12 @@ async fn execute_scenario(harness: &TestHarness, client: &IggyClient) {
 
     assert_eq!(
         offset_after.current_offset,
-        (INITIAL_MESSAGES_COUNT + NEW_MESSAGES_COUNT - 1) as u64,
+        u64::from(INITIAL_MESSAGES_COUNT + NEW_MESSAGES_COUNT - 1),
         "Current offset should reflect all messages"
     );
     assert_eq!(
         offset_after.stored_offset,
-        (INITIAL_MESSAGES_COUNT + NEW_MESSAGES_COUNT - 1) as u64,
+        u64::from(INITIAL_MESSAGES_COUNT + NEW_MESSAGES_COUNT - 1),
         "Stored offset should reflect newly consumed position"
     );
 
@@ -197,6 +178,32 @@ async fn execute_scenario(harness: &TestHarness, client: &IggyClient) {
     drop(new_runtime_client);
     observer_client.disconnect().await.unwrap();
     drop(observer_client);
+}
+
+/// The offsets of the group stand at the last initial message.
+async fn assert_initial_offsets(observer_client: &IggyClient, cg_consumer: &Consumer) {
+    let offset_info = observer_client
+        .get_consumer_offset(
+            cg_consumer,
+            &Identifier::named(STREAM_NAME).unwrap(),
+            &Identifier::named(TOPIC_NAME).unwrap(),
+            Some(PARTITION_ID),
+        )
+        .await
+        .expect("Non-member client should be able to query consumer group offset")
+        .expect("Consumer group offset should exist after auto-commit");
+
+    assert_eq!(offset_info.partition_id, PARTITION_ID);
+    assert_eq!(
+        offset_info.current_offset,
+        u64::from(INITIAL_MESSAGES_COUNT - 1),
+        "Current offset should reflect all initial messages"
+    );
+    assert_eq!(
+        offset_info.stored_offset,
+        u64::from(INITIAL_MESSAGES_COUNT - 1),
+        "Stored offset should reflect consumed position"
+    );
 }
 
 async fn produce_messages(client: &IggyClient, start_id: u32, end_id: u32) {

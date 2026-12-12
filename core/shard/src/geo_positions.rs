@@ -60,8 +60,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use consensus::{MetadataHandle, PartitionsHandle};
+use crossfire::RecvError;
 use futures::future::join_all;
-use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::{GenericHeader, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError, IggyTimestamp, is_link_group_name};
 use iggy_object_store::{
     GeoLog, GeoPosition, PositionHolder, PositionsKey, PositionsObject, TierScope, TierScopeToken,
@@ -105,6 +106,8 @@ pub struct GeoPositionSettings {
     pub origin: String,
     /// The origins of the peers whose positions this node reads.
     pub peers: Vec<String>,
+    /// The time between two rounds of every log, the node's
+    /// `[geo] positions_publish_interval`.
     pub publish_interval: Duration,
     /// The shortest time between two rounds of the topics whose groups
     /// stored offsets themselves, `None` when such stores are answered at
@@ -124,8 +127,11 @@ pub struct GeoPositionSettings {
 /// shadow topic of a peer's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalLog {
+    /// The log the topic holds, see [`topic_log`].
     pub log: GeoLog,
+    /// The id of the topic's stream here.
     pub stream_id: usize,
+    /// The id of the topic in its stream here.
     pub topic_id: usize,
     /// `(partition id, namespace, created revision)` of each partition here.
     pub partitions: Vec<(u32, IggyNamespace, u64)>,
@@ -134,17 +140,17 @@ pub struct LocalLog {
 /// The positions of one partition whose primary is on this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionPositions {
-    pub log: GeoLog,
-    pub partition_id: u32,
-    pub namespace: IggyNamespace,
-    pub positions: BTreeMap<PositionHolder, GeoPosition>,
+    pub(crate) log: GeoLog,
+    pub(crate) partition_id: u32,
+    pub(crate) namespace: IggyNamespace,
+    pub(crate) positions: BTreeMap<PositionHolder, GeoPosition>,
 }
 
 /// A shard's answer to a round.
 #[derive(Debug, Clone)]
 pub struct GeoPositionsReport {
-    pub round: u64,
-    pub shard: u16,
+    pub(crate) round: u64,
+    pub(crate) shard: u16,
     /// The partitions the shard leads.
     pub partitions: Vec<PartitionPositions>,
     /// Whether the positions carry commits whose replies the shard holds
@@ -158,7 +164,7 @@ pub struct GeoPositionsReport {
 /// What the store took of a round.
 #[derive(Debug)]
 pub struct FinishedPositionsStore {
-    pub round: u64,
+    pub(crate) round: u64,
     /// The keys it stored, with what each object holds.
     pub stored: Vec<(PositionsKey, LogPositions)>,
     /// The keys whose put failed.
@@ -194,6 +200,7 @@ struct LedPositions {
 /// The positions that a geo peer publishes, for the partitions of one shard.
 #[derive(Debug, Clone, Default)]
 pub struct PeerPositions {
+    /// The `[geo] origin` of the peer that published the positions.
     pub origin: String,
     /// `(namespace, created revision, positions)` of each partition, the
     /// highest of the peer's nodes for each holder.
@@ -269,6 +276,25 @@ struct Round {
     carrying: BTreeSet<u16>,
     /// What the shards reported, once all did and the store task runs.
     found: Option<RoundSummary>,
+}
+
+impl Round {
+    fn take_positions(&mut self) -> (RoundSummary, Vec<PartitionPositions>) {
+        let mut summary = RoundSummary::default();
+        let mut linked = Vec::new();
+        for report in self.reports.iter_mut().filter_map(Option::take) {
+            linked.extend(report.linked);
+            for partition in report.partitions {
+                let _: Option<PartitionPositions> = summary
+                    .logs
+                    .entry(partition.log.clone())
+                    .or_default()
+                    .partitions
+                    .insert(partition.partition_id, partition);
+            }
+        }
+        (summary, linked)
+    }
 }
 
 /// Every log that a topic of this cluster holds, see [`topic_log`], with its
@@ -415,6 +441,7 @@ where
         *state.settings.borrow_mut() = settings.map(Rc::new);
     }
 
+    /// The settings shared by this shard's geo position publishers and readers.
     #[must_use]
     pub fn geo_settings(&self) -> Option<Rc<GeoPositionSettings>> {
         self.geo_positions.settings.borrow().clone()
@@ -499,8 +526,8 @@ where
             .positions_resume_timeout
             .map_or(settings.resume_timeout, |timeout| timeout.get_duration());
         if now >= from.saturating_add(micros(timeout)) {
-            gate.weighed.remove(&namespace);
-            gate.resumed.insert(namespace);
+            let _: Option<BTreeSet<String>> = gate.weighed.remove(&namespace);
+            let _: bool = gate.resumed.insert(namespace);
             return false;
         }
         // No position of a retired peer comes again, so none is waited for.
@@ -519,8 +546,8 @@ where
             })
         };
         if weighed_all && !self.geo_positions.in_flight.borrow().contains(&namespace) {
-            gate.weighed.remove(&namespace);
-            gate.resumed.insert(namespace);
+            let _: Option<BTreeSet<String>> = gate.weighed.remove(&namespace);
+            let _: bool = gate.resumed.insert(namespace);
             return false;
         }
         true
@@ -557,7 +584,7 @@ where
     where
         M: StreamsFrontend,
     {
-        self.geo_settings()?;
+        let _: Rc<GeoPositionSettings> = self.geo_settings()?;
         let (geo, unbound) = self
             .plane
             .partitions()
@@ -581,9 +608,12 @@ where
         }
         if unbound {
             if let Some(sender) = self.senders.get(self.id as usize) {
-                let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::NoteGeoPositions {
-                    namespace,
-                }));
+                // The poll is refused either way, and its retry asks again.
+                let _: Option<()> = sender
+                    .try_send(ShardFrame::lifecycle(LifecycleFrame::NoteGeoPositions {
+                        namespace,
+                    }))
+                    .ok();
             }
             return Some(IggyError::TransientNotAccepted);
         }
@@ -611,7 +641,19 @@ where
                 group: ExternalGroupRead::Missing(_),
                 ..
             } => self.geo_missing_reader_refusal(namespace),
-            _ => read
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::UnboundPollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetOnPrimary { .. }
+            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => read
                 .polling_consumer()
                 .and_then(|consumer| self.geo_position_refusal(namespace, consumer)),
         }
@@ -624,7 +666,7 @@ where
     where
         M: StreamsFrontend,
     {
-        self.geo_settings()?;
+        let _: Rc<GeoPositionSettings> = self.geo_settings()?;
         let geo = self
             .plane
             .partitions()
@@ -738,30 +780,30 @@ where
         let Some(settings) = self.geo_settings() else {
             return;
         };
-        let mut publisher = self.geo_positions.publisher.borrow_mut();
-        if let Some(round) = &publisher.round {
+        let mut round_publisher = self.geo_positions.publisher.borrow_mut();
+        if let Some(round) = &round_publisher.round {
             if now.as_micros() < round.now.as_micros().saturating_add(micros(ROUND_TIMEOUT)) {
                 return;
             }
-            publisher.round = None;
-            publisher.scope = None;
+            round_publisher.round = None;
+            round_publisher.scope = None;
         }
         // Read again before each round of every log, so a changed interval
         // applies within the node's publish interval.
-        if publisher.pacing.every_log_due(now.as_micros()) {
+        if round_publisher.pacing.every_log_due(now.as_micros()) {
             let paces = self.topic_paces(&settings.origin);
-            publisher.pacing.set_paces(paces, now.as_micros());
+            round_publisher.pacing.set_paces(paces, now.as_micros());
         }
-        let Some(RoundStart { scope, skipped }) = publisher.pacing.start(
+        let Some(RoundStart { scope, skipped }) = round_publisher.pacing.start(
             now.as_micros(),
             micros(settings.publish_interval),
             settings.offset_upload_interval.map(micros),
         ) else {
             return;
         };
-        publisher.rounds += 1;
-        let id = publisher.rounds;
-        publisher.round = Some(Round {
+        round_publisher.rounds += 1;
+        let id = round_publisher.rounds;
+        round_publisher.round = Some(Round {
             id,
             now,
             scope: scope.clone(),
@@ -770,7 +812,7 @@ where
             carrying: BTreeSet::new(),
             found: None,
         });
-        drop(publisher);
+        drop(round_publisher);
         for sender in &self.senders {
             if sender
                 .try_send(ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositions {
@@ -829,9 +871,12 @@ where
         let Some(sender) = self.senders.get(usize::from(shard)) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::PeerPositionsListed(
-            Box::new(positions),
-        )));
+        // The next listing hands the positions out again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::PeerPositionsListed(
+                Box::new(positions),
+            )))
+            .ok();
     }
 
     /// Answer a round of shard 0 with the positions of the partitions here,
@@ -839,7 +884,6 @@ where
     /// commits to fold, the shard proposes the folds first and answers once
     /// they ended, so the round stores what the groups committed before it
     /// started.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_report_geo_positions(
         &self,
         round: u64,
@@ -890,15 +934,19 @@ where
     ) {
         let carries_held_commits = self.cover_geo_commits(round, scope, &led.stored);
         if let Some(sender) = self.senders.first() {
-            let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsReported(
-                Box::new(GeoPositionsReport {
-                    round,
-                    shard: self.id,
-                    partitions: led.stored,
-                    carries_held_commits,
-                    linked: led.linked,
-                }),
-            )));
+            // Shard 0 replaces a round that waited `ROUND_TIMEOUT` for a
+            // report.
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsReported(
+                    Box::new(GeoPositionsReport {
+                        round,
+                        shard: self.id,
+                        partitions: led.stored,
+                        linked: led.linked,
+                        carries_held_commits,
+                    }),
+                )))
+                .ok();
         }
     }
 
@@ -993,7 +1041,6 @@ where
 
     /// Fold what the groups of the partition of `namespace` committed, now:
     /// a group poll waits for its bind.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_note_geo_positions(&self, namespace: IggyNamespace)
     where
         B: Clone,
@@ -1043,7 +1090,6 @@ where
     /// published nothing for. Positions that came over the link reach only
     /// the partitions of the logs of `geo_link` topics that they cover, and
     /// those from a store only the partitions of the logs of `geo` topics.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_peer_positions_listed(&self, found: PeerPositions)
     where
         B: Clone,
@@ -1122,7 +1168,8 @@ where
         {
             let mut gate = self.geo_positions.gate.borrow_mut();
             for namespace in weighed {
-                gate.weighed
+                let _: bool = gate
+                    .weighed
                     .entry(namespace)
                     .or_default()
                     .insert(found.origin.clone());
@@ -1152,7 +1199,7 @@ where
             let logs: Vec<LocalLog> = if linked {
                 link_logs(inner, &settings.origin, own_cluster_uid)
                     .into_iter()
-                    .map(|linked| linked.local)
+                    .map(|log| log.local)
                     .collect()
             } else {
                 local_logs(inner, &settings.origin)
@@ -1182,7 +1229,6 @@ where
     ///
     /// `then` goes to this shard's pump once every partition's replies came
     /// or timed out, at once when there was nothing to propose.
-    #[allow(clippy::future_not_send)]
     async fn propose_geo_commands(&self, proposals: Vec<GeoProposal>, then: Option<ShardFrame>)
     where
         B: Clone,
@@ -1223,7 +1269,7 @@ where
             if requests.is_empty() {
                 continue;
             }
-            self.geo_positions.in_flight.borrow_mut().insert(namespace);
+            let _: bool = self.geo_positions.in_flight.borrow_mut().insert(namespace);
             let mut replies = Vec::with_capacity(requests.len());
             for request in requests {
                 let (reply, receiver) = channel(1);
@@ -1239,9 +1285,12 @@ where
             // supplies its own executor.
             self.bus.spawn(async move {
                 for receiver in replies {
-                    let _ = bus_timeout(&bus, COMMAND_REPLY_TIMEOUT, receiver.recv()).await;
+                    // Only the wait matters: a reply, a closed channel and a
+                    // timeout all end it.
+                    let _: Option<Result<Option<Message<GenericHeader>>, RecvError>> =
+                        bus_timeout(&bus, COMMAND_REPLY_TIMEOUT, receiver.recv()).await;
                 }
-                in_flight.borrow_mut().remove(&namespace);
+                let _: bool = in_flight.borrow_mut().remove(&namespace);
                 release(&remaining, &then, own.as_ref());
             });
         }
@@ -1250,45 +1299,36 @@ where
 
     /// Take a shard's answer to a round. With the last one, store the
     /// objects whose positions changed.
-    pub(crate) fn on_geo_positions_reported(&self, report: GeoPositionsReport)
+    pub(crate) fn on_geo_positions_reported(&self, shard_report: GeoPositionsReport)
     where
         M: RestorableMetadataStm,
     {
         let mut publisher = self.geo_positions.publisher.borrow_mut();
-        let Some(round) = publisher
+        let Some(reporting_round) = publisher
             .round
             .as_mut()
-            .filter(|round| round.id == report.round && round.found.is_none())
+            .filter(|round| round.id == shard_report.round && round.found.is_none())
         else {
             return;
         };
-        let Some(answer) = round.reports.get_mut(usize::from(report.shard)) else {
+        let Some(answer) = reporting_round
+            .reports
+            .get_mut(usize::from(shard_report.shard))
+        else {
             return;
         };
-        if report.carries_held_commits {
-            round.carrying.insert(report.shard);
+        if shard_report.carries_held_commits {
+            let _: bool = reporting_round.carrying.insert(shard_report.shard);
         }
-        *answer = Some(report);
-        if round.reports.iter().any(Option::is_none) {
+        *answer = Some(shard_report);
+        if reporting_round.reports.iter().any(Option::is_none) {
             return;
         }
-        let mut summary = RoundSummary::default();
-        let mut linked = Vec::new();
-        for report in round.reports.iter_mut().filter_map(Option::take) {
-            linked.extend(report.linked);
-            for partition in report.partitions {
-                summary
-                    .logs
-                    .entry(partition.log.clone())
-                    .or_default()
-                    .partitions
-                    .insert(partition.partition_id, partition);
-            }
-        }
-        let round_id = round.id;
-        let now = round.now;
-        let every_log = round.scope.is_none();
-        let skipped = std::mem::take(&mut round.skipped);
+        let (summary, linked) = reporting_round.take_positions();
+        let round_id = reporting_round.id;
+        let now = reporting_round.now;
+        let every_log = reporting_round.scope.is_none();
+        let skipped = std::mem::take(&mut reporting_round.skipped);
         let replica = self.partition_consensus.self_replica_id;
         let settings = self.geo_settings();
         let own_cluster_uid = self.own_cluster_uid();
@@ -1299,14 +1339,14 @@ where
                     let mut skipped_logs = BTreeSet::new();
                     for local in local_logs(inner, &settings.origin) {
                         if skipped.contains(&(local.stream_id, local.topic_id)) {
-                            skipped_logs.insert(local.log.clone());
+                            let _: bool = skipped_logs.insert(local.log.clone());
                         }
-                        held.insert(local.log);
+                        let _: bool = held.insert(local.log);
                     }
                     let held_links: BTreeSet<LinkLog> =
                         link_logs(inner, &settings.origin, own_cluster_uid)
                             .into_iter()
-                            .map(|linked| linked.link)
+                            .map(|log| log.link)
                             .collect();
                     (held, skipped_logs, held_links)
                 })
@@ -1384,15 +1424,15 @@ where
         publisher.scope = None;
         for (key, positions) in finished.stored {
             self.metrics.record_positions_stored(true);
-            publisher.seen.insert(key.log.clone());
-            publisher.stored.insert(key, positions);
+            let _: bool = publisher.seen.insert(key.log.clone());
+            let _: Option<LogPositions> = publisher.stored.insert(key, positions);
         }
         for _ in &finished.failed {
             self.metrics.record_positions_stored(false);
         }
         for key in finished.deleted {
-            publisher.seen.remove(&key.log);
-            publisher.stored.remove(&key);
+            let _: bool = publisher.seen.remove(&key.log);
+            let _: Option<LogPositions> = publisher.stored.remove(&key);
         }
         let replica = self.partition_consensus.self_replica_id;
         let summary = round.found.unwrap_or_default();
@@ -1420,12 +1460,16 @@ where
         drop(publisher);
         for shard in round.carrying {
             if let Some(sender) = self.senders.get(usize::from(shard)) {
-                let _ = sender.try_send(ShardFrame::lifecycle(
-                    LifecycleFrame::GeoPositionsPublished {
-                        round: round.id,
-                        stored: stored.clone(),
-                    },
-                ));
+                // The commits stay held: a later round covers them again, and
+                // the hold timeout answers them at the latest.
+                let _: Option<()> = sender
+                    .try_send(ShardFrame::lifecycle(
+                        LifecycleFrame::GeoPositionsPublished {
+                            round: round.id,
+                            stored: stored.clone(),
+                        },
+                    ))
+                    .ok();
             }
         }
         self.start_geo_positions_round(now);
@@ -1453,7 +1497,9 @@ fn release(
     if remaining.get() == 0
         && let (Some(frame), Some(sender)) = (then.borrow_mut().take(), own)
     {
-        let _ = sender.try_send(frame);
+        // Only a round's report waits here: shard 0 replaces a round that
+        // waited `ROUND_TIMEOUT` for it.
+        let _: Option<()> = sender.try_send(frame).ok();
     }
 }
 
@@ -1517,7 +1563,8 @@ fn link_round(
             continue;
         };
         if let Some(positions) = round.get_mut(*link) {
-            positions.insert(partition.partition_id, partition.positions);
+            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                positions.insert(partition.partition_id, partition.positions);
         }
     }
     round
@@ -1533,10 +1580,6 @@ fn holds(stored: Option<&LogPositions>, found: &LogRound) -> bool {
 
 /// Store the objects of a round whose positions changed and delete those of
 /// logs this cluster no longer holds, then hand the outcome to shard 0.
-#[allow(
-    clippy::future_not_send,
-    reason = "the task runs on shard 0, which owns the store"
-)]
 async fn store_positions(
     objects: Rc<dyn TopicObjects>,
     sender: TaggedSender,
@@ -1593,9 +1636,12 @@ async fn store_positions(
             finished.deleted.push(key);
         }
     }
-    let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsStored(
-        Box::new(finished),
-    )));
+    // Shard 0 replaces a round that waited `ROUND_TIMEOUT` for its store.
+    let _: Option<()> = sender
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsStored(
+            Box::new(finished),
+        )))
+        .ok();
 }
 
 fn micros(duration: Duration) -> u64 {

@@ -245,7 +245,7 @@ pub fn preflight(config: &ExternalAuthConfig) -> Result<(), crate::server_error:
     // Build a throwaway client to verify system TLS roots are loadable.
     // Each shard thread builds its own later; this catches the failure at
     // boot instead of panicking on the first callout.
-    build_http_client()
+    let _: cyper::Client = build_http_client()
         .map_err(|reason| crate::server_error::ServerError::ExternalAuthClient { reason })?;
     Ok(())
 }
@@ -455,6 +455,13 @@ fn check_account_policy(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on and drops the values that \
+              it does not check with `let _`"
+)]
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{TestMux, create_reader_request, prepare_message};

@@ -22,7 +22,11 @@
 //! need to hand-build wire bytes `kafka_protocol`'s spec-correct encoder cannot produce
 //! (legacy/malformed/version-boundary shapes) and to read gateway response bytes back out at
 //! the primitive level, independent of whichever crate encoded them.
-#![allow(dead_code, clippy::cast_sign_loss, clippy::missing_const_for_fn)]
+#![allow(
+    dead_code,
+    reason = "each test target includes this file through `#[path]` and uses only part of it, \
+              and an `expect` is unfulfilled in a target that uses all of it"
+)]
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -33,7 +37,7 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(bytes: Bytes) -> Self {
+    pub const fn new(bytes: Bytes) -> Self {
         Self { bytes }
     }
 
@@ -91,7 +95,7 @@ impl Decoder {
         if len < 0 {
             return Ok(None);
         }
-        let len = len as usize;
+        let len = usize::try_from(len).map_err(|e| e.to_string())?;
         self.ensure(len)?;
         let s = std::str::from_utf8(&self.bytes.chunk()[..len])
             .map_err(|e| e.to_string())?
@@ -121,7 +125,7 @@ impl Decoder {
         if len < 0 {
             return Ok(None);
         }
-        let len = len as usize;
+        let len = usize::try_from(len).map_err(|e| e.to_string())?;
         self.ensure(len)?;
         Ok(Some(self.bytes.copy_to_bytes(len)))
     }

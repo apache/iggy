@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::dispatch::test_support::{
     FIRST_BOOT, SpyBus, create_one_partition, create_reader_request, prepare_message, test_shard,

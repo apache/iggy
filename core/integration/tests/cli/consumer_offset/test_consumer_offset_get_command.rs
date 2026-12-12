@@ -41,7 +41,7 @@ struct TestConsumerOffsetGetCmd {
 }
 
 impl TestConsumerOffsetGetCmd {
-    fn new(
+    const fn new(
         consumer_id: u32,
         consumer_name: String,
         stream_name: String,
@@ -71,14 +71,14 @@ impl TestConsumerOffsetGetCmd {
 
         // Use actual stream ID if available, otherwise use stream name as fallback
         if let Some(stream_id) = self.actual_stream_id {
-            command.push(format!("{}", stream_id));
+            command.push(format!("{stream_id}"));
         } else {
             command.push(self.stream_name.clone());
         }
 
         // Use actual topic ID if available, otherwise use topic name as fallback
         if let Some(topic_id) = self.actual_topic_id {
-            command.push(format!("{}", topic_id));
+            command.push(format!("{topic_id}"));
         } else {
             command.push(self.topic_name.clone());
         }
@@ -161,17 +161,14 @@ impl IggyCmdTestCase for TestConsumerOffsetGetCmd {
             TestConsumerId::Named => self.consumer_name.clone(),
         };
 
-        let stream_id = if let Some(stream_id) = self.actual_stream_id {
-            format!("{}", stream_id)
-        } else {
-            self.stream_name.clone()
-        };
+        let stream_id = self.actual_stream_id.map_or_else(
+            || self.stream_name.clone(),
+            |stream_id| format!("{stream_id}"),
+        );
 
-        let topic_id = if let Some(topic_id) = self.actual_topic_id {
-            format!("{}", topic_id)
-        } else {
-            self.topic_name.clone()
-        };
+        let topic_id = self
+            .actual_topic_id
+            .map_or_else(|| self.topic_name.clone(), |topic_id| format!("{topic_id}"));
 
         let message = format!(
             "Executing get consumer offset for consumer with ID: {} for stream with ID: {} and topic with ID: {} and partition with ID: {}",
@@ -231,10 +228,10 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-offset", "get", "--help"],
             format!(
                 r#"Retrieve the offset of a consumer for a given partition from the server
@@ -291,16 +288,16 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
     iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
+        .execute_test_for_help_command(&TestHelpCmd::new(
             vec!["consumer-offset", "get", "-h"],
             format!(
                 r#"Retrieve the offset of a consumer for a given partition from the server
@@ -320,5 +317,5 @@ Options:
 "#,
             ),
         ))
-        .await;
+        ;
 }

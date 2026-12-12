@@ -43,27 +43,32 @@ pub const MAX_CLIENT_NETWORKS: usize = 16;
 /// Kafka's four listener security protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecurityProtocol {
+    /// `PLAINTEXT`: plain TCP, no authentication.
     Plaintext,
+    /// `SSL`: TLS, and a client certificate names the principal when the listener demands one.
     Ssl,
+    /// `SASL_PLAINTEXT`: plain TCP, SASL names the principal.
     SaslPlaintext,
+    /// `SASL_SSL`: TLS, SASL names the principal.
     SaslSsl,
 }
 
 impl SecurityProtocol {
-    pub const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Plaintext,
         Self::Ssl,
         Self::SaslPlaintext,
         Self::SaslSsl,
     ];
 
+    /// Whether the listener speaks TLS.
     #[must_use]
     pub const fn uses_tls(self) -> bool {
         matches!(self, Self::Ssl | Self::SaslSsl)
     }
 
     #[must_use]
-    pub const fn uses_sasl(self) -> bool {
+    pub(crate) const fn uses_sasl(self) -> bool {
         matches!(self, Self::SaslPlaintext | Self::SaslSsl)
     }
 
@@ -78,7 +83,7 @@ impl SecurityProtocol {
     }
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Plaintext => "PLAINTEXT",
             Self::Ssl => "SSL",
@@ -115,6 +120,7 @@ impl fmt::Display for SecurityProtocol {
 /// One listener: where it binds and what it tells clients to connect back to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerConfig {
+    /// The security protocol of the listener.
     pub protocol: SecurityProtocol,
     /// `host:port` to bind. Must parse as a socket address.
     pub bind_addr: String,
@@ -125,6 +131,8 @@ pub struct ListenerConfig {
 }
 
 impl ListenerConfig {
+    /// A `protocol` listener on `bind_addr` (`host:port`). It advertises the address it binds,
+    /// so a wildcard `bind_addr` needs [`Self::with_advertised`].
     #[must_use]
     pub fn new(protocol: SecurityProtocol, bind_addr: impl Into<String>) -> Self {
         Self {
@@ -135,6 +143,7 @@ impl ListenerConfig {
         }
     }
 
+    /// Advertises `host` and `port` in Metadata instead of the bound address.
     #[must_use]
     pub fn with_advertised(mut self, host: impl Into<String>, port: u16) -> Self {
         self.advertised_host = Some(host.into());
@@ -238,10 +247,10 @@ pub fn apply_advertised_listeners(listeners: &mut [ListenerConfig], raw: &str) -
 /// listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerEntry {
-    pub node_id: u16,
-    pub protocol: Option<SecurityProtocol>,
-    pub host: String,
-    pub port: u16,
+    pub(crate) node_id: u16,
+    pub(crate) protocol: Option<SecurityProtocol>,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 impl BrokerEntry {
@@ -410,9 +419,9 @@ pub struct ClientNetworkBroker {
 /// the other gateways as Metadata lists them.
 #[derive(Debug, Clone)]
 pub struct NetworkEndpoints {
-    pub network: IpNet,
-    pub broker: BrokerAdvertise,
-    pub brokers: Arc<Brokers>,
+    pub(crate) network: IpNet,
+    pub(crate) broker: BrokerAdvertise,
+    pub(crate) brokers: Arc<Brokers>,
 }
 
 /// Parses [`BROKERS_BY_CLIENT_CIDR`]: `cidr@id@host:port` or `cidr@id@PROTOCOL://host:port`,

@@ -23,7 +23,6 @@ use crate::{metadata_bootstrap, storage_identity, tiered_storage};
 use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use iggy_common::StorageIncarnation;
 use iggy_object_store::{FsStore, IdentityRead, StoreIdentity};
-use metadata::ReplicaIdentity;
 use metadata::impls::recovery::inspect_recovery;
 use metadata::stm::cluster::ClusterState;
 use metadata::stm::snapshot::Snapshot;
@@ -43,19 +42,14 @@ pub async fn storage_preflight(replica_id: Option<u8>) -> Result<String, ServerE
         record.restore_formation(&mut config)?;
     }
     let topology = resolve_tcp_topology(&config, replica_id, admission)?;
-    let identity = ReplicaIdentity {
-        cluster: topology.cluster_id,
-        replica_id: topology.self_replica_id,
-        replica_count: topology.replica_count,
-    };
-    let disk = storage_identity::load(&path, identity.cluster, identity.replica_id)
+    let disk = storage_identity::load(&path, topology.cluster_id, topology.self_replica_id)
         .await?
         .map_or(StorageIncarnation::UNBOUND, |record| {
             record.storage_incarnation
         });
-    let bootstrap = metadata_bootstrap::load(&path, identity.cluster, identity.replica_id).await?;
-    let recovery_identity =
-        metadata_recovery_identity(identity, disk, bootstrap, topology.admission.as_ref())?;
+    let bootstrap =
+        metadata_bootstrap::load(&path, topology.cluster_id, topology.self_replica_id).await?;
+    let recovery_identity = metadata_recovery_identity(&topology, disk, bootstrap)?;
     let inspection = inspect_recovery(&path, recovery_identity, config.metadata.journal_slots)
         .await
         .map_err(ServerError::MetadataRecovery)?;
@@ -67,14 +61,14 @@ pub async fn storage_preflight(replica_id: Option<u8>) -> Result<String, ServerE
     {
         if let Some(formed) = cluster
             .static_roster_size()
-            .filter(|formed| *formed != usize::from(identity.replica_count))
+            .filter(|formed| *formed != usize::from(topology.replica_count))
         {
             return Err(ServerError::StaticRosterChanged {
-                configured: identity.replica_count,
+                configured: topology.replica_count,
                 formed,
             });
         }
-        check_disk_binding(cluster, identity.replica_id, disk, &path)?;
+        check_disk_binding(cluster, topology.self_replica_id, disk, &path)?;
     }
 
     let available =
@@ -95,12 +89,15 @@ pub async fn storage_preflight(replica_id: Option<u8>) -> Result<String, ServerE
         {
             "not configured"
         }
-        _ => "unverified",
+        TieredStorageBackend::None
+        | TieredStorageBackend::S3
+        | TieredStorageBackend::Gcs
+        | TieredStorageBackend::MockS3 => "unverified",
     };
     let checkpoint = snapshot.as_ref().map_or(0, Snapshot::sequence_number);
     Ok(format!(
         "Local metadata preflight passed. Replica {}, storage marker {}, checkpoint op {checkpoint}, available bytes {available}, external-store authority {external}.",
-        identity.replica_id,
+        topology.self_replica_id,
         String::from_utf8_lossy(marker).trim_end(),
     ))
 }
@@ -164,9 +161,9 @@ mod tests {
         let old_disk = StorageIncarnation::from(11);
         let new_disk = StorageIncarnation::from(12);
         let path = Path::new("replica");
-        cluster.static_bindings.insert(1, old_disk);
+        let _: Option<StorageIncarnation> = cluster.static_bindings.insert(1, old_disk);
         check_disk_binding(&cluster, 1, old_disk, path).unwrap();
-        cluster.admissions.insert(
+        let _: Option<AdmissionRecord> = cluster.admissions.insert(
             20,
             AdmissionRecord {
                 operation_id: 20,

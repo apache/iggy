@@ -200,7 +200,6 @@ impl RemoteObjects for KeysRead {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn publish(store: &MemoryStore, manifest: &PartitionManifest) {
     store
         .put(

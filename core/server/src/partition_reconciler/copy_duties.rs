@@ -21,6 +21,8 @@ use metadata::stm::cluster::{MovePhase, MoveRecord, node_mask};
 /// partition move.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SourceCopyDuty {
+    /// The node owes the move nothing: the move is not confirmed, the node
+    /// is no source-only node of it, or it reported its release already.
     None,
     /// A target node has not witnessed its copy yet, so this copy may be the
     /// one that still holds the history.

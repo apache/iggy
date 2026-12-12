@@ -253,7 +253,7 @@ pub async fn leader_and_follower(harness: &TestHarness) -> (usize, usize) {
 
 /// Repeat `request` while the follower answers 503, which it does until it
 /// can resolve the primary from its own view; bounded by the shared warmup
-/// budget, as cluster_metadata_vsr does. A 503 is the retry-safe class: the
+/// budget, as `cluster_metadata_vsr` does. A 503 is the retry-safe class: the
 /// request provably never entered a pipeline.
 pub async fn until_primary_resolved<F, Fut>(request: F) -> Response
 where

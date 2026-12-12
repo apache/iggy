@@ -58,44 +58,12 @@ pub(super) fn record_summary(
     view: Option<&NodeView>,
     stats: &[LogStats],
 ) -> Option<String> {
-    let producers = [
-        (TOPIC_NAME, &outcomes.producers),
-        (HISTORY_TOPIC_NAME, &outcomes.history_producers),
-    ];
-    for (topic, producers) in producers {
-        for producer in producers {
-            report
-                .record(
-                    "producer",
-                    json!({
-                        "topic": topic,
-                        "producer": producer.producer,
-                        "partition": producer.partition,
-                        "acked_batches": producer.acked_batches,
-                        "resent_batches": producer.resent_batches,
-                        "measured_batches": producer.measured_latencies.len(),
-                        "retried_batches": producer
-                            .attempts
-                            .iter()
-                            .filter(|&&batch_attempts| batch_attempts > 1)
-                            .count(),
-                        "unconfirmed_batches": producer
-                            .acked_batches
-                            .saturating_sub(producer.confirmations.len() as u64),
-                        "longest_wait_secs": producer.longest_wait.as_secs_f64(),
-                        "achieved_rate": producer.achieved_rate(),
-                        "target_rate": producer.target_rate,
-                        "errors": producer.errors.counts,
-                    }),
-                )
-                .expect("write producer outcome");
-        }
-    }
+    record_producers(report, outcomes);
     for consumer in &outcomes.consumers {
         report
             .record(
                 "consumer",
-                json!({
+                &json!({
                     "name": consumer.name,
                     "deliveries": consumer.deliveries,
                     "joins": consumer.churn.as_ref().map(|churn| churn.joins),
@@ -110,7 +78,7 @@ pub(super) fn record_summary(
         report
             .record(
                 "reader",
-                json!({
+                &json!({
                     "name": reader.name,
                     "received": received.ids.len(),
                     "redelivered": received.deliveries - received.ids.len(),
@@ -122,7 +90,7 @@ pub(super) fn record_summary(
         report
             .record(
                 "log",
-                json!({
+                &json!({
                     "topic": stats.topic,
                     "messages": stats.messages,
                     "duplicates": stats.duplicates,
@@ -151,7 +119,7 @@ pub(super) fn record_summary(
     report
         .record(
             "summary",
-            json!({
+            &json!({
                 "kills": faults.kills, "leader_kills": faults.leader_kills,
                 "stops": faults.stops, "pauses": faults.pauses,
                 "isolations": faults.isolations, "outages": faults.outages,
@@ -169,6 +137,43 @@ pub(super) fn record_summary(
     target_rate.map(|target| {
         format!("main-topic producers achieved {achieved_rate:.0} of {target} messages/s")
     })
+}
+
+/// Records the outcome of every producer of both topics.
+fn record_producers(report: &mut Report, outcomes: &Outcomes) {
+    let producers = [
+        (TOPIC_NAME, &outcomes.producers),
+        (HISTORY_TOPIC_NAME, &outcomes.history_producers),
+    ];
+    for (topic, producers) in producers {
+        for producer in producers {
+            report
+                .record(
+                    "producer",
+                    &json!({
+                        "topic": topic,
+                        "producer": producer.producer,
+                        "partition": producer.partition,
+                        "acked_batches": producer.acked_batches,
+                        "resent_batches": producer.resent_batches,
+                        "measured_batches": producer.measured_latencies.len(),
+                        "retried_batches": producer
+                            .attempts
+                            .iter()
+                            .filter(|&&batch_attempts| batch_attempts > 1)
+                            .count(),
+                        "unconfirmed_batches": producer
+                            .acked_batches
+                            .saturating_sub(producer.confirmations.len() as u64),
+                        "longest_wait_secs": producer.longest_wait.as_secs_f64(),
+                        "achieved_rate": producer.achieved_rate(),
+                        "target_rate": producer.target_rate,
+                        "errors": producer.errors.counts,
+                    }),
+                )
+                .expect("write producer outcome");
+        }
+    }
 }
 
 pub(super) fn run_metadata(config: &ChaosConfig) -> serde_json::Value {
@@ -217,9 +222,9 @@ pub(super) fn run_metadata(config: &ChaosConfig) -> serde_json::Value {
         "host": {
             "os": System::name().ok(), "os_version": System::os_version().ok(),
             "kernel": System::kernel_version().ok(), "arch": std::env::consts::ARCH,
-            "cpu": system.cpus().first().map(|cpu| cpu.brand()),
+            "cpu": system.cpus().first().map(sysinfo::Cpu::brand),
             "logical_cpus": system.cpus().len(),
-            "available_parallelism": std::thread::available_parallelism().ok().map(|count| count.get()),
+            "available_parallelism": std::thread::available_parallelism().ok().map(std::num::NonZero::get),
             "total_memory_bytes": system.total_memory(),
             "available_memory_bytes": system.available_memory(),
         },
@@ -232,7 +237,7 @@ fn server_binary_metadata() -> serde_json::Value {
     let fingerprint = || -> std::io::Result<String> {
         let mut file = File::open(&path)?;
         let mut digest = Context::new(&SHA256);
-        let mut buffer = [0; DIGEST_BUFFER_SIZE];
+        let mut buffer = vec![0; DIGEST_BUFFER_SIZE];
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
@@ -254,7 +259,7 @@ pub(super) fn report_nodes(harness: &TestHarness, report: &mut Report, event: &s
         report
             .record(
                 event,
-                json!({
+                &json!({
                     "node": node, "pid": server.pid(), "running": server.is_running(),
                     "data_path": data_path,
                     "effective_config_path": data_path.join("runtime/current_config.toml"),

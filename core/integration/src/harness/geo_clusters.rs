@@ -73,6 +73,7 @@ use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::time::sleep;
 
+use crate::harness::ServerHandle;
 use crate::harness::config::TestServerConfig;
 use crate::harness::error::TestBinaryError;
 use crate::harness::link_relay::LinkRelay;
@@ -123,11 +124,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// One of the two clusters of a [`GeoClusterPair`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeoSide {
+    /// The first cluster, which starts first.
     A,
+    /// The second cluster.
     B,
 }
 
 impl GeoSide {
+    /// Both sides, A first.
     pub const BOTH: [Self; 2] = [Self::A, Self::B];
 
     /// The other cluster, which reads this one's bucket.
@@ -163,11 +167,13 @@ pub enum PeerAccess {
 }
 
 impl PeerAccess {
+    /// Whether the cluster can dial its peer over a geo link.
     #[must_use]
     pub const fn has_link(self) -> bool {
         matches!(self, Self::StoreAndLink | Self::Link)
     }
 
+    /// Whether the cluster can read its peer's bucket.
     #[must_use]
     pub const fn has_store(self) -> bool {
         matches!(self, Self::Store | Self::StoreAndLink)
@@ -473,6 +479,7 @@ pub struct GeoClusterPair {
 }
 
 impl GeoClusterPair {
+    /// A builder with its defaults. Nothing starts until [`Self::start`].
     #[must_use]
     pub fn builder() -> GeoClusterPairBuilder {
         GeoClusterPairBuilder::default()
@@ -500,27 +507,31 @@ impl GeoClusterPair {
                     .harness
                     .all_servers()
                     .iter()
-                    .map(|server| server.tcp_addr())
+                    .map(ServerHandle::tcp_addr)
                     .collect();
                 relay.aim(&targets);
             }
         }
     }
 
+    /// The cluster of `side`.
     #[must_use]
     pub const fn cluster(&self, side: GeoSide) -> &GeoCluster {
         &self.clusters[side.index()]
     }
 
+    /// The cluster of `side`, to stop, start or reconfigure it.
     pub const fn cluster_mut(&mut self, side: GeoSide) -> &mut GeoCluster {
         &mut self.clusters[side.index()]
     }
 
+    /// Cluster A.
     #[must_use]
     pub const fn a(&self) -> &GeoCluster {
         self.cluster(GeoSide::A)
     }
 
+    /// Cluster B.
     #[must_use]
     pub const fn b(&self) -> &GeoCluster {
         self.cluster(GeoSide::B)
@@ -601,6 +612,7 @@ impl GeoCluster {
         &self.peer_origin
     }
 
+    /// The `[geo] mode` of this cluster.
     #[must_use]
     pub const fn geo_mode(&self) -> GeoMode {
         self.geo_mode
@@ -633,11 +645,13 @@ impl GeoCluster {
         self.peer_mirror.as_ref()
     }
 
+    /// The harness of the nodes of this cluster.
     #[must_use]
     pub const fn harness(&self) -> &TestHarness {
         &self.harness
     }
 
+    /// The harness of the nodes of this cluster, to reach a node or a client.
     pub const fn harness_mut(&mut self) -> &mut TestHarness {
         &mut self.harness
     }
@@ -761,7 +775,7 @@ impl Bucket {
             path: path.to_owned(),
             source,
         })?;
-        let layout = KeyLayout::new(BUCKET_PREFIX).map_err(store_error)?;
+        let layout = KeyLayout::new(BUCKET_PREFIX).map_err(|error| store_error(&error))?;
         Ok(Self {
             path: path.to_owned(),
             layout,
@@ -774,6 +788,8 @@ impl Bucket {
         &self.path
     }
 
+    /// The key layout of the bucket, under the prefix that every cluster of
+    /// the pair writes.
     #[must_use]
     pub const fn layout(&self) -> &KeyLayout {
         &self.layout
@@ -789,7 +805,7 @@ impl Bucket {
         let read =
             on_compio(move || async move { StoreIdentity::read(&reader(&path), &layout).await })
                 .await?
-                .map_err(store_error)?;
+                .map_err(|error| store_error(&error))?;
         match read {
             IdentityRead::Found(identity) => Ok(Some(identity.cluster_uid)),
             IdentityRead::Missing => Ok(None),
@@ -826,7 +842,7 @@ impl Bucket {
             Ok(objects)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// Every object of consumer group positions in the bucket.
@@ -853,7 +869,7 @@ impl Bucket {
             Ok(objects)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// Every partition manifest in the bucket.
@@ -873,7 +889,10 @@ impl Bucket {
         &self,
         origin: &str,
     ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
-        let layout = self.layout.peer_copy_root(origin).map_err(store_error)?;
+        let layout = self
+            .layout
+            .peer_copy_root(origin)
+            .map_err(|error| store_error(&error))?;
         let path = self.path.clone();
         on_compio(move || async move {
             let store = reader(&path);
@@ -900,7 +919,7 @@ impl Bucket {
             Ok(manifests)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// Every manifest that `layout` builds the key of in the bucket.
@@ -927,7 +946,7 @@ impl Bucket {
             Ok(manifests)
         })
         .await?
-        .map_err(store_error)
+        .map_err(|error| store_error(&error))
     }
 
     /// The body of the object under `key`, `None` when there is none.
@@ -938,7 +957,7 @@ impl Bucket {
         let (path, key) = (self.path.clone(), key.to_owned());
         on_compio(move || async move { read_current(&reader(&path), &key).await })
             .await?
-            .map_err(store_error)
+            .map_err(|error| store_error(&error))
     }
 
     /// The bytes of every file in the bucket but scratch files and other
@@ -993,10 +1012,20 @@ impl Bucket {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BucketEvent {
     /// A file or directory was opened.
-    Read { at: Instant, paths: Vec<PathBuf> },
+    Read {
+        /// When the watch got the event.
+        at: Instant,
+        /// The paths that the event names.
+        paths: Vec<PathBuf>,
+    },
     /// Anything else: a create, a write, a rename, a delete, a change of
     /// metadata, or events the watch lost.
-    Change { kind: String, paths: Vec<PathBuf> },
+    Change {
+        /// What happened, as the watch describes it.
+        kind: String,
+        /// The paths that the event names.
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// Records every read and every change under a bucket while it lives. A
@@ -1025,10 +1054,10 @@ impl BucketWatch {
             };
             lock(&recorded).push(event);
         })
-        .map_err(watch_error)?;
+        .map_err(|error| watch_error(&error))?;
         watcher
             .watch(root, RecursiveMode::Recursive)
-            .map_err(watch_error)?;
+            .map_err(|error| watch_error(&error))?;
         Ok(Self {
             events,
             _watcher: watcher,
@@ -1112,7 +1141,12 @@ impl From<Event> for BucketEvent {
                 at: Instant::now(),
                 paths: event.paths,
             },
-            kind => Self::Change {
+            kind @ (EventKind::Any
+            | EventKind::Access(_)
+            | EventKind::Create(_)
+            | EventKind::Modify(_)
+            | EventKind::Remove(_)
+            | EventKind::Other) => Self::Change {
                 kind: if lost {
                     "events lost".to_owned()
                 } else {
@@ -1124,10 +1158,11 @@ impl From<Event> for BucketEvent {
     }
 }
 
-/// A copy of a bucket that a thread keeps in step with it while it lives,
-/// which one cluster reads in place of its peer's bucket. The cluster that
-/// owns the bucket reads it too, for its own sweeps and rewrites, so a watch
-/// on the bucket cannot tell whose reads it saw. A watch on the mirror can.
+/// A copy of a bucket that a thread keeps in step with it while it lives.
+///
+/// One cluster reads it in place of its peer's bucket. The cluster that owns
+/// the bucket reads it too, for its own sweeps and rewrites, so a watch on the
+/// bucket cannot tell whose reads it saw. A watch on the mirror can.
 ///
 /// Every `MIRROR_INTERVAL` the thread copies each file that is new or was
 /// replaced, through a scratch file that it renames over the copy, and
@@ -1144,6 +1179,7 @@ pub struct BucketMirror {
 /// A file a [`BucketMirror`] copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorCopy {
+    /// When the copy was renamed into place.
     pub at: Instant,
     /// The path of the copy under the mirror.
     pub path: PathBuf,
@@ -1161,7 +1197,7 @@ impl BucketMirror {
         })?;
         let stop = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(Mutex::new(Vec::new()));
-        let mut step = MirrorStep {
+        let mut mirror_step = MirrorStep {
             bucket: bucket.to_owned(),
             mirror: path.to_owned(),
             copies: Arc::clone(&copies),
@@ -1175,7 +1211,7 @@ impl BucketMirror {
             .name("geo-bucket-mirror".to_owned())
             .spawn(move || {
                 while !stopped.load(Ordering::Acquire) {
-                    step.run();
+                    mirror_step.run();
                     finished.fetch_add(1, Ordering::Release);
                     thread::sleep(MIRROR_INTERVAL);
                 }
@@ -1337,13 +1373,13 @@ fn lock(events: &Mutex<Vec<BucketEvent>>) -> MutexGuard<'_, Vec<BucketEvent>> {
     events.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn watch_error(error: notify::Error) -> TestBinaryError {
+fn watch_error(error: &notify::Error) -> TestBinaryError {
     TestBinaryError::InvalidState {
         message: format!("cannot watch the bucket: {error}"),
     }
 }
 
-fn store_error(error: ObjectStoreError) -> TestBinaryError {
+fn store_error(error: &ObjectStoreError) -> TestBinaryError {
     TestBinaryError::InvalidState {
         message: format!("cannot read the bucket: {error}"),
     }

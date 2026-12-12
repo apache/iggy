@@ -301,7 +301,6 @@ async fn given_a_store_that_resolves_after_its_frontier_wait_when_an_offset_read
 /// store kept the lane of the old id, so a read of the new one ran beside
 /// it.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_group_created_again_during_the_frontier_wait_of_a_store_when_its_offset_is_read_should_hold_the_read_until_the_store_ends()
  {
     const STORE_REQUEST: u64 = 1;
@@ -481,7 +480,6 @@ async fn given_a_store_that_resolves_behind_a_request_of_its_lane_when_its_front
 /// store. The store then took the free lane and reached the owner before
 /// the older read.
 #[compio::test]
-#[allow(clippy::too_many_lines)]
 async fn given_a_store_that_resolves_to_the_lane_of_an_older_queued_read_when_its_frontier_wait_ends_should_refuse_it()
  {
     const READ_REQUEST: u64 = 1;
@@ -609,9 +607,11 @@ async fn given_a_frontier_wait_in_vain_when_the_connection_retries_on_a_new_drai
         enqueue_client_request(
             &bus,
             &shard_handle,
-            &sessions,
-            &server_config,
-            &queues,
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &queues,
+            },
             &active,
             ROOT_TRANSPORT,
             root_offset_store(request, plain_consumer(), frontier.get() + 1),
@@ -786,6 +786,17 @@ async fn given_a_fetch_when_resolving_progress_should_take_the_lane_of_each_part
             progress_keys(&shard, &root_fetch(1, auto_commit, &targets)),
             takes_lanes.then(|| poll_lanes.clone()),
             "{targets:?} with auto-commit {auto_commit}"
+        );
+    }
+    for (strategy, auto_commit, takes_lane) in [
+        (next(), false, true),
+        (offset(), true, true),
+        (offset(), false, false),
+        (WirePollingStrategy::chain_after(3), false, false),
+    ] {
+        assert_eq!(
+            progress_keys(&shard, &root_fetch(1, auto_commit, &[(2, strategy)])),
+            takes_lane.then(|| ProgressKeys::One(poll_lanes.as_slice()[0]))
         );
     }
     assert_eq!(

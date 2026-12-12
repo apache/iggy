@@ -652,7 +652,9 @@ A joining node's disk binds through operation 78, `BindClusterNode`, which only 
 
 `request_id` is a nonzero random identity the client keeps across retries, reconnects and new logins. The request identity is checked before the expected revision: the same request returns its operation with `existing = 1` even after the revision moved, the same identity with other parameters is refused with `ClusterRequestMismatch` (15001), and a new request against a stale revision with `ClusterRevisionChanged` (15000).
 
-A requested slot of 255 takes the lowest free slot. The `ip` is the joining node's replica plane address and must be a literal IP other than the unspecified address, with a nonzero `replica` port, or the request is refused with `InvalidFormat` (4). The operator's client mints a 32-byte join secret and sends only its verifier, `blake3::derive_key("apache.iggy join grant v1", cluster_id_le_bytes || secret)`, with the `cluster_id` the members reply carries.
+A requested slot of 255 takes the lowest free slot. The joining node's `ip` field accepts a bare DNS hostname or a literal IPv4 or IPv6 address. Use the separate `replica` field for the port. An invalid host, an unspecified IP or port zero returns `InvalidFormat` (4). Keep the original host spelling on retries because the request fingerprint includes it.
+
+The operator's client mints a 32-byte join secret and sends only its verifier, `blake3::derive_key("apache.iggy join grant v1", cluster_id_le_bytes || secret)`, with the `cluster_id` the members reply carries.
 
 Admission requires `manage_servers` before checking the cluster configuration and again at commit. A missing permission returns `Unauthorized` (41).
 

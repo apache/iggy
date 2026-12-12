@@ -126,10 +126,12 @@ async fn unroutable_partition_send_must_reply_transient_error_not_success() {
         dispatch_partition_request(
             &shard,
             request,
-            VSR_CLIENT,
-            SESSION,
-            ClientOrigin::capture(&shard.bus, TRANSPORT),
-            Some(DEFAULT_ROOT_USER_ID),
+            PartitionRequester {
+                vsr_client_id: VSR_CLIENT,
+                bound_session: SESSION,
+                origin: ClientOrigin::capture(&shard.bus, TRANSPORT),
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
             None,
             None,
             None,
@@ -165,7 +167,6 @@ const WRITE_SESSION: u64 = 1;
 
 /// A root write to the pre-resolved `namespace`, from a client that saw
 /// metadata op `minimum_metadata_op` commit.
-#[allow(clippy::future_not_send)]
 async fn dispatch_write(
     shard: &Rc<TestShard>,
     namespace: IggyNamespace,
@@ -176,7 +177,6 @@ async fn dispatch_write(
 
 /// [`dispatch_write`] of the consumer session `session`, on the
 /// connection that `drain` serves.
-#[allow(clippy::future_not_send)]
 async fn dispatch_write_on(
     shard: &Rc<TestShard>,
     namespace: IggyNamespace,
@@ -197,7 +197,6 @@ async fn dispatch_write_on(
 }
 
 /// [`dispatch_write_on`] of a request that arrived as `origin` says.
-#[allow(clippy::future_not_send)]
 async fn dispatch_write_from(
     shard: &Rc<TestShard>,
     namespace: IggyNamespace,
@@ -218,10 +217,12 @@ async fn dispatch_write_from(
     dispatch_partition_request(
         shard,
         request,
-        WRITE_CLIENT,
-        WRITE_SESSION,
-        origin,
-        Some(DEFAULT_ROOT_USER_ID),
+        PartitionRequester {
+            vsr_client_id: WRITE_CLIENT,
+            bound_session: WRITE_SESSION,
+            origin,
+            acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+        },
         session.map(|session| (WRITE_CLIENT, session)),
         Some(namespace.inner()),
         in_flight,

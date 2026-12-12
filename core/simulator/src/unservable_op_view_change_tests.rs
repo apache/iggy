@@ -143,9 +143,79 @@ fn given_a_header_only_survivor_when_the_primary_crashes_should_commit_without_i
     assert_eq!(reply.header().commit, lost_op);
 }
 
-#[allow(clippy::too_many_lines)]
 fn start_a_view_without_the_unservable_op(starter: Starter) {
     let namespace = namespace();
+    let (mut sim, client, first_view, committed_op) = commit_two_sends(namespace);
+
+    // The stale replica misses the next view.
+    sim.replica_crash(STALE);
+    step_until(
+        &mut sim,
+        "the survivors never started the next view",
+        |sim| {
+            settled_above(sim, OLD_PRIMARY, first_view, true)
+                && settled_above(sim, HEADER_HOLDER, first_view, false)
+                && admits_requests(sim, OLD_PRIMARY)
+        },
+    );
+    let lost_view = group(&sim, OLD_PRIMARY).unwrap().view;
+
+    let unservable_op = committed_op + 1;
+    let lost = journal_the_unservable_op(&mut sim, &client, namespace, unservable_op);
+
+    // The backup restarts fenced and needs both peers to bound its view, so
+    // it waits while the stale replica is down and the op stays uncommitted.
+    sim.replica_crash(HEADER_HOLDER);
+    sim.replica_restart(HEADER_HOLDER);
+    for _ in 0..FENCED_PROBE_STEPS {
+        sim.step();
+        assert!(
+            group(&sim, HEADER_HOLDER).is_some_and(|group| group.status != Status::Normal),
+            "the backup rejoined without the stale replica: {:?}",
+            groups(&sim)
+        );
+    }
+    assert!(
+        group(&sim, OLD_PRIMARY).is_some_and(|group| group.commit_min == committed_op),
+        "the op must stay uncommitted while the backup waits: {:?}",
+        groups(&sim)
+    );
+
+    adopt_the_header_only(&mut sim, namespace, lost_view, committed_op, unservable_op);
+    let primary = restart_below_the_op(&mut sim, starter, committed_op, unservable_op);
+    start_the_view_without_the_op(
+        &mut sim,
+        starter,
+        primary,
+        lost_view,
+        committed_op,
+        unservable_op,
+    );
+
+    sim.discover_partition_contexts(&client);
+    let reply = tests::submit_and_wait_for_reply(
+        &mut sim,
+        client.client_id(),
+        primary,
+        client.send_messages(namespace, &[Bytes::from_static(PAYLOAD)]),
+    );
+    assert_eq!(reply.header().status, 0);
+    assert_eq!(
+        reply.header().commit,
+        unservable_op,
+        "{starter:?}: the new send must take the number of the op the view discarded"
+    );
+    step_until(&mut sim, "a replica never applied the new send", |sim| {
+        every_group(sim, |group| group.commit_min == unservable_op)
+    });
+
+    assert_every_log_matches_the_primary(&sim, starter, namespace, primary, unservable_op, &lost);
+}
+
+/// A cluster whose fresh group elected the stale replica and applied two
+/// sends on every replica. Also the group's first view and the op of the
+/// second send.
+fn commit_two_sends(namespace: IggyNamespace) -> (Simulator, SimClient, u32, u64) {
     let (mut sim, client) = cluster(SEED);
     sim.register_client_with_primary(&client);
     sim.set_partition_durability(namespace, iggy_common::Durability::Replicated);
@@ -172,30 +242,24 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
     step_until(&mut sim, "a replica never applied both sends", |sim| {
         every_group(sim, |group| group.commit_min == committed_op)
     });
+    (sim, client, first_view, committed_op)
+}
 
-    // The stale replica misses the next view.
-    sim.replica_crash(STALE);
-    step_until(
-        &mut sim,
-        "the survivors never started the next view",
-        |sim| {
-            settled_above(sim, OLD_PRIMARY, first_view, true)
-                && settled_above(sim, HEADER_HOLDER, first_view, false)
-                && admits_requests(sim, OLD_PRIMARY)
-        },
-    );
-    let lost_view = group(&sim, OLD_PRIMARY).unwrap().view;
-
-    // The primary prepares an op that no backup receives or can repair.
-    set_link_drops(&mut sim, OLD_PRIMARY, HEADER_HOLDER, Some(is_group_prepare));
+/// The primary prepares an op that no backup receives or can repair.
+fn journal_the_unservable_op(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    unservable_op: u64,
+) -> PrepareHeader {
+    set_link_drops(sim, OLD_PRIMARY, HEADER_HOLDER, Some(is_group_prepare));
     set_link_drops(
-        &mut sim,
+        sim,
         HEADER_HOLDER,
         OLD_PRIMARY,
         Some(is_group_repair_request),
     );
-    let unservable_op = committed_op + 1;
-    sim.discover_partition_contexts(&client);
+    sim.discover_partition_contexts(client);
     sim.submit_request(
         client.client_id(),
         OLD_PRIMARY,
@@ -203,7 +267,7 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
             .send_messages(namespace, &[Bytes::from_static(b"never-acknowledged")])
             .into_generic(),
     );
-    let lost = (0..SETTLE_STEPS)
+    (0..SETTLE_STEPS)
         .find_map(|_| {
             let replies = sim.step();
             assert!(
@@ -213,60 +277,52 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
             );
             sim.partition_journaled_header(usize::from(OLD_PRIMARY), namespace, unservable_op)
         })
-        .expect("the primary must journal the send");
+        .expect("the primary must journal the send")
+}
 
-    // The backup restarts fenced and needs both peers to bound its view, so
-    // it waits while the stale replica is down and the op stays uncommitted.
-    sim.replica_crash(HEADER_HOLDER);
-    sim.replica_restart(HEADER_HOLDER);
-    for _ in 0..FENCED_PROBE_STEPS {
-        sim.step();
-        assert!(
-            group(&sim, HEADER_HOLDER).is_some_and(|group| group.status != Status::Normal),
-            "the backup rejoined without the stale replica: {:?}",
-            groups(&sim)
-        );
-    }
-    assert!(
-        group(&sim, OLD_PRIMARY).is_some_and(|group| group.commit_min == committed_op),
-        "the op must stay uncommitted while the backup waits: {:?}",
-        groups(&sim)
-    );
-
-    // The stale replica returns cut off from the primary's view and answers the
-    // backup's probe. The backup adopts the primary's `StartView`, which names
-    // the op, and holds its header from then on, never the body.
+/// The stale replica returns cut off from the primary's view and answers the
+/// backup's probe. The backup adopts the primary's `StartView`, which names
+/// the op, and holds its header from then on, never the body.
+fn adopt_the_header_only(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    lost_view: u32,
+    committed_op: u64,
+    unservable_op: u64,
+) {
     for (from, to) in [(OLD_PRIMARY, STALE), (STALE, OLD_PRIMARY)] {
-        set_link_drops(&mut sim, from, to, Some(is_view_scoped_group_frame));
+        set_link_drops(sim, from, to, Some(is_view_scoped_group_frame));
     }
     sim.replica_restart(STALE);
-    step_until(
-        &mut sim,
-        "the backup never adopted the primary's view",
-        |sim| {
-            group(sim, HEADER_HOLDER).is_some_and(|group| {
-                group.status == Status::Normal
-                    && group.view == lost_view
-                    && group.head == unservable_op
-            })
-        },
-    );
+    step_until(sim, "the backup never adopted the primary's view", |sim| {
+        group(sim, HEADER_HOLDER).is_some_and(|group| {
+            group.status == Status::Normal && group.view == lost_view && group.head == unservable_op
+        })
+    });
     assert!(
         sim.partition_journaled_header(usize::from(HEADER_HOLDER), namespace, unservable_op)
             .is_none(),
         "the backup must hold op {unservable_op} as a header only"
     );
     assert!(
-        group(&sim, OLD_PRIMARY).is_some_and(|group| {
+        group(sim, OLD_PRIMARY).is_some_and(|group| {
             group.status == Status::Normal && group.is_primary && group.commit_min == committed_op
         }),
         "the op must stay uncommitted on its primary: {:?}",
-        groups(&sim)
+        groups(sim)
     );
+}
 
-    // The primary dies with the only body. It and the stale replica restart
-    // on logs that stop below the op. The links carry prepares and repair
-    // requests again, and no replica holds the op to answer with.
+/// The primary dies with the only body. It and the stale replica restart
+/// on logs that stop below the op. The links carry prepares and repair
+/// requests again, and no replica holds the op to answer with.
+/// The primary of the next view, as `starter` picks it.
+fn restart_below_the_op(
+    sim: &mut Simulator,
+    starter: Starter,
+    committed_op: u64,
+    unservable_op: u64,
+) -> u8 {
     sim.replica_crash(OLD_PRIMARY);
     sim.replica_crash(STALE);
     sim.replica_restart(OLD_PRIMARY);
@@ -277,7 +333,7 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
         (OLD_PRIMARY, STALE),
         (STALE, OLD_PRIMARY),
     ] {
-        set_link_drops(&mut sim, from, to, None);
+        set_link_drops(sim, from, to, None);
     }
     let primary = match starter {
         Starter::HeaderHolder => HEADER_HOLDER,
@@ -286,39 +342,43 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
             // cannot start that view without the votes of the others, and
             // the stale replica is the candidate of the view after it.
             for voter in [STALE, OLD_PRIMARY] {
-                set_link_drops(
-                    &mut sim,
-                    voter,
-                    HEADER_HOLDER,
-                    Some(is_group_do_view_change),
-                );
+                set_link_drops(sim, voter, HEADER_HOLDER, Some(is_group_do_view_change));
             }
             STALE
         }
     };
-    step_until(
-        &mut sim,
-        "a restarted replica never rebuilt the group",
-        |sim| every_group(sim, |_| true),
-    );
+    step_until(sim, "a restarted replica never rebuilt the group", |sim| {
+        every_group(sim, |_| true)
+    });
     for replica in [STALE, OLD_PRIMARY] {
         assert_eq!(
-            group(&sim, replica).map(|group| (group.status, group.head)),
+            group(sim, replica).map(|group| (group.status, group.head)),
             Some((Status::Recovering, committed_op)),
             "replica {replica} must restart on a log that stops below op {unservable_op}"
         );
     }
+    primary
+}
 
-    // Nobody answers the view probes of the restarted replicas, so both
-    // vote on logs no view vouches for. One trusted log is short of a
-    // view-change quorum, and the merge takes every replica.
+/// Nobody answers the view probes of the restarted replicas, so both
+/// vote on logs no view vouches for. One trusted log is short of a
+/// view-change quorum, and the merge takes every replica.
+/// The new primary then admits requests.
+fn start_the_view_without_the_op(
+    sim: &mut Simulator,
+    starter: Starter,
+    primary: u8,
+    lost_view: u32,
+    committed_op: u64,
+    unservable_op: u64,
+) {
     let mut voted_untrusted = [false; 3];
     let view_started = (0..SETTLE_STEPS).any(|_| {
         sim.step();
-        for (voted, group) in voted_untrusted.iter_mut().zip(groups(&sim)) {
+        for (voted, group) in voted_untrusted.iter_mut().zip(groups(sim)) {
             *voted |= group.is_some_and(|group| group.untrusted_log);
         }
-        every_group(&sim, |group| {
+        every_group(sim, |group| {
             group.status == Status::Normal
                 && group.view > lost_view
                 && group.view == group.log_view
@@ -328,14 +388,14 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
     assert!(
         view_started,
         "{starter:?}: every replica reported and the group never started a view: {:?}",
-        groups(&sim)
+        groups(sim)
     );
     assert_eq!(
         voted_untrusted,
         [true, true, false],
         "{starter:?}: only the restarted replicas {STALE} and {OLD_PRIMARY} may vote untrusted"
     );
-    for (replica, group) in REPLICAS.into_iter().zip(groups(&sim)) {
+    for (replica, group) in REPLICAS.into_iter().zip(groups(sim)) {
         assert_eq!(
             group.map(|group| (group.head, group.is_primary)),
             Some((committed_op, replica == primary)),
@@ -344,29 +404,24 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
         );
     }
     for voter in [STALE, OLD_PRIMARY] {
-        set_link_drops(&mut sim, voter, HEADER_HOLDER, None);
+        set_link_drops(sim, voter, HEADER_HOLDER, None);
     }
-    step_until(&mut sim, "the new primary never admitted requests", |sim| {
+    step_until(sim, "the new primary never admitted requests", |sim| {
         admits_requests(sim, primary)
     });
+}
 
-    sim.discover_partition_contexts(&client);
-    let reply = tests::submit_and_wait_for_reply(
-        &mut sim,
-        client.client_id(),
-        primary,
-        client.send_messages(namespace, &[Bytes::from_static(PAYLOAD)]),
-    );
-    assert_eq!(reply.header().status, 0);
-    assert_eq!(
-        reply.header().commit,
-        unservable_op,
-        "{starter:?}: the new send must take the number of the op the view discarded"
-    );
-    step_until(&mut sim, "a replica never applied the new send", |sim| {
-        every_group(sim, |group| group.commit_min == unservable_op)
-    });
-
+/// Every replica journals the same log as `primary`, through
+/// `unservable_op` and without the `lost` prepare, with the same offsets and
+/// the payload of the new send.
+fn assert_every_log_matches_the_primary(
+    sim: &Simulator,
+    starter: Starter,
+    namespace: IggyNamespace,
+    primary: u8,
+    unservable_op: u64,
+    lost: &PrepareHeader,
+) {
     let checksums = |replica: u8| {
         sim.partition_journaled_headers(usize::from(replica), namespace, 1..=unservable_op)
             .expect("every replica hosts the group")
@@ -396,7 +451,7 @@ fn start_a_view_without_the_unservable_op(starter: Starter) {
             "{starter:?}: replica {replica} holds different offsets than the primary"
         );
         assert!(
-            tests::retained_prepare(&sim, usize::from(replica), namespace, unservable_op)
+            tests::retained_prepare(sim, usize::from(replica), namespace, unservable_op)
                 .body()
                 .windows(PAYLOAD.len())
                 .any(|bytes| bytes == PAYLOAD),

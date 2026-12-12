@@ -44,7 +44,7 @@ struct TestStreamCreateCmd {
 }
 
 impl TestStreamCreateCmd {
-    fn new(stream_id: Option<u32>, name: String) -> Self {
+    const fn new(stream_id: Option<u32>, name: String) -> Self {
         Self {
             stream_id,
             stream_name: name,
@@ -157,12 +157,13 @@ impl TestStreamCreateWithKeyCmd {
 
     /// Only the file supplies a key, the environment never does.
     fn expected_key(&self) -> ExpectedKey {
-        match &self.file_key {
-            Some(text) => text
-                .parse()
-                .map_or(ExpectedKey::Refused, ExpectedKey::Stream),
-            None => ExpectedKey::Generated,
-        }
+        self.file_key.as_ref().map_or_else(
+            || ExpectedKey::Generated,
+            |text| {
+                text.parse()
+                    .map_or(ExpectedKey::Refused, ExpectedKey::Stream)
+            },
+        )
     }
 
     fn secrets(&self) -> Vec<String> {
@@ -328,13 +329,12 @@ pub async fn should_be_successful() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::help_message();
+    let iggy_cmd_test = IggyCmdTest::help_message();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "create", "--help"],
-            format!(
-                r#"Create stream with given name
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "create", "--help"],
+        format!(
+            r#"Create stream with given name
 
 The server assigns the stream ID. The legacy --stream-id flag is ignored.
 
@@ -365,21 +365,19 @@ Options:
   -h, --help
           Print help (see a summary with '-h')
 "#,
-            ),
-        ))
-        .await;
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["stream", "create", "-h"],
-            format!(
-                r#"Create stream with given name
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["stream", "create", "-h"],
+        format!(
+            r"Create stream with given name
 
 {USAGE_PREFIX} stream create [OPTIONS] <NAME>
 
@@ -390,10 +388,9 @@ Options:
   -s, --stream-id <STREAM_ID>   Legacy stream ID flag (ignored)
       --stream-key-file <PATH>  File holding the stream's own at-rest encryption key
   -h, --help                    Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 pub(super) fn encrypted_server() -> TestServerConfig {

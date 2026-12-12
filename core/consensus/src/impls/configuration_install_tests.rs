@@ -94,6 +94,30 @@ fn given_a_recovering_voter_when_entering_at_its_durable_cut_should_probe_the_ta
 }
 
 #[test]
+fn given_a_recovering_voter_when_entering_alone_should_prove_storage_at_the_cut() {
+    let consensus = voter(0, &[0, 1]);
+    consensus.sequencer.set_sequence(5);
+    consensus.restore_commit_state(5, 5);
+    consensus.require_recovery_view();
+    consensus
+        .enter_configuration_in_place(target_configuration(&[0]), 2)
+        .expect("enter");
+    assert!(!consensus.awaits_recovery_view());
+    assert!(!consensus.is_storage_recovering());
+    assert_eq!(consensus.storage_recovery_head(), Some(5));
+}
+
+#[test]
+fn given_a_sole_voter_when_reopening_a_fenced_superblock_should_clear_the_fence() {
+    let consensus = voter(0, &[0]);
+    let mut state = consensus.vsr_state(0, 0);
+    state.storage_recovering = true;
+    consensus.restore_storage_recovery(Some(&state));
+    assert!(!consensus.is_storage_recovering());
+    assert!(consensus.storage_recovering_needs_persist());
+}
+
+#[test]
 fn given_a_shared_group_when_entering_in_place_should_show_every_holder_the_target_members() {
     let mut consensus = voter(31, &[0, 7, 31]);
     consensus.set_view(2);

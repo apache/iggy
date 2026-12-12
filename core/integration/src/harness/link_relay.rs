@@ -163,6 +163,7 @@ impl LinkRelay {
         }
     }
 
+    /// Whether the relay is blocking connections.
     #[must_use]
     pub fn is_cut(&self) -> bool {
         self.state.cut.load(Ordering::SeqCst)

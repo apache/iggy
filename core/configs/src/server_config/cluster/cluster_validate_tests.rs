@@ -26,7 +26,8 @@ fn node(name: &str, id: u8) -> ClusterNodeConfig {
     ClusterNodeConfig {
         rack: None,
         name: name.to_string(),
-        ip: "127.0.0.1".to_string(),
+        ip: Some("127.0.0.1".to_string()),
+        hostname: None,
         advertised_address: None,
         advertised_addresses: Vec::new(),
         replica_id: id,
@@ -101,6 +102,55 @@ fn join_cluster() -> ClusterConfig {
 }
 
 #[test]
+fn given_dns_roster_when_validating_should_keep_names_and_reject_active_conflicts() {
+    let mut cluster = join_cluster();
+    cluster.nodes[0].ip = None;
+    cluster.nodes[0].hostname = Some("Node-0.example.invalid".into());
+    cluster.join.seeds[0] = "seed.example.invalid:18070".into();
+    cluster.join.endpoint = "new.example.invalid:18072".into();
+    cluster.validate().expect("mixed roster requires no DNS");
+    let peers = cluster.roster_replica_endpoints().collect::<Vec<_>>();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0].1.to_string(), "node-0.example.invalid:18070");
+    let node = ResolvedClusterNode::try_from(cluster.nodes[0].clone()).unwrap();
+    assert_eq!(
+        node.advertised_for(None).to_string(),
+        "node-0.example.invalid"
+    );
+    cluster.join.endpoint = "NODE-0.example.invalid:18070".into();
+    assert!(cluster.validate().is_err());
+    cluster.validate_formation(1).expect("retired owner");
+    cluster.join.seeds[1] = "SEED.example.invalid:18070".into();
+    assert!(cluster.validate_formation(1).is_err());
+}
+
+#[test]
+fn given_invalid_roster_address_fields_when_validating_should_fail() {
+    for (ip, hostname) in [
+        (None, None),
+        (Some("127.0.0.1"), Some("node")),
+        (Some(""), Some("node")),
+        (Some("node.example"), None),
+        (Some("[::1]"), None),
+        (None, Some("127.0.0.1")),
+        (None, Some("node:9090")),
+        (None, Some("node.123")),
+        (None, Some("node.0xabc")),
+        (None, Some("xn--0.pt")),
+        (None, Some("a..b")),
+    ] {
+        let mut cluster = join_cluster();
+        cluster.nodes[0].ip = ip.map(str::to_owned);
+        cluster.nodes[0].hostname = hostname.map(str::to_owned);
+        assert!(cluster.nodes[0].replica_target().is_none());
+        assert!(
+            cluster.validate().is_err(),
+            "ip={ip:?}, hostname={hostname:?}"
+        );
+    }
+}
+
+#[test]
 fn given_valid_join_when_validating_should_pass_with_or_without_the_secret() {
     assert!(join_cluster().validate().is_ok());
     let mut restarted = join_cluster();
@@ -115,8 +165,8 @@ fn given_valid_join_when_validating_should_pass_with_or_without_the_secret() {
 fn given_join_with_one_malformed_field_when_validating_should_refuse() {
     type BreakField = fn(&mut ClusterJoinConfig);
     let cases: [(&str, BreakField); 13] = [
-        ("hostname seed", |join| {
-            join.seeds[0] = "node-0:18070".to_owned();
+        ("malformed hostname seed", |join| {
+            join.seeds[0] = "node_0:18070".to_owned();
         }),
         ("seed without port", |join| {
             join.seeds[0] = "127.0.0.1".to_owned();
@@ -131,8 +181,8 @@ fn given_join_with_one_malformed_field_when_validating_should_refuse() {
         ("duplicate seed", |join| {
             join.seeds[1] = "127.0.0.1:18070".to_owned();
         }),
-        ("hostname endpoint", |join| {
-            join.endpoint = "node-2:18072".to_owned();
+        ("ambiguous hostname endpoint", |join| {
+            join.endpoint = "node.123:18072".to_owned();
         }),
         ("unspecified endpoint", |join| {
             join.endpoint = "[::]:18072".to_owned();
@@ -544,7 +594,7 @@ fn validate_rejects_duplicate_names() {
 fn validate_rejects_an_unspecified_node_ip() {
     for wildcard in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
         let mut nodes = vec![node("n1", 0), node("n2", 1)];
-        nodes[0].ip = wildcard.to_owned();
+        nodes[0].ip = Some(wildcard.to_owned());
         assert!(cfg(nodes).validate().is_err(), "{wildcard} is not dialable");
     }
 }
@@ -553,7 +603,7 @@ fn validate_rejects_an_unspecified_node_ip() {
 fn validate_rejects_a_hostname_node_ip() {
     for hostname in ["iggy_leader", "node-1.example.com"] {
         let mut nodes = vec![node("n1", 0), node("n2", 1)];
-        nodes[0].ip = hostname.to_owned();
+        nodes[0].ip = Some(hostname.to_owned());
         assert!(
             cfg(nodes).validate().is_err(),
             "'{hostname}' must not pass as a roster ip"
@@ -667,7 +717,7 @@ fn validate_rejects_cross_transport_port_reuse() {
 #[test]
 fn validate_accepts_same_port_on_different_ips() {
     let mut n1 = node("n1", 0);
-    n1.ip = "127.0.0.1".to_string();
+    n1.ip = Some("127.0.0.1".to_string());
     n1.ports = TransportPorts {
         tcp: Some(8090),
         quic: None,
@@ -676,7 +726,7 @@ fn validate_accepts_same_port_on_different_ips() {
         tcp_replica: None,
     };
     let mut n2 = node("n2", 1);
-    n2.ip = "127.0.0.2".to_string();
+    n2.ip = Some("127.0.0.2".to_string());
     n2.ports = TransportPorts {
         tcp: Some(8090),
         quic: None,
@@ -691,11 +741,11 @@ fn validate_accepts_same_port_on_different_ips() {
 #[test]
 fn validate_rejects_duplicate_advertised_client_endpoint() {
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("203.0.113.1".to_owned());
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = n1.advertised_address.clone();
     n2.ports.tcp = Some(8090);
 
@@ -706,11 +756,11 @@ fn validate_rejects_duplicate_advertised_client_endpoint() {
 fn validate_rejects_equivalent_ipv6_advertised_client_endpoints() {
     for equivalent_address in ["2001:DB8::1", "2001:db8:0:0:0:0:0:1", "[2001:db8::1]"] {
         let mut n1 = node("n1", 0);
-        n1.ip = "10.0.0.1".to_owned();
+        n1.ip = Some("10.0.0.1".to_owned());
         n1.advertised_address = Some("2001:db8::1".to_owned());
         n1.ports.tcp = Some(8090);
         let mut n2 = node("n2", 1);
-        n2.ip = "10.0.0.2".to_owned();
+        n2.ip = Some("10.0.0.2".to_owned());
         n2.advertised_address = Some(equivalent_address.to_owned());
         n2.ports.tcp = Some(8090);
 
@@ -724,10 +774,10 @@ fn validate_rejects_equivalent_ipv6_advertised_client_endpoints() {
 #[test]
 fn validate_rejects_equivalent_ipv6_client_endpoints_from_node_ip() {
     let mut n1 = node("n1", 0);
-    n1.ip = "2001:db8::1".to_owned();
+    n1.ip = Some("2001:db8::1".to_owned());
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "2001:db8:0:0:0:0:0:1".to_owned();
+    n2.ip = Some("2001:db8:0:0:0:0:0:1".to_owned());
     n2.ports.tcp = Some(8090);
 
     assert!(cfg(vec![n1, n2]).validate().is_err());
@@ -736,11 +786,11 @@ fn validate_rejects_equivalent_ipv6_client_endpoints_from_node_ip() {
 #[test]
 fn validate_accepts_distinct_advertised_client_endpoints() {
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("203.0.113.1".to_owned());
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = Some("203.0.113.2".to_owned());
     n2.ports.tcp = Some(8090);
 
@@ -791,11 +841,11 @@ fn validate_rejects_malformed_advertised_addresses() {
 #[test]
 fn validate_rejects_case_variant_hostname_advertised_endpoints() {
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("broker.example.com".to_owned());
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = Some("Broker.Example.COM".to_owned());
     n2.ports.tcp = Some(8090);
 
@@ -805,11 +855,11 @@ fn validate_rejects_case_variant_hostname_advertised_endpoints() {
 #[test]
 fn validate_accepts_distinct_hostname_advertised_endpoints() {
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("broker-1.example.com".to_owned());
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = Some("broker-2.example.com".to_owned());
     n2.ports.tcp = Some(8090);
 
@@ -819,7 +869,7 @@ fn validate_accepts_distinct_hostname_advertised_endpoints() {
 #[test]
 fn validate_accepts_selectors_with_distinct_cidrs() {
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("203.0.113.1".to_owned());
     n1.advertised_addresses = vec![
         selector("10.0.0.0/16", "10.0.0.1"),
@@ -895,11 +945,11 @@ fn validate_rejects_selector_count_above_the_cap() {
 #[test]
 fn validate_rejects_selector_endpoint_conflict_within_one_cidr() {
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/16", "10.0.7.7")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/16", "10.0.7.7")];
     n2.ports.tcp = Some(8090);
 
@@ -911,11 +961,11 @@ fn validate_accepts_identical_selector_endpoint_across_different_cidrs() {
     // Reusing one host:port across DIFFERENT client networks is the
     // feature (e.g. each network NATs the address to its local node).
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![selector("10.1.0.0/16", "192.0.2.10")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.2.0.0/16", "192.0.2.10")];
     n2.ports.tcp = Some(8090);
 
@@ -941,11 +991,11 @@ fn validate_rejects_selector_endpoint_clashing_with_another_nodes_catch_all() {
     // The catch-all matches every client, so a 10.0.0.0/16 client would
     // resolve both nodes to 192.0.2.10:8090.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.10")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = Some("192.0.2.10".to_owned());
     n2.ports.tcp = Some(8090);
 
@@ -957,11 +1007,11 @@ fn validate_rejects_selector_endpoint_clashing_with_another_nodes_roster_ip() {
     // Without an advertised_address the roster ip backs the catch-all,
     // so the same cross-set conflict applies to it.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/16", "10.0.0.2")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.ports.tcp = Some(8090);
 
     assert!(cfg(vec![n1, n2]).validate().is_err());
@@ -973,11 +1023,11 @@ fn validate_rejects_identical_selector_endpoint_across_nested_cidrs() {
     // its own shadowing the /16 overlap, so a 10.0.0.0/16 client wins
     // n1's /8 and n2's /16, resolving both to 192.0.2.10:8090.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/8", "192.0.2.10")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.10")];
     n2.ports.tcp = Some(8090);
 
@@ -990,14 +1040,14 @@ fn validate_accepts_nested_cidr_reuse_shadowed_by_same_node_longer_prefix() {
     // entry wins only 10.0.0.0/8 minus 10.0.0.0/16 - disjoint from n2's
     // /16. No client resolves both nodes to 192.0.2.10:8090.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![
         selector("10.0.0.0/8", "192.0.2.10"),
         selector("10.0.0.0/16", "192.0.2.20"),
     ];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.10")];
     n2.ports.tcp = Some(8090);
 
@@ -1010,14 +1060,14 @@ fn validate_rejects_partially_shadowed_nested_cidr_reuse() {
     // 10.0.0.0/16 outside 10.0.0.0/24 still wins n1's /8 entry and n2's
     // /16 entry, resolving both nodes to 192.0.2.10:8090.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![
         selector("10.0.0.0/8", "192.0.2.10"),
         selector("10.0.0.0/24", "192.0.2.20"),
     ];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.10")];
     n2.ports.tcp = Some(8090);
 
@@ -1031,12 +1081,12 @@ fn validate_accepts_catch_all_reuse_shadowed_by_same_node_selector() {
     // shadow the same pair conflicts (see
     // validate_rejects_selector_endpoint_clashing_with_another_nodes_catch_all).
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("192.0.2.10".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.20")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/24", "192.0.2.10")];
     n2.ports.tcp = Some(8090);
 
@@ -1049,7 +1099,7 @@ fn validate_accepts_selector_reusing_a_fully_shadowed_catch_all_address() {
     // known peers nowhere; only unknown-peer clients reach it, and they
     // never match n2's selector.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("192.0.2.10".to_owned());
     n1.advertised_addresses = vec![
         selector("0.0.0.0/0", "192.0.2.20"),
@@ -1057,7 +1107,7 @@ fn validate_accepts_selector_reusing_a_fully_shadowed_catch_all_address() {
     ];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.10")];
     n2.ports.tcp = Some(8090);
 
@@ -1071,11 +1121,11 @@ fn validate_accepts_catch_all_spelling_another_nodes_selector_address_when_self_
     // 10/8 (outside it n1 serves its own catch-all), so no client
     // resolves both nodes to 192.0.2.10:8090.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/8", "192.0.2.10")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = Some("192.0.2.10".to_owned());
     n2.advertised_addresses = vec![selector("10.0.0.0/8", "192.0.2.20")];
     n2.ports.tcp = Some(8090);
@@ -1089,7 +1139,7 @@ fn validate_rejects_duplicate_catch_all_even_when_fully_shadowed() {
     // falls to the catch-all, so duplicate catch-all conflict even when
     // selectors cover every known network.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("192.0.2.10".to_owned());
     n1.advertised_addresses = vec![
         selector("0.0.0.0/0", "192.0.2.20"),
@@ -1097,7 +1147,7 @@ fn validate_rejects_duplicate_catch_all_even_when_fully_shadowed() {
     ];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.advertised_address = Some("192.0.2.10".to_owned());
     n2.advertised_addresses = vec![
         selector("0.0.0.0/0", "192.0.2.40"),
@@ -1113,12 +1163,12 @@ fn validate_accepts_selector_reusing_its_own_nodes_catch_all_address() {
     // Redundant but harmless: within one node the selector and the
     // catch-all cannot resolve a client to two different nodes.
     let mut n1 = node("n1", 0);
-    n1.ip = "10.0.0.1".to_owned();
+    n1.ip = Some("10.0.0.1".to_owned());
     n1.advertised_address = Some("192.0.2.10".to_owned());
     n1.advertised_addresses = vec![selector("10.0.0.0/16", "192.0.2.10")];
     n1.ports.tcp = Some(8090);
     let mut n2 = node("n2", 1);
-    n2.ip = "10.0.0.2".to_owned();
+    n2.ip = Some("10.0.0.2".to_owned());
     n2.ports.tcp = Some(8091);
 
     assert!(cfg(vec![n1, n2]).validate().is_ok());

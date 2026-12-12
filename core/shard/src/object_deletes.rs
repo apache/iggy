@@ -71,12 +71,15 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::DeleteObjects {
-            namespace,
-            created_revision,
-            now,
-            committed_up_to,
-        }));
+        // The cleaner's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::DeleteObjects {
+                namespace,
+                created_revision,
+                now,
+                committed_up_to,
+            }))
+            .ok();
     }
 
     pub(crate) fn on_delete_objects(
@@ -93,8 +96,9 @@ where
         };
         // Every pass settles all of them, whatever partition it is for, so a
         // result is not left waiting for a pass over a deleted partition.
-        let undelivered = std::mem::take(&mut *self.undelivered_object_deletes.borrow_mut());
-        for finished in undelivered {
+        let undelivered_results =
+            std::mem::take(&mut *self.undelivered_object_deletes.borrow_mut());
+        for finished in undelivered_results {
             self.on_object_delete_finished(finished);
         }
 
@@ -132,13 +136,14 @@ where
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedObjectDelete {
+            let finished_delete = Box::new(FinishedObjectDelete {
                 namespace,
                 created_revision,
                 id,
                 outcome: deleter.run(job, scope).await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::ObjectDeleteFinished(finished));
+            let frame =
+                ShardFrame::lifecycle(LifecycleFrame::ObjectDeleteFinished(finished_delete));
             // The partition starts no other job until it sees this result,
             // so a refused frame must not lose it.
             if let Err(

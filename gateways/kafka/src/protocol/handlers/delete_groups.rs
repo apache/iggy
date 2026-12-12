@@ -80,7 +80,7 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// Group id length prefix, error code and tagged fields of one result, past the id itself.
 const PER_RESULT_BYTES: usize = 5;
 
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     principal: Option<&AuthenticatedPrincipal>,
@@ -155,7 +155,7 @@ async fn delete(
     if let Some(coordination) = &state.coordination {
         for group_id in &valid {
             if coordination.holds(group_id).await {
-                logged.insert(group_id.as_str());
+                let _: bool = logged.insert(group_id.as_str());
             }
         }
     }
@@ -193,7 +193,7 @@ async fn delete(
             Plan::Delete { .. } => ERROR_NONE,
         })
         .collect();
-    let found = match &state.bridge {
+    let held = match &state.bridge {
         Some(bridge) if !names.is_empty() => {
             let deadline = deletion_deadline(state, connection).await;
             if deletion.commits_ended(deadline).await {
@@ -227,7 +227,7 @@ async fn delete(
             found
         }
     };
-    for (&at, found) in deletable.iter().zip(found) {
+    for (&at, found) in deletable.iter().zip(held) {
         codes[at] = deletion_code(plans[at], found);
     }
     codes

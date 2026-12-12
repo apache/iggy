@@ -80,7 +80,10 @@ pub struct StoreCallPolicy {
     /// The longest such an attempt waits for an answer after its provider
     /// took the last piece.
     pub attempt_answer_timeout: Duration,
+    /// When a slow create-only put whose body is held in memory gets a
+    /// second attempt.
     pub second_attempts: SecondAttempts,
+    /// How a long-term segment goes up in parts.
     pub parts: PartsPolicy,
 }
 
@@ -149,10 +152,17 @@ impl SecondAttempts {
 /// did.
 #[derive(Debug, Clone, Default)]
 pub struct StoreWriter {
+    /// The replica of this node, a part of each put id.
     pub replica: u8,
+    /// The shard that puts, a part of each put id.
     pub shard: u16,
+    /// The layout of the root that the store puts under.
     pub layout: Option<KeyLayout>,
+    /// Where the store counts what its puts did.
     pub counters: TierStoreCounters,
+    /// The node's applied frontier, which refuses each put, delete and
+    /// sweep of uploads while the store writes of this node are fenced.
+    /// `None` refuses none.
     pub frontier: Option<Arc<AppliedFrontier>>,
 }
 
@@ -227,7 +237,7 @@ where
     B: MessageBus + Clone + 'static,
 {
     #[must_use]
-    pub fn new(provider: S, bus: B, policy: StoreCallPolicy, writer: StoreWriter) -> Self {
+    pub(crate) fn new(provider: S, bus: B, policy: StoreCallPolicy, writer: StoreWriter) -> Self {
         let ids = PutIds {
             replica: writer.replica,
             shard: writer.shard,
@@ -248,8 +258,9 @@ where
         }
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn provider(&self) -> &S {
+    pub(crate) const fn provider(&self) -> &S {
         &self.provider
     }
 
@@ -391,7 +402,7 @@ where
         }
         let id = self.ids.next()?;
         let mut tagged = options.clone();
-        tagged
+        let _: Option<String> = tagged
             .metadata
             .insert(PUT_ID_METADATA.to_owned(), format!("{id:032x}"));
         validate_metadata(&tagged.metadata)
@@ -923,7 +934,24 @@ fn worth_another_attempt(error: &ObjectStoreError, options: &PutOptions) -> bool
         // The bytes are the same on every attempt, so they miss the caller's
         // CRC32C again.
         ObjectStoreError::ChecksumMismatch { .. } => options.crc32c.is_none(),
-        error => error.class() == ErrorClass::Transient,
+        ObjectStoreError::NotFound { .. }
+        | ObjectStoreError::PreconditionFailed { .. }
+        | ObjectStoreError::Throttled(_)
+        | ObjectStoreError::Unavailable(_)
+        | ObjectStoreError::Transport(_)
+        | ObjectStoreError::NotSent(_)
+        | ObjectStoreError::UploadConflict { .. }
+        | ObjectStoreError::Auth(_)
+        | ObjectStoreError::BucketNotFound(_)
+        | ObjectStoreError::Archived { .. }
+        | ObjectStoreError::Malformed(_)
+        | ObjectStoreError::InvalidRange { .. }
+        | ObjectStoreError::InvalidKey { .. }
+        | ObjectStoreError::InvalidRequest(_)
+        | ObjectStoreError::Unsupported(_)
+        | ObjectStoreError::ReadOnly { .. }
+        | ObjectStoreError::Body(_)
+        | _ => error.class() == ErrorClass::Transient,
     }
 }
 

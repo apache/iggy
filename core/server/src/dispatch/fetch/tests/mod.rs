@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
+
 use super::*;
 use crate::dispatch::failure::ClientOrigin;
 use crate::dispatch::reads::handle_non_replicated_request;
@@ -43,6 +50,7 @@ use message_bus::installer::conn_info::ClientTransportKind;
 use partitions::Fragment;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
+use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Owned;
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
@@ -297,6 +305,10 @@ impl Fixture {
 
     /// The stored-offset read and the reads that the shard sent to the
     /// owner at once, by kind.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a fetch of next targets sends the owner only its stored-offset read and deferred polls, and any other frame fails the test"
+    )]
     fn offsets_and_reads(&self) -> (StoredOffsets, BTreeMap<usize, OwnerRead>) {
         let mut offsets = None;
         let mut reads = BTreeMap::new();
@@ -325,6 +337,10 @@ impl Fixture {
     }
 
     /// What the shard sent to the owner at once, by kind.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a fetch sends the owner only stored-offset reads, deferred polls, readiness waits and their cancels, and any other frame fails the test"
+    )]
     fn owner_work(&self) -> OwnerWork {
         let mut work = OwnerWork::default();
         for frame in self.owner_frames() {
@@ -403,6 +419,10 @@ impl Fixture {
     }
 
     /// The reads that the shard sent to the owner, by partition id.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "after its wait a fetch sends the owner only deferred polls, and any other frame fails the test"
+    )]
     fn reads(&self) -> BTreeMap<usize, OwnerRead> {
         self.owner_frames()
             .into_iter()

@@ -193,7 +193,6 @@ fn given_a_chosen_creation_view_when_a_group_materialises_should_seed_that_view(
 /// empty log outranks every peer in the next DVC merge and the committed ops
 /// collect a nack quorum, wedging the group for good.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_creation_view() {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
@@ -213,17 +212,6 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
         std::iter::once(client_id),
         network_opts,
     );
-    let settle = |sim: &mut Simulator| {
-        for _ in 0..800 {
-            sim.step();
-        }
-    };
-    let reply_within = |sim: &mut Simulator, budget: usize| {
-        (0..budget).find_map(|_| {
-            let replies = sim.step();
-            (!replies.is_empty()).then(|| replies[0].deep_copy())
-        })
-    };
 
     // Replica 0 is down while the group is created, at a metadata view its
     // crash moved off 0.
@@ -304,13 +292,7 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
         .unwrap_or_else(|| {
             panic!(
                 "the group must elect a live primary once replica 0 joins it: {:?}",
-                (0..replica_count)
-                    .map(|replica| (
-                        replica,
-                        sim.is_crashed(replica),
-                        sim.partition_consensus_state(usize::from(replica), namespace)
-                    ))
-                    .collect::<Vec<_>>()
+                replica_states(&sim, replica_count, namespace)
             )
         });
     let request = client.send_messages(namespace, &[Bytes::from_static(b"after")]);
@@ -319,6 +301,38 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
         "a write must commit after the late materialiser joined; a wedged merge \
          answers nothing",
     );
+}
+
+/// Step 800 times, room for the cluster to settle after a crash or a restart.
+fn settle(sim: &mut Simulator) {
+    for _ in 0..800 {
+        sim.step();
+    }
+}
+
+/// The first reply within `budget` steps.
+fn reply_within(sim: &mut Simulator, budget: usize) -> Option<Message<ReplyHeader>> {
+    (0..budget).find_map(|_| {
+        let replies = sim.step();
+        (!replies.is_empty()).then(|| replies[0].deep_copy())
+    })
+}
+
+/// Whether each replica is down, and its consensus state of `namespace`.
+fn replica_states(
+    sim: &Simulator,
+    replica_count: u8,
+    namespace: IggyNamespace,
+) -> Vec<(u8, bool, Option<PartitionConsensusState>)> {
+    (0..replica_count)
+        .map(|replica| {
+            (
+                replica,
+                sim.is_crashed(replica),
+                sim.partition_consensus_state(usize::from(replica), namespace),
+            )
+        })
+        .collect::<Vec<_>>()
 }
 
 #[test]

@@ -111,16 +111,18 @@ struct Node {
 /// One node of the peer cluster, as the link knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerNode {
+    /// The client listener address used to dial this node.
     pub address: SocketAddr,
     /// `None` for a seed address that the peer cluster did not list.
     pub replica_id: Option<u8>,
-    pub is_leader: bool,
-    pub is_connected: bool,
+    pub(crate) is_leader: bool,
+    pub(crate) is_connected: bool,
 }
 
 /// The partition a partition request goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionTarget {
+    /// The stream, topic and partition on the peer.
     pub key: PartitionKey,
     /// The partition history the request is for. `None` takes the history
     /// the partition has now.
@@ -447,8 +449,8 @@ impl PeerLink {
         }
         let context = self.read_context();
         let requests: Vec<R> = nodes.iter().map(|node| request(node.address)).collect();
-        let replies = join_all(nodes.iter().zip(&requests).map(|(node, request)| {
-            self.node_request(node, code, context, (request, None), deadline)
+        let replies = join_all(nodes.iter().zip(&requests).map(|(node, node_request)| {
+            self.node_request(node, code, context, (node_request, None), deadline)
         }))
         .await;
         Ok(nodes
@@ -569,26 +571,17 @@ impl PeerLink {
                 }
                 Err(error) => error,
             };
-            let again = match &error {
-                LinkError::NotPrimary => {
-                    self.leader_moved(&node).await;
-                    refused = Some(node.address);
-                    attempt += 1;
-                    true
-                }
-                LinkError::Unreachable => {
-                    refused = Some(node.address);
-                    attempt += 1;
-                    true
-                }
-                LinkError::ConnectionLost => {
-                    refused = Some(node.address);
-                    attempt += 1;
-                    !replicated
-                }
-                error => retries.same_node(error, write.as_ref()),
-            };
-            if !again || !retries.pause().await {
+            if matches!(error, LinkError::NotPrimary) {
+                self.leader_moved(&node).await;
+            }
+            if matches!(
+                error,
+                LinkError::NotPrimary | LinkError::Unreachable | LinkError::ConnectionLost
+            ) {
+                refused = Some(node.address);
+                attempt += 1;
+            }
+            if !retries.should_retry(&error, write.as_ref()) || !retries.pause().await {
                 return Err(WriteId::settle(write.as_ref(), error));
             }
         }
@@ -618,12 +611,7 @@ impl PeerLink {
                 Ok(payload) => return Ok(payload),
                 Err(error) => error,
             };
-            let again = match &error {
-                LinkError::NotPrimary | LinkError::Unreachable => true,
-                LinkError::ConnectionLost => !replicated,
-                error => retries.same_node(error, write.as_ref()),
-            };
-            if !again || !retries.pause().await {
+            if !retries.should_retry(&error, write.as_ref()) || !retries.pause().await {
                 return Err(WriteId::settle(write.as_ref(), error));
             }
         }
@@ -706,12 +694,12 @@ impl PeerLink {
                 .await;
             match answer {
                 Ok(payload) => {
-                    let answer = PartitionRouteResponse::decode_from(payload.bytes())?;
+                    let response = PartitionRouteResponse::decode_from(payload.bytes())?;
                     // Zero is the answer of a node that does not serve the
                     // partition yet.
-                    if answer.incarnation != 0
+                    if response.incarnation != 0
                         && let Some(route) =
-                            self.inner.routes.borrow_mut().merge(key, answer.into())
+                            self.inner.routes.borrow_mut().merge(key, response.into())
                     {
                         return Ok(route);
                     }
@@ -894,7 +882,8 @@ impl PeerLink {
         match opened {
             Ok(connection) => {
                 let connection = Rc::new(connection);
-                node.connection.replace(Some(Rc::clone(&connection)));
+                let _: Option<Rc<Connection>> =
+                    node.connection.replace(Some(Rc::clone(&connection)));
                 node.retry_at.set(None);
                 node.backoff.set(settings.reconnect_backoff);
                 Ok(connection)
@@ -943,13 +932,13 @@ impl PeerLink {
     /// dropped the session, so the next call signs in again.
     fn note_session_error(&self, connection: &Connection, error: &LinkError) {
         if matches!(error, LinkError::Permission(IggyError::Unauthenticated))
-            && let Err(error) = self
+            && let Err(reset_error) = self
                 .inner
                 .session
                 .borrow_mut()
                 .reset(connection.bound().session)
         {
-            warn!(%error, "cannot start a new peer session");
+            warn!(error = %reset_error, "cannot start a new peer session");
         }
     }
 
@@ -961,7 +950,15 @@ impl PeerLink {
                 routes.failed(key, replica);
             }
             LinkError::Fenced => routes.invalidate(key),
-            _ => {}
+            LinkError::Transient(_)
+            | LinkError::NotCommitted
+            | LinkError::NotRead
+            | LinkError::SessionChanged
+            | LinkError::Permission(_)
+            | LinkError::Rejected(_)
+            | LinkError::Protocol(_)
+            | LinkError::InvalidRequest(_)
+            | LinkError::Settings(_) => {}
         }
     }
 
@@ -974,7 +971,7 @@ impl PeerLink {
             lanes.retain(|_, lane| Rc::strong_count(lane) > 1);
         }
         let lane = Lane::default();
-        lanes.insert(key.clone(), Rc::clone(&lane));
+        let _: Option<Lane> = lanes.insert(key.clone(), Rc::clone(&lane));
         lane
     }
 
@@ -1050,7 +1047,7 @@ impl PeerLink {
         }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
-        inner.unresolved_hosts.replace(unresolved);
+        let _: Vec<String> = inner.unresolved_hosts.replace(unresolved);
         drop(nodes);
         self.keep_nodes(&listed_addresses);
     }
@@ -1214,7 +1211,13 @@ impl WriteId {
             | LinkError::Settings(_)
             | LinkError::ConnectionLost
             | LinkError::Timeout => error,
-            _ => LinkError::NotCommitted,
+            LinkError::Transient(_)
+            | LinkError::NotCommitted
+            | LinkError::NotPrimary
+            | LinkError::Unreachable
+            | LinkError::NotRead
+            | LinkError::SessionChanged
+            | LinkError::Permission(_) => LinkError::NotCommitted,
         }
     }
 }
@@ -1235,10 +1238,11 @@ impl Retries {
         }
     }
 
-    /// Whether the same request can go to the same node again.
-    fn same_node(&mut self, error: &LinkError, write: Option<&WriteId>) -> bool {
+    /// Whether another attempt can safely send the request.
+    fn should_retry(&mut self, error: &LinkError, write: Option<&WriteId>) -> bool {
         match error {
-            LinkError::Transient(_) => true,
+            LinkError::Transient(_) | LinkError::NotPrimary | LinkError::Unreachable => true,
+            LinkError::ConnectionLost => write.is_none(),
             // Only under the id it took, which another session cannot replay.
             LinkError::NotCommitted => write.is_none_or(WriteId::replayable),
             // The link forgot the session, so one more try signs in again.
@@ -1246,7 +1250,15 @@ impl Retries {
                 self.signed_in_again = true;
                 true
             }
-            _ => false,
+            LinkError::Timeout
+            | LinkError::Fenced
+            | LinkError::NotRead
+            | LinkError::SessionChanged
+            | LinkError::Permission(_)
+            | LinkError::Rejected(_)
+            | LinkError::Protocol(_)
+            | LinkError::InvalidRequest(_)
+            | LinkError::Settings(_) => false,
         }
     }
 

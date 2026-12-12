@@ -33,9 +33,9 @@ use iggy_binary_protocol::PrepareHeader;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use metadata::CommitWalkStop;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
+use metadata::{CommitWalkStop, IggyMetadata};
 use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -216,7 +216,6 @@ where
     /// `reconcile_metadata_view_divergence` does, the other shard-side
     /// `truncate_from` caller. An in-process submit appends on its caller's
     /// task, so running on the pump does not keep an append off these ops.
-    #[allow(clippy::future_not_send)]
     async fn drop_unwalkable_metadata_entry<P>(
         &self,
         consensus: &VsrConsensus<B, P>,
@@ -343,7 +342,11 @@ where
         // walkable leaves a backup whose repair window closed below the op the
         // proof names with no site that arms the next one.
         let next_op = commit_min.saturating_add(1);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`Journal::header` takes the op as a usize, which holds every op on the 64-bit \
+                      targets the server builds for"
+        )]
         let next_op_resident = normal
             && !transferring
             && commit_min < commit_max
@@ -367,7 +370,11 @@ where
         }
     }
 
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    /// Run the metadata plane's part of one shard tick: send the Commit and
+    /// reply batches, tick the metadata consensus and send its actions, then
+    /// drive the gap detector, the state-transfer stall retry and the stalled
+    /// repair retry. The message pump calls it on each consensus tick and on
+    /// each tick of the graceful stop, before the partition tick.
     pub async fn tick_metadata(&self)
     where
         B: MessageBus + 'static,
@@ -470,9 +477,41 @@ where
         // drops the prepare, so under sustained traffic the heartbeat lands as
         // `Accepted` and the `Advanced`-gated arm in `on_commit` never fires.
         //
-        // Placed before the transfer-stall block below: that block's exhausted
-        // branch returns early, so a detector after it would be skipped on the
-        // tick that abandons a transfer.
+        // Placed before the transfer stall retry below: the tick returns once
+        // that retry abandons a transfer, so a detector after it would be
+        // skipped on the tick that abandons a transfer.
+        self.drive_metadata_gap_detector(metadata, consensus).await;
+        if self
+            .retry_stalled_metadata_transfer(metadata, consensus)
+            .await
+        {
+            return;
+        }
+        self.retry_stalled_metadata_repair(consensus).await;
+    }
+
+    /// Record the applied-log contradictions and prepare gap drops, arm
+    /// journal repair once the gap debounce fires, and resume a commit walk
+    /// parked over resident committed ops.
+    async fn drive_metadata_gap_detector(
+        &self,
+        metadata: &IggyMetadata<VsrConsensus<B>, MJ, S, M, SB>,
+        consensus: &VsrConsensus<B>,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: StateMachine<
+                Input = Message<PrepareHeader>,
+                Output = metadata::stm::result::ApplyReply,
+                Error = iggy_common::IggyError,
+            > + StreamsFrontend
+            + metadata::stm::snapshot::RestoreSnapshotInPlace<
+                metadata::stm::snapshot::MetadataSnapshot,
+            >,
+    {
         let contradictions = consensus.take_applied_log_contradictions();
         if contradictions > 0 {
             self.metrics
@@ -567,7 +606,32 @@ where
                 }
             }
         }
+    }
 
+    /// Re-request the descriptor or the pending chunk of a stalled state
+    /// transfer, or abandon a transfer past its retry budget and fall back to
+    /// journal repair. Returns `true` when it abandoned the transfer: the tick
+    /// then ends without the stalled repair retry.
+    async fn retry_stalled_metadata_transfer(
+        &self,
+        metadata: &IggyMetadata<VsrConsensus<B>, MJ, S, M, SB>,
+        consensus: &VsrConsensus<B>,
+    ) -> bool
+    where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: StateMachine<
+                Input = Message<PrepareHeader>,
+                Output = metadata::stm::result::ApplyReply,
+                Error = iggy_common::IggyError,
+            > + StreamsFrontend
+            + metadata::stm::snapshot::RestoreSnapshotInPlace<
+                metadata::stm::snapshot::MetadataSnapshot,
+            >,
+    {
         // Stall retry for an in-flight state transfer: descriptor or chunk
         // frames are fire-and-forget, so a lost one must not wedge the
         // session (and the boot flow behind it) forever.
@@ -603,7 +667,7 @@ where
                 if consensus.state_transfer_stage() != consensus::StateTransferStage::Idle {
                     consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
                 }
-                metadata.commit_journal().await;
+                let _: CommitWalkStop = metadata.commit_journal().await;
                 // Rotated, not the hint raw: this replica can BE the
                 // primary here (a leading replica that transferred to catch up
                 // on a checkpoint it lacked), and the arm refuses self.
@@ -615,7 +679,7 @@ where
                     self.maybe_request_metadata_repair(consensus, next_peer)
                         .await;
                 }
-                return;
+                return true;
             }
             tracing::info!(
                 target: "shard",
@@ -632,7 +696,6 @@ where
                     .await;
             }
         }
-
-        self.retry_stalled_metadata_repair(consensus).await;
+        false
     }
 }

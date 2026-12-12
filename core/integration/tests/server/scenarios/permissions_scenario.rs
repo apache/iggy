@@ -250,7 +250,7 @@ fn assert_unauthorized<T: std::fmt::Debug>(result: Result<T, IggyError>, context
         IggyError::ResourceNotFound(String::new()).as_code(),
         IggyError::StreamIdNotFound(dummy_id.clone()).as_code(),
         IggyError::StreamNameNotFound(String::new()).as_code(),
-        IggyError::TopicIdNotFound(dummy_id.clone(), dummy_id.clone()).as_code(),
+        IggyError::TopicIdNotFound(dummy_id.clone(), dummy_id).as_code(),
         IggyError::TopicNameNotFound(String::new(), String::new()).as_code(),
     ];
 
@@ -276,13 +276,13 @@ fn assert_unauthorized<T: std::fmt::Debug>(result: Result<T, IggyError>, context
 /// `CannotDeleteUser`, and `CannotChangePermissions`) into a generic
 /// `HttpResponseError` wrapping the typed JSON body. Read the exact code back
 /// from that body's `id` so the assertion stays exact over HTTP as well.
-pub(crate) fn assert_error_code<T: std::fmt::Debug>(
-    result: Result<T, IggyError>,
-    expected: IggyError,
+pub fn assert_error_code<T: std::fmt::Debug>(
+    result: &Result<T, IggyError>,
+    expected: &IggyError,
     context: &str,
 ) {
     let expected_code = expected.as_code();
-    match &result {
+    match result {
         Err(e) if e.as_code() == expected_code => {}
         // The HTTP client reports a 404 as `ResourceNotFound` with the same body.
         Err(IggyError::HttpResponseError(_, body) | IggyError::ResourceNotFound(body))
@@ -293,9 +293,12 @@ pub(crate) fn assert_error_code<T: std::fmt::Debug>(
 
 /// The `id` field of an HTTP `ErrorResponse` body is the wire `IggyError` code,
 /// so a status-collapsed `HttpResponseError` can still be matched exactly.
-pub(crate) fn http_error_id(body: &str) -> Option<u32> {
+pub fn http_error_id(body: &str) -> Option<u32> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    value.get("id")?.as_u64().map(|id| id as u32)
+    value
+        .get("id")?
+        .as_u64()
+        .map(|id| u32::try_from(id).unwrap())
 }
 
 fn assert_not_found_or_related<T: std::fmt::Debug>(result: Result<T, IggyError>, context: &str) {
@@ -306,7 +309,7 @@ fn assert_not_found_or_related<T: std::fmt::Debug>(result: Result<T, IggyError>,
         IggyError::ResourceNotFound(String::new()).as_code(),
         IggyError::StreamIdNotFound(dummy_id.clone()).as_code(),
         IggyError::StreamNameNotFound(String::new()).as_code(),
-        IggyError::TopicIdNotFound(dummy_id.clone(), dummy_id.clone()).as_code(),
+        IggyError::TopicIdNotFound(dummy_id.clone(), dummy_id).as_code(),
         IggyError::TopicNameNotFound(String::new(), String::new()).as_code(),
     ];
 
@@ -324,7 +327,7 @@ fn assert_not_found_or_related<T: std::fmt::Debug>(result: Result<T, IggyError>,
     }
 }
 
-/// Assert that result is Ok or FeatureUnavailable.
+/// Assert that result is Ok or `FeatureUnavailable`.
 /// Used for stateful operations (join/leave consumer group) that are not supported on HTTP.
 fn assert_ok_or_feature_unavailable(result: Result<(), IggyError>, context: &str) {
     match result {

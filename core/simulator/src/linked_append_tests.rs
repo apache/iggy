@@ -165,7 +165,7 @@ fn log_of(sim: &mut Simulator, replica: u8) -> Vec<u8> {
         );
         let (sender, receiver) = shard::channel(1);
         sim.executor.spawn(async move {
-            let _ = sender.try_send(poll.await);
+            let _: Result<(), _> = sender.try_send(poll.await);
         });
         sim.run_pumps();
         let fragments = receiver

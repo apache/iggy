@@ -15,6 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and drops the values that it does not check with `let _`"
+)]
+
 use super::*;
 use configs::cluster::ClusterJoinConfig;
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
@@ -28,6 +37,7 @@ use message_bus::replica::preamble::read_preamble;
 use message_bus::{AcceptedReplicaFn, IggyMessageBus};
 use server_common::Message;
 use std::cell::{Cell, RefCell};
+use std::net::SocketAddr;
 use tempfile::{TempDir, tempdir};
 
 const CLUSTER_SECRET: &str = "cluster-secret-of-at-least-32-bytes!";
@@ -135,6 +145,7 @@ async fn given_a_joiner_when_preflighting_should_require_an_existing_admission_w
     let calls = authority.calls.get();
     let mut offline = joiner_config(&directory, &[unreachable_seed().await]);
     offline.cluster.join.secret.clear();
+    offline.cluster.join.operation_id = OPERATION + 1;
     assert_eq!(
         inspect_join_record(&offline, Some(SLOT)).await.unwrap(),
         Some(admitted)
@@ -179,6 +190,7 @@ async fn given_admitted_node_or_its_full_disk_clone_when_restarting_without_the_
     for directory in [&original, &clone] {
         let mut restarted = joiner_config(directory, &[unreachable]);
         restarted.cluster.join.secret.clear();
+        restarted.cluster.join.operation_id = OPERATION + 1;
         let reused = join_cluster(&restarted, Some(SLOT))
             .await
             .expect("boots from its record")
@@ -202,7 +214,7 @@ async fn given_admitted_node_at_a_new_endpoint_when_booting_should_refuse_before
         .await
         .expect_err("an admitted node keeps its endpoint");
 
-    let configured: SocketAddr = MOVED_ENDPOINT.parse().expect("endpoint");
+    let configured: ReplicaEndpoint = MOVED_ENDPOINT.parse().expect("endpoint");
     assert_eq!(authority.calls.get(), calls, "no seed is asked");
     assert!(
         matches!(
@@ -431,7 +443,7 @@ async fn given_node_absent_from_every_roster_when_joining_should_skip_seeds_that
     );
     assert!(authority.calls.get() >= 2, "the first bind answers pending");
     assert_eq!(
-        (record.slot, record.endpoint),
+        (record.slot, record.endpoint.clone()),
         (SLOT, ENDPOINT.parse().expect("endpoint"))
     );
     assert_eq!(
@@ -483,7 +495,7 @@ async fn given_roster_member_or_join_off_when_joining_should_do_nothing() {
 struct ModelAuthority {
     cluster_id: u128,
     slot: u8,
-    endpoint: SocketAddr,
+    endpoint: ReplicaEndpoint,
     bound: RefCell<Option<StorageIncarnation>>,
     calls: Cell<usize>,
 }
@@ -536,7 +548,7 @@ impl JoinAuthority for ModelAuthority {
         JoinDecision::Accepted(JoinAcceptance {
             configuration: None,
             slot: self.slot,
-            endpoint: self.endpoint,
+            endpoint: self.endpoint.clone(),
             directory_revision: 5,
             members: members(),
         })
@@ -571,12 +583,12 @@ impl JoinAuthority for SelfListingAuthority {
         members.push(DirectoryMember {
             slot: request.slot,
             storage_incarnation: request.storage_incarnation,
-            endpoint: request.endpoint,
+            endpoint: request.endpoint.clone(),
         });
         JoinDecision::Accepted(JoinAcceptance {
             configuration: None,
             slot: request.slot,
-            endpoint: request.endpoint,
+            endpoint: request.endpoint.clone(),
             directory_revision: 5,
             members,
         })
@@ -588,12 +600,13 @@ fn members() -> Vec<DirectoryMember> {
         .map(|slot| DirectoryMember {
             slot,
             storage_incarnation: StorageIncarnation::UNBOUND,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 9090 + u16::from(slot))),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9090 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
         })
         .collect()
 }
 
-#[allow(clippy::future_not_send)]
 async fn admit(directory: &TempDir, seed: SocketAddr) -> JoinRecord {
     join_with(&joiner_config(directory, &[seed]), Some(SLOT), SCHEDULE)
         .await
@@ -623,7 +636,6 @@ fn joiner_config(directory: &TempDir, seeds: &[SocketAddr]) -> ServerConfig {
 
 /// A seed's replica listener: shard 0 serves join links and drops every
 /// static link, which no test opens.
-#[allow(clippy::future_not_send)]
 async fn spawn_seed(cluster_secret: &str, authority: Rc<dyn JoinAuthority>) -> SocketAddr {
     let config = shipped_config();
     let bus = Rc::new(IggyMessageBus::new(0));
@@ -653,7 +665,6 @@ async fn spawn_seed(cluster_secret: &str, authority: Rc<dyn JoinAuthority>) -> S
 /// A listener on the path to a seed that answers every join hello with a
 /// reject challenge carrying `status`. No MAC covers a reject, so anyone who
 /// can reach the joiner can send one.
-#[allow(clippy::future_not_send)]
 async fn spawn_forged_seed(status: HandshakeStatus) -> SocketAddr {
     let (bound, address) = listener::bind("127.0.0.1:0".parse().expect("loopback"))
         .await
@@ -677,18 +688,16 @@ async fn spawn_forged_seed(status: HandshakeStatus) -> SocketAddr {
     address
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn forged_reject(cluster_id: u128, status: HandshakeStatus) -> Message<GenericHeader> {
     Message::<GenericHeader>::new(HEADER_SIZE).transmute_header(|_, header: &mut GenericHeader| {
         header.command = Command::ReplicaChallenge;
         header.cluster = cluster_id;
-        header.size = HEADER_SIZE as u32;
+        header.size = u32::try_from(HEADER_SIZE).unwrap();
         header.reserved_command[auth::STATUS_OFFSET] = status as u8;
     })
 }
 
 /// An address nothing listens on.
-#[allow(clippy::future_not_send)]
 async fn unreachable_seed() -> SocketAddr {
     let (bound, address) = listener::bind("127.0.0.1:0".parse().expect("loopback"))
         .await

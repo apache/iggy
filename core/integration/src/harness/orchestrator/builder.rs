@@ -31,7 +31,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Builder for TestHarness with fluent configuration API.
+/// Builder for `TestHarness` with fluent configuration API.
 pub struct TestHarnessBuilder {
     test_name: Option<String>,
     server_config: Option<TestServerConfig>,
@@ -68,108 +68,126 @@ impl Default for TestHarnessBuilder {
 
 impl TestHarnessBuilder {
     /// Override the test name (defaults to thread name or UUID).
+    #[must_use]
     pub fn test_name(mut self, name: impl Into<String>) -> Self {
         self.test_name = Some(name.into());
         self
     }
 
     /// Configure the iggy-server.
+    #[must_use]
     pub fn server(mut self, config: TestServerConfig) -> Self {
         self.server_config = Some(config);
         self
     }
 
     /// Configure the iggy-server with default settings.
+    #[must_use]
     pub fn default_server(mut self) -> Self {
         self.server_config = Some(TestServerConfig::default());
         self
     }
 
     /// Configure the MCP server.
+    #[must_use]
     pub fn mcp(mut self, config: McpConfig) -> Self {
         self.mcp_config = Some(config);
         self
     }
 
     /// Configure the MCP server with default settings.
+    #[must_use]
     pub fn default_mcp(mut self) -> Self {
         self.mcp_config = Some(McpConfig::default());
         self
     }
 
     /// Configure the connectors runtime.
+    #[must_use]
     pub fn connectors_runtime(mut self, config: ConnectorsRuntimeConfig) -> Self {
         self.connectors_runtime_config = Some(config);
         self
     }
 
     /// Configure the JWKS server.
+    #[must_use]
     pub fn jwks(mut self, config: JwksConfig) -> Self {
         self.jwks_config = Some(config);
         self
     }
 
     /// Add a TCP client.
+    #[must_use]
     pub fn tcp_client(mut self) -> Self {
         self.clients.push(ClientConfig::tcp());
         self
     }
 
-    /// Add a TCP client with TCP_NODELAY.
+    /// Add a TCP client with `TCP_NODELAY`.
+    #[must_use]
     pub fn tcp_client_nodelay(mut self) -> Self {
         self.clients.push(ClientConfig::tcp().with_nodelay());
         self
     }
 
     /// Add a TCP client that auto-logins as root.
+    #[must_use]
     pub fn root_tcp_client(mut self) -> Self {
         self.clients.push(ClientConfig::root_tcp());
         self
     }
 
-    /// Add a TCP client with TCP_NODELAY that auto-logins as root.
+    /// Add a TCP client with `TCP_NODELAY` that auto-logins as root.
+    #[must_use]
     pub fn root_tcp_client_nodelay(mut self) -> Self {
         self.clients.push(ClientConfig::root_tcp().with_nodelay());
         self
     }
 
     /// Add a QUIC client.
+    #[must_use]
     pub fn quic_client(mut self) -> Self {
         self.clients.push(ClientConfig::quic());
         self
     }
 
     /// Add a QUIC client that auto-logins as root.
+    #[must_use]
     pub fn root_quic_client(mut self) -> Self {
         self.clients.push(ClientConfig::root_quic());
         self
     }
 
     /// Add an HTTP client.
+    #[must_use]
     pub fn http_client(mut self) -> Self {
         self.clients.push(ClientConfig::http());
         self
     }
 
     /// Add an HTTP client that auto-logins as root.
+    #[must_use]
     pub fn root_http_client(mut self) -> Self {
         self.clients.push(ClientConfig::root_http());
         self
     }
 
     /// Add a WebSocket client.
+    #[must_use]
     pub fn websocket_client(mut self) -> Self {
         self.clients.push(ClientConfig::websocket());
         self
     }
 
     /// Add a WebSocket client that auto-logins as root.
+    #[must_use]
     pub fn root_websocket_client(mut self) -> Self {
         self.clients.push(ClientConfig::root_websocket());
         self
     }
 
     /// Add a custom client configuration.
+    #[must_use]
     pub fn client(mut self, config: ClientConfig) -> Self {
         self.clients.push(config);
         self
@@ -178,6 +196,7 @@ impl TestHarnessBuilder {
     /// Set the primary transport and client config without auto-connecting.
     /// Used by the macro when the test doesn't use `client: &IggyClient` parameter
     /// but still needs transport info for `new_client()` etc.
+    #[must_use]
     pub fn primary_client(mut self, config: ClientConfig) -> Self {
         self.primary_transport = Some(config.transport);
         self.primary_client_config = Some(config);
@@ -185,7 +204,8 @@ impl TestHarnessBuilder {
     }
 
     /// Set whether to cleanup test data on successful completion.
-    pub fn cleanup(mut self, cleanup: bool) -> Self {
+    #[must_use]
+    pub const fn cleanup(mut self, cleanup: bool) -> Self {
         self.cleanup = cleanup;
         self
     }
@@ -194,7 +214,8 @@ impl TestHarnessBuilder {
     ///
     /// When set, creates N server nodes configured as a cluster.
     /// The first node starts as leader candidate, others as followers.
-    pub fn cluster_nodes(mut self, count: usize) -> Self {
+    #[must_use]
+    pub const fn cluster_nodes(mut self, count: usize) -> Self {
         self.cluster_node_count = Some(count);
         self
     }
@@ -204,11 +225,18 @@ impl TestHarnessBuilder {
     /// [`TestHarness::isolate_node`] and restore it with
     /// [`TestHarness::heal_node`]. Cluster-only: `build` fails for a single
     /// node. Client ports are not relayed.
-    pub fn peer_relays(mut self) -> Self {
+    #[must_use]
+    pub const fn peer_relays(mut self) -> Self {
         self.peer_relays = true;
         self
     }
 
+    /// Turn on [`Self::peer_relays`], so `build` fails for a single node, and
+    /// forward only the replica frames for which `filter` returns `true`.
+    ///
+    /// `filter` gets each whole frame, header first. A dropped frame is not
+    /// counted in [`PeerTraffic`](crate::harness::PeerTraffic).
+    #[must_use]
     pub fn filter_peer_frames(
         mut self,
         filter: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
@@ -218,7 +246,19 @@ impl TestHarnessBuilder {
         self
     }
 
-    /// Build the TestHarness. Does NOT start any binaries.
+    /// Build the `TestHarness`. Does NOT start any binaries.
+    ///
+    /// # Errors
+    ///
+    /// - [`TestBinaryError::FileSystemError`] when the test directory cannot
+    ///   be created.
+    /// - [`TestBinaryError::InvalidState`] when peer relays are asked for
+    ///   without a cluster, or ephemeral ports with a cluster. Also when the
+    ///   cluster ports cannot be reserved: no port band lies clear of the
+    ///   kernel's ephemeral range, a slot lock fails, every slot is in use, or
+    ///   a node has no replica port to relay.
+    /// - [`TestBinaryError::Io`] when a peer relay cannot bind its listener or
+    ///   start its thread.
     pub fn build(self) -> Result<TestHarness, TestBinaryError> {
         let mut context = TestContext::new(self.test_name, self.cleanup)?;
         context.ensure_created()?;
@@ -228,7 +268,7 @@ impl TestHarnessBuilder {
             self.server_config,
             self.cluster_node_count,
             self.peer_relays,
-            self.peer_frame_filter,
+            self.peer_frame_filter.as_ref(),
             &context,
         )?;
 
@@ -271,7 +311,7 @@ fn build_servers(
     server_config: Option<TestServerConfig>,
     cluster_node_count: Option<usize>,
     peer_relays: bool,
-    peer_frame_filter: Option<PeerFrameFilter>,
+    peer_frame_filter: Option<&PeerFrameFilter>,
     context: &Arc<TestContext>,
 ) -> Result<(Vec<ServerHandle>, Option<PeerRelays>), TestBinaryError> {
     let Some(config) = server_config else {
@@ -285,7 +325,12 @@ fn build_servers(
 
     let node_count = cluster_node_count.unwrap_or_else(default_cluster_node_count);
 
-    if node_count == 1 {
+    // A one-voter cluster still needs its roster and replica listener to admit learners.
+    let cluster_enabled = config
+        .extra_envs
+        .get("IGGY_CLUSTER_ENABLED")
+        .is_some_and(|value| value == "true");
+    if node_count == 1 && !cluster_enabled {
         if peer_relays {
             return Err(TestBinaryError::InvalidState {
                 message: "peer_relays needs a cluster, but the harness has a single node"
@@ -308,7 +353,7 @@ fn build_servers(
         });
     }
 
-    // Multi-node cluster: pre-reserve all ports
+    // Cluster: pre-reserve all ports
     let cluster_ports = ClusterPortReserver::reserve(node_count, config.ip_kind, &config)?;
     let all_addrs = cluster_ports.all_addresses();
     let cluster_name = format!("test-cluster-{}", Uuid::new_v4());
@@ -361,6 +406,10 @@ fn build_servers(
             cluster_envs.insert("IGGY_WEBSOCKET_ADDRESS".to_string(), websocket.to_string());
         }
 
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "`ClusterPortReserver::reserve` above locked one port slot per node, and the band has at most `u16::MAX` slots, so the node index fits in `u32`"
+        )]
         let mut server = ServerHandle::with_cluster_config(
             config.clone(),
             context.clone(),

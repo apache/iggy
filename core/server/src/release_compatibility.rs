@@ -44,6 +44,12 @@ pub struct ReleaseCompatibility {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each \
+              step"
+)]
 mod tests {
     use super::*;
     use message_bus::replica::handshake::MAX_COMPATIBLE_RELEASES;
@@ -273,7 +279,7 @@ mod tests {
                 consensus::client_table::CLIENT_TABLE_MAGIC,
                 consensus::state_manifest::STATE_MANIFEST_MAGIC
             ),
-            (14, 21, 26, *b"ICT6", *b"ISM1")
+            (15, 21, 26, *b"ICT6", *b"ISM1")
         );
         assert_eq!(
             (

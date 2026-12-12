@@ -38,7 +38,7 @@ pub const fn transport_kind_to_wire(kind: ClientTransportKind) -> u8 {
     match kind {
         ClientTransportKind::Quic => 2,
         ClientTransportKind::Ws | ClientTransportKind::Wss => 4,
-        _ => 1,
+        ClientTransportKind::Tcp | ClientTransportKind::TcpTls | _ => 1,
     }
 }
 
@@ -59,6 +59,10 @@ pub fn rewrite_request_body(
         .ok_or(IggyError::InvalidConfiguration)?;
     let size = u32::try_from(total_size).map_err(|_| IggyError::InvalidConfiguration)?;
     let mut rewritten = Message::<RoutedRequestHeader>::new(total_size);
+    #[expect(
+        clippy::expect_used,
+        reason = "`Message::new` zeroes a buffer aligned to `MESSAGE_ALIGN`, the slice is exactly one `RoutedRequestHeader`, and zero is a valid value of each field, `Command::Reserved` and `Operation::Reserved` included"
+    )]
     let header = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(
         &mut rewritten.as_mut_slice()[..std::mem::size_of::<RoutedRequestHeader>()],
     )

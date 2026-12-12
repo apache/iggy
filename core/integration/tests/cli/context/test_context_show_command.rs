@@ -37,7 +37,7 @@ struct TestContextShowCmd {
 }
 
 impl TestContextShowCmd {
-    fn new(
+    const fn new(
         test_iggy_context: TestIggyContext,
         context_to_show: String,
         expected_rows: Vec<String>,
@@ -96,7 +96,7 @@ pub async fn should_show_context_with_all_fields() {
             tcp_tls_enabled: Some(true),
             ..Default::default()
         },
-        extra: Default::default(),
+        extra: BTreeMap::default(),
     };
 
     iggy_cmd_test
@@ -163,7 +163,7 @@ struct TestContextShowNotFoundCmd {
 }
 
 impl TestContextShowNotFoundCmd {
-    fn new(test_iggy_context: TestIggyContext, context_to_show: String) -> Self {
+    const fn new(test_iggy_context: TestIggyContext, context_to_show: String) -> Self {
         Self {
             test_iggy_context,
             context_to_show,
@@ -213,13 +213,12 @@ pub async fn should_fail_for_nonexistent_context() {
 #[tokio::test]
 #[parallel]
 pub async fn should_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "show", "--help"],
-            format!(
-                r#"Show details of a specific context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "show", "--help"],
+        format!(
+            r"Show details of a specific context
 
 Displays the full configuration of a named context including
 transport, server addresses, TLS settings, and credentials.
@@ -237,22 +236,20 @@ Arguments:
 Options:
   -h, --help
 {CLAP_INDENT}Print help (see a summary with '-h')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }
 
 #[tokio::test]
 #[parallel]
 pub async fn should_short_help_match() {
-    let mut iggy_cmd_test = IggyCmdTest::default();
+    let iggy_cmd_test = IggyCmdTest::default();
 
-    iggy_cmd_test
-        .execute_test_for_help_command(TestHelpCmd::new(
-            vec!["context", "show", "-h"],
-            format!(
-                r#"Show details of a specific context
+    iggy_cmd_test.execute_test_for_help_command(&TestHelpCmd::new(
+        vec!["context", "show", "-h"],
+        format!(
+            r"Show details of a specific context
 
 {USAGE_PREFIX} context show <CONTEXT_NAME>
 
@@ -261,8 +258,7 @@ Arguments:
 
 Options:
   -h, --help  Print help (see more with '--help')
-"#,
-            ),
-        ))
-        .await;
+",
+        ),
+    ));
 }

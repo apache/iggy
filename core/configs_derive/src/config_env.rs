@@ -78,6 +78,9 @@ struct FieldOpts {
     /// Mark as secret (for builder documentation)
     secret: Option<bool>,
 
+    /// Preserve the original spelling, even if it looks numeric or boolean.
+    raw_string: Option<bool>,
+
     /// Treat this field as a leaf value (not a nested config struct)
     leaf: Option<bool>,
 
@@ -94,6 +97,7 @@ struct EnvMapping {
     /// Relative config path (e.g., "enabled" not "http.enabled")
     config_path: String,
     is_secret: bool,
+    raw_string: bool,
     builder_method_name: Ident,
 }
 
@@ -196,6 +200,7 @@ fn generate_enum_impl(
                 env_name: #env_segment,
                 config_path: #tag_name,
                 is_secret: false,
+                raw_string: false,
                 max_elements: &[],
             });
         }
@@ -255,11 +260,13 @@ fn generate_struct_impl(
         let env_name = format!("{}{}", prefix_str, mapping.env_suffix);
         let config_path = &mapping.config_path;
         let is_secret = mapping.is_secret;
+        let raw_string = mapping.raw_string;
         quote! {
             configs::EnvVarTemplate {
                 env_name: #env_name,
                 config_path: #config_path,
                 is_secret: #is_secret,
+                raw_string: #raw_string,
                 max_elements: &[],
             }
         }
@@ -369,6 +376,7 @@ fn nested_template_extend(info: &NestedFieldInfo, prefix_str: &str) -> TokenStre
                 env_name,
                 config_path,
                 is_secret: template.is_secret,
+                raw_string: template.raw_string,
                 max_elements,
             });
         }
@@ -492,6 +500,7 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
                 env_suffix,
                 config_path: field_name,
                 is_secret: field.secret.unwrap_or_default(),
+                raw_string: field.raw_string.unwrap_or_default(),
                 builder_method_name,
             });
         } else {

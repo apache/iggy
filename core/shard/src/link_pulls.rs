@@ -79,11 +79,8 @@ use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame};
 use iggy_binary_protocol::PrepareHeader;
 
 pub use bucket::PeerBucket;
-pub use catch_up::{CatchUp, CatchUpRead, SegmentRead, SegmentStart, TakeError, Taken};
-pub use follow::{
-    AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, Probed,
-    PullState, Skip, SkipReason, Step,
-};
+pub(crate) use follow::PullState;
+pub use follow::{Handover, HandoverGap};
 
 // A fetched batch becomes a linked request in place: the request header
 // goes into the room in front of the batch.
@@ -121,8 +118,9 @@ pub struct LinkPullSettings {
     /// How often a partition's committed offset is stored on the origin at
     /// most.
     pub position_interval: Duration,
-    /// The first and the longest wait after failures in a row.
+    /// The first wait after a failed read.
     pub min_backoff: Duration,
+    /// Upper bound on the wait after consecutive failures.
     pub max_backoff: Duration,
     /// How long a partition whose origin lost its tail waits between reads.
     pub lost_tail_pause: Duration,
@@ -141,6 +139,7 @@ pub struct LinkPullSettings {
 }
 
 impl LinkPullSettings {
+    /// Use the default read, retry and polling limits for this geo origin.
     #[must_use]
     pub const fn new(own_origin: String) -> Self {
         Self {
@@ -168,9 +167,11 @@ impl LinkPullSettings {
 /// link pulls it from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedShadowPartition {
+    /// The partition in this cluster that receives the pulled batches.
     pub namespace: IggyNamespace,
     /// Its incarnation in this cluster.
     pub created_revision: u64,
+    /// The peer and topic incarnation from which to pull this partition.
     pub source: LinkedShadowSource,
 }
 
@@ -181,6 +182,7 @@ pub enum LinkedLogView {
     Gone,
     /// This replica does not lead its log.
     NotLeading,
+    /// This replica leads the linked partition and can propose batches for it.
     Leading {
         /// See `IggyPartition::linked_next_offset`.
         next: u64,
@@ -191,11 +193,14 @@ pub enum LinkedLogView {
 
 /// A batch the pump proposed, with the reply that its commit sends.
 pub struct Proposed {
+    /// The first offset after the proposed batch.
     pub end_offset: u64,
     /// When the origin stored the batch, in microseconds since the Unix
     /// epoch.
     pub origin_timestamp: u64,
+    /// Encoded length of the batch in bytes.
     pub bytes: u64,
+    /// Resolves when the partition answers the proposed append.
     pub reply: consensus::Receiver<Message<ReplyHeader>>,
 }
 
@@ -209,6 +214,7 @@ pub enum HandoverStop {
     /// The partition takes no request now. The batches from the first one
     /// it did not take.
     NoRoom(Vec<Handover>),
+    /// The partition rejected the linked append.
     Refused(LinkedAppendError),
     /// The batch is not one the partition can append.
     Malformed,
@@ -216,17 +222,22 @@ pub enum HandoverStop {
 
 /// What the pump did with a handover.
 pub struct HandoverOutcome {
+    /// Batches accepted for proposal, in the order received.
     pub proposed: Vec<Proposed>,
+    /// Why the remaining batches could not be proposed.
     pub stop: Option<HandoverStop>,
 }
 
 /// The shard as a pull sees it. A trait so that the pull does not carry the
 /// shard's type parameters.
 pub trait LinkedLogs: 'static {
+    /// The shard whose primary partitions this pull follows.
     fn shard_id(&self) -> u16;
 
+    /// Metrics for the pulls run by this shard.
     fn metrics(&self) -> ShardMetrics;
 
+    /// The links through which this shard reads each origin.
     fn peer_links(&self) -> Rc<PeerLinks>;
 
     /// The bucket of the peer `origin`, `None` on a node that does not read
@@ -237,6 +248,7 @@ pub trait LinkedLogs: 'static {
     /// leads, in namespace order.
     fn linked_partitions(&self) -> Vec<LinkedShadowPartition>;
 
+    /// Current leadership and offsets for this partition incarnation.
     fn linked_log(&self, namespace: IggyNamespace, created_revision: u64) -> LinkedLogView;
 
     /// Hand `handovers` to the pump. `Err` gives them back when the pump's
@@ -251,6 +263,7 @@ pub trait LinkedLogs: 'static {
         handovers: Vec<Handover>,
     ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>>;
 
+    /// Run a pull task on the executor that owns this shard.
     fn spawn(&self, future: LocalBoxFuture<'static, ()>);
 }
 
@@ -258,7 +271,7 @@ pub trait LinkedLogs: 'static {
 /// frames cross threads, and the batches and replies of a handover stay on
 /// this one.
 #[derive(Default)]
-pub struct LinkHandovers {
+pub(crate) struct LinkHandovers {
     parked: RefCell<HashMap<u64, ParkedHandover>>,
     tickets: Cell<u64>,
 }
@@ -272,7 +285,6 @@ struct ParkedHandover {
 
 /// Run the pulls of the linked shadow partitions of the shard of `logs`
 /// until `token` fires.
-#[allow(clippy::future_not_send)]
 pub async fn run_link_pulls<L: LinkedLogs>(
     logs: Rc<L>,
     settings: LinkPullSettings,
@@ -308,7 +320,7 @@ pub async fn run_link_pulls<L: LinkedLogs>(
                 continue;
             }
             let members = Rc::new(task::TopicMembers::new(partitions));
-            topics.insert(key.clone(), Rc::clone(&members));
+            let _: Option<Rc<task::TopicMembers>> = topics.insert(key.clone(), Rc::clone(&members));
             let pull = task::TopicPull::new(
                 Rc::clone(&logs),
                 key,
@@ -409,7 +421,7 @@ where
         let ticket = self.link_handovers.tickets.get().wrapping_add(1);
         self.link_handovers.tickets.set(ticket);
         let (done, outcome) = oneshot::channel();
-        self.link_handovers.parked.borrow_mut().insert(
+        let _: Option<ParkedHandover> = self.link_handovers.parked.borrow_mut().insert(
             ticket,
             ParkedHandover {
                 namespace,
@@ -439,7 +451,6 @@ where
 {
     /// Propose the batches parked under `ticket`, in order, while this
     /// replica leads the partition's log and the partition takes them.
-    #[allow(clippy::future_not_send)]
     pub(crate) async fn on_linked_handover(&self, ticket: u64)
     where
         MJ: JournalHandle,
@@ -453,10 +464,9 @@ where
         let outcome = self
             .propose_linked(parked.namespace, parked.created_revision, parked.handovers)
             .await;
-        let _ = parked.done.send(outcome);
+        let _: Option<()> = parked.done.send(outcome).ok();
     }
 
-    #[allow(clippy::future_not_send)]
     async fn propose_linked(
         &self,
         namespace: IggyNamespace,
