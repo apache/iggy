@@ -794,7 +794,7 @@ fn served_sections(
 async fn read_allotted<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     targets: &[FetchTarget],
-    allotted: Vec<Read>,
+    mut allotted: Vec<Read>,
     (caller, auto_commit, commit_gate): (DeferredPollContext, bool, Option<CommitGate>),
     (started, timeout, first_turn): (u64, u64, OversizedTurn),
 ) -> (Vec<Option<PartitionReadReply>>, Vec<FetchReadGuard>)
@@ -809,7 +809,9 @@ where
     let reply_at = timeout.saturating_sub(FETCH_REPLY_MARGIN_US);
     let mut target_replies: Vec<Option<PartitionReadReply>> =
         iter::repeat_with(|| None).take(targets.len()).collect();
-    let mut waiting = VecDeque::from(allotted);
+    if allotted.is_empty() {
+        return (target_replies, Vec::new());
+    }
     let start_read =
         |read: Read, oversized_turn: OversizedTurn, replies: &mut [Option<PartitionReadReply>]| {
             replies[read.index] = Some(PartitionReadReply::Rejected(
@@ -828,51 +830,54 @@ where
                 (read.index, read.max_bytes, reply, read.reservation)
             }
         };
-    let mut pending = FuturesUnordered::new();
-    let mut first_answered = true;
-    if let Some(first) = waiting.pop_front() {
-        let covered = first.covered;
-        pending.push(start_read(first, first_turn.clone(), &mut target_replies));
-        if covered {
-            let follower = first_turn.follower();
-            pending.extend(
-                mem::take(&mut waiting)
-                    .into_iter()
-                    .map(|read| start_read(read, follower.clone(), &mut target_replies)),
-            );
-        } else {
-            first_answered = false;
-        }
-    }
     let mut reply_timer = pin!(shard.bus.sleep(Duration::from_micros(
         reply_at.saturating_sub(shard.bus.monotonic_micros())
     )));
     let mut held_reads = Vec::new();
+    if allotted.len() == 1 {
+        let Some(first) = allotted.pop() else {
+            return (target_replies, held_reads);
+        };
+        let read = pin!(start_read(first, first_turn, &mut target_replies));
+        if let Either::Left(((index, _, reply, reservation), _)) = select(read, reply_timer).await {
+            let _: usize = finish_read(
+                &mut target_replies[index],
+                &mut held_reads,
+                reply,
+                reservation,
+            );
+        }
+        return (target_replies, held_reads);
+    }
+    let mut waiting = VecDeque::from(allotted);
+    let Some(first) = waiting.pop_front() else {
+        return (target_replies, held_reads);
+    };
+    let mut first_answered = first.covered;
+    let mut pending = FuturesUnordered::new();
+    pending.push(start_read(first, first_turn.clone(), &mut target_replies));
+    if first_answered {
+        let follower = first_turn.follower();
+        pending.extend(
+            mem::take(&mut waiting)
+                .into_iter()
+                .map(|read| start_read(read, follower.clone(), &mut target_replies)),
+        );
+    }
     while let Either::Left((Some((index, max_bytes, reply, reservation)), _)) =
         select(pending.next(), reply_timer.as_mut()).await
     {
-        let bytes = match &reply {
-            Some(PartitionReadReply::Poll { fragments, .. }) => {
-                fragments.iter().map(Fragment::len).sum()
-            }
-            _ => 0,
-        };
         let uncommitted = match &reply {
             Some(PartitionReadReply::Rejected(_)) => true,
             Some(PartitionReadReply::Poll { fragments, .. }) => fragments.is_empty(),
             _ => false,
         };
-        // A refused read stored nothing and adds nothing to the reply. Its
-        // room goes back now, so the fetch can read that target again.
-        if let Some(mut reservation) = reservation
-            && !matches!(&reply, Some(PartitionReadReply::Rejected(_)))
-        {
-            reservation.settle(bytes);
-            held_reads.push(reservation);
-        }
-        if let Some(reply) = reply {
-            target_replies[index] = Some(reply);
-        }
+        let bytes = finish_read(
+            &mut target_replies[index],
+            &mut held_reads,
+            reply,
+            reservation,
+        );
         if !first_answered {
             first_answered = true;
             if bytes > (max_bytes as usize).saturating_sub(KNOWN_BYTES_SLACK as usize) {
@@ -894,6 +899,32 @@ where
         }
     }
     (target_replies, held_reads)
+}
+
+fn finish_read(
+    slot: &mut Option<PartitionReadReply>,
+    held_reads: &mut Vec<FetchReadGuard>,
+    reply: Option<PartitionReadReply>,
+    reservation: Option<FetchReadGuard>,
+) -> usize {
+    let bytes = match &reply {
+        Some(PartitionReadReply::Poll { fragments, .. }) => {
+            fragments.iter().map(Fragment::len).sum()
+        }
+        _ => 0,
+    };
+    // A refused read stored nothing and adds nothing to the reply. Its
+    // room goes back now, so the fetch can read that target again.
+    if let Some(mut reservation) = reservation
+        && !matches!(&reply, Some(PartitionReadReply::Rejected(_)))
+    {
+        reservation.settle(bytes);
+        held_reads.push(reservation);
+    }
+    if let Some(reply) = reply {
+        *slot = Some(reply);
+    }
+    bytes
 }
 
 /// The sections of a fetch in request order, from the read replies (D4, D7).
@@ -1388,84 +1419,143 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let by_id = (ready_targets.len() > 1).then(|| {
-        ready_targets
+    let limits = shard.deferred_poll_config();
+    let reply_cap = u32::try_from(limits.max_read_bytes).unwrap_or(u32::MAX);
+    let budget = (wire.count, wire.max_bytes.min(reply_cap));
+    if let [readiness] = ready_targets {
+        let Some((index, target)) = targets
             .iter()
-            .map(|target| (target.partition_id, target))
-            .collect::<AHashMap<_, _>>()
-    });
-    let ready = |partition_id| {
-        by_id.as_ref().map_or_else(
-            || {
-                ready_targets
-                    .first()
-                    .filter(|target| target.partition_id == partition_id)
-            },
-            |index| index.get(&partition_id).copied(),
+            .enumerate()
+            .find(|(_, target)| target.partition_id == readiness.partition_id)
+        else {
+            return (Vec::new(), 0);
+        };
+        let want = read_want(index, target, readiness);
+        let Some(planned) = plan_single_want(want, budget, every_target) else {
+            return (Vec::new(), 1);
+        };
+        return reserve_planned_read(
+            shard,
+            sessions,
+            target,
+            planned,
+            readiness.known_bytes,
+            (wire.targets.len() == 1, consumer_client_id, &limits),
         )
-    };
+        .map_or_else(|| (Vec::new(), 1), |read| (vec![read], 0));
+    }
+    if ready_targets.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let by_id: AHashMap<_, _> = ready_targets
+        .iter()
+        .map(|target| (target.partition_id, target))
+        .collect();
     let wants: Vec<ReadWant> = targets
         .iter()
         .enumerate()
         .filter_map(|(index, target)| {
-            let readiness = ready(target.partition_id)?;
-            let bytes = readiness.known_bytes.map_or(target.max_bytes, |known| {
-                u32::try_from(known)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(KNOWN_BYTES_SLACK)
-                    .min(target.max_bytes)
-                    .max(MIN_READ_BYTES)
-            });
-            Some(ReadWant {
-                index,
-                available: u32::try_from(readiness.available).unwrap_or(u32::MAX),
-                bytes,
-            })
+            let readiness = by_id.get(&target.partition_id).copied()?;
+            Some(read_want(index, target, readiness))
         })
         .collect();
-    let limits = shard.deferred_poll_config();
-    let reply_cap = u32::try_from(limits.max_read_bytes).unwrap_or(u32::MAX);
-    let planned = split_fetch(
-        &wants,
-        (wire.count, wire.max_bytes.min(reply_cap)),
-        every_target,
-    );
+    let planned = split_fetch(&wants, budget, every_target);
     let mut budget_waits = (wants.len() - planned.len()) as u64;
     let mut allotted = Vec::with_capacity(planned.len());
     for read in planned {
         let target = &targets[read.index];
-        // The owner that `deferred_read` sends the read to, so that a read
-        // without a routing row is counted too.
-        let reservation = shard
-            .read_owner(target.namespace)
-            .map_or(Some(None), |owner| {
-                SessionManager::reserve_fetch_read(
-                    sessions,
-                    (consumer_client_id, owner),
-                    read.max_bytes as usize,
-                    &limits,
-                )
-                .map(Some)
-            });
-        let Some(reservation) = reservation else {
+        let known_bytes = by_id
+            .get(&target.partition_id)
+            .and_then(|readiness| readiness.known_bytes);
+        let Some(read) = reserve_planned_read(
+            shard,
+            sessions,
+            target,
+            read,
+            known_bytes,
+            (wire.targets.len() == 1, consumer_client_id, &limits),
+        ) else {
             budget_waits += 1;
             continue;
         };
-        let covered = ready(target.partition_id)
-            .and_then(|readiness| readiness.known_bytes)
-            .is_some_and(|known| {
-                u64::from(read.max_bytes) >= known.saturating_add(u64::from(KNOWN_BYTES_SLACK))
-            });
-        allotted.push(Read {
-            index: read.index,
-            count: read.count,
-            max_bytes: read.max_bytes,
-            covered,
-            holdable: wire.targets.len() == 1,
-            reservation,
-        });
+        allotted.push(read);
     }
     (allotted, budget_waits)
+}
+
+fn read_want(index: usize, target: &FetchTarget, readiness: &ReadyTarget) -> ReadWant {
+    let bytes = readiness.known_bytes.map_or(target.max_bytes, |known| {
+        u32::try_from(known)
+            .unwrap_or(u32::MAX)
+            .saturating_add(KNOWN_BYTES_SLACK)
+            .min(target.max_bytes)
+            .max(MIN_READ_BYTES)
+    });
+    ReadWant {
+        index,
+        available: u32::try_from(readiness.available).unwrap_or(u32::MAX),
+        bytes,
+    }
+}
+
+fn plan_single_want(
+    want: ReadWant,
+    (count, max_bytes): (u32, u32),
+    every_target: bool,
+) -> Option<PlannedRead> {
+    let bytes = want.bytes.min(max_bytes);
+    let read_count = want.available.min(count);
+    let shared =
+        every_target || (want.available <= count && want.bytes <= max_bytes.max(MIN_READ_BYTES));
+    if bytes < MIN_READ_BYTES || count == 0 || (!shared && read_count == 0) {
+        return None;
+    }
+    Some(PlannedRead {
+        index: want.index,
+        count: read_count,
+        max_bytes: bytes,
+    })
+}
+
+fn reserve_planned_read<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    sessions: &Rc<RefCell<SessionManager>>,
+    target: &FetchTarget,
+    read: PlannedRead,
+    known_bytes: Option<u64>,
+    (holdable, consumer_client_id, limits): (bool, u128, &shard::config::DeferredPollConfig),
+) -> Option<Read>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    // The owner that `deferred_read` sends the read to, so that a read
+    // without a routing row is counted too.
+    let reservation = shard
+        .read_owner(target.namespace)
+        .map_or(Some(None), |owner| {
+            SessionManager::reserve_fetch_read(
+                sessions,
+                (consumer_client_id, owner),
+                read.max_bytes as usize,
+                limits,
+            )
+            .map(Some)
+        })?;
+    let covered = known_bytes.is_some_and(|known| {
+        u64::from(read.max_bytes) >= known.saturating_add(u64::from(KNOWN_BYTES_SLACK))
+    });
+    Some(Read {
+        index: read.index,
+        count: read.count,
+        max_bytes: read.max_bytes,
+        covered,
+        holdable,
+        reservation,
+    })
 }
 
 /// What one ready target of a fetch can read: its index among the targets, the

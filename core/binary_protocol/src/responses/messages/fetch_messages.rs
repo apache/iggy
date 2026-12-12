@@ -168,7 +168,22 @@ impl<'a> FetchMessagesResponse<'a> {
         headers: &[FetchMessagesSectionHeader],
         head: &mut [u8],
     ) -> Result<(), WireError> {
-        let count = u32::try_from(headers.len())
+        Self::write_head_from(headers.iter(), head)
+    }
+
+    /// Writes the count and the table into `head` directly from an iterator of
+    /// section headers, without allocating an intermediate header vector.
+    ///
+    /// # Errors
+    /// Returns `WireError::Validation` when `head` is not
+    /// [`Self::head_size`] bytes, for more sections than a request has
+    /// targets, or for an error section with records.
+    pub fn write_head_from<'h, I>(headers: I, head: &mut [u8]) -> Result<(), WireError>
+    where
+        I: ExactSizeIterator<Item = &'h FetchMessagesSectionHeader> + Clone,
+    {
+        let len = headers.len();
+        let count = u32::try_from(len)
             .ok()
             .filter(|count| *count <= MAX_PARTITIONS_PER_REQUEST);
         let Some(count) = count else {
@@ -176,13 +191,13 @@ impl<'a> FetchMessagesResponse<'a> {
                 "fetch reply has more sections than a request has targets".into(),
             ));
         };
-        if head.len() != Self::head_size(headers.len()) {
+        if head.len() != Self::head_size(len) {
             return Err(WireError::Validation(
                 "fetch reply head does not match its table".into(),
             ));
         }
         if headers
-            .iter()
+            .clone()
             .any(FetchMessagesSectionHeader::is_error_with_records)
         {
             return Err(WireError::Validation(

@@ -576,8 +576,7 @@ pub fn build_fetch_messages_reply(
     commit: u64,
     sections: Vec<(FetchMessagesSectionHeader, ResponseFragments)>,
 ) -> Result<BusMessage, IggyError> {
-    let headers: Vec<_> = sections.iter().map(|(header, _)| *header).collect();
-    let head_len = FetchMessagesResponse::head_size(headers.len());
+    let head_len = FetchMessagesResponse::head_size(sections.len());
     let records_len: usize = sections
         .iter()
         .flat_map(|(_, records)| records)
@@ -596,7 +595,7 @@ pub fn build_fetch_messages_reply(
     let mut head = Owned::<MESSAGE_ALIGN>::zeroed(header_len + head_len);
     let (header_bytes, body_head) = head.as_mut_slice().split_at_mut(header_len);
     header_bytes.copy_from_slice(bytemuck::bytes_of(&header));
-    FetchMessagesResponse::write_head(&headers, body_head)
+    FetchMessagesResponse::write_head_from(sections.iter().map(|(section, _)| section), body_head)
         .map_err(|_| IggyError::InvalidCommand)?;
     let mut frames = ResponseFragments::with_capacity(
         1 + sections

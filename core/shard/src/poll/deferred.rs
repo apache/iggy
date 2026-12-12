@@ -2335,15 +2335,18 @@ where
         {
             let mut state = self.deferred_polls.state.borrow_mut();
             let state = &mut *state;
-            let mut disconnected = Vec::new();
             if state.pushes.is_empty() {
                 return;
             }
-            state.flush_id = state.flush_id.checked_add(1).unwrap_or_else(|| {
-                for watch in state.watches.values_mut() {
-                    watch.last_flush = 0;
-                }
-                1
+            let mut disconnected = Vec::new();
+            let flush_id = (state.pushes.len() > 1).then(|| {
+                state.flush_id = state.flush_id.checked_add(1).unwrap_or_else(|| {
+                    for watch in state.watches.values_mut() {
+                        watch.last_flush = 0;
+                    }
+                    1
+                });
+                state.flush_id
             });
             state.pushes.retain(|watcher, namespaces| {
                 let Some(sender) = self.senders.get(usize::from(*watcher)) else {
@@ -2356,33 +2359,28 @@ where
                 if lane.len() >= room {
                     return true;
                 }
-                let mut updates = namespaces.iter().filter_map(|namespace| {
-                    let watch = state.watches.get_mut(namespace)?;
-                    let seq = watch
-                        .watchers
-                        .iter()
-                        .find(|candidate| candidate.shard == *watcher)?
-                        .seq;
-                    let served = if watch.last_flush == state.flush_id {
-                        watch.last.clone()
-                    } else {
-                        let served = self.served_state(*namespace, &watch.groups);
-                        watch.last.clone_from(&served);
-                        watch.last_flush = state.flush_id;
-                        served
+                let states = if namespaces.rest.is_empty() {
+                    let Some(namespace) = namespaces.first else {
+                        return false;
                     };
-                    Some(WatchedState {
-                        namespace: *namespace,
-                        seq,
-                        state: served,
-                    })
-                });
-                let Some(first) = updates.next() else {
-                    return false;
+                    let Some(watched) =
+                        self.watched_state(&mut state.watches, namespace, *watcher, flush_id)
+                    else {
+                        return false;
+                    };
+                    vec![watched]
+                } else {
+                    let mut updates = namespaces.iter().filter_map(|namespace| {
+                        self.watched_state(&mut state.watches, *namespace, *watcher, flush_id)
+                    });
+                    let Some(first) = updates.next() else {
+                        return false;
+                    };
+                    let mut states = Vec::with_capacity(1 + namespaces.rest.len().min(8));
+                    states.push(first);
+                    states.extend(updates);
+                    states
                 };
-                let mut states = Vec::with_capacity(1 + namespaces.rest.len().min(3));
-                states.push(first);
-                states.extend(updates);
                 let pushed = states.len() as u64;
                 let update = LifecycleFrame::ReadinessUpdate {
                     from: self.id,
@@ -2413,6 +2411,40 @@ where
             }
         }
         self.unwatch_partitions(idle);
+    }
+
+    fn watched_state(
+        &self,
+        watches: &mut BTreeMap<IggyNamespace, Watch>,
+        namespace: IggyNamespace,
+        shard_id: u16,
+        flush_id: Option<u64>,
+    ) -> Option<WatchedState> {
+        let watch = watches.get_mut(&namespace)?;
+        let seq = watch
+            .watchers
+            .iter()
+            .find(|candidate| candidate.shard == shard_id)?
+            .seq;
+        let served = match flush_id {
+            Some(id) if watch.last_flush == id => watch.last.clone(),
+            Some(id) => {
+                let served = self.served_state(namespace, &watch.groups);
+                watch.last.clone_from(&served);
+                watch.last_flush = id;
+                served
+            }
+            None => {
+                let served = self.served_state(namespace, &watch.groups);
+                watch.last.clone_from(&served);
+                served
+            }
+        };
+        Some(WatchedState {
+            namespace,
+            seq,
+            state: served,
+        })
     }
 
     /// A tick sweeps `MAINTENANCE_BUDGET` watched partitions and as many

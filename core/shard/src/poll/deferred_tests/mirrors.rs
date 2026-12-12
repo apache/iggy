@@ -1241,3 +1241,74 @@ async fn empty_read_before_the_retained_offsets_moves_to_the_first_one() {
     assert!(fragments.is_empty());
     assert_eq!(next_offset, Some(2));
 }
+
+#[compio::test]
+async fn given_cancelled_watches_when_flushing_should_skip_only_the_cancelled_targets() {
+    let mut owner = owner_of(&[&["first"], &["second"]]).await;
+    let (senders, _main, mut replies) = shard_mesh_channels(3, INBOX, 1);
+    owner.attach_senders(senders);
+    let cancelled = replies[1].take().unwrap();
+    let remaining = replies[2].take().unwrap();
+    let targets = [
+        readiness_target(&owner, 0, PollingStrategy::offset(0)),
+        readiness_target(&owner, 1, PollingStrategy::offset(0)),
+    ];
+    owner.watch_partitions(ReadinessWatch { shard: 1, seq: 7 }, &targets);
+    owner.watch_partitions(ReadinessWatch { shard: 2, seq: 11 }, &targets[1..]);
+    owner.unwatch_readiness(1, vec![(namespace(), 7), (partition_namespace(1), 7)]);
+    owner.flush_readiness_pushes();
+    assert!(cancelled.try_recv().is_err());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReadinessUpdate { states, .. })) =
+        remaining.try_recv()
+    else {
+        panic!("the remaining watcher must receive its partition");
+    };
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].namespace, partition_namespace(1));
+    assert_eq!(states[0].seq, 11);
+    assert_eq!(owner.metrics.deferred_polls.readiness_pushes.get(), 1);
+    assert!(owner.deferred_polls.state.borrow().pushes.is_empty());
+}
+
+#[compio::test]
+async fn given_single_then_multi_watcher_flush_should_refresh_and_reuse_state() {
+    let mut owner = owner_of(&[&["first"]]).await;
+    let (senders, _main, mut replies) = shard_mesh_channels(3, INBOX, 4);
+    owner.attach_senders(senders);
+    let first = replies[1].take().unwrap();
+    let second = replies[2].take().unwrap();
+    let target = [readiness_target(&owner, 0, PollingStrategy::offset(0))];
+    // Single watcher flush takes the uncached path without touching flush_id.
+    owner.watch_partitions(ReadinessWatch { shard: 1, seq: 3 }, &target);
+    owner.flush_readiness_pushes();
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReadinessUpdate { states, .. })) =
+        first.try_recv()
+    else {
+        panic!("single watcher receives its initial update");
+    };
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].seq, 3);
+    assert_eq!(states[0].state.as_ref().unwrap().visibility.offset, Some(0));
+
+    // Add a second watcher and advance the partition, then flush both together.
+    owner.watch_partitions(ReadinessWatch { shard: 2, seq: 5 }, &target);
+    owner.flush_readiness_pushes();
+    let _ = second.try_recv().expect("second watcher initial update");
+    commit(&owner, &["second"], 2).await;
+    {
+        let mut state = owner.deferred_polls.state.borrow_mut();
+        let _: bool = state.pushes.entry(1).or_default().insert(namespace());
+        let _: bool = state.pushes.entry(2).or_default().insert(namespace());
+    }
+    owner.flush_readiness_pushes();
+    for (lane, expected_seq) in [(first, 3), (second, 5)] {
+        let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReadinessUpdate { states, .. })) =
+            lane.try_recv()
+        else {
+            panic!("watcher receives refreshed shared state");
+        };
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].seq, expected_seq);
+        assert_eq!(states[0].state.as_ref().unwrap().visibility.offset, Some(1));
+    }
+}
