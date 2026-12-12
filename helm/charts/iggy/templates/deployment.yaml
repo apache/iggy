@@ -214,6 +214,10 @@ spec:
   {{- if and $join.enabled (not (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server "dataPath" $dataPath))) }}
     {{- fail "a joiner must retain its disk identity. Enable server.persistence or mount a writable persistent volume at IGGY_PATH" }}
   {{- end }}
+  {{- if and $join.enabled (not (hasKey $env "IGGY_PATH")) }}
+            - name: IGGY_PATH
+              value: {{ $dataPath | quote }}
+  {{- end }}
   {{- if and .Values.server.cluster.enabled (or $declaredInEnv .Values.server.advertisedAddress) }}
     {{- fail "cluster mode ignores IGGY_NODE_ADVERTISED_ADDRESS and server.advertisedAddress. Set advertisedAddress on this node's server.cluster.nodes entry instead" }}
   {{- end }}
@@ -231,6 +235,9 @@ spec:
             {{- . | nindent 12 }}
   {{- end }}
   {{- range $transport := list "http" "tcp" "quic" "websocket" }}
+    {{- if and $join.enabled (ne $transport "quic") (eq (int $ports.tcpReplica) (int (get $ports $transport))) }}
+      {{- fail (printf "server.cluster.join.endpoint conflicts with server.ports.%s" $transport) }}
+    {{- end }}
     {{- $name := printf "IGGY_%s_ADDRESS" (upper $transport) }}
     {{- if and $join.enabled (hasKey $env $name) }}
       {{- if not (hasSuffix (printf ":%d" (int (get $ports $transport))) (get $env $name)) }}

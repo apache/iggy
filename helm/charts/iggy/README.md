@@ -192,7 +192,13 @@ references the Secret with `secretKeyRef` and keeps slot 3 out of the roster.
 A joiner must keep its disk identity across Pod replacements. Enable
 `server.persistence` as in the DNS example or mount a writable persistent
 volume at `IGGY_PATH` through `server.extraVolumes` and `server.extraVolumeMounts`.
-Joiner listener overrides in `server.env` must use the ports in `server.ports`.
+The chart sets `IGGY_PATH=/app/local_data` for joiners, including those with a
+custom `IGGY_CONFIG_PATH`, unless you supply a validated path in `server.env`.
+
+Use a different replica port from the joiner's TCP, HTTP and WebSocket ports.
+Listener overrides in `server.env` must use the ports in `server.ports`.
+Set each voter's client ports explicitly as in the DNS example. Omitted
+ports inherit `server.ports` from the joiner's release.
 The startup probe allows two passes over the seeds at the default ten-second
 handshake timeout, plus five minutes for startup.
 

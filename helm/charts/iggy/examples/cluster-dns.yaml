@@ -40,19 +40,32 @@ server:
       enabled: true
       existingSecret:
         name: iggy-cluster-secrets
+    # Keep voter targets fixed when a joiner overrides server.ports.
     nodes:
       - name: iggy-n0
         hostname: iggy-n0.antithesis.svc.cluster.local
         replicaId: 0
         ports:
+          http: 3000
+          tcp: 8090
+          quic: 8080
+          websocket: 8092
           tcpReplica: 9090
       - name: iggy-n1
         hostname: iggy-n1.antithesis.svc.cluster.local
         replicaId: 1
         ports:
+          http: 3000
+          tcp: 8090
+          quic: 8080
+          websocket: 8092
           tcpReplica: 9090
       - name: iggy-n2
         hostname: iggy-n2.antithesis.svc.cluster.local
         replicaId: 2
         ports:
+          http: 3000
+          tcp: 8090
+          quic: 8080
+          websocket: 8092
           tcpReplica: 9090
