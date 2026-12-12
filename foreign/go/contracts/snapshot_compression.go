@@ -17,6 +17,8 @@
 
 package iggcon
 
+// SnapshotCompression selects the ZIP compression method. The zero value
+// is invalid. Use SnapshotCompressionStored for uncompressed entries.
 type SnapshotCompression uint8
 
 const (

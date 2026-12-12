@@ -141,9 +141,13 @@ type Client interface {
 	GetMetadataChanges(ctx context.Context, query MetadataChangesQuery) (*MetadataChanges, error)
 
 	// Snapshot returns a ZIP archive of the requested server diagnostics.
-	// An unset compression, more than 255 types, or All beside other types
-	// is refused with ierror.ErrInvalidCommand before anything is sent.
-	// Authentication is required, and the permission to manage the servers.
+	// It requires authentication and the global manage_servers permission.
+	// A nil or empty snapshotTypes slice requests an empty archive. Pass
+	// SystemSnapshotTypeAll alone for all diagnostics except the test section.
+	// Snapshot returns ierror.ErrInvalidCommand without sending a request
+	// if compression is zero, the list exceeds 255 types, or All appears
+	// alongside another type.
+	// The call has a 30-second timeout unless ctx has an earlier deadline.
 	Snapshot(ctx context.Context, compression SnapshotCompression, snapshotTypes []SystemSnapshotType) ([]byte, error)
 
 	// CreateTopic create a new topic. Nil options select the defaults.

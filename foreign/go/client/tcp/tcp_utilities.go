@@ -50,6 +50,7 @@ func (c *IggyTcpClient) GetMetadataChanges(ctx context.Context, query iggcon.Met
 }
 
 // Snapshot returns a ZIP archive of the requested server diagnostics.
+// The call has a 30-second timeout unless ctx has an earlier deadline.
 func (c *IggyTcpClient) Snapshot(
 	ctx context.Context,
 	compression iggcon.SnapshotCompression,

@@ -388,23 +388,29 @@ func TestE2E_ConsumerOffsetAckLevelsOverTheRawPath(t *testing.T) {
 func TestE2E_FetchesASnapshot(t *testing.T) {
 	connected := connect(t)
 
+	testSection := []iggcon.SystemSnapshotType{iggcon.SystemSnapshotTypeTest}
 	for _, test := range []struct {
 		name        string
 		compression iggcon.SnapshotCompression
+		types       []iggcon.SystemSnapshotType
 	}{
-		{"stored", iggcon.SnapshotCompressionStored},
-		{"deflated", iggcon.SnapshotCompressionDeflated},
+		{"stored", iggcon.SnapshotCompressionStored, testSection},
+		{"deflated", iggcon.SnapshotCompressionDeflated, testSection},
+		{"no sections", iggcon.SnapshotCompressionStored, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			snapshot, err := connected.Snapshot(ctx, test.compression,
-				[]iggcon.SystemSnapshotType{iggcon.SystemSnapshotTypeTest})
+			snapshot, err := connected.Snapshot(ctx, test.compression, test.types)
 			require.NoError(t, err)
 			require.NotEmpty(t, snapshot)
 
 			archive, err := zip.NewReader(bytes.NewReader(snapshot), int64(len(snapshot)))
 			require.NoError(t, err)
+			if len(test.types) == 0 {
+				assert.Empty(t, archive.File)
+				return
+			}
 			entry, err := archive.Open("test.txt")
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, entry.Close()) })
