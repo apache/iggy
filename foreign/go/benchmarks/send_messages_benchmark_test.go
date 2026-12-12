@@ -109,7 +109,11 @@ func BenchmarkSendMessage(b *testing.B) {
 
 func ensureInfrastructureIsInitialized(cli iggcon.Client, streamId uint32) error {
 	streamIdentifier, _ := iggcon.NewIdentifier(streamId)
-	if stream, streamErr := cli.GetStream(context.Background(), streamIdentifier); streamErr != nil || stream == nil {
+	stream, streamErr := cli.GetStream(context.Background(), streamIdentifier)
+	if streamErr != nil {
+		return streamErr
+	}
+	if stream == nil {
 		_, streamErr = cli.CreateStream(context.Background(), "benchmark"+fmt.Sprint(streamId), nil)
 		if streamErr != nil {
 			panic(streamErr)

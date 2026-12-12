@@ -45,12 +45,7 @@ var _ = ginkgo.Describe("GET STREAM BY ID:", func() {
 			client := createAuthorizedConnection()
 			defer closeClient(client)
 
-			stream, err := client.GetStream(context.Background(), nonExistingStreamIdentifier(client))
-
-			itShouldNotReturnError(err)
-			ginkgo.It("should return no stream", func() {
-				gomega.Expect(stream).To(gomega.BeNil())
-			})
+			itShouldNotFindStream(nonExistingStreamIdentifier(client), client)
 		})
 
 		ginkgo.Context("and tries to get stream after creating some topics", func() {

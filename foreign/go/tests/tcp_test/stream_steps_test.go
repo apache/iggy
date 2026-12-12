@@ -105,8 +105,7 @@ func itShouldSuccessfullyUpdateStream(id uint32, expectedName string, client igg
 	})
 }
 
-func itShouldSuccessfullyDeleteStream(id uint32, client iggcon.Client) {
-	streamIdentifier, _ := iggcon.NewIdentifier(id)
+func itShouldNotFindStream(streamIdentifier iggcon.Identifier, client iggcon.Client) {
 	stream, err := client.GetStream(context.Background(), streamIdentifier)
 
 	itShouldNotReturnError(err)
