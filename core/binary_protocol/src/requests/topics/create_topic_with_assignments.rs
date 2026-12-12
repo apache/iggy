@@ -251,10 +251,8 @@ mod tests {
         assert_eq!(bytes.len(), request.encoded_size());
     }
 
-    #[test]
-    fn given_an_initial_segments_count_when_decoding_should_keep_it_and_default_older_bodies_to_zero()
-     {
-        let request = CreateTopicWithAssignmentsRequest {
+    fn request_without_members(initial_segments_count: u32) -> CreateTopicWithAssignmentsRequest {
+        CreateTopicWithAssignmentsRequest {
             request: CreateTopicRequest {
                 stream_id: WireIdentifier::numeric(1),
                 partitions_count: 1,
@@ -268,8 +266,34 @@ mod tests {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
-            initial_segments_count: 3,
+            initial_segments_count,
+        }
+    }
+
+    fn request_with_members(initial_segments_count: u32) -> CreateTopicWithAssignmentsRequest {
+        let assignment = |partition_id, members: &[u8]| CreatedPartitionAssignment {
+            initial_view: 1,
+            partition_id,
+            consensus_group_id: u64::from(partition_id) + 1,
+            members: members.to_vec(),
         };
+        CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(1),
+                partitions_count: 2,
+                name: WireName::new("events").unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![assignment(0, &[4, 1, 3]), assignment(1, &[1, 3, 0])],
+            initial_segments_count,
+        }
+    }
+
+    #[test]
+    fn given_an_initial_segments_count_when_decoding_should_keep_it_and_default_older_bodies_to_zero()
+     {
+        let request = request_without_members(3);
         let bytes = request.to_bytes();
         let count_at = 4
             + request.request.encoded_size()
@@ -299,30 +323,7 @@ mod tests {
 
     #[test]
     fn given_members_and_an_initial_segments_count_when_decoding_should_read_both() {
-        let request = CreateTopicWithAssignmentsRequest {
-            request: CreateTopicRequest {
-                stream_id: WireIdentifier::numeric(1),
-                partitions_count: 2,
-                name: WireName::new("events").unwrap(),
-                options: WireOptions::empty(),
-            },
-            derived_options: WireOptions::empty(),
-            partitions: vec![
-                CreatedPartitionAssignment {
-                    initial_view: 1,
-                    partition_id: 0,
-                    consensus_group_id: 1,
-                    members: vec![4, 1, 3],
-                },
-                CreatedPartitionAssignment {
-                    initial_view: 1,
-                    partition_id: 1,
-                    consensus_group_id: 2,
-                    members: vec![1, 3, 0],
-                },
-            ],
-            initial_segments_count: 2,
-        };
+        let request = request_with_members(2);
         let bytes = request.to_bytes();
         assert_eq!(
             CreateTopicWithAssignmentsRequest::decode_from(&bytes).unwrap(),
@@ -347,22 +348,7 @@ mod tests {
 
     #[test]
     fn given_malformed_assignments_when_decoding_should_reject() {
-        let mut request = CreateTopicWithAssignmentsRequest {
-            request: CreateTopicRequest {
-                stream_id: WireIdentifier::numeric(1),
-                partitions_count: 1,
-                name: WireName::new("events").unwrap(),
-                options: WireOptions::empty(),
-            },
-            derived_options: WireOptions::empty(),
-            partitions: vec![CreatedPartitionAssignment {
-                initial_view: 7,
-                partition_id: 0,
-                consensus_group_id: 1,
-                members: Vec::new(),
-            }],
-            initial_segments_count: 0,
-        };
+        let mut request = request_without_members(0);
         let bytes = request.to_bytes();
         for truncated in 0..bytes.len() {
             assert!(CreateTopicWithAssignmentsRequest::decode_from(&bytes[..truncated]).is_err());
@@ -412,23 +398,7 @@ mod tests {
 
     #[test]
     fn given_member_lists_when_encoding_should_roundtrip_and_stay_optional() {
-        let assignment = |partition_id, members: &[u8]| CreatedPartitionAssignment {
-            initial_view: 1,
-            partition_id,
-            consensus_group_id: u64::from(partition_id) + 1,
-            members: members.to_vec(),
-        };
-        let mut request = CreateTopicWithAssignmentsRequest {
-            request: CreateTopicRequest {
-                stream_id: WireIdentifier::numeric(1),
-                partitions_count: 2,
-                name: WireName::new("events").unwrap(),
-                options: WireOptions::empty(),
-            },
-            derived_options: WireOptions::empty(),
-            partitions: vec![assignment(0, &[4, 1, 3]), assignment(1, &[1, 3, 0])],
-            initial_segments_count: 0,
-        };
+        let mut request = request_with_members(0);
         let bytes = request.to_bytes();
         assert_eq!(bytes.len(), request.encoded_size());
         assert_eq!(&bytes[bytes.len() - 7..], &[3, 4, 1, 3, 1, 3, 0]);
