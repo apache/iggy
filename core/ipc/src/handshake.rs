@@ -46,6 +46,8 @@ pub struct ConnectRequest {
 }
 
 impl ConnectRequest {
+    /// The request of client `client_id` on node `node_id` for the connection
+    /// of `names`, at the [`IPC_VERSION`] of this build.
     #[must_use]
     pub const fn new(names: &ConnectionNames, client_id: u128, node_id: UniqueNodeId) -> Self {
         Self {

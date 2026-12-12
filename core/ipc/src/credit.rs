@@ -200,6 +200,10 @@ impl Credits {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use rand::RngExt;

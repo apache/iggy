@@ -55,6 +55,7 @@ pub enum NameError {
 pub struct ServerKey(String);
 
 impl ServerKey {
+    /// The key of replica `replica_id` for the boot value `boot`.
     #[must_use]
     pub fn new(replica_id: u8, boot: u64) -> Self {
         Self(format!("{replica_id}/{boot:016x}"))

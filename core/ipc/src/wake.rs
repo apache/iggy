@@ -262,6 +262,11 @@ impl<S: Service> AsFd for WakeListener<S>
 where
     Listener<S>: FileDescriptorBased,
 {
+    #[expect(
+        unsafe_code,
+        reason = "the listener owns the descriptor and keeps it open for its own life, and the \
+                  borrow cannot outlive `self`"
+    )]
     fn as_fd(&self) -> BorrowedFd<'_> {
         // SAFETY: the listener owns the descriptor and keeps it open for
         // its own life. The borrow cannot outlive `self`.
@@ -295,6 +300,10 @@ pub fn notifier<S: Service>(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::config::{ClientService, ServerService, node, server_config};

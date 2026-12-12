@@ -62,13 +62,13 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 pub const PORT: u16 = 8090;
-pub(crate) const CLUSTER_NAME: &str = "fake";
+pub const CLUSTER_NAME: &str = "fake";
 pub const FIRST_SESSION: u64 = 100;
 pub const INTERVAL: Duration = Duration::from_secs(1);
 pub const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
 pub const TEST_BUDGET: Duration = Duration::from_secs(120);
 /// The key of the shared memory link that every replica sends.
-pub(crate) const IPC_KEY: &str = "0/00000000000000fa";
+pub const IPC_KEY: &str = "0/00000000000000fa";
 /// A request code that the fake replicas never answer.
 pub const UNANSWERED_CODE: u32 = GET_STATS_CODE;
 const USER_ID: u32 = 1;

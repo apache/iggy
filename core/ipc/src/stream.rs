@@ -310,6 +310,11 @@ impl StreamLimits {
 /// Returns an error if the loan or the send fails, if `segments` do not
 /// hold exactly `len` bytes, or if no subscriber took the chunk. The link
 /// must close after each of them, because the byte stream has a hole.
+#[expect(
+    unsafe_code,
+    reason = "the loop writes `written` bytes from the start of the payload before \
+              `assume_init`, and `written` equals the payload length"
+)]
 pub fn send_chunk<'a, S: Service>(
     publisher: &ChunkPublisher<S>,
     header: ChunkHeader,
@@ -330,7 +335,7 @@ pub fn send_chunk<'a, S: Service>(
                 actual: written + segment.len(),
             });
         };
-        target.write_copy_of_slice(segment);
+        let _: &mut [u8] = target.write_copy_of_slice(segment);
         written += segment.len();
     }
     if written != len {

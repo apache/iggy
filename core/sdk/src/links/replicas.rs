@@ -671,7 +671,9 @@ impl Drop for ReplicaLinks {
         // stops its own tasks, but the callback of a cancelled committing
         // request holds its link, and only the close answers it.
         let links = self.shared.table().clear();
-        links.iter().for_each(|link| link.close());
+        for link in &links {
+            link.close();
+        }
     }
 }
 
@@ -959,7 +961,7 @@ impl LinksShared {
         let shared = Arc::clone(self);
         let link = Arc::clone(link);
         let watcher = tokio::spawn(async move {
-            shared.hold(&link).await;
+            let _: HoldEnd = shared.hold(&link).await;
             shared.bootstrap_down(&link);
         });
         bootstrap.watcher = Some(watcher.abort_handle());
@@ -1619,9 +1621,9 @@ impl LinksShared {
         // the link closes when the last of them drops it. A hold must not see
         // it again: the table no longer has it, so a hold would close it.
         drop(link);
-        let up_since = Instant::now();
+        let upgraded_since = Instant::now();
         let ended = self.hold(&upgraded).await;
-        (upgraded, up_since.elapsed(), ended)
+        (upgraded, upgraded_since.elapsed(), ended)
     }
 
     /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
@@ -1662,7 +1664,7 @@ impl LinksShared {
             // Registered before the look at the claim, so a release between
             // the look and the wait still wakes this slot.
             let mut released = pin!(self.ipc_released.notified());
-            released.as_mut().enable();
+            let _: bool = released.as_mut().enable();
             let turn = self.ipc_turn.acquire().await.ok()?;
             if self
                 .table()
@@ -1682,10 +1684,10 @@ impl LinksShared {
             match self.dialer.upgrade(&target).await {
                 Upgrade::Link(link) => {
                     let link = Arc::new(link);
-                    let epoch = self.session.epoch();
+                    let bind_epoch = self.session.epoch();
                     match self.bind_session(&link).await {
                         Ok(()) => {
-                            if let Some(link) = self.install(id, link, Some(epoch.fence)) {
+                            if let Some(link) = self.install(id, link, Some(bind_epoch.fence)) {
                                 return Some(link);
                             }
                         }
@@ -1837,7 +1839,7 @@ impl Table {
             .collect()
     }
 
-    fn count_tcp_start(&mut self, link: &Link) {
+    const fn count_tcp_start(&mut self, link: &Link) {
         if matches!(link.transport(), Transport::Tcp { .. }) {
             self.tcp_link_starts = self.tcp_link_starts.saturating_add(1);
         }
@@ -1990,4 +1992,8 @@ const fn rejects_credentials(error: &IggyError) -> bool {
 mod tests;
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod upgrade_tests;

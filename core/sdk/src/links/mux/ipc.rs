@@ -56,7 +56,7 @@ const HEADER_LEN: NonZeroUsize = NonZeroUsize::new(HEADER_SIZE).unwrap();
 /// close sends nothing over shared memory, so something outside the link
 /// must close it.
 #[derive(Debug)]
-pub(crate) struct CloseHandle(Weak<MuxShared>);
+pub struct CloseHandle(Weak<MuxShared>);
 
 impl CloseHandle {
     /// True while the link exists and did not close.
@@ -79,6 +79,11 @@ impl MuxLink {
 }
 
 /// Registers the descriptor of `listener` with the runtime of the caller.
+#[expect(
+    unsafe_code,
+    reason = "the listener owns its descriptor and keeps it open while the `AsyncFd` owns the \
+              listener"
+)]
 pub(super) fn register_wake(listener: WakeListener<ClientService>) -> io::Result<Wake> {
     // SAFETY: the listener owns its descriptor and keeps it open while the
     // `AsyncFd` owns the listener.
@@ -190,7 +195,7 @@ struct Outbound {
 }
 
 impl Outbound {
-    fn new(chunk: NonZeroUsize) -> Self {
+    const fn new(chunk: NonZeroUsize) -> Self {
         Self {
             packer: ChunkPacker::new(chunk),
             chunk: chunk.get(),
@@ -239,7 +244,7 @@ impl Outbound {
                 .iter()
                 .flat_map(|frame| [bytemuck::bytes_of(&frame.header), &frame.body[..]]);
             sender.send(span.len, span.segments(bytes))?;
-            self.queue.drain(..span.frames);
+            drop(self.queue.drain(..span.frames));
             self.backlog -= span.len;
             sent = true;
         }
@@ -253,7 +258,7 @@ impl Outbound {
     }
 }
 
-fn frame_len(frame: &Frame) -> NonZeroUsize {
+const fn frame_len(frame: &Frame) -> NonZeroUsize {
     HEADER_LEN.saturating_add(frame.body.len())
 }
 
@@ -333,7 +338,7 @@ impl Borrows {
         // Only the reader raises the count, so the value it reads is never
         // below the real one.
         if self.out.load(Ordering::Acquire) < self.limit {
-            self.out.fetch_add(1, Ordering::AcqRel);
+            let _: u32 = self.out.fetch_add(1, Ordering::AcqRel);
             Bytes::from_owner(BorrowedChunk {
                 sample,
                 _slot: BorrowSlot(Arc::clone(&self.out)),
@@ -363,12 +368,21 @@ struct BorrowSlot(Arc<AtomicU32>);
 
 impl Drop for BorrowSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let _: u32 = self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+#[expect(
+    unused_results,
+    clippy::future_not_send,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on, reuses names for each \
+              step and awaits its fake server on the test thread"
+)]
+pub mod tests {
     use super::*;
     use crate::links::Reply;
     use crate::links::test_support::{
@@ -393,18 +407,18 @@ pub(crate) mod tests {
 
     const CHUNK: usize = 4096;
     const WINDOW: u32 = 4;
-    pub(crate) const DOWN: StreamLimits = limits(CHUNK, WINDOW, 2);
+    pub const DOWN: StreamLimits = limits(CHUNK, WINDOW, 2);
     /// The server holds one sample of `up` at a time.
     const UP: StreamLimits = limits(CHUNK, WINDOW, 1);
     const SHARD_WAKE: &str = "sdk/wake";
-    pub(crate) const SLOT: usize = 3;
+    pub const SLOT: usize = 3;
     const NONCE: u128 = 1;
-    pub(crate) const SESSION: u64 = 1;
-    pub(crate) const STEP: Duration = Duration::from_millis(1);
-    pub(crate) const LIMIT: Duration = Duration::from_secs(10);
+    pub const SESSION: u64 = 1;
+    pub const STEP: Duration = Duration::from_millis(1);
+    pub const LIMIT: Duration = Duration::from_secs(10);
     /// Later than every wait of a test. A request that fails inside
     /// `LIMIT` was failed by the link and not by its deadline.
-    pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+    pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
     /// More chunks than one window, so the frame needs credit reports.
     const LARGE_BODY: usize = 10 * CHUNK + 123;
     const MANY: u64 = 300;
@@ -415,9 +429,9 @@ pub(crate) mod tests {
     /// iceoryx2 changes the umask of the process while a listener binds. A
     /// node of another test that creates its directory in that moment
     /// could not use it, so one test sets up at a time.
-    pub(crate) static SETUP: Mutex<()> = Mutex::new(());
+    pub static SETUP: Mutex<()> = Mutex::new(());
 
-    pub(crate) type ShardWake = AsyncFd<WakeListener<ServerService>>;
+    pub type ShardWake = AsyncFd<WakeListener<ServerService>>;
 
     const fn limits(chunk: usize, window: u32, borrow: u32) -> StreamLimits {
         match StreamLimits::new(chunk, window, borrow) {
@@ -428,7 +442,7 @@ pub(crate) mod tests {
 
     /// The iceoryx2 prefix of one test, in the configuration of each side.
     /// The drop removes its files.
-    pub(crate) struct Prefix {
+    pub struct Prefix {
         name: String,
         pub(crate) server: Config,
         pub(crate) client: Config,
@@ -496,7 +510,12 @@ pub(crate) mod tests {
     }
 
     /// Creates the wake service `name` and its listener.
-    pub(crate) fn listen(node: &Node<ServerService>, limits: WakeLimits, name: &str) -> ShardWake {
+    #[expect(
+        unsafe_code,
+        reason = "the listener owns its descriptor and keeps it open while the `AsyncFd` owns \
+                  the listener"
+    )]
+    pub fn listen(node: &Node<ServerService>, limits: WakeLimits, name: &str) -> ShardWake {
         let service = limits.create(node, name).unwrap();
         let listener = WakeListener::new(&service).unwrap();
         // SAFETY: the listener owns its descriptor and keeps it open while
@@ -528,7 +547,7 @@ pub(crate) mod tests {
     }
 
     /// The server side of one connection, from the link halves alone.
-    pub(crate) struct Server {
+    pub struct Server {
         tx: Option<LinkSender<ServerService>>,
         rx: Option<LinkReceiver<ServerService>>,
         wake: ShardWake,
@@ -551,7 +570,7 @@ pub(crate) mod tests {
 
     /// Waits for a wake of the client with the event `id` and takes it
     /// out of the socket, as the pump of a shard does.
-    pub(crate) async fn woken(wake: &ShardWake, id: usize) {
+    pub async fn woken(wake: &ShardWake, id: usize) {
         let mut ready = timeout(LIMIT, wake.readable())
             .await
             .expect("a wake of the client inside the limit")
@@ -700,7 +719,7 @@ pub(crate) mod tests {
 
     /// One request, and its reply in a chunk of its own with the body of
     /// the request. Returns the body of the reply.
-    pub(crate) async fn round_trip(link: &MuxLink, server: &mut Server, id: u64) -> Bytes {
+    pub async fn round_trip(link: &MuxLink, server: &mut Server, id: u64) -> Bytes {
         let serve = async {
             let (header, body) = server.read_request().await;
             assert_eq!(header.request, id);
@@ -908,6 +927,11 @@ pub(crate) mod tests {
         run(connect, |link, mut server| async move {
             let in_place = round_trip(&link, &mut server, 1).await;
 
+            #[expect(
+                clippy::collection_is_never_read,
+                reason = "the vector keeps each copied reply alive, as an application that holds \
+                          its replies would"
+            )]
             let mut copies = Vec::new();
             for id in 2..=HELD {
                 let body = round_trip(&link, &mut server, id).await;

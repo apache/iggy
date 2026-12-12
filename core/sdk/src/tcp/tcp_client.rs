@@ -100,6 +100,10 @@ impl TcpClient {
     }
 
     /// Creates the client without spawning tasks or opening sockets.
+    ///
+    /// # Errors
+    ///
+    /// None: every TCP config is accepted.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;

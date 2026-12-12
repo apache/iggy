@@ -74,6 +74,11 @@ pub fn prefix() -> String {
 /// Panics if iceoryx2 rejects the prefix as a file name. The prefix holds
 /// only ASCII letters, digits and `_`, so this does not occur.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "the prefix holds only ASCII letters, digits and `_`, which iceoryx2 accepts in a \
+              file name"
+)]
 pub fn config() -> Config {
     let mut config = Config::default();
     config.global.prefix =

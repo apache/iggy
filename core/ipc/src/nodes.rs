@@ -131,13 +131,17 @@ fn remove_prefix_files_in(dir: &Path, prefix: &str) -> io::Result<()> {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(prefix) {
             // Another cleanup can remove the file first.
-            let _ = fs::remove_file(entry.path());
+            let _: Option<()> = fs::remove_file(entry.path()).ok();
         }
     }
     Ok(())
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::config::{ServerService, node, prefix, server_config};

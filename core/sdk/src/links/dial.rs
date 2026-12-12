@@ -63,7 +63,7 @@ pub enum Dialer {
     expect(dead_code, reason = "only the ipc feature on Linux reads it")
 )]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UpgradeTarget<'a> {
+pub struct UpgradeTarget<'a> {
     /// The key of the shared memory link, as the server sent it on the TCP
     /// link.
     pub(crate) key: &'a str,
@@ -81,7 +81,7 @@ pub(crate) struct UpgradeTarget<'a> {
     expect(dead_code, reason = "only the ipc feature on Linux opens a link")
 )]
 #[derive(Debug)]
-pub(crate) enum Upgrade {
+pub enum Upgrade {
     /// A link that carries no session yet.
     Link(Link),
     /// No later attempt on the same TCP link can pass.
@@ -152,6 +152,13 @@ impl Dialer {
 
     /// Whether a TCP link of this dialer can move to shared memory: the
     /// configuration and the build have the link.
+    #[cfg_attr(
+        not(any(test, all(feature = "ipc", target_os = "linux"))),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "a build with the shared memory link reads the configuration here"
+        )
+    )]
     pub(crate) fn offers_ipc(&self) -> bool {
         match self {
             #[cfg(all(feature = "ipc", target_os = "linux"))]
@@ -164,6 +171,14 @@ impl Dialer {
 
     /// Asks the server behind a TCP link of this dialer for a link over
     /// shared memory, see [`Self::offers_ipc`].
+    #[cfg_attr(
+        not(any(test, all(feature = "ipc", target_os = "linux"))),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "a build with the shared memory link awaits the upgrade here"
+        )
+    )]
     pub(crate) async fn upgrade(&self, target: &UpgradeTarget<'_>) -> Upgrade {
         match self {
             #[cfg(all(feature = "ipc", target_os = "linux"))]
@@ -424,7 +439,7 @@ pub mod test_support {
 
     /// How the scripted dialer answers one upgrade attempt.
     #[derive(Debug, Clone, Copy)]
-    pub(crate) enum ScriptedUpgrade {
+    pub enum ScriptedUpgrade {
         /// A link to [`shared_memory_endpoint`] of the server.
         Link,
         /// [`Self::Link`] after this pause.
@@ -437,7 +452,7 @@ pub mod test_support {
 
     /// One upgrade attempt, as the scripted dialer saw it.
     #[derive(Debug, Clone)]
-    pub(crate) struct ScriptedAttempt {
+    pub struct ScriptedAttempt {
         pub(crate) at: Instant,
         pub(crate) key: String,
         pub(crate) server_addr: SocketAddr,
@@ -446,7 +461,7 @@ pub mod test_support {
 
     /// The endpoint where the test serves the shared memory link of the
     /// server at `endpoint`.
-    pub(crate) fn shared_memory_endpoint(endpoint: &str) -> String {
+    pub fn shared_memory_endpoint(endpoint: &str) -> String {
         format!("shm/{endpoint}")
     }
 

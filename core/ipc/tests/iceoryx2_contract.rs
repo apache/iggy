@@ -20,6 +20,16 @@
 //! changes the fact fails here and not in a running server.
 
 #![cfg(target_os = "linux")]
+#![expect(
+    unused_results,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names for each step"
+)]
 
 use compio::runtime::fd::PollFd;
 use iceoryx2::identifiers::UniqueNodeId;
@@ -733,6 +743,11 @@ async fn compio_wait_on_the_listener_fd_ends_at_a_wake() {
 }
 
 #[tokio::test]
+#[expect(
+    unsafe_code,
+    reason = "the listener owns its descriptor and keeps it open while the `AsyncFd` owns the \
+              listener"
+)]
 async fn tokio_wait_on_the_listener_fd_ends_at_a_wake() {
     let (config, _cleanup) = isolated();
     let server_node = node(&config);
@@ -1017,7 +1032,7 @@ impl Connection {
 fn chunk<S: Service>(taken: Result<Taken<S>, LinkFault>) -> ChunkSample<S> {
     match taken.unwrap() {
         Taken::Chunk(sample) => sample,
-        other => panic!("expected a chunk, found {other:?}"),
+        other @ (Taken::Empty | Taken::Closed) => panic!("expected a chunk, found {other:?}"),
     }
 }
 

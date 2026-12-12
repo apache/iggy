@@ -522,8 +522,7 @@ fn given_two_handshakes_for_one_key_when_the_first_waits_should_hold_the_second_
         };
         assert_ne!(second.payload().nonce, first.payload().nonce);
         server.refuse(&second, ConnectStatus::Busy);
-        let (one, other) = both.await;
-        for outcome in [one, other] {
+        for outcome in <[_; 2]>::from(both.await) {
             let failure = outcome.err();
             assert!(
                 matches!(failure, Some(Reason::Refused(ConnectStatus::Busy))),

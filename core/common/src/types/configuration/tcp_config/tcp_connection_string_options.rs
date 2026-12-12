@@ -24,6 +24,11 @@ use std::str::FromStr;
 /// The options of a TCP connection string. Each key sets the setting of the
 /// same name in `TcpClientConfig`, a key that is not set keeps its default.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one key of the connection \
+              string"
+)]
 pub struct TcpConnectionStringOptions {
     pending_operations: PendingOperationsConfig,
     tls_enabled: bool,
@@ -82,7 +87,8 @@ impl TcpConnectionStringOptions {
     }
 
     /// Whether the string asks for the shared memory link, with `ipc=true`.
-    pub fn ipc_enabled(&self) -> bool {
+    #[must_use]
+    pub const fn ipc_enabled(&self) -> bool {
         self.ipc_enabled
     }
 }
@@ -488,10 +494,8 @@ mod tests {
 
     #[test]
     fn should_leave_ipc_off_by_default() {
-        let options = TcpConnectionStringOptions::default();
-        assert!(!options.ipc_enabled());
-        let config = TcpClientConfig::default();
-        assert!(!config.ipc_enabled);
+        assert!(!TcpConnectionStringOptions::default().ipc_enabled());
+        assert!(!TcpClientConfig::default().ipc_enabled);
         for options in ["", "nodelay=true"] {
             let config = client_config(options).unwrap();
             assert!(!config.ipc_enabled, "{options}");
@@ -500,11 +504,8 @@ mod tests {
 
     #[test]
     fn should_propagate_ipc_to_tcp_client_config() {
-        let config = client_config("ipc=true").unwrap();
-        assert!(config.ipc_enabled);
-
-        let config = client_config("ipc=true&ipc=false").unwrap();
-        assert!(!config.ipc_enabled);
+        assert!(client_config("ipc=true").unwrap().ipc_enabled);
+        assert!(!client_config("ipc=true&ipc=false").unwrap().ipc_enabled);
     }
 
     #[test]

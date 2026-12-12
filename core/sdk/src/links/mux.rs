@@ -195,7 +195,7 @@ impl MuxLink {
         self.shared.peer
     }
 
-    pub(crate) fn transport(&self) -> Transport {
+    pub(crate) const fn transport(&self) -> Transport {
         self.transport
     }
 

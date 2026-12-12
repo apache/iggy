@@ -121,7 +121,7 @@ pub(super) async fn start_shard(
     let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
     match endpoints {
         BootstrapBarrier::Waiter { ready_tx } => {
-            start_endpoint(bus, config, key)?;
+            let _: Rc<IpcEndpoint> = start_endpoint(bus, config, key)?;
             signal_bootstrap_complete(bus.shard_id(), &ready_tx, shutdown_flag, poll_interval)
                 .await
                 .map_err(|_| IpcBootError::StartAborted)?;
