@@ -107,7 +107,7 @@ the pod is already scheduled.
   {{- $cluster := .Values.server.cluster }}
   {{- $join := $cluster.join | default dict }}
   {{- if and (not $cluster.nodes) (not $join.enabled) }}
-    {{- fail "server.cluster.enabled is true but server.cluster.nodes is empty. Every node runs the identical roster; see the Cluster Mode section of the chart README." }}
+    {{- fail "server.cluster.enabled is true but server.cluster.nodes is empty. Only a joiner may use empty discovery." }}
   {{- end }}
   {{- $self := int $cluster.selfReplicaId }}
   {{- if or (lt $self 0) (gt $self 31) }}
@@ -158,8 +158,11 @@ the pod is already scheduled.
     {{- end }}
     {{- $endpoints := dict }}
     {{- range append $join.seeds $join.endpoint }}
-      {{- if or (not (kindIs "string" .)) (not (regexMatch "^([^:]+|\\[[0-9a-fA-F:.]+\\]):[0-9]{1,5}$" .)) }}
-        {{- fail "join endpoint and seeds require host:port or [IPv6]:port" }}
+      {{- if or (not (kindIs "string" .)) (not (regexMatch "^([^:]+|\\[[0-9a-fA-F:.]+\\]):[1-9][0-9]{0,4}$" .)) }}
+        {{- fail "join endpoint and seeds require host:port or [IPv6]:port with a nonzero port and no leading zeros" }}
+      {{- end }}
+      {{- if regexMatch "(?i)^(0[.]0[.]0[.]0|\\[([0:]+(0[.]0[.]0[.]0)?|[0:]*ffff:(0[.]0[.]0[.]0|0+:0+))\\]):" . }}
+        {{- fail "join endpoint and seeds must not use unspecified IP addresses" }}
       {{- end }}
       {{- $port := int (last (splitList ":" .)) }}
       {{- if or (lt $port 1) (gt $port 65535) (hasKey $endpoints (lower .)) }}
@@ -171,6 +174,15 @@ the pod is already scheduled.
         {{- if not (regexMatch "^[0-9.]+$" $host) }}
           {{- include "iggy.validateHostname" $host }}
         {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- range $cluster.nodes }}
+      {{- $host := default .ip .hostname }}
+      {{- if contains ":" $host }}
+        {{- $host = printf "[%s]" $host }}
+      {{- end }}
+      {{- if eq (lower $join.endpoint) (printf "%s:%d" (lower $host) (int .ports.tcpReplica)) }}
+        {{- fail (printf "server.cluster.join.endpoint conflicts with discovery node %s" .name) }}
       {{- end }}
     {{- end }}
     {{- $grant := $join.existingSecret | default dict }}
@@ -202,13 +214,8 @@ the pod is already scheduled.
 {{- end }}
 
 {{/*
-The ports this release's server binds, as a JSON object. In cluster mode the
-server takes every listener port from its own roster entry and never falls back
-to the top-level ones, so a node whose entry names other ports has to reach the
-container ports, the probes and the Service targets as well. `server.ports`
-supplies the per-field default there and the whole answer outside cluster mode.
-`tcpReplica` has no top-level default because the roster owns it: it is
-mandatory on every entry and there is no replica listener outside cluster mode.
+Initial voters take their ports from the roster. A joiner gets its replica
+port from the admitted endpoint and its client ports from `server.ports`.
 */}}
 {{- define "iggy.serverPorts" -}}
   {{- $ports := .Values.server.ports }}
@@ -346,13 +353,27 @@ volume that names no source is an emptyDir. A source that sets readOnly cannot
 be written through any of its mounts.
 */}}
 {{- define "iggy.mountsWritableDataVolume" -}}
-  {{- $server := .Values.server }}
+  {{- $server := .server }}
   {{- $notData := list "configMap" "secret" "downwardAPI" "projected" "image" "emptyDir" "ephemeral" "gitRepo" }}
   {{- $mounts := $server.extraVolumeMounts | default list }}
-  {{- range $server.initContainers }}
-    {{- $mounts = concat $mounts (.volumeMounts | default list) }}
-  {{- end }}
   {{- $writable := false }}
+  {{- if .dataPath }}
+    {{- /* Only the innermost mount covering the join record survives path lookup. */}}
+    {{- $selected := dict }}
+    {{- $path := printf "%s/" (.dataPath | clean) }}
+    {{- range append $mounts (dict "name" "iggy-server-data" "mountPath" "/app/local_data") }}
+      {{- $mount := printf "%s/" (.mountPath | clean) }}
+      {{- if and (hasPrefix $mount $path) (gt (len $mount) (len (default "" $selected.path))) }}
+        {{- $selected = dict "path" $mount "name" .name "readOnly" .readOnly }}
+      {{- end }}
+    {{- end }}
+    {{- $mounts = list $selected }}
+    {{- $writable = and $server.persistence.enabled (eq $selected.name "iggy-server-data") }}
+  {{- else }}
+    {{- range $server.initContainers }}
+      {{- $mounts = concat $mounts (.volumeMounts | default list) }}
+    {{- end }}
+  {{- end }}
   {{- range $volume := $server.extraVolumes }}
     {{- range $kind, $source := omit $volume "name" }}
       {{- if not (or (has $kind $notData) (and (kindIs "map" $source) (get $source "readOnly"))) }}

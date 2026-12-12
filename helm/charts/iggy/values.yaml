@@ -47,7 +47,7 @@ server:
   service:
     # -- Service type for the server
     type: ClusterIP
-    # -- Service port for the server
+    # -- Legacy value. Configure the HTTP Service port with server.ports.http.
     port: 3000
 
   serviceMonitor:
@@ -295,7 +295,7 @@ ui:
     # -- HTTP port for web UI
     http: 3050
   server:
-    # -- Iggy server endpoint (blank uses service URL)
+    # -- Browser-accessible API URL. Blank uses the internal Service URL.
     endpoint: ""
 
   service:

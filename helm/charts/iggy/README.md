@@ -189,6 +189,13 @@ named `iggy-n3-join` in `antithesis`. Keep it out of Helm values and shell
 history. Set `OPERATION_ID` to the returned decimal operation ID. The overlay
 references the Secret with `secretKeyRef` and keeps slot 3 out of the roster.
 
+A joiner must keep its disk identity across Pod replacements. Enable
+`server.persistence` as in the DNS example or mount a writable persistent
+volume at `IGGY_PATH` through `server.extraVolumes` and `server.extraVolumeMounts`.
+Joiner listener overrides in `server.env` must use the ports in `server.ports`.
+The startup probe allows two passes over the seeds at the default ten-second
+handshake timeout, plus five minutes for startup.
+
 ```bash
 helm upgrade --install iggy-n3 ./helm/charts/iggy -n antithesis \
   -f ./helm/charts/iggy/examples/cluster-dns.yaml \
@@ -264,13 +271,12 @@ strategy.
 
 ### Roster rules
 
-* Every node runs the **identical** `server.cluster.nodes` list. Only
-  `selfReplicaId` differs between releases.
+* The initial voters share the same `server.cluster.nodes` list and set
+  `selfReplicaId` per release. A joiner may use an empty discovery list.
 * `replicaId` values are unique and cover `0..N-1` for an `N`-node roster.
-* `ports.tcpReplica` is required on every entry. In cluster mode the server
-  takes every listener port from the roster and will not fall back to defaults,
-  because two nodes on one host would otherwise race for the same socket. The
-  remaining ports default to `server.ports`.
+* Each roster entry requires `ports.tcpReplica`. The chart fills other
+  missing ports from `server.ports`. A joiner takes its replica port from
+  `server.cluster.join.endpoint`. Use decimal ports without leading zeros.
 * `server.cluster.name` is hashed into the on-disk cluster id on first boot.
   Changing it later makes the server refuse to start against existing data.
 * Set exactly one of `ip` (literal) or `hostname` (bare DNS name) per node.
@@ -554,6 +560,15 @@ is refused at render time rather than resolved silently, since only the
 
 ### Port Forward
 
+The UI sends requests from the browser. Set `ui.server.endpoint` to the
+forwarded API URL in your Helm values and run each forward in its own terminal.
+
+```yaml
+ui:
+  server:
+    endpoint: http://localhost:3000
+```
+
 ```bash
 # HTTP API
 kubectl port-forward svc/iggy 3000:3000
@@ -564,8 +579,9 @@ kubectl port-forward svc/iggy-ui 3050:3050
 
 ### Using Ingress
 
-Enable ingress in values. Set `className` and any controller-specific annotations to match your
-ingress implementation:
+Use the public API origin for `ui.server.endpoint`. Set `className` and
+annotations for your Ingress controller. Use `https://iggy.example.com`
+when the API Ingress terminates TLS.
 
 ```yaml
 server:
@@ -581,6 +597,8 @@ server:
     tls: []
 
 ui:
+  server:
+    endpoint: http://iggy.example.com
   ingress:
     enabled: true
     className: "<your-ingress-class>"
@@ -710,7 +728,7 @@ pre-commit install
 | server.ports.tcp | int | `8090` | TCP protocol port |
 | server.ports.websocket | int | `8092` | WebSocket protocol port |
 | server.replicaCount | int | `1` | Number of server replicas |
-| server.service.port | int | `3000` | Service port for the server |
+| server.service.port | int | `3000` | Legacy value. Configure the HTTP Service port with server.ports.http. |
 | server.service.type | string | `"ClusterIP"` | Service type for the server |
 | server.serviceMonitor.additionalLabels | object | `{}` | Additional labels for the ServiceMonitor |
 | server.serviceMonitor.authorization | object | `{}` | Authorization for the scrape request. The metrics endpoint requires a bearer credential (e.g. a personal access token stored in a Secret): authorization:   credentials:     name: iggy-metrics-token     key: token |
@@ -749,7 +767,7 @@ pre-commit install
 | ui.replicaCount | int | `1` | Number of UI replicas |
 | ui.resources | object | `{}` | Resource limits and requests for UI |
 | ui.securityContext | object | `{}` | Container security context for UI |
-| ui.server.endpoint | string | `""` | Iggy server endpoint (blank uses service URL) |
+| ui.server.endpoint | string | `""` | Browser-accessible API URL. Blank uses the internal Service URL. |
 | ui.service.port | int | `3050` | Service port for the UI |
 | ui.service.type | string | `"ClusterIP"` | Service type for the UI |
 | ui.tolerations | list | `[]` | Tolerations for UI pods |

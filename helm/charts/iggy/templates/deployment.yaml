@@ -33,6 +33,11 @@
   {{- $ports := include "iggy.serverPorts" . | fromJson }}
   {{- $emptyDiscovery := and $join.enabled (empty .Values.server.cluster.nodes) }}
   {{- if $emptyDiscovery }}
+    {{- range .Values.server.extraVolumes }}
+      {{- if eq .name "discovery" }}
+        {{- fail "server.extraVolumes cannot use the reserved discovery volume name for an empty join roster" }}
+      {{- end }}
+    {{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -57,7 +62,7 @@ spec:
   {{- if .Values.server.strategy }}
   strategy:
     {{- toYaml .Values.server.strategy | nindent 4 }}
-  {{- else if or .Values.server.cluster.enabled .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" .) }}
+  {{- else if or .Values.server.cluster.enabled .Values.server.hostNetwork .Values.server.persistence.enabled (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server)) }}
   strategy:
     type: Recreate
   {{- end }}
@@ -184,6 +189,7 @@ spec:
     {{- end }}
   {{- end }}
   {{- $declaredInEnv := false }}
+  {{- $dataPath := "/app/local_data" }}
   {{- range .Values.server.env }}
     {{- $rosterAddress := and $.Values.server.cluster.enabled (regexMatch "^IGGY_CLUSTER_NODES_[0-9]+_(IP|HOSTNAME)$" .name) }}
     {{- $grant := and $join.enabled (eq .name "IGGY_CLUSTER_JOIN_SECRET") }}
@@ -191,7 +197,13 @@ spec:
     {{- if or (hasKey $env .name) $rosterAddress $grant $discovery }}
       {{- fail (printf "duplicate or chart-managed server.env variable %s" .name) }}
     {{- end }}
-    {{- $_ := set $env .name true }}
+    {{- $_ := set $env .name (.value | toString) }}
+    {{- if eq .name "IGGY_PATH" }}
+      {{- $dataPath = .value | toString }}
+      {{- if not (isAbs $dataPath) }}
+        {{- $dataPath = printf "/app/%s" $dataPath }}
+      {{- end }}
+    {{- end }}
     {{- if eq .name "IGGY_NODE_ADVERTISED_ADDRESS" }}
       {{- if not .value }}
         {{- fail "IGGY_NODE_ADVERTISED_ADDRESS is declared in server.env with an empty value. The server reads that as unset and refuses to start behind a wildcard bind. Give the entry the address clients dial, or drop it and set server.advertisedAddress." }}
@@ -199,8 +211,11 @@ spec:
       {{- $declaredInEnv = true }}
     {{- end }}
   {{- end }}
-  {{- if and .Values.server.cluster.enabled .Values.server.advertisedAddress }}
-    {{- fail "server.advertisedAddress is set together with server.cluster.enabled. In cluster mode the server ignores IGGY_NODE_ADVERTISED_ADDRESS and publishes the roster entry's hostname or ip, or its advertisedAddress when one is given, so set it on this node's server.cluster.nodes entry instead." }}
+  {{- if and $join.enabled (not (include "iggy.mountsWritableDataVolume" (dict "server" .Values.server "dataPath" $dataPath))) }}
+    {{- fail "a joiner must retain its disk identity. Enable server.persistence or mount a writable persistent volume at IGGY_PATH" }}
+  {{- end }}
+  {{- if and .Values.server.cluster.enabled (or $declaredInEnv .Values.server.advertisedAddress) }}
+    {{- fail "cluster mode ignores IGGY_NODE_ADVERTISED_ADDRESS and server.advertisedAddress. Set advertisedAddress on this node's server.cluster.nodes entry instead" }}
   {{- end }}
   {{- if and $declaredInEnv .Values.server.advertisedAddress }}
     {{- fail "IGGY_NODE_ADVERTISED_ADDRESS is set in server.env and server.advertisedAddress is also set. The server.env entry wins and server.advertisedAddress is ignored. Please set only one." }}
@@ -217,6 +232,11 @@ spec:
   {{- end }}
   {{- range $transport := list "http" "tcp" "quic" "websocket" }}
     {{- $name := printf "IGGY_%s_ADDRESS" (upper $transport) }}
+    {{- if and $join.enabled (hasKey $env $name) }}
+      {{- if not (hasSuffix (printf ":%d" (int (get $ports $transport))) (get $env $name)) }}
+        {{- fail (printf "joiner %s port must match server.ports.%s" $name $transport) }}
+      {{- end }}
+    {{- end }}
     {{- if not (hasKey $env $name) }}
             - name: {{ $name }}
               value: {{ printf "0.0.0.0:%d" (int (get $ports $transport)) | quote }}
@@ -246,7 +266,8 @@ spec:
               path: /ping
               port: http
             periodSeconds: 10
-            failureThreshold: 30
+  {{- /* Allow two seed passes (initial bind and retry) at the default 10 s handshake grace. */}}
+            failureThreshold: {{ if $join.enabled }}{{ add 30 (mul 2 (len $join.seeds)) }}{{ else }}30{{ end }}
           livenessProbe:
             httpGet:
               path: /ping

@@ -693,6 +693,55 @@ validate_dns_cluster() {
     --set-json 'server.cluster.nodes=[]' --set 'server.env[0].name=IGGY_CLUSTER_NODES_0_NAME,server.env[0].value=old'
   assert_render_rejected "an empty static roster" -f "$roster" --set-json 'server.cluster.nodes=[]'
 
+  local join_options=(-f "$roster" -f "$join")
+  assert_render_rejected "an extra discovery volume" "${join_options[@]}" \
+    --set-json 'server.cluster.nodes=[]' --set 'server.extraVolumes[0].name=discovery'
+  assert_render_rejected "a joiner on emptyDir" "${join_options[@]}" --set server.persistence.enabled=false
+  assert_render_rejected "a join record outside the PVC" "${join_options[@]}" \
+    --set 'server.env[0].name=IGGY_PATH,server.env[0].value=/other'
+  local volume_options=(--set server.persistence.enabled=false
+    --set 'server.env[0].name=IGGY_PATH,server.env[0].value=/data'
+    --set 'server.extraVolumeMounts[0].name=records,server.extraVolumeMounts[0].mountPath=/data'
+    --set 'server.extraVolumes[0].name=records,server.extraVolumes[0].persistentVolumeClaim.claimName=join-data')
+  helm template iggy-n3 "$CHART_DIR" "${join_options[@]}" "${volume_options[@]}" > "$render"
+  grep -q 'claimName: join-data$' "$render"
+  assert_render_rejected "a read-only join disk" "${join_options[@]}" "${volume_options[@]}" \
+    --set 'server.extraVolumeMounts[0].readOnly=true'
+  assert_render_rejected "an endpoint already in the roster but absent from the seeds" "${join_options[@]}" \
+    --set-json 'server.cluster.join.seeds=["iggy-n0.antithesis.svc.cluster.local:9090"]' \
+    --set-string server.cluster.join.endpoint=IGGY-N2.antithesis.svc.cluster.local:9090
+  local address
+  for address in '0.0.0.0:9090' '[::]:9090' 'iggy-n4:01000'; do
+    assert_render_rejected "invalid join endpoint $address" "${join_options[@]}" \
+      --set-string "server.cluster.join.endpoint=$address" --set server.cluster.requireHostNetwork=false
+    assert_render_rejected "invalid join seed $address" "${join_options[@]}" \
+      --set-string "server.cluster.join.seeds[0]=$address"
+  done
+  local transport
+  for transport in HTTP TCP WEBSOCKET QUIC; do
+    assert_render_rejected "a mismatched $transport port on a joiner" "${join_options[@]}" \
+      --set "server.env[0].name=IGGY_${transport}_ADDRESS,server.env[0].value=0.0.0.0:4343"
+  done
+  helm template iggy-n3 "$CHART_DIR" "${join_options[@]}" --set server.ports.http=4343 \
+    --set 'server.env[0].name=IGGY_HTTP_ADDRESS,server.env[0].value=0.0.0.0:4343' > "$render"
+  grep -q 'containerPort: 4343$' "$render"
+  grep -A1 'port: 4343$' "$render" | grep 'targetPort: http$' > /dev/null
+  local seeds=()
+  for replica in {0..31}; do
+    seeds+=(--set-string "server.cluster.join.seeds[$replica]=seed-$replica:9090")
+  done
+  helm template iggy-n3 "$CHART_DIR" "${join_options[@]}" "${seeds[@]}" > "$render"
+  grep -q 'failureThreshold: 94$' "$render"
+  assert_render_rejected "a cluster-wide advertised address in server.env" -f "$roster" \
+    --set 'server.env[0].name=IGGY_NODE_ADVERTISED_ADDRESS,server.env[0].value=outside.example.com'
+
+  helm template iggy "$CHART_DIR" --set server.ports.http=4343,server.ingress.enabled=true > "$render"
+  grep -A1 'port: 4343$' "$render" | grep 'targetPort: http$' > /dev/null
+  grep -q 'number: 4343$' "$render"
+  grep -q 'value: http://iggy:4343$' "$render"
+  helm install iggy "$CHART_DIR" --dry-run=client --set server.ports.http=4343,server.service.type=LoadBalancer > "$render"
+  grep -F "echo http://\$SERVICE_IP:4343" "$render" > /dev/null
+
   # Older releases reused on upgrade have no join map.
   helm template iggy "$CHART_DIR" --set server.cluster.join=null > /dev/null
   sed '/tcpReplica: 9090/a\          http: 4343' "$CHART_DIR/examples/cluster-3-node.yaml" > "$values"
