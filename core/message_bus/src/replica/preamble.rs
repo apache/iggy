@@ -183,12 +183,11 @@ impl InboundPreamble {
         }
         let dialer = bytes[5];
         // Outside the roster only the lower-id rule bounds the dialer.
-        let bound =
-            if (replica_count..self_id).contains(&dialer) && directory.peer(dialer).is_some() {
-                self_id
-            } else {
-                replica_count
-            };
+        let bound = if (replica_count..self_id).contains(&dialer) && directory.contains(dialer) {
+            self_id
+        } else {
+            replica_count
+        };
         Preamble::admit(bytes, self_id, bound, links).map(Self::Link)
     }
 }

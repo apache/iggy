@@ -37,7 +37,7 @@ use hyper_util::service::TowerToHyperService;
 use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
-use iggy_common::IggyDuration;
+use iggy_common::{IggyDuration, ReplicaEndpoint};
 use server_common::sharding::{PartitionLocation, ShardId};
 use shard::shards_table::ShardsTable;
 use shard::{LifecycleFrame, ShardFrame, shard_channel};
@@ -525,8 +525,6 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
 #[compio::test]
 async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_should_stop() {
     const FLOOR: u64 = 41;
-    let state = read_state_on(None, Some(KEY_MATERIAL));
-    let relay_key = state.forward.relay_key.as_ref().expect("a relay key");
     let (address, server) = answer_with(vec![
         refused_proof_reply(UnprovenRelay::Invalid),
         plain_reply(StatusCode::SERVICE_UNAVAILABLE),
@@ -534,15 +532,15 @@ async fn given_a_refusal_of_this_nodes_proof_when_reading_the_metadata_floor_sho
             "HTTP/1.1 204 No Content\r\n{APPLIED_OP_HEADER}: {FLOOR}\r\nconnection: close\r\n\r\n"
         ),
     ]);
+    let state = state_with_metadata_primary_at(address, None);
+    let relay_key = state.forward.relay_key.as_ref().expect("a relay key");
+    let peer = state.node_http_authority(0).unwrap();
     for read in [
         ControlFlow::Break(None),
         ControlFlow::Continue(()),
         ControlFlow::Break(Some(FLOOR)),
     ] {
-        assert_eq!(
-            read_metadata_floor(&state, relay_key, &address.try_into().unwrap()).await,
-            read
-        );
+        assert_eq!(read_metadata_floor(&state, relay_key, &peer).await, read);
     }
     server.join().expect("HTTP server finished");
 }
@@ -569,15 +567,16 @@ async fn given_a_rejected_proof_when_awaiting_the_metadata_floor_should_report_r
 
 #[compio::test]
 async fn given_noncanonical_applied_op_when_reading_metadata_floor_should_retry() {
-    let state = read_state_on(None, Some(KEY_MATERIAL));
-    let relay_key = state.forward.relay_key.as_ref().unwrap();
     let floors = ["+41", "041", "41"];
     let (address, server) = answer_with(floors.iter().map(|floor| format!(
         "HTTP/1.1 204 No Content\r\n{APPLIED_OP_HEADER}: {floor}\r\nconnection: close\r\n\r\n"
     )).collect());
     let mut outcomes = Vec::new();
+    let state = state_with_metadata_primary_at(address, None);
+    let relay_key = state.forward.relay_key.as_ref().unwrap();
+    let peer = state.node_http_authority(0).unwrap();
     for _ in floors {
-        outcomes.push(read_metadata_floor(&state, relay_key, &address.try_into().unwrap()).await);
+        outcomes.push(read_metadata_floor(&state, relay_key, &peer).await);
     }
     server.join().unwrap();
     assert_eq!(

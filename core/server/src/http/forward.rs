@@ -106,7 +106,7 @@ use consensus::{MetadataHandle, is_settled_primary};
 use cyper::IntoUrl;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-use iggy_common::{IggyError, IggyTimestamp, ReplicaEndpoint, erase_buffer};
+use iggy_common::{IggyError, IggyTimestamp, erase_buffer};
 use message_bus::MessageBus;
 use message_bus::transports::tls::load_pem;
 
@@ -131,7 +131,8 @@ use crate::http::extractor::{VerifiedBearer, bearer_token, credential_key, resol
 use crate::http::peer::{DispatchError, PeerResolver};
 use crate::http::relay_proof::{RELAY_PROOF_LIFETIME, RelayKey, UnprovenRelay, parse_decimal};
 use crate::http::state::{
-    APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, VIEW_HEADER,
+    APPLIED_OP_HEADER, DURABILITY_HEADER, FloorReads, ForwardState, HttpInner, HttpPeer,
+    VIEW_HEADER,
 };
 use crate::http::wire::DeferredPollQuery;
 use crate::http::{HttpState, close_connection};
@@ -194,7 +195,7 @@ const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Cadence between retryable attempts, mirroring the binary SDKs' in-client
 /// replay loop and the local submit path's transient replay interval.
-const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const FORWARD_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Budget of a metadata relay, from its body read across retryable attempts.
 /// Sized to ride out a full view change (detection is up to the heartbeat
@@ -471,11 +472,6 @@ pub(in crate::http) fn build_forward_state(
     key_material: Option<&str>,
 ) -> Result<ForwardState, ServerError> {
     let peers = PeerResolver::default();
-    let builder = cyper::Client::builder()
-        .custom_resolver(peers.clone())
-        // The retry loop re-resolves the primary from the local roster; a
-        // followed `Location` would let the peer steer the bearer anywhere.
-        .redirect(cyper::redirect::Policy::none());
     // `bootstrap()` installs the process-level provider before any shard
     // thread exists; both `ClientConfig` builders below panic without one, so
     // fail the boot instead. A unit test building this state installs it
@@ -483,7 +479,7 @@ pub(in crate::http) fn build_forward_state(
     let provider = CryptoProvider::get_default().ok_or_else(|| ServerError::HttpForwardClient {
         reason: "no process-level rustls CryptoProvider installed".to_string(),
     })?;
-    let (builder, scheme) = if tls.enabled {
+    let (tls, scheme) = if tls.enabled {
         let credentials =
             load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(|source| {
                 ServerError::ListenerCredentials {
@@ -503,7 +499,7 @@ pub(in crate::http) fn build_forward_state(
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { pinned, algorithms }))
             .with_no_client_auth();
-        (builder.use_rustls(Arc::new(config)), "https")
+        (Arc::new(config), "https")
     } else {
         // Explicit config even for plain http: cyper's implicit rustls
         // backend eagerly loads the system CA store at build() and fails
@@ -513,15 +509,17 @@ pub(in crate::http) fn build_forward_state(
         let config = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
-        (builder.use_rustls(Arc::new(config)), "http")
+        (Arc::new(config), "http")
     };
-    let client = builder
-        .build()
-        .map_err(|source| ServerError::HttpForwardClient {
-            reason: source.to_string(),
-        })?;
+    let client =
+        peers
+            .client(Arc::clone(&tls))
+            .map_err(|source| ServerError::HttpForwardClient {
+                reason: source.to_string(),
+            })?;
     Ok(ForwardState {
         relay_key: key_material.map(RelayKey::derive),
+        tls,
         client,
         peers,
         owners: RefCell::default(),
@@ -717,9 +715,6 @@ async fn relay_to_primary(
     let Some(relay_key) = &state.forward.relay_key else {
         return AttemptOutcome::Relay(not_admitted());
     };
-    let Some(socket) = state.node_http_authority(primary.replica) else {
-        return AttemptOutcome::Retry(None);
-    };
     let Ok(partition_id) = u32::try_from(namespace.partition_id()) else {
         return AttemptOutcome::Relay(CustomError::from(IggyError::InvalidCommand).into_response());
     };
@@ -756,6 +751,10 @@ async fn relay_to_primary(
             return AttemptOutcome::Relay(forward_busy());
         }
     }
+    let Some(peer) = state.node_http_authority(primary.replica) else {
+        return AttemptOutcome::Retry(None);
+    };
+    let socket = &peer.endpoint;
     let url = format!(
         "{}://{socket}{}",
         state.forward.scheme, request.path_and_query
@@ -776,7 +775,7 @@ async fn relay_to_primary(
             return Ok(AttemptOutcome::Relay(not_admitted()));
         };
         attempt(
-            state,
+            &peer.client,
             &request.method,
             headers,
             &request.body,
@@ -787,12 +786,7 @@ async fn relay_to_primary(
         .await
     };
     let _: u64 = state.metrics.partition_relays.inc();
-    let outcome = match state
-        .forward
-        .peers
-        .dispatch(&socket, lookup_deadline, send)
-        .await
-    {
+    let outcome = match peer.peers.dispatch(socket, lookup_deadline, send).await {
         Ok(outcome) => outcome,
         Err(DispatchError::Selection(error)) => {
             debug!(%socket, %error, "relay address selection failed");
@@ -832,11 +826,11 @@ pub(in crate::http) async fn metadata_floor(
         .ok_or(ReadError::NotPrimary)?;
     loop {
         let read = state.forward.floor_reads.read(|| async {
-            let Some(socket) = primary_authority(state) else {
+            let Some(peer) = primary_authority(state) else {
                 return ControlFlow::Continue(());
             };
             let _: u64 = state.metrics.metadata_floor_reads.inc();
-            read_metadata_floor(state, relay_key, &socket).await
+            read_metadata_floor(state, relay_key, &peer).await
         });
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Ok(ControlFlow::Break(floor)) = compio::time::timeout(remaining, read).await {
@@ -855,8 +849,9 @@ pub(in crate::http) async fn metadata_floor(
 async fn read_metadata_floor(
     state: &HttpInner,
     relay_key: &RelayKey,
-    socket: &ReplicaEndpoint,
+    peer: &HttpPeer,
 ) -> ControlFlow<Option<u64>> {
+    let socket = &peer.endpoint;
     let url = format!("{}://{socket}{METADATA_FLOOR_PATH}", state.forward.scheme);
     let send = async || {
         let Ok(proof) = relay_key.prove(
@@ -867,17 +862,14 @@ async fn read_metadata_floor(
         ) else {
             return Ok(None);
         };
-        state
-            .forward
-            .client
+        peer.client
             .get(url.as_str())?
             .header(RELAY_PROOF_HEADER, proof)?
             .send()
             .await
             .map(Some)
     };
-    let response = match state
-        .forward
+    let response = match peer
         .peers
         .dispatch(socket, Instant::now() + FORWARD_ATTEMPT_TIMEOUT, send)
         .await
@@ -1190,10 +1182,13 @@ async fn forward(state: &HttpInner, parts: &Parts, body: &Bytes, deadline: Insta
             // No resolvable primary (mid-election, or a roster hole): count it
             // as a retryable attempt so a completing election is picked up.
             None => AttemptOutcome::Retry(None),
-            Some(socket) => {
-                let url = format!("{}://{socket}{path_and_query}", state.forward.scheme);
+            Some(peer) => {
+                let url = format!(
+                    "{}://{}{path_and_query}",
+                    state.forward.scheme, peer.endpoint
+                );
                 attempt(
-                    state,
+                    &peer.client,
                     &parts.method,
                     forwarded_headers(&parts.headers),
                     body,
@@ -1252,7 +1247,7 @@ enum RelayKind {
 /// Bound connect, send and buffered replies by `timeout`. Successful partition
 /// polls return after their headers and have a separate body deadline.
 async fn attempt(
-    state: &HttpInner,
+    client: &cyper::Client,
     method: &Method,
     headers: HeaderMap,
     body: &Bytes,
@@ -1260,7 +1255,7 @@ async fn attempt(
     kind: RelayKind,
     timeout: Duration,
 ) -> Result<AttemptOutcome, cyper::Error> {
-    let builder = match state.forward.client.request(method.clone(), url) {
+    let builder = match client.request(method.clone(), url) {
         Ok(builder) => builder,
         Err(error) => {
             warn!(%error, "forward request build failed");
@@ -1269,7 +1264,7 @@ async fn attempt(
     };
     let request = builder.headers(headers).body(body.clone()).build();
     let attempt = async {
-        let response = state.forward.client.execute(request).await?;
+        let response = client.execute(request).await?;
         Ok(classify_forwarded_reply(response, method, kind).await)
     };
     match compio::time::timeout(timeout, attempt).await {
@@ -1550,7 +1545,7 @@ fn error_code(body: &[u8]) -> Option<u32> {
 }
 
 /// HTTP authority of the current metadata primary, if it serves HTTP.
-fn primary_authority(state: &HttpInner) -> Option<ReplicaEndpoint> {
+fn primary_authority(state: &HttpInner) -> Option<Rc<HttpPeer>> {
     state.node_http_authority(state.metadata_primary_node()?)
 }
 

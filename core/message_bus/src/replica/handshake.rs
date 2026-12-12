@@ -76,7 +76,7 @@ use crate::replica::auth::{
     self, ChannelBinding, DirectoryBinding, HandshakeStatus, HeartbeatTimings, LinkExtension,
     LinkPlacement, ReplicaAuth, Transcript,
 };
-use crate::replica::directory::PeerDirectory;
+use crate::replica::directory::{PeerDirectory, roster_slot_available};
 use crate::{GenericHeader, Message};
 use compio::io::{AsyncRead, AsyncWrite};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
@@ -157,11 +157,13 @@ impl ReplicaHandshakeCtx {
         peer: u8,
     ) -> Option<(StorageIncarnation, StorageIncarnation)> {
         let own = directory.self_incarnation();
-        let other = directory
-            .peer(peer)
+        let (peers, released) = directory.snapshot();
+        let other = peers
+            .iter()
+            .find(|entry| entry.slot == peer)
             .map(|peer| peer.storage_incarnation)
             .or_else(|| {
-                (peer < self.replica_count && directory.released_slots() & (1 << peer) == 0)
+                (peer < self.replica_count && roster_slot_available(released, peer))
                     .then_some(StorageIncarnation::UNBOUND)
             })?;
         Some((own, other))
@@ -265,16 +267,14 @@ impl ReplicaTlsCtx {
         digest: Option<[u8; 32]>,
         directory: &PeerDirectory,
     ) -> bool {
-        let pin = match directory.peer(slot) {
+        let (peers, released) = directory.snapshot();
+        let pin = match peers.iter().find(|entry| entry.slot == slot) {
             Some(peer) => peer.certificate,
-            None if u32::from(slot) < u32::BITS
-                && directory.released_slots() & (1 << slot) == 0 =>
-            {
-                self.voter_certificates
-                    .get(usize::from(slot))
-                    .copied()
-                    .flatten()
-            }
+            None if roster_slot_available(released, slot) => self
+                .voter_certificates
+                .get(usize::from(slot))
+                .copied()
+                .flatten(),
             None => return false,
         };
         if let Some(pin) = pin {
@@ -283,10 +283,7 @@ impl ReplicaTlsCtx {
         self.voter_certificates.is_empty()
             || digest.is_some_and(|digest| {
                 !self.voter_certificates.contains(&Some(digest))
-                    && !directory
-                        .peers()
-                        .iter()
-                        .any(|peer| peer.certificate == Some(digest))
+                    && !peers.iter().any(|peer| peer.certificate == Some(digest))
             })
     }
 }

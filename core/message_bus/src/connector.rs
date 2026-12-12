@@ -43,6 +43,7 @@
 //! sweep would redial a link whose handshake is still in flight.
 
 use crate::IggyMessageBus;
+use crate::replica::directory::roster_slot_available;
 use crate::replica::links::peer_slot;
 use crate::resolver;
 use crate::{DialedReplicaFn, ReplicaLinkId};
@@ -128,7 +129,8 @@ fn missing_links(
     let roster = peers
         .iter()
         .filter(|(slot, _)| {
-            released & (1 << slot) == 0 && !directory.iter().any(|peer| peer.slot == *slot)
+            roster_slot_available(released, *slot)
+                && !directory.iter().any(|peer| peer.slot == *slot)
         })
         .map(|(slot, addr)| (*slot, addr));
     let admitted = directory.iter().map(|peer| (peer.slot, &peer.endpoint));
@@ -168,7 +170,7 @@ async fn connect_one(
         bus.wants_replica_dial(link)
             && peers.iter().find(|peer| peer.slot == peer_id) == occupant
             && occupant.map_or_else(
-                || released & (1 << peer_id) == 0,
+                || roster_slot_available(released, peer_id),
                 |peer| peer.endpoint == addr,
             )
     };

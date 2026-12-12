@@ -22,21 +22,27 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::{LocalBoxFuture, Shared, WeakShared};
 use futures::{FutureExt, Stream};
 use iggy_common::{AdvertisedAddress, ReplicaEndpoint};
 
+use super::forward::FORWARD_RETRY_INTERVAL;
+
 // Cyper dials answers serially without a per-address timeout.
 const ADDRESS_SELECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Selection = LocalBoxFuture<'static, Result<IpAddr, Rc<io::Error>>>;
-type Pending = HashMap<ReplicaEndpoint, WeakShared<Selection>>;
+enum Pending {
+    Active(WeakShared<Selection>),
+    Failed(Instant, Rc<io::Error>),
+}
 
 #[derive(Clone, Default)]
 pub(super) struct PeerResolver {
-    pending: Rc<RefCell<Pending>>,
+    pending: Rc<RefCell<HashMap<ReplicaEndpoint, Pending>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +58,18 @@ tokio::task_local! {
 }
 
 impl PeerResolver {
+    pub(super) fn client(
+        &self,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<cyper::Client, cyper::Error> {
+        cyper::Client::builder()
+            .custom_resolver(self.clone())
+            // Only the local roster may choose where to send the bearer.
+            .redirect(cyper::redirect::Policy::none())
+            .use_rustls(tls)
+            .build()
+    }
+
     // Let Cyper take a pooled connection first. In that scope the resolver
     // refuses a fresh dial. Only a connect failure proves no bytes were sent,
     // so only then can we select an address and sign the request again.
@@ -91,26 +109,52 @@ impl PeerResolver {
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))
     }
 
-    // Only the waiters own the work. The last cancellation drops it, and
-    // later connections never reuse a completed selection.
+    // Only waiters own the work. A burst of retries shares a failure for one
+    // retry interval, but a completed address is never cached.
     pub(super) fn share<F: Future<Output = io::Result<IpAddr>> + 'static>(
         &self,
         target: &ReplicaEndpoint,
         start: impl FnOnce() -> F,
     ) -> Shared<Selection> {
         let mut pending = self.pending.borrow_mut();
-        if let Some(active) = pending.get(target).and_then(WeakShared::upgrade)
-            && active.peek().is_none()
-        {
-            return active;
+        let now = Instant::now();
+        match pending.get(target) {
+            Some(Pending::Active(entry))
+                if let Some(active) = entry.upgrade()
+                    && active.peek().is_none() =>
+            {
+                return active;
+            }
+            Some(Pending::Failed(until, error)) if now < *until => {
+                return futures::future::ready(Err(Rc::clone(error)))
+                    .boxed_local()
+                    .shared();
+            }
+            _ => {}
         }
-        pending.retain(|_, entry| entry.upgrade().is_some());
+        pending.retain(|_, entry| match entry {
+            Pending::Active(active) => active.upgrade().is_some(),
+            Pending::Failed(until, _) => now < *until,
+        });
+        let selections = Rc::clone(&self.pending);
+        let key = target.clone();
         let selection = start()
-            .map(|result| result.map_err(Rc::new))
+            .map(move |result| {
+                result.map_err(|error| {
+                    let error = Rc::new(error);
+                    let until = Instant::now() + FORWARD_RETRY_INTERVAL;
+                    drop(
+                        selections
+                            .borrow_mut()
+                            .insert(key, Pending::Failed(until, Rc::clone(&error))),
+                    );
+                    error
+                })
+            })
             .boxed_local()
             .shared();
         if let Some(entry) = selection.downgrade() {
-            drop(pending.insert(target.clone(), entry));
+            drop(pending.insert(target.clone(), Pending::Active(entry)));
         }
         selection
     }
@@ -144,5 +188,25 @@ impl cyper::resolve::Resolve for PeerResolver {
             }
         };
         Ok(futures::stream::iter([ip]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn lookup_failure_is_shared_only_until_the_next_retry() {
+        let resolver = PeerResolver::default();
+        let target = ReplicaEndpoint::new("peer.example", 9090).unwrap();
+        let first = resolver.share(&target, || async { Err(io::ErrorKind::NotFound.into()) });
+        assert_eq!(first.await.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let retry = || async { Ok(IpAddr::from([127, 0, 0, 1])) };
+        assert_eq!(
+            resolver.share(&target, retry).await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        compio::time::sleep(FORWARD_RETRY_INTERVAL).await;
+        assert!(resolver.share(&target, retry).await.is_ok());
     }
 }

@@ -26,7 +26,7 @@ use futures::lock::Mutex;
 use futures::stream::{self, StreamExt};
 use iggy_common::{AdvertisedAddress, ReplicaEndpoint};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -307,10 +307,14 @@ impl Resolver {
 }
 
 fn lookup(host: &str) -> io::Result<Vec<IpAddr>> {
-    let addresses = (host, 0)
-        .to_socket_addrs()?
-        .map(|address| address.ip().to_canonical())
-        .filter(|ip| !ip.is_unspecified())
+    unique_addresses((host, 0).to_socket_addrs()?)
+}
+
+fn unique_addresses(answers: impl Iterator<Item = SocketAddr>) -> io::Result<Vec<IpAddr>> {
+    let mut seen = HashSet::new();
+    let addresses = answers
+        .map(|answer| answer.ip().to_canonical())
+        .filter(|ip| !ip.is_unspecified() && seen.insert(*ip))
         .collect::<Vec<_>>();
     if addresses.is_empty() {
         return Err(io::ErrorKind::AddrNotAvailable.into());
@@ -323,11 +327,25 @@ mod tests {
     use super::*;
     use crate::{IggyMessageBus, connector, replica::listener};
     use server_common::executor::create_shard_executor;
-    use std::collections::HashSet;
     use std::rc::Rc;
     use std::sync::mpsc;
 
     const WATCHDOG: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn mapped_and_native_answers_share_one_dial_slot_in_resolver_order() {
+        let answers = [
+            "[::ffff:192.0.2.1]:0",
+            "192.0.2.1:0",
+            "192.0.2.2:0",
+            "192.0.2.1:0",
+        ]
+        .map(|address| address.parse::<SocketAddr>().unwrap());
+        let unique = unique_addresses(answers.into_iter()).unwrap();
+        assert_eq!(unique, [answers[1].ip(), answers[2].ip()]);
+        let single = unique_addresses(answers.into_iter().take(2)).unwrap();
+        assert_eq!(single, [answers[1].ip()]);
+    }
 
     #[test]
     fn stalled_lookup_allows_shard_progress_and_coalesces_only_outstanding_requests() {

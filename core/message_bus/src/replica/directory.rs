@@ -49,6 +49,10 @@ struct DirectoryState {
     peers: Arc<[DirectoryPeer]>,
 }
 
+pub(crate) const fn roster_slot_available(released: u32, slot: u8) -> bool {
+    (slot as u32) < u32::BITS && released & (1 << slot) == 0
+}
+
 impl PeerDirectory {
     /// Replace every directory peer with `peers`, the last entry of a slot
     /// winning. Returns the removed slots and those with another endpoint or incarnation.
@@ -56,8 +60,8 @@ impl PeerDirectory {
         self.replace_with_releases(peers, 0)
     }
 
-    pub(crate) fn released_slots(&self) -> u32 {
-        self.read(|state| state.released_slots)
+    pub(crate) fn contains(&self, slot: u8) -> bool {
+        self.read(|state| state.peers.iter().any(|peer| peer.slot == slot))
     }
 
     pub(crate) fn replace_with_releases(
@@ -128,6 +132,14 @@ impl PeerDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_roster_slot_must_be_in_range_and_unreleased() {
+        assert!(roster_slot_available(0, 31));
+        assert!(!roster_slot_available(1 << 31, 31));
+        assert!(!roster_slot_available(0, 32));
+        assert!(!roster_slot_available(0, u8::MAX));
+    }
 
     fn peer(slot: u8, port: u16, incarnation: u128) -> DirectoryPeer {
         DirectoryPeer {

@@ -20,6 +20,7 @@
 use super::common::drain_rejected_registration;
 use crate::lifecycle::{FusedShutdown, InstanceToken, Shutdown, ShutdownToken};
 use crate::replica::auth::{ChannelBinding, EXPORTER_LABEL, EXPORTER_LEN, LinkPlacement};
+use crate::replica::directory::roster_slot_available;
 use crate::replica::handshake::ReplicaTlsCtx;
 use crate::replica::handshake::{self, ReplicaHandshakeCtx};
 use crate::replica::listener::MessageHandler;
@@ -331,13 +332,13 @@ pub fn install_replica_outbound(
                         .await
                     }
                     Some(tls) => {
-                        let directory = bus.peer_directory();
-                        let name = match directory.peer(peer_id) {
+                        let (peers, released) = bus.peer_directory().snapshot();
+                        let name = match peers.iter().find(|entry| entry.slot == peer_id) {
                             Some(occupant) => rustls::pki_types::ServerName::try_from(
                                 occupant.endpoint.host().to_string(),
                             )
                             .ok(),
-                            None if directory.released_slots() & (1 << peer_id) == 0 => {
+                            None if roster_slot_available(released, peer_id) => {
                                 tls.peer_names.get(&peer_id).cloned()
                             }
                             None => None,
